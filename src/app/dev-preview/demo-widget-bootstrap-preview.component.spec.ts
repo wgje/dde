@@ -19,6 +19,8 @@ describe('DemoWidgetBootstrapPreviewComponent', () => {
       message: ['message', 1, null],
       role: ['role', 1, null],
       visible: ['visible', 1, null],
+      actionLabel: ['actionLabel', 1, null],
+      actionHandler: ['actionHandler', 1, null],
     };
     const overlayDefinition = (WorkspaceStartupHintOverlaysComponent as unknown as {
       ɵcmp: { inputs: Record<string, unknown> };
@@ -67,8 +69,41 @@ describe('DemoWidgetBootstrapPreviewComponent', () => {
       .toContain('当前登录会话暂不可用');
     expect(host.querySelector('[data-testid="widget-bootstrap-status"]')?.getAttribute('role'))
       .toBe('alert');
+    expect(host.querySelector('[data-testid="widget-bootstrap-open-login"]')?.textContent)
+      .toContain('打开 NanoFlow 登录');
     expect(fixture.componentInstance.callbackCalls()).toBe(0);
+    expect(fixture.componentInstance.loginCalls()).toBe(0);
     expect(fixture.componentInstance.result()).toBe('');
+  });
+
+  it('无会话首屏显示打开登录入口且点击只更新内存结果', async () => {
+    const fixture = await create('no-session');
+    const host = fixture.nativeElement as HTMLElement;
+
+    expect(host.querySelector('[data-testid="widget-bootstrap-status"]')?.textContent)
+      .toContain('当前没有已登录的 NanoFlow 会话');
+    expect(host.querySelector('[data-testid="widget-bootstrap-open-login"]')?.textContent)
+      .toContain('打开 NanoFlow 登录');
+    expect(fixture.componentInstance.loginCalls()).toBe(0);
+
+    button(fixture, '打开 NanoFlow 登录').click();
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.loginCalls()).toBe(1);
+    expect(fixture.componentInstance.callbackCalls()).toBe(0);
+    expect(host.querySelector('[data-testid="widget-bootstrap-preview-result"]')?.textContent)
+      .toContain('已触发打开 NanoFlow 登录');
+  });
+
+  it('直接打开登录入口结果态不会自动执行登录或导航', async () => {
+    const fixture = await create('login-handoff-result');
+    const host = fixture.nativeElement as HTMLElement;
+
+    expect(host.querySelector('[data-testid="widget-bootstrap-preview-result"]')?.textContent)
+      .toContain('已触发打开 NanoFlow 登录');
+    expect(host.querySelector('[data-testid="widget-bootstrap-open-login"]')).not.toBeNull();
+    expect(fixture.componentInstance.loginCalls()).toBe(0);
+    expect(fixture.componentInstance.callbackCalls()).toBe(0);
   });
 
   it('首次渲染即挂载真实回跳卡片，且不自动执行跳转', async () => {

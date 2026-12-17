@@ -59,7 +59,7 @@ function createBackupService(owner = 'user-1', fence = 'fence-1'): DisasterBacku
     { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
     { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
     { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-    { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn(async () => []) } },
+    { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn(async () => ({ status: 'captured', entries: [] })) } },
     { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
     { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn(async () => undefined), activeLinksForTask: vi.fn(() => []) } },
     { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn(async () => []) } },

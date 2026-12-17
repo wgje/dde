@@ -1,6 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
 import { LocalBackupUIService } from './local-backup-ui.service';
 import { LocalBackupService } from '../../../../services/local-backup.service';
 import { ImportService } from '../../../../services/import.service';
@@ -29,6 +30,11 @@ import { convertBackupDataToExportData } from '../../../../services/import-backu
 import type { BackupData } from '../../../../../supabase/functions/_shared/backup-utils';
 import type { ExportData } from '../../../../services/export.service';
 import { LOCAL_BACKUP_CONFIG } from '../../../../config/local-backup.config';
+import { getLocalBackupUiRestoreSentinelStorageKey } from '../../../../services/local-backup-ui-restore-journal';
+import {
+  OFFLINE_COMMAND_STORE_DB_NAME,
+  OFFLINE_COMMAND_STORE_NAMES,
+} from '../../../../services/sync/offline-command-store';
 
 describe('LocalBackupUIService', () => {
   const autoBackupEnabled = signal(false);
@@ -445,6 +451,123 @@ describe('LocalBackupUIService', () => {
     expect(service.restoreStep()).toBe('error');
     expect(importServiceMock.generatePreview).not.toHaveBeenCalled();
     expect(restoreTransactionMock.prepare).not.toHaveBeenCalled();
+  });
+
+  it('preflights malformed embedded command-store records before hold evidence or transaction preparation', async () => {
+    const backupData = createCommandStoreBackup({
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      projections: [{
+        key: 'user-1:projection:task:wrong-task',
+        ownerUserId: 'user-1',
+        entityType: 'task',
+        entityId: 'task-1',
+        value: { fields: { id: 'task-1' }, fieldVersions: {} },
+        version: 1,
+        updatedAt: '2026-12-13T00:00:00.000Z',
+        schemaVersion: 1,
+      }],
+      commands: [],
+      audits: [],
+      quarantine: [],
+      conflictEvidence: [],
+    }, true);
+    await prepareRestorePreview(backupData, createExportDataForRestore());
+    const sentinelKey = getLocalBackupUiRestoreSentinelStorageKey('user-1');
+    const originalBytes = '{"preserve":"ui-malformed-command-store-test"}';
+    localStorage.setItem(sentinelKey, originalBytes);
+    const setItem = vi.spyOn(localStorage, 'setItem');
+    const service = TestBed.inject(LocalBackupUIService);
+
+    await service.confirmRestore([]);
+
+    expect(service.restoreStep()).toBe('error');
+    expect(restoreTransactionMock.prepare).not.toHaveBeenCalled();
+    expect(restoreStageMock.createOperations).not.toHaveBeenCalled();
+    expect(attachmentRestoreHoldRegistryMock.importEvidence).not.toHaveBeenCalled();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(sentinelKey)).toBe(originalBytes);
+  });
+
+  it('keeps preview-owned backup isolated from caller mutations during confirmation', async () => {
+    const indexedDb = new IDBFactory();
+    vi.stubGlobal('indexedDB', indexedDb);
+    const backupData = createCommandStoreBackup({
+      schemaVersion: 1, ownerUserId: 'user-1', projections: [], commands: [],
+      audits: [], quarantine: [], conflictEvidence: [],
+    }, true);
+    await prepareRestorePreview(backupData, createExportDataForRestore());
+    let release!: (value: IDBDatabaseInfo[]) => void;
+    const databases = vi.spyOn(indexedDb, 'databases').mockImplementationOnce(
+      () => new Promise(resolve => { release = resolve; }),
+    );
+    const pending = TestBed.inject(LocalBackupUIService).confirmRestore([]);
+    await vi.waitFor(() => expect(databases).toHaveBeenCalled());
+    backupData.localState!.attachmentRestoreHoldRegistry = { ownerUserId: 'foreign-owner' };
+    release([]);
+    await pending;
+    expect(attachmentRestoreHoldRegistryMock.importEvidence).toHaveBeenCalledWith(
+      expect.objectContaining({ ownerUserId: 'user-1' }), 'user-1',
+    );
+    expect(restoreTransactionMock.prepare).toHaveBeenCalledWith(expect.objectContaining({
+      blackBoxBackup: expect.objectContaining({ localState: expect.objectContaining({
+        attachmentRestoreHoldRegistry: expect.objectContaining({ ownerUserId: 'user-1' }),
+      }) }),
+    }));
+  });
+
+  it('rejects a physical cross-owner command-store collision before hold evidence or transaction preparation', async () => {
+    const indexedDb = new IDBFactory();
+    vi.stubGlobal('indexedDB', indexedDb);
+    const collisionKey = 'user-1:command:collision-op';
+    const backupData = createCommandStoreBackup({
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      projections: [],
+      commands: [{
+        key: collisionKey,
+        ownerUserId: 'user-1',
+        operationId: 'collision-op',
+        entityType: 'task',
+        entityId: 'task-1',
+        command: { type: 'task.update' },
+        status: 'pending',
+        createdAt: '2026-12-13T00:00:00.000Z',
+        updatedAt: '2026-12-13T00:00:00.000Z',
+        schemaVersion: 1,
+      }],
+      audits: [],
+      quarantine: [],
+      conflictEvidence: [],
+    }, true);
+    await putRawOfflineCommandRecord(indexedDb, {
+      key: collisionKey,
+      ownerUserId: 'other-owner',
+      operationId: 'foreign-operation',
+      entityType: 'task',
+      entityId: 'foreign-task',
+      command: { type: 'task.update' },
+      status: 'pending',
+      createdAt: '2026-12-13T00:00:00.000Z',
+      updatedAt: '2026-12-13T00:00:00.000Z',
+      schemaVersion: 1,
+    });
+    await prepareRestorePreview(backupData, createExportDataForRestore());
+    const sentinelKey = getLocalBackupUiRestoreSentinelStorageKey('user-1');
+    const originalBytes = '{"preserve":"ui-cross-owner-collision-test"}';
+    localStorage.setItem(sentinelKey, originalBytes);
+    const setItem = vi.spyOn(localStorage, 'setItem');
+    const service = TestBed.inject(LocalBackupUIService);
+
+    await service.confirmRestore([]);
+
+    expect(service.restoreStep()).toBe('error');
+    expect(restoreTransactionMock.prepare).not.toHaveBeenCalled();
+    expect(restoreStageMock.createOperations).not.toHaveBeenCalled();
+    expect(attachmentRestoreHoldRegistryMock.importEvidence).not.toHaveBeenCalled();
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(sentinelKey)).toBe(originalBytes);
+    await deleteRawDatabase(indexedDb, OFFLINE_COMMAND_STORE_DB_NAME);
   });
 
   it('aborts preparation when post-preview conflict tampering fails stage creation', async () => {
@@ -1125,6 +1248,36 @@ describe('LocalBackupUIService', () => {
     };
   }
 
+  function createCommandStoreBackup(
+    offlineCommandStore: unknown,
+    includeHoldEvidence: boolean,
+  ): BackupData {
+    return {
+      payloadVersion: '2.0.0',
+      projects: [],
+      tasks: [],
+      connections: [],
+      localState: {
+        dataSafety: {
+          ownerUserId: 'user-1',
+          offlineCommandStore,
+        },
+        ...(includeHoldEvidence
+          ? {
+              attachmentRestoreHoldRegistry: {
+                schemaVersion: 1,
+                format: 'ATTACHMENT_RESTORE_HOLD_REGISTRY_V1',
+                ownerUserId: 'user-1',
+                exportedAt: '2026-12-13T00:00:00.000Z',
+                records: [],
+                malformed: [],
+              },
+            }
+          : {}),
+      },
+    } as unknown as BackupData;
+  }
+
   async function prepareRestorePreview(
     backupData: BackupData,
     exportData: ExportData,
@@ -1709,3 +1862,37 @@ describe('LocalBackupUIService', () => {
     });
   });
 });
+
+function putRawOfflineCommandRecord(
+  indexedDb: IDBFactory,
+  record: Record<string, unknown>,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDb.open(OFFLINE_COMMAND_STORE_DB_NAME, 2);
+    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      for (const storeName of Object.values(OFFLINE_COMMAND_STORE_NAMES)) {
+        if (!request.result.objectStoreNames.contains(storeName)) {
+          request.result.createObjectStore(storeName, { keyPath: 'key' });
+        }
+      }
+    };
+    request.onsuccess = () => {
+      const rawDb = request.result;
+      const tx = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readwrite');
+      tx.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).put(record);
+      tx.oncomplete = () => { rawDb.close(); resolve(); };
+      tx.onerror = () => { rawDb.close(); reject(tx.error); };
+      tx.onabort = () => { rawDb.close(); reject(tx.error ?? new Error('raw command-store transaction aborted')); };
+    };
+  });
+}
+
+function deleteRawDatabase(indexedDb: IDBFactory, dbName: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDb.deleteDatabase(dbName);
+    request.onsuccess = () => resolve();
+    request.onerror = () => reject(request.error ?? new Error('raw test database delete failed'));
+    request.onblocked = () => reject(new Error('raw test database delete blocked'));
+  });
+}

@@ -8,8 +8,8 @@ import {
   buildRestorePlan,
   validateDataSafetyExportPackage,
   type DataSafetyAppSnapshot,
-  type DataSafetyCurrentLocalData,
   type DataSafetyDeadLetterItem,
+  type DataSafetyEntityRecord,
   type DataSafetyExportPackage,
   type DataSafetyLastWriteExplain,
   type DataSafetyLocalStateSnapshot,
@@ -18,6 +18,7 @@ import {
   type DataSafetyReplayEntry,
   type DataSafetyRestorePlan,
   type DataSafetyRetryQueueItem,
+  type DataSafetySyncCursorRecord,
 } from './data-safety-package';
 import {
   assertLegacyActionReviewOwnerEnvelope,
@@ -32,20 +33,26 @@ import {
   buildOfflineCommandDataSafetyPackage,
   extractOfflineCommandStoreExportForRestore,
   hasEmbeddedOfflineCommandStoreExport,
+  preflightOfflineCommandStoreFromPackage,
   restoreOfflineCommandStoreFromPackage,
 } from './sync/offline-command-data-safety-bridge';
 import {
   createOfflineCommandStore,
+  validateOfflineCommandStoreRestorePayload,
   type OfflineCommandStoreExport,
 } from './sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
+import {
+  assessPrimaryRawEvidenceForStrictExport,
+  PrimaryRawEvidenceRequiredError,
+  readPrimaryRawEvidence,
+  type PrimaryRawEvidence,
+} from './primary-raw-evidence';
 import {
   clearDataSafetyRestoreMarker,
   claimExpiredDataSafetyRestoreMarker,
   collectTombstoneRestoreValidationErrors,
   formatRestoreError,
-  getAllFromStore,
-  getFromStore,
   hasDataSafetyRestoreMarkerSentinelOwnership,
   isEntityRecord,
   isDataSafetyRestoreMarkerActive,
@@ -77,10 +84,10 @@ import {
 } from './data-safety-pending-snapshot.helpers';
 
 interface IndexedDbDataSafetySnapshotRows {
-  projects: UnknownRecord[];
-  tasks: UnknownRecord[];
-  connections: UnknownRecord[];
-  syncCursors: UnknownRecord[];
+  projects: DataSafetyEntityRecord[];
+  tasks: DataSafetyEntityRecord[];
+  connections: DataSafetyEntityRecord[];
+  syncCursors: DataSafetySyncCursorRecord[];
   meta: UnknownRecord | null;
 }
 
@@ -179,6 +186,15 @@ export async function exportDataSafetyPackageFromIndexedDb(
   db: IDBDatabase,
   options: IndexedDbDataSafetyExportOptions,
 ): Promise<DataSafetyExportPackage> {
+  const primaryStoreEvidence = await readPrimaryRawEvidence({ db });
+  const primaryAssessment = assessPrimaryRawEvidenceForStrictExport(
+    primaryStoreEvidence,
+    options.ownerUserId,
+  );
+  if (primaryAssessment.requiresRawEvidence) {
+    throw new PrimaryRawEvidenceRequiredError(primaryAssessment);
+  }
+  const rows = readStrictPrimaryRows(primaryStoreEvidence);
   // Synchronous owner fence before any async work, with full union validation (foreign/rebind rejects).
   const pendingWrites = collectExportPendingWrites(
     options.ownerUserId,
@@ -190,13 +206,6 @@ export async function exportDataSafetyPackageFromIndexedDb(
     pendingWrites,
     durableJournal,
   );
-  const [projects, tasks, connections, syncCursors, meta] = await Promise.all([
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.projects),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.tasks),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.connections),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.syncCursors),
-    getFromStore<UnknownRecord>(db, DB_CONFIG.stores.meta, 'meta'),
-  ]);
   const retryQueue = options.retryQueue ?? [];
   const localMutationRecovery = await exportLocalMutationRecoveryEvidence(options.ownerUserId);
   const focusConflictArchives = await readFocusConflictArchiveBackupRecord(options.ownerUserId);
@@ -216,7 +225,7 @@ export async function exportDataSafetyPackageFromIndexedDb(
     ?? captureLegacyActionReviewForOwner(options.ownerUserId);
 
   return buildDataSafetyExportPackageFromRows(
-    { projects, tasks, connections, syncCursors, meta },
+    rows,
     { retryQueue, actionQueue, deadLetters, focusConflictArchives, localMutationRecovery },
     { ...options, offlineSnapshots, legacyActionReview },
     offlineCommandStoreExport,
@@ -267,13 +276,11 @@ function buildDataSafetyExportPackageFromRows(
   options: IndexedDbDataSafetyExportOptions,
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
 ): DataSafetyExportPackage {
-  const syncCursors = rows.syncCursors.filter(isSyncCursorRecord);
-
   const localData = {
-    projects: rows.projects.filter(isEntityRecord),
-    tasks: rows.tasks.filter(isEntityRecord),
-    connections: rows.connections.filter(isEntityRecord),
-    syncCursors,
+    projects: rows.projects,
+    tasks: rows.tasks,
+    connections: rows.connections,
+    syncCursors: rows.syncCursors,
     meta: rows.meta,
   };
   const legacyRetryReviewDevice = options.legacyRetryReviewDevice ?? captureLegacyRetryReviewDeviceRecovery();
@@ -298,7 +305,7 @@ function buildDataSafetyExportPackageFromRows(
       lastSyncTime: readLastSyncTime(rows.meta),
       pendingCount: queues.retryQueue.length + queues.actionQueue.length,
     },
-    projectCursors: syncCursors.map(cursor => ({
+    projectCursors: rows.syncCursors.map(cursor => ({
       projectId: parseProjectIdFromCursorKey(cursor['key']),
       userId: options.ownerUserId,
       cursor: cursor['cursor'] ?? cursor,
@@ -341,6 +348,20 @@ function buildDataSafetyExportPackageFromRows(
   });
 }
 
+function readStrictPrimaryRows(evidence: PrimaryRawEvidence): IndexedDbDataSafetySnapshotRows {
+  const storeRows = <T>(storeName: string): T[] => (
+    evidence.stores.find(store => store.name === storeName)?.rows.map(row => row.value as T) ?? []
+  );
+  const metaRows = storeRows<UnknownRecord>(DB_CONFIG.stores.meta);
+  return {
+    projects: storeRows<DataSafetyEntityRecord>(DB_CONFIG.stores.projects),
+    tasks: storeRows<DataSafetyEntityRecord>(DB_CONFIG.stores.tasks),
+    connections: storeRows<DataSafetyEntityRecord>(DB_CONFIG.stores.connections),
+    syncCursors: storeRows<DataSafetySyncCursorRecord>(DB_CONFIG.stores.syncCursors),
+    meta: metaRows[0] ?? null,
+  };
+}
+
 function isPendingOfflineCommand(status: unknown): boolean {
   return status === 'pending'
     || status === 'sent'
@@ -356,6 +377,7 @@ export async function restoreDataSafetyPackageToIndexedDb(
   const validationFailure = validateRestorePackage(pkg);
   if (validationFailure) return validationFailure;
   try {
+    await preflightOfflineCommandStoreFromPackage(pkg);
     await preflightFocusArchiveActionQueue(pkg.ownerUserId, pkg.localState.focusConflictArchives, pkg.localState.actionQueue);
   } catch (error) {
     const errors = [formatRestoreError(error)];
@@ -384,14 +406,26 @@ async function executeDataSafetyRestore(
   db: IDBDatabase,
   pkg: DataSafetyExportPackage,
 ): Promise<IndexedDbDataSafetyRestoreResult> {
-  const current = await readCurrentLocalData(db);
+  let current: RestorableIndexedDbLocalData;
+  try {
+    current = await readRestorableCurrentLocalData(db);
+  } catch (error) {
+    const errors = [formatRestoreError(error)];
+    return { success: false, plan: emptyRestorePlan(errors), errors };
+  }
   const plan = buildRestorePlan(pkg, current);
   const localStatePreflightErrors = await collectLocalStatePreflightErrors(pkg);
   if (localStatePreflightErrors.length > 0) {
     return buildLocalStatePreflightFailure(plan, localStatePreflightErrors);
   }
 
-  const { rollbackSnapshot, localStateRollbackSnapshot } = await readRestoreRollbackSnapshots(db, pkg);
+  let snapshots: Awaited<ReturnType<typeof readRestoreRollbackSnapshots>>;
+  try {
+    snapshots = await readRestoreRollbackSnapshots(db, pkg);
+  } catch (error) {
+    return buildLocalStatePreflightFailure(plan, [formatRestoreError(error)]);
+  }
+  const { rollbackSnapshot, localStateRollbackSnapshot } = snapshots;
 
   let restoreMarker: DataSafetyRestoreMarker | null = null;
   let markerHeartbeat: DataSafetyRestoreMarkerHeartbeat | null = null;
@@ -471,6 +505,12 @@ async function readRestoreRollbackSnapshots(
       localMutationRecovery: pkg.localState.localMutationRecovery,
     },
   );
+  const commandStoreExport = localStateRollbackSnapshot.offlineCommandStoreExport;
+  if (commandStoreExport !== undefined) {
+    const payload = validateOfflineCommandStoreRestorePayload(commandStoreExport, pkg.ownerUserId);
+    await createOfflineCommandStore().preflightRestoreOwner(payload, pkg.ownerUserId);
+    localStateRollbackSnapshot.offlineCommandStoreExport = payload;
+  }
   return { rollbackSnapshot, localStateRollbackSnapshot };
 }
 
@@ -702,29 +742,45 @@ function emptyRestorePlan(errors: string[]): DataSafetyRestorePlan {
   };
 }
 
-async function readCurrentLocalData(db: IDBDatabase): Promise<DataSafetyCurrentLocalData> {
-  const [projects, tasks, connections, syncCursors] = await Promise.all([
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.projects),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.tasks),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.connections),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.syncCursors),
-  ]);
-
-  return {
-    projects: projects.filter(isEntityRecord),
-    tasks: tasks.filter(isEntityRecord),
-    connections: connections.filter(isEntityRecord),
-    syncCursors: syncCursors.filter(isSyncCursorRecord),
-  };
-}
-
 async function readRestorableCurrentLocalData(db: IDBDatabase): Promise<RestorableIndexedDbLocalData> {
-  const [current, meta] = await Promise.all([
-    readCurrentLocalData(db),
-    getFromStore<UnknownRecord>(db, DB_CONFIG.stores.meta, 'meta'),
-  ]);
-
-  return { ...current, meta };
+  const transaction = db.transaction([...DATA_SAFETY_STORE_NAMES], 'readonly');
+  const completion = waitForTransaction(transaction);
+  try {
+    const stores = DATA_SAFETY_STORE_NAMES.map(name => transaction.objectStore(name));
+    for (const store of stores) {
+      const expectedKey = store.name === DB_CONFIG.stores.meta || store.name === DB_CONFIG.stores.syncCursors
+        ? 'key' : 'id';
+      if (store.keyPath !== expectedKey || store.autoIncrement) {
+        throw new Error('current primary schema cannot safely restore: ' + store.name);
+      }
+    }
+    const [projects, tasks, connections, metaRows, syncCursors] = await Promise.all(
+      stores.map(store => new Promise<UnknownRecord[]>((resolve, reject) => {
+        const request = store.getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      })),
+    );
+    await completion;
+    for (const rows of [projects, tasks, connections]) {
+      if (rows.some(row => !isUnknownRecord(row) || !isEntityRecord(row))) {
+        throw new Error('current primary entity evidence cannot safely restore');
+      }
+    }
+    if (syncCursors.some(row => !isUnknownRecord(row) || !isSyncCursorRecord(row))) {
+      throw new Error('current primary cursor evidence cannot safely restore');
+    }
+    if (metaRows.length > 1 || metaRows.some(row => !isUnknownRecord(row) || row['key'] !== 'meta')) {
+      throw new Error('current primary metadata evidence cannot safely restore');
+    }
+    return { projects: projects.filter(isEntityRecord), tasks: tasks.filter(isEntityRecord),
+      connections: connections.filter(isEntityRecord), syncCursors: syncCursors.filter(isSyncCursorRecord),
+      meta: metaRows[0] ?? null };
+  } catch (error) {
+    try { transaction.abort(); } catch { /* Read-only transaction may already have completed. */ }
+    await completion.catch(() => undefined);
+    throw error;
+  }
 }
 
 async function restorePackageToDatabase(
@@ -742,27 +798,34 @@ async function restoreLocalDataToDatabase(
   localData: RestorableIndexedDbLocalData,
 ): Promise<void> {
   const tx = db.transaction([...DATA_SAFETY_STORE_NAMES], 'readwrite');
+  const completion = waitForTransaction(tx);
+  void completion.catch(() => undefined);
   const projectStore = tx.objectStore(DB_CONFIG.stores.projects);
   const taskStore = tx.objectStore(DB_CONFIG.stores.tasks);
   const connectionStore = tx.objectStore(DB_CONFIG.stores.connections);
   const metaStore = tx.objectStore(DB_CONFIG.stores.meta);
   const cursorStore = tx.objectStore(DB_CONFIG.stores.syncCursors);
 
-  projectStore.clear();
-  taskStore.clear();
-  connectionStore.clear();
-  metaStore.clear();
-  cursorStore.clear();
+  try {
+    projectStore.clear();
+    taskStore.clear();
+    connectionStore.clear();
+    metaStore.clear();
+    cursorStore.clear();
 
-  localData.projects.forEach(project => projectStore.put(project));
-  localData.tasks.forEach(task => taskStore.put(task));
-  localData.connections.forEach(connection => connectionStore.put(connection));
-  localData.syncCursors.forEach(cursor => cursorStore.put(cursor));
-  if (localData.meta && typeof localData.meta === 'object') {
-    metaStore.put({ ...(localData.meta as UnknownRecord), key: 'meta' });
+    localData.projects.forEach(project => projectStore.put(project));
+    localData.tasks.forEach(task => taskStore.put(task));
+    localData.connections.forEach(connection => connectionStore.put(connection));
+    localData.syncCursors.forEach(cursor => cursorStore.put(cursor));
+    if (localData.meta && typeof localData.meta === 'object') {
+      metaStore.put({ ...(localData.meta as UnknownRecord), key: 'meta' });
+    }
+    await completion;
+  } catch (error) {
+    try { tx.abort(); } catch { /* An asynchronous failure may already have aborted it. */ }
+    await completion.catch(() => undefined);
+    throw error;
   }
-
-  await waitForTransaction(tx);
 }
 
 function readLastSyncTime(meta: UnknownRecord | null): string | null {

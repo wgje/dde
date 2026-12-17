@@ -64,13 +64,28 @@ import { FOCUS_CONFIG } from '../config/focus.config';
 import { isValidBlackBoxId, isValidBlackBoxProjectId } from './black-box-sync-push-uuid-guard';
 import { offlineSnapshotWriteOrder } from './offline-snapshot-write-order.controller';
 import {
+  EvidenceDbBlockedError,
+  EvidenceDbOpenError,
+  EvidenceOwnerMismatchError,
+  EvidenceReadAbortError,
+  buildPartialRawEvidenceLocalState,
   buildRawEvidenceRead,
   buildRawLocalStorageOriginalEvidence,
   readStrictOwnerEvidence,
   type RawEvidenceCleanupEntry,
   type RawEvidenceCleanupMetadata,
   type RawEvidenceRead,
+  type RawEvidenceLocalState,
 } from './data-safety-export-evidence';
+import {
+  assessPrimaryRawEvidenceForStrictExport,
+  PrimaryRawEvidenceRequiredError,
+  readPrimaryRawEvidence,
+} from './primary-raw-evidence';
+import {
+  applyProjectionCoverageToAssessment,
+  assessPrimaryRawProjectionCoverage,
+} from './primary-raw-projection-coverage.helpers';
 
 /**
  * 允许被动态查询的备份表白名单
@@ -201,6 +216,7 @@ export class DisasterBackupService {
   private readonly dataSafetyAuditPersistence = new DataSafetyAuditPersistence();
   private readonly localStateReader = new DisasterBackupLocalStateReader({
     conflictStorage: this.conflictStorage,
+    captureAuthIdentityFence: () => this.auth.captureAuthIdentityFence(),
     externalSourceCache: this.externalSourceCache,
     attachmentUploadOutbox: this.attachmentUploadOutbox,
     attachmentCleanupOutbox: this.attachmentCleanupOutbox,
@@ -227,14 +243,17 @@ export class DisasterBackupService {
   ): Promise<BackupData> {
     const userId = this.resolveEffectiveUserId();
     const backupOwnerUserId = userId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
-    const visibleProjectIds = new Set(projects.map((project) => project.id));
+    // Freeze one input snapshot before the first await. The payload, local-state scope, and
+    // physical projection gate must all inspect the same authoritative caller snapshot.
+    const capturedProjects = structuredClone(projects);
+    const visibleProjectIds = new Set(capturedProjects.map((project) => project.id));
     const remoteReadState: RemoteBackupReadState = { deferred: false };
 
     await this.externalSourceLinks.ensureLoaded();
     if (this.resolveEffectiveUserId() !== userId) {
       throw new Error('Backup owner changed while external source links were loading');
     }
-    const payloadBase = this.buildProjectPayload(projects, userId);
+    const payloadBase = this.buildProjectPayload(capturedProjects, userId);
     const preferenceEvidence = await this.collectUserPreferences(
       userId,
       options,
@@ -247,6 +266,26 @@ export class DisasterBackupService {
     const userPreferences = preferenceEvidence.userPreferences;
     const blackBoxEntries = await this.collectBlackBoxEntries(backupOwnerUserId);
     const remoteState = await this.collectRemoteUserState(userId, remoteReadState);
+    const primaryStoreEvidence = await readPrimaryRawEvidence();
+    if (this.resolveEffectiveUserId() !== userId) {
+      throw new Error('Backup owner changed while primary store evidence was loading');
+    }
+    const primaryAssessment = assessPrimaryRawEvidenceForStrictExport(
+      primaryStoreEvidence,
+      backupOwnerUserId,
+    );
+    if (primaryAssessment.requiresRawEvidence) {
+      throw new PrimaryRawEvidenceRequiredError(primaryAssessment);
+    }
+    const projectionCoverage = assessPrimaryRawProjectionCoverage(
+      primaryStoreEvidence,
+      capturedProjects,
+    );
+    if (projectionCoverage.requiresRawEvidence) {
+      throw new PrimaryRawEvidenceRequiredError(
+        applyProjectionCoverageToAssessment(primaryAssessment, projectionCoverage),
+      );
+    }
     const localState = await this.localStateReader.readLocalState(
       backupOwnerUserId,
       visibleProjectIds,
@@ -358,13 +397,31 @@ export class DisasterBackupService {
           readWindow: cleanupSnapshot.readWindow,
         }
       : undefined;
-    const localState = await readStrictOwnerEvidence({
-      ownerUserId: expected.ownerUserId,
-      projectIds,
-      pendingWrites,
-      cleanupEntries,
-      cleanupMetadata,
-    });
+    const primaryStoreEvidence = await readPrimaryRawEvidence();
+    this.assertRawExportOwner(expected);
+    let localState: RawEvidenceLocalState;
+    try {
+      localState = await readStrictOwnerEvidence({
+        ownerUserId: expected.ownerUserId,
+        projectIds,
+        pendingWrites,
+        cleanupEntries,
+        cleanupMetadata,
+      });
+      localState = { ...localState, primaryStoreEvidence };
+    } catch (error) {
+      localState = buildPartialRawEvidenceLocalState({
+        ownerUserId: expected.ownerUserId,
+        capturedAt: new Date().toISOString(),
+        expectedProjectIds: projectIds,
+        pendingWrites,
+        cleanupEntries,
+        cleanupMetadata,
+        primaryStoreEvidence,
+        reasonCodes: ['owner-scoped-evidence-unverified', rawCompanionFailureCode(error)],
+      });
+    }
+    this.assertRawExportOwner(expected);
     const userPreferences = readDisasterBackupPreferenceRawEvidence(expected.ownerUserId);
     this.assertRawExportOwner(expected);
     return buildRawEvidenceRead(currentProjects, expected.ownerUserId, {
@@ -1009,4 +1066,12 @@ function sameValue(left: unknown, right: unknown): boolean {
   if (Array.isArray(left) && Array.isArray(right)) return left.length === right.length && left.every((item, i) => sameValue(item, right[i]));
   if (!isRecord(left) || !isRecord(right)) return false;
   const keys = Object.keys(left); return keys.length === Object.keys(right).length && keys.every(key => key in right && sameValue(left[key], right[key]));
+}
+
+function rawCompanionFailureCode(error: unknown): string {
+  if (error instanceof EvidenceDbBlockedError) return 'companion-database-blocked';
+  if (error instanceof EvidenceDbOpenError) return 'companion-database-open-failed';
+  if (error instanceof EvidenceReadAbortError) return 'companion-read-aborted';
+  if (error instanceof EvidenceOwnerMismatchError) return 'companion-owner-mismatch';
+  return 'companion-read-failed';
 }

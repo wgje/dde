@@ -1,5 +1,9 @@
 import { assertConflictRecordCapacity, ConflictEvidenceCapacityError } from './conflict-storage-capacity.helpers';
-import { mergeConflictStorageSources } from './conflict-storage-source-merge.helpers';
+import { createConflictRecordFullFingerprint } from './conflict-evidence-export';
+import {
+  createSettledConflictMirrorFingerprint,
+  mergeConflictStorageSources,
+} from './conflict-storage-source-merge.helpers';
 /**
  * ConflictStorageService - 冲突数据持久化服务
  *
@@ -101,12 +105,55 @@ export type ConflictEvidenceReadResult =
       | 'fallback-ambiguous';
   };
 
+/** Source-separated conflict evidence for read-only backup export. */
+export interface ConflictEvidenceSourceEntry {
+  projectId: string;
+  indexedDb: ConflictRecord | null;
+  fallback: ConflictRecord | null;
+}
+
+export type ConflictEvidenceListReadResult =
+  | { status: 'captured'; entries: ConflictEvidenceSourceEntry[] }
+  | { status: 'owner-changed' | 'fence-changed' | 'storage-failed' | 'fallback-ambiguous' };
+
 /** Scoped and legacy fallbacks both hold this owner's data and cannot share one slot. */
 class ConflictEvidenceFallbackAmbiguityError extends Error {
   constructor(readonly kind: 'scoped-owner-mismatch' | 'scoped-legacy-differ') {
     super(kind);
     this.name = 'ConflictEvidenceFallbackAmbiguityError';
   }
+}
+
+
+function isStoredConflictRecordForOwner(
+  record: StoredConflictRecord | null | undefined,
+  projectId: string,
+  ownerUserId: string,
+): record is StoredConflictRecord {
+  return !!record
+    && typeof record.projectId === 'string'
+    && record.ownerUserId === ownerUserId
+    && record.projectId === projectId
+    && record.scopedId === getScopedConflictId(projectId, ownerUserId);
+}
+
+type RawIndexedConflictRecordsReadResult =
+  | { status: 'captured'; records: Map<string, ConflictRecord> }
+  | { status: 'db-missing' | 'storage-failed' };
+
+function collectIndexedConflictRecordsForOwner(
+  candidates: unknown[],
+  ownerUserId: string,
+): Map<string, ConflictRecord> | null {
+  const records = new Map<string, ConflictRecord>();
+  for (const candidate of candidates) {
+    if (!candidate || typeof candidate !== 'object') return null;
+    const stored = candidate as StoredConflictRecord;
+    if (!isStoredConflictRecordForOwner(stored, stored.projectId, ownerUserId)
+      || records.has(stored.projectId)) return null;
+    records.set(stored.projectId, stored);
+  }
+  return records;
 }
 
 /** IDB 库存在性：只有列举成功且缺失才算 absent；失败为 unknown。 */
@@ -460,6 +507,33 @@ export class ConflictStorageService {
     return mergeConflictStorageSources(indexedRecord, fallbackRecord);
   }
 
+  private async promoteFallbackRecordsToIndexedDb(
+    db: IDBDatabase,
+    records: ConflictRecord[],
+    mergedRecords: Map<string, ConflictRecord>,
+  ): Promise<void> {
+    if (records.length === 0) return;
+    await Promise.all(records.map(async record => {
+      await this.promoteFallbackRecordToIndexedDb(db, record);
+      const ownerUserId = this.resolveLegacyConflictOwnerUserId(record);
+      const merged = await this.projectPromotedConflictRecord(
+        db, record.projectId, ownerUserId, record,
+      );
+      if (merged) mergedRecords.set(record.projectId, merged);
+    }));
+  }
+
+  private async projectPromotedConflictRecord(
+    db: IDBDatabase,
+    projectId: string,
+    ownerUserId: string,
+    promotedCandidate: ConflictRecord,
+  ): Promise<ConflictRecord | null> {
+    const current = await this.readStoredConflictRecord(db, projectId, ownerUserId);
+    const remainingFallback = this.readOwnerCheckedFallback(projectId, ownerUserId);
+    return this.mergeConflictStorageSources(current, remainingFallback ?? promotedCandidate);
+  }
+
   private readStoredConflictRecord(
     db: IDBDatabase,
     projectId: string,
@@ -491,6 +565,16 @@ export class ConflictStorageService {
     });
   }
 
+  private mergeStoredConflictCandidate(
+    current: StoredConflictRecord | null,
+    incoming: StoredConflictRecord,
+    ownerUserId: string,
+  ): StoredConflictRecord {
+    return toStoredConflictRecord(mergeConflictOperationEvidence(
+      mergeConflictRecords(current, incoming), current, incoming,
+    ), ownerUserId);
+  }
+
   private commitConflictRecord(
     db: IDBDatabase,
     scopedRecord: StoredConflictRecord,
@@ -507,9 +591,7 @@ export class ConflictStorageService {
       readRequest.onsuccess = () => {
         try {
           const current = readRequest.result as StoredConflictRecord | undefined;
-          const next = toStoredConflictRecord(mergeConflictOperationEvidence(
-            mergeConflictRecords(current, scopedRecord), current, scopedRecord,
-          ), ownerUserId);
+          const next = this.mergeStoredConflictCandidate(current ?? null, scopedRecord, ownerUserId);
           assertConflictRecordCapacity(next);
           const request = store.put(next);
           request.onsuccess = () => { requestCompleted = true; };
@@ -602,10 +684,10 @@ export class ConflictStorageService {
 
       if (mergedRecord && fallbackRecord) {
         await this.promoteFallbackRecordToIndexedDb(db, mergedRecord);
-        // Promotion may have raced with settlement. Project its durable result,
-        // not the pre-transaction snapshot that could still contain a handoff.
-        const current = await this.readStoredConflictRecord(db, projectId, this.getCurrentOwnerUserId());
-        mergedRecord = this.mergeConflictStorageSources(current, mergedRecord);
+        // Promotion may have raced with settlement or a late fallback write.
+        // Project durable IDB state plus the retained fallback mirror.
+        const ownerUserId = this.resolveLegacyConflictOwnerUserId(mergedRecord);
+        mergedRecord = await this.projectPromotedConflictRecord(db, projectId, ownerUserId, mergedRecord);
       }
 
       return mergedRecord?.acknowledged && !options.includeResolved ? null : mergedRecord;
@@ -629,14 +711,7 @@ export class ConflictStorageService {
     projectId: string,
     expected: { ownerUserId: string; authFence: string },
   ): Promise<ConflictEvidenceReadResult> {
-    const fenceCurrent = (): boolean => {
-      try {
-        return this.getCurrentOwnerUserId() === expected.ownerUserId
-          && this.authService.captureAuthIdentityFence() === expected.authFence;
-      } catch {
-        return false;
-      }
-    };
+    const fenceCurrent = (): boolean => this.isExpectedAuthFenceCurrent(expected);
     if (!fenceCurrent()) return { status: 'owner-changed' };
 
     let indexedDb: ConflictRecord | null = null;
@@ -663,6 +738,50 @@ export class ConflictStorageService {
     if (!fenceCurrent()) return { status: 'owner-changed' };
     if (!indexedDb && !fallback) return { status: 'not-found' };
     return { status: 'captured', indexedDb, fallback };
+  }
+
+  /** Owner-scoped, read-only enumeration for complete backup evidence. */
+  async readAllConflictEvidenceForExport(
+    expected: { ownerUserId: string; authFence: string },
+  ): Promise<ConflictEvidenceListReadResult> {
+    if (!this.isExpectedAuthFenceCurrent(expected)) return { status: 'owner-changed' };
+    const presence = await databasePresence(indexedDB, DB_NAME);
+    if (presence === 'unknown') return { status: 'storage-failed' };
+
+    let indexedDbRecords = new Map<string, ConflictRecord>();
+    if (presence === 'present') {
+      const read = await this.readRawIndexedConflictRecords(expected.ownerUserId);
+      if (read.status !== 'captured') return { status: 'storage-failed' };
+      indexedDbRecords = read.records;
+    }
+    if (!this.isExpectedAuthFenceCurrent(expected)) return { status: 'owner-changed' };
+
+    let fallbackRecords: Map<string, ConflictRecord>;
+    try {
+      fallbackRecords = this.readAllRawFallbackConflictRecords(expected.ownerUserId);
+    } catch (error) {
+      return error instanceof ConflictEvidenceFallbackAmbiguityError
+        ? { status: 'fallback-ambiguous' }
+        : { status: 'storage-failed' };
+    }
+    if (!this.isExpectedAuthFenceCurrent(expected)) return { status: 'owner-changed' };
+    return {
+      status: 'captured',
+      entries: this.buildConflictEvidenceEntries(indexedDbRecords, fallbackRecords),
+    };
+  }
+
+  private buildConflictEvidenceEntries(
+    indexedDbRecords: Map<string, ConflictRecord>,
+    fallbackRecords: Map<string, ConflictRecord>,
+  ): ConflictEvidenceSourceEntry[] {
+    return [...new Set([...indexedDbRecords.keys(), ...fallbackRecords.keys()])]
+      .sort()
+      .map(projectId => ({
+        projectId,
+        indexedDb: indexedDbRecords.get(projectId) ?? null,
+        fallback: fallbackRecords.get(projectId) ?? null,
+      }));
   }
 
   private readRawIndexedConflictRecord(
@@ -703,7 +822,62 @@ export class ConflictStorageService {
           getRequest.onerror = () => finish({ status: 'storage-failed' });
           getRequest.onsuccess = () => {
             const stored = (getRequest.result as StoredConflictRecord | null) ?? null;
+            if (stored && !isStoredConflictRecordForOwner(stored, projectId, ownerUserId)) {
+              finish({ status: 'storage-failed' });
+              return;
+            }
             finish({ status: 'captured', record: stored ?? null });
+          };
+        } catch {
+          finish({ status: 'storage-failed' });
+        }
+      };
+    });
+  }
+
+  private readRawIndexedConflictRecords(
+    ownerUserId: string,
+  ): Promise<RawIndexedConflictRecordsReadResult> {
+    return new Promise(resolve => {
+      let request: IDBOpenDBRequest;
+      try {
+        request = indexedDB.open(DB_NAME, DB_VERSION);
+      } catch {
+        resolve({ status: 'storage-failed' });
+        return;
+      }
+      request.onupgradeneeded = () => {
+        try { request.transaction?.abort(); } catch { /* nothing to abort */ }
+        resolve({ status: 'db-missing' });
+      };
+      request.onerror = () => resolve({ status: 'storage-failed' });
+      request.onblocked = () => resolve({ status: 'storage-failed' });
+      request.onsuccess = () => {
+        const opened = request.result;
+        let settled = false;
+        const finish = (
+          result: { status: 'captured'; records: Map<string, ConflictRecord> } | { status: 'storage-failed' },
+        ): void => {
+          if (settled) return;
+          settled = true;
+          try { opened.close(); } catch { /* close is best-effort for a readonly snapshot */ }
+          resolve(result);
+        };
+        try {
+          const transaction = opened.transaction([STORE_NAME], 'readonly');
+          const getRequest = transaction.objectStore(STORE_NAME)
+            .index('ownerUserId').getAll(ownerUserId);
+          transaction.onabort = () => finish({ status: 'storage-failed' });
+          transaction.onerror = () => finish({ status: 'storage-failed' });
+          getRequest.onerror = () => finish({ status: 'storage-failed' });
+          getRequest.onsuccess = () => {
+            const records = collectIndexedConflictRecordsForOwner(
+              (getRequest.result || []) as unknown[],
+              ownerUserId,
+            );
+            finish(records
+              ? { status: 'captured', records }
+              : { status: 'storage-failed' });
           };
         } catch {
           finish({ status: 'storage-failed' });
@@ -739,6 +913,40 @@ export class ConflictStorageService {
       throw new ConflictEvidenceFallbackAmbiguityError('scoped-legacy-differ');
     }
     return scoped ?? legacy;
+  }
+
+  private readAllRawFallbackConflictRecords(ownerUserId: string): Map<string, ConflictRecord> {
+    const storage = getConflictFallbackStorage();
+    const prefix = this.FALLBACK_KEY_PREFIX;
+    const scopedPrefix = ownerUserId === LEGACY_UNKNOWN_OWNER_USER_ID
+      ? null
+      : `${prefix}${ownerUserId}.`;
+    const records = new Map<string, ConflictRecord>();
+
+    for (const key of listConflictFallbackKeys(prefix)) {
+      const raw = storage.getItem(key);
+      if (raw === null) continue;
+      const parsed = JSON.parse(raw) as ConflictRecord;
+      const scoped = scopedPrefix !== null && key.startsWith(scopedPrefix);
+      const ownerMatches = resolveConflictOwnerUserId(parsed) === ownerUserId;
+      if (!ownerMatches) {
+        if (scoped) throw new ConflictEvidenceFallbackAmbiguityError('scoped-owner-mismatch');
+        continue;
+      }
+      const keyProjectId = scoped ? key.slice(scopedPrefix!.length) : key.slice(prefix.length);
+      if (parsed.projectId !== keyProjectId) {
+        throw new ConflictEvidenceFallbackAmbiguityError(
+          scoped ? 'scoped-owner-mismatch' : 'scoped-legacy-differ',
+        );
+      }
+      const existing = records.get(keyProjectId);
+      if (existing && createProjectConflictRecordFingerprint(existing)
+        !== createProjectConflictRecordFingerprint(parsed)) {
+        throw new ConflictEvidenceFallbackAmbiguityError('scoped-legacy-differ');
+      }
+      if (!existing) records.set(keyProjectId, parsed);
+    }
+    return records;
   }
 
   private parseFallbackConflict(raw: string, ownerUserId: string): ConflictRecord | null {
@@ -789,18 +997,7 @@ export class ConflictStorageService {
         }
       });
 
-      if (fallbackRecordsToPromote.length > 0) {
-        await Promise.all(
-          fallbackRecordsToPromote.map(async record => {
-            await this.promoteFallbackRecordToIndexedDb(db, record);
-            const current = await this.readStoredConflictRecord(
-              db, record.projectId, this.getCurrentOwnerUserId(),
-            );
-            const merged = this.mergeConflictStorageSources(current, record);
-            if (merged) mergedRecords.set(record.projectId, merged);
-          })
-        );
-      }
+      await this.promoteFallbackRecordsToIndexedDb(db, fallbackRecordsToPromote, mergedRecords);
 
       return Array.from(mergedRecords.values()).filter(record => options.includeResolved || !record.acknowledged);
     } catch (e) {
@@ -811,7 +1008,8 @@ export class ConflictStorageService {
   }
 
   /**
-   * 冲突解决后删除记录
+   * 解决/删除冲突：写入 durable acknowledged tombstone 与已处理镜像指纹，
+   * 保留 fallback 原文；任何校验、IDB 写入失败都 fail-closed，不物理删除 fallback。
    */
   async deleteConflict(
     projectId: string,
@@ -838,17 +1036,19 @@ export class ConflictStorageService {
     const expectedFingerprint = expectedRecord
       ? createProjectConflictRecordFingerprint(expectedRecord)
       : null;
-    try {
-      const db = await this.getDb();
-      const bypassVisibility = explicitOwnerUserId !== undefined
-        && explicitOwnerUserId !== this.getCurrentOwnerUserId();
 
+    let db: IDBDatabase;
+    try {
+      db = await this.getDb();
+    } catch (e) {
+      this.logger.error('删除冲突数据时无法打开 IndexedDB，保留全部证据', e);
+      return false;
+    }
+
+    try {
       return await new Promise<boolean>(resolve => {
         let settled = false;
         let outcome = false;
-        let clearFallback = false;
-        let resolvedOwnerUserId = fallbackOwnerUserId;
-        let fallbackFingerprintAtRead: string | null = null;
         const finish = (value: boolean): void => {
           if (settled) return;
           settled = true;
@@ -857,37 +1057,16 @@ export class ConflictStorageService {
         const transaction = db.transaction([STORE_NAME], 'readwrite');
         const store = transaction.objectStore(STORE_NAME);
         const scopedId = this.getScopedId(projectId, explicitOwnerUserId);
+        const bypassVisibility = explicitOwnerUserId !== undefined
+          && explicitOwnerUserId !== this.getCurrentOwnerUserId();
         const readFallback = (): ConflictRecord | null => this.fallbackLoadFromLocalStorage(
           projectId,
           fallbackOwnerUserId,
-          { bypassVisibility: bypassVisibility },
-        );
-        const fallbackMatchesExpected = (fallback: ConflictRecord | null): boolean => (
-          expectedFingerprint === null
-          || (!!fallback && createProjectConflictRecordFingerprint(fallback) === expectedFingerprint)
+          { bypassVisibility },
         );
 
         transaction.oncomplete = () => {
           if (!outcome) return finish(false);
-          if (clearFallback) {
-            const currentFallback = readFallback();
-            if (!fallbackMatchesExpected(currentFallback)
-              || (fallbackFingerprintAtRead !== null
-                && (!currentFallback
-                  || createProjectConflictRecordFingerprint(currentFallback) !== fallbackFingerprintAtRead))) {
-              return finish(false);
-            }
-            this.clearLocalStorageFallback(projectId, {
-              ownerUserId: resolvedOwnerUserId,
-              includeLegacyKey: resolvedOwnerUserId === LEGACY_UNKNOWN_OWNER_USER_ID,
-            });
-            if (this.fallbackLoadFromLocalStorage(projectId, fallbackOwnerUserId, {
-              bypassVisibility: bypassVisibility,
-            })) {
-              void this.refreshConflictCount();
-              return finish(false);
-            }
-          }
           void this.refreshConflictCount();
           finish(true);
         };
@@ -895,59 +1074,71 @@ export class ConflictStorageService {
         transaction.onabort = () => finish(false);
 
         const getRequest = store.get(scopedId);
-        getRequest.onsuccess = () => {
-          const record = getRequest.result as StoredConflictRecord | null;
-          const fallbackRecord = readFallback();
-          fallbackFingerprintAtRead = fallbackRecord
-            ? createProjectConflictRecordFingerprint(fallbackRecord)
-            : null;
-          if (!record) {
-            if (expectedFingerprint !== null) {
-              outcome = !fallbackRecord || fallbackMatchesExpected(fallbackRecord);
-              if (!outcome) return;
-              clearFallback = !!fallbackRecord;
-              resolvedOwnerUserId = fallbackOwnerUserId;
-              return;
-            }
-            outcome = !!fallbackRecord;
-            clearFallback = !!fallbackRecord;
-            resolvedOwnerUserId = fallbackOwnerUserId;
-            return;
-          }
-
-          resolvedOwnerUserId = explicitOwnerUserId ?? this.resolveLegacyConflictOwnerUserId(record);
-          const canDelete = bypassVisibility || this.isRecordVisible(record);
-
-          if (!canDelete) {
-            outcome = explicitOwnerUserId === undefined && !!fallbackRecord;
-            clearFallback = outcome;
-            return;
-          }
-
-          if (expectedFingerprint !== null) {
-            const durableRecord = this.mergeConflictStorageSources(record, fallbackRecord);
-            if (!durableRecord
-              || createProjectConflictRecordFingerprint(durableRecord) !== expectedFingerprint) {
-              outcome = false;
-              return;
-            }
-          }
-
-          const deleteRequest = store.delete(scopedId);
-          deleteRequest.onsuccess = () => {
-            outcome = true;
-            clearFallback = !!fallbackRecord;
-          };
-          deleteRequest.onerror = () => finish(false);
-        };
-
         getRequest.onerror = () => finish(false);
+        getRequest.onsuccess = () => {
+          try {
+            const record = getRequest.result as StoredConflictRecord | null;
+            const rawFallback = readFallback();
+            const ownerUserIdForTombstone = explicitOwnerUserId
+              ?? (record ? this.resolveLegacyConflictOwnerUserId(record) : fallbackOwnerUserId);
+            const fallbackRecord = rawFallback
+              && resolveConflictOwnerUserId(rawFallback) === ownerUserIdForTombstone
+              ? rawFallback
+              : null;
+            if (record && !bypassVisibility && !this.isRecordVisible(record)) return;
+            if (!record && !fallbackRecord) {
+              outcome = expectedFingerprint !== null && rawFallback === null;
+              return;
+            }
+
+            const durableRecord = this.mergeConflictStorageSources(record, fallbackRecord)
+              ?? record
+              ?? fallbackRecord;
+            if (!durableRecord) return;
+            if (expectedFingerprint !== null
+              && createProjectConflictRecordFingerprint(durableRecord) !== expectedFingerprint) {
+              return;
+            }
+
+            const tombstone = this.createSettledConflictTombstone({
+              durableRecord,
+              ownerUserId: ownerUserIdForTombstone,
+              sources: [record, fallbackRecord],
+            });
+            assertConflictRecordCapacity(tombstone);
+            const putRequest = store.put(tombstone);
+            putRequest.onsuccess = () => { outcome = true; };
+            putRequest.onerror = () => finish(false);
+          } catch (error) {
+            this.logger.error('写入冲突 settled tombstone 失败', error);
+            finish(false);
+          }
+        };
       });
     } catch (e) {
       this.logger.error('删除冲突数据时发生异常', e);
-      if (expectedRecord) return false;
-      return this.deleteFallbackConflict(projectId, ownerUserId ?? undefined);
+      return false;
     }
+  }
+
+  private createSettledConflictTombstone(options: {
+    durableRecord: ConflictRecord;
+    ownerUserId: string;
+    sources: Array<ConflictRecord | null>;
+  }): StoredConflictRecord {
+    const markers = new Set<string>();
+    for (const source of [options.durableRecord, ...options.sources]) {
+      if (!source) continue;
+      for (const marker of source.settledMirrorFingerprints ?? []) markers.add(marker);
+      markers.add(createSettledConflictMirrorFingerprint(source));
+    }
+    const { settledMirrorFingerprints: _previous, ...record } = options.durableRecord;
+    return toStoredConflictRecord({
+      ...record,
+      ownerUserId: options.ownerUserId,
+      acknowledged: true,
+      settledMirrorFingerprints: [...markers].sort(),
+    }, options.ownerUserId);
   }
 
   /**
@@ -1025,6 +1216,15 @@ export class ConflictStorageService {
     return this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
   }
 
+  private isExpectedAuthFenceCurrent(expected: { ownerUserId: string; authFence: string }): boolean {
+    try {
+      return this.getCurrentOwnerUserId() === expected.ownerUserId
+        && this.authService.captureAuthIdentityFence() === expected.authFence;
+    } catch {
+      return false;
+    }
+  }
+
   private runConflictWriter<T>(
     ownerUserId: string,
     write: () => Promise<T>,
@@ -1054,17 +1254,23 @@ export class ConflictStorageService {
     record: ConflictRecord,
   ): Promise<void> {
     const ownerUserId = this.resolveLegacyConflictOwnerUserId(record);
-    const scopedRecord = toStoredConflictRecord(record, ownerUserId);
 
     try {
-      // A fallback read is only a candidate preimage. Use the same atomic merge
-      // as saves, and clear the mirror only after transaction.oncomplete.
-      if (!await this.commitConflictRecord(db, scopedRecord, ownerUserId)) return;
+      // Re-read and merge the fallback preimage at the promotion boundary so a
+      // write between the caller's read and this task is promoted, not dropped.
+      const preimage = this.readFallbackPromotionPreimage(record.projectId, ownerUserId);
+      const candidate = preimage
+        ? this.mergeConflictStorageSources(record, preimage) ?? record
+        : record;
+      const scopedRecord = toStoredConflictRecord(candidate, ownerUserId);
 
-      this.clearLocalStorageFallback(record.projectId, {
-        ownerUserId,
-        includeLegacyKey: ownerUserId === LEGACY_UNKNOWN_OWNER_USER_ID,
-      });
+      const current = await this.readStoredConflictRecord(db, record.projectId, ownerUserId);
+      if (current && this.isPromotionMaterialized(current, scopedRecord, ownerUserId)) return;
+
+      // Use the same atomic merge as saves. Automatic reads deliberately retain the
+      // fallback mirror: without a shared cross-context lock, physical cleanup after
+      // this commit could delete a later fallback write. Explicit resolve/delete owns cleanup.
+      await this.commitConflictRecord(db, scopedRecord, ownerUserId);
     } catch (error) {
       this.logger.warn('迁移 fallback 冲突到 IndexedDB 失败', {
         projectId: record.projectId,
@@ -1072,6 +1278,40 @@ export class ConflictStorageService {
         error,
       });
     }
+  }
+
+  private isPromotionMaterialized(
+    current: StoredConflictRecord,
+    incoming: StoredConflictRecord,
+    ownerUserId: string,
+  ): boolean {
+    const protectedIncoming = this.mergeConflictStorageSources(current, incoming);
+    if (!protectedIncoming) return false;
+    const normalizedCurrent = this.mergeStoredConflictCandidate(current, current, ownerUserId);
+    const candidate = toStoredConflictRecord(protectedIncoming, ownerUserId);
+    const next = this.mergeStoredConflictCandidate(current, candidate, ownerUserId);
+    return createConflictRecordFullFingerprint(normalizedCurrent)
+      === createConflictRecordFullFingerprint(next);
+  }
+
+  private readOwnerCheckedFallback(projectId: string, ownerUserId: string): ConflictRecord | null {
+    const record = this.fallbackLoadFromLocalStorage(projectId, ownerUserId, { bypassVisibility: true });
+    return record && resolveConflictOwnerUserId(record) === ownerUserId ? record : null;
+  }
+
+  private readFallbackPromotionPreimage(
+    projectId: string,
+    ownerUserId: string,
+  ): ConflictRecord | null {
+    try {
+      const raw = getConflictFallbackStorage().getItem(this.getFallbackKey(projectId, ownerUserId));
+      if (raw === null) return null;
+      const parsed = JSON.parse(raw) as ConflictRecord;
+      return resolveConflictOwnerUserId(parsed) === ownerUserId ? parsed : null;
+    } catch (error) {
+      this.logger.debug('读取 fallback 迁移前像失败，保留原字节', { projectId, ownerUserId, error });
+    }
+    return null;
   }
 
   private fallbackSaveToLocalStorage(record: ConflictRecord): boolean {
@@ -1110,36 +1350,6 @@ export class ConflictStorageService {
       // eslint-disable-next-line no-restricted-syntax -- 返回 null 语义正确：回退加载失败表示无冲突记录
       return null;
     }
-  }
-
-  private clearLocalStorageFallback(
-    projectId: string,
-    options?: { includeLegacyKey?: boolean; ownerUserId?: string }
-  ): void {
-    try {
-      const storage = getConflictFallbackStorage();
-      storage.removeItem(this.getFallbackKey(projectId, options?.ownerUserId ?? this.getCurrentOwnerUserId()));
-      if (options?.includeLegacyKey) {
-        storage.removeItem(`${this.FALLBACK_KEY_PREFIX}${projectId}`);
-      }
-    } catch (e) {
-      this.logger.debug('清理 localStorage 失败，忽略', { projectId, error: e });
-    }
-  }
-  private deleteFallbackConflict(projectId: string, ownerUserId = this.getCurrentOwnerUserId()): boolean {
-    const existing = this.fallbackLoadFromLocalStorage(projectId, ownerUserId, {
-      bypassVisibility: ownerUserId !== this.getCurrentOwnerUserId(),
-    });
-    if (!existing) {
-      return false;
-    }
-
-    this.clearLocalStorageFallback(projectId, {
-      ownerUserId,
-      includeLegacyKey: ownerUserId === LEGACY_UNKNOWN_OWNER_USER_ID,
-    });
-    void this.refreshConflictCount();
-    return true;
   }
 
   private getFallbackKeysForOwner(ownerUserId: string): string[] {

@@ -2827,3 +2827,11 @@ Preparation is serialized per worktree. Valid receipts are reusable; an unavaila
 ## Reviewed diagnostic integration (2026-12-05)
 
 CURRENT validation can return bounded stage/reason/file/field diagnostics to the worker and log analyzer. Original receipt error codes and fail-closed behavior remain stable. Diagnostics never contain selector bytes or arbitrary payload fields. The registered schema-profile selector still owns digest and aggregate capacity: predecessor and metadata-v1 retain 512 MiB, current retains its registered 640 MiB contract. Old workspace changes proposing a global 768 MiB legacy cap were not applied. Generation byte-limit errors now name measured physical components without changing any accepted contract digest.
+
+## Current producer shapes (2026-12-17)
+
+The current extension accepts the exact method-node shape containing docstring, signature and typeParameters without implementation-only flags, and the route metadata shape containing framework, path and pathMatch. Class-method local interfaces reuse the complete registered function-local interface branch, including nested objects, arrays and scalar types. Both generation canonicalization and current validation use the registered current graph descriptor; the predecessor descriptor stays unchanged. Unknown keys still fail closed. The current graph, manifest, schema and capacity digests move together; the current schema digest is `f6e82528751c28383f66dc57d013796daeb2e2b111f0d791fec9d0c5173333de`.
+
+If worktree setup fails with `codegraph-overlay-graph-node-order-missing` for this shape, retain the failed report, apply the matching source/contracts and rerun canonical setup followed by exact-root doctor/context. Do not delete the native index, remove type parameters or weaken validation to make publication pass. A successful producer unit test is separate from an authenticated CURRENT and a usable connected-host overlay.
+
+The resumed setup passed these schema checks, then stopped with `native-source-stale` while an Android test file was being edited. Freeze native sources before rerunning setup and authenticating CURRENT; this later failure is not a schema-validation success receipt or a reason to weaken the native-source fence.

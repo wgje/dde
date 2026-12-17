@@ -10,6 +10,7 @@ class NanoflowWidgetRefreshWorkerContractTest {
   private val worker = readSource("NanoflowWidgetRefreshWorker.kt")
   private val receiver = readSource("NanoflowWidgetReceiver.kt")
   private val store = readSource("NanoflowWidgetStore.kt")
+  private val renderPublication = readSource("NanoflowWidgetRenderPublication.kt")
   private val repository = readSource("NanoflowWidgetRepository.kt")
   private val gateHandler = readSource("NanoflowWidgetGateActionHandler.kt")
   private val focusCoordinator = readSource("NanoflowWidgetFocusMutationCoordinator.kt")
@@ -23,10 +24,12 @@ class NanoflowWidgetRefreshWorkerContractTest {
     val commit = store.substringAfter("suspend fun commitAuthoritativeRefresh")
       .substringBefore("suspend fun persistSignatureIfCurrent")
     assertTrue(begin.contains("bindingMutex.withLock"))
+    assertTrue(commit.contains("NanoflowWidgetPublicationFence.withWidgetLock"))
     assertTrue(commit.contains("bindingMutex.withLock"))
     assertTrue(commit.contains("isCurrent"))
     assertTrue(commit.contains("bindingEpoch"))
     assertTrue(commit.contains("bindingGeneration"))
+    assertTrue(commit.contains("widgetAuthoritativePublicationEpochKey"))
   }
 
   @Test
@@ -113,7 +116,8 @@ class NanoflowWidgetRefreshWorkerContractTest {
       val declaration = repository.substringAfter("suspend fun $method")
       val block = blockAfter(repository, "suspend fun $method")
       assertTrue(declaration.take(300).contains("readOptimisticSummary"), method)
-      assertTrue(block.contains("commitOptimisticSummary"), method)
+      val commitMarker = if (method == "applyOptimisticBlackBoxAction") "commitOptimisticGateSummary" else "commitOptimisticSummary"
+      assertTrue(block.contains(commitMarker), method)
       assertTrue(declaration.take(200).contains("WidgetOptimisticResult"), method)
     }
     listOf("rollbackOptimisticBlackBoxAction", "rollbackOptimisticFocusPromotion").forEach { method ->
@@ -243,13 +247,26 @@ class NanoflowWidgetRefreshWorkerContractTest {
     assertFalse(receiver.contains("runBlocking"))
     assertFalse(receiver.contains("fun refreshAllWidgets"))
     val render = blockAfter(receiver, "suspend fun renderAndApplyWidget")
-    assertTrue(render.contains("commitIfCurrent"))
-    assertTrue(render.contains("commitPublication"))
-    assertTrue(render.contains("ticket.commitIfCurrent"))
-    assertTrue(render.contains("generationAccepted = commitIfCurrent"))
-    assertTrue(render.contains("afterApply()"))
-    assertTrue(render.contains("persistSignatureIfCurrent"))
+    val publication = blockAfter(
+      renderPublication,
+      "internal suspend fun NanoflowWidgetStore.commitRenderPublication",
+    )
+    assertTrue(render.contains("beginRenderPublication"))
+    assertTrue(render.contains("commitRenderPublication"))
+    assertTrue(render.contains("afterPublish = afterApply"))
+    assertFalse(render.contains("persistSignatureIfCurrent"))
     assertFalse(render.contains("store.persistLastAppliedLayoutSignature(appWidgetId, newSignature)"))
+    assertTrue(publication.contains("authoritativeTicket.commitIfCurrent"))
+    assertTrue(publication.contains("applied = commitIfCurrent { performPublish(safePartialUpdate) }"))
+    assertTrue(publication.contains("localTicketGuarded"))
+    assertTrue(publication.contains("withContext(NonCancellable)"))
+    assertTrue(publication.contains("afterPublishFailure?.let { throw it }"))
+    assertTrue(publication.contains("expectedLastSignature"))
+    assertTrue(publication.contains("safePartialUpdate"))
+    assertTrue(publication.contains("prefs.remove(lastAppliedLayoutSignatureKey(anchor.appWidgetId))"))
+    assertTrue(publication.contains("lastAppliedLayoutSignatureKey(anchor.appWidgetId)"))
+    assertTrue(publication.contains("widgetRenderPublicationEpochKey"))
+    assertTrue(publication.contains("widgetAuthoritativePublicationEpochKey"))
   }
 
   @Test

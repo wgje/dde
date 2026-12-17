@@ -57,6 +57,7 @@ interface WidgetSummaryRequest {
 interface FocusTaskSlotLike {
   taskId: string | null;
   sourceProjectId: string | null;
+  sourceKind?: 'project-task' | 'dock-created';
   inlineTitle: string | null;
   estimatedMinutes: number | null;
   waitMinutes?: number | null;
@@ -118,6 +119,8 @@ interface TaskRow {
   id: string;
   title: string | null;
   project_id: string;
+  status: string;
+  deleted_at: string | null;
   updated_at: string;
 }
 
@@ -420,6 +423,9 @@ function toSlotList(value: unknown): FocusTaskSlotLike[] {
     .map(item => ({
       taskId: typeof item.taskId === 'string' ? item.taskId : null,
       sourceProjectId: typeof item.sourceProjectId === 'string' ? item.sourceProjectId : null,
+      sourceKind: item.sourceKind === 'dock-created' || item.sourceKind === 'project-task'
+        ? item.sourceKind
+        : undefined,
       inlineTitle: typeof item.inlineTitle === 'string' && item.inlineTitle.trim().length > 0
         ? item.inlineTitle.trim()
         : null,
@@ -482,7 +488,10 @@ function mapDockEntryToFocusSlot(entry: DockEntryLike, forceMaster = false): Foc
   return {
     taskId: entry.taskId ?? null,
     sourceProjectId: entry.sourceProjectId ?? null,
-    inlineTitle: entry.sourceKind === 'dock-created' ? entry.title ?? null : entry.title ?? null,
+    sourceKind: entry.sourceKind === 'dock-created' || entry.sourceKind === 'project-task'
+      ? entry.sourceKind
+      : undefined,
+    inlineTitle: entry.title ?? null,
     estimatedMinutes: entry.expectedMinutes ?? null,
     waitMinutes: entry.waitMinutes ?? null,
     waitStartedAt: entry.waitStartedAt ?? null,
@@ -599,9 +608,13 @@ function reconcileSlotWithEntryAuthority(
   const mainOverride = entryAuthority.mainAmbiguous || entryAuthority.statusAmbiguous
     ? { isMaster: false, isMain: false }
     : {};
+  const entrySourceKind = entry?.sourceKind === 'dock-created' || entry?.sourceKind === 'project-task'
+    ? entry.sourceKind
+    : slot.sourceKind;
   const base = {
     ...slot, ...mainOverride, focusStatus: revivedStatus,
     focusAuthorityAmbiguous: entryAuthority.statusAmbiguous === true,
+    ...(entrySourceKind ? { sourceKind: entrySourceKind } : {}),
   };
   if (entryAuthority.waitMetadataAmbiguous) {
     // A status conflict makes every duplicate field non-authoritative; clear
@@ -881,6 +894,32 @@ function isRenderableFocusSlot(slot: FocusTaskSlotLike | null | undefined): slot
 
   return typeof slot.taskId === 'string' && slot.taskId.length > 0
     || typeof slot.inlineTitle === 'string' && slot.inlineTitle.trim().length > 0;
+}
+
+function isTaskSlotValidForSummary(
+  slot: Pick<FocusTaskSlotLike, 'taskId' | 'sourceKind' | 'sourceProjectId' | 'inlineTitle'>,
+  taskRowPresent: boolean,
+  taskRowExists = taskRowPresent,
+): boolean {
+  if (typeof slot.taskId !== 'string' || slot.taskId.length === 0) {
+    return false;
+  }
+  if (taskRowPresent) {
+    return true;
+  }
+  // A row that exists outside the active state (archived, completed, deleted,
+  // or project-inaccessible) is never an inline task, even for dock-created.
+  if (taskRowExists) {
+    return false;
+  }
+
+  // Only a real dock-created task may exist without any tasks row. A
+  // project-task snapshot is authoritative enough to know that a missing row
+  // belongs to a deleted, archived, completed, or inaccessible task.
+  return slot.sourceKind === 'dock-created'
+    && !slot.sourceProjectId
+    && typeof slot.inlineTitle === 'string'
+    && slot.inlineTitle.trim().length > 0;
 }
 
 function resolveWaitEndAt(slot: Pick<FocusTaskSlotLike, 'waitEndAt' | 'waitStartedAt' | 'waitMinutes'>): string | null {
@@ -1533,7 +1572,9 @@ Deno.serve(async (req: Request) => {
   // Wave 2：tasks 校验 / projects 校验 这 2 个查询依赖 wave1 解出的 taskIds/projectIds，
   // dockCount/dockWatermark 已在 wave1 RPC 内一次性算出，这里无需再查。
   const accessibleProjectIdSet = new Set(accessibleProjectIds);
-  const needsTaskLookup = taskIds.length > 0 && accessibleProjectIds.length > 0;
+  // Existence checks remain necessary even when no project is accessible:
+  // an existing inactive/foreign row must never masquerade as an inline task.
+  const needsTaskLookup = taskIds.length > 0;
   const needsProjectLookup = projectIds.length > 0 && accessibleProjectIds.length > 0;
   const [
     taskLookupResult,
@@ -1544,9 +1585,8 @@ Deno.serve(async (req: Request) => {
           taskIds,
           chunk => client
             .from('tasks')
-            .select<TaskRow[]>('id,title,project_id,updated_at')
-            .in('id', chunk)
-            .is('deleted_at', null),
+            .select<TaskRow[]>('id,title,project_id,status,deleted_at,updated_at')
+            .in('id', chunk),
         )
       : Promise.resolve({ data: [], error: null } as const),
     needsProjectLookup
@@ -1582,8 +1622,12 @@ Deno.serve(async (req: Request) => {
   }
 
   const taskMap = new Map<string, TaskRow>();
+  const knownTaskIds = new Set<string>();
   for (const row of (taskLookupResult.data ?? []) as TaskRow[]) {
+    if (typeof row.id !== 'string' || row.id.length === 0) continue;
+    knownTaskIds.add(row.id);
     if (!accessibleProjectIdSet.has(row.project_id)) continue;
+    if (row.status !== 'active' || row.deleted_at !== null) continue;
     taskMap.set(row.id, row);
   }
   const projectMap = new Map<string, ProjectRow>();
@@ -1593,11 +1637,10 @@ Deno.serve(async (req: Request) => {
 
   const toDockItem = (slot: FocusTaskSlotLike) => {
     const task = slot.taskId ? taskMap.get(slot.taskId) : null;
+    const taskRowExists = Boolean(slot.taskId && knownTaskIds.has(slot.taskId));
     const projectId = task?.project_id ?? slot.sourceProjectId ?? null;
     const project = projectId ? projectMap.get(projectId) ?? null : null;
-    // 2026-04-19 inline 任务兼容：见上方 focusValid 同款说明，允许 inlineTitle 回退
-    const hasInlineFallback = typeof slot.inlineTitle === 'string' && slot.inlineTitle.trim().length > 0;
-    const validTask = slot.taskId ? (Boolean(task) || hasInlineFallback) : true;
+    const validTask = isTaskSlotValidForSummary(slot, Boolean(task), taskRowExists);
     const validProject = projectId ? Boolean(project) : true;
     const valid = validTask && validProject;
 
@@ -1616,10 +1659,10 @@ Deno.serve(async (req: Request) => {
 
   const toCommandCenterItem = (slot: FocusTaskSlotLike, position: number) => {
     const task = slot.taskId ? taskMap.get(slot.taskId) : null;
+    const taskRowExists = Boolean(slot.taskId && knownTaskIds.has(slot.taskId));
     const projectId = task?.project_id ?? slot.sourceProjectId ?? null;
     const project = projectId ? projectMap.get(projectId) ?? null : null;
-    const hasInlineFallback = typeof slot.inlineTitle === 'string' && slot.inlineTitle.trim().length > 0;
-    const validTask = slot.taskId ? (Boolean(task) || hasInlineFallback) : true;
+    const validTask = isTaskSlotValidForSummary(slot, Boolean(task), taskRowExists);
     const validProject = projectId ? Boolean(project) : true;
     const waitEndAt = resolveWaitEndAt(slot);
 
@@ -1708,20 +1751,20 @@ Deno.serve(async (req: Request) => {
     updatedAt: null,
     valid: false,
   };
-  // 2026-04-19 inline 任务兼容：dock 里的 inline/dock-created 任务（sourceBlockType=text、
-  // sourceProjectId=null、有 inlineTitle）的 taskId 是客户端生成的 UUID，不会在 tasks 表里命中。
-  // 过去这种情况被当作 soft-delete 导致 focus.active=false，widget 错误降级到 gate/dock 视图。
-  // 这里允许 inlineTitle 作为 fallback 把它当作有效的 focus target。
+  // Only an explicitly dock-created inline task may exist without a tasks row.
+  // A real project-task (or legacy snapshot without sourceKind) remains renderable
+  // content, but any row that is archived/completed/deleted or project-inaccessible
+  // fails closed and cannot become an operable Focus target or deep link.
+  const focusTaskRowExists = Boolean(primarySlot?.taskId && knownTaskIds.has(primarySlot.taskId));
   const focusHasInlineFallback = hasRenderableFocusTarget
-    && typeof primarySlot?.inlineTitle === 'string'
-    && primarySlot.inlineTitle.trim().length > 0;
+    && isTaskSlotValidForSummary(primarySlot ?? {}, Boolean(focusTask), focusTaskRowExists);
   const focusTaskMissing = Boolean(primarySlot?.taskId) && !focusTask;
   const focusTaskIsInline = focusTaskMissing && focusHasInlineFallback;
+  const focusTaskValid = primarySlot
+    ? isTaskSlotValidForSummary(primarySlot, Boolean(focusTask), focusTaskRowExists)
+    : false;
   const focusValid = hasRenderableFocusTarget
-    ? (
-        (primarySlot.taskId ? (Boolean(focusTask) || focusTaskIsInline) : true)
-        && (focusProjectId ? Boolean(focusProject) : true)
-      )
+    ? (focusTaskValid && (focusProjectId ? Boolean(focusProject) : true))
     : false;
   const hasSoftDeleteTarget = dockItems.some(item => !item.valid)
     || (focusTaskMissing && !focusTaskIsInline)

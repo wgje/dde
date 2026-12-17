@@ -2,7 +2,9 @@ import { computed, Injectable, inject, signal } from '@angular/core';
 import { AuthService } from './auth.service';
 import { DisasterBackupService } from './disaster-backup.service';
 import { isBackupPreferenceEvidenceIncompleteError } from './disaster-backup-preference-evidence';
-import { buildRawEvidencePackage } from './data-safety-export-evidence';
+import { buildRawEvidencePackage, type RawEvidencePackage, type RawEvidenceRead } from './data-safety-export-evidence';
+import { isPrimaryRawEvidenceRequiredError } from './primary-raw-evidence';
+import { serializeRawExportEvidencePackage } from './raw-export-evidence-serialization.helpers';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
@@ -34,10 +36,21 @@ type FullRecoveryRawEvidenceState =
       kind: 'raw-export';
       ownerUserId: string;
       fence: string | null;
+      reason?: 'preference-evidence-incomplete' | 'primary-raw-evidence-required';
     };
 
 function buildDownloadFilename(prefix: string): string {
   return `${prefix}-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
+}
+
+function isRawExportEvidenceIncomplete(
+  raw: RawEvidenceRead,
+  reason: 'preference-evidence-incomplete' | 'primary-raw-evidence-required' | undefined,
+): boolean {
+  if (reason === 'preference-evidence-incomplete') return true;
+  if (raw.localState.partialEvidence !== undefined) return true;
+  const primary = raw.localState.primaryStoreEvidence;
+  return primary === undefined || !primary.coverage.complete;
 }
 
 /**
@@ -106,11 +119,16 @@ export class FullRecoveryDownloadService {
     } catch (error) {
       const ownerUserId = this.auth.currentUserId();
       const reason = isRetryQueueRawInspectError(error) ? retryQueueRawInspectReasonOf(error) : null;
+      const rawExportReason = isPrimaryRawEvidenceRequiredError(error)
+        ? 'primary-raw-evidence-required'
+        : isBackupPreferenceEvidenceIncompleteError(error)
+          ? 'preference-evidence-incomplete'
+          : null;
       this.rawEvidenceState.set(
         !ownerUserId
           ? null
-          : isBackupPreferenceEvidenceIncompleteError(error)
-            ? { kind: 'raw-export', ownerUserId, fence: capturedFence }
+          : rawExportReason
+            ? { kind: 'raw-export', ownerUserId, fence: capturedFence, reason: rawExportReason }
             : reason
               ? { kind: 'retry-queue', ownerUserId, fence: capturedFence, reason }
               : null,
@@ -147,7 +165,7 @@ export class FullRecoveryDownloadService {
 
       errorCategory = 'read';
       let evidence: unknown;
-      let incomplete = true;
+      let incomplete = false;
       if (rawState.kind === 'retry-queue') {
         const queueEvidence = await this.backup.readRetryQueueRawEvidenceForFailure(
           { ownerUserId, authFence: fence },
@@ -160,10 +178,11 @@ export class FullRecoveryDownloadService {
           () => this.projectState.getProjectsWithCurrentData(),
           { ownerUserId, authFence: fence },
         );
+        incomplete = isRawExportEvidenceIncomplete(raw, rawState.reason);
         evidence = buildRawEvidencePackage({
           exportedAt: new Date().toISOString(),
           ownerUserId,
-          reason: 'preference-evidence-incomplete',
+          reason: rawState.reason ?? 'preference-evidence-incomplete',
           source: raw.source,
           localState: raw.localState,
         });
@@ -174,7 +193,12 @@ export class FullRecoveryDownloadService {
       }
 
       errorCategory = 'download';
-      const blob = new Blob([JSON.stringify(evidence, null, 2)], { type: 'application/json' });
+      const serialized = rawState.kind === 'raw-export'
+        ? serializeRawExportEvidencePackage(evidence as RawEvidencePackage)
+        : null;
+      if (serialized?.partial) incomplete = true;
+      const serializedText = serialized?.text ?? JSON.stringify(evidence, null, 2);
+      const blob = new Blob([serializedText], { type: 'application/json' });
       const url = URL.createObjectURL(blob);
       this.dispatchDownload(url, 'nanoflow-retry-queue-raw-evidence');
       this.rawEvidenceState.set(null);

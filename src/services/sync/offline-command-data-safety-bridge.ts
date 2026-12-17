@@ -9,8 +9,10 @@ import {
   type DataSafetySyncSnapshot,
   type DataSafetyAppSnapshot,
 } from '../data-safety-package';
+import type { BackupData } from '../../../supabase/functions/_shared/backup-utils';
 import {
   createOfflineCommandStore,
+  validateOfflineCommandStoreRestorePayload,
   type OfflineCommandStore,
   type OfflineCommandRecord,
   OfflineCommandStoreExport,
@@ -80,26 +82,61 @@ export async function restoreOfflineCommandStoreFromPackage(
   pkg: DataSafetyExportPackage,
   store: OfflineCommandStore = createOfflineCommandStore(),
 ): Promise<boolean> {
+  const payload = await preflightOfflineCommandStoreFromPackage(pkg, store);
+  if (!payload) return false;
+  const fixedOwnerUserId = payload.ownerUserId;
+  await store.restoreOwner(payload, fixedOwnerUserId);
+  return true;
+}
+
+export async function preflightOfflineCommandStoreFromPackage(
+  pkg: DataSafetyExportPackage,
+  store: OfflineCommandStore = createOfflineCommandStore(),
+): Promise<OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | null> {
   const payload = extractOfflineCommandStoreExportForRestore(pkg);
   if (!payload) {
     if (hasEmbeddedOfflineCommandStoreExport(pkg)) {
       throw new Error('Embedded offline command store export is malformed or owner-mismatched');
     }
-    return false;
+    return null;
   }
-  await store.restoreOwner(payload);
-  return true;
+  const fixedOwnerUserId = payload.ownerUserId;
+  await store.preflightRestoreOwner(payload, fixedOwnerUserId);
+  return payload;
+}
+
+export function extractOfflineCommandStoreExportFromBackup(
+  backup: BackupData | null | undefined,
+  ownerUserId: string,
+): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | undefined {
+  const raw = backup?.localState?.dataSafety?.offlineCommandStore;
+  if (raw === undefined) return undefined;
+  return validateOfflineCommandStoreRestorePayload(
+    raw as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
+    ownerUserId,
+  );
+}
+
+export async function preflightOfflineCommandStoreFromBackup(
+  backup: BackupData | null | undefined,
+  ownerUserId: string,
+  store: OfflineCommandStore = createOfflineCommandStore(),
+): Promise<void> {
+  const payload = extractOfflineCommandStoreExportFromBackup(backup, ownerUserId);
+  if (!payload) return;
+  await store.preflightRestoreOwner(payload, payload.ownerUserId);
 }
 
 export function extractOfflineCommandStoreExportForRestore(
   pkg: DataSafetyExportPackage,
 ): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | null {
+  const expectedOwnerUserId = pkg?.ownerUserId;
   const localData = pkg?.localData;
   if (!isRecord(localData)) return null;
   const meta = isRecord(localData.meta) ? localData.meta : null;
   const value = meta?.[OFFLINE_COMMAND_STORE_META_KEY];
   if (!isRecord(value) || value.schemaVersion !== 1) return null;
-  if (value.ownerUserId !== pkg.ownerUserId) return null;
+  if (value.ownerUserId !== expectedOwnerUserId) return null;
   if (!Array.isArray(value.projections)
     || !Array.isArray(value.commands)
     || !Array.isArray(value.audits)
@@ -107,12 +144,17 @@ export function extractOfflineCommandStoreExportForRestore(
     || (value.conflictEvidence !== undefined && !Array.isArray(value.conflictEvidence))) {
     return null;
   }
-  return {
-    ...(value as unknown as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>),
-    ...(Array.isArray(value.conflictEvidence)
-      ? { conflictEvidence: value.conflictEvidence as OfflineConflictEvidenceRecord[] }
-      : {}),
-  };
+  let validated: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | null = null;
+  try {
+    validated = validateOfflineCommandStoreRestorePayload(
+      value as unknown as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
+      expectedOwnerUserId,
+    );
+  } catch {
+    // The extraction API uses null to let the bridge report a fixed owner-safe failure.
+    validated = null;
+  }
+  return validated;
 }
 
 function assertStoreOwner<TProjection>(

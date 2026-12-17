@@ -14,6 +14,8 @@ import { WidgetBootstrapStatusComponent } from '../../widget-bootstrap/widget-bo
 export type WidgetBootstrapPreviewState =
   | 'session-pending'
   | 'session-unavailable'
+  | 'no-session'
+  | 'login-handoff-result'
   | 'callback-pending'
   | 'callback-dismissed';
 
@@ -30,7 +32,7 @@ export type WidgetBootstrapPreviewState =
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section data-testid="widget-bootstrap-preview" class="preview-shell">
-      <p class="preview-note">虚拟状态 · 不读取会话、不写存储、不执行真实回跳</p>
+      <p class="preview-note">虚拟状态 · 不读取会话、不写存储、不执行真实登录或回跳</p>
       @if (result()) {
         <p data-testid="widget-bootstrap-preview-result" role="status" class="preview-result">{{ result() }}</p>
       }
@@ -39,7 +41,9 @@ export type WidgetBootstrapPreviewState =
       <app-widget-bootstrap-status
         [message]="statusMessage()"
         [role]="statusRole()"
-        [visible]="statusVisible()" />
+        [visible]="statusVisible()"
+        [actionLabel]="statusActionLabel()"
+        [actionHandler]="loginHandler" />
       <app-workspace-startup-hint-overlays [template]="surface" />
     </main>
   `,
@@ -63,6 +67,8 @@ export class DemoWidgetBootstrapPreviewComponent implements OnChanges {
   readonly statusVisible = signal(true);
   readonly result = signal('');
   readonly callbackCalls = signal(0);
+  readonly loginCalls = signal(0);
+  readonly loginHandler = () => this.finish('login');
 
   readonly surface = {
     state: {
@@ -94,12 +100,23 @@ export class DemoWidgetBootstrapPreviewComponent implements OnChanges {
     if (this.state === 'session-unavailable') {
       return '当前登录会话暂不可用；待同步操作未执行，请稍后重试。';
     }
+    if (this.state === 'no-session' || this.state === 'login-handoff-result') {
+      return '当前没有已登录的 NanoFlow 会话，请先在 NanoFlow 登录后再从小组件重试。';
+    }
     if (this.state === 'callback-pending' || this.state === 'callback-dismissed') return '';
     return '正在确认登录会话…';
   }
 
   statusRole(): 'status' | 'alert' {
-    return this.state === 'session-unavailable' ? 'alert' : 'status';
+    return ['session-unavailable', 'no-session', 'login-handoff-result'].includes(this.state)
+      ? 'alert'
+      : 'status';
+  }
+
+  statusActionLabel(): string {
+    return ['session-unavailable', 'no-session', 'login-handoff-result'].includes(this.state)
+      ? '打开 NanoFlow 登录'
+      : '';
   }
 
   private reset(): void {
@@ -107,14 +124,22 @@ export class DemoWidgetBootstrapPreviewComponent implements OnChanges {
     this.pending.set(this.state === 'callback-pending');
     this.statusVisible.set(!callbackState);
     this.result.set(
-      this.state === 'callback-dismissed'
-        ? '已暂时留在当前页面（预览不执行真实清理）。'
-        : '',
+      this.state === 'login-handoff-result'
+        ? '已触发打开 NanoFlow 登录（预览不执行真实导航）。'
+        : this.state === 'callback-dismissed'
+          ? '已暂时留在当前页面（预览不执行真实清理）。'
+          : '',
     );
     this.callbackCalls.set(0);
+    this.loginCalls.set(0);
   }
 
-  private finish(action: 'primary' | 'fallback' | 'dismiss'): void {
+  private finish(action: 'primary' | 'fallback' | 'dismiss' | 'login'): void {
+    if (action === 'login') {
+      this.loginCalls.update(value => value + 1);
+      this.result.set('已触发打开 NanoFlow 登录（预览不执行真实导航）。');
+      return;
+    }
     this.callbackCalls.update(value => value + 1);
     if (action === 'dismiss') {
       this.pending.set(false);

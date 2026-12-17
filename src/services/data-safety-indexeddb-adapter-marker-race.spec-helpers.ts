@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { restoreDataSafetyPackageToIndexedDb } from './data-safety-indexeddb-adapter';
 import { readDataSafetyRestoreMarker } from './data-safety-indexeddb-local-state';
 import { deleteDataSafetyRestoreMarkerJournalDatabaseForTests } from './data-safety-restore-marker-journal';
+import * as markerJournal from './data-safety-restore-marker-journal';
 import {
   buildDataSafetyExportPackage,
   type DataSafetyEntityRecord,
@@ -49,6 +50,24 @@ export function registerDataSafetyRestoreMarkerRaceSpecs(): void {
       vi.restoreAllMocks();
       await cleanupDataSafetyAdapterStorage(db, null, null);
       await deleteDataSafetyRestoreMarkerJournalDatabaseForTests();
+    });
+
+    it.each(['false', 'throw'])('cleans its committed marker when acquisition ownership check returns %s', async mode => {
+      const createJournal = markerJournal.createDataSafetyRestoreMarkerJournal;
+      vi.spyOn(markerJournal, 'createDataSafetyRestoreMarkerJournal').mockImplementation(options => {
+        const journal = createJournal(options);
+        return { ...journal, owns: async () => {
+          if (mode === 'throw') throw new Error('forced acquisition read failure');
+          return false;
+        } };
+      });
+      const transaction = vi.spyOn(db, 'transaction');
+      const result = await restoreDataSafetyPackageToIndexedDb(db, buildMinimalRestorePackage(project));
+      expect(result.success).toBe(false);
+      expect(transaction.mock.calls.some(([, mode]) => mode === 'readwrite')).toBe(false);
+      vi.restoreAllMocks();
+      expect(await readDataSafetyRestoreMarker('user-1')).toBeNull();
+      expect(localStorage.getItem(DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX + '.user-1')).toBeNull();
     });
 
     it('does not roll back when another run acquires the marker before mutation starts', async () => {

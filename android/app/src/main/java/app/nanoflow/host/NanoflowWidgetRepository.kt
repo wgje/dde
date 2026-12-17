@@ -796,7 +796,15 @@ class NanoflowWidgetRepository internal constructor(
         cached.blackBox.gatePreview.entryId == entryId
       val selectedEntryId = if (shouldAdvanceSelection) optimisticPatch.nextSelectedEntryId else previousSelectedEntryId
       val committed = WidgetBlackBoxOptimisticSnapshot(source, previousSelectedEntryId)
-      store.commitOptimisticSummary(appWidgetId, source, patched, committed) {
+      store.commitOptimisticGateSummary(
+        appWidgetId,
+        source,
+        patched,
+        committed,
+        event,
+        previousSelectedEntryId,
+        selectedEntryId,
+      ) {
         val key = gateSelectedEntryIdKey(appWidgetId)
         selectedEntryId?.let { this[key] = it } ?: remove(key)
       }.publishIfCommitted(source.ticket) {
@@ -816,14 +824,21 @@ class NanoflowWidgetRepository internal constructor(
   internal suspend fun rollbackOptimisticBlackBoxAction(
     appWidgetId: Int,
     snapshot: WidgetBlackBoxOptimisticSnapshot,
-  ): WidgetOptimisticResult<Unit> = store.commitOptimisticSummary(
-    appWidgetId,
-    snapshot.source,
-    snapshot.source.summary,
-    Unit,
-  ) {
-    val key = gateSelectedEntryIdKey(appWidgetId)
-    snapshot.selectedEntryId?.let { this[key] = it } ?: remove(key)
+    eventId: String? = null,
+  ): WidgetOptimisticResult<Unit> {
+    val result = store.commitOptimisticSummary(
+      appWidgetId,
+      snapshot.source,
+      snapshot.source.summary,
+      Unit,
+    ) {
+      val key = gateSelectedEntryIdKey(appWidgetId)
+      snapshot.selectedEntryId?.let { this[key] = it } ?: remove(key)
+    }
+    if (result is WidgetOptimisticResult.Committed && eventId != null) {
+      store.clearGateRollbackPreimage(appWidgetId, eventId)
+    }
+    return result
   }
 
   /**
@@ -967,8 +982,8 @@ class NanoflowWidgetRepository internal constructor(
     remove(pendingFocusMutationIssuedAtKey(appWidgetId))
   }
 
-  suspend fun promoteFocusSecondaryTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null): Boolean {
-    if (store.ownerRecoveryRequired(appWidgetId)) return false
+  internal suspend fun promoteFocusSecondaryTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null): NanoflowWidgetFocusReplayDisposition {
+    if (store.ownerRecoveryRequired(appWidgetId)) return NanoflowWidgetFocusReplayDisposition.REJECTED
     val cached = store.readSummary(appWidgetId)
     val target = cached?.let { summary ->
       resolveVisibleCommandCenterTasks(summary).firstOrNull { visibleTask -> visibleTask.taskId == taskId }
@@ -982,7 +997,7 @@ class NanoflowWidgetRepository internal constructor(
           "reason" to "task-not-promotable",
         ),
       )
-      return false
+      return NanoflowWidgetFocusReplayDisposition.REJECTED
     }
 
     val binding = store.readBinding()
@@ -995,7 +1010,7 @@ class NanoflowWidgetRepository internal constructor(
           "taskId" to NanoflowWidgetTelemetry.redactId(taskId),
         ),
       )
-      return false
+      return NanoflowWidgetFocusReplayDisposition.REJECTED
     }
 
     val requestBody = json.encodeToString(
@@ -1014,6 +1029,7 @@ class NanoflowWidgetRepository internal constructor(
         body = requestBody,
       )
     }.getOrElse { error ->
+      if (error is CancellationException) throw error
       NanoflowWidgetTelemetry.warn(
         "widget_focus_promote_failure",
         mapOf(
@@ -1023,33 +1039,25 @@ class NanoflowWidgetRepository internal constructor(
         ),
         error,
       )
-      return false
+      return NanoflowWidgetFocusReplayDisposition.RETRY
     }
 
-    if (response.statusCode !in 200..299) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_focus_promote_failure",
-        mapOf(
-          "appWidgetId" to appWidgetId,
-          "taskId" to NanoflowWidgetTelemetry.redactId(taskId),
-          "reason" to "remote-rejected",
-          "statusCode" to response.statusCode,
-        ),
-      )
-      return false
-    }
-
-    NanoflowWidgetTelemetry.info(
-      "widget_focus_promote_success",
-      mapOf(
-        "appWidgetId" to appWidgetId,
-        "taskId" to NanoflowWidgetTelemetry.redactId(taskId),
-      ),
+    val delivery = classifyWidgetFocusActionReceipt(
+      statusCode = response.statusCode,
+      body = response.body,
+      expectedAction = "promote-secondary",
+      expectedTaskId = taskId,
+      expectedOperationId = operationId,
     )
-    return true
+    if (delivery != NanoflowWidgetFocusReplayDisposition.CONFIRMED) {
+      logWidgetFocusActionDelivery("widget_focus_promote", appWidgetId, taskId, null, response.statusCode, delivery)
+      return delivery
+    }
+    logWidgetFocusActionDelivery("widget_focus_promote", appWidgetId, taskId, null, response.statusCode, delivery)
+    return delivery
   }
 
-  suspend fun completeFrontFocusTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null): Boolean {
+  internal suspend fun completeFrontFocusTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null): NanoflowWidgetFocusReplayDisposition {
     return invokeFocusAction(
       appWidgetId = appWidgetId,
       action = "complete-front",
@@ -1061,7 +1069,7 @@ class NanoflowWidgetRepository internal constructor(
     )
   }
 
-  suspend fun suspendFrontFocusTask(appWidgetId: Int, taskId: String, waitMinutes: Int, operationId: String? = null, originBindingGeneration: Int? = null): Boolean {
+  internal suspend fun suspendFrontFocusTask(appWidgetId: Int, taskId: String, waitMinutes: Int, operationId: String? = null, originBindingGeneration: Int? = null): NanoflowWidgetFocusReplayDisposition {
     return invokeFocusAction(
       appWidgetId = appWidgetId,
       action = "wait-front",
@@ -1081,8 +1089,8 @@ class NanoflowWidgetRepository internal constructor(
     telemetryName: String,
     operationId: String? = null,
     originBindingGeneration: Int? = null,
-  ): Boolean {
-    if (store.ownerRecoveryRequired(appWidgetId)) return false
+  ): NanoflowWidgetFocusReplayDisposition {
+    if (store.ownerRecoveryRequired(appWidgetId)) return NanoflowWidgetFocusReplayDisposition.REJECTED
     val binding = store.readBinding()
     if (binding == null) {
       NanoflowWidgetTelemetry.warn(
@@ -1093,7 +1101,7 @@ class NanoflowWidgetRepository internal constructor(
           "taskId" to NanoflowWidgetTelemetry.redactId(taskId),
         ),
       )
-      return false
+      return NanoflowWidgetFocusReplayDisposition.REJECTED
     }
 
     val requestBody = json.encodeToString(
@@ -1113,6 +1121,7 @@ class NanoflowWidgetRepository internal constructor(
         body = requestBody,
       )
     }.getOrElse { error ->
+      if (error is CancellationException) throw error
       NanoflowWidgetTelemetry.warn(
         "${telemetryName}_failure",
         mapOf(
@@ -1122,31 +1131,23 @@ class NanoflowWidgetRepository internal constructor(
         ),
         error,
       )
-      return false
+      return NanoflowWidgetFocusReplayDisposition.RETRY
     }
 
-    if (response.statusCode !in 200..299) {
-      NanoflowWidgetTelemetry.warn(
-        "${telemetryName}_failure",
-        mapOf(
-          "appWidgetId" to appWidgetId,
-          "taskId" to NanoflowWidgetTelemetry.redactId(taskId),
-          "reason" to "remote-rejected",
-          "statusCode" to response.statusCode,
-        ),
-      )
-      return false
-    }
-
-    NanoflowWidgetTelemetry.info(
-      "${telemetryName}_success",
-      mapOf(
-        "appWidgetId" to appWidgetId,
-        "taskId" to NanoflowWidgetTelemetry.redactId(taskId),
-        "waitMinutes" to waitMinutes,
-      ),
+    val delivery = classifyWidgetFocusActionReceipt(
+      statusCode = response.statusCode,
+      body = response.body,
+      expectedAction = action,
+      expectedTaskId = taskId,
+      expectedOperationId = operationId,
+      expectedWaitMinutes = if (action == "wait-front") waitMinutes else null,
     )
-    return true
+    if (delivery != NanoflowWidgetFocusReplayDisposition.CONFIRMED) {
+      logWidgetFocusActionDelivery(telemetryName, appWidgetId, taskId, waitMinutes, response.statusCode, delivery)
+      return delivery
+    }
+    logWidgetFocusActionDelivery(telemetryName, appWidgetId, taskId, waitMinutes, response.statusCode, delivery)
+    return delivery
   }
 
   internal suspend fun markBlackBoxEntry(
@@ -2366,6 +2367,10 @@ class NanoflowWidgetRepository internal constructor(
   private fun buildStatusLine(summary: WidgetSummaryResponse): String {
     if (summary.degradedReasons.contains("soft-delete-target")) {
       return context.getString(R.string.nanoflow_widget_target_changed)
+    }
+
+    if (summary.code == WIDGET_GATE_REPLAY_REVIEW_CODE) {
+      return context.getString(R.string.nanoflow_widget_gate_replay_review)
     }
 
     if (summary.code == "WIDGET_REFRESH_DISABLED") {

@@ -1,6 +1,10 @@
 import { Injectable, inject } from '@angular/core';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
-import { createOfflineCommandStore, type OfflineCommandStoreExport } from './sync/offline-command-store';
+import {
+  createOfflineCommandStore,
+  validateOfflineCommandStoreRestorePayload,
+  type OfflineCommandStoreExport,
+} from './sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import {
   DB_CONFIG,
@@ -105,6 +109,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
   private readonly offlineCommandStore = createOfflineCommandStore();
 
   async preview(backup: BackupData, ownerUserId: string): Promise<DataSafetyMetadataRestorePlan> {
+    backup = structuredClone(backup);
     return withBackupMetadataRestoreLock(() => this.previewUnlocked(backup, ownerUserId));
   }
 
@@ -121,18 +126,23 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     backup: BackupData,
     ownerUserId: string,
   ): Promise<DataSafetyMetadataRestoreCounts> {
-    return withBackupMetadataRestoreLock(() => restoreDataSafetyMetadataFromBackup(
-      backup,
-      ownerUserId,
-      {
-        readCurrent: (userId, visibleProjectIds, _checkpoint, options) => (
-          this.readCurrentUnlocked(userId, visibleProjectIds, NOOP_RESTORE_CHECKPOINT, options?.captureOfflineCommandStore ?? false)
-        ),
-        replaceAtomically: (userId, target, rollbackState) => (
-          this.replaceAtomicallyUnlocked(userId, target, rollbackState)
-        ),
-      },
-    ));
+    // Capture before entering the lock: both lock acquisition and preflight yield.
+    backup = structuredClone(backup);
+    return withBackupMetadataRestoreLock(async () => {
+      await this.preflightBackupOfflineCommandStore(backup, ownerUserId);
+      return restoreDataSafetyMetadataFromBackup(
+        backup,
+        ownerUserId,
+        {
+          readCurrent: (userId, visibleProjectIds, _checkpoint, options) => (
+            this.readCurrentUnlocked(userId, visibleProjectIds, NOOP_RESTORE_CHECKPOINT, options?.captureOfflineCommandStore ?? false)
+          ),
+          replaceAtomically: (userId, target, rollbackState) => (
+            this.replaceAtomicallyUnlocked(userId, target, rollbackState)
+          ),
+        },
+      );
+    });
   }
 
   async readCurrent(
@@ -141,8 +151,10 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     checkpoint: BackupMetadataRestoreCheckpoint = NOOP_RESTORE_CHECKPOINT,
     options: { captureOfflineCommandStore?: boolean } = {},
   ): Promise<DataSafetyMetadataRestoreState> {
+    const projectIds = new Set(visibleProjectIds);
+    const captureOfflineCommandStore = options.captureOfflineCommandStore === true;
     return withBackupMetadataRestoreLock(() => (
-      this.readCurrentUnlocked(ownerUserId, visibleProjectIds, checkpoint, options.captureOfflineCommandStore ?? false)
+      this.readCurrentUnlocked(ownerUserId, projectIds, checkpoint, captureOfflineCommandStore)
     ));
   }
 
@@ -183,6 +195,8 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     rollbackState: DataSafetyMetadataRestoreState,
     checkpoint: BackupMetadataRestoreCheckpoint = NOOP_RESTORE_CHECKPOINT,
   ): Promise<void> {
+    target = structuredClone(target);
+    rollbackState = structuredClone(rollbackState);
     return withBackupMetadataRestoreLock(() => (
       this.replaceAtomicallyUnlocked(ownerUserId, target, rollbackState, checkpoint)
     ));
@@ -194,6 +208,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     rollbackState: DataSafetyMetadataRestoreState,
     checkpoint: BackupMetadataRestoreCheckpoint = NOOP_RESTORE_CHECKPOINT,
   ): Promise<void> {
+    await this.preflightOfflineCommandStoreExport(target.offlineCommandStoreExport, ownerUserId);
     await checkpoint();
     await this.recoverInterruptedRestore(ownerUserId);
     await checkpoint();
@@ -246,7 +261,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     } = context;
     await checkpoint();
     if (target.offlineCommandStoreExport) {
-      await this.offlineCommandStore.restoreOwner(target.offlineCommandStoreExport);
+      await this.offlineCommandStore.restoreOwner(target.offlineCommandStoreExport, ownerUserId);
     }
     await checkpoint();
     writeScopedTaskTombstones(target.taskTombstones, touchedProjectIds);
@@ -281,6 +296,10 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     captureOfflineCommandStore = false,
   ): Promise<BackupMetadataRestoreMarker> {
     const cursorRecords = await readScopedCursorRows(db, ownerUserId, touchedProjectIds);
+    const offlineCommandStoreExport = captureOfflineCommandStore
+      ? await this.offlineCommandStore.exportOwner<OfflineSyncCommandEnvelope, unknown>(ownerUserId)
+      : undefined;
+    await this.preflightOfflineCommandStoreExport(offlineCommandStoreExport, ownerUserId);
     return {
       schemaVersion: RESTORE_MARKER_SCHEMA_VERSION,
       ...createDataSafetyRestoreMarkerLease(ownerUserId),
@@ -290,10 +309,30 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
       taskTombstonesRaw: readStorageValue(TASK_TOMBSTONES_STORAGE_KEY),
       connectionTombstonesRaw: readStorageValue(CONNECTION_TOMBSTONES_STORAGE_KEY),
       auditRaw: readStorageValue(getAuditStorageKey(ownerUserId)),
-      ...(captureOfflineCommandStore ? {
-        offlineCommandStoreExport: await this.offlineCommandStore.exportOwner<OfflineSyncCommandEnvelope, unknown>(ownerUserId),
-      } : {}),
+      ...(offlineCommandStoreExport === undefined ? {} : { offlineCommandStoreExport }),
     };
+  }
+
+  private async preflightBackupOfflineCommandStore(
+    backup: BackupData,
+    ownerUserId: string,
+  ): Promise<void> {
+    const raw = backup.localState?.dataSafety?.offlineCommandStore;
+    if (raw === undefined) return;
+    const payload = validateOfflineCommandStoreRestorePayload(
+      raw as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
+      ownerUserId,
+    );
+    await this.offlineCommandStore.preflightRestoreOwner(payload, ownerUserId);
+  }
+
+  private async preflightOfflineCommandStoreExport(
+    payload: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | undefined,
+    ownerUserId: string,
+  ): Promise<void> {
+    if (payload === undefined) return;
+    const validated = validateOfflineCommandStoreRestorePayload(payload, ownerUserId);
+    await this.offlineCommandStore.preflightRestoreOwner(validated, ownerUserId);
   }
 
   private async recoverInterruptedRestore(ownerUserId: string): Promise<void> {
@@ -347,7 +386,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     if (!ensureRestoreMarkerOwnership(errors, marker)) return errors;
     await attemptRollback(errors, 'offline command store', async () => {
       if (marker.offlineCommandStoreExport) {
-        await this.offlineCommandStore.restoreOwner(marker.offlineCommandStoreExport);
+        await this.offlineCommandStore.restoreOwner(marker.offlineCommandStoreExport, marker.ownerUserId);
       }
     });
     if (!ensureRestoreMarkerOwnership(errors, marker)) return errors;

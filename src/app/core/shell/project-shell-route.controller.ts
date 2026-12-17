@@ -122,7 +122,7 @@ export class ProjectShellRouteController {
 
   handleTaskDeepLink(
     taskId: string,
-    options?: { degradeToWorkspaceOnMissing?: boolean; deferCenter?: boolean }
+    options?: { degradeToWorkspaceOnMissing?: boolean; deferCenter?: boolean; projectId?: string }
   ): ProjectShellTaskDeepLinkRouteResult {
     return this.taskDeepLink.handleTaskDeepLink(taskId, options);
   }
@@ -170,6 +170,7 @@ export class ProjectShellRouteController {
     return this.handleTaskDeepLink(routeState.taskId, {
       degradeToWorkspaceOnMissing: routeState.startupEntryIntent !== null,
       deferCenter: true,
+      projectId: routeState.projectId,
     });
   }
 

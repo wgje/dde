@@ -66,6 +66,7 @@ import {
 import {
   createDataSafetyRestoreMarkerLease,
   getDataSafetyRestoreMarkerStorageKey,
+  hasSameDataSafetyRestoreMarkerIdentity,
   isDataSafetyRestoreMarkerActive,
 } from './data-safety-indexeddb-restore-marker-lease';
 import {
@@ -380,7 +381,7 @@ export async function restoreLocalStateSnapshot(
   if (snapshot.offlineCommandStoreExport) {
     await attemptLocalStateRollback(errors, 'offline command store', async () => {
       if (!canContinue()) throw new Error('restore ownership lost before offline command store rollback');
-      await createOfflineCommandStore().restoreOwner(snapshot.offlineCommandStoreExport!);
+      await createOfflineCommandStore().restoreOwner(snapshot.offlineCommandStoreExport!, ownerUserId);
       if (!canContinue()) throw new Error('restore ownership lost after offline command store rollback');
     });
   }
@@ -608,6 +609,84 @@ async function restoreExtendedLocalStateSnapshot(
 
 // ==================== restore marker ====================
 
+type RestoreMarkerAcquisitionStage = 'create' | 'verify';
+
+function describeRestoreMarkerAcquisitionReason(
+  error: unknown,
+  stage: RestoreMarkerAcquisitionStage,
+): string {
+  if (stage === 'verify') return 'ownership verification failed';
+  if (error instanceof Error) {
+    switch (error.message) {
+      case 'data-safety restore marker already exists for this owner':
+        return 'another run already owns the marker';
+      case 'restore marker sentinel write failed and the committed marker could not be removed':
+        return 'marker sentinel write and removal failed';
+      case 'restore marker journal open timeout':
+        return 'marker journal open timed out';
+      case 'restore marker journal read failed':
+        return 'marker journal read failed';
+      case 'restore marker journal write failed':
+        return 'marker journal write failed';
+      case 'restore marker compatibility sentinel conflicts with the durable marker':
+        return 'marker compatibility check failed';
+      default:
+        break;
+    }
+  }
+  return 'marker storage operation failed';
+}
+
+async function classifyRemainingRestoreMarker(
+  journal: DataSafetyRestoreMarkerJournal<DataSafetyRestoreMarker>,
+  marker: DataSafetyRestoreMarker,
+): Promise<'current-run' | 'another-run' | 'absent' | 'unknown'> {
+  try {
+    const currentMarker = await journal.read();
+    if (!currentMarker) return 'absent';
+    // The owner scope is shared by concurrent runs; only the unique marker
+    // identity may classify the remaining record as belonging to this run.
+    return hasSameDataSafetyRestoreMarkerIdentity(currentMarker, marker)
+      ? 'current-run'
+      : 'another-run';
+  } catch {
+    return 'unknown';
+  }
+}
+
+async function throwRestoreMarkerAcquisitionFailure(
+  journal: DataSafetyRestoreMarkerJournal<DataSafetyRestoreMarker>,
+  marker: DataSafetyRestoreMarker,
+  error: unknown,
+  stage: RestoreMarkerAcquisitionStage,
+): Promise<never> {
+  const acquisitionReason = describeRestoreMarkerAcquisitionReason(error, stage);
+  let cleanupFailed = false;
+  let cleared = false;
+  try {
+    cleared = await journal.clear(marker);
+  } catch {
+    cleanupFailed = true;
+  }
+  if (cleared) {
+    throw new Error(
+      `restore marker acquisition failed (${acquisitionReason}); this run marker was cleared`,
+    );
+  }
+  const remaining = await classifyRemainingRestoreMarker(journal, marker);
+  const cleanupReason = cleanupFailed ? '; cleanup failed' : '';
+  const outcome = remaining === 'current-run'
+    ? 'current run marker retained for recovery'
+    : remaining === 'another-run'
+      ? 'another run marker preserved unchanged'
+      : remaining === 'unknown'
+        ? 'marker state UNKNOWN (state read-back failed)'
+        : 'no restore marker was found';
+  throw new Error(
+    `restore marker acquisition failed (${acquisitionReason}${cleanupReason}); ${outcome}`,
+  );
+}
+
 export async function writeDataSafetyRestoreMarker(
   ownerUserId: string,
   primaryStoreSnapshot: RestorableIndexedDbLocalData,
@@ -627,11 +706,19 @@ export async function writeDataSafetyRestoreMarker(
     primaryStoreSnapshot,
     localStateSnapshot,
   };
-  await journal.create(marker);
-  if (!await journal.owns(marker)) {
-    throw new Error('data-safety restore marker ownership lost during acquisition');
+  let acquisitionStage: RestoreMarkerAcquisitionStage = 'create';
+  try {
+    await journal.create(marker);
+    acquisitionStage = 'verify';
+    if (!await journal.owns(marker)) {
+      throw new Error('data-safety restore marker ownership lost during acquisition');
+    }
+    return marker;
+  } catch (error) {
+    // Creation can commit before a later ownership read fails. No entities have
+    // changed yet; remove only this run's marker, never another run's evidence.
+    return throwRestoreMarkerAcquisitionFailure(journal, marker, error, acquisitionStage);
   }
-  return marker;
 }
 
 export async function readDataSafetyRestoreMarker(

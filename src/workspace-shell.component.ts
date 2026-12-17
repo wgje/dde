@@ -14,6 +14,7 @@ import { WorkspaceStartupHintOverlaysComponent } from './app/core/shell/workspac
 import { WorkspaceLoginRequiredOverlayComponent } from './app/core/shell/workspace-login-required-overlay.component';
 import { FocusModeComponent } from './app/features/focus/focus-mode.component';
 import { createWorkspaceShellControllerGraph } from './app/core/shell/workspace-shell-controller-graph.factory';
+import { consumeWorkspaceLoginHandoff } from './utils/widget-bootstrap-entry-location';
 
 /**
  * 应用根组件
@@ -57,6 +58,20 @@ export class WorkspaceShellComponent
 
   ngOnInit() {
     this.shellLifecycle.ngOnInitStartup.initialize();
+    let loginHandoffRequested = false;
+    try {
+      loginHandoffRequested = consumeWorkspaceLoginHandoff(
+        this.documentRef?.defaultView?.sessionStorage ?? null,
+      );
+    } catch {
+      loginHandoffRequested = false;
+    }
+    if (!loginHandoffRequested) return;
+    try {
+      void Promise.resolve(this.template.interaction.actions.openLoginModal()).catch(() => undefined);
+    } catch {
+      // The existing workspace login surfaces remain available if modal loading fails.
+    }
   }
 
   ngAfterViewInit(): void {

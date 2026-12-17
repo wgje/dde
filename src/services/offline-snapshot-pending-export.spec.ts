@@ -19,7 +19,8 @@ describe('pending offline snapshot evidence export', () => {
     expect(unrelated).not.toBe(request);
     await expect(order.run(owner, request, async () => { throw new Error('synthetic disk full'); })).rejects.toThrow('synthetic disk full');
     const reader = new DisasterBackupLocalStateReader({
-      conflictStorage: { getAllConflicts: vi.fn(async () => []) },
+      conflictStorage: { readAllConflictEvidenceForExport: vi.fn(async () => ({ status: 'captured' as const, entries: [] })) },
+      captureAuthIdentityFence: vi.fn(() => 'test-auth-fence'),
       externalSourceCache: { loadPendingLinks: vi.fn(async () => []) },
       attachmentUploadOutbox: {
         snapshotPendingUploadsForExport: async () => ({

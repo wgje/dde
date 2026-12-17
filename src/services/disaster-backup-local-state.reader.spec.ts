@@ -56,10 +56,32 @@ function emptyAttachmentOutbox() {
 function createReader(overrides: Partial<ConstructorParameters<typeof DisasterBackupLocalStateReader>[0]> = {}) {
   return new DisasterBackupLocalStateReader({
     conflictStorage: {
-      getAllConflicts: vi.fn().mockResolvedValue([
-        { projectId: 'project-1', reason: 'field_conflict' },
-      ]),
+      readAllConflictEvidenceForExport: vi.fn(async (expected: { ownerUserId: string }) => ({
+        status: 'captured' as const,
+        entries: [{
+          projectId: 'project-1',
+          indexedDb: {
+            projectId: 'project-1',
+            ownerUserId: expected.ownerUserId,
+            localProject: {
+              id: 'project-1',
+              name: 'conflict-project-1',
+              description: '',
+              tasks: [],
+              connections: [],
+              createdDate: '2026-03-11T00:00:00.000Z',
+              updatedAt: '2026-03-11T00:00:00.000Z',
+              version: 1,
+            },
+            conflictedAt: '2026-03-11T00:00:00.000Z',
+            localVersion: 1,
+            reason: 'field_conflict' as const,
+          },
+          fallback: null,
+        }],
+      })),
     },
+    captureAuthIdentityFence: vi.fn(() => 'test-auth-fence'),
     externalSourceCache: {
       loadPendingLinks: vi.fn().mockResolvedValue([
         { id: 'pending-link-1', targetId: 'task-1' },
@@ -474,6 +496,84 @@ describe('DisasterBackupLocalStateReader', () => {
       }),
     }));
   });
+
+  it('reads all owner conflicts through the readonly fenced source API without promotion', async () => {
+    const indexedDbRecord = {
+      projectId: 'project-1', ownerUserId: 'user-1', localVersion: 1,
+      localProject: { id: 'project-1', name: 'IDB conflict' },
+      conflictedAt: '2026-03-11T00:00:00.000Z', reason: 'field_conflict',
+    };
+    const fallbackRecord = {
+      projectId: 'project-1', ownerUserId: 'user-1', localVersion: 2,
+      localProject: { id: 'project-1', name: 'Fallback conflict' },
+      conflictedAt: '2026-03-11T00:01:00.000Z', reason: 'field_conflict',
+    };
+    const getAllConflicts = vi.fn(async () => [indexedDbRecord]);
+    const readAllConflictEvidenceForExport = vi.fn(async () => ({
+      status: 'captured' as const,
+      entries: [{ projectId: 'project-1', indexedDb: indexedDbRecord, fallback: fallbackRecord }],
+    }));
+    const captureAuthIdentityFence = vi.fn(() => 'fence-1');
+    const reader = createReader({
+      conflictStorage: { getAllConflicts, readAllConflictEvidenceForExport },
+      captureAuthIdentityFence,
+    } as unknown as Partial<ConstructorParameters<typeof DisasterBackupLocalStateReader>[0]>);
+
+    const localState = await reader.readLocalState('user-1', new Set(['project-1']));
+
+    expect(getAllConflicts).not.toHaveBeenCalled();
+    expect(readAllConflictEvidenceForExport).toHaveBeenCalledWith({
+      ownerUserId: 'user-1', authFence: 'fence-1',
+    });
+    expect(localState.conflictStorageEvidence).toEqual([{
+      projectId: 'project-1', indexedDb: indexedDbRecord, fallback: fallbackRecord,
+    }]);
+    expect(localState.conflicts).toEqual([
+      expect.objectContaining({ localVersion: 2, localProject: expect.objectContaining({ name: 'Fallback conflict' }) }),
+    ]);
+  });
+
+  it('exports orphan owner conflicts even when their project is outside visibleProjectIds', async () => {
+    const orphan = {
+      projectId: 'orphan-project', ownerUserId: 'user-1', localVersion: 4,
+      localProject: { id: 'orphan-project', name: 'Orphan conflict' },
+      conflictedAt: '2026-03-11T00:02:00.000Z', reason: 'field_conflict',
+    };
+    const getAllConflicts = vi.fn(async () => []);
+    const readAllConflictEvidenceForExport = vi.fn(async () => ({
+      status: 'captured' as const,
+      entries: [{ projectId: 'orphan-project', indexedDb: null, fallback: orphan }],
+    }));
+    const reader = createReader({
+      conflictStorage: { getAllConflicts, readAllConflictEvidenceForExport },
+      captureAuthIdentityFence: () => 'fence-1',
+    } as unknown as Partial<ConstructorParameters<typeof DisasterBackupLocalStateReader>[0]>);
+
+    const localState = await reader.readLocalState('user-1', new Set(['project-1']));
+
+    expect(getAllConflicts).not.toHaveBeenCalled();
+    expect(localState.conflicts).toEqual([orphan]);
+    expect(localState.conflictStorageEvidence).toEqual([
+      { projectId: 'orphan-project', indexedDb: null, fallback: orphan },
+    ]);
+  });
+
+  it.each(['owner-changed', 'fence-changed', 'storage-failed', 'fallback-ambiguous'] as const)(
+    'fails closed when readonly conflict evidence reports %s',
+    async status => {
+      const getAllConflicts = vi.fn(async () => []);
+      const readAllConflictEvidenceForExport = vi.fn(async () => ({ status }));
+      const reader = createReader({
+        conflictStorage: { getAllConflicts, readAllConflictEvidenceForExport },
+        captureAuthIdentityFence: () => 'fence-1',
+      } as unknown as Partial<ConstructorParameters<typeof DisasterBackupLocalStateReader>[0]>);
+
+      await expect(reader.readLocalState('user-1', new Set(['project-1'])))
+        .rejects.toThrow(status);
+      expect(getAllConflicts).not.toHaveBeenCalled();
+    },
+  );
+
 
   it('keeps unverified legacy cleanup bytes out of owner backups while retaining their count', async () => {
     const snapshotPendingCleanups = vi.fn().mockResolvedValue({

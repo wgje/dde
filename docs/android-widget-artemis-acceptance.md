@@ -2,7 +2,45 @@
 
 本指南用于 NanoFlow 测试机，不代替发布门禁。工具就绪、模型任务完成、小组件业务通过是三个不同结论。
 
-## 2026-12-16 当前验收检查点（CURRENT）
+## 2026-12-17 当前执行范围（CURRENT）
+
+- 专用测试平板固定为 `a472af56`、主空间 `user 0`。辅助组件自动安装和保持唤醒允许开启；沿用 Pro 模式。子代理请求路由固定为 CC-Switch 聚合供应商「永久」的 `ccs-p0573b3/deepseek-v4.1-flash-1214`，没有逐轮权威运行字段时仍将 effective model 记为 UNVERIFIED。
+- helper v6/protocol2、ADB、scrcpy 和 FFmpeg 已具备当前读回证据。安装限制和缺录屏工具是历史阻断，不能继续作为未测试业务的理由。创建操作、绑定成功、按钮业务效果和算法正确性分别验收。
+- 已保数据安装 native source `db9e1c0d`，拉回 APK SHA-256 `2b9bafe918c9679df99133a0852c5d0a4be0dc57e4db64b8a380a0eb78249349`。本轮官方实例 343 已完成注册，服务端实例有效、原生状态 bound；当前阻断转为 Android 16/HyperOS 的 RemoteViews 集合视图加载异常。按钮、离线结算和动画尚未通过。
+- 使用方法从下文「测试平板的完整使用方法」开始，包含 Launcher 创建、两阶段绑定、按钮响应、任务切换、离线重放和录屏取证。下面较早的检查点保留为历史，不覆盖本节当前边界。
+
+### 2026-12-17 当前代码基线验收表（源码 db9e1c0d；设备业务结果逐项标）
+
+本节是当前执行口径，不覆盖下方的历史检查点。已安装源码基线为 `db9e1c0d`；`62bdf66a` / APK `5fe8969a...` 属于历史设备证据。后续修复仍需重新构建、保数据安装并核对 APK hash，Web 部署、Supabase target、原生 binding 和按钮业务结果分别读回；新提交本身不代表业务 PASS。
+
+- **Root 后补读回（非本文直接复测）**：343 的服务端实例/绑定记录曾读到 `platform=android-widget`、`gen=3`、`installed=true`、device active+unexpired，原生刷新 `bindingState=bound`；但第二次回跳后 Android 16/HyperOS 桌面报 RemoteViews inflate 失败（`RemoteCollectionItemsAdapter` 对 null `RemoteCollectionItems.getViewTypeCount`）。这只能证明服务端绑定/读回，不能替代桌面渲染或按钮业务验收；RemoteViews 修复安装前，UI 相关项保持 `NOT_PASS/UNKNOWN`。
+- **固定前置**：专用测试平板 `a472af56`、Android 主空间 `user 0`；只新建本轮 `T-20261217-01`，记录并保留既有实例，不切空间、不删/清应用或浏览器数据。允许 `ARTEMIS_HELPER_AUTO_INSTALL=true`、`ARTEMIS_KEEP_DEVICE_AWAKE=true`；结束必须恢复并读回 `stay_on_while_plugged_in` 原值。ADB 固定端口 5038：
+  ```powershell
+  $env:ADB_SERVER_SOCKET='tcp:127.0.0.1:5038'
+  $env:ANDROID_ADB_SERVER_PORT='5038'
+  adb -P 5038 devices -l
+  adb -P 5038 -s a472af56 shell am get-current-user
+  adb -P 5038 -s a472af56 shell dumpsys appwidget | Select-String 'app.nanoflow.twa|appWidgetId|userId'
+  adb -P 5038 -s a472af56 shell settings get global stay_on_while_plugged_in
+  scrcpy --version
+  ffmpeg -version
+  ```
+- **工具与模型**：先运行 `mobile_diagnose(attempt_fix=false, device_serial="a472af56", probe_device=true)`，确认 helper 已安装、启用、可达，且截图/层级与 scrcpy/FFmpeg 可用；仅空闲且确实缺失时再 `attempt_fix=true` 并读回。业务轮用 `mobile_run_task(model="Pro", verification_level="checkpoints")`，请求路由固定 DeepSeek 1214；无逐轮权威字段时 effective model/effort 记 `UNVERIFIED`。每不超过 60 秒查一次 `mobile_manage_task(action="status")`，完成后核对 trace、notes、stdout、stderr；不得把工具 ready 或任务 completed 当作业务 PASS。
+
+| 验收项 | 可执行步骤 | 当前代码引用与必须读回 | 停止 / 标记 |
+| --- | --- | --- | --- |
+| Launcher 创建 | 在 user 0 桌面只新建一个默认 2×2 实例，截图首屏并记录 `appWidgetId`、provider、位置和尺寸；核对既有实例未变化。 | `NanoflowWidgetReceiver` manifest provider、`nanoflow_focus_widget_info.xml`（`resizeMode`、`updatePeriodMillis=0`）、`NanoflowWidgetActionFactory`；必须读回 user 0 与 provider 映射。 | 未读回新 ID、旧摘要出现、或改动其他实例即停。 |
+| fresh 绑定与 ACTIVE | 只点新实例一次；由用户完成登录/敏感同意，随后保留当前请求等待回调。核对短期票据、owner context、原生 owner/nonce、owner/generation/instance 与刷新。 | `NanoflowWidgetBootstrapCoordinator.kt`、`NanoflowWidgetOwnerBinding.kt`、`NanoflowWidgetRepository.buildBridgeContext/buildLaunchUri`、`NanoflowWidgetStore`；必须同时有服务端/原生 binding ACTIVE 与可显示摘要。 | 只有 HTTP 200、票据过期、owner/instance 不符、或仍在「等待绑定/尚未连接」即停；不能重复点按重放旧票。 |
+| 摘要与目标 ID | 记录 A/B 的实体 ID、project ID 和当前槽位；分别点 A、B 摘要，核对实际打开的 task/project ID 和 redacted URL。 | `NanoflowWidgetRepository.resolveSelectedTaskEntryUrl` 优先稳定 task ID、无效目标回工作区；`NanoflowWidgetSelectionNavigationIntegrationTest`（stable ID / old index）；`buildLaunchUri` 不得携带长期 secret。 | 打开旧下标、错误 project/task、跨 owner 或出现未解释工作区回退即停。 |
+| Gate/Focus 按钮 UI 与目标 | 准备可见 Gate 条目和 Focus A/B 合成任务；每个动作只点一次，截图/录屏记录按下前、第一帧反馈、最终界面，并读回 operation ID、目标 ID、receipt/状态。 | `NanoflowWidgetActionFactory`（已读/完成/等待/预设及 fill-in extras）、`NanoflowWidgetFocusActionReceipt.kt`（action/taskId、可选 operationId、wait window）、`NanoflowWidgetGateRecoveryStore.kt`（条件回滚）、`NanoflowWidgetDurableReplayCoordinator`。 | 只有 toast/HTTP 200、receipt/target 不匹配、失败后仍显示成功、或旧拒绝覆盖新动作即停；区分 CONFIRMED/RETRY/REJECTED/NEEDS_REVIEW。 |
+| A/B/A 快速切换算法 | 用 A/B/C 三条合成任务按允许的槽位/选择入口快速触发 A→B→A；保存事件序列、最终焦点/排序、选中项、实际目标 ID 和页面 URL。 | `NanoflowWidgetSelectionNavigationIntegrationTest` 的 FIFO/代际抑制用例、`NanoflowWidgetFocusMutationCoordinator`、`NanoflowWidgetActionFactory.buildFillInIntent`（携带 taskId）和 `resolveSelectedTaskEntryUrl`；只允许最后 A 发布，旧 B/A 不得覆盖。 | 中间 B 或旧 A 成为最终状态、下标映射错任务、旧回调回写或出现第二次业务效果即停。 |
+| 离线一次结算 | 在线记录摘要/operation ID；断网后对一个允许的合成动作只操作一次；读 pending 事件的 owner/generation/instance/opId，恢复网络并等待后台结算，再读服务端 receipt 与最终 UI。 | `NanoflowWidgetDurableReplayTest.kt`（claim/takeover/实例与 owner 栅栏）、`NanoflowWidgetOfflineClosureTest.kt`、`NanoflowWidgetGateReplayWorker`/Focus worker、`FocusActionReceipt`、`GateRecoveryStore`。通过要求同一 opId 只结算一次，失败可查且不伪成功。 | 重复写入、opId 改变、旧 owner/实例重放、无 receipt 仍显示完成、或 pending 丢失即停并保存诊断。 |
+| 进程重启/账号/失效候选 | 分开执行：杀进程/重启后保留 pending；仅用两个获准账号 A→B→A；完成/归档任务后用旧槽位点一次，分别验证零/一/多个有效候选。不得清数据。 | `NanoflowWidgetDurableReplayCoordinator` 的 owner/generation/instance takeover、`NanoflowWidgetGateRecoveryStore` 条件回滚、`resolveSelectedTaskEntryUrl` 的 invalid/workspace fallback、`NanoflowWidgetSelectionNavigationIntegrationTest`。 | B 显示 A 摘要、旧 owner/旧目标被执行、A 无法恢复/明确重绑、失效候选仍可操作或重绑不明即停。 |
+| 缩放/旋转/动画 | 依次做横向/纵向 resize、横竖屏、可用字体缩放；录屏覆盖点击/切换/返回的按下前、首帧、最终帧，并截图布局；恢复原设置。 | `android/app/src/main/res/xml/nanoflow_focus_widget_info.xml`（`resizeMode=horizontal|vertical`）、`NanoflowWidgetRenderer`/布局、`NanoflowWidgetRenderPublication`（partial/full publication 与 epoch fence）。只以录屏证明动画，截图不能替代。 | 裁切、串行、按钮不可点、旧内容回闪、pending/owner 丢失、或缺少录屏即 `NOT_PASS/UNKNOWN`。 |
+
+**统一证据与停止条件**：每项先读回再操作、操作后再读回；报告分别列出截图、录屏、trace/notes/stdout/stderr、ADB 状态与逐项结果，禁止把服务端 binding ACTIVE 写成桌面渲染 PASS。出现 user 非 0、owner/instance 不明、候选 hash/目标不一致、按钮无反馈、来源不明冲突、旧票/旧 owner、或重连重复写入立即停止当前任务，保留现场，不连点、不删数据。结束只删除本轮新建实例，恢复网络、唤醒、方向和字体设置，再读回 `dumpsys appwidget`、`am get-current-user`、`stay_on_while_plugged_in`；读不回则保持 `HOLD/UNKNOWN`。一台平板不能证明手机布局、其他设备同步或跨设备延迟，这些项保持 `UNKNOWN`。
+
+## 2026-12-16 验收检查点（HISTORICAL）
 
 - 重启后重新实测：Cloudflare 身份查询、Supabase SQL 和 CodeGraph 直接调用成功；ARTEMIS 5/5 ready，主空间 helper v6/protocol2、截图/层级、scrcpy/FFmpeg 正常。Pro 只读观察 `26ee0c54-f1e1-413d-8938-f635bd78bc54` 已终态完成，7 passed / 0 failed / 0 inconclusive。trace 曾错误推断层级无文字，复核后更正为 60+ 带文字节点；当前仍是旧初始化卡片，未点击回跳，不能据此认定业务绑定通过。`stderr.log` 未生成，已检查 stdout 与 notes。
 - Android 安全阶段观测版已在主空间保数据覆盖安装成功，拉回包与候选 SHA256 同为 `1054285DFA656B2F55EA88FFE2F502506BCA4DC18852839BA2900BE73F40E42F`，路径 `D:/Tools/artemis-local/apk-backups/20261216-observability-readback/installed.apk`。BuildConfig 已核对 canonical Web origin 与目标 Supabase 项目。此更新不代表网页已发布或新绑定已通过。
@@ -214,6 +252,22 @@ Get-FileHash D:/Tools/artemis-local/<本轮证据目录>/<本轮文件名>.json 
 用 `adb shell` 发起不带凭据的 HTTPS 探测，确认页面和 Supabase 域名都能收到响应，再以本轮实例的认证请求检查实际业务连通。离线显示与离线写入分别验收。离线显示依次记录在线摘要、断网后的缓存以及恢复联网后的远端摘要。离线写入仅使用合成任务，核对待同步记录、联网后的服务端回执与最终状态，只允许一次业务效果。通过 `finally` 恢复网络原状态并重新探测两个域名。
 
 跨设备时，在另一台测试设备只修改本轮合成任务，记录提交确认时间。分别记录本机桌面首次可见变化、手动刷新后的时间和服务端确认版本。对 FCM 可用、FCM 不可用和离线恢复分别记录延迟。旋转、缩放和连续点按前录屏，检查操作后的第一帧、最终布局和过程中是否出现旧内容回闪。只有一台设备时，跨设备延迟记为未测。
+
+### 3a. 按钮与任务切换的真实功能验收
+
+先准备本轮专用的 A、B 两个合成任务及一个允许处理的 Gate 条目，记录实体 ID、项目、状态、排序依据和当前槽位。只给 ARTEMIS 展示所需测试内容；登录凭据不进入任务指令。每轮先截图与读回，再执行明确动作，最后再次读回。不能用 toast、点击成功或模型 completed 代替业务效果。
+
+| 场景 | 操作和期望界面 | 算法与数据读回 |
+| --- | --- | --- |
+| 定位 | 点 A 的摘要，再返回桌面点 B | 页面实际实体 ID 分别等于 A、B；按 ID 跳转，不能按旧列表下标跳错任务 |
+| 切换 | 切 A→B→A，返回主屏后再次打开 | 选中项、标题、按钮和实际操作目标一致；旧 A/B 请求晚到不能覆盖当前选择 |
+| 候选变化 | 完成或归档当前合成任务；分别准备零个、一个、多个有效候选 | 已失效目标不得被继续操作；下一项按既有排序规则确定，同条件排序稳定，无越界或循环空转 |
+| 连续输入 | 对非破坏性切换快速点 A、B；对合成动作另测重复点按 | 最后明确选择稳定呈现；同一业务操作只有一次效果，不能以禁用所有点击掩盖算法错误 |
+| 刷新并发 | 切换时触发一次刷新，并在受控测试中延迟旧响应 | 当前任务不回跳旧任务；重绘、选中状态和摘要属于同一实例、owner 和当前数据版本 |
+| 离线 | 在线记录摘要后断网，切换或执行允许离线的合成动作，再重连 | 缓存与待同步状态可区分；原 operation ID 保留，重连结算一次，失败不丢操作 |
+| 布局 | 手机宽度与平板宽度、横竖屏、短/长标题、列表长短、尺寸边界 | 目标和命中区域一致，不串行、不裁按钮，不因固定高度出现大片空白 |
+
+录屏必须覆盖按下之前、第一次可见反馈、最终界面和回桌面后的结果。用同一设备时钟记录输入、首帧反馈、本地持久化、远端确认、最终重绘的时间；分别报告交互等待和网络追平，不能笼统写“零延迟”。同时保留无网络、服务拒绝和账号变化的失败分支结果。只有一个账号或一台设备时，相应隔离/跨设备项保持未测。
 
 ### 4. 过期、账号隔离和重建
 
@@ -711,3 +765,10 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - The new RPC retains SECURITY DEFINER, an empty search_path and execution restricted to postgres/service_role. HTTP schema-cache visibility, the two consuming Edge deployments and native ACTIVE/summary/offline acceptance are separate remaining gates.
 - Resumed direct Cloudflare identity and Supabase migration reads succeed. ARTEMIS again reports required 5/5 ready, helper v6/protocol2, working screenshot/hierarchy and scrcpy/FFmpeg. No device mutation was performed by this diagnostic.
 - Full deploy test run r8 exited 1: its failing segment reports 6 failed / 612 passed. Focused reproduction of those six scenarios reports 2 failed / 4 passed, with other tests skipped by the name filter. Both results are preserved; neither is a final source-frozen green gate.
+
+### 2026-12-17 current native publication candidate
+
+- Source `62bdf66a` was built, backed up and installed with ordinary `adb install --user 0 -r`. The pulled installed APK hashes to `5fe8969a6d80b4612bc763fbbd2662394dceba62a27cf640303def089cdae41d`, matching the build artifact. Native preferences and the previous APK are retained outside the repository under `20261216T230719Z-widget-current-preimage`; no uninstall or app/browser data clear was used.
+- The publication repair covers current local-ticket priority, rejected focus-render retries and durable intent/signature handling around launcher updates. Six focused suites / 75 tests, assembleDebug and lintDebug passed after the final guard. These are code/build checks, not device business acceptance.
+- Fresh ARTEMIS environment diagnosis passes 5/5 required checks; helper v6/protocol2 is reachable and scrcpy/FFmpeg are ready. Pro trace `22c261b2-bb17-4650-a289-c20ba150502b` tapped fresh official instance 343 once. The minimal entry displayed “当前没有已登录的 NanoFlow 会话”, with no login/Continue/Return control. The task returned HOME and preserved the still-unconnected widget. It did not replay expired tickets, modify tasks or change accounts.
+- This attempt is **not binding acceptance**: native ACTIVE and authenticated summary remain unverified. The execution ledger has eight procedural passes and three inconclusive checks; stdout contains HTTP 429 and 35 calls on the configured DeepSeek 1214 route. No stderr file exists. Treat the session-recovery entrance and the ordinary-launch comparison as unresolved; do not repeat widget taps as a workaround. Offline action/reconnect, resize/animation and cross-device delay remain separate pending checks.

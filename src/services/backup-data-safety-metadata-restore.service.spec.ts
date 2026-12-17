@@ -7,7 +7,11 @@ import { IndexedDBService } from '../app/core/state/persistence';
 import { SyncStateService } from '../app/core/services/sync/sync-state.service';
 import { TombstoneService } from '../app/core/services/sync/tombstone.service';
 import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-metadata-restore.service';
-import { createOfflineCommandStore } from './sync/offline-command-store';
+import {
+  createOfflineCommandStore,
+  OFFLINE_COMMAND_STORE_DB_NAME,
+  OFFLINE_COMMAND_STORE_NAMES,
+} from './sync/offline-command-store';
 
 const DB_NAME = 'nanoflow-store-cache';
 
@@ -423,6 +427,129 @@ describe('BackupDataSafetyMetadataRestoreService', () => {
     expect(restored.quarantine).toEqual([expect.objectContaining({ reason: 'legacy-review' })]);
     expect((await commandStore.exportOwner('user-2')).audits).toEqual([]);
   });
+
+  it('detaches metadata backup before asynchronous preflight accepts caller mutations', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const backup = withOfflineCommandStore(createBackup(), {
+      schemaVersion: 1, ownerUserId: 'user-1', projections: [], commands: [],
+      audits: [], quarantine: [], conflictEvidence: [],
+    });
+    let release!: (value: IDBDatabaseInfo[]) => void;
+    const databases = vi.spyOn(indexedDB, 'databases').mockImplementationOnce(
+      () => new Promise(resolve => { release = resolve; }),
+    );
+    const pending = service.restore(backup, 'user-1');
+    await vi.waitFor(() => expect(databases).toHaveBeenCalled());
+    backup.localState!.taskTombstones = { 'project-1': { tampered: 99 } };
+    release([]);
+    await pending;
+    const tombstones = JSON.parse(localStorage.getItem('nanoflow.local-tombstones') ?? '{}');
+    expect(tombstones['project-1']).toMatchObject({ 'task-deleted': 20 });
+    expect(tombstones['project-1'].tampered).toBeUndefined();
+  });
+
+  it('captures read scope and command-store option before its first checkpoint', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const projectIds = new Set(['project-1']);
+    const options = { captureOfflineCommandStore: false };
+    const pending = service.readCurrent('user-1', projectIds, async () => {
+      projectIds.clear();
+      options.captureOfflineCommandStore = true;
+    }, options);
+    const current = await pending;
+    expect(current.projectCursors).toHaveLength(1);
+    expect(current.offlineCommandStoreExport).toBeUndefined();
+  });
+
+  it('detaches atomic replacement target before waiting for the metadata lock', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const current = await service.readCurrent('user-1', new Set(['project-1']));
+    const target = { ...current, lastSyncTime: '2026-06-18T00:00:20.000Z' };
+    const pending = service.replaceAtomically('user-1', target, current);
+    target.lastSyncTime = '2026-06-18T00:00:50.000Z';
+    await pending;
+    expect(lastSyncTime).toBe('2026-06-18T00:00:20.000Z');
+  });
+
+  it('preflights malformed embedded offline command store before creating a marker or writing local state', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const backup = withOfflineCommandStore(createBackup(), {
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      projections: [{
+        key: 'user-1:projection:task:wrong-task',
+        ownerUserId: 'user-1',
+        entityType: 'task',
+        entityId: 'task-1',
+        value: { fields: { id: 'task-1' }, fieldVersions: {} },
+        version: 1,
+        updatedAt: '2026-06-18T00:00:20.000Z',
+        schemaVersion: 1,
+      }],
+      commands: [],
+      audits: [],
+      quarantine: [],
+      conflictEvidence: [],
+    });
+    const markerKey = 'nanoflow.backup-metadata-restore-marker.user-1';
+    const taskTombstonesBefore = localStorage.getItem('nanoflow.local-tombstones');
+    const connectionTombstonesBefore = localStorage.getItem('nanoflow.local-connection-tombstones');
+    const auditBefore = localStorage.getItem('nanoflow.data-safety-audit.user-1');
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    await expect(service.restore(backup, 'user-1')).rejects.toThrow(/restore key mismatch/i);
+
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    expect(localStorage.getItem('nanoflow.local-tombstones')).toBe(taskTombstonesBefore);
+    expect(localStorage.getItem('nanoflow.local-connection-tombstones')).toBe(connectionTombstonesBefore);
+    expect(localStorage.getItem('nanoflow.data-safety-audit.user-1')).toBe(auditBefore);
+    expect(lastSyncTime).toBe('2026-06-18T00:00:10.000Z');
+  });
+
+  it('rejects a physical cross-owner offline command-store key collision before metadata writes', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const backup = withOfflineCommandStore(createBackup(), {
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      projections: [],
+      commands: [{
+        key: 'user-1:command:collision-op',
+        ownerUserId: 'user-1',
+        operationId: 'collision-op',
+        entityType: 'task',
+        entityId: 'task-1',
+        command: { type: 'task.update' },
+        status: 'pending',
+        createdAt: '2026-06-18T00:00:20.000Z',
+        updatedAt: '2026-06-18T00:00:20.000Z',
+        schemaVersion: 1,
+      }],
+      audits: [],
+      quarantine: [],
+      conflictEvidence: [],
+    });
+    await putRawOfflineCommandRecord({
+      key: 'user-1:command:collision-op',
+      ownerUserId: 'user-2',
+      operationId: 'foreign-operation',
+      entityType: 'task',
+      entityId: 'foreign-task',
+      command: { type: 'task.update' },
+      status: 'pending',
+      createdAt: '2026-06-18T00:00:10.000Z',
+      updatedAt: '2026-06-18T00:00:10.000Z',
+      schemaVersion: 1,
+    });
+    const markerKey = 'nanoflow.backup-metadata-restore-marker.user-1';
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    await expect(service.restore(backup, 'user-1')).rejects.toThrow(/restore key conflict/i);
+
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    expect(lastSyncTime).toBe('2026-06-18T00:00:10.000Z');
+  });
   it('restores cursors, lastSyncTime, audit history, and tombstones idempotently', async () => {
     const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
     const backup = createBackup();
@@ -591,6 +718,36 @@ describe('BackupDataSafetyMetadataRestoreService', () => {
     expect(localStorage.getItem('nanoflow.backup-metadata-restore-marker.user-1')).toBeNull();
   });
 });
+
+function withOfflineCommandStore(backup: BackupData, offlineCommandStore: unknown): BackupData {
+  const mutable = backup as BackupData & {
+    localState: { dataSafety: Record<string, unknown> };
+  };
+  mutable.localState.dataSafety.offlineCommandStore = offlineCommandStore;
+  return mutable;
+}
+
+function putRawOfflineCommandRecord(record: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(OFFLINE_COMMAND_STORE_DB_NAME, 2);
+    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      for (const storeName of Object.values(OFFLINE_COMMAND_STORE_NAMES)) {
+        if (!request.result.objectStoreNames.contains(storeName)) {
+          request.result.createObjectStore(storeName, { keyPath: 'key' });
+        }
+      }
+    };
+    request.onsuccess = () => {
+      const rawDb = request.result;
+      const tx = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readwrite');
+      tx.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).put(record);
+      tx.oncomplete = () => { rawDb.close(); resolve(); };
+      tx.onerror = () => { rawDb.close(); reject(tx.error); };
+      tx.onabort = () => { rawDb.close(); reject(tx.error ?? new Error('raw command-store transaction aborted')); };
+    };
+  });
+}
 
 function createBackup(): BackupData {
   return {

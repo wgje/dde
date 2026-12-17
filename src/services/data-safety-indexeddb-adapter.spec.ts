@@ -21,7 +21,22 @@ import {
 } from './data-safety-package';
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
-import { createOfflineCommandStore } from './sync/offline-command-store';
+import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
+import {
+  PRIMARY_RAW_EVIDENCE_REQUIRED_CODE,
+  PrimaryRawEvidenceRequiredError,
+  readPrimaryRawEvidence,
+} from './primary-raw-evidence';
+import {
+  buildOfflineCommandDataSafetyPackage,
+  extractOfflineCommandStoreExportForRestore,
+} from './sync/offline-command-data-safety-bridge';
+import {
+  createOfflineCommandStore,
+  OFFLINE_COMMAND_STORE_DB_NAME,
+  OFFLINE_COMMAND_STORE_NAMES,
+  type OfflineCommandStoreExport,
+} from './sync/offline-command-store';
 import { OfflineSyncCommandCoordinator } from './sync/offline-sync-command-coordinator';
 import { registerDataSafetyMalformedRestoreSpecs } from './data-safety-indexeddb-adapter-malformed-restore.spec-helpers';
 import { registerDataSafetyRestoreRollbackSpecs } from './data-safety-indexeddb-adapter-restore-rollback.spec-helpers';
@@ -404,7 +419,189 @@ describe('data-safety IndexedDB adapter', () => {
     expect(restoredOwner.commands.some(item => item.ownerUserId !== 'user-1')).toBe(false);
   });
 
-  it('skips malformed entity and cursor records during export', async () => {
+  it('exports malformed command-store evidence verbatim while restore extraction rejects it', async () => {
+    const rawRecord = {
+      key: 'user-1:command:corrupt-op',
+      ownerUserId: 'user-1',
+      operationId: 'corrupt-op',
+      entityType: 'task',
+      entityId: 'task-1',
+      command: { type: 'task.update' },
+      status: 'corrupt-status',
+      createdAt: '2026-06-16T00:00:00.000Z',
+      updatedAt: '2026-06-16T00:00:00.000Z',
+      schemaVersion: 1,
+    };
+    await putRawOfflineCommandRecord(rawRecord);
+
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    const embedded = getEmbeddedCommandStoreExport(pkg);
+
+    expect(embedded.commands).toEqual([rawRecord]);
+    expect(JSON.stringify(embedded.commands[0])).toBe(JSON.stringify(rawRecord));
+    expect(extractOfflineCommandStoreExportForRestore(pkg)).toBeNull();
+  });
+
+  it.each([
+    [DB_CONFIG.stores.projects, { id: '', raw: 'invalid project' }],
+    [DB_CONFIG.stores.tasks, { id: '', raw: 'invalid task' }],
+    [DB_CONFIG.stores.connections, { id: '', raw: 'invalid connection' }],
+    [DB_CONFIG.stores.syncCursors, { key: '', raw: 'invalid cursor' }],
+    [DB_CONFIG.stores.meta, { key: 'unknown-meta', raw: 'unrepresented metadata' }],
+  ])('preserves unrepresented current primary rows in %s before any replacement', async (storeName, raw) => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    await putStoreValue(db, storeName, raw);
+    const before = await getAllStoreValues(db, storeName);
+    const transaction = vi.spyOn(db, 'transaction');
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/current primary.*cannot safely restore/i);
+    expect(transaction.mock.calls.some(([, mode]) => mode === 'readwrite')).toBe(false);
+    expect(localStorage.getItem(DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX + '.user-1')).toBeNull();
+    expect(await getAllStoreValues(db, storeName)).toEqual(before);
+  });
+
+  it('aborts primary replacement on a synchronous put failure before observers see cleared data', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    pkg.localData.tasks = [{ ...task, id: 'new-task' }];
+    const validPkg = buildDataSafetyExportPackage(pkg);
+    let observed: Promise<unknown[]> | undefined;
+    const originalPut = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (this: IDBObjectStore, value, key) {
+      if (this.name === DB_CONFIG.stores.tasks && value?.id === 'new-task' && !observed) {
+        observed = getAllStoreValues(db, DB_CONFIG.stores.tasks);
+        throw new Error('forced synchronous primary put failure');
+      }
+      return key === undefined ? originalPut.call(this, value) : originalPut.call(this, value, key);
+    });
+    const result = await restoreDataSafetyPackageToIndexedDb(db, validPkg);
+    expect(result.success).toBe(false);
+    expect(observed).toBeDefined();
+    expect(await observed).toEqual([task]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.tasks)).toEqual([task]);
+  });
+
+  it('rejects an unrestorable command-store rollback snapshot before creating a marker', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    const rawRecord = {
+      key: 'user-1:command:corrupt-op', ownerUserId: 'user-1', operationId: 'corrupt-op',
+      entityType: 'task', entityId: 'task-1', command: { type: 'task.update' },
+      status: 'corrupt-status', createdAt: '2026-06-16T00:00:00.000Z',
+      updatedAt: '2026-06-16T00:00:00.000Z', schemaVersion: 1,
+    };
+    await putRawOfflineCommandRecord(rawRecord);
+    const transaction = vi.spyOn(db, 'transaction');
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/offline command store.*schema mismatch/i);
+    expect(transaction.mock.calls.some(([, mode]) => mode === 'readwrite')).toBe(false);
+    expect(localStorage.getItem(DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX + '.user-1')).toBeNull();
+    const exported = await createOfflineCommandStore().exportOwner('user-1');
+    expect(exported.commands).toEqual([rawRecord]);
+    await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
+  });
+
+  it('preflights malformed embedded command-store records before marker, IndexedDB, or local-state writes', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const pkg = await exportMinimalDataSafetyPackage(db);
+    const embedded = getEmbeddedCommandStoreExport(pkg);
+    embedded.projections.push({
+      key: 'user-1:projection:task:wrong-task',
+      ownerUserId: 'user-1',
+      entityType: 'task',
+      entityId: 'task-1',
+      value: { fields: { id: 'task-1' }, fieldVersions: {} },
+      version: 1,
+      updatedAt: '2026-06-16T00:00:00.000Z',
+      schemaVersion: 1,
+    });
+    const markerKey = `${DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX}.user-1`;
+    localStorage.removeItem(markerKey);
+    const setItem = vi.spyOn(localStorage, 'setItem');
+    const transaction = vi.spyOn(db, 'transaction');
+
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/offline command store/i);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
+  });
+
+  it('rejects a physical cross-owner command-store key collision before restore writes', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const basePkg = await exportMinimalDataSafetyPackage(db);
+    const embedded = getEmbeddedCommandStoreExport(basePkg);
+    const collisionCommand = createOfflineSyncCommand({
+      ownerUserId: 'user-1',
+      installationId: 'installation-1',
+      deviceId: 'device-1',
+      entityType: 'task',
+      entityId: 'task-1',
+      projectId: 'project-1',
+      command: 'task.update',
+      intent: { field: 'content' },
+      normalizedResultPatch: { id: 'task-1', projectId: 'project-1', content: 'collision' },
+      operationId: 'collision-op',
+      nowMs: Date.parse('2026-06-16T00:00:00.000Z'),
+    });
+    embedded.commands.push({
+      key: 'user-1:command:collision-op',
+      ownerUserId: 'user-1',
+      operationId: 'collision-op',
+      entityType: 'task',
+      entityId: 'task-1',
+      command: collisionCommand,
+      status: 'pending',
+      createdAt: '2026-06-16T00:00:00.000Z',
+      updatedAt: '2026-06-16T00:00:00.000Z',
+      schemaVersion: 1,
+    });
+    const pkg = buildOfflineCommandDataSafetyPackage({
+      storeExport: embedded,
+      exportedAt: basePkg.exportedAt,
+      ownerUserId: 'user-1',
+      app: basePkg.app,
+      localData: basePkg.localData,
+      localState: basePkg.localState,
+      syncSnapshot: basePkg.syncSnapshot,
+      replayLog: basePkg.replayLog,
+      lastWriteExplain: basePkg.lastWriteExplain,
+    });
+    await putRawOfflineCommandRecord({
+      key: 'user-1:command:collision-op',
+      ownerUserId: 'user-2',
+      operationId: 'foreign-operation',
+      entityType: 'task',
+      entityId: 'foreign-task',
+      command: { type: 'task.update' },
+      status: 'pending',
+      createdAt: '2026-06-16T00:00:00.000Z',
+      updatedAt: '2026-06-16T00:00:00.000Z',
+      schemaVersion: 1,
+    });
+    const markerKey = `${DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX}.user-1`;
+    localStorage.removeItem(markerKey);
+    const setItem = vi.spyOn(localStorage, 'setItem');
+    const transaction = vi.spyOn(db, 'transaction');
+
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/restore key conflict/i);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(transaction).not.toHaveBeenCalled();
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
+  });
+
+  it('keeps malformed entity and cursor shapes with usable keys during strict export', async () => {
     await putStoreValue(db, DB_CONFIG.stores.projects, project);
     await putStoreValue(db, DB_CONFIG.stores.tasks, task);
     await putStoreValue(db, DB_CONFIG.stores.connections, connection);
@@ -412,22 +609,6 @@ describe('data-safety IndexedDB adapter', () => {
     await putStoreValue(db, DB_CONFIG.stores.projects, { id: 'project-malformed', name: 'valid id survives shape filter' });
     await putStoreValue(db, DB_CONFIG.stores.tasks, { id: 'task-malformed', content: 'valid id survives shape filter' });
     await putStoreValue(db, DB_CONFIG.stores.syncCursors, { key: 'project:user-1:project-malformed', cursor: null });
-
-    const tx = db.transaction([
-      DB_CONFIG.stores.projects,
-      DB_CONFIG.stores.tasks,
-      DB_CONFIG.stores.connections,
-      DB_CONFIG.stores.syncCursors,
-    ], 'readwrite');
-    tx.objectStore(DB_CONFIG.stores.projects).put({ id: '', name: 'missing usable id' });
-    tx.objectStore(DB_CONFIG.stores.tasks).put({ id: '', content: 'missing usable id' });
-    tx.objectStore(DB_CONFIG.stores.connections).put({ id: '', source: 'task-1', target: 'task-1' });
-    tx.objectStore(DB_CONFIG.stores.syncCursors).put({ key: '', cursor: {} });
-    await new Promise<void>((resolve, reject) => {
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
-      tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
-    });
 
     const pkg = await exportDataSafetyPackageFromIndexedDb(db, {
       exportedAt: '2026-06-16T00:00:00.000Z',
@@ -442,6 +623,310 @@ describe('data-safety IndexedDB adapter', () => {
       'project:user-1:project-1',
       'project:user-1:project-malformed',
     ]);
+  });
+
+  it('rejects filtered primary rows and preserves their exact physical keys in raw evidence', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    await putStoreValue(db, DB_CONFIG.stores.connections, connection);
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, cursor);
+    await putStoreValue(db, DB_CONFIG.stores.meta, meta);
+    const rawTransaction = db.transaction([
+      DB_CONFIG.stores.projects,
+      DB_CONFIG.stores.tasks,
+      DB_CONFIG.stores.connections,
+      DB_CONFIG.stores.syncCursors,
+    ], 'readwrite');
+    rawTransaction.objectStore(DB_CONFIG.stores.projects).put({ id: '', name: 'missing usable id' });
+    rawTransaction.objectStore(DB_CONFIG.stores.tasks).put({ id: '', content: 'missing usable id' });
+    rawTransaction.objectStore(DB_CONFIG.stores.connections).put({ id: '', source: 'task-1', target: 'task-1' });
+    rawTransaction.objectStore(DB_CONFIG.stores.syncCursors).put({ key: '', cursor: {} });
+    await new Promise<void>((resolve, reject) => {
+      rawTransaction.oncomplete = () => resolve();
+      rawTransaction.onerror = () => reject(rawTransaction.error);
+      rawTransaction.onabort = () => reject(rawTransaction.error ?? new Error('transaction aborted'));
+    });
+    const before = await Promise.all([
+      getAllStoreValues(db, DB_CONFIG.stores.projects),
+      getAllStoreValues(db, DB_CONFIG.stores.tasks),
+      getAllStoreValues(db, DB_CONFIG.stores.connections),
+      getAllStoreValues(db, DB_CONFIG.stores.syncCursors),
+    ]);
+
+    const error = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).code).toBe(PRIMARY_RAW_EVIDENCE_REQUIRED_CODE);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.invalidEntityRowCounts).toMatchObject({
+      projects: 1,
+      tasks: 1,
+      connections: 1,
+    });
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.invalidCursorRowCount).toBe(1);
+    const raw = await readPrimaryRawEvidence({ db });
+    expect(raw.ownerProven).toBe(false);
+    expect(raw.deviceScoped).toBe(true);
+    expect(raw.stores.find(store => store.name === DB_CONFIG.stores.projects)?.rows)
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({ physicalKey: '', value: { id: '', name: 'missing usable id' } }),
+      ]));
+    expect(raw.stores.find(store => store.name === DB_CONFIG.stores.syncCursors)?.rows)
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({ physicalKey: '', value: { key: '', cursor: {} } }),
+      ]));
+    expect(await Promise.all([
+      getAllStoreValues(db, DB_CONFIG.stores.projects),
+      getAllStoreValues(db, DB_CONFIG.stores.tasks),
+      getAllStoreValues(db, DB_CONFIG.stores.connections),
+      getAllStoreValues(db, DB_CONFIG.stores.syncCursors),
+    ])).toEqual(before);
+  });
+
+  it('rejects extra meta rows and retains their raw physical keys without mutation', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.meta, meta);
+    await putStoreValue(db, DB_CONFIG.stores.meta, { key: 'extra-meta', raw: 'unrepresented metadata' });
+    const before = await getAllStoreValues(db, DB_CONFIG.stores.meta);
+
+    const error = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.unexpectedMetaRowCount).toBe(2);
+    const raw = await readPrimaryRawEvidence({ db });
+    expect(raw.stores.find(store => store.name === DB_CONFIG.stores.meta)?.rows)
+      .toEqual([
+        expect.objectContaining({ physicalKey: 'extra-meta', value: { key: 'extra-meta', raw: 'unrepresented metadata' } }),
+        expect.objectContaining({ physicalKey: 'meta', value: meta }),
+      ]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.meta)).toEqual(before);
+  });
+
+  it('rejects noncanonical primary key schemas and retains out-of-line physical keys in raw evidence', async () => {
+    const dbName = `primary-raw-schema-${crypto.randomUUID()}`;
+    const customDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(dbName, 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore(DB_CONFIG.stores.projects);
+        request.result.createObjectStore(DB_CONFIG.stores.tasks, { keyPath: 'ownerUserId' });
+        request.result.createObjectStore(DB_CONFIG.stores.connections, { keyPath: 'id' });
+        request.result.createObjectStore(DB_CONFIG.stores.meta, { keyPath: 'key' });
+        request.result.createObjectStore(DB_CONFIG.stores.syncCursors, { keyPath: 'key' });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = customDb.transaction([DB_CONFIG.stores.projects, DB_CONFIG.stores.tasks], 'readwrite');
+        tx.objectStore(DB_CONFIG.stores.projects).put({ name: 'date key' }, new Date('2026-12-17T00:00:00.000Z'));
+        tx.objectStore(DB_CONFIG.stores.projects).put({ name: 'binary key' }, new Uint8Array([0, 1, 255]).buffer);
+        tx.objectStore(DB_CONFIG.stores.tasks).put({ ownerUserId: 'user-1', id: 'task-1' });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('transaction aborted'));
+      });
+
+      const error = await exportDataSafetyPackageFromIndexedDb(customDb, {
+        exportedAt: '2026-06-16T00:00:00.000Z',
+        ownerUserId: 'user-1',
+        app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+      }).then(() => null, (rejected: unknown) => rejected);
+
+      expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+      expect((error as PrimaryRawEvidenceRequiredError).assessment.schemaMismatchStoreNames).toEqual(
+        expect.arrayContaining([DB_CONFIG.stores.projects, DB_CONFIG.stores.tasks]),
+      );
+      const raw = await readPrimaryRawEvidence({ db: customDb });
+      const projectRows = raw.stores.find(store => store.name === DB_CONFIG.stores.projects)?.rows ?? [];
+      expect(projectRows).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          physicalKeyKind: 'date',
+          physicalKey: {
+            encoding: 'primary-date-key',
+            encodingVersion: 1,
+            milliseconds: Date.parse('2026-12-17T00:00:00.000Z'),
+          },
+        }),
+        expect.objectContaining({
+          physicalKeyKind: 'binary',
+          physicalKey: expect.objectContaining({ bytes: [0, 1, 255] }),
+        }),
+      ]));
+      expect(customDb.version).toBe(1);
+    } finally {
+      customDb.close();
+      await new Promise<void>(resolve => {
+        const request = indexedDB.deleteDatabase(dbName);
+        request.onsuccess = () => resolve();
+        request.onerror = () => resolve();
+        request.onblocked = () => resolve();
+      });
+    }
+  });
+
+  it('rejects foreign primary cursor and meta attribution without relabeling their raw rows', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.meta, {
+      key: 'meta',
+      lastAuthenticatedUser: { userId: 'user-2' },
+    });
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, {
+      key: 'project:user-2:project-2',
+      scope: 'project',
+      userId: 'user-2',
+      projectId: 'project-2',
+      cursor: { updatedAt: '2026-12-17T00:00:00.000Z' },
+    });
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, {
+      key: 'project:user-1:project-1',
+      scope: 'project',
+      userId: 'user-1',
+      projectId: 'project-2',
+      cursor: { updatedAt: '2026-12-17T00:00:00.000Z' },
+    });
+    const before = {
+      meta: await getAllStoreValues(db, DB_CONFIG.stores.meta),
+      cursors: await getAllStoreValues(db, DB_CONFIG.stores.syncCursors),
+    };
+
+    const error = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment).toMatchObject({
+      cursorOwnerMismatchRowCount: 2,
+      metaOwnerMismatch: true,
+    });
+    const raw = await readPrimaryRawEvidence({ db });
+    expect(raw.ownerProven).toBe(false);
+    expect(raw.deviceScoped).toBe(true);
+    expect(raw.stores.find(store => store.name === DB_CONFIG.stores.meta)?.rows)
+      .toContainEqual(expect.objectContaining({
+        physicalKey: 'meta',
+        value: expect.objectContaining({ lastAuthenticatedUser: { userId: 'user-2' } }),
+      }));
+    expect(raw.stores.find(store => store.name === DB_CONFIG.stores.syncCursors)?.rows)
+      .toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          physicalKey: 'project:user-2:project-2',
+          value: expect.objectContaining({ userId: 'user-2', projectId: 'project-2' }),
+        }),
+        expect.objectContaining({
+          physicalKey: 'project:user-1:project-1',
+          value: expect.objectContaining({ userId: 'user-1', projectId: 'project-2' }),
+        }),
+      ]));
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.meta)).toEqual(before.meta);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.syncCursors)).toEqual(before.cursors);
+  });
+
+  it('rejects foreign entity owner fields without mutating or relabeling rows', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, { ...project, ownerUserId: 'user-2' });
+    await putStoreValue(db, DB_CONFIG.stores.tasks, { ...task, userId: 'user-1' });
+    await putStoreValue(db, DB_CONFIG.stores.connections, {
+      ...connection,
+      ownerUserId: 'user-2',
+      userId: 'user-2',
+    });
+    const before = {
+      projects: await getAllStoreValues(db, DB_CONFIG.stores.projects),
+      tasks: await getAllStoreValues(db, DB_CONFIG.stores.tasks),
+      connections: await getAllStoreValues(db, DB_CONFIG.stores.connections),
+    };
+
+    const error = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment).toMatchObject({
+      entityOwnerMismatchRowCounts: { projects: 1, tasks: 0, connections: 1 },
+      entityProjectScopeMismatchRowCounts: { projects: 0, tasks: 0, connections: 0 },
+      metaOwnerMismatch: false,
+    });
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'entity-owner-mismatch:projects:1',
+        'entity-owner-mismatch:connections:1',
+      ]),
+    );
+    const raw = await readPrimaryRawEvidence({ db });
+    expect(raw.stores.find(store => store.name === DB_CONFIG.stores.projects)?.rows)
+      .toContainEqual(expect.objectContaining({
+        value: expect.objectContaining({ id: 'project-1', ownerUserId: 'user-2' }),
+      }));
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.projects)).toEqual(before.projects);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.tasks)).toEqual(before.tasks);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.connections)).toEqual(before.connections);
+  });
+
+  it('rejects entity and cursor project scopes outside captured project rows', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, { ...project, ownerUserId: 'user-1' });
+    await putStoreValue(db, DB_CONFIG.stores.tasks, {
+      ...task,
+      id: 'task-foreign-scope',
+      userId: 'user-1',
+      projectId: 'project-foreign',
+    });
+    await putStoreValue(db, DB_CONFIG.stores.connections, {
+      ...connection,
+      ownerUserId: 'user-1',
+      projectId: 'project-1',
+    });
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, {
+      key: 'project:user-1:project-foreign',
+      scope: 'project',
+      userId: 'user-1',
+      projectId: 'project-foreign',
+      cursor: { updatedAt: '2026-12-17T00:00:00.000Z', entityType: 'task', id: 'task-1' },
+      committedAt: '2026-12-17T00:00:01.000Z',
+    });
+    const before = {
+      tasks: await getAllStoreValues(db, DB_CONFIG.stores.tasks),
+      cursors: await getAllStoreValues(db, DB_CONFIG.stores.syncCursors),
+    };
+
+    const error = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment).toMatchObject({
+      entityOwnerMismatchRowCounts: { projects: 0, tasks: 0, connections: 0 },
+      entityProjectScopeMismatchRowCounts: { projects: 0, tasks: 1, connections: 0 },
+      cursorOwnerMismatchRowCount: 0,
+      cursorProjectScopeMismatchRowCount: 1,
+    });
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'entity-project-scope-mismatch:tasks:1',
+        'cursor-project-scope-mismatch:1',
+      ]),
+    );
+    const raw = await readPrimaryRawEvidence({ db });
+    expect(raw.stores.find(store => store.name === DB_CONFIG.stores.tasks)?.rows)
+      .toContainEqual(expect.objectContaining({
+        value: expect.objectContaining({ projectId: 'project-foreign' }),
+      }));
+    expect(raw.stores.find(store => store.name === DB_CONFIG.stores.syncCursors)?.rows)
+      .toContainEqual(expect.objectContaining({
+        physicalKey: 'project:user-1:project-foreign',
+      }));
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.tasks)).toEqual(before.tasks);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.syncCursors)).toEqual(before.cursors);
   });
 
   it('validates before restore and keeps IndexedDB unchanged when the package is invalid', async () => {
@@ -1099,6 +1584,48 @@ describe('data-safety IndexedDB adapter', () => {
     expect(localStorage.getItem(`${DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX}.user-1`)).toBeNull();
   });
 });
+
+async function exportMinimalDataSafetyPackage(db: IDBDatabase): Promise<DataSafetyExportPackage> {
+  await putStoreValue(db, DB_CONFIG.stores.meta, meta);
+  return await exportDataSafetyPackageFromIndexedDb(db, {
+    exportedAt: '2026-06-16T00:02:00.000Z',
+    ownerUserId: 'user-1',
+    app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+  });
+}
+
+function getEmbeddedCommandStoreExport(
+  pkg: DataSafetyExportPackage,
+): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> {
+  const metaRecord = pkg.localData.meta as { offlineCommandStore?: unknown } | null;
+  const embedded = metaRecord?.offlineCommandStore;
+  if (!embedded || typeof embedded !== 'object' || Array.isArray(embedded)) {
+    throw new Error('test package did not include an embedded offline command store');
+  }
+  return embedded as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
+}
+
+function putRawOfflineCommandRecord(record: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(OFFLINE_COMMAND_STORE_DB_NAME, 2);
+    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      for (const storeName of Object.values(OFFLINE_COMMAND_STORE_NAMES)) {
+        if (!request.result.objectStoreNames.contains(storeName)) {
+          request.result.createObjectStore(storeName, { keyPath: 'key' });
+        }
+      }
+    };
+    request.onsuccess = () => {
+      const rawDb = request.result;
+      const tx = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readwrite');
+      tx.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).put(record);
+      tx.oncomplete = () => { rawDb.close(); resolve(); };
+      tx.onerror = () => { rawDb.close(); reject(tx.error); };
+      tx.onabort = () => { rawDb.close(); reject(tx.error ?? new Error('raw command-store transaction aborted')); };
+    };
+  });
+}
 
 function makeLaunchSnapshotFixture(ownerUserId: string, savedAt: string): {
   v1: string;

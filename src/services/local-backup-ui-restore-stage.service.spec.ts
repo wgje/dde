@@ -17,7 +17,11 @@ import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-met
 import { IndexedDBService } from '../app/core/state/persistence';
 import { SyncStateService } from '../app/core/services/sync/sync-state.service';
 import { TombstoneService } from '../app/core/services/sync/tombstone.service';
-import { createOfflineCommandStore } from './sync/offline-command-store';
+import {
+  createOfflineCommandStore,
+  OFFLINE_COMMAND_STORE_DB_NAME,
+  OFFLINE_COMMAND_STORE_NAMES,
+} from './sync/offline-command-store';
 import {
   quarantineAttachmentCleanupEvidence,
   readAttachmentCleanupQuarantineEnvelope,
@@ -913,6 +917,98 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     expect(() => service.createOperations(input)).toThrow(/conflict/i);
   });
 
+  it('rejects malformed embedded command-store records before creating stage operations', () => {
+    const backup = withEmbeddedCommandStore(makeConflictBackup(), {
+      schemaVersion: 1,
+      ownerUserId: OWNER_USER_ID,
+      projections: [{
+        key: `${OWNER_USER_ID}:projection:task:wrong-task`,
+        ownerUserId: OWNER_USER_ID,
+        entityType: 'task',
+        entityId: 'task-1',
+        value: { fields: { id: 'task-1' }, fieldVersions: {} },
+        version: 1,
+        updatedAt: '2026-12-08T00:00:20.000Z',
+        schemaVersion: 1,
+      }],
+      commands: [],
+      audits: [],
+      quarantine: [],
+      conflictEvidence: [],
+    });
+    const service = makeStageService();
+
+    expect(() => service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    })).toThrow(/restore key mismatch/i);
+  });
+
+  it('rejects a physical cross-owner command-store collision before the first stage write', async () => {
+    const backup = withEmbeddedCommandStore(makeConflictBackup(), {
+      schemaVersion: 1,
+      ownerUserId: OWNER_USER_ID,
+      projections: [],
+      commands: [{
+        key: `${OWNER_USER_ID}:command:collision-op`,
+        ownerUserId: OWNER_USER_ID,
+        operationId: 'collision-op',
+        entityType: 'task',
+        entityId: 'task-1',
+        command: { type: 'task.update' },
+        status: 'pending',
+        createdAt: '2026-12-08T00:00:20.000Z',
+        updatedAt: '2026-12-08T00:00:20.000Z',
+        schemaVersion: 1,
+      }],
+      audits: [],
+      quarantine: [],
+      conflictEvidence: [],
+    });
+    await putRawOfflineCommandRecord({
+      key: `${OWNER_USER_ID}:command:collision-op`,
+      ownerUserId: 'other-owner',
+      operationId: 'foreign-operation',
+      entityType: 'task',
+      entityId: 'foreign-task',
+      command: { type: 'task.update' },
+      status: 'pending',
+      createdAt: '2026-12-08T00:00:10.000Z',
+      updatedAt: '2026-12-08T00:00:10.000Z',
+      schemaVersion: 1,
+    });
+    const replaceAtomically = vi.fn(async () => undefined);
+    const service = makeStageService(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        readCurrent: vi.fn(async () => makeSnapshots().metadata),
+        replaceAtomically,
+      },
+    );
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    const marker = makeStageMarker();
+    operations.decodePreImage(marker);
+
+    await expect(operations.apply('metadata', makeContext(marker)))
+      .rejects.toThrow(/restore key conflict/i);
+    expect(replaceAtomically).not.toHaveBeenCalled();
+  });
+
   it('surfaces false conflict persistence so the stage protocol can roll back', async () => {
     const saveConflict = vi.fn(async () => false);
     const service = makeStageService(undefined, { saveConflict });
@@ -1397,6 +1493,59 @@ function makeQueuedAction() {
     timestamp: 1,
     retryCount: 0,
   };
+}
+
+function withEmbeddedCommandStore(
+  backup: BackupData,
+  offlineCommandStore: unknown,
+): BackupData {
+  const mutable = backup as BackupData & { localState: Record<string, unknown> };
+  mutable.localState = {
+    ...mutable.localState,
+    dataSafety: {
+      schemaVersion: '1.0.0',
+      exportedAt: '2026-12-08T00:00:20.000Z',
+      ownerUserId: OWNER_USER_ID,
+      syncSnapshot: {
+        syncState: { lastSyncTime: null, pendingCount: 0 },
+        projectCursors: [],
+        queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+      },
+      replayLog: [],
+      replayPlan: {
+        idempotencyKey: 'stage-command-store-preflight',
+        ownerUserId: OWNER_USER_ID,
+        exportedAt: '2026-12-08T00:00:20.000Z',
+        steps: [],
+        summary: { replayable: 0, inspectOnly: 0, retryQueue: 0, actionQueue: 0, auditLog: 0 },
+      },
+      lastWriteExplain: null,
+      offlineCommandStore,
+    },
+  };
+  return mutable;
+}
+
+function putRawOfflineCommandRecord(record: Record<string, unknown>): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(OFFLINE_COMMAND_STORE_DB_NAME, 2);
+    request.onerror = () => reject(request.error);
+    request.onupgradeneeded = () => {
+      for (const storeName of Object.values(OFFLINE_COMMAND_STORE_NAMES)) {
+        if (!request.result.objectStoreNames.contains(storeName)) {
+          request.result.createObjectStore(storeName, { keyPath: 'key' });
+        }
+      }
+    };
+    request.onsuccess = () => {
+      const rawDb = request.result;
+      const tx = rawDb.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readwrite');
+      tx.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).put(record);
+      tx.oncomplete = () => { rawDb.close(); resolve(); };
+      tx.onerror = () => { rawDb.close(); reject(tx.error); };
+      tx.onabort = () => { rawDb.close(); reject(tx.error ?? new Error('raw command-store transaction aborted')); };
+    };
+  });
 }
 
 function makeConflictBackup(): BackupData {

@@ -44,7 +44,8 @@ import { registerDisasterBackupLocalStateSpecs } from './disaster-backup-local-s
 import { registerDisasterBackupReconciliationIdbSpecs } from './disaster-backup-reconciliation-idb.spec-helpers';
 import { registerDisasterBackupOwnerScopeSpecs } from './disaster-backup-owner-scope.spec-helpers';
 import { registerDisasterBackupOwnerRestoreSpecs } from './disaster-backup-owner-restore.spec-helpers';
-import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
+import { createProjectConflictRecordFingerprint, type ConflictRecord } from './conflict-storage.helpers';
+import { createLegacySettledConflictMirrorFingerprint } from './conflict-storage-source-merge.helpers';
 import { RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE } from './retry-queue-raw-evidence';
 import { RetryQueueService } from '../core-bridge';
 import {
@@ -67,6 +68,12 @@ import {
   buildTaskReplayIdentityConflictError,
 } from './action-queue-task-conflict-evidence.helpers';
 import { buildDeadLetterRetryAction } from './action-queue-storage-dead-letter-transition.helpers';
+import { DB_CONFIG } from '../app/core/state/persistence/indexeddb.service';
+import {
+  PRIMARY_RAW_EVIDENCE_REQUIRED_CODE,
+  PrimaryRawEvidenceRequiredError,
+  readPrimaryRawEvidence,
+} from './primary-raw-evidence';
 
 import {
   createBackupTableClient,
@@ -126,17 +133,30 @@ function createLocalBackupService(
   return Injector.create({ providers: [
     { provide: DisasterBackupService, useClass: DisasterBackupService },
     { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-    { provide: AuthService, useValue: { currentUserId: vi.fn(currentUserId) } },
+    { provide: AuthService, useValue: { currentUserId: vi.fn(currentUserId), captureAuthIdentityFence: vi.fn(() => `fence-${currentUserId() ?? 'none'}`) } },
     { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
     { provide: UiStateService, useValue: { layoutDirection: signal('ltr'), floatingWindowPref: signal('auto') } },
     { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
     { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
     { provide: BlackBoxService, useValue: { entriesMap: signal(new Map(entries.map(row => [String(row['id']), row]))) } },
     { provide: ConflictStorageService, useValue: {
-      // Match the actual pending projection: retirement evidence is opt-in.
-      getAllConflicts: vi.fn((options: { includeResolved?: boolean } = {}) => Promise.resolve(
-        conflicts.filter(record => options.includeResolved || !record['acknowledged']),
-      )),
+      readAllConflictEvidenceForExport: vi.fn((expected: { ownerUserId: string }) => {
+        const byProject = new Map<string, Record<string, unknown>>();
+        for (const record of conflicts) {
+          const projectId = record['projectId'];
+          const ownerUserId = record['ownerUserId'];
+          if (typeof projectId === 'string'
+            && (!ownerUserId || ownerUserId === expected.ownerUserId)) {
+            byProject.set(projectId, record);
+          }
+        }
+        return Promise.resolve({
+          status: 'captured',
+          entries: [...byProject].map(([projectId, record]) => ({
+            projectId, indexedDb: null, fallback: record,
+          })),
+        });
+      }),
     } },
     { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
     { provide: ExternalSourceLinkService, useValue: {
@@ -149,6 +169,34 @@ function createLocalBackupService(
       ? [{ provide: RetryQueueService, useFactory: retryQueueFactory }]
       : []),
   ] }).get(DisasterBackupService);
+}
+
+async function seedPrimaryDatabase(rows: Array<[string, Record<string, unknown>]> = []): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open(DB_CONFIG.name, DB_CONFIG.version);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.projects)) db.createObjectStore(DB_CONFIG.stores.projects, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.tasks)) db.createObjectStore(DB_CONFIG.stores.tasks, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.connections)) db.createObjectStore(DB_CONFIG.stores.connections, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.meta)) db.createObjectStore(DB_CONFIG.stores.meta, { keyPath: 'key' });
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.syncCursors)) db.createObjectStore(DB_CONFIG.stores.syncCursors, { keyPath: 'key' });
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (rows.length === 0) {
+        db.close();
+        resolve();
+        return;
+      }
+      const tx = db.transaction([...new Set(rows.map(([store]) => store))], 'readwrite');
+      for (const [storeName, value] of rows) tx.objectStore(storeName).put(value);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('primary seed aborted')); };
+    };
+    request.onerror = () => reject(request.error);
+  });
 }
 
 function createRemoteBackupService(
@@ -164,13 +212,13 @@ function createRemoteBackupService(
   return Injector.create({ providers: [
     { provide: DisasterBackupService, useClass: DisasterBackupService },
     { provide: LoggerService, useValue: { category: () => logger } },
-    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
     { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
     { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
     { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
     { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
     { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-    { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+    { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
     { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
     { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
     { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -181,7 +229,7 @@ function createRemoteBackupService(
 function createActionQueueOwnerStorageService(): ActionQueueOwnerStorageService {
   return Injector.create({ providers: [
     { provide: ActionQueueOwnerStorageService, useClass: ActionQueueOwnerStorageService },
-    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+    { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
     { provide: QueueBackupService, useValue: { backupQueue: vi.fn() } },
     { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
     { provide: ToastService, useValue: { info: vi.fn(), error: vi.fn(), warning: vi.fn() } },
@@ -310,13 +358,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -365,13 +413,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -414,13 +462,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => null) } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => null), captureAuthIdentityFence: vi.fn(() => 'fence-none') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('ltr'), floatingWindowPref: signal('auto') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -545,7 +593,7 @@ describe('DisasterBackupService', () => {
     try {
       const evidence = await createLocalBackupService().readRawExportEvidence(
         () => [createProject()],
-        { ownerUserId: 'user-1', authFence: null },
+        { ownerUserId: 'user-1', authFence: 'fence-user-1' },
       );
       expect(evidence.localState.userPreferences).toMatchObject({
         schemaVersion: 1,
@@ -559,6 +607,353 @@ describe('DisasterBackupService', () => {
     } finally {
       getItemSpy.mockRestore();
     }
+  });
+
+  it('rejects filtered primary evidence strictly and preserves exact raw rows through the raw exit', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1', name: 'valid' }],
+      [DB_CONFIG.stores.projects, { id: '', name: 'broken project' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-1' }],
+      [DB_CONFIG.stores.connections, { id: 'connection-1' }],
+      [DB_CONFIG.stores.meta, { key: 'meta' }],
+      [DB_CONFIG.stores.meta, { key: 'extra-meta', raw: 'unrepresented' }],
+    ]);
+    const service = createLocalBackupService();
+
+    const error = await service.buildLocalBlob([createProject()], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).code).toBe(PRIMARY_RAW_EVIDENCE_REQUIRED_CODE);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.invalidEntityRowCounts)
+      .toMatchObject({ [DB_CONFIG.stores.projects]: 1 });
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.unexpectedMetaRowCount).toBe(2);
+
+    const raw = await service.readRawExportEvidence(
+      () => [createProject()],
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+    const primary = raw.localState.primaryStoreEvidence;
+    expect(primary).toMatchObject({ restorable: false, deviceScoped: true, ownerProven: false });
+    expect(primary?.stores.find(store => store.name === DB_CONFIG.stores.projects)?.rows)
+      .toContainEqual({ physicalKey: '', physicalKeyKind: 'string', value: { id: '', name: 'broken project' } });
+    expect(primary?.stores.find(store => store.name === DB_CONFIG.stores.meta)?.rows).toEqual([
+      { physicalKey: 'extra-meta', physicalKeyKind: 'string', value: { key: 'extra-meta', raw: 'unrepresented' } },
+      { physicalKey: 'meta', physicalKeyKind: 'string', value: { key: 'meta' } },
+    ]);
+  });
+
+  it('returns explicit partial companion coverage while retaining a foreign primary cursor row', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.syncCursors, {
+        key: 'project:user-1:project-1',
+        scope: 'task',
+        userId: 'user-2',
+        projectId: 'project-1',
+        cursor: { updatedAt: '2026-03-11T00:00:00.000Z', entityType: 'task', id: 'task-9' },
+        committedAt: '2026-03-11T00:00:01.000Z',
+      }],
+    ]);
+
+    const raw = await createLocalBackupService().readRawExportEvidence(
+      () => [createProject()],
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+
+    expect(raw.localState.partialEvidence?.reasonCodes).toEqual(
+      expect.arrayContaining(['owner-scoped-evidence-unverified', 'companion-owner-mismatch']),
+    );
+    expect(raw.localState.coverage).toMatchObject({
+      cursorStoreRead: false,
+      cursors: { missingProjectIds: ['project-1'] },
+    });
+    expect(raw.localState.primaryStoreEvidence).toMatchObject({
+      restorable: false,
+      deviceScoped: true,
+      ownerProven: false,
+    });
+    const cursorStore = raw.localState.primaryStoreEvidence?.stores
+      .find(store => store.name === DB_CONFIG.stores.syncCursors);
+    expect(cursorStore?.rows).toEqual([expect.objectContaining({
+      physicalKey: 'project:user-1:project-1',
+      value: expect.objectContaining({ userId: 'user-2' }),
+    })]);
+  });
+
+  it('rejects raw export when the owner changes while primary evidence is being read', async () => {
+    await seedPrimaryDatabase([[DB_CONFIG.stores.projects, { id: 'project-1' }]]);
+    let ownerUserId = 'user-1';
+    const service = createLocalBackupService([], undefined, undefined, () => ownerUserId);
+    const originalOpenCursor = IDBObjectStore.prototype.openCursor;
+    vi.spyOn(IDBObjectStore.prototype, 'openCursor').mockImplementation(function (this: IDBObjectStore) {
+      const request = originalOpenCursor.call(this);
+      ownerUserId = 'user-2';
+      return request;
+    });
+
+    await expect(service.readRawExportEvidence(
+      () => [createProject()],
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    )).rejects.toThrow(/owner changed/i);
+  });
+
+  it('rejects strict export when captured physical entities are missing from the authoritative projection', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1', name: 'physical project' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-1', content: 'physical task', projectId: 'project-1' }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-1', source: 'task-1', target: 'task-1', projectId: 'project-1',
+      }],
+    ]);
+    const before = await readPrimaryRawEvidence();
+    const projected = { ...createProject(), id: 'project-extra', tasks: [], connections: [] };
+    const service = createLocalBackupService();
+
+    const error = await service.buildLocalBlob([projected], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'projection-missing-projects:1',
+        'projection-missing-tasks:1',
+        'projection-missing-connections:1',
+      ]),
+    );
+    expect((await readPrimaryRawEvidence()).stores).toEqual(before.stores);
+
+    const raw = await service.readRawExportEvidence(
+      () => [projected],
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+    expect(raw.localState.primaryStoreEvidence?.stores
+      .find(store => store.name === DB_CONFIG.stores.projects)?.rows)
+      .toContainEqual(expect.objectContaining({
+        physicalKey: 'project-1',
+        value: expect.objectContaining({ id: 'project-1' }),
+      }));
+  });
+
+  it('rejects duplicate projection project IDs even when the physical database is missing', async () => {
+    const original = createProject();
+    const projection = [
+      original,
+      { ...createProject(), name: 'duplicate project', tasks: [], connections: [] },
+    ];
+    const service = createLocalBackupService();
+
+    const error = await service.buildLocalBlob(projection, {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining(['projection-duplicate-project-ids:1']),
+    );
+    const raw = await service.readRawExportEvidence(
+      () => projection,
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+    expect(raw.source.projects.map(project => project['id'])).toEqual(['project-1', 'project-1']);
+  });
+
+  it('rejects duplicate task and connection IDs across projects and preserves raw projection and physical rows', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1' }],
+      [DB_CONFIG.stores.projects, { id: 'project-2' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-1', projectId: 'project-1' }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-1', source: 'task-1', target: 'task-1', projectId: 'project-1',
+      }],
+    ]);
+    const before = await readPrimaryRawEvidence();
+    const projectOne = createProject();
+    projectOne.tasks.push({ ...projectOne.tasks[0] });
+    const projectTwo = {
+      ...createProject(),
+      id: 'project-2',
+      name: 'second project',
+      tasks: [{ ...projectOne.tasks[0] }],
+      connections: [{ ...projectOne.connections[0] }],
+    };
+    const extra = {
+      ...createProject(),
+      id: 'project-extra',
+      name: 'extra project',
+      tasks: [{ ...projectOne.tasks[0], id: 'task-extra' }],
+      connections: [{ ...projectOne.connections[0], id: 'conn-extra' }],
+    };
+    const projection = [projectOne, projectTwo, extra];
+    const service = createLocalBackupService();
+
+    const error = await service.buildLocalBlob(projection, {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'projection-duplicate-task-ids:1',
+        'projection-duplicate-connection-ids:1',
+      ]),
+    );
+    expect((await readPrimaryRawEvidence()).stores).toEqual(before.stores);
+
+    const raw = await service.readRawExportEvidence(
+      () => projection,
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+    const rawProjects = raw.source.projects as Array<{ id?: unknown; tasks?: unknown[] }>;
+    expect(rawProjects.map(project => project.id)).toEqual(['project-1', 'project-2', 'project-extra']);
+    expect(rawProjects[0]?.tasks).toHaveLength(2);
+    expect(rawProjects[1]?.tasks).toHaveLength(1);
+    expect(raw.localState.primaryStoreEvidence?.stores
+      .find(store => store.name === DB_CONFIG.stores.tasks)?.rows)
+      .toContainEqual(expect.objectContaining({
+        physicalKey: 'task-1',
+        value: expect.objectContaining({ projectId: 'project-1' }),
+      }));
+  });
+
+  it('rejects projection mutation during deferred primary evidence so the gate and payload stay on one captured snapshot', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1' }],
+      [DB_CONFIG.stores.projects, { id: 'project-2' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-2', projectId: 'project-2' }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-2', source: 'task-2', target: 'task-2', projectId: 'project-2',
+      }],
+    ]);
+    const originalProjection: Array<ReturnType<typeof createProject>> = [
+      { ...createProject(), tasks: [], connections: [] },
+    ];
+    const lateProject = {
+      ...createProject(),
+      id: 'project-2',
+      tasks: [{ ...createProject().tasks[0], id: 'task-2' }],
+      connections: [{ ...createProject().connections[0], id: 'conn-2' }],
+    };
+    let mutated = false;
+    const originalOpenCursor = IDBObjectStore.prototype.openCursor;
+    const cursorSpy = vi.spyOn(IDBObjectStore.prototype, 'openCursor').mockImplementation(function (this: IDBObjectStore) {
+      const request = originalOpenCursor.call(this);
+      if (!mutated && this.name === DB_CONFIG.stores.tasks) {
+        mutated = true;
+        originalProjection.push(lateProject);
+      }
+      return request;
+    });
+
+    let error: unknown;
+    try {
+      error = await createLocalBackupService().buildLocalBlob(originalProjection, {
+        autoBackupEnabled: false,
+        autoBackupIntervalMs: 900000,
+      }).then(() => null, (rejected: unknown) => rejected);
+    } finally {
+      cursorSpy.mockRestore();
+    }
+
+    expect(mutated).toBe(true);
+    expect(originalProjection).toHaveLength(2);
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'projection-missing-projects:1',
+        'projection-missing-tasks:1',
+        'projection-missing-connections:1',
+      ]),
+    );
+  });
+
+  it('keeps strict export complete for newer, extra-memory, soft-deleted, and legacy projectId-less physical rows', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1', name: 'older physical project' }],
+      [DB_CONFIG.stores.tasks, {
+        id: 'task-1', content: 'older physical task', deletedAt: '2026-12-16T00:00:00.000Z',
+      }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-1', source: 'task-1', target: 'task-1', title: 'older physical connection',
+        deletedAt: '2026-12-16T00:00:00.000Z',
+      }],
+    ]);
+    const before = await readPrimaryRawEvidence();
+    const current = createProject();
+    current.name = 'newer memory project';
+    current.tasks[0].content = 'newer memory task';
+    current.tasks[0].deletedAt = '2026-12-16T00:00:00.000Z';
+    current.connections[0].title = 'newer memory connection';
+    current.connections[0].deletedAt = '2026-12-16T00:00:00.000Z';
+    const extra = {
+      ...createProject(),
+      id: 'project-extra',
+      name: 'extra memory project',
+      tasks: [{ ...current.tasks[0], id: 'task-extra', content: 'extra memory task' }],
+      connections: [{ ...current.connections[0], id: 'conn-extra', title: 'extra memory connection' }],
+    };
+
+    const { payload } = await createLocalBackupService().buildLocalBlob([current, extra], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    });
+
+    expect(payload.projects.map(project => project.id)).toEqual(['project-1', 'project-extra']);
+    expect(payload.tasks.find(item => item.id === 'task-1')?.content).toBe('newer memory task');
+    expect(payload.tasks.find(item => item.id === 'task-extra')?.content).toBe('extra memory task');
+    expect(payload.connections.find(item => item.id === 'conn-1')?.title).toBe('newer memory connection');
+    expect(payload.connections.find(item => item.id === 'conn-extra')?.title).toBe('extra memory connection');
+    expect((await readPrimaryRawEvidence()).stores).toEqual(before.stores);
+  });
+
+  it('rejects cross-project foreign assignment even when the entity ID exists in memory', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1' }],
+      [DB_CONFIG.stores.projects, { id: 'project-2' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-1', projectId: 'project-1' }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-1', source: 'task-1', target: 'task-1', projectId: 'project-1',
+      }],
+    ]);
+    const before = await readPrimaryRawEvidence();
+    const projectOne = { ...createProject(), tasks: [], connections: [] };
+    const projectTwo = { ...createProject(), id: 'project-2' };
+
+    const error = await createLocalBackupService().buildLocalBlob([projectOne, projectTwo], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'projection-task-project-mismatch:1',
+        'projection-connection-project-mismatch:1',
+      ]),
+    );
+    expect((await readPrimaryRawEvidence()).stores).toEqual(before.stores);
+  });
+
+  it('keeps foreign physical owners fail-closed before projection coverage', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1', ownerUserId: 'user-2' }],
+    ]);
+    const projected = { ...createProject(), tasks: [], connections: [] };
+
+    const error = await createLocalBackupService().buildLocalBlob([projected], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment).toMatchObject({
+      entityOwnerMismatchRowCounts: { projects: 1, tasks: 0, connections: 0 },
+    });
   });
 
   it('buildLocalPayload should export the current owner dock snapshot', async () => {
@@ -1543,13 +1938,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('ltr'), floatingWindowPref: signal('auto') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn(() => null) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn(), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -1561,10 +1956,16 @@ describe('DisasterBackupService', () => {
     vi.stubGlobal('Blob', blobConstructor);
 
     try {
-      await expect(injector.get(DisasterBackupService).buildLocalBlob([createProject()], {
+      const error = await injector.get(DisasterBackupService).buildLocalBlob([createProject()], {
         autoBackupEnabled: false,
         autoBackupIntervalMs: 900000,
-      })).rejects.toThrow(/sync cursor/i);
+      }).then(() => null, (rejected: unknown) => rejected);
+      expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+      expect((error as PrimaryRawEvidenceRequiredError).assessment).toMatchObject({
+        cursorOwnerMismatchRowCount: 1,
+      });
+      expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons)
+        .toContain('cursor-owner-mismatch:1');
       expect(digest).not.toHaveBeenCalled();
       expect(blobConstructor).not.toHaveBeenCalled();
     } finally {
@@ -1582,13 +1983,13 @@ describe('DisasterBackupService', () => {
       providers: [
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: LoggerService, useValue: { category: () => logger } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1') } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => 'user-1'), captureAuthIdentityFence: vi.fn(() => 'fence-user-1') } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
         { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
         { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
-        { provide: ConflictStorageService, useValue: { getAllConflicts: vi.fn().mockResolvedValue([]) } },
+        { provide: ConflictStorageService, useValue: { readAllConflictEvidenceForExport: vi.fn().mockResolvedValue({ status: 'captured', entries: [] }) } },
         { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
@@ -1675,7 +2076,7 @@ describe('DisasterBackupService', () => {
         { provide: DisasterBackupService, useClass: DisasterBackupService },
         { provide: ConflictStorageService, useClass: ConflictStorageService },
         { provide: LoggerService, useValue: { category: () => logger } },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => currentUserId) } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => currentUserId), captureAuthIdentityFence: vi.fn(() => `fence-${currentUserId}`) } },
         { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
         { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
         { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
@@ -1702,6 +2103,14 @@ describe('DisasterBackupService', () => {
       conflictedFields: ['title'],
       acknowledged: false,
     });
+    await conflictStorage.saveConflict({
+      projectId: 'orphan-project',
+      localProject: { ...createProject(), id: 'orphan-project', name: 'Orphan Evidence' },
+      conflictedAt: '2026-03-12T00:01:00.000Z',
+      localVersion: 5,
+      reason: 'field_conflict',
+      acknowledged: false,
+    });
 
     currentUserId = 'user-2';
     await conflictStorage.saveConflict({
@@ -1717,12 +2126,48 @@ describe('DisasterBackupService', () => {
     });
 
     currentUserId = 'user-1';
+    await conflictStorage.refreshConflictCount();
+    const fallbackKey = 'nanoflow.conflict.user-1.project-1';
+    const fallbackRaw = JSON.stringify({
+      projectId: 'project-1',
+      ownerUserId: 'user-1',
+      localProject: { ...createProject(), name: 'Fallback Mirror' },
+      conflictedAt: '2026-03-11T23:59:00.000Z',
+      localVersion: 2,
+      reason: 'field_conflict',
+      acknowledged: false,
+    });
+    localStorage.setItem(fallbackKey, fallbackRaw);
+    const orphanFallbackKey = 'nanoflow.conflict.user-1.orphan-project';
+    const orphanFallbackRaw = JSON.stringify({
+      projectId: 'orphan-project',
+      ownerUserId: 'user-1',
+      localProject: { ...createProject(), id: 'orphan-project', name: 'Orphan Fallback' },
+      conflictedAt: '2026-03-12T00:02:00.000Z',
+      localVersion: 6,
+      reason: 'field_conflict',
+      acknowledged: false,
+    });
+    localStorage.setItem(orphanFallbackKey, orphanFallbackRaw);
+    const promoted = await conflictStorage.getConflict('project-1');
+    expect(promoted?.localProject.name).toBe('Inbox');
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
+    const getAllConflictsSpy = vi.spyOn(conflictStorage, 'getAllConflicts');
     const payload = await service.buildLocalPayload([createProject()], {
       autoBackupEnabled: true,
       autoBackupIntervalMs: 900000,
     });
 
+    expect(getAllConflictsSpy).not.toHaveBeenCalled();
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
+    expect(localStorage.getItem(orphanFallbackKey)).toBe(orphanFallbackRaw);
     expect(payload.localState?.conflicts).toEqual([
+      expect.objectContaining({
+        ownerUserId: 'user-1',
+        projectId: 'orphan-project',
+        localVersion: 6,
+        localProject: expect.objectContaining({ name: 'Orphan Fallback' }),
+      }),
       expect.objectContaining({
         ownerUserId: 'user-1',
         projectId: 'project-1',
@@ -1730,6 +2175,106 @@ describe('DisasterBackupService', () => {
         localProject: expect.objectContaining({ name: 'Inbox' }),
       }),
     ]);
+    const evidence = (payload.localState as {
+      conflictStorageEvidence?: Array<{
+        projectId: string;
+        indexedDb: { localProject: { name: string } } | null;
+        fallback: { localProject: { name: string } } | null;
+      }>;
+    } | undefined)?.conflictStorageEvidence;
+    expect(evidence).toEqual([
+      expect.objectContaining({
+        projectId: 'orphan-project',
+        indexedDb: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Orphan Evidence' }) }),
+        fallback: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Orphan Fallback' }) }),
+      }),
+      expect.objectContaining({
+        projectId: 'project-1',
+        indexedDb: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Inbox' }) }),
+        fallback: expect.objectContaining({ localProject: expect.objectContaining({ name: 'Fallback Mirror' }) }),
+      }),
+    ]);
+
+    const currentProjectConflict = await conflictStorage.getConflict('project-1');
+    expect(currentProjectConflict).not.toBeNull();
+    expect(await conflictStorage.deleteConflict('project-1', 'user-1', {
+      expectedRecord: currentProjectConflict!,
+    })).toBe(true);
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
+    const afterDeletePayload = await service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: true,
+      autoBackupIntervalMs: 900000,
+    });
+    expect(afterDeletePayload.localState?.conflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        projectId: 'project-1',
+        acknowledged: true,
+        settledMirrorFingerprints: expect.any(Array),
+      }),
+    ]));
+    const afterDeleteEvidence = (afterDeletePayload.localState as {
+      conflictStorageEvidence?: Array<{ projectId: string }>;
+    } | undefined)?.conflictStorageEvidence;
+    expect(afterDeleteEvidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ projectId: 'project-1' }),
+    ]));
+
+    const legacyMarker = createLegacySettledConflictMirrorFingerprint(
+      JSON.parse(fallbackRaw) as ConflictRecord,
+    );
+    const conflictDb = await (conflictStorage as unknown as {
+      getDb(): Promise<IDBDatabase>;
+    }).getDb();
+    await new Promise<void>((resolve, reject) => {
+      const transaction = conflictDb.transaction('conflicts', 'readwrite');
+      const store = transaction.objectStore('conflicts');
+      const request = store.get('user-1::project-1');
+      request.onsuccess = () => {
+        const tombstone = request.result as Record<string, unknown> | null;
+        if (!tombstone) {
+          reject(new Error('expected a settled tombstone before legacy compatibility check'));
+          transaction.abort();
+          return;
+        }
+        store.put({ ...tombstone, settledMirrorFingerprints: [legacyMarker] });
+      };
+      transaction.oncomplete = () => resolve();
+      transaction.onerror = () => reject(transaction.error ?? new Error('legacy tombstone write failed'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('legacy tombstone write aborted'));
+    });
+
+    const afterLegacyPayload = await service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: true,
+      autoBackupIntervalMs: 900000,
+    });
+    expect(afterLegacyPayload.localState?.conflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        projectId: 'project-1',
+        acknowledged: true,
+        settledMirrorFingerprints: [legacyMarker],
+      }),
+    ]));
+    const afterLegacyEvidence = (afterLegacyPayload.localState as {
+      conflictStorageEvidence?: Array<{
+        projectId: string;
+        indexedDb: Record<string, unknown> | null;
+        fallback: Record<string, unknown> | null;
+      }>;
+    } | undefined)?.conflictStorageEvidence;
+    expect(afterLegacyEvidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        projectId: 'project-1',
+        indexedDb: expect.objectContaining({
+          acknowledged: true,
+          settledMirrorFingerprints: [legacyMarker],
+        }),
+        fallback: expect.objectContaining({
+          acknowledged: false,
+          localProject: expect.objectContaining({ name: 'Fallback Mirror' }),
+        }),
+      }),
+    ]));
+    expect(localStorage.getItem(fallbackKey)).toBe(fallbackRaw);
   });
 
   registerDisasterBackupLocalStateSpecs({

@@ -8,6 +8,7 @@ import type {
   AndroidWidgetBootstrapCallbackResult,
 } from '../services/widget-binding.service';
 import type { AndroidWidgetBootstrapRequest } from '../utils/startup-entry-intent';
+import { WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY } from '../utils/widget-bootstrap-entry-location';
 import { SupabaseClientService } from '../services/supabase-client.service';
 import { WidgetBootstrapStatusComponent } from './widget-bootstrap-status.component';
 import { startWidgetBootstrapEntry } from './widget-bootstrap-entry';
@@ -97,21 +98,25 @@ function callbackResult(): AndroidWidgetBootstrapCallbackResult {
   };
 }
 
-function fakeSupabase(ownerId: string | null) {
+function fakeSupabase(
+  ownerId: string | null,
+  options: { clientAvailable?: boolean } = {},
+) {
   const unsubscribe = vi.fn();
+  const clientAvailable = options.clientAvailable ?? ownerId !== null;
   return {
     isConfigured: true,
-    clientAsync: vi.fn(async () => ownerId === null ? null : {
+    clientAsync: vi.fn(async () => clientAvailable ? {
       auth: {
         getSession: vi.fn(async () => ({
-          data: { session: { user: { id: ownerId } } },
+          data: { session: ownerId === null ? null : { user: { id: ownerId } } },
           error: null,
         })),
         onAuthStateChange: vi.fn(() => ({
           data: { subscription: { unsubscribe } },
         })),
       },
-    }),
+    } : null),
   } as unknown as SupabaseClientService;
 }
 
@@ -131,6 +136,8 @@ beforeAll(() => {
       message: ['message', 1, null],
       role: ['role', 1, null],
       visible: ['visible', 1, null],
+      actionLabel: ['actionLabel', 1, null],
+      actionHandler: ['actionHandler', 1, null],
     };
   }
 });
@@ -196,6 +203,55 @@ describe('minimal Android widget bootstrap entry', () => {
       expect(fake.replace).not.toHaveBeenCalled();
     } finally {
       window.removeEventListener('nanoflow:boot-stage', onBootStage);
+      handle.destroy();
+    }
+  });
+
+  it('offers an explicit same-origin login handoff without callback, replay, or URL secrets', async () => {
+    document.body.innerHTML = '<app-root></app-root>';
+    const fake = createFakeWindow(bootstrapHref());
+    const completeAndroidBootstrap = vi.fn(async (_request: AndroidWidgetBootstrapRequest) => ({
+      ok: true as const,
+      value: callbackResult(),
+    }));
+    const handle = await startWidgetBootstrapEntry({
+      windowRef: fake.windowRef,
+      documentRef: document,
+      providers: [{
+        provide: SupabaseClientService,
+        useValue: fakeSupabase(null, { clientAvailable: true }),
+      }],
+      completeAndroidBootstrap,
+    });
+
+    try {
+      await vi.waitFor(() => {
+        const button = handle.root.querySelector('[data-testid="widget-bootstrap-open-login"]');
+        expect(button?.textContent).toContain('打开 NanoFlow 登录');
+      });
+      const retainedStorage = new Map(fake.values);
+      expect(retainedStorage.has(ANDROID_WIDGET_BOOTSTRAP_STORAGE_KEY)).toBe(true);
+      expect(retainedStorage.has(ANDROID_WIDGET_STARTUP_INTENT_STORAGE_KEY)).toBe(true);
+      expect(completeAndroidBootstrap).not.toHaveBeenCalled();
+      expect(fake.replace).not.toHaveBeenCalled();
+      expect(fake.assign).not.toHaveBeenCalled();
+
+      const loginButton = handle.root.querySelector(
+        '[data-testid="widget-bootstrap-open-login"]',
+      ) as HTMLButtonElement;
+      loginButton.click();
+
+      expect(fake.replace).toHaveBeenCalledTimes(1);
+      expect(fake.replace).toHaveBeenCalledWith('https://nanoflow.test/');
+      expect(fake.assign).not.toHaveBeenCalled();
+      expect(completeAndroidBootstrap).not.toHaveBeenCalled();
+      expect(handle.runtime?.pendingCallback()).toBeNull();
+      expect(fake.values.get(ANDROID_WIDGET_BOOTSTRAP_STORAGE_KEY))
+        .toBe(retainedStorage.get(ANDROID_WIDGET_BOOTSTRAP_STORAGE_KEY));
+      expect(fake.values.get(ANDROID_WIDGET_STARTUP_INTENT_STORAGE_KEY))
+        .toBe(retainedStorage.get(ANDROID_WIDGET_STARTUP_INTENT_STORAGE_KEY));
+      expect(fake.values.get(WORKSPACE_LOGIN_HANDOFF_STORAGE_KEY)).toBe('1');
+    } finally {
       handle.destroy();
     }
   });

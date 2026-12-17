@@ -137,6 +137,56 @@ Boundaries:
 Contract: [../contracts/legacy-retry-device-evidence.md](../contracts/legacy-retry-device-evidence.md).
 ## Recovery Verification
 
+### Strict restore boundaries
+
+The IndexedDB adapter captures all five primary stores before replacing them.
+Malformed rows, unsupported key paths, unknown database upgrades and an
+unattributable owner block replacement; they are not filtered into a seemingly
+valid rollback image. Input and owner scope are detached before asynchronous
+preflight. A synchronous failure while scheduling clear/put aborts the whole
+transaction so other connections cannot observe a committed empty table.
+
+Marker acquisition failure must not remove another run's marker. Recovery
+diagnostics retain the acquisition/cleanup outcome and distinguish uncertainty
+from a successful rollback. Keep the original database and evidence exports
+when strict restore cannot establish its preconditions.
+
+Conflict settlement retains original fallback rows and records a versioned
+SHA-256 acknowledgement instead of repeating entire payloads in marker keys.
+Capacity exhaustion blocks settlement rather than deleting retained evidence.
+Older marker formats remain readable. Automatic promotion alone does not
+authorize removal of a concurrent fallback writer's data.
+
+### Primary raw evidence
+
+Primary evidence captures projects, tasks, connections, metadata and sync
+cursors in one existing-database readonly cursor transaction. Each row carries
+its physical primary key and observed object-store schema. Missing or unread
+stores, aborts and wrong schemas are explicit coverage failures, not empty
+tables. The device-scoped envelope has ownerProven=false and restorable=false;
+retaining a foreign row does not attribute it to the exporting account.
+Date and nonfinite numeric physical keys, including compound-key leaves, use
+versioned descriptors so split JSON serialization preserves their types.
+Complete backup also requires every captured physical entity ID to appear in
+the fixed authoritative projection, with matching project assignment where
+known. Extra/newer memory entities are allowed. Missing or ambiguous coverage
+uses the typed raw-evidence exit instead of replacing memory with old rows.
+
+The primary value codec is iterative. Ordinary JSON rows keep their shape;
+special structured-clone values use a flat StructuredCloneGraph envelope with
+reference IDs, preserving cycles/shared references, Map/Set entries, binary
+buffers and view offsets, Blob/File bytes, dates and special scalars. Ordinary
+object and Error accessors are inspected without invocation; exotic subclasses
+and proxies are outside this guarantee. Per-row node, entry, depth and binary-byte budgets return
+explicit partial evidence and paths when exhausted. Such a descriptor is an
+inspection aid, never a complete replacement for the retained database bytes.
+The generic raw-evidence serializer retains its independent rejection rules.
+Raw download can serialize the already encoded primary graph separately when
+the generic whole-package node budget is exceeded. Companion fields are then
+encoded independently; unavailable fields carry omission markers and partial
+reason codes. This is a per-row/per-field bound, not a global output-size bound.
+Assembly uses object composition rather than string placeholders.
+
 Minimum:
 
 ```bash

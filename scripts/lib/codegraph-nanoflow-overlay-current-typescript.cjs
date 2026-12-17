@@ -51,6 +51,33 @@ for (const [, paths] of descriptor.scalarTypeGroups) {
   }
   paths.sort();
 }
+// Class-method local interfaces mirror the complete function-local interface
+// branch already emitted by the producer, including nested objects, arrays and scalars.
+const localInterfaceSource = 'typescript.functions[].localDeclarations.interfaces';
+const localInterfaceTarget = 'typescript.classes[].methods[].localDeclarations.interfaces';
+const localInterfaceObjectSource = localInterfaceSource + '[]';
+const localInterfaceObjectTarget = localInterfaceTarget + '[]';
+for (const [name, keys, orders] of [...descriptor.objectRules]) {
+  if (!name.startsWith(localInterfaceObjectSource)) continue;
+  const target = localInterfaceObjectTarget + name.slice(localInterfaceObjectSource.length);
+  if (descriptor.objectRules.some(([existing]) => existing === target)) {
+    throw new Error('current-typescript-local-interface-rule-already-present');
+  }
+  descriptor.objectRules.push([target, [...keys], orders.map(order => [...order])]);
+}
+for (const name of [...descriptor.arrayPaths]) {
+  if (name !== localInterfaceSource && !name.startsWith(localInterfaceSource + '[')) continue;
+  const target = localInterfaceTarget + name.slice(localInterfaceSource.length);
+  if (!descriptor.arrayPaths.includes(target)) descriptor.arrayPaths.push(target);
+}
+for (const [, paths] of descriptor.scalarTypeGroups) {
+  for (const name of [...paths]) {
+    if (!name.startsWith(localInterfaceSource + '[')) continue;
+    const target = localInterfaceTarget + name.slice(localInterfaceSource.length);
+    if (!paths.includes(target)) paths.push(target);
+  }
+  paths.sort();
+}
 descriptor.arrayPaths.sort();
 descriptor.objectRules.sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
 

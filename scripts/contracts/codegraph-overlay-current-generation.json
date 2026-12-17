@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "protocol": "codegraph-overlay-generation-v1",
   "sourcePolicyDigest": "ca78ea5e17d32399faac676bcab26fc1d7f48186a89792774d37a6b8549d0ca3",
-  "overlaySchemaDigest": "ea33354aa1cc122b7537a37122509cad6cb15c39409f8a370108cc0bc5b1a935",
+  "overlaySchemaDigest": "f6e82528751c28383f66dc57d013796daeb2e2b111f0d791fec9d0c5173333de",
   "patterns": {
     "generationId": "^g-[a-f0-9]{64}$",
     "sequence": "^[1-9][0-9]{0,19}$",

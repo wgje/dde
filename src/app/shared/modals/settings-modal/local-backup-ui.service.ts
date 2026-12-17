@@ -22,6 +22,7 @@ import {
   type DataSafetyMetadataRestoreCounts,
 } from '../../../../services/import-backup-conversion.helpers';
 import { BackupDataSafetyMetadataRestoreService } from '../../../../services/backup-data-safety-metadata-restore.service';
+import { preflightOfflineCommandStoreFromBackup } from '../../../../services/sync/offline-command-data-safety-bridge';
 import { DisasterBackupService } from '../../../../services/disaster-backup.service';
 import { hasAttachmentCleanupEvidence } from '../../../../services/attachment-cleanup-quarantine.helpers';
 import { ProjectStateService } from '../../../../services/project-state.service';
@@ -520,6 +521,8 @@ export class LocalBackupUIService {
     let transaction: Awaited<ReturnType<LocalBackupUiRestoreTransactionService['prepare']>> | null = null;
     let preparedAborted = false;
     try {
+      await preflightOfflineCommandStoreFromBackup(context.rawBackupData, context.ownerUserId);
+      this.requireRestoreContextCurrent(context);
       const evidence = context.rawBackupData.localState?.attachmentRestoreHoldRegistry;
       if (evidence !== undefined) {
         // Imported receipts are read-only evidence. Preserve them before touching

@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import java.util.concurrent.atomic.AtomicBoolean
@@ -451,9 +452,12 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       appWidgetId: Int,
       partialUpdate: Boolean = false, store: NanoflowWidgetStore = NanoflowWidgetStore(context),
       authoritativeTicket: NanoflowWidgetAuthoritativeRefreshTicket? = null,
-      commitIfCurrent: ((() -> Unit) -> Boolean) = ::nanoflowWidgetCommitUnconditionally,
+      commitIfCurrent: ((() -> Unit) -> Boolean)? = null,
       afterApply: () -> Unit = ::nanoflowWidgetNoop,
     ): Boolean {
+      val ticketGuarded = commitIfCurrent != null && authoritativeTicket == null
+      val publicationCommit = commitIfCurrent ?: ::nanoflowWidgetCommitUnconditionally
+      val publicationAnchor = store.beginRenderPublication(appWidgetId)
       val model = if (authoritativeTicket == null) {
         repository.buildRenderModel(appWidgetId = appWidgetId)
       } else {
@@ -464,48 +468,36 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       NanoflowWidgetReplayEvidenceVisibilityIndex.refreshAsync(context, diagnosticBinding) { NanoflowWidgetRefreshWorker.enqueue(context, "evidence-visibility") }
       runCatching { NanoflowWidgetReplayEvidenceShareExporter.cleanupStale(context) }
       val views = NanoflowWidgetRenderer.render(context, appWidgetId, model, showReplayDiagnostics)
-      // 【2026-04-24 根因修复】跨 layout 切换（focus ↔ gate）时 partiallyUpdateAppWidget
-      // 无法改 layoutRes，旧结构（如 focus 布局右下角的 refresh_list）会保留 pendingIntent，
-      // 吞掉用户点击。对比签名决定：签名变化必须 full update。
       val newSignature = NanoflowWidgetRenderer.resolveLayoutSignature(model, showReplayDiagnostics)
       val lastSignature = store.readLastAppliedLayoutSignature(appWidgetId)
-      val effectivePartial =
-        partialUpdate &&
-          !shouldForceNanoflowWidgetFullUpdate(model) &&
-          lastSignature != null &&
-          lastSignature == newSignature
-      fun commitPublication(block: () -> Unit): Boolean {
-        val ticket = authoritativeTicket ?: return commitIfCurrent(block)
-        var generationAccepted = false
-        val ticketAccepted = ticket.commitIfCurrent {
-          generationAccepted = commitIfCurrent(block)
-        }
-        return ticketAccepted && generationAccepted
-      }
-      val applied = commitPublication {
-        if (effectivePartial) {
+      // Cross-layout switches must use full update so stale PendingIntents cannot survive.
+      val allowPartialUpdate = partialUpdate && !shouldForceNanoflowWidgetFullUpdate(model)
+      val applied = store.commitRenderPublication(
+        anchor = publicationAnchor,
+        authoritativeTicket = authoritativeTicket,
+        commitIfCurrent = publicationCommit,
+        newSignature = newSignature,
+        expectedLastSignature = lastSignature,
+        allowPartialUpdate = allowPartialUpdate,
+        localTicketGuarded = ticketGuarded,
+        afterPublish = afterApply,
+      ) { safePartialUpdate ->
+        if (safePartialUpdate) {
           appWidgetManager.partiallyUpdateAppWidget(appWidgetId, views)
         } else {
           appWidgetManager.updateAppWidget(appWidgetId, views)
         }
-        afterApply()
       }
       if (!applied) return false
-      if (lastSignature != newSignature) {
-        if (!store.persistSignatureIfCurrent(authoritativeTicket, appWidgetId, newSignature)) return false
-        if (partialUpdate && lastSignature != null && !commitPublication {
-            NanoflowWidgetTelemetry.info(
-              "widget_layout_signature_changed_full_update",
-              mapOf(
-                "appWidgetId" to appWidgetId,
-                "from" to lastSignature,
-                "to" to newSignature,
-              ),
-            )
-          }
-        ) {
-          return false
-        }
+      if (partialUpdate && lastSignature != null && lastSignature != newSignature) {
+        NanoflowWidgetTelemetry.info(
+          "widget_layout_signature_changed_full_update",
+          mapOf(
+            "appWidgetId" to appWidgetId,
+            "from" to lastSignature,
+            "to" to newSignature,
+          ),
+        )
       }
       return true
     }
@@ -725,6 +717,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
 
     /** 同时刷新 widget 内全部集合视图的数据。 */
     fun notifyActionListsDataChanged(appWidgetManager: AppWidgetManager, appWidgetId: Int) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
       appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_tab_list)
       appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_content_list)
       appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_gate_actions_list)

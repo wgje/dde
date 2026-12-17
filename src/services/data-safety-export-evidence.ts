@@ -2,6 +2,10 @@ import { DB_CONFIG } from '../app/core/state/persistence/indexeddb.service';
 import type { UnknownRecord } from './data-safety-indexeddb-local-state';
 import type { DataSafetyAttachmentCleanupEntry } from './data-safety-package';
 import type { Project } from '../models';
+import {
+  isPrimaryRawEvidenceRequiredError,
+  type PrimaryRawEvidence,
+} from './primary-raw-evidence';
 
 export const RAW_EVIDENCE_SCHEMA_VERSION = '1.0.0' as const;
 
@@ -76,6 +80,11 @@ export interface RawEvidenceLocalState {
     ownerUserId: string;
     metadata: RawEvidenceCleanupMetadata;
     entries: RawEvidenceCleanupEntry[];
+  };
+  /** Device-scoped, inspect-only primary store evidence. Never strict restore input. */
+  primaryStoreEvidence?: PrimaryRawEvidence;
+  partialEvidence?: {
+    reasonCodes: string[];
   };
   [key: string]: unknown;
 }
@@ -267,7 +276,9 @@ export async function adaptDataSafetyExport<T>(
       deferredCloudUserState: strict.deferredCloudUserState ?? false,
     };
   } catch (error) {
-    if (!isConnectionIdentityExportError(error) && !options.isRawEvidenceError?.(error)) {
+    if (!isConnectionIdentityExportError(error)
+      && !isPrimaryRawEvidenceRequiredError(error)
+      && !options.isRawEvidenceError?.(error)) {
       throw error;
     }
     const rawEvidenceReason = error instanceof Error ? error.message : 'Raw evidence export required';
@@ -307,26 +318,27 @@ export function buildRawEvidenceRead(
 ): RawEvidenceRead {
   const clonedProjects = structuredClone(projects) as unknown as UnknownRecord[];
   assertRowOwners(clonedProjects, ownerUserId, 'project');
-  const tasks = clonedProjects.flatMap(project => cloneArray(project['tasks'], 'tasks'));
-  const connections = clonedProjects.flatMap(project => cloneArray(project['connections'], 'connections'));
-  assertRowOwners(tasks, ownerUserId, 'task');
-  assertRowOwners(connections, ownerUserId, 'connection');
-  const projectIds = new Set(clonedProjects.map(project => String(project['id'])));
+  const { projectIds, tasks, connections } = collectProjectChildren(clonedProjects, ownerUserId);
+  const ownerPrefix = `project:${ownerUserId}:`;
   for (const rawRow of localState.projectCursors) {
     if (!rawRow || typeof rawRow !== 'object' || Array.isArray(rawRow)) {
       throw new EvidenceOwnerMismatchError('Raw sync cursor row is malformed');
     }
     const row = rawRow as UnknownRecord;
     const expectedKey = row['key'];
-    if (typeof expectedKey !== 'string' || !expectedKey.startsWith(`project:${ownerUserId}:`)) {
+    if (typeof expectedKey !== 'string' || !expectedKey.startsWith(ownerPrefix)) {
       throw new EvidenceOwnerMismatchError('Raw sync cursor belongs to another owner');
     }
-    if (!projectIds.has(expectedKey.slice(`project:${ownerUserId}:`.length))) {
+    const projectId = expectedKey.slice(ownerPrefix.length);
+    if (!projectIds.has(projectId)) {
       throw new EvidenceOwnerMismatchError('Raw sync cursor cannot be attributed to an expected owner project');
     }
-    const rowUser = row['userId'];
-    if (rowUser !== undefined && rowUser !== null && rowUser !== ownerUserId) {
-      throw new EvidenceOwnerMismatchError('Raw sync cursor belongs to another owner');
+    assertPresentOwnerFields(row, ownerUserId, 'Raw sync cursor belongs to another owner');
+    if (Object.prototype.hasOwnProperty.call(row, 'projectId')
+      && row['projectId'] !== undefined
+      && row['projectId'] !== null
+      && row['projectId'] !== projectId) {
+      throw new EvidenceOwnerMismatchError('Raw sync cursor project does not match its key');
     }
   }
   assertMetaOwner(localState.storeMeta, ownerUserId);
@@ -339,6 +351,63 @@ export function buildRawEvidenceRead(
       meta: localState.storeMeta === null ? null : structuredClone(localState.storeMeta),
     },
     localState: structuredClone(localState),
+  };
+}
+
+/** Explicit fallback when owner-scoped evidence cannot be verified but device raw evidence was captured. */
+export function buildPartialRawEvidenceLocalState(input: {
+  ownerUserId: string;
+  capturedAt: string;
+  expectedProjectIds: string[];
+  pendingWrites: unknown[];
+  primaryStoreEvidence: PrimaryRawEvidence;
+  cleanupEntries?: Array<RawEvidenceCleanupEntry | DataSafetyAttachmentCleanupEntry>;
+  cleanupMetadata?: RawEvidenceCleanupMetadata;
+  reasonCodes: string[];
+}): RawEvidenceLocalState {
+  const expectedProjectIds = [...new Set(input.expectedProjectIds)].sort();
+  return {
+    offlineSnapshot: {
+      localStorage: null,
+      indexedDb: null,
+      pendingWrites: structuredClone(input.pendingWrites),
+    },
+    ...(input.cleanupMetadata || input.cleanupEntries
+      ? {
+          cleanup: {
+            ownerUserId: input.ownerUserId,
+            metadata: structuredClone(input.cleanupMetadata ?? cleanupMetadataFromEntries(
+              input.ownerUserId,
+              input.cleanupEntries,
+            )),
+            entries: structuredClone(input.cleanupEntries ?? []),
+          },
+        }
+      : {}),
+    projectCursors: [],
+    storeMeta: null,
+    consistency: 'UNVERIFIED',
+    readWindow: {
+      startedAt: input.capturedAt,
+      finishedAt: input.capturedAt,
+      snapshotSource: 'none',
+      cursorSource: 'none',
+      note: 'Owner-scoped companion evidence was not fully verified; primary device-scoped raw evidence is included.',
+    },
+    coverage: {
+      localStorageSnapshot: false,
+      indexedDbSnapshot: false,
+      cursorStoreRead: false,
+      storeMeta: false,
+      pendingWrites: Array.isArray(input.pendingWrites),
+      cursors: {
+        expectedProjectIds,
+        foundProjectIds: [],
+        missingProjectIds: expectedProjectIds,
+      },
+    },
+    primaryStoreEvidence: input.primaryStoreEvidence,
+    partialEvidence: { reasonCodes: [...new Set(input.reasonCodes)] },
   };
 }
 
@@ -363,11 +432,61 @@ function cleanupMetadataFromEntries(
   };
 }
 
+function collectProjectChildren(
+  projects: UnknownRecord[],
+  ownerUserId: string,
+): { projectIds: Set<string>; tasks: UnknownRecord[]; connections: UnknownRecord[] } {
+  const projectIds = new Set<string>();
+  const tasks: UnknownRecord[] = [];
+  const connections: UnknownRecord[] = [];
+  for (const project of projects) {
+    const projectId = String(project['id']);
+    projectIds.add(projectId);
+    const projectTasks = cloneArray(project['tasks'], 'tasks');
+    const projectConnections = cloneArray(project['connections'], 'connections');
+    assertRowOwners(projectTasks, ownerUserId, 'task');
+    assertRowOwners(projectConnections, ownerUserId, 'connection');
+    assertRowsBelongToProject(projectTasks, projectId, 'task');
+    assertRowsBelongToProject(projectConnections, projectId, 'connection');
+    tasks.push(...projectTasks);
+    connections.push(...projectConnections);
+  }
+  return { projectIds, tasks, connections };
+}
+
 function assertRowOwners(rows: UnknownRecord[], ownerUserId: string, label: string): void {
   for (const row of rows) {
-    const rowOwner = row['ownerUserId'] ?? row['userId'];
-    if (rowOwner !== undefined && rowOwner !== null && rowOwner !== ownerUserId) {
-      throw new EvidenceOwnerMismatchError(`Raw ${label} belongs to another owner`);
+    assertPresentOwnerFields(row, ownerUserId, `Raw ${label} belongs to another owner`);
+  }
+}
+
+function assertPresentOwnerFields(
+  row: UnknownRecord,
+  ownerUserId: string,
+  message: string,
+): void {
+  for (const field of ['ownerUserId', 'userId'] as const) {
+    if (!Object.prototype.hasOwnProperty.call(row, field)) continue;
+    const owner = row[field];
+    if (owner !== undefined && owner !== null && owner !== ownerUserId) {
+      throw new EvidenceOwnerMismatchError(message);
+    }
+  }
+}
+
+function assertRowsBelongToProject(
+  rows: UnknownRecord[],
+  projectId: string,
+  label: string,
+): void {
+  for (const row of rows) {
+    // Legacy in-memory tasks/connections may omit projectId; validate every
+    // projectId that is actually present against the enclosing project.
+    if (!Object.prototype.hasOwnProperty.call(row, 'projectId')) continue;
+    const rowProjectId = row['projectId'];
+    if (rowProjectId === undefined || rowProjectId === null) continue;
+    if (rowProjectId !== projectId) {
+      throw new EvidenceOwnerMismatchError(`Raw ${label} project does not match its parent project`);
     }
   }
 }
@@ -558,11 +677,7 @@ function assertSnapshotOwner(raw: string, ownerUserId: string, label: string): v
     throw new EvidenceDbOpenError(`${label} is malformed`, error);
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-  const record = parsed as UnknownRecord;
-  const snapshotOwner = record['ownerUserId'] ?? record['userId'];
-  if (snapshotOwner !== undefined && snapshotOwner !== null && snapshotOwner !== ownerUserId) {
-    throw new EvidenceOwnerMismatchError(`${label} belongs to another owner`);
-  }
+  assertPresentOwnerFields(parsed as UnknownRecord, ownerUserId, `${label} belongs to another owner`);
 }
 
 function assertCursorRow(row: UnknownRecord, ownerUserId: string, projectId: string): void {
@@ -571,19 +686,36 @@ function assertCursorRow(row: UnknownRecord, ownerUserId: string, projectId: str
   if (typeof key !== 'string' || key !== expectedKey) {
     throw new EvidenceOwnerMismatchError('sync cursor cannot be attributed to an expected owner project');
   }
-  if (row['userId'] !== undefined && row['userId'] !== null && row['userId'] !== ownerUserId) {
-    throw new EvidenceOwnerMismatchError('sync cursor belongs to another owner');
-  }
+  assertPresentOwnerFields(row, ownerUserId, 'sync cursor belongs to another owner');
   if (row['projectId'] !== undefined && row['projectId'] !== null && row['projectId'] !== projectId) {
     throw new EvidenceOwnerMismatchError('sync cursor project does not match its key');
   }
 }
 
-function assertMetaOwner(meta: UnknownRecord | null, ownerUserId: string): void {
-  if (!meta) return;
-  const lastAuthenticatedUserId = (meta['lastAuthenticatedUser'] as { userId?: unknown } | undefined)?.userId;
-  if (lastAuthenticatedUserId !== undefined && lastAuthenticatedUserId !== null && lastAuthenticatedUserId !== ownerUserId) {
-    throw new EvidenceOwnerMismatchError('store metadata belongs to another owner');
+function assertMetaOwner(meta: unknown, ownerUserId: string): void {
+  if (meta === undefined || meta === null) return;
+  if (!isOwnerRecord(meta)) {
+    throw new EvidenceOwnerMismatchError('store metadata is malformed');
   }
+  assertPresentOwnerFields(meta, ownerUserId, 'store metadata belongs to another owner');
+  if (!Object.prototype.hasOwnProperty.call(meta, 'lastAuthenticatedUser')) return;
+  const lastAuthenticatedUser = meta['lastAuthenticatedUser'];
+  if (lastAuthenticatedUser === undefined || lastAuthenticatedUser === null) return;
+  if (!isOwnerRecord(lastAuthenticatedUser)) {
+    throw new EvidenceOwnerMismatchError('store metadata lastAuthenticatedUser is malformed');
+  }
+  const lastAuthenticatedUserId = lastAuthenticatedUser['userId'];
+  if (typeof lastAuthenticatedUserId !== 'string' || lastAuthenticatedUserId.length === 0) {
+    throw new EvidenceOwnerMismatchError('store metadata lastAuthenticatedUser is malformed');
+  }
+  assertPresentOwnerFields(
+    lastAuthenticatedUser,
+    ownerUserId,
+    'store metadata lastAuthenticatedUser belongs to another owner',
+  );
+}
+
+function isOwnerRecord(value: unknown): value is UnknownRecord {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 

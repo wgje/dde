@@ -5,9 +5,12 @@ import android.content.DialogInterface
 import android.content.Intent
 import android.net.Uri
 import android.os.Looper
+import androidx.datastore.preferences.core.edit
 import androidx.test.core.app.ApplicationProvider
 import com.google.androidbrowserhelper.trusted.LauncherActivity
 import com.google.androidbrowserhelper.trusted.TwaLauncher
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -18,6 +21,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -289,6 +293,163 @@ class NanoflowTwaLauncherActivityContractTest {
 
     assertTrue(retireIndex >= 0, "onNewIntent must retire the previous generation")
     assertTrue(launchIndex > retireIndex, "the previous generation must retire before relaunch")
+  }
+
+  @Test
+  fun `fresh owner selection persists the register phase for continuation`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val securePreferences = context.getSharedPreferences(
+      "nanoflow-widget-owner-continuation-test",
+      Context.MODE_PRIVATE,
+    )
+    val store = NanoflowWidgetStore(context, securePreferences)
+    context.widgetDataStore.edit { it.clear() }
+    securePreferences.edit().clear().commit()
+    try {
+      val identity = store.ensureDeviceIdentity()
+      val nowMs = 10_000L
+      val appWidgetId = 342
+      val prepared = store.ownerBinding.prepare(appWidgetId, identity, null, nowMs)
+      val contextPending = assertNotNull(
+        (prepared as NanoflowWidgetOwnerPreparation.Ready).state.pending,
+      )
+      val scope = NanoflowWidgetOwnerScope(
+        installationId = identity.installationId,
+        deviceId = identity.deviceId,
+        hostInstanceId = appWidgetId.toString(),
+      )
+      val owner = "66666666-6666-4666-8666-666666666666"
+      assertTrue(store.ownerBinding.select(
+        WidgetOwnerContextPayload(
+          installationId = identity.installationId,
+          deviceId = identity.deviceId,
+          hostInstanceId = appWidgetId.toString(),
+          bootstrapNonce = contextPending.nonce,
+          ownerUserId = owner,
+          instanceId = null,
+        ),
+        scope,
+        nowMs,
+      ))
+
+      val selected = store.ownerBinding.prepare(appWidgetId, identity, null, nowMs)
+      val registerPending = assertNotNull(
+        (selected as NanoflowWidgetOwnerPreparation.Ready).state.pending,
+      )
+      assertEquals(NanoflowWidgetOwnerStage.REGISTER_PENDING, registerPending.stage)
+      assertEquals(owner, registerPending.ownerUserId)
+      assertNotNull(registerPending.instanceId)
+      val pendingBootstrap = assertNotNull(store.readPendingBootstrap(appWidgetId))
+      assertEquals(registerPending.nonce, pendingBootstrap.nonce)
+      assertEquals(registerPending.issuedAtMs, pendingBootstrap.issuedAtMs)
+
+      val rawState = assertNotNull(context.widgetDataStore.data.first()[ownerIdentityKey(appWidgetId)])
+      val decoded = assertNotNull(NanoflowWidgetOwnerIdentity.decode(rawState, scope))
+      assertEquals(
+        registerPending.nonce,
+        verifiedOwnerContextContinuationNonce(
+          ownerState = decoded,
+          pendingBootstrap = pendingBootstrap,
+          expectedNonce = registerPending.nonce,
+          nowMs = nowMs,
+        ),
+      )
+      assertEquals(NanoflowWidgetOwnerStage.OWNER_CONTEXT_PENDING, decoded.lastSuperseded?.stage)
+      assertEquals(contextPending.nonce, decoded.lastSuperseded?.nonce)
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+      securePreferences.edit().clear().commit()
+    }
+  }
+
+  @Test
+  fun `owner context continuation requires durable pending owner stage and nonce`() {
+    val installation = "11111111-1111-4111-8111-111111111111"
+    val device = "22222222-2222-4222-8222-222222222222"
+    val owner = "66666666-6666-4666-8666-666666666666"
+    val instance = "33333333-3333-4333-8333-333333333333"
+    val contextNonce = "44444444-4444-4444-8444-444444444444"
+    val finalNonce = "55555555-5555-4555-8555-555555555555"
+    val issuedAtMs = 10_000L
+    val expiresAtMs = issuedAtMs + NanoflowWidgetOwnerIdentity.ATTEMPT_TTL_MS
+    val scope = NanoflowWidgetOwnerScope(installation, device, "342")
+    val state = NanoflowWidgetOwnerIdentityState(
+      scope = scope,
+      instances = listOf(NanoflowWidgetOwnerInstance(owner, instance)),
+      pending = NanoflowWidgetOwnerAttempt(
+        nonce = finalNonce,
+        issuedAtMs = issuedAtMs,
+        expiresAtMs = expiresAtMs,
+        stage = NanoflowWidgetOwnerStage.REGISTER_PENDING,
+        ownerUserId = owner,
+        instanceId = instance,
+      ),
+    )
+    val pending = PendingBootstrapState(finalNonce, issuedAtMs, requestedPushToken = null)
+
+    assertEquals(finalNonce, verifiedOwnerContextContinuationNonce(state, pending, finalNonce, issuedAtMs))
+    assertNull(verifiedOwnerContextContinuationNonce(null, pending, finalNonce, issuedAtMs))
+    assertNull(verifiedOwnerContextContinuationNonce(state, pending, contextNonce, issuedAtMs))
+    assertNull(
+      verifiedOwnerContextContinuationNonce(
+        state,
+        pending.copy(issuedAtMs = issuedAtMs + 1L),
+        finalNonce,
+        issuedAtMs,
+      ),
+    )
+    assertNull(NanoflowWidgetOwnerIdentity.decode("{corrupt", scope))
+    assertNull(
+      verifiedOwnerContextContinuationNonce(
+        state,
+        pending.copy(nonce = contextNonce),
+        finalNonce,
+        issuedAtMs,
+      ),
+    )
+    assertNull(
+      verifiedOwnerContextContinuationNonce(
+        state,
+        pending,
+        finalNonce,
+        expiresAtMs,
+      ),
+    )
+    assertNull(
+      verifiedOwnerContextContinuationNonce(
+        state.copy(
+          pending = state.pending?.copy(
+            stage = NanoflowWidgetOwnerStage.OWNER_CONTEXT_PENDING,
+            ownerUserId = null,
+            instanceId = null,
+          ),
+        ),
+        pending.copy(nonce = contextNonce),
+        contextNonce,
+        issuedAtMs,
+      ),
+    )
+
+    assertFalse(source.contains("ownerContextContinuations"))
+    assertFalse(source.contains("issueOwnerContextContinuation"))
+    assertFalse(source.contains("getBooleanExtra"))
+    assertFalse(source.contains("\"extra.OWNER_CONTEXT_CONTINUATION\""))
+    assertTrue(source.contains("NanoflowWidgetOwnerIdentity.decode(rawOwnerState, scope) ?: return null"))
+    val intent = functionBody("internal suspend fun intentForOwnerContextContinuation")
+    assertTrue(intent.contains("resolveOwnerContextContinuationNonce("))
+    assertTrue(intent.contains("EXTRA_OWNER_CONTEXT_CONTINUATION_NONCE"))
+    assertFalse(intent.contains("issueOwnerContextContinuation"))
+
+    val resolve = functionBody("private fun resolveLaunchRequest")
+    assertTrue(resolve.contains("getStringExtra(EXTRA_OWNER_CONTEXT_CONTINUATION_NONCE)"))
+    val build = functionBody("private suspend fun buildWidgetLaunchUri")
+    val continuationIndex = build.indexOf("resolveOwnerContextContinuationNonce(")
+    val bridgeIndex = build.indexOf("buildBridgeContext(request.appWidgetId)")
+    val launchIndex = build.indexOf("NanoflowBootstrapContract.buildLaunchUri(")
+    assertTrue(continuationIndex >= 0, "continuation must validate durable owner prefs")
+    assertTrue(build.contains("Widget owner context continuation is no longer current"))
+    assertTrue(bridgeIndex > continuationIndex, "continuation must reuse owner prefs through buildBridgeContext")
+    assertTrue(launchIndex > bridgeIndex, "continuation must build a bootstrap URI rather than an ordinary URL")
   }
 
   @Test

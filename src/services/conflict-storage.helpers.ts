@@ -97,6 +97,8 @@ export interface ConflictRecord {
   decisionGeneration?: string;
   /** 是否已读/已处理 */
   acknowledged?: boolean;
+  /** Explicitly settled mirror fingerprints that must not reopen this durable tombstone. */
+  settledMirrorFingerprints?: string[];
 }
 
 export interface ProjectConflictLocalHandoffIdentity {
@@ -853,6 +855,10 @@ function mergeOperationConflicts(
   }
 
   return merged;
+}
+
+export function isRestorableSettledMirrorFingerprints(value: unknown): value is string[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.every(fingerprint => typeof fingerprint === 'string' && fingerprint.length > 0));
 }
 
 export function isConflictRecordVisible(

@@ -27,13 +27,14 @@ import { DemoTaskPreviewComponent } from './demo-task-preview.component';
 import { DemoPreviewSurfacesComponent } from './demo-preview-surfaces.component';
 import { DemoStartupHintOverlayPreviewComponent } from './demo-startup-hint-overlay-preview.component';
 import { DemoWidgetBootstrapPreviewComponent } from './demo-widget-bootstrap-preview.component';
+import { DemoProjectShellTaskDeepLinkPreviewComponent } from './demo-project-shell-task-deep-link-preview.component';
 import { resolveDemoPreviewScenario } from './demo-preview-registry';
 import { BootStageService } from '../../services/boot-stage.service';
 
 /** Deliberately does not inject workspace/auth/sync/persistence services. */
 @Component({
   selector: 'app-demo-preview-page', standalone: true,
-  imports: [DemoAttachmentHoldPreviewComponent, DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent, DemoStartupHintOverlayPreviewComponent, DemoWidgetBootstrapPreviewComponent],
+  imports: [DemoAttachmentHoldPreviewComponent, DemoWorkspacePreviewComponent, DemoTextViewPreviewComponent, DemoSidebarPreviewComponent, DemoTextFiltersPreviewComponent, DemoTextLayoutPreviewComponent, DemoQueueRestorePreviewComponent, DemoTaskArchivePreviewComponent, DemoDockEntryPreviewComponent, DemoDockFocusPreviewComponent, DemoFlowPanelsPreviewComponent, DemoFeedbackPreviewComponent, DemoFocusShellPreviewComponent, DemoFlowControlsPreviewComponent, DemoTextListsPreviewComponent, DemoControlsPreviewComponent, DemoKnowledgePreviewComponent, DemoDesktopDockPreviewComponent, DemoTaskTreePreviewComponent, DemoBlackBoxPreviewComponent, DemoFlowPreviewComponent, DemoFocusDecisionPreviewComponent, DemoDashboardPreviewComponent, DemoDockPreviewComponent, DemoTaskPreviewComponent, DemoPreviewSurfacesComponent, DemoStartupHintOverlayPreviewComponent, DemoWidgetBootstrapPreviewComponent, DemoProjectShellTaskDeepLinkPreviewComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <main data-testid="dev-preview-page" [attr.data-widget]="widget()">
@@ -57,6 +58,7 @@ import { BootStageService } from '../../services/boot-stage.service';
           @case ('feedback') { <app-demo-feedback-preview [state]="state()" /> }
           @case ('startup-hint') { <app-demo-startup-hint-overlay-preview [state]="state()" /> }
           @case ('widget-bootstrap') { <app-demo-widget-bootstrap-preview [state]="state()" /> }
+          @case ('task-deep-link') { <app-demo-project-shell-task-deep-link-preview [state]="state()" /> }
                   @case ('focus-shell') { <app-demo-focus-shell-preview [state]="state()" /> }
                   @case ('flow-panels') { <app-demo-flow-panels-preview [state]="state()" /> }
                   @case ('controls') { <app-demo-controls-preview [state]="state()" /> }

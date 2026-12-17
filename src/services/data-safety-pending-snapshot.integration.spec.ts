@@ -206,9 +206,12 @@ describe('pending snapshot evidence through the direct DataSafety adapter', () =
     expect(offlineSnapshotWriteOrder.exportOwner(ownerUserId)).toHaveLength(1);
     expect(pkg.localData.projects.map(row => row.id)).toEqual([project.id]);
 
+    current.db.close();
+    await deleteRawIndexedDbDatabase(PRIMARY_DB);
+    harness = await createHarness();
     const cleanOwner = owner('clean');
-    const clean = await exportPackage(current.db, cleanOwner);
-    // Legacy shape preserved for owners without evidence (no mirrors supplied -> null via the bridge).
+    const clean = await exportPackage(harness.db, cleanOwner);
+    // Legacy shape preserved for an owner without working rows or pending evidence.
     expect(clean.localState.offlineSnapshots ?? null).toBeNull();
     expect(clean.integrity.tableCounts.pendingSnapshots).toBeUndefined();
     expect(clean.replayPlan.steps.some(step => step.source === 'pendingSnapshot')).toBe(false);

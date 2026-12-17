@@ -74,7 +74,10 @@ class NanoflowWidgetDurableReplayTest {
       val retry = NanoflowWidgetFocusHintOrchestrator(
         enumerateWidgetIds = { intArrayOf(appWidgetId) },
         persist = afterRestart::persistPendingFocusActiveHint,
-        render = { _, _ -> renderAttempts += 1 },
+        render = { _, _ ->
+          renderAttempts += 1
+          true
+        },
       ).run(event)
       assertEquals(NanoflowWidgetFocusHintOutcome.SUCCESS, retry)
       assertEquals(2, renderAttempts)
@@ -1102,6 +1105,335 @@ class NanoflowWidgetDurableReplayTest {
         NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
       }
     }
+  }
+
+  @Test
+  fun `gate foreground replay rejects a missing widget instance before remote write`() = runBlocking {
+    withBoundStore("device-gate-null-instance", 60, 14_060) { context, store, _, appWidgetId ->
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      val binding = assertNotNull(store.readBinding())
+      val event = event(
+        "gate-null-instance",
+        "operation-gate-null-instance",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      )
+      store.persistDurableReplayEvent(event)
+      var remoteCalls = 0
+      NanoflowWidgetGateActionHandler.remoteActionForTest = {
+        remoteCalls += 1
+        WidgetGateDelivery.CONFIRMED
+      }
+      try {
+        NanoflowWidgetDurableReplayCoordinator.replayGateAction(context, store, event)
+        assertEquals(0, remoteCalls)
+        val stored = store.readDurableReplayEvents().single { it.eventId == event.eventId }
+        assertEquals("rejected", stored.status)
+        assertTrue(stored.lastError.orEmpty().contains("incarnation"))
+      } finally {
+        NanoflowWidgetGateActionHandler.remoteActionForTest = null
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+      }
+    }
+  }
+
+  @Test
+  fun `gate rejection restores the matching optimistic preimage`() = runBlocking {
+    withBoundStore("device-gate-preimage", 61, 14_061) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-preimage",
+        "operation-gate-preimage",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val repository = NanoflowWidgetRepository(context, store)
+
+      val applied = repository.applyOptimisticBlackBoxAction(
+        appWidgetId,
+        entryId,
+        BlackBoxEntryAction.READ,
+        event,
+      )
+      assertTrue(applied is WidgetOptimisticResult.Committed)
+      assertTrue(store.readSummary(appWidgetId)!!.blackBox.previews.isEmpty())
+
+      val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "rejected")
+      assertEquals(NanoflowWidgetGateVisualRecoveryKind.RESTORED, recovery.kind)
+      assertNotNull(recovery.ticket)
+      val restored = assertNotNull(store.readSummary(appWidgetId))
+      assertEquals(entryId, restored.blackBox.previews.single().entryId)
+      assertEquals(null, restored.code)
+    }
+  }
+
+  @Test
+  fun `gate needs review restores prior state with an explicit review marker`() = runBlocking {
+    withBoundStore("device-gate-review", 62, 14_062) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-review",
+        "operation-gate-review",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val repository = NanoflowWidgetRepository(context, store)
+      assertTrue(
+        repository.applyOptimisticBlackBoxAction(
+          appWidgetId,
+          entryId,
+          BlackBoxEntryAction.COMPLETE,
+          event,
+        ) is WidgetOptimisticResult.Committed,
+      )
+
+      val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "needs-review")
+      assertEquals(NanoflowWidgetGateVisualRecoveryKind.NEEDS_REVIEW, recovery.kind)
+      val reviewed = assertNotNull(store.readSummary(appWidgetId))
+      assertEquals(entryId, reviewed.blackBox.previews.single().entryId)
+      assertEquals(WIDGET_GATE_REPLAY_REVIEW_CODE, reviewed.code)
+      assertTrue(reviewed.degradedReasons.contains("gate-replay-needs-review"))
+    }
+  }
+
+  @Test
+  fun `older gate preimage never overwrites a newer publication or selection`() = runBlocking {
+    withBoundStore("device-gate-aba", 63, 14_063) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-aba",
+        "operation-gate-aba",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val repository = NanoflowWidgetRepository(context, store)
+      assertTrue(
+        repository.applyOptimisticBlackBoxAction(
+          appWidgetId,
+          entryId,
+          BlackBoxEntryAction.READ,
+          event,
+        ) is WidgetOptimisticResult.Committed,
+      )
+      val optimistic = assertNotNull(store.readSummary(appWidgetId))
+      commitGateSummary(store, appWidgetId, optimistic)
+
+      val afterAba = store.recoverGateOptimisticVisual(appWidgetId, event, "rejected")
+      assertEquals(NanoflowWidgetGateVisualRecoveryKind.NOT_APPLIED, afterAba.kind)
+      assertTrue(store.readSummary(appWidgetId)!!.blackBox.previews.isEmpty())
+    }
+
+    withBoundStore("device-gate-selection", 64, 14_064) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-selection",
+        "operation-gate-selection",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val repository = NanoflowWidgetRepository(context, store)
+      assertTrue(
+        repository.applyOptimisticBlackBoxAction(
+          appWidgetId,
+          entryId,
+          BlackBoxEntryAction.READ,
+          event,
+        ) is WidgetOptimisticResult.Committed,
+      )
+      store.persistGateSelectedEntryId(appWidgetId, "newer-selection")
+
+      val afterSelection = store.recoverGateOptimisticVisual(appWidgetId, event, "rejected")
+      assertEquals(NanoflowWidgetGateVisualRecoveryKind.NOT_APPLIED, afterSelection.kind)
+      assertTrue(store.readSummary(appWidgetId)!!.blackBox.previews.isEmpty())
+    }
+  }
+
+  @Test
+  fun `privacy mode purges gate preimages and never restores plaintext`() = runBlocking {
+    withBoundStore("device-gate-privacy", 65, 14_065) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-privacy",
+        "operation-gate-privacy",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val repository = NanoflowWidgetRepository(context, store)
+      assertTrue(
+        repository.applyOptimisticBlackBoxAction(
+          appWidgetId,
+          entryId,
+          BlackBoxEntryAction.READ,
+          event,
+        ) is WidgetOptimisticResult.Committed,
+      )
+
+      store.setPrivacyMode(true)
+      val afterPrivacy = context.widgetDataStore.data.first()
+      assertTrue(afterPrivacy.asMap().keys.none { it.name.contains(".gateRollback.") })
+      assertTrue(afterPrivacy.asMap().values.none { it.toString().contains("private gate payload") })
+
+      val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "needs-review")
+      assertEquals(NanoflowWidgetGateVisualRecoveryKind.NEEDS_REVIEW, recovery.kind)
+      val reviewed = assertNotNull(store.readSummary(appWidgetId))
+      assertEquals(WIDGET_GATE_REPLAY_REVIEW_CODE, reviewed.code)
+      assertTrue(context.widgetDataStore.data.first().asMap().values.none {
+        it.toString().contains("private gate payload")
+      })
+    }
+  }
+
+  @Test
+  fun `missing privacy preference is treated as disabled during gate review recovery`() = runBlocking {
+    withBoundStore("device-gate-privacy-null", 66, 14_066) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      context.widgetDataStore.edit { prefs ->
+        prefs.remove(booleanPreferencesKey("settings.privacyMode"))
+      }
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-privacy-null",
+        "operation-gate-privacy-null",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+
+      val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "needs-review")
+      assertEquals(NanoflowWidgetGateVisualRecoveryKind.NEEDS_REVIEW, recovery.kind)
+      assertNotNull(recovery.ticket)
+      assertEquals(WIDGET_GATE_REPLAY_REVIEW_CODE, store.readSummary(appWidgetId)?.code)
+    }
+  }
+
+  @Test
+  fun `gate recovery rechecks widget instance inside the commit transaction`() = runBlocking {
+    withBoundStore("device-gate-instance-race", 67, 14_067) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-instance-race",
+        "operation-gate-instance-race",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val repository = NanoflowWidgetRepository(context, store)
+      assertTrue(
+        repository.applyOptimisticBlackBoxAction(
+          appWidgetId,
+          entryId,
+          BlackBoxEntryAction.READ,
+          event,
+        ) is WidgetOptimisticResult.Committed,
+      )
+      val optimistic = assertNotNull(store.readSummary(appWidgetId))
+      gateRecoveryBeforeCommitForTest = {
+        store.persistInstanceId(appWidgetId, "instance-replaced-before-commit")
+      }
+      try {
+        val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "rejected")
+        assertEquals(NanoflowWidgetGateVisualRecoveryKind.NOT_APPLIED, recovery.kind)
+        assertEquals(optimistic, store.readSummary(appWidgetId))
+      } finally {
+        gateRecoveryBeforeCommitForTest = null
+      }
+    }
+
+    withBoundStore("device-gate-instance-review-race", 68, 14_068) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-instance-review-race",
+        "operation-gate-instance-review-race",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val before = assertNotNull(store.readSummary(appWidgetId))
+      gateRecoveryBeforeCommitForTest = {
+        store.persistInstanceId(appWidgetId, "instance-replaced-before-review-commit")
+      }
+      try {
+        val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "needs-review")
+        assertEquals(NanoflowWidgetGateVisualRecoveryKind.NOT_APPLIED, recovery.kind)
+        assertEquals(before, store.readSummary(appWidgetId))
+        assertNull(store.readSummary(appWidgetId)?.code)
+      } finally {
+        gateRecoveryBeforeCommitForTest = null
+      }
+    }
+  }
+
+  private suspend fun commitGateSummary(
+    store: NanoflowWidgetStore,
+    appWidgetId: Int,
+    summary: WidgetSummaryResponse,
+  ) {
+    val start = store.beginAuthoritativeRefresh(appWidgetId)
+    assertNotNull(
+      store.commitAuthoritativeRefresh(
+        start.ticket,
+        NanoflowWidgetAuthoritativeRefreshCommit(summary = summary),
+      ),
+    )
+  }
+
+  private fun gateSummary(entryId: String, content: String): WidgetSummaryResponse {
+    val preview = WidgetGatePreview(
+      entryId = entryId,
+      content = content,
+      projectTitle = "private project",
+      valid = true,
+    )
+    return WidgetSummaryResponse(
+      freshnessState = "fresh",
+      trustState = "verified",
+      sourceState = "cloud-confirmed",
+      cloudUpdatedAt = "2026-12-17T00:00:00Z",
+      blackBox = WidgetBlackBoxSummary(
+        pendingCount = 1,
+        unreadCount = 1,
+        previews = listOf(preview),
+        gatePreview = preview,
+      ),
+    )
   }
 
 }

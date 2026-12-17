@@ -165,6 +165,12 @@ Conflict-related services live in `src/services/`:
 
 Use the existing Result Pattern and error conversion. Supabase errors should go through `supabaseErrorToError()`.
 
+### Read-only backup conflict evidence and fallback promotion
+
+Ordinary `getConflict` and `getAllConflicts` reads may promote fallback records into IndexedDB. Automatic promotion re-reads and merges the fallback preimage at the writer boundary, then compares normalized full fingerprints with the current IndexedDB record to skip no-op writes. Neither automatic promotion nor explicit conflict deletion physically removes the fallback mirror: Web Storage `getItem` and `removeItem` are not atomic across contexts, so cleanup could delete a later fallback write. Explicit deletion writes an acknowledged durable tombstone containing the settled mirror fingerprints and fails closed if the IndexedDB transaction cannot open or commit. A fallback matching those settled fingerprints is suppressed without repeated writes; changed fallback evidence does not match and reopens as pending, while completed handoffs keep their retired receipt. Only whole-owner/session teardown clears bulk fallback keys.
+
+Backup and inspect reads must not call those promotion paths. `DisasterBackupLocalStateReader` captures the auth identity fence and calls `readAllConflictEvidenceForExport({ ownerUserId, authFence })` once; that read-only enumeration uses one owner-index transaction plus fallback keys without a visible-project boundary, so orphan owner conflicts remain exportable. It fails closed on owner/fence changes, storage failures or ambiguous fallback slots, keeps a pure merged conflict view in `localState.conflicts`, and preserves the separate IndexedDB and fallback originals in `localState.conflictStorageEvidence`. Strict restore continues to validate package project scope, so orphan conflicts remain exportable evidence rather than silently disappearing.
+
 
 ## Focus console protocol priming
 
@@ -394,6 +400,14 @@ Content identity and envelope integrity use separate digests. Import and read-ba
 
 Apply-local recovery holds an owner-scoped processing barrier while the replacement action is durably enqueued, read back, and the original conflict evidence is sealed. Queue processing resumes only after the archive seal; an online worker cannot consume the replacement before recovery verifies its identity. Failed read-back keeps the original dead letter and evidence exportable.
 恢复队列镜像合并会保留可选字段的省略形态，避免持久化读回把同一 operation 分成两条 canonical action。Focus 恢复在读回唯一替代 operation 后才封存原冲突。
+
+## Command-store recovery input and rollback boundary (2026-12-17 candidate)
+
+Metadata restore captures its backup and public replacement inputs before waiting for the metadata lock or asynchronous storage preflight. The IndexedDB adapter validates the current command-store rollback export against the fixed owner and physical database before creating a restore marker. Export-only malformed current evidence blocks replacement rather than being erased by a successful restore or stranded behind an unrestorable rollback marker. Raw evidence export remains available. Local regressions cover mutation during preflight, mutation before lock acquisition and invalid rollback evidence; these are candidate checks, not production workflow acceptance.
+
+Primary rollback capture reads all five stores in one readonly transaction and refuses noncanonical schemas, malformed entity/cursor keys or unrepresented metadata rows before any replacement. It never silently filters such current rows into an incomplete rollback snapshot. Public metadata reads also capture their project scope and command-store option before lock acquisition. A full-restore marker whose post-create ownership check fails is cleared only with the same run identity; failed cleanup retains a recovery marker and an explicit error, rather than touching another run.
+
+## Focus recovery and cached entry integrity (2026-12-17)
 
 Focus recovery also coalesces memory observations with optional object-undefined omissions only when the complete comparison signature matches one unique durable identity. The strict persisted canonicalizer and payload-bound operation ID remain unchanged. Unsupported values, memory-only actions, changed business facts, identity collisions and reservation differences stop before mutation. Existing duplicate dead letters remain verbatim; an unrelated incoming failure can append without compacting them. A collision with ambiguous existing identity still fails closed. Full disaster export/restore regression includes duplicate originals followed by appended superseded evidence.
 

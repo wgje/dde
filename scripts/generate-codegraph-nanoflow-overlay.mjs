@@ -8,6 +8,7 @@ import overlayGenerationPublisher from './lib/codegraph-overlay-generation-publi
 import overlayStability from './lib/codegraph-overlay-stability.cjs';
 import sourcePolicy from './lib/codegraph-source-policy.cjs';
 import graphSchema from './lib/codegraph-nanoflow-overlay-v1-schema-graph.cjs';
+import currentGraph from './lib/codegraph-nanoflow-overlay-current-graph.cjs';
 import currentSchema from './lib/codegraph-overlay-current-schema.cjs';
 
 const {
@@ -10331,7 +10332,7 @@ function variableKind(symbol) {
 
 function canonicalGraphNode(node) {
   const keys = Object.keys(node);
-  const orders = graphSchema.nodeOrdersByKind.find(([kind]) => kind === node.kind)?.[1];
+  const orders = currentGraph.descriptor.nodeOrdersByKind.find(([kind]) => kind === node.kind)?.[1];
   const order = orders?.find(candidate => candidate.length === keys.length
     && candidate.every(key => keys.includes(key)));
   if (!order) throw new Error('codegraph-overlay-graph-node-order-missing: ' + keys.join(','));

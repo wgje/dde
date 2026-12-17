@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Project } from '../models';
 import {
   adaptDataSafetyExport,
+  buildPartialRawEvidenceLocalState,
   buildRawEvidencePackage,
   buildRawEvidenceRead,
   isConnectionIdentityExportError,
@@ -9,6 +10,11 @@ import {
   type StrictOpenedDb,
 } from './data-safety-export-evidence';
 import { ExportConnectionIdentityVersionError } from './disaster-backup.service';
+import {
+  PRIMARY_RAW_EVIDENCE_REQUIRED_CODE,
+  PrimaryRawEvidenceRequiredError,
+  type PrimaryRawEvidence,
+} from './primary-raw-evidence';
 
 function emptyLocalState(overrides: Partial<RawEvidenceLocalState> = {}): RawEvidenceLocalState {
   return {
@@ -54,6 +60,28 @@ async function caught(promise: Promise<unknown>): Promise<Error> {
 
 function identityError(): ExportConnectionIdentityVersionError {
   return new ExportConnectionIdentityVersionError('project-1', 'conn-1', 'bad');
+}
+
+function primaryRawEvidenceFixture(): PrimaryRawEvidence {
+  return {
+    schemaVersion: 1,
+    exportKind: 'raw-primary-store-evidence',
+    restorable: false,
+    deviceScoped: true,
+    ownerProven: false,
+    dbName: 'nanoflow-store-cache',
+    capturedAt: '2026-12-17T00:00:00.000Z',
+    coverage: {
+      status: 'partial',
+      complete: false,
+      storeNamesRequested: ['projects', 'tasks', 'connections', 'meta', 'sync_cursors'],
+      storeNamesRead: ['projects'],
+      missingStoreNames: ['tasks', 'connections', 'meta', 'sync_cursors'],
+      schemaMismatchStoreNames: [],
+      failures: [{ code: 'store-missing', storeName: 'tasks' }],
+    },
+    stores: [],
+  };
 }
 
 function project(overrides: Record<string, unknown> = {}): Project {
@@ -204,6 +232,146 @@ describe('adaptDataSafetyExport', () => {
     });
   });
 
+  it('routes typed primary raw-evidence failures and rejects owner/fence changes during the read', async () => {
+    const primaryError = new PrimaryRawEvidenceRequiredError({
+      requiresRawEvidence: true,
+      coverageStatus: 'partial',
+      reasons: ['filtered-cursor-rows:1'],
+      invalidEntityRowCounts: {},
+      invalidCursorRowCount: 1,
+      unexpectedMetaRowCount: 0,
+      schemaMismatchStoreNames: [],
+    });
+    const readEvidence = vi.fn(async () => buildRawEvidenceRead([project()], 'user-1', emptyLocalState({
+      primaryStoreEvidence: primaryRawEvidenceFixture(),
+      partialEvidence: { reasonCodes: ['filtered-cursor-rows:1'] },
+    })));
+    const result = await adaptDataSafetyExport({
+      strict: async () => { throw primaryError; },
+      readEvidence,
+      ownerUserId: () => 'user-1',
+      authFence: () => 'fence-1',
+    });
+
+    expect(readEvidence).toHaveBeenCalledOnce();
+    expect(result).toMatchObject({
+      kind: 'raw-evidence',
+      evidence: {
+        restorable: false,
+        reason: primaryError.message,
+        localState: {
+          primaryStoreEvidence: {
+            restorable: false,
+            deviceScoped: true,
+            ownerProven: false,
+          },
+        },
+      },
+    });
+
+    let owner = 'user-1';
+    const error = await caught(adaptDataSafetyExport({
+      strict: async () => { throw primaryError; },
+      readEvidence: async () => {
+        owner = 'user-2';
+        return buildRawEvidenceRead([project()], 'user-1', emptyLocalState());
+      },
+      ownerUserId: () => owner,
+      authFence: () => 'fence-1',
+      initialOwnerUserId: 'user-1',
+      initialAuthFence: 'fence-1',
+    }));
+    expect(error.message).toMatch(/owner changed/i);
+    expect((primaryError as { code?: unknown }).code).toBe(PRIMARY_RAW_EVIDENCE_REQUIRED_CODE);
+  });
+
+  it('marks partial companion evidence explicitly while retaining device-scoped primary evidence', () => {
+    const localState = buildPartialRawEvidenceLocalState({
+      ownerUserId: 'user-1',
+      capturedAt: '2026-12-17T00:00:00.000Z',
+      expectedProjectIds: ['project-1'],
+      pendingWrites: [{ operationId: 'op-1' }],
+      primaryStoreEvidence: primaryRawEvidenceFixture(),
+      reasonCodes: ['owner-scoped-evidence-unverified', 'companion-owner-mismatch'],
+    });
+
+    expect(localState).toMatchObject({
+      consistency: 'UNVERIFIED',
+      partialEvidence: {
+        reasonCodes: ['owner-scoped-evidence-unverified', 'companion-owner-mismatch'],
+      },
+      coverage: {
+        localStorageSnapshot: false,
+        indexedDbSnapshot: false,
+        cursorStoreRead: false,
+        storeMeta: false,
+        pendingWrites: true,
+        cursors: {
+          expectedProjectIds: ['project-1'],
+          foundProjectIds: [],
+          missingProjectIds: ['project-1'],
+        },
+      },
+      primaryStoreEvidence: {
+        restorable: false,
+        deviceScoped: true,
+        ownerProven: false,
+      },
+    });
+  });
+
+  it('preserves device-scoped foreign primary rows inside UNVERIFIED partial evidence', () => {
+    const foreignTask = { id: 'foreign-task', ownerUserId: 'user-2', projectId: 'foreign-project' };
+    const primaryStoreEvidence: PrimaryRawEvidence = {
+      ...primaryRawEvidenceFixture(),
+      coverage: {
+        status: 'partial',
+        complete: false,
+        storeNamesRequested: ['projects', 'tasks', 'connections', 'meta', 'sync_cursors'],
+        storeNamesRead: ['projects', 'tasks'],
+        missingStoreNames: ['connections', 'meta', 'sync_cursors'],
+        schemaMismatchStoreNames: [],
+        failures: [{ code: 'store-missing', storeName: 'connections' }],
+      },
+      stores: [{
+        name: 'tasks',
+        status: 'captured',
+        complete: true,
+        schema: { keyPath: 'id', autoIncrement: false, expectedKeyPath: 'id', canonical: true },
+        rows: [{
+          physicalKey: 'foreign-task',
+          physicalKeyKind: 'string',
+          value: foreignTask,
+        }],
+        observedRowCount: 1,
+        failures: [],
+      }],
+    };
+    const localState = buildPartialRawEvidenceLocalState({
+      ownerUserId: 'user-1',
+      capturedAt: '2026-12-17T00:00:00.000Z',
+      expectedProjectIds: ['project-1'],
+      pendingWrites: [{ id: 'pending-1' }],
+      primaryStoreEvidence,
+      reasonCodes: ['owner-scoped-evidence-unverified', 'companion-owner-mismatch'],
+    });
+    const read = buildRawEvidenceRead([project()], 'user-1', localState);
+
+    expect(read.localState.primaryStoreEvidence).toMatchObject({
+      restorable: false,
+      deviceScoped: true,
+      ownerProven: false,
+    });
+    expect(read.localState.primaryStoreEvidence?.stores
+      .find(store => store.name === 'tasks')?.rows[0]?.value).toEqual(foreignTask);
+    expect(read.localState.consistency).toBe('UNVERIFIED');
+    expect(read.localState.partialEvidence?.reasonCodes).toEqual([
+      'owner-scoped-evidence-unverified',
+      'companion-owner-mismatch',
+    ]);
+    expect(JSON.stringify(read.source.tasks)).not.toContain('foreign-task');
+  });
+
   it('builds a non-restorable raw package preserving the typed invalid value', async () => {
     const invalidValue = { nested: ['bad', 3] };
     const result = await adaptDataSafetyExport({
@@ -292,6 +460,116 @@ describe('buildRawEvidenceRead', () => {
     expect(() => buildRawEvidenceRead([project()], 'user-1', emptyLocalState({
       storeMeta: { lastAuthenticatedUser: { userId: 'user-2' } },
     }))).toThrow(/another owner/i);
+  });
+
+  it('rejects every foreign owner field and child rows attached to another project', () => {
+    expect(() => buildRawEvidenceRead(
+      [project({ ownerUserId: 'user-1', userId: 'user-2' })],
+      'user-1',
+      emptyLocalState(),
+    )).toThrow(/another owner/i);
+
+    const mixedTask = project();
+    Object.assign(mixedTask.tasks[0] as unknown as Record<string, unknown>, {
+      ownerUserId: 'user-1',
+      userId: 'user-2',
+    });
+    expect(() => buildRawEvidenceRead([mixedTask], 'user-1', emptyLocalState()))
+      .toThrow(/another owner/i);
+
+    const mixedConnection = project();
+    Object.assign(mixedConnection.connections[0] as unknown as Record<string, unknown>, {
+      ownerUserId: 'user-2',
+      userId: 'user-1',
+    });
+    expect(() => buildRawEvidenceRead([mixedConnection], 'user-1', emptyLocalState()))
+      .toThrow(/another owner/i);
+
+    const wrongTaskProject = project();
+    Object.assign(wrongTaskProject.tasks[0] as unknown as Record<string, unknown>, {
+      projectId: 'project-2',
+    });
+    expect(() => buildRawEvidenceRead([wrongTaskProject], 'user-1', emptyLocalState()))
+      .toThrow(/task project does not match its parent project/i);
+
+    const wrongConnectionProject = project();
+    Object.assign(wrongConnectionProject.connections[0] as unknown as Record<string, unknown>, {
+      projectId: 'project-2',
+    });
+    expect(() => buildRawEvidenceRead([wrongConnectionProject], 'user-1', emptyLocalState()))
+      .toThrow(/connection project does not match its parent project/i);
+
+    const aligned = project();
+    Object.assign(aligned.tasks[0] as unknown as Record<string, unknown>, { projectId: 'project-1' });
+    Object.assign(aligned.connections[0] as unknown as Record<string, unknown>, { projectId: 'project-1' });
+    const read = buildRawEvidenceRead([aligned], 'user-1', emptyLocalState());
+    expect(read.source.tasks).toHaveLength(1);
+    expect(read.source.connections).toHaveLength(1);
+  });
+
+  it('checks cursor owner fields and projectId against the key', () => {
+    expect(() => buildRawEvidenceRead([project()], 'user-1', emptyLocalState({
+      projectCursors: [{
+        key: 'project:user-1:project-1',
+        userId: 'user-1',
+        projectId: 'project-2',
+      }],
+    }))).toThrow(/project does not match its key/i);
+
+    expect(() => buildRawEvidenceRead([project()], 'user-1', emptyLocalState({
+      projectCursors: [{
+        key: 'project:user-1:project-1',
+        ownerUserId: 'user-2',
+        userId: 'user-1',
+        projectId: 'project-1',
+      }],
+    }))).toThrow(/another owner/i);
+
+    const aligned = buildRawEvidenceRead([project()], 'user-1', emptyLocalState({
+      projectCursors: [{
+        key: 'project:user-1:project-1',
+        ownerUserId: 'user-1',
+        userId: 'user-1',
+        projectId: 'project-1',
+      }],
+    }));
+    expect(aligned.source.syncCursors).toHaveLength(1);
+  });
+
+  it('distinguishes absent legacy meta fields from malformed present metadata', () => {
+    expect(buildRawEvidenceRead(
+      [project()],
+      'user-1',
+      emptyLocalState({ storeMeta: { key: 'meta' } }),
+    ).source.meta).toEqual({ key: 'meta' });
+
+    expect(() => buildRawEvidenceRead(
+      [project()],
+      'user-1',
+      emptyLocalState({ storeMeta: { lastAuthenticatedUser: null } }),
+    )).not.toThrow();
+
+    for (const malformed of ['user-1', 7, [], {}, { userId: '' }, { userId: 7 }]) {
+      expect(() => buildRawEvidenceRead(
+        [project()],
+        'user-1',
+        emptyLocalState({ storeMeta: { lastAuthenticatedUser: malformed } }),
+      )).toThrow(/lastAuthenticatedUser is malformed/i);
+    }
+
+    expect(() => buildRawEvidenceRead(
+      [project()],
+      'user-1',
+      emptyLocalState({ storeMeta: { ownerUserId: 'user-1', userId: 'user-2' } }),
+    )).toThrow(/another owner/i);
+
+    expect(() => buildRawEvidenceRead(
+      [project()],
+      'user-1',
+      emptyLocalState({
+        storeMeta: { lastAuthenticatedUser: { userId: 'user-1', ownerUserId: 'user-2' } },
+      }),
+    )).toThrow(/another owner/i);
   });
 
   it('treats owner-less rows as acceptable only because the caller supplied them', () => {
@@ -489,6 +767,49 @@ describe('readStrictOwnerEvidence', () => {
       getOne: async (_db, store) => store === 'meta'
         ? { lastAuthenticatedUser: { userId: 'user-2' } }
         : null,
+    })).rejects.toThrow(/another owner/i);
+  });
+
+  it('rejects cursor project mismatch and malformed meta while preserving legacy meta omission', async () => {
+    const { readStrictOwnerEvidence } = await import('./data-safety-export-evidence');
+    const base = {
+      ownerUserId: 'user-1',
+      projectIds: ['project-1'],
+      pendingWrites: [],
+      openDb: async (name: string): Promise<StrictOpenedDb> => ({ state: 'opened', db: fakeDb(name) }),
+      getOne: async () => null,
+      getItem: () => null,
+    };
+
+    await expect(readStrictOwnerEvidence({
+      ...base,
+      getOne: async (_db, store, key) => store === 'sync_cursors'
+        ? { key: String(key), userId: 'user-1', projectId: 'project-2' }
+        : null,
+    })).rejects.toThrow(/project does not match its key/i);
+
+    await expect(readStrictOwnerEvidence({
+      ...base,
+      getOne: async (_db, store) => store === 'meta' ? { key: 'meta' } : null,
+    })).resolves.toMatchObject({ storeMeta: { key: 'meta' } });
+
+    await expect(readStrictOwnerEvidence({
+      ...base,
+      getOne: async (_db, store) => store === 'meta'
+        ? { key: 'meta', lastAuthenticatedUser: 'user-1' }
+        : null,
+    })).rejects.toThrow(/lastAuthenticatedUser is malformed/i);
+
+    await expect(readStrictOwnerEvidence({
+      ...base,
+      getOne: async (_db, store) => store === 'meta'
+        ? { key: 'meta', lastAuthenticatedUser: { userId: '' } }
+        : null,
+    })).rejects.toThrow(/lastAuthenticatedUser is malformed/i);
+
+    await expect(readStrictOwnerEvidence({
+      ...base,
+      getItem: () => JSON.stringify({ ownerUserId: 'user-1', userId: 'user-2' }),
     })).rejects.toThrow(/another owner/i);
   });
 

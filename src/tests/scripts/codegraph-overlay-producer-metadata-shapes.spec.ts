@@ -1,6 +1,8 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
+import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { describe, expect, it } from 'vitest';
 const require = createRequire(import.meta.url);
@@ -176,5 +178,197 @@ describe('current Kotlin enum annotation descriptor', () => {
     const validator = currentSchema.createCurrentOverlayValidator({ expectedProjectRoot: 'D:/fixture', expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest });
     expect(() => validator.write(Buffer.from(['{', '  "android": {', '    "kotlinEnums": [', '      {', '        "annotations": [', '          {', '            "canary": true'].join('\n'))))
       .toThrowError(expect.objectContaining({ code: 'OVERLAY_SCHEMA_UNKNOWN_KEY', schemaPath: targetPath }));
+  });
+});
+
+describe('current generic interface method node shape', () => {
+  const methodShape = [
+    'id', 'kind', 'name', 'qualifiedName', 'filePath', 'language',
+    'startLine', 'endLine', 'startColumn', 'endColumn', 'docstring',
+    'signature', 'typeParameters', 'updatedAt',
+  ];
+
+  it('registers the exact generic method shape only on the current graph extension', () => {
+    const currentGraph = require('../../../scripts/lib/codegraph-nanoflow-overlay-current-graph.cjs');
+    const predecessorGraph = require('../../../scripts/lib/codegraph-nanoflow-overlay-v1-schema-graph.cjs');
+    const currentMethodOrders = currentGraph.descriptor.nodeOrdersByKind
+      .find(([kind]: [string]) => kind === 'method')[1] as string[][];
+    const predecessorMethodOrders = predecessorGraph.nodeOrdersByKind
+      .find(([kind]: [string]) => kind === 'method')[1] as string[][];
+
+    expect(currentMethodOrders).toContainEqual(methodShape);
+    expect(predecessorMethodOrders).not.toContainEqual(methodShape);
+    expect(currentMethodOrders.every(order => !order.includes('canary'))).toBe(true);
+  });
+
+  it('generates and validates a generic interface method without widening the frozen predecessor', () => {
+    const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-generic-method-'));
+    try {
+      fs.mkdirSync(path.join(fixtureRoot, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(fixtureRoot, 'src/interface.ts'), [
+        'interface PreviewRunner {',
+        '  /** restore one owner */',
+        '  run<T>(value: T): Promise<void>;',
+        '}',
+        '',
+      ].join('\n'));
+      const generated = spawnSync(process.execPath, [
+        path.join(root, 'scripts/generate-codegraph-nanoflow-overlay.mjs'),
+        '--root', fixtureRoot, '--stdout',
+        '--android-import-source', 'local', '--android-function-source', 'local',
+      ], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      expect(generated.status, generated.stderr).toBe(0);
+      const overlay = JSON.parse(generated.stdout);
+      const method = overlay.graph.nodes.find((node: { kind?: string; name?: string }) =>
+        node.kind === 'method' && node.name === 'run');
+      expect(Object.keys(method)).toEqual(methodShape);
+      expect(method).toMatchObject({
+        docstring: 'restore one owner',
+        typeParameters: ['T'],
+      });
+      expect(method).not.toHaveProperty('returnType');
+      expect(method).not.toHaveProperty('isAsync');
+
+      const projectRoot = fixtureRoot.replaceAll('\\', '/');
+      const bytes = Buffer.from(JSON.stringify(overlay, null, 2) + '\n');
+      const current = currentSchema.createCurrentOverlayValidator({
+        expectedProjectRoot: projectRoot,
+        expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest,
+      });
+      expect(() => current.write(bytes)).not.toThrow();
+      expect(current.finish().schemaDigest).toBe(currentSchema.CURRENT_SCHEMA_DIGEST);
+
+      const unknownKeyOverlay = JSON.parse(JSON.stringify(overlay));
+      const unknownKeyMethod = unknownKeyOverlay.graph.nodes.find((node: { kind?: string; name?: string }) =>
+        node.kind === 'method' && node.name === 'run');
+      unknownKeyMethod.canary = true;
+      const unknownKeyValidator = currentSchema.createCurrentOverlayValidator({
+        expectedProjectRoot: projectRoot,
+        expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest,
+      });
+      expect(() => unknownKeyValidator.write(Buffer.from(JSON.stringify(unknownKeyOverlay, null, 2) + '\n')))
+        .toThrowError(expect.objectContaining({ code: 'OVERLAY_SCHEMA_UNKNOWN_KEY' }));
+
+      const predecessor = require('../../../scripts/lib/codegraph-nanoflow-overlay-v1-schema.cjs')
+        .createOverlayV1Validator({
+          expectedProjectRoot: projectRoot,
+          expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest,
+        });
+      expect(() => {
+        predecessor.write(bytes);
+        predecessor.finish();
+      }).toThrow();
+    } finally {
+      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('current Angular route metadata shape without export/redirect', () => {
+  const metadataShape = ['framework', 'path', 'pathMatch'];
+
+  it('registers exactly framework/path/pathMatch for relation-less route nodes only on current extension', () => {
+    const currentGraph = require('../../../scripts/lib/codegraph-nanoflow-overlay-current-graph.cjs');
+    const predecessorGraph = require('../../../scripts/lib/codegraph-nanoflow-overlay-v1-schema-graph.cjs');
+    const currentRouteShapes = currentGraph.NODE_METADATA_ORDERS
+      .find(([relation]: [string]) => relation === '@none:route')[1] as string[][];
+    const predecessorRouteShapes = predecessorGraph.nodeMetadataOrders
+      .find(([relation]: [string]) => relation === '@none:route')[1] as string[][];
+
+    expect(currentRouteShapes).toContainEqual(metadataShape);
+    expect(predecessorRouteShapes).not.toContainEqual(metadataShape);
+    expect(currentRouteShapes.every(shape => !shape.includes('canary'))).toBe(true);
+  });
+});
+
+describe('current class-method local interface branch', () => {
+  const sourcePrefix = 'typescript.functions[].localDeclarations.interfaces';
+  const targetPrefix = 'typescript.classes[].methods[].localDeclarations.interfaces';
+
+  it('copies exact object, array and scalar rules into class-method local interfaces', () => {
+    const sourceObjects = predecessorTypescript.objectRules
+      .filter(([name]: [string]) => name.startsWith(sourcePrefix + '[]'))
+      .map(([name, keys, orders]: [string, string[], string[][]]) => [
+        targetPrefix + '[]' + name.slice(sourcePrefix.length + 2), keys, orders,
+      ]);
+    const targetObjects = currentTypescript.objectRules
+      .filter(([name]: [string]) => name.startsWith(targetPrefix + '[]'));
+    const byName = (rules: Array<[string, ...unknown[]]>) =>
+      [...rules].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+    expect(byName(targetObjects)).toEqual(byName(sourceObjects as Array<[string, ...unknown[]]>));
+
+    const sourceArrays = predecessorTypescript.arrayPaths
+      .filter((name: string) => name === sourcePrefix || name.startsWith(sourcePrefix + '['))
+      .map((name: string) => targetPrefix + name.slice(sourcePrefix.length));
+    expect(currentTypescript.arrayPaths.filter((name: string) =>
+      name === targetPrefix || name.startsWith(targetPrefix + '['))).toEqual(sourceArrays);
+
+    const scalarPairs = (descriptor: { scalarTypeGroups: [string[], string[]][] }, prefix: string) =>
+      descriptor.scalarTypeGroups.flatMap(([types, paths]: [string[], string[]]) => paths
+        .filter((name: string) => name.startsWith(prefix + '['))
+        .map((name: string) => [name, types] as const))
+        .sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+    const sourceScalars = scalarPairs(predecessorTypescript, sourcePrefix)
+      .map(([name, types]) => [targetPrefix + name.slice(sourcePrefix.length), types] as const);
+    const targetScalars = scalarPairs(currentTypescript, targetPrefix);
+    expect(targetScalars).toEqual(sourceScalars);
+  });
+
+  it('validates a generated class-method local interface and rejects unknown keys', () => {
+    const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-local-interface-'));
+    try {
+      fs.mkdirSync(path.join(fixtureRoot, 'src'), { recursive: true });
+      fs.writeFileSync(path.join(fixtureRoot, 'src/nested-interface.ts'), [
+        'class PreviewHost {',
+        '  execute(): void {',
+        '    interface BaseContract { id: string }',
+        '    interface LocalContract<T> extends BaseContract {',
+        '      label(value: T): string;',
+        '      count: number;',
+        '    }',
+        '  }',
+        '}',
+        '',
+      ].join('\n'));
+      const generated = spawnSync(process.execPath, [
+        path.join(root, 'scripts/generate-codegraph-nanoflow-overlay.mjs'),
+        '--root', fixtureRoot, '--stdout',
+        '--android-import-source', 'local', '--android-function-source', 'local',
+      ], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+      expect(generated.status, generated.stderr).toBe(0);
+      const overlay = JSON.parse(generated.stdout);
+      const localInterfaces = overlay.typescript.classes[0].methods[0].localDeclarations.interfaces;
+      expect(localInterfaces.map((item: { name: string }) => item.name)).toEqual(['BaseContract', 'LocalContract']);
+
+      const projectRoot = fixtureRoot.replaceAll('\\', '/');
+      const bytes = Buffer.from(JSON.stringify(overlay, null, 2) + '\n');
+      const current = currentSchema.createCurrentOverlayValidator({
+        expectedProjectRoot: projectRoot,
+        expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest,
+      });
+      expect(() => current.write(bytes)).not.toThrow();
+      expect(current.finish().schemaDigest).toBe(currentSchema.CURRENT_SCHEMA_DIGEST);
+
+      const unknownKeyOverlay = JSON.parse(JSON.stringify(overlay));
+      unknownKeyOverlay.typescript.classes[0].methods[0].localDeclarations.interfaces[0].canary = true;
+      const unknownKeyValidator = currentSchema.createCurrentOverlayValidator({
+        expectedProjectRoot: projectRoot,
+        expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest,
+      });
+      expect(() => unknownKeyValidator.write(Buffer.from(JSON.stringify(unknownKeyOverlay, null, 2) + '\n')))
+        .toThrowError(expect.objectContaining({ code: 'OVERLAY_SCHEMA_UNKNOWN_KEY' }));
+
+      const predecessor = require('../../../scripts/lib/codegraph-nanoflow-overlay-v1-schema.cjs')
+        .createOverlayV1Validator({
+          expectedProjectRoot: projectRoot,
+          expectedSourcePolicyDigest: overlayContract.sourcePolicyDigest,
+        });
+      expect(() => {
+        predecessor.write(bytes);
+        predecessor.finish();
+      }).toThrow();
+    } finally {
+      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+    }
   });
 });

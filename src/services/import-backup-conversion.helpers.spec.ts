@@ -16,6 +16,10 @@ import type { SavePendingAttachmentUploadInput } from './attachment-upload-outbo
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.service';
 import type { ConflictRecord } from './conflict-storage.service';
+import {
+  createLegacySettledConflictMirrorFingerprint,
+  createSettledConflictMirrorFingerprint,
+} from './conflict-storage-source-merge.helpers';
 import type { Task } from '../models';
 import { buildRetryQueueRemovalFenceStorageKey } from '../app/core/services/sync/retry-queue-fingerprint';
 
@@ -1037,6 +1041,33 @@ describe('restoreConflictsFromBackup', () => {
       'user-1',
       { saveConflict: vi.fn(async () => false) },
     )).rejects.toThrow(/conflict/i);
+  });
+
+  it('restores acknowledged legacy canonical and fixed-size marker evidence unchanged', async () => {
+    const original = createConflict();
+    const legacyMarker = createLegacySettledConflictMirrorFingerprint(original);
+    const currentMarker = createSettledConflictMirrorFingerprint(original);
+    const conflict = createConflict({
+      acknowledged: true,
+      settledMirrorFingerprints: [legacyMarker, currentMarker],
+    });
+    const savedConflicts: ConflictRecord[] = [];
+
+    const restoredCount = await restoreConflictsFromBackup(
+      createBackup([conflict], 'user-1'),
+      'user-1',
+      {
+        saveConflict: async (record) => {
+          savedConflicts.push(record);
+          return true;
+        },
+      },
+    );
+
+    expect(restoredCount).toBe(1);
+    expect(savedConflicts).toEqual([conflict]);
+    expect(savedConflicts[0]?.acknowledged).toBe(true);
+    expect(savedConflicts[0]?.settledMirrorFingerprints).toEqual([legacyMarker, currentMarker]);
   });
 
   it('preserves valid operation-level conflict evidence during restore', async () => {
