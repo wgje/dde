@@ -1349,7 +1349,13 @@
     "ledgerContentMd5": "0c457de21d935aef8354882a3c8b4a10",
     "productionWrites": 0
   },
-  "pendingLocalMigrations": [],
+  "pendingLocalMigrations": [
+    {
+      "version": "20261217040000",
+      "name": "task_metadata_null_equivalence",
+      "reason": "Applied to production after the frozen 254-row ledger snapshot; refresh ledger evidence in a separate release receipt after readback."
+    }
+  ],
   "selectedDecember7ForwardDeployment": {
     "evidence": "docs/audits/2026-12-07-selected-production-receipt.json",
     "sourceGitSha": "300040f7fbf62358c702b382fde182a392cf9256",

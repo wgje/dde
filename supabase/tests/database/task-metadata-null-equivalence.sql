@@ -182,7 +182,6 @@ DECLARE
   v_after_diff jsonb;
   v_initial_updated timestamptz;
   v_remote_after_first timestamptz;
-  v_guard_message text;
 BEGIN
   INSERT INTO auth.users(id) VALUES (v_owner);
   PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
@@ -318,18 +317,17 @@ BEGIN
       'write_intent', 'task_full_upsert',
       'updated_at', now()));
   PERFORM set_config('role', 'authenticated', true);
-  BEGIN
-    v_fresh_result := public.sync_upsert_task(v_payload);
-  EXCEPTION WHEN SQLSTATE 'P0001' THEN
-    GET STACKED DIAGNOSTICS v_guard_message = MESSAGE_TEXT;
-  END;
+  v_fresh_result := public.sync_upsert_task(v_payload);
   PERFORM set_config('role', 'postgres', true);
-  IF v_guard_message IS DISTINCT FROM 'Task project mismatch'
+  IF v_fresh_result->>'status' IS DISTINCT FROM 'remote-newer'
+    OR v_fresh_result->>'reason' IS DISTINCT FROM 'remote-tombstone'
     OR EXISTS (SELECT 1 FROM public.tasks WHERE id = v_tombstone)
     OR NOT EXISTS (SELECT 1 FROM public.task_tombstones WHERE task_id = v_tombstone)
+    OR NOT EXISTS (SELECT 1 FROM public.sync_operation_log
+      WHERE operation_id='9f100000-0000-4000-8000-000000000105'
+        AND status='remote-newer' AND result_payload->>'reason'='remote-tombstone')
   THEN
-    RAISE EXCEPTION 'task tombstone guard weakened or changed error contract: %, result %',
-      v_guard_message, v_fresh_result;
+    RAISE EXCEPTION 'task tombstone guard weakened: result %', v_fresh_result;
   END IF;
 
   RAISE NOTICE 'task metadata public RPC null equivalence GREEN: stale reject, changed content reject, fresh applied, tombstone retained';
