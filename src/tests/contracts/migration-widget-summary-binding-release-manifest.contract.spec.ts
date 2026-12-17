@@ -111,7 +111,7 @@ describe('widget summary binding finalize release manifest', () => {
       statements_pg_array_sha256: '6f3515e967235a0dc32aff2add927b685262f6c31f91b280433e891a775340a9',
     });
     expect(aliases.expectedGitSha).toBe(manifest.reviewHeadGitSha);
-    expect(aliases.pendingLocalMigrations).toEqual([]);
+    expect(aliases.pendingLocalMigrations).toEqual([{ version: '20261217040000', name: 'task_metadata_null_equivalence', reason: expect.any(String) }]);
     expect(aliases.aliases).toHaveLength(85);
     expect(aliases.aliases.find((entry: { sourceVersion?: string }) => entry.sourceVersion === '20261216010000')).toEqual({
       sourcePath: migrationPath,

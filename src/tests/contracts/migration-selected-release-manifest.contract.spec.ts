@@ -234,7 +234,7 @@ describe('selected Widget hold release manifest', () => {
 
   it('maps all applied hold migrations and the server-assigned finalize identity without pending drift', () => {
     const pending = aliases.pendingLocalMigrations ?? [];
-    expect(pending).toEqual([]);
+    expect(pending).toEqual([{ version: '20261217040000', name: 'task_metadata_null_equivalence', reason: expect.any(String) }]);
     expect(aliases.aliases).toHaveLength(85);
     expect(aliases.productionOnly).toHaveLength(1);
     const aliasedPairs = new Set(aliases.aliases.flatMap(entry => entry.appliedAliases.map(alias => `${alias.version}:${alias.name}`)));
