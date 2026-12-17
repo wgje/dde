@@ -353,14 +353,17 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
       WidgetOptimisticResult.RejectedStale -> return noPublication
     }
 
-    val success = runRemote { repository.completeFrontFocusTask(appWidgetId, taskId, operationId, bindingGeneration) }
-    if (success) {
-      refreshAfterNonOptimisticSuccess(context, repository, appWidgetId, optimisticSnapshot, generation)
-      return refreshDelivery(R.string.nanoflow_widget_focus_complete_toast, "focus-complete-front")
+    return when (runRemote { repository.completeFrontFocusTask(appWidgetId, taskId, operationId, bindingGeneration) }) {
+      NanoflowWidgetFocusReplayDisposition.CONFIRMED -> {
+        refreshAfterNonOptimisticSuccess(context, repository, appWidgetId, optimisticSnapshot, generation)
+        refreshDelivery(R.string.nanoflow_widget_focus_complete_toast, "focus-complete-front")
+      }
+      NanoflowWidgetFocusReplayDisposition.RETRY -> if (rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation).isRejected()) { return noPublication } else
+        refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-complete-front-retry")
+      NanoflowWidgetFocusReplayDisposition.REJECTED -> rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation).let {
+        refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-complete-front-rejected")
+      }
     }
-
-    if (rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation).isRejected()) return noPublication
-    return refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-complete-front-retry")
   }
 
   private suspend fun executeWait(
@@ -383,16 +386,17 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
       WidgetOptimisticResult.RejectedStale -> return noPublication
     }
 
-    val success = runRemote {
-      repository.suspendFrontFocusTask(appWidgetId, taskId, waitMinutes, operationId, bindingGeneration)
+    return when (runRemote { repository.suspendFrontFocusTask(appWidgetId, taskId, waitMinutes, operationId, bindingGeneration) }) {
+      NanoflowWidgetFocusReplayDisposition.CONFIRMED -> {
+        refreshAfterNonOptimisticSuccess(context, repository, appWidgetId, optimisticSnapshot, generation)
+        refreshDelivery(R.string.nanoflow_widget_focus_wait_toast, "focus-wait-front", waitMinutes)
+      }
+      NanoflowWidgetFocusReplayDisposition.RETRY -> if (rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation).isRejected()) { return noPublication } else
+        refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-wait-front-retry")
+      NanoflowWidgetFocusReplayDisposition.REJECTED -> rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation).let {
+        refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-wait-front-rejected")
+      }
     }
-    if (success) {
-      refreshAfterNonOptimisticSuccess(context, repository, appWidgetId, optimisticSnapshot, generation)
-      return refreshDelivery(R.string.nanoflow_widget_focus_wait_toast, "focus-wait-front", waitMinutes)
-    }
-
-    if (rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation).isRejected()) return noPublication
-    return refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-wait-front-retry")
   }
 
   private suspend fun executeSelectTask(
@@ -448,29 +452,25 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
       WidgetOptimisticResult.RejectedStale -> return noPublication
     }
 
-    val success = runRemote {
-      repository.promoteFocusSecondaryTask(appWidgetId, taskId, operationId, bindingGeneration)
-    }
-    if (success) {
-      refreshAfterNonOptimisticSuccess(
-        context, repository, appWidgetId, optimisticSnapshot, generation,
-        reportFailure = { error -> reportSelectRenderFailure(appWidgetId, taskId, "post-success", error) },
+    val reportRollbackFailure: (Throwable) -> Unit = { error ->
+      NanoflowWidgetTelemetry.warn(
+        "widget_focus_promote_rollback_failed",
+        mapOf("appWidgetId" to appWidgetId, "taskId" to NanoflowWidgetTelemetry.redactId(taskId)),
+        error,
       )
-      return refreshDelivery(R.string.nanoflow_widget_focus_promoted_toast, "focus-promote-secondary")
     }
-
-    val rollbackResult = rollbackFocus(
-      context, repository, appWidgetId, optimisticSnapshot, generation,
-      reportFailure = { error ->
-        NanoflowWidgetTelemetry.warn(
-          "widget_focus_promote_rollback_failed",
-          mapOf("appWidgetId" to appWidgetId, "taskId" to NanoflowWidgetTelemetry.redactId(taskId)),
-          error,
-        )
-      },
-    )
-    if (rollbackResult.isRejected()) return noPublication
-    return refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-promote-secondary-retry")
+    return when (runRemote { repository.promoteFocusSecondaryTask(appWidgetId, taskId, operationId, bindingGeneration) }) {
+      NanoflowWidgetFocusReplayDisposition.CONFIRMED -> {
+        refreshAfterNonOptimisticSuccess(context, repository, appWidgetId, optimisticSnapshot, generation,
+          reportFailure = { error -> reportSelectRenderFailure(appWidgetId, taskId, "post-success", error) })
+        refreshDelivery(R.string.nanoflow_widget_focus_promoted_toast, "focus-promote-secondary")
+      }
+      NanoflowWidgetFocusReplayDisposition.RETRY -> if (rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation, reportFailure = reportRollbackFailure).isRejected()) { return noPublication } else
+        refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-promote-secondary-retry")
+      NanoflowWidgetFocusReplayDisposition.REJECTED -> rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation, reportFailure = reportRollbackFailure).let {
+        refreshDelivery(R.string.nanoflow_widget_focus_promote_failed_toast, "focus-promote-secondary-rejected")
+      }
+    }
   }
 
   private fun refreshDelivery(
@@ -479,10 +479,10 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     waitReminderMinutes: Int? = null,
   ) = NanoflowWidgetFocusMutationDelivery.Refresh(messageRes, reason, waitReminderMinutes)
 
-  private suspend fun runRemote(submit: suspend () -> Boolean): Boolean = runCatching { submit() }.getOrElse { error ->
-      error.rethrowFocusMutationCancellation()
-      false
-    }
+  private suspend fun runRemote(submit: suspend () -> NanoflowWidgetFocusReplayDisposition): NanoflowWidgetFocusReplayDisposition = runCatching { submit() }.getOrElse { error ->
+    error.rethrowFocusMutationCancellation()
+    NanoflowWidgetFocusReplayDisposition.RETRY
+  }
 
   private suspend fun refreshAfterNonOptimisticSuccess(
     context: Context,

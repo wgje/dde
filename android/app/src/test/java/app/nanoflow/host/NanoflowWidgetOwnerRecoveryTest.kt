@@ -212,9 +212,18 @@ class NanoflowWidgetOwnerRecoveryTest {
       assertEquals(context.getString(R.string.nanoflow_widget_recovery_title), recoveryModel.title)
       assertTrue(recoveryModel.showSetup)
       assertEquals("WIDGET_BOOTSTRAP_REQUIRED", repository.refreshSummary(7).code)
-      assertFalse(repository.promoteFocusSecondaryTask(7, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
-      assertFalse(repository.completeFrontFocusTask(7, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"))
-      assertFalse(repository.suspendFrontFocusTask(7, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5))
+      assertEquals(
+        NanoflowWidgetFocusReplayDisposition.REJECTED,
+        repository.promoteFocusSecondaryTask(7, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+      )
+      assertEquals(
+        NanoflowWidgetFocusReplayDisposition.REJECTED,
+        repository.completeFrontFocusTask(7, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),
+      )
+      assertEquals(
+        NanoflowWidgetFocusReplayDisposition.REJECTED,
+        repository.suspendFrontFocusTask(7, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 5),
+      )
       assertEquals(
         WidgetGateDelivery.REJECTED,
         repository.markBlackBoxEntry(

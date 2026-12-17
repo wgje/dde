@@ -470,6 +470,10 @@ class NanoflowWidgetFocusMutationCoordinatorTest {
       NanoflowWidgetFocusReplayDisposition.CONFIRMED,
       NanoflowWidgetFocusMutationDelivery.Refresh(1, "focus-remote-confirmed").toReplayDisposition(),
     )
+    assertEquals(
+      NanoflowWidgetFocusReplayDisposition.REJECTED,
+      NanoflowWidgetFocusMutationDelivery.Refresh(1, "focus-remote-rejected").toReplayDisposition(),
+    )
   }
 
 }

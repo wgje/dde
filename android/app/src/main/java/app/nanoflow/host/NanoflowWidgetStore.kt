@@ -157,7 +157,7 @@ class NanoflowWidgetStore internal constructor(
   internal suspend fun commitAuthoritativeRefresh(
     ticket: NanoflowWidgetAuthoritativeRefreshTicket,
     commit: NanoflowWidgetAuthoritativeRefreshCommit,
-    localMutation: MutablePreferences.() -> Unit = {},
+    validateBeforeCommit: (Preferences) -> Boolean = { true }, localMutation: MutablePreferences.() -> Unit = {},
   ): NanoflowWidgetAuthoritativeRefreshTicket? = NanoflowWidgetPublicationFence.withWidgetLock(ticket.appWidgetId) {
     bindingMutex.withLock {
       val binding = recoverBindingMirrorLocked(context.widgetDataStore.data.first())
@@ -178,7 +178,7 @@ class NanoflowWidgetStore internal constructor(
       if (commit.clearRegisteredPushToken) clearRegisteredPushTokenStateLocked()
       var accepted = false
       context.widgetDataStore.edit { prefs ->
-        accepted = renderTicket.commitIfCurrent {
+        if (validateBeforeCommit(prefs)) accepted = renderTicket.commitIfCurrent {
           clearExpectedAuthoritativeFocusState(prefs, ticket.appWidgetId, commit)
           authoritativeState.save(prefs, renderTicket, commit.summary)
           prefs[widgetAuthoritativePublicationEpochKey(renderTicket.appWidgetId)] = (prefs[widgetAuthoritativePublicationEpochKey(renderTicket.appWidgetId)] ?: 0L) + 1L
@@ -646,7 +646,7 @@ class NanoflowWidgetStore internal constructor(
   ): WidgetOptimisticResult<Snapshot> {
     if (source.ticket.appWidgetId != appWidgetId) return WidgetOptimisticResult.RejectedStale
     return if (commitAuthoritativeRefresh(
-      source.ticket, NanoflowWidgetAuthoritativeRefreshCommit(summary), localMutation,
+      source.ticket, NanoflowWidgetAuthoritativeRefreshCommit(summary), localMutation = localMutation,
     ) != null) WidgetOptimisticResult.Committed(committed) else WidgetOptimisticResult.RejectedStale
   }
 
@@ -703,7 +703,7 @@ class NanoflowWidgetStore internal constructor(
 
   suspend fun setPrivacyMode(enabled: Boolean) {
     context.widgetDataStore.edit { prefs ->
-      prefs[privacyModeKey] = enabled
+      prefs[privacyModeKey] = enabled; if (enabled) prefs.removeGateRollbackPreimages()
     }
   }
 

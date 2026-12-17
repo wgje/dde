@@ -116,7 +116,8 @@ class NanoflowWidgetRefreshWorkerContractTest {
       val declaration = repository.substringAfter("suspend fun $method")
       val block = blockAfter(repository, "suspend fun $method")
       assertTrue(declaration.take(300).contains("readOptimisticSummary"), method)
-      assertTrue(block.contains("commitOptimisticSummary"), method)
+      val commitMarker = if (method == "applyOptimisticBlackBoxAction") "commitOptimisticGateSummary" else "commitOptimisticSummary"
+      assertTrue(block.contains(commitMarker), method)
       assertTrue(declaration.take(200).contains("WidgetOptimisticResult"), method)
     }
     listOf("rollbackOptimisticBlackBoxAction", "rollbackOptimisticFocusPromotion").forEach { method ->

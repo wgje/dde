@@ -271,7 +271,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     }
   }
 
-  private suspend fun replayGateAction(context: Context, store: NanoflowWidgetStore, event: NanoflowWidgetReplayEvent) {
+  internal suspend fun replayGateAction(context: Context, store: NanoflowWidgetStore, event: NanoflowWidgetReplayEvent) {
     val claimed = store.claimDurableReplayEvent(event) ?: return
     val entryId = claimed.entryId?.takeIf { it.isNotBlank() }
     val intent = Intent(context, NanoflowWidgetReceiver::class.java).apply {
@@ -291,13 +291,20 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       store.updateDurableReplayEvent(claimed.eventId, "rejected", "widget binding was unavailable when the action was captured")
       return
     }
-    settleGateDelivery(store, claimed) {
-      if (claimed.appWidgetInstanceId?.let { it != store.readInstanceId(claimed.appWidgetId) } == true) {
-        WidgetGateDelivery.REJECTED
-      } else {
-        NanoflowWidgetGateActionHandler.handle(context, claimed.appWidgetId, intent, claimed)
-      }
+    if (!isGateReplayIncarnationCurrent(claimed.appWidgetInstanceId, store.readInstanceId(claimed.appWidgetId))) {
+      store.updateDurableReplayEvent(claimed.eventId, "rejected", "gate widget incarnation changed before replay")
+      return
     }
+    val delivery = settleGateDelivery(store, claimed) {
+      NanoflowWidgetGateActionHandler.handle(context, claimed.appWidgetId, intent, claimed)
+    }
+    settleTerminalGateVisualRecovery(
+      context,
+      store,
+      NanoflowWidgetRepository(context.applicationContext),
+      claimed,
+      delivery,
+    )
   }
 
   internal suspend fun recoverGateEvent(context: Context, eventId: String): Boolean {
@@ -342,20 +349,23 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     // A later widget tap can persist and render without waiting on that request.
     val action = widgetGateAction(claimed.gateAction)
     val entryId = claimed.entryId
+    val repository = NanoflowWidgetRepository(appContext)
     val delivery = settleGateDelivery(store, claimed) {
       val installed = AppWidgetManager.getInstance(appContext).getAppWidgetIds(
         ComponentName(appContext, NanoflowWidgetReceiver::class.java),
       )
-      if (action == null || entryId.isNullOrBlank() || claimed.appWidgetInstanceId == null ||
-        claimed.appWidgetId !in installed || claimed.appWidgetInstanceId != store.readInstanceId(claimed.appWidgetId)
+      if (action == null || entryId.isNullOrBlank() ||
+        claimed.appWidgetId !in installed ||
+        !isGateReplayIncarnationCurrent(claimed.appWidgetInstanceId, store.readInstanceId(claimed.appWidgetId))
       ) {
         WidgetGateDelivery.REJECTED
       } else {
-        NanoflowWidgetRepository(appContext).markBlackBoxEntry(
+        repository.markBlackBoxEntry(
           claimed.appWidgetId, entryId, action, claimed.ownerDeviceId, claimed.operationId, claimed.bindingGeneration,
         )
       }
     }
+    settleTerminalGateVisualRecovery(appContext, store, repository, claimed, delivery)
     if (delivery != WidgetGateDelivery.RETRY) {
       if (delivery == WidgetGateDelivery.CONFIRMED && action == BlackBoxEntryAction.READ) {
         NanoflowWidgetRefreshWorker.scheduleGateReadCooldownRefresh(appContext, claimed.appWidgetId)
@@ -597,6 +607,54 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     ) { disposition -> result.complete(disposition) }
     result.await()
   } ?: NanoflowWidgetFocusReplayDisposition.RETRY
+
+  private suspend fun renderRecoveredGateWidget(
+    context: Context,
+    repository: NanoflowWidgetRepository,
+    appWidgetId: Int,
+    ticket: NanoflowWidgetAuthoritativeRefreshTicket,
+  ) {
+    val appWidgetManager = AppWidgetManager.getInstance(context)
+    NanoflowWidgetReceiver.renderAndApplyWidget(
+      context,
+      appWidgetManager,
+      repository,
+      appWidgetId,
+      partialUpdate = true,
+      authoritativeTicket = ticket,
+      afterApply = { NanoflowWidgetReceiver.notifyActionListsDataChanged(appWidgetManager, appWidgetId) },
+    )
+  }
+
+  private suspend fun settleTerminalGateVisualRecovery(
+    context: Context,
+    store: NanoflowWidgetStore,
+    repository: NanoflowWidgetRepository,
+    event: NanoflowWidgetReplayEvent,
+    delivery: WidgetGateDelivery,
+  ) {
+    when (delivery) {
+      WidgetGateDelivery.CONFIRMED -> store.clearGateRollbackPreimage(event.appWidgetId, event.eventId)
+      WidgetGateDelivery.REJECTED, WidgetGateDelivery.UNCONFIRMED -> {
+        val terminalStatus = if (delivery == WidgetGateDelivery.REJECTED) "rejected" else "needs-review"
+        val recovery = store.recoverGateOptimisticVisual(event.appWidgetId, event, terminalStatus)
+        if (recovery.ticket != null) {
+          runCatching {
+            renderRecoveredGateWidget(context.applicationContext, repository, event.appWidgetId, recovery.ticket)
+          }.onFailure(::reportFailure)
+        } else {
+          runCatching {
+            var committed: NanoflowWidgetAuthoritativeRefreshTicket? = null
+            repository.refreshSummary(event.appWidgetId, onCommitted = { committed = it })
+            committed?.let { ticket ->
+              renderRecoveredGateWidget(context.applicationContext, repository, event.appWidgetId, ticket)
+            }
+          }.onFailure(::reportFailure)
+        }
+      }
+      WidgetGateDelivery.RETRY -> Unit
+    }
+  }
 
   private suspend fun settleGateDelivery(
     store: NanoflowWidgetStore,
@@ -853,4 +911,7 @@ internal fun isValidFocusReplayAction(
 }
 
 internal fun isFocusReplayIncarnationCurrent(claimedInstanceId: String?, currentInstanceId: String?): Boolean =
+  !claimedInstanceId.isNullOrBlank() && claimedInstanceId == currentInstanceId
+
+internal fun isGateReplayIncarnationCurrent(claimedInstanceId: String?, currentInstanceId: String?): Boolean =
   !claimedInstanceId.isNullOrBlank() && claimedInstanceId == currentInstanceId
