@@ -11,6 +11,7 @@ import {
   type RawEvidenceLocalState,
 } from './data-safety-export-evidence';
 import { serializeRawEvidence } from './data-safety-evidence-json';
+import { serializeRawExportEvidencePackage } from './raw-export-evidence-serialization.helpers';
 import {
   assessPrimaryRawEvidenceForStrictExport,
   encodePrimaryRawEvidenceValue,
@@ -88,16 +89,30 @@ function rawProject(): Project {
   return { id: 'project-1', name: 'Project', tasks: [], connections: [] } as unknown as Project;
 }
 
-function serializeEvidence(evidence: PrimaryRawEvidence) {
-  const read = buildRawEvidenceRead([rawProject()], OWNER, emptyLocalState(evidence));
-  const pkg = buildRawEvidencePackage({
+function compoundKeyDescriptor(date: Date): unknown[] {
+  return [
+    'compound',
+    { encoding: 'primary-date-key', encodingVersion: 1, milliseconds: date.getTime() },
+    [{ encoding: 'primary-date-key', encodingVersion: 1, milliseconds: 0 }],
+  ];
+}
+
+function buildEvidencePackage(
+  evidence: PrimaryRawEvidence,
+  localState: RawEvidenceLocalState = emptyLocalState(evidence),
+) {
+  const read = buildRawEvidenceRead([rawProject()], OWNER, localState);
+  return buildRawEvidencePackage({
     exportedAt: TIMESTAMP,
     ownerUserId: OWNER,
     reason: 'primary-raw-evidence-test',
     source: read.source,
     localState: read.localState,
   });
-  const serialized = serializeRawEvidence(pkg);
+}
+
+function serializeEvidence(evidence: PrimaryRawEvidence) {
+  const serialized = serializeRawEvidence(buildEvidencePackage(evidence));
   return { serialized, parsed: JSON.parse(serialized.text) as Record<string, any> };
 }
 
@@ -241,6 +256,8 @@ describe('primary raw evidence', () => {
 
   it('captures out-of-line Date and binary physical keys and reports wrong schema/missing stores explicitly', async () => {
     const dateKey = new Date(TIMESTAMP);
+    const nestedDateKey = new Date('2027-02-03T04:05:06.789Z');
+    const compoundKey: IDBValidKey = ['compound', nestedDateKey, [new Date(0)]];
     const binaryKey = new Uint8Array([0, 1, 255]).buffer;
     const db = await openDatabase(factory, 1, opened => {
       opened.createObjectStore(DB_CONFIG.stores.projects);
@@ -250,6 +267,7 @@ describe('primary raw evidence', () => {
     });
     await putRows(db, [
       [DB_CONFIG.stores.projects, { kind: 'date-key' }, dateKey],
+      [DB_CONFIG.stores.projects, { kind: 'compound-key' }, compoundKey],
       [DB_CONFIG.stores.projects, { kind: 'binary-key' }, binaryKey],
       [DB_CONFIG.stores.tasks, { ownerUserId: OWNER, id: 'task-out-of-line' }],
     ]);
@@ -273,10 +291,19 @@ describe('primary raw evidence', () => {
       expectedKeyPath: 'id',
       canonical: false,
     });
-    expect(projects.rows).toHaveLength(2);
+    expect(projects.rows).toHaveLength(3);
     const dateRow = projects.rows.find(row => row.physicalKeyKind === 'date')!;
-    expect(dateRow.physicalKey).toBeInstanceOf(Date);
-    expect((dateRow.physicalKey as Date).toISOString()).toBe(TIMESTAMP);
+    expect(dateRow.physicalKey).toEqual({
+      encoding: 'primary-date-key',
+      encodingVersion: 1,
+      milliseconds: dateKey.getTime(),
+    });
+    const compoundRow = projects.rows.find(row => row.physicalKeyKind === 'array')!;
+    expect(compoundRow.physicalKey).toEqual([
+      'compound',
+      { encoding: 'primary-date-key', encodingVersion: 1, milliseconds: nestedDateKey.getTime() },
+      [{ encoding: 'primary-date-key', encodingVersion: 1, milliseconds: 0 }],
+    ]);
     const binaryRow = projects.rows.find(row => row.physicalKeyKind === 'binary')!;
     expect(binaryRow.physicalKey).toEqual({
       encoding: 'primary-binary-key',
@@ -289,12 +316,120 @@ describe('primary raw evidence', () => {
     db.close();
 
     const { serialized, parsed } = serializeEvidence(evidence);
-    expect(serialized.encoding.anomalies).toContainEqual(expect.objectContaining({ type: 'date' }));
+    expect(serialized.encoding.anomalyCount).toBe(0);
     const serializedProjects = parsed.localState.primaryStoreEvidence.stores
       .find((store: PrimaryRawStoreEvidence) => store.name === DB_CONFIG.stores.projects) as PrimaryRawStoreEvidence;
     expect(serializedProjects.rows).toEqual(expect.arrayContaining([
-      expect.objectContaining({ physicalKey: TIMESTAMP, physicalKeyKind: 'date' }),
+      expect.objectContaining({
+        physicalKey: { encoding: 'primary-date-key', encodingVersion: 1, milliseconds: dateKey.getTime() },
+        physicalKeyKind: 'date',
+      }),
+      expect.objectContaining({
+        physicalKey: compoundKeyDescriptor(nestedDateKey),
+        physicalKeyKind: 'array',
+      }),
       expect.objectContaining({ physicalKey: expect.objectContaining({ bytes: [0, 1, 255] }), physicalKeyKind: 'binary' }),
+    ]));
+  });
+
+  it('keeps compound Date key types through the split JSON fallback', async () => {
+    const nestedDateKey = new Date('2027-02-03T04:05:06.789Z');
+    const compoundKey: IDBValidKey = [nestedDateKey, ['nested', new Date(0)], 'leaf'];
+    const db = await openDatabase(factory, 1, opened => {
+      opened.createObjectStore(DB_CONFIG.stores.projects);
+    });
+    await putRows(db, [[DB_CONFIG.stores.projects, { kind: 'compound-date-key' }, compoundKey]]);
+
+    const evidence = await readPrimaryRawEvidence({ db });
+    db.close();
+
+    const localState = emptyLocalState(evidence);
+    localState.offlineSnapshot = {
+      localStorage: null,
+      indexedDb: null,
+      pendingWrites: [new Map([['unsupported', 'companion']])],
+    };
+    const serialized = serializeRawExportEvidencePackage(buildEvidencePackage(evidence, localState));
+    const parsed = JSON.parse(serialized.text);
+    const row = parsed.localState.primaryStoreEvidence.stores
+      .find((store: PrimaryRawStoreEvidence) => store.name === DB_CONFIG.stores.projects)!.rows[0];
+
+    expect(serialized.partial).toBe(true);
+    expect(parsed.localState.partialEvidence.reasonCodes).toContain(
+      'raw-export-field-omitted:localState.offlineSnapshot:map',
+    );
+    expect(row.physicalKeyKind).toBe('array');
+    expect(row.physicalKey).toEqual([
+      { encoding: 'primary-date-key', encodingVersion: 1, milliseconds: nestedDateKey.getTime() },
+      ['nested', { encoding: 'primary-date-key', encodingVersion: 1, milliseconds: 0 }],
+      'leaf',
+    ]);
+  });
+
+  it('preserves non-finite number physical keys through the split JSON fallback', async () => {
+    const compoundNumberKey: IDBValidKey = [
+      Number.POSITIVE_INFINITY,
+      ['nested', Number.NEGATIVE_INFINITY],
+      3.5,
+    ];
+    const db = await openDatabase(factory, 1, opened => {
+      opened.createObjectStore(DB_CONFIG.stores.projects);
+    });
+    await putRows(db, [
+      [DB_CONFIG.stores.projects, { kind: 'positive-infinity-key' }, Number.POSITIVE_INFINITY],
+      [DB_CONFIG.stores.projects, { kind: 'negative-infinity-key' }, Number.NEGATIVE_INFINITY],
+      [DB_CONFIG.stores.projects, { kind: 'finite-number-key' }, 42.25],
+      [DB_CONFIG.stores.projects, { kind: 'compound-number-key' }, compoundNumberKey],
+    ]);
+
+    const evidence = await readPrimaryRawEvidence({ db });
+    db.close();
+
+    const projects = evidence.stores.find(store => store.name === DB_CONFIG.stores.projects)!;
+    const numberRows = projects.rows.filter(row => row.physicalKeyKind === 'number');
+    expect(numberRows).toHaveLength(3);
+    expect(numberRows.map(row => row.physicalKey)).toEqual(expect.arrayContaining([
+      { encoding: 'primary-number-key', encodingVersion: 1, value: '-Infinity' },
+      42.25,
+      { encoding: 'primary-number-key', encodingVersion: 1, value: 'Infinity' },
+    ]));
+    const compoundRow = projects.rows.find(row => row.physicalKeyKind === 'array')!;
+    expect(compoundRow.physicalKey).toEqual([
+      { encoding: 'primary-number-key', encodingVersion: 1, value: 'Infinity' },
+      ['nested', { encoding: 'primary-number-key', encodingVersion: 1, value: '-Infinity' }],
+      3.5,
+    ]);
+
+    const localState = emptyLocalState(evidence);
+    localState.offlineSnapshot = {
+      localStorage: null,
+      indexedDb: null,
+      pendingWrites: [new Map([['unsupported', 'companion']])],
+    };
+    const serialized = serializeRawExportEvidencePackage(buildEvidencePackage(evidence, localState));
+    const parsed = JSON.parse(serialized.text);
+    const parsedProjects = parsed.localState.primaryStoreEvidence.stores
+      .find((store: PrimaryRawStoreEvidence) => store.name === DB_CONFIG.stores.projects) as PrimaryRawStoreEvidence;
+
+    expect(serialized.partial).toBe(true);
+    expect(parsedProjects.rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        physicalKey: { encoding: 'primary-number-key', encodingVersion: 1, value: 'Infinity' },
+        physicalKeyKind: 'number',
+      }),
+      expect.objectContaining({
+        physicalKey: { encoding: 'primary-number-key', encodingVersion: 1, value: '-Infinity' },
+        physicalKeyKind: 'number',
+      }),
+      expect.objectContaining({ physicalKey: 42.25, physicalKeyKind: 'number' }),
+      expect.objectContaining({
+        physicalKey: [
+          { encoding: 'primary-number-key', encodingVersion: 1, value: 'Infinity' },
+          ['nested', { encoding: 'primary-number-key', encodingVersion: 1, value: '-Infinity' }],
+          3.5,
+        ],
+        physicalKeyKind: 'array',
+      }),
     ]));
   });
 

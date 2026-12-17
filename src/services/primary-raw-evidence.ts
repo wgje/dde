@@ -44,6 +44,18 @@ export interface PrimaryRawEvidenceFailure {
   readonly rowIndex?: number;
 }
 
+export interface PrimaryDateKeyEvidence {
+  readonly encoding: 'primary-date-key';
+  readonly encodingVersion: 1;
+  readonly milliseconds: number;
+}
+
+export interface PrimaryNumberKeyEvidence {
+  readonly encoding: 'primary-number-key';
+  readonly encodingVersion: 1;
+  readonly value: 'Infinity' | '-Infinity';
+}
+
 export interface PrimaryBinaryKeyEvidence {
   readonly encoding: 'primary-binary-key';
   readonly encodingVersion: 1;
@@ -68,7 +80,7 @@ export interface PrimaryRawStoreSchema {
 }
 
 export interface PrimaryRawEvidenceRow {
-  /** Exact IDBCursor.primaryKey value; ArrayBuffer/ArrayBufferView keys use an explicit tagged descriptor. */
+  /** Exact IDBCursor.primaryKey value; Date, non-finite number, and binary keys use explicit tagged descriptors. */
   readonly physicalKey: unknown;
   readonly physicalKeyKind: PrimaryPhysicalKeyKind;
   readonly value: unknown;
@@ -240,9 +252,22 @@ function classifyPhysicalKey(key: IDBValidKey): PrimaryPhysicalKeyKind {
 }
 
 function encodePhysicalKeyLeaf(key: unknown): unknown {
-  if (key instanceof Date) return key;
+  if (key instanceof Date) return dateKeyEvidence(key);
+  if (typeof key === 'number' && !Number.isFinite(key)) return numberKeyEvidence(key);
   if (key instanceof ArrayBuffer || ArrayBuffer.isView(key)) return binaryKeyEvidence(key);
   return key;
+}
+
+function dateKeyEvidence(key: Date): PrimaryDateKeyEvidence {
+  const milliseconds = key.getTime();
+  if (!Number.isFinite(milliseconds)) throw new Error('Invalid IndexedDB Date key');
+  return { encoding: 'primary-date-key', encodingVersion: 1, milliseconds };
+}
+
+function numberKeyEvidence(key: number): PrimaryNumberKeyEvidence {
+  const value: PrimaryNumberKeyEvidence['value'] | null = key === Number.POSITIVE_INFINITY ? 'Infinity' : key === Number.NEGATIVE_INFINITY ? '-Infinity' : null;
+  if (value === null) throw new Error('Invalid IndexedDB number key');
+  return { encoding: 'primary-number-key', encodingVersion: 1, value };
 }
 
 function physicalKeyLimitEvidence(
