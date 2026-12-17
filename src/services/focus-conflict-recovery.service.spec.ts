@@ -9,6 +9,7 @@ import { LoggerService } from './logger.service';
 import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { focusConflictItem, focusRemoteEvidence } from './queue-backup-focus-conflict-archive.spec-helpers';
 import { payloadBoundFocusConflictReplacementOperationId } from './focus-conflict-archive.helpers';
+import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.helpers';
 import { buildFocusReplayIdentityConflictErrorMessage, createFocusReplayIdentityConflictEvidence } from './focus-replay-identity-conflict.helpers';
 
 describe('FocusConflictRecoveryService', () => {
@@ -20,6 +21,7 @@ describe('FocusConflictRecoveryService', () => {
   const mockArchive = vi.fn();
   const mockRequestProcessing = vi.fn();
   const mockEnqueue = vi.fn();
+  const mockMoveToDeadLetterDurably = vi.fn();
   let recoveryEvents: string[] = [];
   let recoveryBarrierActive = false;
   let authFence = 'authority-1';
@@ -38,6 +40,17 @@ describe('FocusConflictRecoveryService', () => {
     recoveryBarrierActive = false;
     mockRequestProcessing.mockReset();
     mockRequestProcessing.mockImplementation(() => { recoveryEvents.push('processing-requested'); });
+    mockMoveToDeadLetterDurably.mockReset();
+    mockMoveToDeadLetterDurably.mockImplementation(async (action: QueuedAction, reason: string) => {
+      const moved: DeadLetterItem = {
+        action: { ...structuredClone(action), syncState: 'dead_letter' },
+        failedAt: '2026-01-01T00:01:01.000Z',
+        reason,
+      };
+      deadLetters.update(items => [...items, moved]);
+      pending.update(items => items.filter(candidate => candidate.id !== action.id));
+      return 'dead-letter';
+    });
     mockEnqueue.mockReset();
     mockEnqueue.mockImplementation(async (_owner: string, params: {
       operationId?: string; payload: FocusSessionPayload;
@@ -62,6 +75,7 @@ describe('FocusConflictRecoveryService', () => {
       deadLetterQueue: deadLetters,
       pendingActions: pending,
       enqueueDurablyForOwner: mockEnqueue,
+      moveToDeadLetterDurably: mockMoveToDeadLetterDurably,
       runWithRecoveryWriterLease: async <T>(_owner: string, operation: (scope: { isCurrent(): boolean }) => Promise<T>) => {
         const fence = authFence;
         const value = await operation({ isCurrent: () => _owner === owner() && authFence === fence });
@@ -280,6 +294,107 @@ describe('FocusConflictRecoveryService', () => {
       'barrier-released',
       'processing-requested',
     ]);
+  });
+
+  it('normalizes optional undefined source and replacement fields before binding and enqueueing a new operation', async () => {
+    const payload = item.action.payload as FocusSessionPayload;
+    const firstEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-1', title: 'First' }, muteWaitTone: false });
+    const secondEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-2', title: 'Second' }, muteWaitTone: false });
+    if (!firstEntry || !secondEntry) throw new Error('expected test dock entries');
+    payload.record.snapshot.entries = [firstEntry, secondEntry];
+    const entries = payload.record.snapshot.entries as unknown as Array<Record<string, unknown>>;
+    entries[0]!.manualOrder = undefined;
+    entries[0]!.inlineArchiveStatus = undefined;
+    entries[1]!.manualOrder = undefined;
+    (item.action as QueuedAction & { retryQueueSupersessions?: unknown }).retryQueueSupersessions = undefined;
+    deadLetters.set([item]);
+    const remote = focusRemoteEvidence(item);
+    mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote.record });
+    mockArchive.mockResolvedValue({
+      status: 'archived',
+      archive: { archiveId: '00000000-0000-4000-8000-000000000306',
+        decision: 'apply-local-as-new-operation', item: structuredClone(item), remoteEvidence: remote },
+      deadLetters: [],
+    });
+
+    const result = await service.recoverRemoteFocusConflict(item.action.id, item, 'apply-local');
+
+    expect(result).toMatchObject({ status: 'resolved', decision: 'apply-local-as-new-operation' });
+    const [, params] = mockEnqueue.mock.calls[0] as [string, {
+      operationId: string; payload: FocusSessionPayload;
+    }];
+    const persistedPayload = params.payload as unknown as {
+      retryQueueSupersessions?: unknown;
+      record: { snapshot: { entries: Array<Record<string, unknown>> } };
+    };
+    expect(Object.hasOwn(persistedPayload, 'retryQueueSupersessions')).toBe(false);
+    expect(Object.hasOwn(persistedPayload.record.snapshot.entries[0]!, 'manualOrder')).toBe(false);
+    expect(Object.hasOwn(persistedPayload.record.snapshot.entries[0]!, 'inlineArchiveStatus')).toBe(false);
+    expect(Object.hasOwn(persistedPayload.record.snapshot.entries[1]!, 'manualOrder')).toBe(false);
+    const persistedSource = JSON.parse(JSON.stringify(item)) as DeadLetterItem;
+    expect(params.operationId).toBe(
+      payloadBoundFocusConflictReplacementOperationId(persistedSource, params.payload),
+    );
+    expect(Object.hasOwn(entries[0]!, 'manualOrder')).toBe(true);
+    expect(Object.hasOwn(entries[0]!, 'inlineArchiveStatus')).toBe(true);
+    expect(Object.hasOwn(entries[1]!, 'manualOrder')).toBe(true);
+    expect(Object.hasOwn(item.action as object, 'retryQueueSupersessions')).toBe(true);
+  });
+
+  it('preserves a representation-drifted legacy pending attempt before creating the normalized replacement', async () => {
+    const payload = item.action.payload as FocusSessionPayload;
+    const firstEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-1', title: 'First' }, muteWaitTone: false });
+    const secondEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-2', title: 'Second' }, muteWaitTone: false });
+    if (!firstEntry || !secondEntry) throw new Error('expected test dock entries');
+    payload.record.snapshot.entries = [firstEntry, secondEntry];
+    const entries = payload.record.snapshot.entries as unknown as Array<Record<string, unknown>>;
+    entries[0]!.manualOrder = undefined;
+    entries[0]!.inlineArchiveStatus = undefined;
+    entries[1]!.manualOrder = undefined;
+    const remote = focusRemoteEvidence(item);
+    mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote.record });
+    const rawReplacement = structuredClone(payload);
+    rawReplacement.record.updatedAt = '2026-01-01T00:01:00.000Z';
+    rawReplacement.record.snapshot.savedAt = rawReplacement.record.updatedAt;
+    rawReplacement.record.endedAt = null;
+    const historicalOperationId = payloadBoundFocusConflictReplacementOperationId(item, rawReplacement);
+    const persistedReplacement = JSON.parse(JSON.stringify(rawReplacement)) as FocusSessionPayload;
+    pending.set([{
+      id: crypto.randomUUID(), operationId: historicalOperationId,
+      type: 'update', entityType: 'focus-session', entityId: item.action.entityId,
+      payload: persistedReplacement, timestamp: 1767225600000, localCommittedAt: 1767225600000,
+      syncState: 'pending_sync', retryCount: 0, priority: 'critical',
+    }]);
+    mockMoveToDeadLetterDurably.mockImplementation(async (action: QueuedAction, reason: string) => {
+      const moved: DeadLetterItem = {
+        action: { ...structuredClone(action), payload: structuredClone(rawReplacement), syncState: 'dead_letter' },
+        failedAt: '2026-01-01T00:01:01.000Z',
+        reason,
+      };
+      deadLetters.update(items => [...items, moved]);
+      pending.update(items => items.filter(candidate => candidate.id !== action.id));
+      return 'dead-letter';
+    });
+    mockArchive.mockResolvedValue({
+      status: 'archived',
+      archive: { archiveId: '00000000-0000-4000-8000-000000000307',
+        decision: 'apply-local-as-new-operation', item: structuredClone(item), remoteEvidence: remote },
+      deadLetters: [],
+    });
+
+    const result = await service.recoverRemoteFocusConflict(item.action.id, item, 'apply-local');
+
+    expect(result).toMatchObject({ status: 'resolved', decision: 'apply-local-as-new-operation' });
+    expect(mockMoveToDeadLetterDurably).toHaveBeenCalledOnce();
+    if (result.status !== 'resolved') throw new Error('recovery did not resolve');
+    expect(result.supersededAttempts).toHaveLength(1);
+    expect(result.supersededAttempts?.[0]?.action.payload).toEqual(rawReplacement);
+    expect(mockEnqueue).toHaveBeenCalledOnce();
+    const [, params] = mockEnqueue.mock.calls[0] as [string, { payload: FocusSessionPayload }];
+    const nextEntries = params.payload.record.snapshot.entries as unknown as Array<Record<string, unknown>>;
+    expect(Object.hasOwn(nextEntries[0]!, 'manualOrder')).toBe(false);
+    expect(Object.hasOwn(nextEntries[0]!, 'inlineArchiveStatus')).toBe(false);
+    expect(Object.hasOwn(nextEntries[1]!, 'manualOrder')).toBe(false);
   });
 
   it('bars processing while resuming the exact payload-bound replacement', async () => {

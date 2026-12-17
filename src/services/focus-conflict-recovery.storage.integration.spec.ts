@@ -17,10 +17,12 @@ import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.
 import { LocalMutationStartupRecoveryService } from './local-mutation-startup-recovery.service';
 import { QueueBackupService } from './queue-backup.service';
 import { UserSessionService } from './user-session.service';
-import { legacyFocusConflictReplacementOperationId, payloadBoundFocusConflictReplacementOperationId } from './focus-conflict-archive.helpers';
+import { decodeFocusConflictArchiveRecord, legacyFocusConflictReplacementOperationId, payloadBoundFocusConflictReplacementOperationId } from './focus-conflict-archive.helpers';
 import { applyFocusConflictArchiveBackup, readFocusConflictArchiveBackupRecord } from './focus-conflict-archive-backup.helpers';
+import { decodeFocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
-import type { FocusSessionPayload } from './action-queue.types';
+import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import {
   createActionQueueServiceTestInjector,
   resetActionQueueServiceMocks,
@@ -122,6 +124,84 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     expect(harness.service.storage.deadLetterQueue()).toEqual([]);
     expect(await harness.backup.restoreDeadLetters('user-1')).toEqual([]);
     expect(await harness.backup.restoreFocusConflictArchives('user-1')).toHaveLength(1);
+  });
+
+  it('normalizes new replacement payloads before readback and preserves duplicate source representations', async () => {
+    const h = createHarness(); await h.service.reloadFromStorageForCurrentOwner();
+    const item = focusConflictItem('user-1', 'undefined-source-variant');
+    item.action.id = crypto.randomUUID(); item.action.operationId = crypto.randomUUID();
+    const payload = item.action.payload as FocusSessionPayload;
+    const firstEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-1', title: 'First' }, muteWaitTone: false });
+    const secondEntry = normalizeDockSnapshotEntry({ raw: { taskId: 'task-2', title: 'Second' }, muteWaitTone: false });
+    if (!firstEntry || !secondEntry) throw new Error('expected test dock entries');
+    payload.record.snapshot.entries = [firstEntry, secondEntry];
+    const entries = payload.record.snapshot.entries as unknown as Array<Record<string, unknown>>;
+    entries[0]!.manualOrder = undefined;
+    entries[0]!.inlineArchiveStatus = undefined;
+    entries[1]!.manualOrder = undefined;
+    (item.action as QueuedAction & { retryQueueSupersessions?: unknown }).retryQueueSupersessions = undefined;
+    const omitted = JSON.parse(JSON.stringify(item)) as DeadLetterItem;
+    const duplicates = [item, omitted];
+    h.service.storage.deadLetterQueue.set(structuredClone(duplicates));
+    h.service.storage.deadLetterSize.set(2);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`, JSON.stringify(duplicates));
+    await h.backup.backupDeadLetters(duplicates, 'user-1');
+    h.focusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: focusRemoteEvidence(omitted).record });
+
+    const result = await h.recovery.recoverRemoteFocusConflict(item.action.id, item, 'apply-local');
+
+    expect(result).toMatchObject({ status: 'resolved', decision: 'apply-local-as-new-operation' });
+    const pending = h.service.pendingActions();
+    expect(pending).toHaveLength(1);
+    const pendingPayload = pending[0]!.payload as unknown as {
+      retryQueueSupersessions?: unknown;
+      record: { snapshot: { entries: Array<Record<string, unknown>> } };
+    };
+    expect(Object.hasOwn(pendingPayload, 'retryQueueSupersessions')).toBe(false);
+    expect(Object.hasOwn(pendingPayload.record.snapshot.entries[0]!, 'manualOrder')).toBe(false);
+    expect(Object.hasOwn(pendingPayload.record.snapshot.entries[0]!, 'inlineArchiveStatus')).toBe(false);
+    expect(Object.hasOwn(pendingPayload.record.snapshot.entries[1]!, 'manualOrder')).toBe(false);
+    expect(pending[0]!.operationId).toBe(payloadBoundFocusConflictReplacementOperationId(
+      omitted, pending[0]!.payload as FocusSessionPayload,
+    ));
+
+    const stored = await readFocusConflictArchiveBackupRecord('user-1');
+    expect(stored).not.toBeNull();
+    const exported = JSON.parse(JSON.stringify(stored)) as unknown;
+    const decoded = await decodeFocusConflictArchiveRecord(exported, 'user-1');
+    const archived = decoded?.archives[0];
+    expect(archived?.item).toEqual(omitted);
+    expect(archived?.sourceObservations).toHaveLength(2);
+    const restoredSources = (archived?.sourceObservations ?? [])
+      .map(observation => decodeFocusConflictSourceObservation(observation));
+    expect(restoredSources.every(item => item !== null)).toBe(true);
+    const restoredRaw = restoredSources.find(source =>
+      source !== null && Object.hasOwn(
+        ((source.action.payload as FocusSessionPayload).record.snapshot.entries[0] as unknown as Record<string, unknown>),
+        'manualOrder',
+      ));
+    const restoredOmitted = restoredSources.find(source =>
+      source !== null && !Object.hasOwn(
+        ((source.action.payload as FocusSessionPayload).record.snapshot.entries[0] as unknown as Record<string, unknown>),
+        'manualOrder',
+      ));
+    expect(restoredRaw).not.toBeUndefined();
+    expect(restoredOmitted).not.toBeUndefined();
+    expect(canonicalizePersistedValue(restoredRaw)).toBe(canonicalizePersistedValue(item));
+    expect(canonicalizePersistedValue(restoredOmitted)).toBe(canonicalizePersistedValue(omitted));
+
+    await applyFocusConflictArchiveBackup('user-1', exported, [], async () => undefined);
+    const restoredArchive = await readFocusConflictArchiveBackupRecord('user-1');
+    expect(restoredArchive).not.toBeNull();
+    const restoredDecoded = await decodeFocusConflictArchiveRecord(
+      JSON.parse(JSON.stringify(restoredArchive)) as unknown, 'user-1',
+    );
+    expect(restoredDecoded?.archives[0]?.sourceObservations).toHaveLength(2);
+    expect(restoredDecoded?.archives[0]?.sourceObservations?.map(observation =>
+      canonicalizePersistedValue(decodeFocusConflictSourceObservation(observation))
+    ).sort()).toEqual([
+      canonicalizePersistedValue(item), canonicalizePersistedValue(omitted),
+    ].sort());
   });
 
   it.each(['apply-local', 'keep-remote'] as const)('preserves a legacy orphan and identical source copies before explicit %s, including export/restore', async decision => {

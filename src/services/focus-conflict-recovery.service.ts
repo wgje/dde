@@ -10,6 +10,7 @@ import type { FocusSessionRecord } from '../models/parking-dock';
 import {
   buildFocusConflictSupersededAttemptReason,
   isFocusConflictSupersededAttemptDeadLetter,
+  focusRecoveryComparisonSignature,
   isLegacyFocusConflictRecoveryAction,
   isEquivalentFocusConflictRecoveryAction,
   isPayloadBoundFocusConflictRecoveryAction,
@@ -57,6 +58,26 @@ type PendingRecoveryClassification =
 type VerifiedRemoteEvidence =
   | { ok: true; value: FocusSessionRecord }
   | { ok: false; result: FocusConflictRecoveryResult };
+
+/** Persisted JSON representation used for new recovery identities and durable readback. */
+function toPersistedFocusRecoveryPayload(value: unknown): FocusSessionPayload | null {
+  const signature = focusRecoveryComparisonSignature(value);
+  if (signature === null) return null;
+  try {
+    const parsed: unknown = JSON.parse(signature);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as FocusSessionPayload
+      : null;
+  } catch {
+    // eslint-disable-next-line no-restricted-syntax -- malformed canonical payloads fail closed; raw evidence is retained.
+    return null;
+  }
+}
+
+function haveEquivalentFocusRecoveryPayloads(left: unknown, right: unknown): boolean {
+  const leftSignature = focusRecoveryComparisonSignature(left);
+  return leftSignature !== null && leftSignature === focusRecoveryComparisonSignature(right);
+}
 
 @Injectable({ providedIn: 'root' })
 export class FocusConflictRecoveryService {
@@ -292,15 +313,8 @@ export class FocusConflictRecoveryService {
     const persistedPending = await this.actionQueue.storage.readPendingActionsForRecovery(ownerUserId);
     if (!isCurrent()) return { status: 'owner-stale' };
     if (!persistedPending) return { status: 'queue-storage-failed', stage: 'replacement-readback-failed' };
-    const exactPending = persistedPending.filter(action =>
-      action.id === replacementActionId
-      && action.operationId === replacement.operationId
-      && action.entityType === 'focus-session'
-      && action.entityId === item.action.entityId
-      && action.type === 'update'
-      && canonicalizePersistedValue(action.payload) === canonicalizePersistedValue(replacement.payload));
-    if (exactPending.length !== 1 || !isPayloadBoundFocusConflictRecoveryAction(
-      ownerUserId, item, exactPending[0],
+    if (!this.findExactRecoveryReplacement(
+      item, ownerUserId, persistedPending, replacementActionId, replacement,
     )) {
       return { status: 'queued-action-unverified' };
     }
@@ -348,7 +362,7 @@ export class FocusConflictRecoveryService {
     remote: FocusSessionRecord,
     minimumTimestamp = 0,
   ): FocusConflictLocalReplacement | null {
-    const payload = item.action.payload as unknown as FocusSessionPayload;
+    const payload = toPersistedFocusRecoveryPayload(item.action.payload);
     if (!payload?.record?.snapshot || payload.sourceUserId !== ownerUserId) return null;
     const remoteMax = Math.max(Date.parse(remote.snapshot.savedAt), Date.parse(remote.updatedAt));
     const floor = Math.max(
@@ -364,10 +378,13 @@ export class FocusConflictRecoveryService {
     record.updatedAt = timestampIso;
     record.snapshot = { ...record.snapshot, savedAt: timestampIso };
     record.endedAt = record.snapshot.focusMode ? null : timestampIso;
-    const nextPayload = { ...structuredClone(payload), sourceUserId: ownerUserId, record };
+    const nextPayload = toPersistedFocusRecoveryPayload({ ...payload, sourceUserId: ownerUserId, record });
+    if (!nextPayload) return null;
+    const operationId = this.payloadBoundReplacementOperationId(item, nextPayload);
+    if (!operationId) return null;
     return {
       kind: 'apply-local-as-new-operation',
-      operationId: payloadBoundFocusConflictReplacementOperationId(item, nextPayload),
+      operationId,
       payload: nextPayload,
       createdAt: new Date().toISOString(),
     };
@@ -415,12 +432,65 @@ export class FocusConflictRecoveryService {
       && candidate.action.operationId === action.operationId
       && candidate.action.entityType === 'focus-session'
       && candidate.action.entityId === item.action.entityId
-      && canonicalizePersistedValue(candidate.action.payload) === canonicalizePersistedValue(action.payload));
+      && haveEquivalentFocusRecoveryPayloads(candidate.action.payload, action.payload));
   }
 
   private collectSupersededAttempts(item: DeadLetterItem, ownerUserId: string): DeadLetterItem[] {
     return this.deduplicateItems(this.readDeadLetterQueue().filter(candidate =>
       isFocusConflictSupersededAttemptDeadLetter(ownerUserId, item, candidate)));
+  }
+
+  private findExactRecoveryReplacement(
+    item: DeadLetterItem,
+    ownerUserId: string,
+    persistedPending: readonly QueuedAction[],
+    replacementActionId: string,
+    replacement: FocusConflictLocalReplacement,
+  ): QueuedAction | null {
+    const exactPending = persistedPending.filter(action =>
+      action.id === replacementActionId
+      && action.operationId === replacement.operationId
+      && action.entityType === 'focus-session'
+      && action.entityId === item.action.entityId
+      && action.type === 'update'
+      && haveEquivalentFocusRecoveryPayloads(action.payload, replacement.payload));
+    return exactPending.length === 1 && this.matchesPayloadBoundRecoveryAction(
+      ownerUserId, item, exactPending[0]!,
+    ) ? exactPending[0]! : null;
+  }
+
+  private payloadBoundReplacementOperationId(
+    item: DeadLetterItem,
+    payload: FocusSessionPayload,
+  ): string | null {
+    const sourcePayload = toPersistedFocusRecoveryPayload(item.action.payload);
+    if (!sourcePayload) return null;
+    const identityItem: DeadLetterItem = {
+      ...item,
+      action: { ...item.action, payload: sourcePayload },
+    };
+    return payloadBoundFocusConflictReplacementOperationId(identityItem, payload);
+  }
+
+  private matchesPayloadBoundRecoveryAction(
+    ownerUserId: string,
+    item: DeadLetterItem,
+    action: QueuedAction,
+  ): boolean {
+    try {
+      if (isPayloadBoundFocusConflictRecoveryAction(ownerUserId, item, action)) return true;
+    } catch {
+      // Exact historical verification fails closed when raw evidence is malformed.
+    }
+    const sourcePayload = toPersistedFocusRecoveryPayload(item.action.payload);
+    const persistedPayload = toPersistedFocusRecoveryPayload(action.payload);
+    if (!sourcePayload || !persistedPayload) return false;
+    const identityItem: DeadLetterItem = {
+      ...item,
+      action: { ...item.action, payload: sourcePayload },
+    };
+    const identityAction: QueuedAction = { ...action, payload: persistedPayload };
+    return isPayloadBoundFocusConflictRecoveryAction(ownerUserId, identityItem, identityAction);
   }
 
   private deduplicateItems(items: DeadLetterItem[]): DeadLetterItem[] {
@@ -455,7 +525,7 @@ export class FocusConflictRecoveryService {
       return { kind: 'blocked', actions: sessionActions };
     }
     const action = sessionActions[0];
-    if (sessionActions.length === 1 && isPayloadBoundFocusConflictRecoveryAction(ownerUserId, item, action)) {
+    if (sessionActions.length === 1 && this.matchesPayloadBoundRecoveryAction(ownerUserId, item, action)) {
       return { kind: 'payload-bound', action };
     }
     if (sessionActions.every(candidate => isLegacyFocusConflictRecoveryAction(ownerUserId, item, candidate)
