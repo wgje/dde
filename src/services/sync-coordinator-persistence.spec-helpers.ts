@@ -8,6 +8,7 @@ import {
 import {
   LocalBackupUiRestoreWriterQuiescenceService,
 } from './local-backup-ui-restore-writer-quiescence.service';
+import type { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
 
 export interface SyncCoordinatorPersistenceSpecContext {
   service(): SyncCoordinatorService;
@@ -21,6 +22,7 @@ export interface SyncCoordinatorPersistenceSpecContext {
   mockRetryQueueService(): any;
   mockConflictStorageService(): any;
   mockLoggerCategory(): any;
+  sessionRuntimeReset(): SessionRuntimeResetRegistry;
   createTestProject(overrides?: Partial<Project>): Project;
   createTestTask(overrides?: Partial<Task>): Task;
   createMockSyncState(overrides?: Partial<SyncState>): SyncState;
@@ -217,6 +219,7 @@ describe('持久化状态管理', () => {
       // 清除前面测试可能的影响
       mockSyncService.saveOfflineSnapshot.mockClear();
 
+      service.markLocalChanges('content');
       service.schedulePersist();
 
       // 持久化尚未执行
@@ -231,6 +234,308 @@ describe('持久化状态管理', () => {
       }, { timeout: 200, interval: 10 });
     });
 
+    it('无真实本地变更的定时持久化仅写本地快照，不刷新时间戳或入队云端', async () => {
+      const originalUpdatedAt = '2026-12-17T16:55:07.906512+00:00';
+      const project = createTestProject({
+        id: 'proj-clean-persist',
+        pendingSync: true,
+        updatedAt: originalUpdatedAt,
+      });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockSyncService.saveOfflineSnapshot.mockClear();
+      mockSyncService.saveProjectSmart.mockClear();
+      mockActionQueueService.enqueueForOwner.mockClear();
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(false);
+      mockChangeTrackerService.getChangedProjectIds.mockReturnValue([]);
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(mockSyncService.saveOfflineSnapshot).toHaveBeenCalledWith([
+        expect.objectContaining({
+          id: project.id,
+          pendingSync: true,
+          updatedAt: originalUpdatedAt,
+        }),
+      ]);
+      expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
+      expect(mockActionQueueService.enqueueForOwner).not.toHaveBeenCalled();
+      expect(mockProjectStateService.projects().find((item: Project) => item.id === project.id).updatedAt)
+        .toBe(originalUpdatedAt);
+    });
+
+    it('真实项目元数据编辑仍会在防抖后推送云端并刷新版本时间戳', async () => {
+      const originalUpdatedAt = '2026-01-01T00:00:00.000Z';
+      const project = createTestProject({
+        id: 'proj-metadata-edit',
+        name: '旧名称',
+        pendingSync: false,
+        updatedAt: originalUpdatedAt,
+      });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockSyncService.saveProjectSmart.mockClear();
+
+      service.markLocalChanges('structure');
+      mockProjectStateService.updateProjects((projects: Project[]) => projects.map(item => (
+        item.id === project.id ? { ...item, name: '新名称' } : item
+      )));
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(2999);
+
+      expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      await vi.waitFor(() => {
+        expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+      });
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledWith(
+        expect.objectContaining({
+          id: project.id,
+          name: '新名称',
+          updatedAt: expect.not.stringMatching(originalUpdatedAt),
+        }),
+        'user-123',
+      );
+    });
+
+    it('ChangeTracker 有真实实体变更时即使未显式标记本地版本仍会持久化', async () => {
+      const project = createTestProject({ id: 'proj-tracked-edit', pendingSync: true });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue({
+        tasksToCreate: [],
+        tasksToUpdate: [createTestTask({ id: 'task-tracked' })],
+        taskIdsToDelete: [],
+        taskDeleteBaseUpdatedAtMap: {},
+        connectionsToCreate: [],
+        connectionsToUpdate: [],
+        connectionsToDelete: [],
+        hasChanges: true,
+        totalChanges: 1,
+        taskUpdateFieldsById: { 'task-tracked': ['content'] },
+      } as any);
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+      mockSyncService.saveProjectSmart.mockClear();
+
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+
+      await vi.waitFor(() => {
+        expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+      });
+    });
+
+    it('已耐久入队且无新版本时不重复入队，新编辑后仍会继续持久化', async () => {
+      const project = createTestProject({ id: 'proj-no-duplicate-enqueue' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockSyncService.saveProjectSmart.mockClear();
+      mockSyncService.saveProjectSmart.mockResolvedValueOnce({
+        success: false,
+        retryEnqueued: [`project:${project.id}`],
+        failureReason: 'project save queued for durable replay',
+      });
+
+      service.markLocalChanges('content');
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([
+        { id: 'existing-project-action', entityType: 'project', entityId: project.id },
+      ]);
+
+      await service.flushPendingPersistToCloud('loop-check', { force: true });
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+
+      service.markLocalChanges('content');
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(2));
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+    });
+
+    it('本地快照写入失败时拒绝持久化且不清理待同步状态', async () => {
+      const project = createTestProject({ id: 'proj-snapshot-failure' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockSyncService.saveProjectSmart.mockClear();
+      mockSyncService.saveOfflineSnapshot.mockImplementationOnce(() => {
+        throw new Error('IndexedDB snapshot write failed');
+      });
+
+      service.markLocalChanges('content');
+
+      await expect(service.flushPendingPersistToCloud('snapshot-failure', { force: true }))
+        .rejects.toThrow('IndexedDB snapshot write failed');
+      expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
+      expect(service.hasPendingLocalChanges()).toBe(true);
+    });
+
+    it('项目保存期间 owner 变化时不得写回或确认原 owner 的结果', async () => {
+      const project = createTestProject({
+        id: 'proj-owner-change',
+        version: 4,
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockTabSyncService.notifyDataSynced.mockClear();
+      mockChangeTrackerService.clearProjectChanges.mockClear();
+
+      let resolveSave!: (value: { success: boolean; newVersion: number }) => void;
+      mockSyncService.saveProjectSmart.mockImplementationOnce(() => new Promise(resolve => {
+        resolveSave = resolve;
+      }));
+
+      service.markLocalChanges('content');
+      const flush = service.flushPendingPersistToCloud('owner-change', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockAuthService.currentUserId.mockReturnValue('user-456');
+      resolveSave({ success: true, newVersion: 5 });
+      await flush;
+
+      const current = mockProjectStateService.projects().find((item: Project) => item.id === project.id);
+      expect(current?.version).toBe(4);
+      expect(mockTabSyncService.notifyDataSynced).not.toHaveBeenCalled();
+      expect(mockChangeTrackerService.clearProjectChanges).not.toHaveBeenCalled();
+      expect(service.hasPendingLocalChanges()).toBe(true);
+    });
+
+    it('ChangeTracker 读取失败时 fail-closed，不把异常伪造成待推送变更', async () => {
+      const project = createTestProject({ id: 'proj-tracker-read-failure', pendingSync: true });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockSyncService.saveProjectSmart.mockClear();
+      mockChangeTrackerService.getProjectChanges.mockImplementationOnce(() => {
+        throw new Error('ChangeTracker unavailable');
+      });
+
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+
+      expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
+      expect(mockSyncService.saveOfflineSnapshot).toHaveBeenCalled();
+    });
+
+    it('保存期间新增的未 mark ChangeTracker 事实不得被本次结果吞掉', async () => {
+      const project = createTestProject({ id: 'proj-tracker-race' });
+      const initialTask = createTestTask({ id: 'task-race', title: 'Initial' });
+      const newerTask = createTestTask({ id: 'task-race', title: 'Newer' });
+      const changeFor = (task: Task) => ({
+        tasksToCreate: [],
+        tasksToUpdate: [task],
+        taskIdsToDelete: [],
+        taskDeleteBaseUpdatedAtMap: {},
+        connectionsToCreate: [],
+        connectionsToUpdate: [],
+        connectionsToDelete: [],
+        hasChanges: true,
+        totalChanges: 1,
+        taskUpdateFieldsById: { [task.id]: ['title'] },
+      });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(changeFor(initialTask) as any);
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([]);
+      mockRetryQueueService.getProjectPendingWriteState.mockReturnValue('clear');
+
+      let resolveSave!: (value: {
+        success: boolean;
+        retryEnqueued?: string[];
+        failureReason?: string;
+      }) => void;
+      mockSyncService.saveProjectSmart.mockImplementationOnce(() => new Promise(resolve => {
+        resolveSave = resolve;
+      }));
+
+      const firstFlush = service.flushPendingPersistToCloud('tracker-race-1', { force: true });
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      mockChangeTrackerService.getProjectChanges.mockReturnValue(changeFor(newerTask) as any);
+      resolveSave({
+        success: false,
+        retryEnqueued: [`project:${project.id}`],
+        failureReason: 'project save queued for durable replay',
+      });
+      await firstFlush;
+
+      await service.flushPendingPersistToCloud('tracker-race-2', { force: true });
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(2);
+    });
+
+    it('同一 owner 重新认证触发 runtime reset 后不沿用旧 ChangeTracker 指纹', async () => {
+      const project = createTestProject({ id: 'proj-same-owner-reauth' });
+      const trackedTask = createTestTask({ id: 'task-same-owner-reauth', title: 'Reauth task' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockChangeTrackerService.hasProjectChanges.mockReturnValue(true);
+      mockChangeTrackerService.getProjectChanges.mockReturnValue({
+        tasksToCreate: [],
+        tasksToUpdate: [trackedTask],
+        taskIdsToDelete: [],
+        taskDeleteBaseUpdatedAtMap: {},
+        connectionsToCreate: [],
+        connectionsToUpdate: [],
+        connectionsToDelete: [],
+        hasChanges: true,
+        totalChanges: 1,
+        taskUpdateFieldsById: { [trackedTask.id]: ['content'] },
+      } as any);
+      mockSyncService.saveProjectSmart.mockClear();
+      mockSyncService.saveProjectSmart.mockResolvedValueOnce({
+        success: false,
+        retryEnqueued: [`project:${project.id}`],
+        failureReason: 'project save queued for durable replay',
+      });
+
+      await service.flushPendingPersistToCloud('reauth-before', { force: true });
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1);
+
+      expect(context.sessionRuntimeReset().resetAll('owner-change').ok).toBe(true);
+
+      await service.flushPendingPersistToCloud('reauth-after', { force: true });
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(2);
+    });
+
+    it('partial task retryEnqueued 不能把整个项目标记为已处理', async () => {
+      const project = createTestProject({ id: 'proj-partial-task-retry' });
+      mockProjectStateService.activeProject.set(project);
+      mockProjectStateService.activeProjectId.set(project.id);
+      mockProjectStateService.projects.set([project]);
+      mockSyncService.saveProjectSmart.mockClear();
+      mockSyncService.saveProjectSmart.mockResolvedValueOnce({
+        success: false,
+        retryEnqueued: ['task:one'],
+        failureReason: 'partial task enqueue only',
+      });
+
+      service.markLocalChanges('content');
+      service.schedulePersist();
+      await vi.advanceTimersByTimeAsync(3000);
+      await vi.waitFor(() => expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(1));
+
+      await service.flushPendingPersistToCloud('partial-retry', { force: true });
+      expect(mockSyncService.saveProjectSmart).toHaveBeenCalledTimes(2);
+    });
+
     it('内容版本未变化时应跳过持久化前的重复全量快照写入（dirty-flag）', async () => {
       // 写放大回归：一次编辑周期原本最多 3 次全量序列化 × 双存储写入
       // （1s 防抖快照、3s 持久化前快照、推送成功后快照）；
@@ -241,6 +546,7 @@ describe('持久化状态管理', () => {
       mockSyncService.saveOfflineSnapshot.mockClear();
       mockSyncService.saveProjectSmart.mockClear();
 
+      service.markLocalChanges('content');
       service.schedulePersist();
       await vi.advanceTimersByTimeAsync(1000);
       // 1s 防抖本地快照（主耐久通道，无条件保留）
@@ -298,6 +604,7 @@ describe('持久化状态管理', () => {
         .mockReturnValueOnce(['connection-stale']);
       mockRetryQueueService.removeConnectionsReferencingTasks.mockReturnValueOnce(['connection-stale']);
 
+      service.markLocalChanges('content');
       service.schedulePersist();
       await vi.advanceTimersByTimeAsync(3000);
 
@@ -371,6 +678,7 @@ describe('持久化状态管理', () => {
         .mockReturnValueOnce(['connection-shared']);
       mockRetryQueueService.removeConnectionsReferencingTasks.mockReturnValue([]);
 
+      service.markLocalChanges('content');
       service.schedulePersist();
       await vi.advanceTimersByTimeAsync(3000);
 
@@ -405,6 +713,7 @@ describe('持久化状态管理', () => {
       const initialCalls = mockSyncService.saveOfflineSnapshot.mock.calls.length;
 
       // 连续快速调用三次，由于防抖机制，应该只触发一次持久化
+      service.markLocalChanges('content');
       service.schedulePersist();
       service.schedulePersist();
       service.schedulePersist();
@@ -511,6 +820,7 @@ describe('持久化状态管理', () => {
         .mockImplementation((() => undefined) as unknown as typeof clearTimeout);
 
       try {
+        service.markLocalChanges('content');
         service.schedulePersist();
         const stalePersistCallback = timerCallbacks[1];
         service.schedulePersist();
@@ -536,6 +846,7 @@ describe('持久化状态管理', () => {
       }));
 
       mockSyncService.saveOfflineSnapshot.mockClear();
+      service.markLocalChanges('content');
       service.schedulePersist();
       // DEBOUNCE_DELAY = 3000ms, 需要推进足够时间让定时器触发
       await vi.advanceTimersByTimeAsync(3500);
@@ -560,6 +871,7 @@ describe('持久化状态管理', () => {
       mockSyncService.saveOfflineSnapshot.mockClear();
       mockSyncService.saveProjectSmart.mockClear();
 
+      service.markLocalChanges('content');
       service.schedulePersist();
       await vi.advanceTimersByTimeAsync(3500);
 
@@ -579,6 +891,7 @@ describe('持久化状态管理', () => {
       mockProjectStateService.projects.set([project]);
       mockSyncService.saveProjectSmart.mockResolvedValueOnce({ success: true, newVersion: 3 });
 
+      service.markLocalChanges('content');
       service.schedulePersist();
       await vi.advanceTimersByTimeAsync(3000);
 
@@ -613,6 +926,7 @@ describe('持久化状态管理', () => {
         resolvePersist = resolve;
       }));
 
+      service.markLocalChanges('content');
       service.schedulePersist();
       await vi.advanceTimersByTimeAsync(3000);
       await vi.waitFor(() => {
@@ -654,7 +968,7 @@ describe('持久化状态管理', () => {
       const project = createTestProject({ id: 'proj-partial-handoff-covered' });
       mockProjectStateService.activeProject.set(project);
       mockProjectStateService.projects.set([project]);
-      mockActionQueueService.getPendingActionsForProject.mockReturnValueOnce([
+      mockActionQueueService.getPendingActionsForProject.mockReturnValue([
         {
           entityType: 'project',
           entityId: 'proj-partial-handoff-covered',

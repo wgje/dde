@@ -760,4 +760,20 @@ describe('AppLifecycleReloadCoordinator', () => {
 
     expect(autoReloadPage).toHaveBeenCalledTimes(2);
   });
+
+  it('fails closed when the strict durable queue witness is unavailable', async () => {
+    syncCoordinator.readDurableQueueWitness.mockResolvedValueOnce({
+      actionQueue: null,
+      deadLetters: null,
+    });
+    const resetVersionPrompt = vi.fn();
+    const reload = vi.fn();
+    Object.assign(coordinator, { reloadVersionPage: reload });
+
+    await coordinator.triggerVersionReload(vi.fn(), resetVersionPrompt);
+
+    expect(reload).not.toHaveBeenCalled();
+    expect(resetVersionPrompt).toHaveBeenCalledOnce();
+    expect(toast.warning).toHaveBeenCalledOnce();
+  });
 });

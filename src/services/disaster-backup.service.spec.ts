@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 
-import { Injector, runInInjectionContext, signal } from '@angular/core';
+import { Injector, runInInjectionContext, signal, type Provider } from '@angular/core';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { clear as clearKeyvalStore, get as getKeyvalValue, set as setKeyvalValue } from 'idb-keyval';
 import { ActionQueueService } from './action-queue.service';
@@ -46,6 +46,7 @@ import { registerDisasterBackupOwnerScopeSpecs } from './disaster-backup-owner-s
 import { registerDisasterBackupOwnerRestoreSpecs } from './disaster-backup-owner-restore.spec-helpers';
 import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
 import { RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE } from './retry-queue-raw-evidence';
+import { RetryQueueMemorySnapshotRegistry } from './retry-queue-memory-snapshot-provider';
 import { RetryQueueService } from '../core-bridge';
 import {
   BACKUP_PREFERENCE_EVIDENCE_INCOMPLETE_CODE,
@@ -115,15 +116,16 @@ async function seedBlackBoxRows(rows: Record<string, unknown>[]): Promise<void> 
   }));
 }
 
-function createLocalBackupService(
+function createLocalBackupServiceContext(
   entries: Record<string, unknown>[] = [],
   activeLinksForTask: (taskId: string) => ExternalSourceLink[] = () => [],
   ensureExternalSourceLinksLoaded: () => Promise<void> = vi.fn().mockResolvedValue(undefined),
   currentUserId: () => string | null = () => 'user-1',
   conflicts: Record<string, unknown>[] = [],
   retryQueueFactory?: () => unknown,
-): DisasterBackupService {
-  return Injector.create({ providers: [
+  extraProviders: Provider[] = [],
+): { injector: Injector; service: DisasterBackupService } {
+  const injector = Injector.create({ providers: [
     { provide: DisasterBackupService, useClass: DisasterBackupService },
     { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
     { provide: AuthService, useValue: { currentUserId: vi.fn(currentUserId) } },
@@ -148,7 +150,27 @@ function createLocalBackupService(
     ...(retryQueueFactory
       ? [{ provide: RetryQueueService, useFactory: retryQueueFactory }]
       : []),
-  ] }).get(DisasterBackupService);
+    ...extraProviders,
+  ] });
+  return { injector, service: injector.get(DisasterBackupService) };
+}
+
+function createLocalBackupService(
+  entries: Record<string, unknown>[] = [],
+  activeLinksForTask: (taskId: string) => ExternalSourceLink[] = () => [],
+  ensureExternalSourceLinksLoaded: () => Promise<void> = vi.fn().mockResolvedValue(undefined),
+  currentUserId: () => string | null = () => 'user-1',
+  conflicts: Record<string, unknown>[] = [],
+  retryQueueFactory?: () => unknown,
+): DisasterBackupService {
+  return createLocalBackupServiceContext(
+    entries,
+    activeLinksForTask,
+    ensureExternalSourceLinksLoaded,
+    currentUserId,
+    conflicts,
+    retryQueueFactory,
+  ).service;
 }
 
 function createRemoteBackupService(
@@ -241,7 +263,19 @@ describe('DisasterBackupService', () => {
 
   registerDisasterBackupReconciliationIdbSpecs({
     createProject,
-    createBackupForOwner: owner => createLocalBackupService([], undefined, undefined, () => owner),
+    createBackupForOwner: owner => {
+      const { injector, service } = createLocalBackupServiceContext(
+        [], undefined, undefined, () => owner, [], undefined,
+        [{ provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry }],
+      );
+      const registry = injector.get(RetryQueueMemorySnapshotRegistry);
+      registry.register(
+        injector,
+        { id: `reconciliation-roundtrip-ready:${owner}` },
+        () => ({ status: 'ready', items: [] }),
+      );
+      return service;
+    },
   });
 
   registerDisasterBackupOwnerRestoreSpecs({
@@ -436,7 +470,7 @@ describe('DisasterBackupService', () => {
     expect(localStorage.getItem(AUTH_CONFIG.LOCAL_MODE_CACHE_KEY)).toBeNull();
     expect(payload.coverage.includesCloudUserState).toBe(false);
     expect(payload.localState?.retryQueueCoverage).toMatchObject({
-      schemaVersion: 1,
+      schemaVersion: 2,
       ownerUserId: AUTH_CONFIG.LOCAL_MODE_USER_ID,
       retryQueueContainsMemoryRows: false,
       memory: {
@@ -444,6 +478,7 @@ describe('DisasterBackupService', () => {
         status: 'unavailable',
         ownerScoped: false,
         complete: false,
+        ownerComplete: false,
         restorable: false,
         mergedIntoRestorableQueue: false,
         itemCount: null,
@@ -458,6 +493,7 @@ describe('DisasterBackupService', () => {
       source: 'memory',
       readStatus: 'unavailable',
       ownerStatus: 'unverified',
+      ownerComplete: false,
       restorable: false,
       rawJson: null,
       rawDigest: null,
@@ -482,6 +518,66 @@ describe('DisasterBackupService', () => {
     expect(payload.localState?.dataSafety?.offlineCommandStore).toEqual(expect.any(Object));
   });
 
+  it('rejects a local package when the memory provider epoch changes during full-package checksum', async () => {
+    const { injector, service } = createLocalBackupServiceContext(
+      [],
+      undefined,
+      undefined,
+      () => 'user-1',
+      [],
+      undefined,
+      [{ provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry }],
+    );
+    const registry = injector.get(RetryQueueMemorySnapshotRegistry);
+    const unregisterFirst = registry.register(
+      injector,
+      { id: 'first' },
+      () => ({ status: 'ready', items: [] }),
+    );
+    let unregisterReplacement: (() => void) | undefined;
+    let digestCalls = 0;
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    const hashing = vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (...args) => {
+      digestCalls += 1;
+      if (digestCalls === 2) {
+        entered();
+        await gate;
+      }
+      return digest(...args);
+    });
+    const exporting = service.buildLocalPayload([createProject()], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+      requireRestorableMemoryCoverage: true,
+    });
+    try {
+      await started;
+      unregisterFirst();
+      unregisterReplacement = registry.register(
+        injector,
+        { id: 'replacement' },
+        () => ({ status: 'ready', items: [] }),
+      );
+      release();
+      hashing.mockRestore();
+
+      await expect(exporting).rejects.toMatchObject({
+        code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+        reason: 'retry-queue-memory-evidence-unavailable',
+      });
+      expect(digestCalls).toBe(2);
+    } finally {
+      release();
+      hashing.mockRestore();
+      unregisterReplacement?.();
+      unregisterFirst();
+      await exporting.catch(() => undefined);
+    }
+  });
   it('reports unreadable preference evidence as partial and rejects strict recovery instead of using defaults', async () => {
     const originalGetItem = localStorage.getItem.bind(localStorage);
     const getItemSpy = vi.spyOn(localStorage, 'getItem').mockImplementation((key: string) => {
@@ -960,6 +1056,16 @@ describe('DisasterBackupService', () => {
 
   it('roundtrips two Focus source representations and superseded attempts through full disaster export and restore', async () => {
     const owner = 'user-1'; const source = createArchiveRoundtripHarness(owner);
+    const exportContext = createLocalBackupServiceContext(
+      [], undefined, undefined, () => owner, [], undefined,
+      [{ provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry }],
+    );
+    const exportRegistry = exportContext.injector.get(RetryQueueMemorySnapshotRegistry);
+    const unregisterExportProvider = exportRegistry.register(
+      exportContext.injector,
+      { id: 'roundtrip-ready' },
+      () => ({ status: 'ready', items: [] }),
+    );
     let restored: ReturnType<typeof createArchiveRoundtripHarness> | undefined;
     const original = focusConflictItem(owner, 'full-package');
     original.action.id = crypto.randomUUID(); original.action.operationId = crypto.randomUUID();
@@ -998,10 +1104,20 @@ describe('DisasterBackupService', () => {
       expect((await source.backup.restoreDeadLetters(owner))?.slice(0, 2)).toEqual([original, omitted]);
       expect(await source.backup.archiveFocusConflict(owner, original, focusRemoteEvidence(omitted),
         () => true, undefined, [attempt])).toMatchObject({ status: 'archived' });
-      const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      const { blob } = await exportContext.service.buildLocalBlob([createProject()], {
         autoBackupEnabled: false, autoBackupIntervalMs: 900000,
       });
       const backup = JSON.parse(await blob.text()) as BackupData;
+      expect(backup.localState?.retryQueueCoverage).toMatchObject({
+        schemaVersion: 2,
+        ownerComplete: true,
+        memory: {
+          source: 'memory',
+          status: 'parsed',
+          ownerComplete: true,
+          fullRecoveryEligible: true,
+        },
+      });
       const archive = backup.localState?.focusConflictArchives as FocusConflictArchiveRecord;
       expect(archive.supersededAttempts?.[0].item).toEqual(JSON.parse(JSON.stringify(attempt)));
       expect(archive.supersededAttempts?.[0].sourceObservations).toHaveLength(1);
@@ -1043,17 +1159,27 @@ describe('DisasterBackupService', () => {
       const restoredMirror = JSON.parse(localStorage.getItem(mirrorKey) ?? 'null') as DeadLetterItem[];
       expect(restoredMirror).toHaveLength(1);
       expect(restoredMirror[0]?.action.operationId).toBe(unrelated.action.operationId);
-      const { blob: reexported } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      const { blob: reexported } = await exportContext.service.buildLocalBlob([createProject()], {
         autoBackupEnabled: false, autoBackupIntervalMs: 900000,
       });
       expect((JSON.parse(await reexported.text()) as BackupData).localState?.focusConflictArchives).toEqual(archive);
-    } finally { source.storage.reset(); restored?.storage.reset(); }
+    } finally { unregisterExportProvider(); source.storage.reset(); restored?.storage.reset(); }
   });
 
   it('roundtrips resolved project failure archives with original IDs and inspectable evidence through disaster JSON', async () => {
     const owner = 'user-1'; const project = createProject();
     project.tasks[0].completedAt = undefined;
     const source = createArchiveRoundtripHarness(owner);
+    const exportContext = createLocalBackupServiceContext(
+      [], undefined, undefined, () => owner, [], undefined,
+      [{ provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry }],
+    );
+    const exportRegistry = exportContext.injector.get(RetryQueueMemorySnapshotRegistry);
+    const unregisterExportProvider = exportRegistry.register(
+      exportContext.injector,
+      { id: 'roundtrip-ready' },
+      () => ({ status: 'ready', items: [] }),
+    );
     let restored: ReturnType<typeof createArchiveRoundtripHarness> | undefined;
     const failed: DeadLetterItem = { action: {
       id: '88888888-8888-4888-8888-888888888888', operationId: '99999999-9999-4999-8999-999999999999',
@@ -1082,10 +1208,20 @@ describe('DisasterBackupService', () => {
         payloadDigest: 'resolved-project-payload', conflictRecord,
         conflictFingerprint: originalFingerprint,
       }, () => true)).toBe(true);
-      const { blob } = await createLocalBackupService().buildLocalBlob([project], {
+      const { blob } = await exportContext.service.buildLocalBlob([project], {
         autoBackupEnabled: false, autoBackupIntervalMs: 900000,
       });
       const backup = JSON.parse(await blob.text()) as BackupData;
+      expect(backup.localState?.retryQueueCoverage).toMatchObject({
+        schemaVersion: 2,
+        ownerComplete: true,
+        memory: {
+          source: 'memory',
+          status: 'parsed',
+          ownerComplete: true,
+          fullRecoveryEligible: true,
+        },
+      });
       const archive = backup.localState?.focusConflictArchives as FocusConflictArchiveRecord;
       expect(archive.projectResolutions?.[0].item).toEqual(JSON.parse(JSON.stringify(failed)));
       expect(archive.projectResolutions?.[0].resolutionEvidence.conflictRecord).toEqual(JSON.parse(JSON.stringify(conflictRecord)));
@@ -1118,11 +1254,11 @@ describe('DisasterBackupService', () => {
       expect(snapshot.deadLetters[0]).toMatchObject(JSON.parse(JSON.stringify(unrelated)));
       expect(restored.storage.deadLetterQueue()).toHaveLength(1);
       expect(restored.storage.deadLetterQueue()[0].action.operationId).toBe(unrelated.action.operationId);
-      const { blob: reexported } = await createLocalBackupService().buildLocalBlob([project], {
+      const { blob: reexported } = await exportContext.service.buildLocalBlob([project], {
         autoBackupEnabled: false, autoBackupIntervalMs: 900000,
       });
       expect((JSON.parse(await reexported.text()) as BackupData).localState?.focusConflictArchives).toEqual(archive);
-    } finally { source.storage.reset(); restored?.storage.reset(); }
+    } finally { unregisterExportProvider(); source.storage.reset(); restored?.storage.reset(); }
   });
 
   it('exports a preserved remote-newer focus conflict without changing its identity', async () => {

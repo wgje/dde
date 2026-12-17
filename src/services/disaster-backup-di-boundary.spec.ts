@@ -97,6 +97,21 @@ describe('DisasterBackupService DI and export dependency boundary', () => {
     expect(retryQueueFactory).not.toHaveBeenCalled();
     const registry = injector.get(RetryQueueMemorySnapshotRegistry);
     expect(registry.peek(injector)).toBeNull();
+    const notInstantiatedEvidence = await service.readRetryQueueRawEvidenceForFailure(
+      { ownerUserId: 'user-1', authFence: 'fence-1' },
+      'retry-queue-memory-provider-not-instantiated',
+    );
+    expect(notInstantiatedEvidence.sources.memory).toMatchObject({
+      readStatus: 'unavailable',
+      ownerComplete: false,
+      provider: {
+        status: 'not-instantiated',
+        registrationEpoch: null,
+        registrationCount: 0,
+        activeProviderCount: 0,
+      },
+    });
+    expect(retryQueueFactory).not.toHaveBeenCalled();
 
     const readMemorySnapshot = vi.fn(() => ({ status: 'unknown' as const }));
     const unregister = registry.register(injector, {}, readMemorySnapshot);
@@ -105,7 +120,15 @@ describe('DisasterBackupService DI and export dependency boundary', () => {
       'retry-queue-export-divergence',
     );
     expect(readMemorySnapshot).toHaveBeenCalledWith('user-1');
-    expect(evidence.sources.memory?.readStatus).toBe('unknown');
+    expect(evidence.sources.memory).toMatchObject({
+      readStatus: 'unknown',
+      ownerComplete: false,
+      provider: {
+        status: 'active',
+        registrationEpoch: 1,
+        requestedScopeProviderCount: 1,
+      },
+    });
     unregister();
   });
 

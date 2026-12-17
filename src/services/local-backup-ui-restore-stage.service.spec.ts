@@ -105,6 +105,85 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     })).not.toThrow();
   });
 
+  it('rejects new-format incomplete RetryQueue coverage before creating stage operations', () => {
+    const service = makeStageService();
+    const backup = makeConflictBackup();
+    backup.localState = {
+      ...backup.localState,
+      retryQueue: [],
+      retryQueueCoverage: {
+        schemaVersion: 1,
+        ownerUserId: OWNER_USER_ID,
+        retryQueueContainsMemoryRows: false,
+        ownerComplete: false,
+        disk: { indexedDB: 'parsed', localStorage: 'parsed' },
+        memory: {
+          source: 'memory',
+          status: 'partial',
+          ownerScoped: false,
+          complete: false,
+          ownerComplete: false,
+          provider: {
+            schemaVersion: 1,
+            status: 'active',
+            scopeId: 'memory-scope-1',
+            scopeKind: 'environment',
+            scopeGeneration: 1,
+            registrationEpoch: 1,
+            registrationCount: 1,
+            activeProviderCount: 1,
+            requestedScopeProviderCount: 1,
+          },
+          restorable: false,
+          mergedIntoRestorableQueue: false,
+          itemCount: 1,
+          ownerItemCount: 0,
+          foreignItemCount: 1,
+          unknownOwnerItemCount: 0,
+          unsupportedItemCount: 0,
+          memoryOnlyItemCount: 0,
+          conflictCount: 0,
+          unprovableItemCount: 0,
+          fullRecoveryEligible: false,
+          preservationFailure: null,
+        },
+        foreign: {
+          status: 'present',
+          memoryItemCount: 1,
+          indexedDBItemCount: 1,
+          localStorageItemCount: 1,
+          consistent: true,
+          excludedFromOwnerProjection: true,
+          payloadIncluded: false,
+        },
+        removalFences: {
+          source: 'localStorage',
+          storageKeyPrefix: 'nanoflow.retry-queue.removal-fence.',
+          scanStatus: 'missing',
+          ownerScoped: true,
+          complete: true,
+          stable: true,
+          scannedKeyCount: 0,
+          ownerEntryCount: 0,
+          pendingOwnerEntryCount: 0,
+          settledOwnerEntryCount: 0,
+          foreignEntryCount: 0,
+          malformedEntryCount: 0,
+          readErrorCount: 0,
+          legacyGlobalPresent: false,
+        },
+      },
+    };
+
+    expect(() => service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    })).toThrow(/RetryQueue/i);
+  });
+
   it('binds all seven stages to durable read-back and their exact rollback slots', async () => {
     const snapshots = makeSnapshots();
     const calls: string[] = [];

@@ -11,6 +11,25 @@
 
 ## Actual production/live evidence and remaining work
 
+### Follow-up candidate validation — 2026-12-18
+
+- Candidate branch `codex/recovery-export-evidence-20261218`, based on `3bf3890c`: clean persistence no longer manufactures project timestamps/commands; rejected stale task payloads require fresh full-row agreement before reconciliation. Raw rejected receipts and separate reconciliation evidence remain exportable. These changes have not yet passed production acceptance.
+- Root independently ran task sync 140/140, coordinator 150/150, recovery/reload 364/364, Dashboard/preview/registry 186/186, contracts 160 files / 1562 tests, typecheck and preview coverage 370 scenarios. These are focused and contract results, not the complete local matrix.
+- Ego at 390×844 observed the compact pending footer in light/dark, no horizontal overflow, and the real retry action transitioning to the aligned-confirmation button. The preview adapter intentionally refuses authoritative conflict settlement, so its confirmation warning is synthetic behavior and not production evidence.
+- Legacy snapshots carrying only `pendingSync=true` without a queue, journal or tracked intent remain a compatibility investigation; their data/flag are preserved and are not reported as synchronized. Multi-device, full restore/replay and actual production conflict settlement remain open.
+- The first development server exhausted its configured 2GB heap after repeated incremental builds; it was restarted with HMR/live reload disabled. Ego space 1 and the Default profile remained available.
+
+### Follow-up receipts — 2026-12-17 17:10 UTC
+
+- PR157 head `11a83ad85df171c3da62e9bba277c0eb1c5d295e` had 3 successful checks, no failed/skipped checks. GitHub MCP merged it with the expected head bound; main commit is `3bf3890c6e8e887c0827fd551f26ba101562f9f7`.
+- Production dispatch [50101513706](https://github.com/wgje/dde/actions/runs/50101513706) completed successfully, including the upload step. Cloudflare MCP returned production deployment `33fe0e94-b6cc-467a-89b3-e63e28ebb315`, successful at `2026-12-17T16:46:14.881726Z`; public `/version.json` reports that same SHA. The authenticated Ego page subsequently loaded `main-TKITHJSV.js`, matching the served index. This is publication evidence, not complete acceptance.
+- Real-account offline edit immediately changed the UI and showed one pending item. After reconnect, an owner-scoped Supabase read confirmed the appended acceptance marker exists on the original task, with `updated_at=2026-12-17 16:55:07.906512+00` and project version 18. The UI still showed one conflict and zero task differences. Alignment attempts revealed newly queued project updates; this chain remains **RED**, with original evidence retained.
+- Dashboard recovery export now provides a more precise diagnosis: all three RetryQueue sources were `partial/mixed` with one known foreign-owner item and zero current-owner items. The memory provider was available on this attempt; the fallback reason generalized partial coverage as unavailable. A private local evidence package was retained; foreign payloads are not included in this ledger or committed. Owner completeness and source purity require separate proof.
+- Ego's missing-space report was not evidence of user closure. Official issue [496 comment 6291041032](https://github.com/citrolabs/ego-lite/issues/496#issuecomment-6291041032) documents 30-minute agent-space auto-close. After normal browser shutdown through Ego, a new process was read back with `--disable-features=AgentSpaceAutoClose --restore-last-session`; the original profile, login, project and task content survived. Desktop/taskbar launch entries contain the flag; the system Start Menu entry rejected the write. An independent idle-space probe began at `2026-12-17T16:45:48.208Z`; a list-only observation at `17:16:34.482Z` confirmed the same agent-created, unpinned, agent-owned space survived 1,846,274 ms without intervening commands to it. This verifies the configured process across one expiry window, not all future launchers or upgrades.
+- Update-prompt acceptance remains open: clicking the prompt returned to the prompt with the old entry script; a later ordinary reload loaded the new entry. A strict queue witness treats absent records and failed reads identically today; this is being tested without clearing browser state or weakening safety gates.
+
+The older observations below remain historical source/audit context; the receipts above supersede their current release identity. `productionProof=false` until conflict recovery, complete restore/replay and the remaining device matrix pass.
+
 Coordinator-reported evidence (not independently repeated from this document):
 
 - `c98a1c6d` is live in production. A real legacy RetryQueue item was successfully handed off and settled. A manual local conflict choice successfully archived the conflict.

@@ -379,6 +379,25 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
   readonly conflictTaskDifferenceCount = computed(() => this.conflictItems().reduce(
     (total, item) => total + this.taskDifferenceCount(item), 0,
   ));
+  readonly conflictContentAligned = computed(() => {
+    const items = this.conflictItems();
+    return items.length > 0 && items.every(item => item.remoteSnapshotFresh
+      && item.alignedProjectContent
+      && item.contentAnalysis?.aligned === true);
+  });
+  readonly conflictHeaderState = computed<'waiting-remote' | 'aligned' | 'connection-diff' | 'task-diff'>(() => {
+    const items = this.conflictItems();
+    if (items.some(item => item.remoteTombstoneTaskIds.length > 0 && this.taskDifferenceCount(item) > 0)) {
+      return 'task-diff';
+    }
+    if (items.some(item => !item.remoteSnapshotFresh)) return 'waiting-remote';
+    if (this.conflictContentAligned()) return 'aligned';
+    if (items.some(item => this.taskDifferenceCount(item) > 0)) return 'task-diff';
+    if (items.some(item => (item.contentAnalysis?.connectionDiffs.length ?? 0) > 0)) {
+      return 'connection-diff';
+    }
+    return 'task-diff';
+  });
 
   taskDifferenceCount(conflict: ConflictItem): number {
     return this.taskChoiceCount(conflict) + conflict.remoteTombstoneTaskIds.length;
@@ -386,6 +405,13 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
 
   taskChoiceCount(conflict: ConflictItem): number {
     return this.getSelectableTaskIds(conflict).length;
+  }
+
+  conflictTaskSectionTitle(conflict: ConflictItem): string {
+    if (!conflict.remoteSnapshotFresh && conflict.remoteTombstoneTaskIds.length === 0) return '等待云端核对';
+    if (this.canShowAlignedPendingSyncFooter(conflict)) return '等待同步';
+    if (conflict.alignedProjectContent && conflict.contentAnalysis?.aligned === true) return '内容一致';
+    return '选择保留的版本';
   }
 
   selectedTaskCount(conflict: ConflictItem): number {
@@ -2583,9 +2609,22 @@ export class DashboardModalComponent implements OnInit, OnDestroy {
       && (this.taskChoiceCount(conflict) > 0 || (conflict.connectionConflictGroups?.length ?? 0) > 0);
   }
 
+  canShowAlignedPendingSyncFooter(conflict: ConflictItem): boolean {
+    return conflict.alignedProjectContent
+      && conflict.remoteSnapshotFresh
+      && conflict.contentAnalysis?.aligned === true
+      && !conflict.hasStoredDecision
+      && !conflict.isOrphan
+      && !conflict.mergeFailure
+      && conflict.remoteTombstoneTaskIds.length === 0
+      && !this.canShowSelectiveFooter(conflict)
+      && (this.pendingProjectActionCount(conflict) > 0 || this.hasPendingProjectRetry(conflict));
+  }
+
   canShowWholeProjectFooter(conflict: ConflictItem): boolean {
     const blockers = this.alignmentBlockers(conflict);
-    return conflict.remoteSnapshotFresh
+    return !this.canShowAlignedPendingSyncFooter(conflict)
+      && conflict.remoteSnapshotFresh
       && !conflict.hasStoredDecision
       && !conflict.isOrphan
       && !conflict.mergeFailure

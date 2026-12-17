@@ -47,7 +47,14 @@ import { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
 import { RetryQueueMemorySnapshotRegistry } from './retry-queue-memory-snapshot-provider';
 import {
+  createRetryQueueRawInspectError,
+  normalizeRetryQueueMemoryProviderEvidence,
   readRetryQueueRawEvidence,
+  RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+  sameRetryQueueMemoryProviderIdentity,
+  type RetryQueueMemoryProviderEvidence,
+  type RetryQueueMemorySnapshot,
+  type RetryQueueMemorySnapshotReadResult,
   type RetryQueueRawEvidencePackage,
   type RetryQueueRawInspectReason,
 } from './retry-queue-raw-evidence';
@@ -168,6 +175,17 @@ interface RemoteBackupReadState {
   deferred: boolean;
 }
 
+function readRetryQueueMemoryProviderForFinalCheck(
+  localState: BackupData['localState'],
+): RetryQueueMemoryProviderEvidence | undefined {
+  if (!isRecord(localState)) return undefined;
+  const coverage = localState['retryQueueCoverage'];
+  if (!isRecord(coverage)) return undefined;
+  const memory = coverage['memory'];
+  if (!isRecord(memory)) return undefined;
+  return normalizeRetryQueueMemoryProviderEvidence(memory['provider']) ?? undefined;
+}
+
 const REMOTE_BACKUP_READ_FAIL_CLOSED_TYPES = new Set([
   'AuthError',
   'PermissionError',
@@ -215,10 +233,7 @@ export class DisasterBackupService {
           };
         }
       : undefined,
-    retryQueueMemorySnapshot: ownerUserId => {
-      const readMemorySnapshot = this.memorySnapshotRegistry?.peek(this.injector);
-      return readMemorySnapshot ? readMemorySnapshot(ownerUserId) : { status: 'unavailable' };
-    },
+    retryQueueMemorySnapshot: ownerUserId => this.readRetryQueueMemorySnapshotForOwner(ownerUserId),
   });
 
   async buildLocalPayload(
@@ -253,6 +268,7 @@ export class DisasterBackupService {
       userId,
       { requireRestorableMemoryCoverage: options.requireRestorableMemoryCoverage === true },
     );
+    const exportedMemoryProvider = readRetryQueueMemoryProviderForFinalCheck(localState);
 
     const coverage: BackupCoverage = {
       includesProjectData: true,
@@ -261,7 +277,7 @@ export class DisasterBackupService {
       userPreferences: preferenceEvidence.coverage,
     };
 
-    return createLocalDisasterBackupPayload({
+    const payload = await createLocalDisasterBackupPayload({
       payloadBase,
       userPreferences,
       blackBoxEntries,
@@ -270,6 +286,15 @@ export class DisasterBackupService {
       coverage,
       calculateChecksum: json => calculateChecksum(json),
     });
+    if (exportedMemoryProvider?.status === 'active') {
+      const finalProvider = this.memorySnapshotRegistry?.inspect(this.injector);
+      if (!finalProvider
+        || finalProvider.status !== 'active'
+        || !sameRetryQueueMemoryProviderIdentity(exportedMemoryProvider, finalProvider)) {
+        throw createRetryQueueRawInspectError(RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE);
+      }
+    }
+    return payload;
   }
 
   /**
@@ -382,15 +407,18 @@ export class DisasterBackupService {
     const evidence = await readRetryQueueRawEvidence({
       ownerUserId: expected.ownerUserId,
       reason,
-      readMemorySnapshot: () => {
-        const readMemorySnapshot = this.memorySnapshotRegistry?.peek(this.injector);
-        return readMemorySnapshot
-          ? readMemorySnapshot(expected.ownerUserId)
-          : { status: 'unavailable' };
-      },
+      readMemorySnapshot: () => this.readRetryQueueMemorySnapshotForOwner(expected.ownerUserId),
     });
     this.assertRawExportOwner(expected);
     return evidence;
+  }
+
+  private readRetryQueueMemorySnapshotForOwner(
+    ownerUserId: string,
+  ): RetryQueueMemorySnapshot | RetryQueueMemorySnapshotReadResult {
+    return this.memorySnapshotRegistry
+      ? this.memorySnapshotRegistry.readForOwner(this.injector, ownerUserId)
+      : { status: 'unavailable' };
   }
 
   private assertRawExportOwner(expected: { ownerUserId: string; authFence: string | null }): void {

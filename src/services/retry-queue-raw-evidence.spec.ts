@@ -16,6 +16,7 @@ import {
   isRetryQueueRawEvidenceIncomplete,
   isRetryQueueRawInspectError,
   decodeRetryQueueRemovalFenceJournalForRestore,
+  normalizeRetryQueueMemoryProviderEvidence,
   readRetryQueueRawEvidence,
   readRetryQueueRemovalFenceJournal,
   retryQueueRawInspectReasonOf,
@@ -146,7 +147,7 @@ describe('RetryQueueRawEvidence', () => {
     expect(evidence.sources.localStorage.items[0]?.id).toBe('local-1');
   });
 
-  it('exports owner memory rows as an independent lossless non-restorable sidecar', async () => {
+  it('exports filtered owner memory rows with explicit exclusions as a lossless non-restorable sidecar', async () => {
     await seedIndexedDb([item('disk-1', '11111111-1111-4111-8111-111111111111')]);
     localStorage.setItem(STORAGE_KEY, JSON.stringify({
       version: 1,
@@ -177,8 +178,10 @@ describe('RetryQueueRawEvidence', () => {
     const evidence = await readRetryQueueRawEvidence({
       ownerUserId: 'user-1',
       readMemorySnapshot: () => ({
-        status: 'ready',
-        items: [ownerMemoryRow, foreignMemoryRow, unknownOwnerMemoryRow],
+        status: 'partial',
+        items: [ownerMemoryRow],
+        foreignItemCount: 1,
+        unknownOwnerItemCount: 1,
       }),
     });
 
@@ -218,6 +221,267 @@ describe('RetryQueueRawEvidence', () => {
     expect(isRetryQueueRawEvidenceIncomplete(evidence)).toBe(true);
     expect(JSON.stringify(evidence)).not.toContain('foreign-secret');
     expect(JSON.stringify(evidence)).not.toContain('unknown-owner-secret');
+  });
+
+  it('reports foreign-only partial sources as owner-complete while preserving independent foreign evidence', async () => {
+    const indexedDbForeign = item(
+      'idb-foreign-only',
+      '77777777-7777-4777-8777-777777777777',
+      'user-2',
+      'idb-foreign-secret',
+    );
+    const localStorageForeign = item(
+      'local-foreign-only',
+      '88888888-8888-4888-8888-888888888888',
+      'user-2',
+      'local-foreign-secret',
+    );
+    await seedIndexedDb([indexedDbForeign]);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      version: 1,
+      items: [localStorageForeign],
+      savedAt: 2,
+    }));
+
+    const provider = {
+      schemaVersion: 1 as const,
+      status: 'active' as const,
+      scopeId: 'memory-scope-1',
+      scopeKind: 'environment' as const,
+      scopeGeneration: 1,
+      registrationEpoch: 1,
+      registrationCount: 1,
+      activeProviderCount: 1,
+      requestedScopeProviderCount: 1,
+    };
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({
+        provider,
+        snapshot: {
+          status: 'partial',
+          items: [],
+          foreignItemCount: 1,
+          unknownOwnerItemCount: 0,
+        },
+      }),
+    });
+
+    expect(evidence.sources.indexedDB).toMatchObject({
+      readStatus: 'partial',
+      ownerStatus: 'mixed',
+      ownerComplete: true,
+      itemCount: 1,
+      ownerItemCount: 0,
+      foreignItemCount: 1,
+      unknownOwnerItemCount: 0,
+      unsupportedItemCount: 0,
+    });
+    expect(evidence.sources.localStorage).toMatchObject({
+      readStatus: 'partial',
+      ownerStatus: 'mixed',
+      ownerComplete: true,
+      itemCount: 1,
+      ownerItemCount: 0,
+      foreignItemCount: 1,
+    });
+    expect(evidence.sources.memory).toMatchObject({
+      readStatus: 'partial',
+      ownerStatus: 'mixed',
+      ownerComplete: true,
+      provider,
+      itemCount: 1,
+      ownerItemCount: 0,
+      foreignItemCount: 1,
+      unknownOwnerItemCount: 0,
+    });
+    expect(evidence.coverage.ownerComplete).toBe(true);
+    expect(evidence.coverage.memory).toMatchObject({
+      status: 'partial',
+      ownerScoped: false,
+      complete: false,
+      ownerComplete: true,
+      itemCount: 1,
+      ownerItemCount: 0,
+      foreignItemCount: 1,
+      unknownOwnerItemCount: 0,
+      unsupportedItemCount: 0,
+      provider,
+    });
+    expect(evidence.coverage.foreign).toEqual({
+      status: 'present',
+      memoryItemCount: 1,
+      indexedDBItemCount: 1,
+      localStorageItemCount: 1,
+      consistent: true,
+      excludedFromOwnerProjection: true,
+      payloadIncluded: false,
+    });
+    expect(isRetryQueueRawEvidenceIncomplete(evidence)).toBe(true);
+    expect(JSON.stringify(evidence)).not.toContain('foreign-secret');
+  });
+
+  it('does not mark an unexplained partial memory snapshot owner-complete', async () => {
+    await seedIndexedDb([]);
+    localStorage.removeItem(STORAGE_KEY);
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({
+        status: 'partial',
+        items: [],
+        foreignItemCount: 0,
+        unknownOwnerItemCount: 0,
+      }),
+    });
+
+    expect(evidence.sources.memory).toMatchObject({
+      readStatus: 'partial',
+      ownerComplete: false,
+    });
+    expect(evidence.coverage.memory?.ownerComplete).toBe(false);
+    expect(evidence.coverage.ownerComplete).toBe(false);
+  });
+
+  it.each(['ready', 'partial'] as const)(
+    'fails closed %s memory snapshots whose items contain non-owner rows',
+    async (status) => {
+      const foreign = item(
+        'malformed-partial-foreign',
+        'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+        'user-2',
+        'malformed-partial-secret',
+      );
+      const unknownOwner = item(
+        'malformed-partial-unknown',
+        'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        '',
+        'malformed-partial-unknown-secret',
+      );
+      const evidence = await buildRetryQueueMemoryEvidence({
+        ownerUserId: 'user-1',
+        snapshot: status === 'ready'
+          ? { status, items: [foreign, unknownOwner, 'not-a-row'] }
+          : {
+              status,
+              items: [foreign, unknownOwner, 'not-a-row'],
+              foreignItemCount: 0,
+              unknownOwnerItemCount: 0,
+            },
+        diskOwnerQueueIds: new Set(),
+      });
+
+      expect(evidence.source).toMatchObject({
+        readStatus: 'unknown',
+        ownerStatus: 'unverified',
+        ownerComplete: false,
+        itemCount: null,
+        ownerItemCount: null,
+        foreignItemCount: null,
+        unknownOwnerItemCount: null,
+        rawJson: null,
+        rawDigest: null,
+      });
+      expect(evidence.coverage).toMatchObject({
+        status: 'unknown',
+        ownerScoped: false,
+        complete: false,
+        ownerComplete: false,
+        fullRecoveryEligible: false,
+      });
+      expect(evidence.ownerRows).toEqual([]);
+      const serialized = JSON.stringify(evidence);
+      expect(serialized).not.toContain('malformed-partial-secret');
+      expect(serialized).not.toContain('malformed-partial-unknown-secret');
+    },
+  );
+
+  it('rejects contradictory active provider metadata before treating it as active evidence', () => {
+    const valid = {
+      schemaVersion: 1 as const,
+      status: 'active' as const,
+      scopeId: 'memory-scope-1',
+      scopeKind: 'environment' as const,
+      scopeGeneration: 1,
+      registrationEpoch: 1,
+      registrationCount: 1,
+      activeProviderCount: 1,
+      requestedScopeProviderCount: 1,
+    };
+
+    expect(normalizeRetryQueueMemoryProviderEvidence(valid)).toEqual(valid);
+    expect(normalizeRetryQueueMemoryProviderEvidence({
+      ...valid,
+      activeProviderCount: 2,
+      registrationCount: 5,
+      registrationEpoch: 3,
+      scopeGeneration: 2,
+    })).not.toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({ ...valid, activeProviderCount: 100 })).toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({
+      ...valid,
+      activeProviderCount: 1,
+      requestedScopeProviderCount: 2,
+    })).toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({
+      ...valid,
+      status: 'ambiguous',
+      registrationEpoch: null,
+      scopeGeneration: 2,
+      registrationCount: 2,
+      activeProviderCount: 1,
+      requestedScopeProviderCount: 1,
+    })).not.toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({ ...valid, registrationEpoch: null })).toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({ ...valid, registrationEpoch: 2, registrationCount: 1 })).toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({ ...valid, activeProviderCount: 0 })).toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({ ...valid, requestedScopeProviderCount: 0 })).toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({ ...valid, scopeGeneration: 0 })).toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({
+      ...valid,
+      status: 'not-instantiated',
+      registrationEpoch: null,
+      registrationCount: 2,
+      activeProviderCount: 0,
+      requestedScopeProviderCount: 0,
+      scopeGeneration: 0,
+    })).not.toBeNull();
+    expect(normalizeRetryQueueMemoryProviderEvidence({
+      ...valid,
+      status: 'destroyed',
+      registrationEpoch: null,
+      registrationCount: 2,
+      activeProviderCount: 2,
+      requestedScopeProviderCount: 0,
+      scopeGeneration: 2,
+    })).not.toBeNull();
+  });
+
+  it('keeps foreign summary unverified instead of none when a disk source has an unknown owner', async () => {
+    const unknownOwner = item(
+      'unknown-owner-disk',
+      'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      '',
+      'unknown-owner-secret',
+    );
+    await seedIndexedDb([unknownOwner]);
+    localStorage.removeItem(STORAGE_KEY);
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({ status: 'ready', items: [] }),
+    });
+
+    expect(evidence.sources.indexedDB).toMatchObject({
+      ownerComplete: false,
+      unknownOwnerItemCount: 1,
+    });
+    expect(evidence.coverage.foreign).toMatchObject({
+      status: 'unverified',
+      indexedDBItemCount: 0,
+      localStorageItemCount: 0,
+      memoryItemCount: 0,
+      consistent: null,
+      payloadIncluded: false,
+    });
   });
 
   it('marks missing memory coverage unavailable instead of pretending it is empty', async () => {
@@ -333,6 +597,93 @@ describe('RetryQueueRawEvidence', () => {
     expect(isRetryQueueRawEvidenceIncomplete(evidence)).toBe(true);
   });
 
+  it('fails closed when provider scope generation changes during the raw memory digest', async () => {
+    await seedIndexedDb([]);
+    localStorage.removeItem(STORAGE_KEY);
+    const ownerRow = item(
+      'memory-observation-owner',
+      'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+      'user-1',
+      'memory-observation-secret',
+    );
+    const provider = {
+      schemaVersion: 1 as const,
+      status: 'active' as const,
+      scopeId: 'memory-scope-1',
+      scopeKind: 'environment' as const,
+      scopeGeneration: 1,
+      registrationEpoch: 1,
+      registrationCount: 1,
+      activeProviderCount: 1,
+      requestedScopeProviderCount: 1,
+    };
+    const currentProvider = {
+      ...provider,
+      scopeGeneration: 2,
+      registrationEpoch: 2,
+      registrationCount: 2,
+    };
+    let current = true;
+    const cancel = vi.fn();
+    let release!: () => void;
+    let entered!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    const hashing = vi.spyOn(crypto.subtle, 'digest').mockImplementationOnce(async (...args) => {
+      entered();
+      await gate;
+      return digest(...args);
+    });
+    const reading = readRetryQueueRawEvidence({
+      ownerUserId: 'user-1',
+      readMemorySnapshot: () => ({
+        provider,
+        snapshot: { status: 'ready', items: [ownerRow] },
+        observation: {
+          provider,
+          isCurrent: () => current,
+          currentProvider: () => currentProvider,
+          cancel,
+        },
+      }),
+    });
+    try {
+      await started;
+      current = false;
+      release();
+      hashing.mockRestore();
+      const evidence = await reading;
+
+      expect(cancel).toHaveBeenCalledTimes(1);
+      expect(evidence.sources.memory).toMatchObject({
+        readStatus: 'unknown',
+        ownerStatus: 'unverified',
+        ownerComplete: false,
+        provider: currentProvider,
+        itemCount: null,
+        ownerItemCount: null,
+        foreignItemCount: null,
+        unknownOwnerItemCount: null,
+        rawJson: null,
+        rawDigest: null,
+      });
+      expect(evidence.coverage).toMatchObject({
+        ownerScoped: false,
+        ownerComplete: false,
+        memory: {
+          status: 'unknown',
+          ownerComplete: false,
+          provider: currentProvider,
+        },
+      });
+      expect(JSON.stringify(evidence)).not.toContain('memory-observation-secret');
+    } finally {
+      release();
+      hashing.mockRestore();
+      await reading;
+    }
+  });
   it.each([
     ['ready items are not an array', { status: 'ready', items: null }],
     ['partial exclusions are missing', { status: 'partial', items: [] }],
@@ -497,7 +848,7 @@ describe('RetryQueueRawEvidence', () => {
     expect(isRetryQueueRawEvidenceIncomplete(evidence)).toBe(true);
   });
 
-  it('never invokes memory sourceUserId/id accessors and keeps their raw download fail-closed', async () => {
+  it('never invokes memory sourceUserId/id accessors and fails closed without raw bytes', async () => {
     let ownerGetterCalls = 0;
     let idGetterCalls = 0;
     const ownerAccessor = { ...item('memory-owner-accessor', '99999999-9999-4999-8999-999999999999') };
@@ -527,18 +878,19 @@ describe('RetryQueueRawEvidence', () => {
     expect(ownerGetterCalls).toBe(0);
     expect(idGetterCalls).toBe(0);
     expect(evidence.sources.memory).toMatchObject({
-      readStatus: 'read-error',
-      unknownOwnerItemCount: 1,
-      ownerItemCount: 1,
+      readStatus: 'unknown',
+      ownerStatus: 'unverified',
+      unknownOwnerItemCount: null,
+      ownerItemCount: null,
       rawJson: null,
       rawDigest: null,
-      preservationFailure: 'unsupported-source-value',
+      preservationFailure: null,
     });
     expect(evidence.coverage.memory).toMatchObject({
-      status: 'read-error',
+      status: 'unknown',
       complete: false,
       fullRecoveryEligible: false,
-      preservationFailure: 'unsupported-source-value',
+      preservationFailure: null,
     });
     expect(JSON.stringify(evidence)).not.toContain('accessor-secret');
   });

@@ -56,6 +56,17 @@ export function registerDisasterBackupReconciliationIdbSpecs(context: Reconcilia
     expect(exported).toEqual([original]);
     expect(payload.tasks?.[0]?.content).toBe(project.tasks[0].content);
     expect(serialized.localState?.dataSafety?.ownerUserId).toBe('user-1');
+    expect(serialized.localState?.retryQueueCoverage).toMatchObject({
+      schemaVersion: 2,
+      ownerComplete: true,
+      memory: {
+        source: 'memory',
+        status: 'parsed',
+        ownerComplete: true,
+        fullRecoveryEligible: true,
+      },
+      foreign: { status: 'none', consistent: true, payloadIncluded: false },
+    });
     expect(serialized.localState?.dataSafety?.replayPlan?.steps).toEqual([
       expect.objectContaining({ operationId: original.operationId, source: 'actionQueue',
         replayable: true, reason: 'action-queue-restored', retryCount: 7 }),

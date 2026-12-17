@@ -4,6 +4,7 @@ import type { Task } from '../../../../models';
 import type { SyncRpcResult } from '../../../../services/sync-rpc-client.service';
 import { isRetryDeferredError } from '../../../../utils/retry-deferred-error';
 import { resolveRemoteVersionConflictEvidence } from '../../../../services/action-queue-operation-conflict.helpers';
+import { DataSafetyAuditPersistence } from '../../../../services/data-safety-audit-persistence';
 import { registerTaskSyncOperationsRpcUpsertCasSpecs } from './task-sync-operations-rpc-upsert-cas.spec-helpers';
 import type { TaskSyncOperationsService } from './task-sync-operations.service';
 
@@ -19,7 +20,12 @@ export interface TaskSyncOperationsRpcUpsertSpecContext {
       entityId: string;
       operation: string;
       queue: { enteredRetryQueue: boolean };
-      rpc: { status: string; serverUpdatedAt?: string; remoteUpdatedAt?: string };
+      rpc: {
+        status: string;
+        serverUpdatedAt?: string;
+        remoteUpdatedAt?: string;
+        reconciliation?: unknown;
+      };
       lww: { decision: string; reason: string };
       lastSyncTime: { before: string | null; after: string | null; advanced: boolean };
     }>;
@@ -31,7 +37,16 @@ export interface TaskSyncOperationsRpcUpsertSpecContext {
       beforeVersion?: string | null;
       afterVersion?: string | null;
       queueResult: { enteredRetryQueue: boolean };
-      rpcResult: { status: string; serverUpdatedAt?: string; remoteUpdatedAt?: string };
+      rpcResult: {
+        status: string;
+        decision?: string;
+        reason?: string;
+        changedFields?: string[];
+        raw?: unknown;
+        serverUpdatedAt?: string;
+        remoteUpdatedAt?: string;
+        reconciliation?: unknown;
+      };
       lwwDecision: { decision: string; reason: string };
       lastSyncTime: { before: string | null; after: string | null; advanced: boolean };
     } | null;
@@ -84,6 +99,52 @@ function createTask(overrides: Partial<Task>): Task {
     deletedAt: null,
     ...overrides,
   };
+}
+
+function createRemoteTaskWriteRow(
+  task: Task,
+  projectId: string,
+  updatedAt: string,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    id: task.id,
+    project_id: projectId,
+    title: task.title,
+    content: task.content,
+    stage: task.stage,
+    parent_id: task.parentId,
+    order: task.order,
+    rank: task.rank,
+    status: task.status,
+    x: task.x,
+    y: task.y,
+    short_id: task.shortId ?? null,
+    priority: task.priority ?? null,
+    due_date: task.dueDate ?? null,
+    expected_minutes: task.expected_minutes ?? null,
+    cognitive_load: task.cognitive_load ?? null,
+    wait_minutes: task.wait_minutes ?? null,
+    tags: task.tags ?? [],
+    completed_at: task.completedAt ?? null,
+    deleted_at: task.deletedAt || null,
+    attachments: task.attachments ?? [],
+    parking_meta: task.parkingMeta ?? null,
+    attention_meta: task.attentionMeta ?? null,
+    updated_at: updatedAt,
+    ...overrides,
+  };
+}
+
+function createTaskReadbackQuery(
+  readResult: () => Promise<{ data: Record<string, unknown> | null; error: unknown }>,
+): Record<string, unknown> {
+  const query: Record<string, unknown> = {
+    select: vi.fn(() => query),
+    eq: vi.fn(() => query),
+    maybeSingle: vi.fn(readResult),
+  };
+  return query;
 }
 
 export function registerTaskSyncOperationsRpcUpsertSpecs(
@@ -573,6 +634,485 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       rpc: { status: 'applied', serverUpdatedAt },
       lww: { decision: 'local-applied', reason: 'applied' },
     });
+  });
+
+  it('pushTask 以 owner/project/task 精确 fresh read 对账 stale_task_payload，并保留原拒绝审计', async () => {
+    const {
+      service,
+      createSyncRpcResult,
+      loadDataSafetyAudit,
+      mockClient,
+      mockSyncRpcClient,
+      mockTaskStore,
+    } = getContext();
+    const remoteUpdatedAt = '2026-12-17T16:55:07.906512+00:00';
+    const rowUpdatedAt = '2026-12-17T16:55:07.906512Z';
+    const task = createTask({
+      id: 'task-stale-noop-exact',
+      updatedAt: '2026-12-17T16:54:55.960000Z',
+      shortId: 'T-STALE-NOOP',
+      tags: ['sync'],
+      attachments: [],
+      priority: 'medium',
+      dueDate: null,
+      expected_minutes: null,
+      cognitive_load: null,
+      wait_minutes: null,
+      parkingMeta: null,
+      attentionMeta: null,
+      completedAt: null,
+      deletedAt: null,
+    });
+    const operationId = 'op-stale-noop-exact';
+    const rpcResult = createSyncRpcResult({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt,
+      entityId: task.id,
+      operationId,
+      raw: { task_id: task.id, project_id: 'project-1' },
+    });
+    const originalRpcResult = structuredClone(rpcResult);
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(rpcResult);
+    mockClient.from.mockImplementationOnce(() => createTaskReadbackQuery(async () => ({
+      data: createRemoteTaskWriteRow(task, 'project-1', rowUpdatedAt),
+      error: null,
+    })));
+    mockTaskStore.getTask.mockReturnValue({ ...task });
+
+    const pushed = await service.pushTask(
+      task,
+      'project-1',
+      true,
+      false,
+      'user-1',
+      false,
+      'task_text_update',
+      operationId,
+    );
+
+    expect(pushed).toBe(true);
+    expect(task.updatedAt).toBe(remoteUpdatedAt);
+    expect(mockTaskStore.setTask).toHaveBeenCalledWith(
+      expect.objectContaining({ id: task.id, updatedAt: remoteUpdatedAt }),
+      'project-1',
+    );
+    expect(rpcResult).toEqual(originalRpcResult);
+
+    const audit = loadDataSafetyAudit('user-1').lastWriteExplain;
+    expect(audit?.rpcResult).toMatchObject({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt,
+      raw: { task_id: task.id, project_id: 'project-1' },
+      reconciliation: {
+        status: 'reconciled',
+        ownerUserId: 'user-1',
+        taskId: task.id,
+        projectId: 'project-1',
+        operationId,
+        remoteUpdatedAt,
+        reason: 'stale_task_payload_remote_row_match',
+        authoritativeSource: 'fresh-remote-task-row',
+        fieldCoverage: { mode: 'full-write-row', complete: true },
+      },
+    });
+    expect(audit?.lwwDecision).toEqual({ decision: 'remote-kept', reason: 'remote-newer' });
+
+    const exported = new DataSafetyAuditPersistence().loadForExport('user-1');
+    expect(exported.replayLog).toHaveLength(1);
+    expect(exported.replayLog[0]?.rpc).toMatchObject({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      reconciliation: {
+        status: 'reconciled',
+        ownerUserId: 'user-1',
+        taskId: task.id,
+        projectId: 'project-1',
+        operationId,
+        remoteUpdatedAt,
+      },
+    });
+  });
+
+  it.each([
+    ['missing changed_fields', { changedFields: undefined }],
+    ['non-empty changed_fields', { changedFields: ['content'] }],
+    ['wrong decision', { decision: 'applied' }],
+  ])('pushTask %s 时 stale_task_payload 仍保持冲突', async (_name, override) => {
+    const { service, createSyncRpcResult, mockSyncRpcClient, mockTaskStore } = getContext();
+    const task = createTask({ id: `task-stale-invalid-${String(_name).replace(/\W+/g, '-')}` });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt: '2026-12-17T16:55:07.906512+00:00',
+      entityId: task.id,
+      operationId: 'op-stale-invalid',
+      raw: { task_id: task.id, project_id: 'project-1' },
+      ...override,
+    }));
+
+    await expect(service.pushTask(
+      task,
+      'project-1',
+      true,
+      false,
+      'user-1',
+      false,
+      'task_text_update',
+      'op-stale-invalid',
+    )).rejects.toMatchObject({
+      isPermanentFailure: true,
+      originalError: expect.objectContaining({ code: 'TASK_REMOTE_NEWER' }),
+    });
+    expect(mockTaskStore.setTask).not.toHaveBeenCalled();
+  });
+
+  it('pushTask fresh read 失败时保持冲突且不吸收远端时间戳', async () => {
+    const { service, createSyncRpcResult, mockClient, mockSyncRpcClient, mockTaskStore } = getContext();
+    const task = createTask({
+      id: 'task-stale-read-failure',
+      updatedAt: '2026-12-17T16:54:55.960000Z',
+      shortId: 'T-STALE-READ-FAIL',
+    });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt: '2026-12-17T16:55:07.906512+00:00',
+      entityId: task.id,
+      operationId: 'op-stale-read-failure',
+      raw: { task_id: task.id, project_id: 'project-1' },
+    }));
+    mockClient.from.mockImplementationOnce(() => createTaskReadbackQuery(async () => ({
+      data: null,
+      error: new Error('fresh read unavailable'),
+    })));
+
+    await expect(service.pushTask(
+      task,
+      'project-1',
+      true,
+      false,
+      'user-1',
+      false,
+      'task_text_update',
+      'op-stale-read-failure',
+    )).rejects.toMatchObject({
+      isPermanentFailure: true,
+      originalError: expect.objectContaining({ code: 'TASK_REMOTE_NEWER' }),
+    });
+    expect(mockTaskStore.setTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['owner switches', (call: number) => ({ userId: call >= 3 ? 'user-2' : 'user-1', token: 'token-a' })],
+    ['same owner reauthenticates', (call: number) => ({ userId: 'user-1', token: call >= 3 ? 'token-b' : 'token-a' })],
+  ])('pushTask fresh read 期间 %s 时保留冲突', async (_name, sessionForCall) => {
+    const { service, createSyncRpcResult, mockClient, mockSyncRpcClient, mockTaskStore } = getContext();
+    const remoteUpdatedAt = '2026-12-17T16:55:07.906512+00:00';
+    const task = createTask({
+      id: `task-stale-session-${String(_name).replace(/\W+/g, '-')}`,
+      updatedAt: '2026-12-17T16:54:55.960000Z',
+      shortId: 'T-STALE-SESSION',
+    });
+    let sessionCalls = 0;
+    mockClient.auth.getSession.mockImplementation(async () => {
+      sessionCalls += 1;
+      const session = sessionForCall(sessionCalls);
+      return {
+        data: {
+          session: {
+            user: { id: session.userId },
+            access_token: session.token,
+            refresh_token: 'refresh-a',
+            expires_at: 1_900_000_000,
+          },
+        },
+      };
+    });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt,
+      entityId: task.id,
+      operationId: 'op-stale-session',
+      raw: { task_id: task.id, project_id: 'project-1' },
+    }));
+    mockClient.from.mockImplementationOnce(() => createTaskReadbackQuery(async () => ({
+      data: createRemoteTaskWriteRow(task, 'project-1', remoteUpdatedAt),
+      error: null,
+    })));
+
+    await expect(service.pushTask(
+      task,
+      'project-1',
+      true,
+      false,
+      'user-1',
+      false,
+      'task_text_update',
+      'op-stale-session',
+    )).rejects.toMatchObject({
+      isPermanentFailure: true,
+      originalError: expect.objectContaining({ code: 'TASK_REMOTE_NEWER' }),
+    });
+    expect(mockTaskStore.setTask).not.toHaveBeenCalled();
+  });
+
+  it('pushTask fresh read 期间的新本地编辑不会被旧 stale no-op 覆盖', async () => {
+    const {
+      service,
+      createSyncRpcResult,
+      loadDataSafetyAudit,
+      mockClient,
+      mockSyncRpcClient,
+      mockTaskStore,
+    } = getContext();
+    const remoteUpdatedAt = '2026-12-17T16:55:07.906512+00:00';
+    const newerUpdatedAt = '2026-12-17T16:56:00.000000+00:00';
+    const task = createTask({
+      id: 'task-stale-concurrent-edit',
+      updatedAt: '2026-12-17T16:54:55.960000Z',
+      shortId: 'T-STALE-CONCURRENT',
+      title: 'Request title',
+      content: 'Request content',
+    });
+    let readStarted!: () => void;
+    let releaseRead!: () => void;
+    const started = new Promise<void>(resolve => { readStarted = resolve; });
+    const gate = new Promise<void>(resolve => { releaseRead = resolve; });
+    const remoteRow = createRemoteTaskWriteRow(task, 'project-1', remoteUpdatedAt);
+    mockClient.from.mockImplementationOnce(() => {
+      const query: Record<string, unknown> = {};
+      query['select'] = vi.fn(() => query);
+      query['eq'] = vi.fn(() => query);
+      query['maybeSingle'] = vi.fn(async () => {
+        readStarted();
+        await gate;
+        return {
+          data: remoteRow,
+          error: null,
+        };
+      });
+      return query;
+    });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt,
+      entityId: task.id,
+      operationId: 'op-stale-concurrent',
+      raw: { task_id: task.id, project_id: 'project-1' },
+    }));
+
+    const pushPromise = service.pushTask(
+      task,
+      'project-1',
+      true,
+      false,
+      'user-1',
+      false,
+      'task_text_update',
+      'op-stale-concurrent',
+    );
+    await started;
+    task.title = 'Newer local title';
+    task.content = 'Newer local content';
+    task.updatedAt = newerUpdatedAt;
+    mockTaskStore.getTask.mockReturnValue({ ...task });
+    releaseRead();
+
+    await expect(pushPromise).resolves.toBe(true);
+    expect(task.title).toBe('Newer local title');
+    expect(task.content).toBe('Newer local content');
+    expect(task.updatedAt).toBe(newerUpdatedAt);
+    expect(mockTaskStore.setTask).not.toHaveBeenCalled();
+    expect(loadDataSafetyAudit('user-1').lastWriteExplain?.rpcResult).toMatchObject({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      reconciliation: { status: 'reconciled', reason: 'stale_task_payload_remote_row_match' },
+    });
+  });
+
+  it('queue-only replay 对 exact stale_task_payload 走 fresh read 对账并保留 lease fence', async () => {
+    const {
+      service,
+      createSyncRpcResult,
+      loadDataSafetyAudit,
+      mockClient,
+      mockRetryQueue,
+      mockSyncRpcClient,
+      mockTaskStore,
+    } = getContext();
+    const remoteUpdatedAt = '2026-12-17T16:55:07.906512+00:00';
+    const task = createTask({
+      id: 'task-replay-stale-noop',
+      updatedAt: '2026-12-17T16:54:55.960000Z',
+      shortId: 'T-REPLAY-NOOP',
+      priority: 'medium',
+    });
+    const replayInput = {
+      ...createTaskReplayInput(task),
+      writeIntent: 'task_text_update' as const,
+    };
+    mockTaskStore.getTask.mockReturnValue({ ...task });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt,
+      entityId: task.id,
+      operationId: replayInput.actionOperationId,
+      raw: { task_id: task.id, project_id: 'project-1' },
+    }));
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      {
+        data: { ...createMatchingTaskWriteSnapshot(task), updated_at: remoteUpdatedAt },
+        error: null,
+      },
+    ]);
+
+    await expect(service.pushTaskFromActionQueue(replayInput)).resolves.toEqual({ outcome: 'applied' });
+    expect(mockTaskStore.setTask).toHaveBeenCalledWith(
+      expect.objectContaining({ id: task.id, updatedAt: remoteUpdatedAt }),
+      'project-1',
+    );
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+    expect(loadDataSafetyAudit('user-1').lastWriteExplain?.rpcResult).toMatchObject({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt,
+      reconciliation: {
+        status: 'reconciled',
+        ownerUserId: 'user-1',
+        taskId: task.id,
+        projectId: 'project-1',
+        operationId: replayInput.actionOperationId,
+        remoteUpdatedAt,
+      },
+    });
+    const exported = new DataSafetyAuditPersistence().loadForExport('user-1');
+    expect(exported.replayLog[0]?.rpc).toMatchObject({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      reconciliation: { status: 'reconciled' },
+    });
+  });
+
+  it('queue-only stale_task_payload 在 fresh read 期间 fence 失效时返回 stale', async () => {
+    const { service, createSyncRpcResult, mockClient, mockRetryQueue, mockSyncRpcClient, mockTaskStore } = getContext();
+    const task = createTask({
+      id: 'task-replay-stale-fence-loss',
+      updatedAt: '2026-12-17T16:54:55.960000Z',
+      shortId: 'T-REPLAY-FENCE',
+    });
+    let current = true;
+    const input = {
+      ...createTaskReplayInput(task),
+      writeIntent: 'task_text_update' as const,
+      isFenceCurrent: () => current,
+    };
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockImplementationOnce(async () => {
+      current = false;
+      return createSyncRpcResult({
+        status: 'remote-newer',
+        decision: 'rejected',
+        reason: 'stale_task_payload',
+        changedFields: [],
+        remoteUpdatedAt: '2026-12-17T16:55:07.906512+00:00',
+        entityId: task.id,
+        operationId: input.actionOperationId,
+        raw: { task_id: task.id, project_id: 'project-1' },
+      });
+    });
+    setTaskActionQueueSnapshotResults(mockClient, [
+      { data: null, error: null },
+      {
+        data: {
+          ...createMatchingTaskWriteSnapshot(task),
+          updated_at: '2026-12-17T16:55:07.906512+00:00',
+        },
+        error: null,
+      },
+    ]);
+
+    await expect(service.pushTaskFromActionQueue(input)).resolves.toEqual({ outcome: 'stale' });
+    expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
+    expect(mockTaskStore.setTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['metadata mismatch', { priority: 'high' }],
+    ['tombstone mismatch', { deleted_at: '2026-12-17T16:55:08.000000+00:00' }],
+    ['task identity mismatch', { id: 'task-other' }],
+    ['project identity mismatch', { project_id: 'project-other' }],
+    ['timestamp mismatch', { updated_at: '2026-12-17T16:55:08.906512Z' }],
+  ])('pushTask fresh read 出现 %s 时不凭空 changed_fields 结算', async (_name, rowOverride) => {
+    const { service, createSyncRpcResult, mockClient, mockSyncRpcClient, mockTaskStore } = getContext();
+    const remoteUpdatedAt = '2026-12-17T16:55:07.906512+00:00';
+    const task = createTask({
+      id: 'task-stale-row-mismatch',
+      updatedAt: '2026-12-17T16:54:55.960000Z',
+      shortId: 'T-STALE-MISMATCH',
+      priority: 'medium',
+    });
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'remote-newer',
+      decision: 'rejected',
+      reason: 'stale_task_payload',
+      changedFields: [],
+      remoteUpdatedAt,
+      entityId: task.id,
+      operationId: 'op-stale-mismatch',
+      raw: { task_id: task.id, project_id: 'project-1' },
+    }));
+    mockClient.from.mockImplementationOnce(() => createTaskReadbackQuery(async () => ({
+      data: createRemoteTaskWriteRow(task, 'project-1', remoteUpdatedAt, rowOverride),
+      error: null,
+    })));
+
+    await expect(service.pushTask(
+      task,
+      'project-1',
+      true,
+      false,
+      'user-1',
+      false,
+      'task_text_update',
+      'op-stale-mismatch',
+    )).rejects.toMatchObject({
+      isPermanentFailure: true,
+      originalError: expect.objectContaining({ code: 'TASK_REMOTE_NEWER' }),
+    });
+    expect(mockTaskStore.setTask).not.toHaveBeenCalled();
   });
 
   it('pushTask sync RPC 拒绝且 RetryQueue 持久化失败时不应把审计标记为已入队', async () => {

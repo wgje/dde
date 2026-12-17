@@ -7,6 +7,7 @@ import { ActionQueueStorageService } from './action-queue-storage.service';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
 import { ActionQueueSchedulerService } from './action-queue-scheduler.service';
 import { QueueBackupService } from './queue-backup.service';
+import { RetryQueueMemorySnapshotRegistry } from './retry-queue-memory-snapshot-provider';
 import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
@@ -108,30 +109,43 @@ export function archiveStageOperations(
 }
 
 export async function exportArchiveDisasterJson(ownerUserId = 'user-1') {
-  const reader = new DisasterBackupLocalStateReader({
-    conflictStorage: { getAllConflicts: async () => [] },
-    externalSourceCache: { loadPendingLinks: async () => [] },
-    attachmentUploadOutbox: {
-      snapshotPendingUploadsForExport: async () => ({
-        records: [],
-        legacyEvidence: [],
-        readWindow: {
-          startedAt: '1970-01-01T00:00:00.000Z',
-          finishedAt: '1970-01-01T00:00:00.000Z',
-        },
-      }),
-    }, dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
-  });
-  const payload = await createLocalDisasterBackupPayload({
-    payloadBase: { projects: [], tasks: [], connections: [] }, userPreferences: [], blackBoxEntries: [],
-    remoteState: { focusSessions: [], transcriptionUsage: [], routineTasks: [], routineCompletions: [] },
-    localState: await reader.readLocalState(ownerUserId, new Set()),
-    coverage: { includesProjectData: true, includesCloudUserState: false, includesLocalState: true },
-    calculateChecksum: async json => {
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json));
-      return `sha256:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
-    },
-  });
-  return JSON.stringify(payload);
+  const memoryScope = Injector.create({ providers: [] });
+  const memoryRegistry = new RetryQueueMemorySnapshotRegistry();
+  const unregisterMemoryProvider = memoryRegistry.register(
+    memoryScope,
+    { id: 'archive-roundtrip-ready' },
+    () => ({ status: 'ready', items: [] }),
+  );
+  try {
+    const reader = new DisasterBackupLocalStateReader({
+      conflictStorage: { getAllConflicts: async () => [] },
+      externalSourceCache: { loadPendingLinks: async () => [] },
+      attachmentUploadOutbox: {
+        snapshotPendingUploadsForExport: async () => ({
+          records: [],
+          legacyEvidence: [],
+          readWindow: {
+            startedAt: '1970-01-01T00:00:00.000Z',
+            finishedAt: '1970-01-01T00:00:00.000Z',
+          },
+        }),
+      },
+      dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
+      retryQueueMemorySnapshot: owner => memoryRegistry.readForOwner(memoryScope, owner),
+    });
+    const payload = await createLocalDisasterBackupPayload({
+      payloadBase: { projects: [], tasks: [], connections: [] }, userPreferences: [], blackBoxEntries: [],
+      remoteState: { focusSessions: [], transcriptionUsage: [], routineTasks: [], routineCompletions: [] },
+      localState: await reader.readLocalState(ownerUserId, new Set()),
+      coverage: { includesProjectData: true, includesCloudUserState: false, includesLocalState: true },
+      calculateChecksum: async json => {
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(json));
+        return `sha256:${Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')}`;
+      },
+    });
+    return JSON.stringify(payload);
+  } finally {
+    unregisterMemoryProvider();
+  }
 }
 

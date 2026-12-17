@@ -30,6 +30,7 @@ import type {
 export * from './import-backup-data-safety-metadata.helpers';
 import { decodePendingOfflineSnapshotWrites } from './offline-snapshot-pending-restore.helpers';
 import { decodeRetryQueueRemovalFenceJournalForRestore } from './retry-queue-raw-evidence';
+import { validateRetryQueueRestoreCoverage } from './retry-queue-restore-coverage.helpers';
 
 export interface BackupRestoreCheckpointOptions {
   checkpoint?: () => Promise<void>;
@@ -38,6 +39,7 @@ export interface BackupRestoreCheckpointOptions {
 
 export function convertBackupDataToExportData(backup: BackupData): ExportData | null {
   try {
+    validateRetryQueueRestoreCoverage(backup);
     decodePendingOfflineSnapshotWrites(backup);
     preflightAttachmentUploadOutboxFromBackup(backup);
     decodeConflictsFromBackup(backup);
@@ -64,6 +66,7 @@ export async function restoreAttachmentUploadOutboxFromBackup(
   },
   options: BackupRestoreCheckpointOptions = {},
 ): Promise<number> {
+  validateRetryQueueRestoreCoverage(backup);
   const pendingUploads = decodeAttachmentUploadOutboxFromBackup(backup);
   return savePreparedAttachmentUploads(pendingUploads, uploadOutbox, options);
 }
@@ -205,6 +208,7 @@ export async function restoreActionQueueFromBackup(
   },
   options: BackupRestoreCheckpointOptions = {},
 ): Promise<number> {
+  validateRetryQueueRestoreCoverage(backup, ownerUserId);
   const restoredQueue = extractBackupActionQueueActions(backup.localState?.actionQueue);
   if (restoredQueue.length === 0) {
     return 0;
@@ -297,6 +301,7 @@ export async function restoreRetryQueueFromBackup(
   },
   options: BackupRestoreCheckpointOptions = {},
 ): Promise<number> {
+  validateRetryQueueRestoreCoverage(backup, ownerUserId);
   const pendingRetryItems = backup.localState?.retryQueue;
   const removalFenceJournal = decodeRetryQueueRemovalFenceJournalForRestore(
     backup.localState?.retryQueueRemovalFenceJournal,
@@ -336,6 +341,7 @@ export function restoreDeadLettersFromBackup(
     restoreDeadLettersFromBackupItems(items: unknown[], ownerUserId: string): number;
   },
 ): number {
+  validateRetryQueueRestoreCoverage(backup, ownerUserId);
   const deadLetters = backup.localState?.deadLetters;
   if (!Array.isArray(deadLetters) || deadLetters.length === 0) {
     return 0;

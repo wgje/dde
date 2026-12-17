@@ -48,6 +48,10 @@ import type { RetryTaskDeleteData } from './retry-queue.types';
 import { buildActionQueuePayloadSignature } from '../../../../services/action-queue-identity.helpers';
 import type { RemoteTaskFreshness, TaskActionQueueReplayFence, TaskActionQueueReplayInput,
   TaskActionQueueReplayResult, TaskPushRequest } from './task-sync-operations.types';
+import {
+  doesRemoteTaskMatchExpectedWrite,
+  loadRemoteTaskWriteSnapshot,
+} from './task-sync-push-write-snapshot.helpers';
 
 export abstract class TaskSyncOperationsBase {
 
@@ -276,6 +280,7 @@ export abstract class TaskSyncOperationsBase {
     operationId?: string,
     auditRequest?: TaskPushRequest,
     normalizeAppliedTaskUpdatedAt = true,
+    requestTaskSnapshot?: Task,
   ): Promise<boolean> {
     if (result.status === 'applied' || result.status === 'idempotent-replay') {
       return this.handleAppliedTaskSyncRpcResult(
@@ -288,7 +293,17 @@ export abstract class TaskSyncOperationsBase {
     }
 
     if (result.status === 'remote-newer') {
-      return this.handleRemoteNewerTaskSyncRpcResult(result, task, projectId);
+      return await this.handleRemoteNewerTaskSyncRpcResult(
+        result,
+        task,
+        requestTaskSnapshot ?? task,
+        projectId,
+        requestVersion,
+        sourceUserId,
+        writeIntent,
+        operationId,
+        auditRequest,
+      );
     }
 
     if (result.status === 'quarantined') {
@@ -336,9 +351,7 @@ export abstract class TaskSyncOperationsBase {
     fence: TaskActionQueueReplayFence,
   ): TaskActionQueueReplayResult | null {
     if (!fence.isCurrent() || result.reason === 'replay_fence_stale') return { outcome: 'stale' };
-    const exactReceipt = result.entityId === fence.durableTask.id
-      && (result.raw as { task_id?: unknown } | null)?.task_id === fence.durableTask.id
-      && result.operationId === fence.actionOperationId;
+    const exactReceipt = this.hasExactTaskReplayReceipt(result, fence);
     if (result.status === 'remote-newer') {
       if (!exactReceipt) return null;
       return {
@@ -492,13 +505,36 @@ export abstract class TaskSyncOperationsBase {
     request.dataSafetyRpcAuditRecorded = true;
   }
 
-  private handleRemoteNewerTaskSyncRpcResult(
+  private async handleRemoteNewerTaskSyncRpcResult(
     result: SyncRpcResult,
     task: Task,
+    requestTaskSnapshot: Task,
     projectId: string,
-  ): never {
+    requestVersion: SyncResponseVersionSnapshot,
+    sourceUserId: string | undefined,
+    writeIntent: TaskWriteIntent | undefined,
+    operationId: string | undefined,
+    auditRequest: TaskPushRequest | undefined,
+  ): Promise<boolean> {
     if (this.isMissingTaskTimestampRejection(result)) {
       this.throwMissingTaskTimestampPermanentFailure(task, projectId, result);
+    }
+
+    const reconciled = await this.reconcileStaleTaskPayloadNoop({
+      result,
+      task,
+      requestTaskSnapshot,
+      currentTask: this.taskStore?.getTask(task.id) ?? null,
+      projectId,
+      requestVersion,
+      sourceUserId,
+      ownerUserId: auditRequest?.dataSafetyOwnerUserId ?? auditRequest?.sourceUserId ?? sourceUserId,
+      writeIntent,
+      operationId,
+      auditRequest,
+    });
+    if (reconciled) {
+      return true;
     }
 
     this.logger.warn('pushTask: sync RPC CAS 拒绝，远端版本更新', {
@@ -523,6 +559,352 @@ export abstract class TaskSyncOperationsBase {
       task,
       projectId,
     );
+  }
+
+  protected hasExactTaskReplayReceipt(
+    result: SyncRpcResult,
+    fence: TaskActionQueueReplayFence,
+  ): boolean {
+    return result.entityId === fence.durableTask.id
+      && (result.raw as { task_id?: unknown } | null)?.task_id === fence.durableTask.id
+      && result.operationId === fence.actionOperationId;
+  }
+
+  protected isStaleTaskPayloadRejection(result: SyncRpcResult): boolean {
+    return result.status === 'remote-newer'
+      && result.decision === 'rejected'
+      && result.reason === 'stale_task_payload'
+      && Array.isArray(result.changedFields)
+      && result.changedFields.length === 0;
+  }
+
+  protected async reconcileStaleTaskPayloadNoop(input: {
+    client?: SupabaseClient | null;
+    result: SyncRpcResult;
+    task: Task;
+    requestTaskSnapshot: Task;
+    currentTask: Task | null;
+    projectId: string;
+    requestVersion: SyncResponseVersionSnapshot;
+    sourceUserId?: string;
+    ownerUserId?: string;
+    writeIntent?: TaskWriteIntent;
+    operationId?: string;
+    auditRequest?: TaskPushRequest;
+    isStillCurrent?: () => boolean;
+  }): Promise<boolean> {
+    if (!this.isStaleTaskPayloadRejection(input.result)
+      || !input.task?.id
+      || !input.requestTaskSnapshot?.id
+      || input.task.id !== input.requestTaskSnapshot.id
+      || !input.projectId
+      || !input.operationId
+      || input.writeIntent === 'task_soft_delete') {
+      return false;
+    }
+
+    if (input.isStillCurrent && !input.isStillCurrent()) {
+      return false;
+    }
+
+    const ownerUserId = input.ownerUserId ?? input.sourceUserId;
+    const client = input.client === undefined ? this.getSupabaseClient() : input.client;
+    if (!ownerUserId || !client) {
+      return false;
+    }
+
+    try {
+      if (!this.hasConsistentStaleTaskIdentity(input.result, input.task.id, input.projectId, input.operationId)) {
+        return false;
+      }
+      if (!this.isExactRemoteTimestampStrictlyNewer(
+        input.requestVersion.updatedAt,
+        input.result.remoteUpdatedAt,
+      )) {
+        return false;
+      }
+
+      const sessionBefore = await this.readClientSessionIdentity(client);
+      if (sessionBefore.userId !== ownerUserId) {
+        return false;
+      }
+
+      const { remoteRow, expectedRow } = await loadRemoteTaskWriteSnapshot(
+        client,
+        input.requestTaskSnapshot,
+        input.projectId,
+      );
+      if (!remoteRow || !this.isExactTaskRemoteIdentity(remoteRow, input.task.id, input.projectId)) {
+        return false;
+      }
+      const normalizedExpectedRow = this.normalizeStrictTaskWriteExpectedRow(expectedRow);
+      if (!normalizedExpectedRow
+        || normalizedExpectedRow['deleted_at'] !== null
+        || remoteRow['deleted_at'] !== null
+        || !this.areEquivalentReliableTimestamps(remoteRow['updated_at'], input.result.remoteUpdatedAt)
+        || !Object.keys(normalizedExpectedRow).every(key => Object.hasOwn(remoteRow, key))
+        || !doesRemoteTaskMatchExpectedWrite(remoteRow, normalizedExpectedRow)) {
+        return false;
+      }
+
+      const sessionAfter = await this.readClientSessionIdentity(client);
+      if (sessionAfter.userId !== ownerUserId
+        || sessionAfter.fence === null
+        || sessionBefore.fence === null
+        || sessionAfter.fence !== sessionBefore.fence
+        || (input.isStillCurrent && !input.isStillCurrent())) {
+        return false;
+      }
+
+      const latestCurrentTask = this.taskStore?.getTask(input.task.id) ?? input.currentTask;
+      this.absorbVerifiedStaleTaskTimestamp(
+        { ...input, currentTask: latestCurrentTask },
+        input.result.remoteUpdatedAt,
+      );
+      this.logger.info('pushTask: verified stale_task_payload no-op reconciled to authoritative remote row', {
+        taskId: input.task.id,
+        projectId: input.projectId,
+        operationId: input.operationId,
+        remoteUpdatedAt: input.result.remoteUpdatedAt,
+        reconciliationReason: 'stale_task_payload_remote_row_match',
+        writeIntent: input.writeIntent,
+      });
+      this.attachTaskRpcReconciliationEvidence(input.auditRequest, {
+        ownerUserId,
+        taskId: input.task.id,
+        projectId: input.projectId,
+        operationId: input.operationId,
+        remoteUpdatedAt: input.result.remoteUpdatedAt!,
+        reason: 'stale_task_payload_remote_row_match',
+        authoritativeSource: 'fresh-remote-task-row',
+        fieldCoverage: {
+          mode: 'full-write-row',
+          complete: true,
+          fields: [...Object.keys(normalizedExpectedRow), 'updated_at'].sort(),
+        },
+      });
+      return true;
+    } catch (error) {
+      this.logger.warn('pushTask: stale_task_payload no-op reconciliation read failed; keeping conflict', {
+        taskId: input.task.id,
+        projectId: input.projectId,
+        operationId: input.operationId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return false;
+    }
+  }
+
+  private hasConsistentStaleTaskIdentity(
+    result: SyncRpcResult,
+    taskId: string,
+    projectId: string,
+    operationId: string,
+  ): boolean {
+    if (result.entityId !== undefined && result.entityId !== taskId) {
+      return false;
+    }
+    if (result.operationId !== undefined && result.operationId !== operationId) {
+      return false;
+    }
+    const raw = result.raw;
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+      const record = raw as Record<string, unknown>;
+      for (const key of ['task_id', 'taskId', 'entity_id']) {
+        const value = record[key];
+        if (value !== undefined && value !== taskId) {
+          return false;
+        }
+      }
+      for (const key of ['project_id', 'projectId']) {
+        const value = record[key];
+        if (value !== undefined && value !== projectId) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  private isExactTaskRemoteIdentity(
+    remoteRow: Record<string, unknown>,
+    taskId: string,
+    projectId: string,
+  ): boolean {
+    return remoteRow['id'] === taskId && remoteRow['project_id'] === projectId;
+  }
+
+  private normalizeStrictTaskWriteExpectedRow(
+    expectedRow: Record<string, unknown>,
+  ): Record<string, unknown> | null {
+    const normalized = { ...expectedRow };
+    if (normalized['short_id'] === undefined) {
+      normalized['short_id'] = null;
+    }
+    return Object.values(normalized).some(value => value === undefined) ? null : normalized;
+  }
+
+  private async readClientSessionIdentity(client: SupabaseClient): Promise<{
+    userId: string | null;
+    fence: string | null;
+  }> {
+    const { data: { session } } = await client.auth.getSession();
+    const userId = typeof session?.user?.id === 'string' && session.user.id.length > 0
+      ? session.user.id
+      : null;
+    if (!userId) {
+      return { userId: null, fence: null };
+    }
+    const sessionRecord = session as unknown as Record<string, unknown>;
+    const accessToken = typeof sessionRecord['access_token'] === 'string' ? sessionRecord['access_token'] : '';
+    const refreshToken = typeof sessionRecord['refresh_token'] === 'string' ? sessionRecord['refresh_token'] : '';
+    const expiresAt = typeof sessionRecord['expires_at'] === 'number'
+      ? String(sessionRecord['expires_at'])
+      : '';
+    const fence = accessToken || refreshToken
+      ? `${userId}|${accessToken}|${refreshToken}|${expiresAt}`
+      : `${userId}|session-without-token`;
+    return { userId, fence };
+  }
+
+  private isExactRemoteTimestampStrictlyNewer(
+    localUpdatedAt: string | null | undefined,
+    remoteUpdatedAt: string | null | undefined,
+  ): boolean {
+    const localMicros = this.parseExactRfc3339ToMicros(localUpdatedAt);
+    const remoteMicros = this.parseExactRfc3339ToMicros(remoteUpdatedAt);
+    return localMicros !== null && remoteMicros !== null && remoteMicros > localMicros;
+  }
+
+  private areEquivalentReliableTimestamps(
+    left: unknown,
+    right: string | null | undefined,
+  ): boolean {
+    if (typeof left !== 'string') {
+      return false;
+    }
+    const leftMicros = this.parseExactRfc3339ToMicros(left);
+    const rightMicros = this.parseExactRfc3339ToMicros(right);
+    return leftMicros !== null && rightMicros !== null && leftMicros === rightMicros;
+  }
+
+  private parseExactRfc3339ToMicros(value: string | null | undefined): bigint | null {
+    if (typeof value !== 'string') {
+      return null;
+    }
+    const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(Z|[+-]\d{2}:\d{2})$/.exec(value);
+    if (!match) {
+      return null;
+    }
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    if (month < 1 || month > 12 || day < 1 || day > 31
+      || hour > 23 || minute > 59 || second > 59) {
+      return null;
+    }
+    const baseMs = Date.UTC(year, month - 1, day, hour, minute, second);
+    const probe = new Date(baseMs);
+    if (probe.getUTCFullYear() !== year
+      || probe.getUTCMonth() !== month - 1
+      || probe.getUTCDate() !== day
+      || probe.getUTCHours() !== hour
+      || probe.getUTCMinutes() !== minute
+      || probe.getUTCSeconds() !== second) {
+      return null;
+    }
+    const zone = match[8];
+    let offsetMinutes = 0;
+    if (zone !== 'Z') {
+      const sign = zone.startsWith('+') ? 1 : -1;
+      const offsetHours = Number(zone.slice(1, 3));
+      const offsetRemainingMinutes = Number(zone.slice(4, 6));
+      if (offsetHours > 23 || offsetRemainingMinutes > 59) {
+        return null;
+      }
+      offsetMinutes = sign * (offsetHours * 60 + offsetRemainingMinutes);
+    }
+    const fractionMicros = BigInt((match[7] ?? '').padEnd(6, '0') || '0');
+    return BigInt(baseMs - offsetMinutes * 60_000) * 1_000n + fractionMicros;
+  }
+
+  private attachTaskRpcReconciliationEvidence(
+    request: TaskPushRequest | undefined,
+    evidence: {
+      ownerUserId: string;
+      taskId: string;
+      projectId: string;
+      operationId: string;
+      remoteUpdatedAt: string;
+      reason: string;
+      authoritativeSource: string;
+      fieldCoverage: {
+        mode: string;
+        complete: boolean;
+        fields: string[];
+      };
+    },
+  ): void {
+    const audit = request?.dataSafetyRpcAudit;
+    if (!request || !audit || request.dataSafetyRpcAuditRecorded) {
+      return;
+    }
+    request.dataSafetyRpcAudit = {
+      ...audit,
+      result: {
+        ...audit.result,
+        reconciliation: {
+          status: 'reconciled',
+          ...evidence,
+        },
+      } as SyncRpcResult,
+    };
+  }
+
+  private absorbVerifiedStaleTaskTimestamp(
+    input: {
+      task: Task;
+      requestTaskSnapshot: Task;
+      currentTask: Task | null;
+      projectId: string;
+      requestVersion: SyncResponseVersionSnapshot;
+      sourceUserId?: string;
+      writeIntent?: TaskWriteIntent;
+    },
+    remoteUpdatedAt: string | undefined,
+  ): void {
+    if (!remoteUpdatedAt) {
+      return;
+    }
+    const payloadSignature = (task: Task): string => buildActionQueuePayloadSignature({
+      task,
+      projectId: input.projectId,
+      sourceUserId: input.sourceUserId,
+      writeIntent: input.writeIntent,
+    });
+    const requestSignature = payloadSignature(input.requestTaskSnapshot);
+    const requestObjectMatchesSnapshot = payloadSignature(input.task) === requestSignature;
+    const currentObjectMatchesSnapshot = input.currentTask === null
+      || payloadSignature(input.currentTask) === requestSignature;
+    const versionsCurrent = isSyncResponseVersionCurrent(
+      input.requestVersion,
+      input.currentTask ? [input.task, input.currentTask] : [input.task],
+    );
+
+    if (requestObjectMatchesSnapshot && currentObjectMatchesSnapshot && versionsCurrent) {
+      this.normalizeLocalTaskUpdatedAt(input.task, input.projectId, remoteUpdatedAt, input.requestVersion);
+      return;
+    }
+
+    this.clockSync.recordServerTimestamp(remoteUpdatedAt, input.task.id);
+    this.logger.info('pushTask: skip stale no-op timestamp absorption over newer local task state', {
+      taskId: input.task.id,
+      projectId: input.projectId,
+      remoteUpdatedAt,
+    });
   }
 
   private handleQuarantinedTaskSyncRpcResult(
