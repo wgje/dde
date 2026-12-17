@@ -54,6 +54,12 @@ export async function capturePermanentRetryConflict(
       details: evidence?.details, conflictedAt, reason: evidence?.reason ?? 'version_mismatch',
     }] }),
   };
-  const saved = await saveConflictWithNotification(record, deps.storage, deps.warn, deps.isCurrent);
+  const saved = await saveConflictWithNotification(
+    record,
+    deps.storage,
+    deps.warn,
+    deps.isCurrent,
+    { pendingTaskDeleteIntent: item.type === 'project' ? 'replace' : 'preserve' },
+  );
   return saved && deps.isCurrent();
 }

@@ -99,6 +99,13 @@ export interface ConflictRecord {
   acknowledged?: boolean;
 }
 
+export type ConflictPendingTaskDeleteIntent = 'replace' | 'preserve';
+
+export interface MergeConflictRecordsOptions {
+  /** Operation-level evidence patches preserve unmentioned project delete intent; full captures replace it. */
+  pendingTaskDeleteIntent?: ConflictPendingTaskDeleteIntent;
+}
+
 export interface ProjectConflictLocalHandoffIdentity {
   ownerUserId: string;
   projectId: string;
@@ -192,6 +199,7 @@ function normalizeConflictRecordState(record: ConflictRecord): ConflictRecord {
 export function mergeConflictRecords(
   existingRecord: ConflictRecord | null | undefined,
   incomingRecord: ConflictRecord,
+  options: MergeConflictRecordsOptions = {},
 ): ConflictRecord {
   const normalizedExisting = existingRecord
     ? normalizeConflictRecordState(existingRecord)
@@ -221,7 +229,12 @@ export function mergeConflictRecords(
   if (normalizedExisting.localHandoff) {
     return mergePendingHandoffSave(normalizedExisting, normalizedIncoming, localHandoff);
   }
-  return mergeUnboundConflictSave(normalizedExisting, normalizedIncoming, localHandoff);
+  return mergeUnboundConflictSave(
+    normalizedExisting,
+    normalizedIncoming,
+    localHandoff,
+    options.pendingTaskDeleteIntent ?? 'replace',
+  );
 }
 
 /**
@@ -337,13 +350,18 @@ function mergeUnboundConflictSave(
   existingRecord: ConflictRecord,
   incomingRecord: ConflictRecord,
   localHandoff: ProjectConflictLocalHandoff | undefined,
+  pendingTaskDeleteIntent: ConflictPendingTaskDeleteIntent,
 ): ConflictRecord {
   const operationConflicts = mergeOperationConflicts(
     existingRecord.operationConflicts,
     incomingRecord.operationConflicts,
   );
   const merged = mergeRemoteSnapshotForUnboundSave(existingRecord, incomingRecord);
-  const pendingTaskDeleteIntent = mergePendingTaskDeleteIntent(existingRecord, incomingRecord);
+  const pendingTaskDeleteState = mergePendingTaskDeleteIntent(
+    existingRecord,
+    incomingRecord,
+    pendingTaskDeleteIntent,
+  );
 
   return {
     ...existingRecord,
@@ -361,7 +379,7 @@ function mergeUnboundConflictSave(
       ? incomingRecord.conflictedFields
       : existingRecord.conflictedFields,
     fieldConflicts: incomingRecord.fieldConflicts ?? existingRecord.fieldConflicts,
-    ...pendingTaskDeleteIntent,
+    ...pendingTaskDeleteState,
     operationConflicts: operationConflicts.length > 0 ? operationConflicts : undefined,
     deferredOperationConflicts: mergeDeferredOperationConflicts(
       existingRecord.deferredOperationConflicts,
@@ -378,8 +396,11 @@ function mergeUnboundConflictSave(
 function mergePendingTaskDeleteIntent(
   existingRecord: ConflictRecord,
   incomingRecord: ConflictRecord,
+  intent: ConflictPendingTaskDeleteIntent,
 ): Pick<ConflictRecord, 'pendingTaskDeleteIds' | 'pendingTaskDeleteBaseUpdatedAtMap'> {
-  const pendingTaskDeleteIds = incomingRecord.pendingTaskDeleteIds;
+  const pendingTaskDeleteIds = intent === 'preserve'
+    ? incomingRecord.pendingTaskDeleteIds ?? existingRecord.pendingTaskDeleteIds
+    : incomingRecord.pendingTaskDeleteIds;
   if (!pendingTaskDeleteIds?.length) {
     return { pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap: undefined };
   }

@@ -454,6 +454,29 @@ describe('conflict storage helpers', () => {
     expect(merged.pendingTaskDeleteBaseUpdatedAtMap).toBeUndefined();
   });
 
+  it('preserves pending deletes for an explicit operation-evidence patch merge', () => {
+    const existing = createConflictRecord({
+      pendingTaskDeleteIds: ['task-a'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-a': '2026-03-29T00:00:00.000Z' },
+    });
+    const patch = createConflictRecord({
+      conflictedAt: '2026-03-31T00:00:00.000Z',
+      localVersion: 2,
+      operationConflicts: [{
+        actionType: 'task:update', entityType: 'task', entityId: 'task-b', projectId: 'proj-a',
+        operationId: 'patch-operation', localEntity: { id: 'task-b', content: 'Patch' } as never,
+        message: 'Remote newer', conflictedAt: '2026-03-31T00:00:00.000Z', reason: 'remote-newer',
+      }],
+    });
+
+    const merged = mergeConflictRecords(existing, patch, { pendingTaskDeleteIntent: 'preserve' });
+
+    expect(merged.pendingTaskDeleteIds).toEqual(['task-a']);
+    expect(merged.pendingTaskDeleteBaseUpdatedAtMap).toEqual({
+      'task-a': '2026-03-29T00:00:00.000Z',
+    });
+  });
+
   it('still reopens a genuinely newer conflict after retirement', () => {
     const original = createConflictRecord({
       localProject: { id: 'proj-a', name: 'Retired local', tasks: [], connections: [] } as never,

@@ -36,6 +36,7 @@ export {
 import {
   CONFLICT_FALLBACK_KEY_PREFIX,
   LEGACY_UNKNOWN_OWNER_USER_ID,
+  type ConflictPendingTaskDeleteIntent,
   advanceStoredConflictLocalHandoff,
   supersedeStaleStoredConflictLocalHandoff,
   deleteCompletedStoredConflictLocalHandoff,
@@ -79,8 +80,10 @@ const DB_NAME = 'nanoflow-conflicts';
 const DB_VERSION = 2;
 const STORE_NAME = 'conflicts';
 
-interface ConflictStorageMutationOptions {
+export interface ConflictStorageMutationOptions {
   restoreWriterContinuation?: boolean;
+  /** Explicit patch saves may preserve pending deletes they do not own; full captures replace the intent. */
+  pendingTaskDeleteIntent?: ConflictPendingTaskDeleteIntent;
 }
 
 interface ConflictDeleteOptions extends ConflictStorageMutationOptions {
@@ -286,12 +289,15 @@ export class ConflictStorageService {
     const ownerUserId = record.ownerUserId ?? this.getCurrentOwnerUserId();
     return this.runConflictWriter(
       ownerUserId,
-      () => this.saveConflictUntracked(record),
+      () => this.saveConflictUntracked(record, options),
       options.restoreWriterContinuation === true,
     );
   }
 
-  private async saveConflictUntracked(record: ConflictRecord): Promise<boolean> {
+  private async saveConflictUntracked(
+    record: ConflictRecord,
+    options: ConflictStorageMutationOptions = {},
+  ): Promise<boolean> {
     const ownerUserId = record.ownerUserId ?? this.getCurrentOwnerUserId();
     let existingRecord: StoredConflictRecord | null = null;
     let fallbackRecord: ConflictRecord | null = null;
@@ -307,14 +313,14 @@ export class ConflictStorageService {
         mergeConflictRecords(recoveredRecord, {
           ...record,
           ownerUserId,
-        }),
+        }, options),
         existingRecord,
         fallbackRecord,
         record,
       );
       assertConflictRecordCapacity(mergedRecord);
       const scopedRecord = toStoredConflictRecord(mergedRecord, ownerUserId);
-      const committed = await this.commitConflictRecord(db, scopedRecord, ownerUserId);
+      const committed = await this.commitConflictRecord(db, scopedRecord, ownerUserId, options);
 
       if (!committed) {
         throw new Error('保存冲突数据事务未提交');
@@ -337,7 +343,7 @@ export class ConflictStorageService {
         mergeConflictRecords(recoveredRecord, {
           ...record,
           ownerUserId,
-        }),
+        }, options),
         existingRecord,
         fallbackRecord,
         record,
@@ -495,6 +501,7 @@ export class ConflictStorageService {
     db: IDBDatabase,
     scopedRecord: StoredConflictRecord,
     ownerUserId: string,
+    options: ConflictStorageMutationOptions = {},
   ): Promise<boolean> {
     return new Promise<boolean>((resolve, reject) => {
       const transaction = db.transaction([STORE_NAME], 'readwrite');
@@ -508,7 +515,7 @@ export class ConflictStorageService {
         try {
           const current = readRequest.result as StoredConflictRecord | undefined;
           const next = toStoredConflictRecord(mergeConflictOperationEvidence(
-            mergeConflictRecords(current, scopedRecord), current, scopedRecord,
+            mergeConflictRecords(current, scopedRecord, options), current, scopedRecord,
           ), ownerUserId);
           assertConflictRecordCapacity(next);
           const request = store.put(next);

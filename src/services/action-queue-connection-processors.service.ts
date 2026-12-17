@@ -144,7 +144,8 @@ export class ActionQueueConnectionProcessorsService {
         conflictedAt,
         reason: evidence.reason,
       }],
-    }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent).catch((saveError) => {
+    }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent,
+    { pendingTaskDeleteIntent: 'preserve' }).catch((saveError) => {
       this.logger.error(`${actionType} 冲突证据保存失败，保留 ActionQueue 项等待恢复`, {
         error: saveError,
         connectionId: payload.connection.id,

@@ -404,6 +404,8 @@ export class ProjectSaveTaskBatchService {
       localVersion: context.projectSnapshot.version ?? 0,
       reason: 'version_mismatch',
       acknowledged: false,
+      pendingTaskDeleteIds: context.pendingTaskIdsToDelete,
+      pendingTaskDeleteBaseUpdatedAtMap: context.taskDeleteBaseUpdatedAtMap,
       operationConflicts: [{
         actionType: 'task:update',
         entityType: 'task',

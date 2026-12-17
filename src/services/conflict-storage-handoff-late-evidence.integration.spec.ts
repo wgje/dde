@@ -389,6 +389,25 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
     expect(current?.pendingTaskDeleteIds).toBeUndefined();
     expect(current?.pendingTaskDeleteBaseUpdatedAtMap).toBeUndefined();
   });
+  it('preserves pending task deletes for an explicit partial operation-evidence save', async () => {
+    expect(await service.saveConflict({
+      ...conflict('Original pending delete'),
+      pendingTaskDeleteIds: ['task-pending'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-pending': timestamp },
+    })).toBe(true);
+
+    expect(await service.saveConflict({
+      ...conflict('Operation conflict patch'),
+      conflictedAt: '2026-12-03T00:05:00.000Z',
+      localVersion: 2,
+      operationConflicts: [operation('patch-operation', 'Operation patch')],
+    }, { pendingTaskDeleteIntent: 'preserve' })).toBe(true);
+
+    const current = await service.getConflict(projectId);
+    expect(current?.pendingTaskDeleteIds).toEqual(['task-pending']);
+    expect(current?.pendingTaskDeleteBaseUpdatedAtMap).toEqual({ 'task-pending': timestamp });
+    expect(current?.operationConflicts?.map(item => item.operationId)).toContain('patch-operation');
+  });
   it('clears acknowledged when attaching a new incomplete handoff to a retired record', async () => {
     const { original, identity } = await beginDecision();
     const reservation = { ...identity, reservationId: 'retirement', reservedAt: timestamp };

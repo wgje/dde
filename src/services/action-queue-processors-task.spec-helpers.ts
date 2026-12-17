@@ -239,7 +239,7 @@ export function registerActionQueueProcessorsTaskSpecs(): void {
             remoteEntity: expect.objectContaining({ title: 'Remote task title' }),
           }),
         ],
-      }));
+      }), { pendingTaskDeleteIntent: 'preserve' });
       expect(mockProjectStateService.getProjectWithCurrentData).toHaveBeenCalledWith('project-1');
       expect(mockActionQueueService.markActionResolvedWithoutRemote).toHaveBeenCalledWith('action-remote-newer');
       expect(mockActionQueueService.failRetry).not.toHaveBeenCalled();

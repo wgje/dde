@@ -16,6 +16,7 @@ import { buildProjectSavePreparation } from './project-save-plan';
 import type { StructuralFenceFootprint } from '../../../../services/project-save-structural-fence';
 import { RetryQueueService } from './retry-queue.service';
 import { SyncStateService } from './sync-state.service';
+import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 
 const PROJECT_ID = 'project-1';
 const ROOT_TASK = '11111111-1111-4111-8111-111111111111';
@@ -376,5 +377,60 @@ describe('deleted connection mirror fence', () => {
     expect(pushConnection).toHaveBeenCalledTimes(1);
     expect(vi.mocked(pushConnection).mock.calls[0][0]).toMatchObject({ id: UNRELATED_CONNECTION });
     expect(state.failedConnectionIds).toEqual([]);
+  });
+});
+
+describe('ProjectSaveConnectionBatchService terminal conflict intent', () => {
+  it('persists the batch full pending-delete intent with permanent connection conflict evidence', async () => {
+    const saveConflict = vi.fn(async () => true);
+    const injector = Injector.create({
+      providers: [
+        { provide: ProjectSaveConnectionBatchService, useClass: ProjectSaveConnectionBatchService },
+        {
+          provide: LoggerService,
+          useValue: { category: vi.fn(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() })) },
+        },
+        { provide: RetryQueueService, useValue: { removeByEntityForOwner: vi.fn() } },
+        { provide: ProjectSaveEntityStateService, useValue: {
+          isConnectionSuppressedUntilFreshEdit: vi.fn(() => false),
+          clearConnectionChangeAfterSuccessfulPush: vi.fn(),
+          shouldClearDirtyMarkerAfterPermanentFailure: vi.fn(() => false),
+        } },
+        { provide: ConflictStorageService, useValue: { saveConflict } },
+      ],
+    });
+    const connectionBatch = runInInjectionContext(injector, () => injector.get(ProjectSaveConnectionBatchService)) as unknown as {
+      persistConnectionTerminalConflict(
+        context: ProjectSaveBatchContext,
+        connection: Connection,
+        error: unknown,
+      ): Promise<boolean | undefined>;
+    };
+    const connection = createConnection(MANIFEST_CONNECTION);
+    const remoteError = Object.assign(new Error('remote newer'), {
+      code: 'CONNECTION_REMOTE_NEWER',
+      details: { remoteConnection: connection, remoteUpdatedAt: '2026-12-12T00:05:00.000Z' },
+    });
+    const context = {
+      projectSnapshot: {
+        id: PROJECT_ID, name: 'Project 1', description: '', createdDate: '2026-12-12T00:00:00.000Z',
+        version: 4, tasks: [], connections: [connection],
+      },
+      userId: 'user-1',
+      pendingTaskIdsToDelete: ['pending-delete-task'],
+      taskDeleteBaseUpdatedAtMap: { 'pending-delete-task': '2026-12-12T00:00:00.000Z' },
+    } as unknown as ProjectSaveBatchContext;
+
+    await expect(connectionBatch.persistConnectionTerminalConflict(
+      context,
+      connection,
+      new PermanentFailureError('Version conflict', remoteError),
+    )).resolves.toBe(true);
+
+    expect(saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+      pendingTaskDeleteIds: ['pending-delete-task'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'pending-delete-task': '2026-12-12T00:00:00.000Z' },
+      operationConflicts: [expect.objectContaining({ code: 'CONNECTION_REMOTE_NEWER' })],
+    }));
   });
 });
