@@ -68,7 +68,23 @@ function extractFunctionSource(sourceText: string, functionName: string): string
 
 function loadWidgetSummaryFocusHelpers(): {
   toFocusSessionState: (value: unknown) => unknown;
-  pickPrimaryFocusSlot: (value: unknown) => { taskId?: string | null } | null;
+  toLegacyFocusStateFromDockSnapshot: (value: unknown) => {
+    commandCenterOrderIds?: string[];
+  };
+  resolveCommandCenterSlots: (value: unknown) => Array<{
+    taskId?: string | null;
+    sourceKind?: string;
+  }>;
+  pickPrimaryFocusSlot: (value: unknown) => {
+    taskId?: string | null;
+    sourceKind?: string;
+    inlineTitle?: string | null;
+  } | null;
+  isTaskSlotValidForSummary: (
+    slot: { taskId?: string | null; sourceKind?: string; sourceProjectId?: string | null; inlineTitle?: string | null },
+    taskRowPresent: boolean,
+    taskRowExists?: boolean,
+  ) => boolean;
 } {
   const sourceText = readText('supabase/functions/widget-summary/index.ts');
   const functionNames = [
@@ -89,12 +105,13 @@ function loadWidgetSummaryFocusHelpers(): {
     'resolveCommandCenterSlots',
     'pickPrimaryFocusSlot',
     'isRenderableFocusSlot',
+    'isTaskSlotValidForSummary',
   ];
   const snippet = functionNames
     .map(name => extractFunctionSource(sourceText, name))
     .join('\n\n');
   const transpiled = ts.transpileModule(
-    `${snippet}\nmodule.exports = { toFocusSessionState, pickPrimaryFocusSlot };`,
+    `${snippet}\nmodule.exports = { toFocusSessionState, toLegacyFocusStateFromDockSnapshot, resolveCommandCenterSlots, pickPrimaryFocusSlot, isTaskSlotValidForSummary };`,
     {
       compilerOptions: {
         module: ts.ModuleKind.CommonJS,
@@ -102,15 +119,11 @@ function loadWidgetSummaryFocusHelpers(): {
       },
     },
   ).outputText;
-
   const module = { exports: {} as Record<string, unknown> };
   const evaluator = new Function('module', 'exports', transpiled);
   evaluator(module, module.exports);
 
-  return module.exports as {
-    toFocusSessionState: (value: unknown) => unknown;
-    pickPrimaryFocusSlot: (value: unknown) => { taskId?: string | null } | null;
-  };
+  return module.exports as ReturnType<typeof loadWidgetSummaryFocusHelpers>;
 }
 
 interface WidgetSummaryRowsResult<Row> {
@@ -957,5 +970,209 @@ describe('Widget backend foundation contract', () => {
 
     const primarySlot = pickPrimaryFocusSlot(state);
     expect(primarySlot?.taskId).toBe('secondary-task');
+  });
+
+  it('allows missing-row inline fallback only for a real dock-created slot', () => {
+    const { isTaskSlotValidForSummary, toFocusSessionState, pickPrimaryFocusSlot } = loadWidgetSummaryFocusHelpers();
+
+    const deletedProjectSnapshot = {
+      version: 7,
+      focusMode: true,
+      entries: [{
+        taskId: 'deleted-project-task',
+        title: 'Deleted project task',
+        sourceProjectId: 'project-1',
+        expectedMinutes: 25,
+        status: 'focusing',
+        isMain: true,
+        lane: 'combo-select',
+        sourceKind: 'project-task',
+        dockedOrder: 0,
+        manualOrder: 0,
+      }],
+      session: { mainTaskId: 'deleted-project-task', comboSelectIds: [], backupIds: [] },
+    };
+    const projectState = toFocusSessionState(deletedProjectSnapshot);
+    const projectSlot = pickPrimaryFocusSlot(projectState);
+    expect(projectSlot?.sourceKind).toBe('project-task');
+    expect(isTaskSlotValidForSummary(projectSlot ?? {}, false)).toBe(false);
+
+    const inlineSnapshot = {
+      version: 7,
+      focusMode: true,
+      entries: [{
+        taskId: 'inline-task',
+        title: 'Inline task',
+        sourceProjectId: null,
+        expectedMinutes: 10,
+        status: 'focusing',
+        isMain: true,
+        lane: 'combo-select',
+        sourceKind: 'dock-created',
+        dockedOrder: 0,
+        manualOrder: 0,
+      }],
+      session: { mainTaskId: 'inline-task', comboSelectIds: [], backupIds: [] },
+    };
+    const inlineState = toFocusSessionState(inlineSnapshot);
+    const inlineSlot = pickPrimaryFocusSlot(inlineState);
+    expect(inlineSlot?.sourceKind).toBe('dock-created');
+    expect(isTaskSlotValidForSummary(inlineSlot ?? {}, false)).toBe(true);
+    expect(isTaskSlotValidForSummary(inlineSlot ?? {}, false, true)).toBe(false);
+    expect(isTaskSlotValidForSummary({ taskId: null, inlineTitle: 'Read only' }, false)).toBe(false);
+  });
+
+  it('keeps legacy unknown-source inline content renderable but fail-closed for action', () => {
+    const { toFocusSessionState, pickPrimaryFocusSlot, isTaskSlotValidForSummary } = loadWidgetSummaryFocusHelpers();
+    const legacyState = toFocusSessionState({
+      version: 7,
+      focusMode: true,
+      entries: [{
+        taskId: 'legacy-inline-task',
+        title: 'Legacy inline content',
+        sourceProjectId: null,
+        expectedMinutes: 10,
+        status: 'focusing',
+        isMain: true,
+        lane: 'combo-select',
+        dockedOrder: 0,
+        manualOrder: 0,
+      }],
+      session: { mainTaskId: 'legacy-inline-task', comboSelectIds: [], backupIds: [] },
+    });
+    const legacySlot = pickPrimaryFocusSlot(legacyState);
+    expect(legacySlot).not.toBeNull();
+    expect(legacySlot?.inlineTitle).toBe('Legacy inline content');
+    expect(legacySlot?.sourceKind).toBeUndefined();
+    expect(isTaskSlotValidForSummary(legacySlot ?? {}, false, false)).toBe(false);
+  });
+
+  it('widget summary only treats active non-deleted task rows as operable and remembers inactive rows', () => {
+    const summaryFn = readText('supabase/functions/widget-summary/index.ts');
+
+    expect(summaryFn).toMatch(
+      /collectWidgetSummaryRowsById<TaskRow>\([\s\S]*?\.from\('tasks'\)[\s\S]*?\.select<TaskRow\[\]>\([^)]*status[^)]*deleted_at[^)]*\)[\s\S]*?\.in\('id', chunk\)/,
+    );
+    expect(summaryFn).toContain('knownTaskIds.add(row.id);');
+    expect(summaryFn).toContain("if (row.status !== 'active' || row.deleted_at !== null) continue;");
+  });
+
+  it('sorts same-priority legacy command center entries by taskId deterministically', () => {
+    const { toLegacyFocusStateFromDockSnapshot, resolveCommandCenterSlots } = loadWidgetSummaryFocusHelpers();
+    const legacyState = toLegacyFocusStateFromDockSnapshot({
+      version: 7,
+      focusMode: true,
+      entries: [
+        {
+          taskId: 'task-b',
+          title: 'B',
+          sourceProjectId: 'project-1',
+          status: 'pending_start',
+          isMain: false,
+          lane: 'combo-select',
+          sourceKind: 'project-task',
+          dockedOrder: 5,
+          manualOrder: 5,
+        },
+        {
+          taskId: 'task-a',
+          title: 'A',
+          sourceProjectId: 'project-1',
+          status: 'pending_start',
+          isMain: false,
+          lane: 'combo-select',
+          sourceKind: 'project-task',
+          dockedOrder: 5,
+          manualOrder: 5,
+        },
+      ],
+      session: { mainTaskId: null, comboSelectIds: ['task-b', 'task-a'], backupIds: [] },
+    });
+
+    expect(legacyState.commandCenterOrderIds).toEqual(['task-a', 'task-b']);
+    expect(resolveCommandCenterSlots(legacyState).map(slot => slot.taskId)).toEqual(['task-a', 'task-b']);
+  });
+
+  it('keeps an active task under a deleted or inaccessible project out of actionable candidates', () => {
+    const summaryFn = readText('supabase/functions/widget-summary/index.ts');
+    const initSql = readText('scripts/init-supabase.sql');
+
+    const knownRowIndex = summaryFn.indexOf('knownTaskIds.add(row.id);');
+    const accessibleProjectIndex = summaryFn.indexOf(
+      "if (!accessibleProjectIdSet.has(row.project_id)) continue;",
+      knownRowIndex,
+    );
+    const activeRowIndex = summaryFn.indexOf(
+      "if (row.status !== 'active' || row.deleted_at !== null) continue;",
+      accessibleProjectIndex,
+    );
+    expect(knownRowIndex).toBeGreaterThan(-1);
+    expect(accessibleProjectIndex).toBeGreaterThan(knownRowIndex);
+    expect(activeRowIndex).toBeGreaterThan(accessibleProjectIndex);
+    expect(summaryFn).toContain("if (row.status !== 'active' || row.deleted_at !== null) continue;");
+    expect(summaryFn).toContain('.eq(' + "'owner_id', device.user_id)");
+    expect(summaryFn).toContain('.is(' + "'deleted_at', null)");
+    expect(initSql).toMatch(
+      /select coalesce\(array_agg\(id\), array\[\]::uuid\[\]\)\s+into v_accessible_project_ids\s+from public\.projects\s+where owner_id = p_user_id\s+and deleted_at is null;/,
+    );
+  });
+
+  it('resolves empty, single, and multiple command center candidates predictably', () => {
+    const { toFocusSessionState, resolveCommandCenterSlots, pickPrimaryFocusSlot } = loadWidgetSummaryFocusHelpers();
+
+    const emptyState = toFocusSessionState({ version: 7, focusMode: true, entries: [], session: {} });
+    expect(resolveCommandCenterSlots(emptyState)).toEqual([]);
+    expect(pickPrimaryFocusSlot(emptyState)).toBeNull();
+
+    const singleState = toFocusSessionState({
+      version: 7,
+      focusMode: true,
+      entries: [{
+        taskId: 'task-only',
+        title: 'Only',
+        sourceProjectId: 'project-1',
+        status: 'focusing',
+        isMain: true,
+        lane: 'combo-select',
+        sourceKind: 'project-task',
+        dockedOrder: 0,
+        manualOrder: 0,
+      }],
+      session: { mainTaskId: 'task-only', comboSelectIds: [], backupIds: [] },
+    });
+    expect(resolveCommandCenterSlots(singleState).map(slot => slot.taskId)).toEqual(['task-only']);
+    expect(pickPrimaryFocusSlot(singleState)?.taskId).toBe('task-only');
+
+    const multiState = toFocusSessionState({
+      version: 7,
+      focusMode: true,
+      entries: [
+        {
+          taskId: 'task-b',
+          title: 'B',
+          sourceProjectId: 'project-1',
+          status: 'pending_start',
+          isMain: true,
+          lane: 'combo-select',
+          sourceKind: 'project-task',
+          dockedOrder: 0,
+          manualOrder: 0,
+        },
+        {
+          taskId: 'task-a',
+          title: 'A',
+          sourceProjectId: 'project-1',
+          status: 'focusing',
+          isMain: false,
+          lane: 'combo-select',
+          sourceKind: 'project-task',
+          dockedOrder: 1,
+          manualOrder: 1,
+        },
+      ],
+      session: { mainTaskId: 'task-b', comboSelectIds: ['task-a'], backupIds: [] },
+    });
+    expect(resolveCommandCenterSlots(multiState).map(slot => slot.taskId)).toEqual(['task-a', 'task-b']);
+    expect(pickPrimaryFocusSlot(multiState)?.taskId).toBe('task-a');
   });
 });

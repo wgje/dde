@@ -16,6 +16,7 @@ interface RouteControllerHarnessInput {
   isMobile?: boolean;
   activeProjectId?: string | null;
   getTask?: (taskId: string) => unknown;
+  tasks?: () => unknown[];
   isLoadingRemote?: () => boolean;
 }
 
@@ -32,12 +33,18 @@ function createHarness(input: RouteControllerHarnessInput = {}) {
   const toast = { info: vi.fn(), warning: vi.fn(), success: vi.fn() };
   const centerOnNode = vi.fn();
   const clearAllCommands = vi.fn();
-  const getTask = vi.fn((taskId: string) =>
-    input.getTask ? input.getTask(taskId) : { id: 'task-1' });
   const routeSnapshot = {
     params: { projectId: input.projectId },
     firstChild: input.taskId ? { params: { taskId: input.taskId } } : null,
   };
+  const getTask = vi.fn((taskId: string) =>
+    input.getTask ? input.getTask(taskId) : { id: taskId, status: 'active' });
+  const tasks = input.tasks ?? (() => {
+    const taskId = routeSnapshot.firstChild?.params['taskId'];
+    if (!taskId) return [];
+    const task = getTask(taskId);
+    return task ? [task] : [];
+  });
   const route = {
     snapshot: routeSnapshot,
   } as unknown as ActivatedRoute;
@@ -67,7 +74,7 @@ function createHarness(input: RouteControllerHarnessInput = {}) {
       activeProjectId: () => activeProjectId,
       getProject: (projectId: string) => ({ name: `Project ${projectId}` }),
       projects: () => [{ id: 'fallback-project' }],
-      tasks: () => ['task'],
+      tasks,
       getTask,
       captureActiveProjectOwner: () => ({ projectId: activeProjectId, generation: 1 }),
       isActiveProjectOwnerCurrent: owner => (
@@ -131,6 +138,45 @@ describe('ProjectShellRouteController', () => {
 
     expect(harness.switchActiveProject).toHaveBeenCalledWith('project-1');
     expect(harness.notifyProjectOpen).toHaveBeenCalledWith('project-1', 'Project project-1');
+  });
+
+  it.each([
+    ['archived', { id: 'task-a', status: 'archived' }],
+    ['soft-deleted', { id: 'task-a', status: 'active', deletedAt: '2026-12-17T00:00:00.000Z' }],
+  ])('does not activate Flow or center an %s route task', (_label, routeTask) => {
+    const harness = createHarness({
+      currentUrl: '/projects/project-a/task/task-a',
+      projectId: 'project-a',
+      taskId: 'task-a',
+      activeProjectId: 'project-a',
+      tasks: () => [routeTask],
+      getTask: () => routeTask,
+      isLoadingRemote: () => false,
+    });
+
+    harness.controller.handleRouteChange();
+    vi.advanceTimersByTime(100);
+
+    expect(harness.activateFlowIntent).not.toHaveBeenCalled();
+    expect(harness.centerOnNode).not.toHaveBeenCalled();
+  });
+
+  it('does not open Flow for a default route when the task exists only in the global cache', () => {
+    const harness = createHarness({
+      currentUrl: '/projects/project-a/task/task-a',
+      projectId: 'project-a',
+      taskId: 'task-a',
+      activeProjectId: 'project-a',
+      tasks: () => [],
+      getTask: () => ({ id: 'task-a', status: 'active' }),
+      isLoadingRemote: () => false,
+    });
+
+    harness.controller.handleRouteChange();
+    vi.advanceTimersByTime(100);
+
+    expect(harness.activateFlowIntent).not.toHaveBeenCalled();
+    expect(harness.centerOnNode).not.toHaveBeenCalled();
   });
 
   it('does not switch projects when the route project is already active', () => {

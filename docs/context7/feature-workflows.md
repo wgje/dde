@@ -181,6 +181,10 @@ Widget-related Edge Functions:
 
 If `android/app/google-services.json` or FCM secrets are missing, the widget path should degrade to manual refresh, unlock-triggered refresh, or WorkManager periodic refresh.
 
+Widget summary content and operation eligibility are separate. A title retained in a Focus snapshot does not authorize a missing, archived, completed, deleted, or inaccessible project task. Only an explicitly `dock-created` task with an inline title, no source project, and no known task row can use the inline fallback. Legacy unclassified snapshot content remains inspectable rather than being guessed into an actionable task. Lookup uses a task-ID set and task/project maps, avoiding a per-slot database query.
+
+Task deep links resolve against the current project task projection. The global task cache is only a rejection hint; it cannot authorize another project's task. Route project identity, owner generation and target availability are checked at initial resolution, retry and final publication, including deferred centering. Archived/deleted targets fall back to the workspace; completed task history remains navigable under the existing web contract. Isolated real-controller previews are `/#/dev-preview/task-deep-link/valid-before`, `archived-before`, and `cross-project-before`, with corresponding `*-result` links that execute no action on load. These fixtures do not prove native launcher or cloud settlement.
+
 ## Import, Export, Trash, and Recovery
 
 Recovery tools are part of the core product, not auxiliary features.

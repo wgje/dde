@@ -114,8 +114,8 @@ describe('ProjectShellTaskDeepLinkController', () => {
     }));
     const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
       projectState: {
-        tasks: () => [],
-        getTask: taskId => taskId === 'task-new' ? { id: taskId } : null,
+        tasks: () => [{ id: 'task-new', status: 'active' }],
+        getTask: taskId => taskId === 'task-new' ? { id: taskId, status: 'active' } : null,
       },
       router: { navigate },
       toast: { warning, info: vi.fn(), success: vi.fn() },
@@ -268,12 +268,12 @@ describe('ProjectShellTaskDeepLinkController', () => {
     const navigate = vi.fn();
     const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
       projectState: {
-        tasks: () => [],
-        getTask: () => {
+        tasks: () => {
           taskReads += 1;
           if (taskReads === 2) ownerGeneration += 1;
-          return null;
+          return [];
         },
+        getTask: () => null,
         captureActiveProjectOwner: () => ({ projectId: 'project-a', generation: ownerGeneration }),
         isActiveProjectOwnerCurrent: owner => owner.generation === ownerGeneration,
       },
@@ -295,12 +295,12 @@ describe('ProjectShellTaskDeepLinkController', () => {
     const setActiveView = vi.fn();
     const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
       projectState: {
-        tasks: () => [],
-        getTask: () => {
+        tasks: () => {
           taskReads += 1;
           if (taskReads === 2) ownerGeneration += 1;
-          return null;
+          return [];
         },
+        getTask: () => null,
         captureActiveProjectOwner: () => ({ projectId: 'project-a', generation: ownerGeneration }),
         isActiveProjectOwnerCurrent: owner => owner.generation === ownerGeneration,
       },
@@ -327,8 +327,8 @@ describe('ProjectShellTaskDeepLinkController', () => {
     );
     controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
       projectState: {
-        tasks: () => [],
-        getTask: taskId => taskId === 'task-new' ? { id: taskId } : null,
+        tasks: () => [{ id: 'task-new', status: 'active' }],
+        getTask: taskId => taskId === 'task-new' ? { id: taskId, status: 'active' } : null,
       },
       toast: { warning, info, success: vi.fn() },
       flowCommand: { centerOnNode },
@@ -368,6 +368,165 @@ describe('ProjectShellTaskDeepLinkController', () => {
     expect(setActiveView).toHaveBeenCalledWith('flow');
     expect(centerOnNode).toHaveBeenCalledWith('task-1', true);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('rejects a globally cached task that is absent from the current route project', () => {
+    const centerOnNode = vi.fn();
+    const activateFlowIntent = vi.fn();
+    const setActiveView = vi.fn();
+    const navigate = vi.fn().mockResolvedValue(true);
+    const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
+      projectState: {
+        tasks: () => [{ id: 'task-current-project', status: 'active' }],
+        getTask: taskId => taskId === 'task-other-project'
+          ? { id: taskId, status: 'active' }
+          : null,
+      },
+      router: { navigate },
+      flowCommand: { centerOnNode },
+      activateFlowIntent,
+      setActiveView,
+    }));
+
+    const result = controller.handleTaskDeepLink('task-other-project', {
+      projectId: 'project-a',
+    });
+
+    expect(result).toBe('workspace');
+    expect(navigate).toHaveBeenCalledWith(['/projects']);
+    expect(activateFlowIntent).not.toHaveBeenCalled();
+    expect(setActiveView).not.toHaveBeenCalled();
+    expect(centerOnNode).not.toHaveBeenCalled();
+  });
+
+  it('treats a globally cached task as invalid even without a route-project id or startup degradation', () => {
+    const bootstrapTask = { id: 'bootstrap-task-1', status: 'active' };
+    const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
+      projectState: {
+        tasks: () => [],
+        getTask: (taskId) => taskId === bootstrapTask.id ? bootstrapTask : null,
+      },
+      syncCoordinator: { isLoadingRemote: () => false },
+      flowCommand: { centerOnNode: vi.fn() },
+      activateFlowIntent: vi.fn(),
+      setActiveView: vi.fn(),
+    }));
+
+    expect(controller.handleTaskDeepLink(bootstrapTask.id)).toBe('workspace');
+    expect(controller.handleTaskDeepLink(bootstrapTask.id)).not.toBe('flow');
+  });
+
+  it.each([
+    ['archived', { id: 'task-invalid', status: 'archived' }],
+    ['soft-deleted', { id: 'task-invalid', status: 'active', deletedAt: '2026-12-17T00:00:00.000Z' }],
+  ])('does not activate Flow for a %s current-project task', (_label, invalidTask) => {
+    const centerOnNode = vi.fn();
+    const activateFlowIntent = vi.fn();
+    const setActiveView = vi.fn();
+    const navigate = vi.fn().mockResolvedValue(true);
+    const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
+      projectState: {
+        tasks: () => [invalidTask],
+        getTask: () => invalidTask,
+      },
+      router: { navigate },
+      flowCommand: { centerOnNode },
+      activateFlowIntent,
+      setActiveView,
+    }));
+
+    const result = controller.handleTaskDeepLink(invalidTask.id, {
+      degradeToWorkspaceOnMissing: true,
+      projectId: 'project-a',
+    });
+
+    expect(result).toBe('workspace');
+    expect(navigate).toHaveBeenCalledWith(['/projects']);
+    expect(activateFlowIntent).not.toHaveBeenCalled();
+    expect(setActiveView).not.toHaveBeenCalled();
+    expect(centerOnNode).not.toHaveBeenCalled();
+  });
+
+  it('keeps completed current-project tasks available for historical Flow detail', () => {
+    const completedTask = { id: 'task-completed', status: 'completed' };
+    const centerOnNode = vi.fn();
+    const activateFlowIntent = vi.fn();
+    const setActiveView = vi.fn();
+    const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
+      projectState: {
+        tasks: () => [completedTask],
+        getTask: () => completedTask,
+      },
+      flowCommand: { centerOnNode },
+      activateFlowIntent,
+      setActiveView,
+    }));
+
+    const result = controller.handleTaskDeepLink(completedTask.id, {
+      degradeToWorkspaceOnMissing: true,
+      projectId: 'project-a',
+    });
+
+    expect(result).toBe('flow');
+    expect(activateFlowIntent).toHaveBeenCalledWith('deeplink');
+    expect(setActiveView).toHaveBeenCalledWith('flow');
+    expect(centerOnNode).toHaveBeenCalledWith(completedTask.id, true);
+  });
+
+  it('rejects a task when the requested route project is not the active project', () => {
+    const activeTask = { id: 'task-active-project', status: 'active' };
+    const centerOnNode = vi.fn();
+    const activateFlowIntent = vi.fn();
+    const setActiveView = vi.fn();
+    const navigate = vi.fn().mockResolvedValue(true);
+    const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
+      projectState: {
+        tasks: () => [activeTask],
+        getTask: () => activeTask,
+      },
+      router: { navigate },
+      flowCommand: { centerOnNode },
+      activateFlowIntent,
+      setActiveView,
+    }));
+
+    const result = controller.handleTaskDeepLink(activeTask.id, {
+      degradeToWorkspaceOnMissing: true,
+      projectId: 'project-b',
+    });
+
+    expect(result).toBe('workspace');
+    expect(navigate).toHaveBeenCalledWith(['/projects']);
+    expect(activateFlowIntent).not.toHaveBeenCalled();
+    expect(setActiveView).not.toHaveBeenCalled();
+    expect(centerOnNode).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['archived', { id: 'task-race', status: 'archived' }, [{ id: 'task-race', status: 'archived' }]],
+    ['removed from the route project', null, []],
+  ])('re-resolves the scoped task after deferred center waiting when it is %s', (_label, taskAfter, tasksAfter) => {
+    let scopedTasks: unknown[] = [{ id: 'task-race', status: 'active' }];
+    let currentTask: unknown = { id: 'task-race', status: 'active' };
+    const centerOnNode = vi.fn();
+    const controller = new ProjectShellTaskDeepLinkController(createControllerOptions({
+      projectState: {
+        tasks: () => scopedTasks,
+        getTask: () => currentTask,
+      },
+      flowCommand: { centerOnNode },
+    }));
+
+    controller.handleTaskDeepLink('task-race', {
+      deferCenter: true,
+      projectId: 'project-a',
+    });
+    scopedTasks = tasksAfter;
+    currentTask = taskAfter;
+
+    vi.advanceTimersByTime(100);
+
+    expect(centerOnNode).not.toHaveBeenCalled();
   });
 
   it('checks generation after Flow activation before changing view or publishing', () => {

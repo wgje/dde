@@ -15,6 +15,7 @@ interface DeepLinkRetryState {
   taskId: string;
   generation: number;
   owner: ActiveProjectOwner | null;
+  expectedProjectId: string | null;
   deferCenter: boolean;
   retries: number;
   maxRetries: number;
@@ -86,7 +87,7 @@ export class ProjectShellTaskDeepLinkController {
 
   handleTaskDeepLink(
     taskId: string,
-    options?: { degradeToWorkspaceOnMissing?: boolean; deferCenter?: boolean },
+    options?: { degradeToWorkspaceOnMissing?: boolean; deferCenter?: boolean; projectId?: string },
   ): ProjectShellTaskDeepLinkRouteResult {
     const generation = this.attempt.beginAttempt();
     const owner = this.options.projectState.captureActiveProjectOwner?.() ?? null;
@@ -95,6 +96,7 @@ export class ProjectShellTaskDeepLinkController {
       taskId,
       generation,
       owner,
+      expectedProjectId: options?.projectId ?? null,
       deferCenter: options?.deferCenter === true,
       retries: 0,
       maxRetries: 10,
@@ -103,13 +105,18 @@ export class ProjectShellTaskDeepLinkController {
       degradeToWorkspaceOnMissing: options?.degradeToWorkspaceOnMissing === true,
     };
 
-    const initialTasks = this.options.projectState.tasks();
-    const initialTask = this.options.projectState.getTask(taskId);
-    const initialIsLoading =
-      this.options.syncCoordinator.isLoadingRemote?.() ?? (initialTasks.length === 0);
-    const initialResult: ProjectShellTaskDeepLinkRouteResult = initialTask
+    const initialTaskState = this.resolveDeepLinkTaskState(
+      taskId,
+      owner,
+      retryState.expectedProjectId,
+    );
+    const initialResult: ProjectShellTaskDeepLinkRouteResult = initialTaskState.task
       ? 'flow'
-      : (!initialIsLoading ? (retryState.degradeToWorkspaceOnMissing ? 'workspace' : 'flow') : 'pending');
+      : initialTaskState.targetPresent
+        ? 'workspace'
+        : (!initialTaskState.isLoading
+          ? (retryState.degradeToWorkspaceOnMissing ? 'workspace' : 'flow')
+          : 'pending');
 
     this.tryFocusDeepLinkTask(retryState);
     return initialResult;
@@ -131,15 +138,27 @@ export class ProjectShellTaskDeepLinkController {
     }
 
     retryState.retries++;
-    const taskState = this.resolveDeepLinkTaskState(retryState.taskId);
+    const taskState = this.resolveDeepLinkTaskState(
+      retryState.taskId,
+      retryState.owner,
+      retryState.expectedProjectId,
+    );
 
     if (taskState.task) {
       this.focusDeepLinkTask(
         retryState.taskId,
         retryState.generation,
         retryState.owner,
+        retryState.expectedProjectId,
         retryState.deferCenter,
       );
+      return;
+    }
+
+    if (taskState.targetPresent && this.isAttemptCurrent(retryState.generation)
+      && this.withRecoveryPublication(retryState.generation, () => (
+        this.recovery.degradeMissingTaskToWorkspace(true)
+      ))) {
       return;
     }
 
@@ -160,11 +179,24 @@ export class ProjectShellTaskDeepLinkController {
     }
   }
 
-  private resolveDeepLinkTaskState(taskId: string): ProjectShellDeepLinkTaskState {
+  private resolveDeepLinkTaskState(
+    taskId: string,
+    owner: ActiveProjectOwner | null,
+    expectedProjectId: string | null,
+  ): ProjectShellDeepLinkTaskState & { targetPresent: boolean } {
+    const scopeIsCurrent = !expectedProjectId || owner?.projectId === expectedProjectId;
     const tasks = this.options.projectState.tasks();
+    const scopedTask = scopeIsCurrent ? findTaskById(tasks, taskId) : null;
+    // Legacy global cache is only an invalid-target hint. It can never authorize
+    // a task outside the current route project's scoped task list.
+    const globalTaskHint = scopedTask === null
+      ? this.options.projectState.getTask(taskId) ?? null
+      : null;
+    const isLoading = this.options.syncCoordinator.isLoadingRemote?.() ?? (tasks.length === 0);
     return {
-      task: this.options.projectState.getTask(taskId),
-      isLoading: this.options.syncCoordinator.isLoadingRemote?.() ?? (tasks.length === 0),
+      task: isDeepLinkTaskNavigable(scopedTask) ? scopedTask : null,
+      targetPresent: !scopeIsCurrent || scopedTask !== null || globalTaskHint !== null,
+      isLoading: scopeIsCurrent && isLoading,
     };
   }
 
@@ -172,25 +204,35 @@ export class ProjectShellTaskDeepLinkController {
     taskId: string,
     generation: number,
     owner: ActiveProjectOwner | null,
+    expectedProjectId: string | null,
     deferCenter: boolean,
   ): void {
-    if (!this.isPublicationCurrent(generation, owner)) return;
+    if (!this.isPublicationCurrent(generation, owner, expectedProjectId)) return;
+    if (!this.resolveDeepLinkTaskState(taskId, owner, expectedProjectId).task) return;
     this.options.activateFlowIntent('deeplink');
-    if (!this.isPublicationCurrent(generation, owner)) return;
+    if (!this.isPublicationCurrent(generation, owner, expectedProjectId)) return;
     this.options.setActiveView('flow');
-    if (!this.isPublicationCurrent(generation, owner)) return;
+    if (!this.isPublicationCurrent(generation, owner, expectedProjectId)) return;
     if (deferCenter) {
       this.attempt.schedule(generation, 100, () => {
-        if (!this.isPublicationCurrent(generation, owner)) return;
+        if (!this.isPublicationCurrent(generation, owner, expectedProjectId)) return;
+        if (!this.resolveDeepLinkTaskState(taskId, owner, expectedProjectId).task) return;
         this.options.flowCommand.centerOnNode(taskId, true);
       });
       return;
     }
+    if (!this.resolveDeepLinkTaskState(taskId, owner, expectedProjectId).task) return;
     this.options.flowCommand.centerOnNode(taskId, true);
   }
 
-  private isPublicationCurrent(generation: number, owner: ActiveProjectOwner | null): boolean {
-    return this.isAttemptCurrent(generation) && this.activeAttemptOwner?.owner === owner;
+  private isPublicationCurrent(
+    generation: number,
+    owner: ActiveProjectOwner | null,
+    expectedProjectId: string | null,
+  ): boolean {
+    return this.isAttemptCurrent(generation)
+      && this.activeAttemptOwner?.owner === owner
+      && (!expectedProjectId || owner?.projectId === expectedProjectId);
   }
 
   private isAttemptCurrent(generation: number): boolean {
@@ -248,4 +290,19 @@ export class ProjectShellTaskDeepLinkController {
   ): void {
     this.withRecoveryPublication(generation, () => this.recovery.showFallback(taskState, generation));
   }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function findTaskById(tasks: readonly unknown[], taskId: string): unknown | null {
+  return tasks.find(task => isRecord(task) && task['id'] === taskId) ?? null;
+}
+
+function isDeepLinkTaskNavigable(task: unknown): task is Record<string, unknown> {
+  if (!isRecord(task)) return false;
+  const deletedAt = task['deletedAt'];
+  if (typeof deletedAt === 'string' && deletedAt.length > 0) return false;
+  return task['status'] !== 'archived';
 }
