@@ -419,4 +419,60 @@ describe('ConflictTaskDiffComponent', () => {
     expect(diff.status).toBe('same');
     expect(diff.fieldDiffs).toHaveLength(0);
   });
+
+  it('创建时间、完成时间与删除状态差异会显示为可裁决字段，不再误报一致', async () => {
+    await TestBed.configureTestingModule({ imports: [ConflictTaskDiffComponent] }).compileComponents();
+    const fixture = TestBed.createComponent(ConflictTaskDiffComponent);
+    const component = fixture.componentInstance;
+    const localTask = createTask({
+      id: 'task-hidden',
+      title: '同一任务',
+      createdDate: '2026-03-30T00:00:00.000Z',
+    });
+    const remoteTask = createTask({
+      id: 'task-hidden',
+      title: '同一任务',
+      createdDate: '2026-03-30T00:00:04.000Z',
+      completedAt: '2026-03-30T00:05:00.000Z',
+      deletedAt: '2026-03-30T00:06:00.000Z',
+    });
+
+    Object.assign(component, {
+      localTasks: () => [localTask],
+      remoteTasks: () => [remoteTask],
+      selectable: () => true,
+      applyEnabled: () => true,
+      pendingSelectionCount: () => 0,
+      recommendations: () => [],
+    });
+    fixture.detectChanges();
+
+    const diff = component.allDiffs()[0];
+    expect(diff.status).toBe('modified');
+    expect(diff.fieldDiffs.map(item => item.field)).toEqual(expect.arrayContaining([
+      'createdDate', 'completedAt', 'deletedAt',
+    ]));
+    expect(diff.fieldDiffs.find(item => item.field === 'createdDate')?.label).toBe('创建时间');
+    expect(getSelectableConflictTaskIds([localTask], [remoteTask])).toEqual(['task-hidden']);
+    expect(component.selectableDiffCount()).toBe(1);
+  });
+
+  it('仅同步和派生元数据不同时保持“一致”，不制造假差异', () => {
+    const localTask = createTask({
+      id: 'task-sync-meta',
+      updatedAt: '2026-03-30T00:00:00.000Z',
+      displayId: 'A',
+      hasIncompleteTask: false,
+    });
+    const remoteTask = createTask({
+      id: 'task-sync-meta',
+      updatedAt: '2026-03-30T00:10:00.000Z',
+      displayId: 'B',
+      hasIncompleteTask: true,
+      structureRevision: '7',
+      shortId: 'NF-XYZ',
+    });
+
+    expect(getSelectableConflictTaskIds([localTask], [remoteTask])).toEqual([]);
+  });
 });

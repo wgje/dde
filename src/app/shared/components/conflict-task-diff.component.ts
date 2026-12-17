@@ -2,6 +2,12 @@ import { Component, computed, effect, HostBinding, input, output, signal, Change
 import { CommonModule } from '@angular/common';
 import { Task } from '../../../models';
 import type { TaskResolutionRecommendation } from '../../../services/conflict-auto-resolver.service';
+import {
+  getConflictTaskContentDiffs,
+  getSelectableConflictTaskIds,
+} from '../../../services/conflict-content-diff.helpers';
+
+export { getSelectableConflictTaskIds };
 
 /** 单个字段的差异描述 */
 export interface FieldDiff {
@@ -30,12 +36,6 @@ export type TaskResolutionMap = Map<string, 'local' | 'remote'>;
 
 type FilterType = 'all' | 'modified' | 'local-only' | 'remote-only';
 
-type ConflictTaskField = {
-  key: keyof Task;
-  label: string;
-  format?: (value: unknown) => string;
-};
-
 function truncateConflictText(text: string, maxLen: number): string {
   return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
 }
@@ -50,88 +50,13 @@ function formatConflictPriority(priority: string): string {
   return map[priority] || priority;
 }
 
-function formatConflictJson(value: unknown): string {
-  if (value == null) return '';
-  try {
-    return truncateConflictText(JSON.stringify(value), 120);
-  } catch {
-    return String(value);
-  }
-}
-
-function formatConflictAttachments(value: unknown): string {
-  if (!Array.isArray(value) || value.length === 0) return '';
-  return value
-    .map(item => {
-      if (typeof item !== 'object' || item === null) return String(item);
-      const attachment = item as { name?: string; id?: string; url?: string };
-      return attachment.name || attachment.id || attachment.url || '附件';
-    })
-    .join(', ');
-}
-
-const CONFLICT_TASK_FIELDS: ConflictTaskField[] = [
-  { key: 'title', label: '标题' },
-  { key: 'content', label: '内容', format: v => truncateConflictText(String(v || ''), 120) },
-  { key: 'status', label: '状态', format: v => formatConflictStatus(String(v || '')) },
-  { key: 'priority', label: '优先级', format: v => formatConflictPriority(String(v || '')) },
-  { key: 'dueDate', label: '截止日期' },
-  { key: 'tags', label: '标签', format: v => (v as string[] || []).join(', ') },
-  { key: 'expected_minutes', label: '预估耗时', format: v => v ? `${v} 分钟` : '' },
-  { key: 'cognitive_load', label: '认知负荷', format: v => v === 'high' ? '高' : v === 'low' ? '低' : '' },
-  { key: 'wait_minutes', label: '等待时间', format: v => v ? `${v} 分钟` : '' },
-  { key: 'attachments', label: '附件', format: v => formatConflictAttachments(v) },
-  { key: 'parkingMeta', label: '停泊状态', format: v => formatConflictJson(v) },
-  { key: 'attentionMeta', label: '任务僚机', format: v => formatConflictJson(v) },
-  { key: 'stage', label: '阶段', format: v => String(v ?? '') },
-  { key: 'order', label: '排序', format: v => String(v ?? '') },
-  { key: 'parentId', label: '父任务', format: v => String(v ?? '') },
-  { key: 'rank', label: '层级排序', format: v => String(v ?? '') },
-  { key: 'x', label: 'X坐标', format: v => String(v ?? '') },
-  { key: 'y', label: 'Y坐标', format: v => String(v ?? '') },
-];
-
-function conflictFieldEqual(a: unknown, b: unknown): boolean {
-  if (a === b) return true;
-  if (a == null && b == null) return true;
-  if (Array.isArray(a) && Array.isArray(b)) return JSON.stringify(a) === JSON.stringify(b);
-  if (typeof a === 'object' && typeof b === 'object' && a !== null && b !== null) {
-    return JSON.stringify(a) === JSON.stringify(b);
-  }
-  return false;
-}
-
 function compareConflictTaskFields(local: Task, remote: Task): FieldDiff[] {
-  const diffs: FieldDiff[] = [];
-  for (const field of CONFLICT_TASK_FIELDS) {
-    const localValue = local[field.key];
-    const remoteValue = remote[field.key];
-    if (conflictFieldEqual(localValue, remoteValue)) continue;
-    const format = field.format ?? (value => String(value ?? ''));
-    diffs.push({
-      field: field.key,
-      label: field.label,
-      localValue: format(localValue),
-      remoteValue: format(remoteValue),
-    });
-  }
-  return diffs;
-}
-
-/**
- * 选择模式下必须由用户明确裁决的任务 ID。只有一侧存在的任务同样需要选择。
- * 该函数与组件差异列表复用同一字段比较，供上层校验是否存在未选择项。
- */
-export function getSelectableConflictTaskIds(localTasks: Task[], remoteTasks: Task[]): string[] {
-  const localById = new Map(localTasks.map(task => [task.id, task]));
-  const remoteById = new Map(remoteTasks.map(task => [task.id, task]));
-  const ids = new Set<string>([...localById.keys(), ...remoteById.keys()]);
-  return [...ids].filter(id => {
-    const local = localById.get(id);
-    const remote = remoteById.get(id);
-    if (!local || !remote) return true;
-    return compareConflictTaskFields(local, remote).length > 0;
-  });
+  return getConflictTaskContentDiffs(local, remote).map(diff => ({
+    field: diff.field,
+    label: diff.label,
+    localValue: diff.localDisplay,
+    remoteValue: diff.remoteDisplay,
+  }));
 }
 
 /**
