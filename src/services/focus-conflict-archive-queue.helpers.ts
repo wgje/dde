@@ -26,11 +26,11 @@ export function filterArchivedFocusActions<T>(items: readonly T[], archive: Focu
   if (!archive || (!archive.archives.length && !archive.projectResolutions?.length
     && !archive.supersededAttempts?.length)) return [...items];
   const archived = new Map<string, { signatures: Set<string>; comparison: string; operation: string | null; project?: ProjectConflictResolutionArchive }>();
-  const addArchived = (source: DeadLetterItem, project?: ProjectConflictResolutionArchive): void => {
+  const addArchived = (source: DeadLetterItem, project?: ProjectConflictResolutionArchive, observations = false): void => {
     const action = source.action as unknown as Row;
     const signatures = new Set([material(action, !!project)]);
     let comparison = material(action, !!project);
-    if (source.action.entityType === 'focus-session') {
+    if (source.action.entityType === 'focus-session' && observations) {
       const observation = encodeFocusConflictSourceObservation(source);
       if (!observation) throw new Error('Invalid Focus archived representation');
       comparison = material(observation.item.action as unknown as Row);
@@ -50,14 +50,14 @@ export function filterArchivedFocusActions<T>(items: readonly T[], archive: Focu
     for (const observation of source.sourceObservations ?? []) {
       const item = decodeFocusConflictSourceObservation(observation);
       if (!item) throw new Error('Invalid Focus archived source observation');
-      addArchived(item);
+      addArchived(item, undefined, true);
     }
   };
-  for (const entry of archive.archives) { addArchived(entry.item); addObservations(entry); }
+  for (const entry of archive.archives) { addArchived(entry.item, undefined, entry.sourceObservations !== undefined); addObservations(entry); }
   for (const entry of archive.projectResolutions ?? []) {
     addArchived(entry.item, entry.decision === 'superseded-by-user-conflict-resolution' ? entry : undefined);
   }
-  for (const attempt of archive.supersededAttempts ?? []) { addArchived(attempt.item); addObservations(attempt); }
+  for (const attempt of archive.supersededAttempts ?? []) { addArchived(attempt.item, undefined, attempt.sourceObservations !== undefined); addObservations(attempt); }
   return items.filter(item => {
     const action = row(item);
     if (!action) return true;

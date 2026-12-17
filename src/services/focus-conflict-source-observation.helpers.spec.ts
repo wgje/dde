@@ -68,4 +68,15 @@ describe('Focus source observation evidence', () => {
     expect(decodeFocusConflictSourceObservation(envelope)).toBeNull();
     expect(reads).toBe(0);
   });
+
+  it('reconstructs an own prototype-named empty field without modifying object prototypes', () => {
+    const value: Record<string, unknown> = {};
+    Object.defineProperty(value, '__proto__', { value: undefined, enumerable: true });
+    const encoded = encodeFocusConflictSourceObservation(value)!;
+    const restored = decodeFocusConflictSourceObservation<Record<string, unknown>>(JSON.parse(JSON.stringify(encoded)));
+    expect(restored).not.toBeNull();
+    expect(Object.hasOwn(restored!, '__proto__')).toBe(true);
+    expect(Object.getPrototypeOf(restored)).toBe(Object.prototype);
+    expect(canonicalizePersistedValue(restored)).toBe(canonicalizePersistedValue(value));
+  });
 });

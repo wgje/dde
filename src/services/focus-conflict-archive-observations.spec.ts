@@ -13,6 +13,15 @@ function archivedFixture() {
 }
 
 describe('Focus archive observation replay fences', () => {
+  it('retains exact legacy filtering for previously accepted values outside the new observation codec', () => {
+    const { original } = archivedFixture();
+    (original.action.payload as unknown as Record<string, unknown>)['oldValue'] = -0;
+    const legacy = { archives: [{ item: original }] } as FocusConflictArchiveRecord;
+    expect(filterArchivedFocusActions([original.action], legacy)).toEqual([]);
+    const changed = structuredClone(original.action);
+    (changed.payload as unknown as Record<string, unknown>)['oldValue'] = 0;
+    expect(() => filterArchivedFocusActions([changed], legacy)).toThrow('different payload');
+  });
   it('filters both preserved representations after JSON export without replaying either original', () => {
     const { original, omitted, archive } = archivedFixture();
     expect(filterArchivedFocusDeadLetters([original, omitted], archive)).toEqual([]);

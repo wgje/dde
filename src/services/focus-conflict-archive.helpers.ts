@@ -46,6 +46,8 @@ export interface FocusConflictArchive {
   sourceObservationsDigest?: string;
   remoteObservation?: FocusConflictSourceObservation<FocusConflictRemoteEvidence>;
   remoteObservationDigest?: string;
+  replacementObservation?: FocusConflictSourceObservation<FocusConflictLocalReplacement>;
+  replacementObservationDigest?: string;
 }
 export interface FocusConflictSupersededAttempt {
   sourceActionId: string;
@@ -511,6 +513,16 @@ function assertRemoteObservation(entry: FocusConflictArchive): void {
   }
 }
 
+function assertReplacementObservation(entry: FocusConflictArchive): void {
+  if (entry.replacementObservation === undefined && entry.replacementObservationDigest === undefined) return;
+  const restored = decodeFocusConflictSourceObservation<FocusConflictLocalReplacement>(entry.replacementObservation);
+  if (!restored || !entry.replacement
+    || !/^sha256:[a-f0-9]{64}$/.test(entry.replacementObservationDigest ?? '')
+    || focusRecoveryComparisonSignature(restored) !== focusRecoveryComparisonSignature(entry.replacement)) {
+    throw new Error('Focus archive replacement observation mismatch');
+  }
+}
+
 /** Synchronous marker decoder; cryptographic verification is required before any write. */
 export function assertFocusConflictArchiveRecordShape(
   value: unknown,
@@ -527,6 +539,7 @@ export function assertFocusConflictArchiveRecordShape(
     const entry = candidate as unknown as FocusConflictArchive;
     assertSourceObservations(entry.item, entry.sourceObservations, entry.sourceObservationsDigest);
     assertRemoteObservation(entry);
+    assertReplacementObservation(entry);
     const keepRemote = entry.decision === 'keep-remote-preserve-local';
     const applyLocal = entry.decision === 'apply-local-as-new-operation';
     if (entry.ownerUserId !== ownerUserId || (!keepRemote && !applyLocal)
@@ -584,7 +597,9 @@ export async function decodeFocusConflictArchiveRecord(
     if ((entry.sourceObservations !== undefined
       && entry.sourceObservationsDigest !== await digest(entry.sourceObservations))
       || (entry.remoteObservation !== undefined
-        && entry.remoteObservationDigest !== await digest(entry.remoteObservation))) {
+        && entry.remoteObservationDigest !== await digest(entry.remoteObservation))
+      || (entry.replacementObservation !== undefined
+        && entry.replacementObservationDigest !== await digest(entry.replacementObservation))) {
       throw new Error('Focus archive observation digest mismatch');
     }
     const remoteEvidenceDigest = entry.remoteEvidenceDigest === undefined
@@ -659,15 +674,33 @@ function compareAndWrite(
   });
 }
 
-function mergeFocusConflictSupersededAttempts(
+async function mergeFocusConflictSupersededAttempts(
   current: FocusConflictSupersededAttempt[] | undefined,
   incoming: FocusConflictSupersededAttempt[],
-): FocusConflictSupersededAttempt[] | null {
+): Promise<FocusConflictSupersededAttempt[] | null> {
   const merged = new Map<string, FocusConflictSupersededAttempt>();
   for (const attempt of [...(current ?? []), ...incoming]) {
     const key = `${attempt.sourceOperationId}\u0000${attempt.item.action.id}\u0000${attempt.item.action.operationId}`;
     const existing = merged.get(key);
-    if (existing && canonicalizePersistedValue(existing) !== canonicalizePersistedValue(attempt)) return null;
+    if (existing && canonicalizePersistedValue(existing) !== canonicalizePersistedValue(attempt)) {
+      if (existing.sourceActionId !== attempt.sourceActionId || existing.preservedAt !== attempt.preservedAt
+        || focusRecoveryComparisonSignature(existing.item) !== focusRecoveryComparisonSignature(attempt.item)) return null;
+      const oldObservation = encodeFocusConflictSourceObservation(existing.item);
+      const newObservation = encodeFocusConflictSourceObservation(attempt.item);
+      if (!oldObservation || !newObservation) return null;
+      const observations = [...(existing.sourceObservations ?? [oldObservation])];
+      const counts = new Map<string, number>();
+      for (const observation of attempt.sourceObservations ?? [newObservation]) {
+        const signature = canonicalizePersistedValue(observation);
+        const count = (counts.get(signature) ?? 0) + 1; counts.set(signature, count);
+        if (observations.filter(value => canonicalizePersistedValue(value) === signature).length < count) {
+          observations.push(observation);
+        }
+      }
+      merged.set(key, { ...existing, sourceObservations: observations,
+        sourceObservationsDigest: await digest(observations) });
+      continue;
+    }
     merged.set(key, attempt);
   }
   return [...merged.values()].sort((left, right) =>
@@ -687,7 +720,9 @@ export async function archiveFocusConflictInDatabase(
     const remoteObservation = encodeFocusConflictSourceObservation(remoteEvidence);
     if (!originalObservation || !remoteObservation) return { status: 'rejected', reason: 'invalid-evidence' };
     const item = originalObservation.item; const remote = remoteObservation.item;
-    const replacementCopy = replacement === undefined ? undefined : structuredClone(replacement);
+    const replacementObservation = replacement === undefined ? undefined : encodeFocusConflictSourceObservation(replacement);
+    if (replacementObservation === null) return { status: 'rejected', reason: 'invalid-evidence' };
+    const replacementCopy = replacementObservation?.item;
     if (!validEvidence(options.ownerUserId, item, remote)
       || (replacementCopy !== undefined
         && !isValidFocusConflictLocalReplacement(options.ownerUserId, item, remote, replacementCopy))) {
@@ -701,7 +736,7 @@ export async function archiveFocusConflictInDatabase(
       }
       const comparison = focusRecoveryComparisonSignature(candidate);
       if (comparison === null) return { status: 'rejected', reason: 'invalid-evidence' };
-      supersededBySignature.set(comparison, candidate);
+      supersededBySignature.set(signature(candidate), candidate);
     }
     const supersededCopies = [...supersededBySignature.values()];
     if (!isCurrent()) return { status: 'owner-stale' };
@@ -715,7 +750,8 @@ export async function archiveFocusConflictInDatabase(
         ? 'apply-local-as-new-operation'
         : 'keep-remote-preserve-local',
       archivedAt: new Date().toISOString(), item, remoteEvidence: remote,
-      ...(replacementCopy ? { replacement: replacementCopy, replacementDigest } : {}),
+      ...(replacementCopy && replacementObservation ? { replacement: replacementCopy, replacementDigest,
+        replacementObservation, replacementObservationDigest: await digest(replacementObservation) } : {}),
     };
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (!isCurrent()) return { status: 'owner-stale' };
@@ -723,8 +759,11 @@ export async function archiveFocusConflictInDatabase(
       const current = snapshot.deadLetters?.deadLetters ?? [];
       const supersededEntries: FocusConflictSupersededAttempt[] = [];
       const supersededSignatures = new Set<string>();
+      const processedSuperseded = new Set<string>();
       for (const candidate of supersededCopies) {
         const comparison = focusRecoveryComparisonSignature(candidate);
+        if (comparison === null || processedSuperseded.has(comparison)) continue;
+        processedSuperseded.add(comparison);
         const representations = current.filter(value => focusRecoveryComparisonSignature(value) === comparison);
         if (representations.length === 0) {
           // Existing archives may already own this exact retained attempt.
@@ -734,7 +773,9 @@ export async function archiveFocusConflictInDatabase(
           supersededEntries.push(owned);
           continue;
         }
-        if (!representations.some(value => signature(value) === signature(candidate))) representations.push(candidate);
+        for (const observed of supersededCopies.filter(value => focusRecoveryComparisonSignature(value) === comparison)) {
+          if (!representations.some(value => signature(value) === signature(observed))) representations.push(observed);
+        }
         const observations = representations.map(value => encodeFocusConflictSourceObservation(value));
         if (observations.some(value => value === null)) return { status: 'rejected', reason: 'invalid-evidence' };
         const sourceObservations = observations as FocusConflictSourceObservation[];
@@ -753,14 +794,22 @@ export async function archiveFocusConflictInDatabase(
           || existing.replacementDigest !== entry.replacementDigest) {
           return { status: 'rejected', reason: 'identity-conflict' };
         }
-        const mergedAttempts = mergeFocusConflictSupersededAttempts(
+        const mergedAttempts = await mergeFocusConflictSupersededAttempts(
           snapshot.archiveRecord?.supersededAttempts,
           supersededEntries,
         );
         if (!mergedAttempts) return { status: 'rejected', reason: 'identity-conflict' };
-        const archiveNeedsWrite = mergedAttempts.length !== (snapshot.archiveRecord?.supersededAttempts?.length ?? 0);
-        const deadLetters = withoutArchived(current, snapshot.archiveRecord)
-          .filter(value => !supersededSignatures.has(signature(value)) && signature(value) !== signature(item));
+        const covered = new Set([signature(existing.item),
+          ...(existing.sourceObservations ?? []).map(value => value.originalCanonical)]);
+        const lateSources = current.filter(value => value.action?.entityType === 'focus-session'
+          && identityKey(options.ownerUserId, value) === entry.identityKey);
+        if (lateSources.some(value => !covered.has(signature(value)))) {
+          return { status: 'rejected', reason: 'identity-conflict' };
+        }
+        const archiveNeedsWrite = canonicalizePersistedValue(mergedAttempts)
+          !== canonicalizePersistedValue(snapshot.archiveRecord?.supersededAttempts ?? []);
+        const deadLetters = current.filter(value => !covered.has(signature(value))
+          && !supersededSignatures.has(signature(value)));
         if (archiveNeedsWrite || deadLetters.length !== current.length) {
           const nextArchive: FocusConflictArchiveRecord = {
             ...snapshot.archiveRecord,
@@ -783,7 +832,7 @@ export async function archiveFocusConflictInDatabase(
             || readbackAttempts.some(value => !mergedAttempts.some(expected =>
               canonicalizePersistedValue(value) === canonicalizePersistedValue(expected)))
             || readback.deadLetters?.deadLetters.some(value =>
-              signature(value) === signature(item) || supersededSignatures.has(signature(value)))) {
+              covered.has(signature(value)) || supersededSignatures.has(signature(value)))) {
             return { status: 'storage-failed' };
           }
           return { status: 'already-archived', archive: readbackArchive, deadLetters: readback.deadLetters?.deadLetters ?? [] };
@@ -803,7 +852,7 @@ export async function archiveFocusConflictInDatabase(
       entry.sourceObservations = sourceObservations as FocusConflictSourceObservation[];
       entry.sourceObservationsDigest = await digest(entry.sourceObservations);
       const sourceSignatures = new Set(source.map(signature));
-      const mergedAttempts = mergeFocusConflictSupersededAttempts(
+      const mergedAttempts = await mergeFocusConflictSupersededAttempts(
         snapshot.archiveRecord?.supersededAttempts,
         supersededEntries,
       );
