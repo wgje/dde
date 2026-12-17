@@ -58,17 +58,47 @@ object NanoflowWidgetRenderer {
     showReplayDiagnostics: Boolean = false,
   ): String {
     val diagnosticsTag = if (showReplayDiagnostics) "|diag" else ""
-    if (shouldUseStaticStatusLayout(model)) {
-      return "compact-status$diagnosticsTag"
+    val base = if (shouldUseStaticStatusLayout(model)) {
+      "compact-status$diagnosticsTag"
+    } else {
+      val tierTag = when (model.sizeTier) {
+        WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> "large"
+        else -> "compact"
+      }
+      if (tierTag == "compact") {
+        "compact$diagnosticsTag"
+      } else {
+        val useGateLayout = model.isGateMode || model.showSetup || model.showAuthRequired || model.showUntrusted
+        if (useGateLayout) "large-gate$diagnosticsTag" else "large-focus$diagnosticsTag"
+      }
     }
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      "$base|collection-direct-v1"
+    } else {
+      base
+    }
+  }
 
-    val tierTag = when (model.sizeTier) {
-      WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> "large"
-      else -> "compact"
+  private fun bindCollectionAdapter(
+    context: Context,
+    views: RemoteViews,
+    appWidgetId: Int,
+    viewId: Int,
+    listKind: String,
+    model: WidgetRenderModel,
+    stateToken: String? = null,
+    replayDiagnostics: Boolean = false,
+  ) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      NanoflowWidgetRemoteCollectionAdapter.bind(
+        views, context, appWidgetId, viewId, listKind, model, replayDiagnostics,
+      )
+    } else {
+      views.setRemoteAdapter(
+        viewId,
+        NanoflowWidgetReceiver.actionListAdapterIntent(context, appWidgetId, listKind, stateToken),
+      )
     }
-    if (tierTag == "compact") return "compact$diagnosticsTag"
-    val useGateLayout = model.isGateMode || model.showSetup || model.showAuthRequired || model.showUntrusted
-    return if (useGateLayout) "large-gate$diagnosticsTag" else "large-focus$diagnosticsTag"
   }
 
   // --- 紧凑布局：SMALL / MEDIUM 共用，单一 click -> 打开 App ---
@@ -152,7 +182,7 @@ object NanoflowWidgetRenderer {
         views.setViewVisibility(R.id.nano_widget_gate_actions_list, View.GONE)
       }
     } else {
-      renderTabList(context, views, appWidgetId)
+      renderTabList(context, views, appWidgetId, model)
       // 2026-04-24：移除右下角 refresh GridView。focus 模式不再渲染 refresh 接收器，
       // 用户操作通过 root 点击与 tab slot 完成。layoutRes 不再含 R.id.nano_widget_refresh_list。
       renderFocusFooter(context, views, model)
@@ -171,11 +201,11 @@ object NanoflowWidgetRenderer {
   }
 
   /** 顶部 tab 栏：通过 GridView + RemoteViewsFactory 动态渲染主任务/副任务 chip。 */
-  private fun renderTabList(context: Context, views: RemoteViews, appWidgetId: Int) {
-    val tabAdapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context, appWidgetId, NanoflowWidgetActionFactory.LIST_KIND_TABS,
+  private fun renderTabList(context: Context, views: RemoteViews, appWidgetId: Int, model: WidgetRenderModel) {
+    bindCollectionAdapter(
+      context, views, appWidgetId, R.id.nano_widget_tab_list,
+      NanoflowWidgetActionFactory.LIST_KIND_TABS, model,
     )
-    views.setRemoteAdapter(R.id.nano_widget_tab_list, tabAdapter)
     views.setPendingIntentTemplate(
       R.id.nano_widget_tab_list,
       NanoflowWidgetReceiver.actionListClickTemplatePendingIntent(context, appWidgetId),
@@ -183,13 +213,11 @@ object NanoflowWidgetRenderer {
   }
 
   private fun renderContentList(context: Context, views: RemoteViews, appWidgetId: Int, model: WidgetRenderModel) {
-    val contentAdapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context,
-      appWidgetId,
-      NanoflowWidgetActionFactory.LIST_KIND_CONTENT,
+    bindCollectionAdapter(
+      context, views, appWidgetId, R.id.nano_widget_content_list,
+      NanoflowWidgetActionFactory.LIST_KIND_CONTENT, model,
       stateToken = buildContentAdapterStateToken(model),
     )
-    views.setRemoteAdapter(R.id.nano_widget_content_list, contentAdapter)
     // 内容列表点击必须启动 LauncherActivity，使用 activity-target 模板直通
     // （不走 receiver 广播中转），避免 Android 14+ BAL_BLOCK 拦截。
     views.setPendingIntentTemplate(
@@ -198,11 +226,18 @@ object NanoflowWidgetRenderer {
     )
   }
 
-  private fun renderRefreshList(context: Context, views: RemoteViews, appWidgetId: Int) {
-    val refreshAdapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context, appWidgetId, NanoflowWidgetActionFactory.LIST_KIND_REFRESH,
+  private fun renderRefreshList(
+    context: Context,
+    views: RemoteViews,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean = false,
+  ) {
+    bindCollectionAdapter(
+      context, views, appWidgetId, R.id.nano_widget_refresh_list,
+      NanoflowWidgetActionFactory.LIST_KIND_REFRESH, model,
+      replayDiagnostics = showReplayDiagnostics,
     )
-    views.setRemoteAdapter(R.id.nano_widget_refresh_list, refreshAdapter)
     views.setPendingIntentTemplate(
       R.id.nano_widget_refresh_list,
       NanoflowWidgetReceiver.actionListClickTemplatePendingIntent(context, appWidgetId),
@@ -325,13 +360,11 @@ object NanoflowWidgetRenderer {
     appWidgetId: Int,
     model: WidgetRenderModel,
   ) {
-    val adapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context,
-      appWidgetId,
-      NanoflowWidgetActionFactory.LIST_KIND_GATE_ACTIONS,
+    bindCollectionAdapter(
+      context, views, appWidgetId, R.id.nano_widget_gate_actions_list,
+      NanoflowWidgetActionFactory.LIST_KIND_GATE_ACTIONS, model,
       stateToken = buildGateActionsAdapterStateToken(model),
     )
-    views.setRemoteAdapter(R.id.nano_widget_gate_actions_list, adapter)
     views.setPendingIntentTemplate(
       R.id.nano_widget_gate_actions_list,
       NanoflowWidgetReceiver.gateActionClickTemplatePendingIntent(context, appWidgetId),
@@ -350,12 +383,10 @@ object NanoflowWidgetRenderer {
       views.setViewVisibility(R.id.nano_widget_focus_wait_presets_list, View.GONE)
       return
     }
-    val adapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context,
-      appWidgetId,
-      NanoflowWidgetActionFactory.LIST_KIND_FOCUS_ACTIONS,
+    bindCollectionAdapter(
+      context, views, appWidgetId, R.id.nano_widget_focus_actions_list,
+      NanoflowWidgetActionFactory.LIST_KIND_FOCUS_ACTIONS, model,
     )
-    views.setRemoteAdapter(R.id.nano_widget_focus_actions_list, adapter)
     views.setPendingIntentTemplate(
       R.id.nano_widget_focus_actions_list,
       NanoflowWidgetReceiver.actionListClickTemplatePendingIntent(context, appWidgetId),
@@ -376,12 +407,10 @@ object NanoflowWidgetRenderer {
       views.setViewVisibility(R.id.nano_widget_focus_wait_presets_list, View.GONE)
       return
     }
-    val adapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context,
-      appWidgetId,
-      NanoflowWidgetActionFactory.LIST_KIND_FOCUS_WAIT_PRESETS,
+    bindCollectionAdapter(
+      context, views, appWidgetId, R.id.nano_widget_focus_wait_presets_list,
+      NanoflowWidgetActionFactory.LIST_KIND_FOCUS_WAIT_PRESETS, model,
     )
-    views.setRemoteAdapter(R.id.nano_widget_focus_wait_presets_list, adapter)
     views.setPendingIntentTemplate(
       R.id.nano_widget_focus_wait_presets_list,
       NanoflowWidgetReceiver.actionListClickTemplatePendingIntent(context, appWidgetId),

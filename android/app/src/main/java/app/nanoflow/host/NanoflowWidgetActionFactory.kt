@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.view.View
 import android.widget.RemoteViews
+import android.widget.RemoteViews.RemoteCollectionItems
 import android.widget.RemoteViewsService
 import app.nanoflow.host.R
 import kotlinx.coroutines.runBlocking
@@ -314,6 +315,15 @@ class NanoflowWidgetActionFactory(
       computeItems(model, replayDiagnostics)
     }
   }
+
+  /** API31+ direct collections reuse this model snapshot instead of re-reading DataStore in a service. */
+  internal fun prepareModelSnapshot(
+    model: WidgetRenderModel,
+    replayDiagnostics: Boolean = false,
+  ) {
+    items = computeItems(model, replayDiagnostics)
+  }
+
 
   private fun computeItems(model: WidgetRenderModel, replayDiagnostics: Boolean): List<ActionItem> {
     val isGateTone = model.tone == WidgetVisualTone.GATE
@@ -630,4 +640,42 @@ internal fun resolveGateActionCodesForModel(model: WidgetRenderModel): List<Stri
     NanoflowWidgetActionFactory.GATE_ACTION_READ,
     NanoflowWidgetActionFactory.GATE_ACTION_COMPLETE,
   )
+}
+
+/** API31-only adapter surface; excluded from legacy class descriptors by keeping it in a separate class. */
+internal object NanoflowWidgetRemoteCollectionAdapter {
+  @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.S)
+  fun bind(
+    views: RemoteViews,
+    context: Context,
+    appWidgetId: Int,
+    viewId: Int,
+    listKind: String,
+    model: WidgetRenderModel,
+    replayDiagnostics: Boolean = false,
+  ) {
+    views.setRemoteAdapter(
+      viewId,
+      buildRemoteCollectionItemsForModel(context, appWidgetId, listKind, model, replayDiagnostics),
+    )
+  }
+
+  @androidx.annotation.RequiresApi(android.os.Build.VERSION_CODES.S)
+  fun buildRemoteCollectionItemsForModel(
+    context: Context,
+    appWidgetId: Int,
+    listKind: String,
+    model: WidgetRenderModel,
+    replayDiagnostics: Boolean = false,
+  ): RemoteCollectionItems {
+    val factory = NanoflowWidgetActionFactory(context, appWidgetId, listKind)
+    factory.prepareModelSnapshot(model, replayDiagnostics)
+    val builder = RemoteCollectionItems.Builder()
+      .setHasStableIds(factory.hasStableIds())
+      .setViewTypeCount(factory.getViewTypeCount().coerceAtLeast(1))
+    for (index in 0 until factory.count) {
+      builder.addItem(factory.getItemId(index), factory.getViewAt(index))
+    }
+    return builder.build()
+  }
 }

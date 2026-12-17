@@ -7,6 +7,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
 import java.util.concurrent.atomic.AtomicBoolean
@@ -716,6 +717,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
 
     /** 同时刷新 widget 内全部集合视图的数据。 */
     fun notifyActionListsDataChanged(appWidgetManager: AppWidgetManager, appWidgetId: Int) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) return
       appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_tab_list)
       appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_content_list)
       appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_gate_actions_list)
