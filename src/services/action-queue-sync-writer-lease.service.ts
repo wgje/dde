@@ -25,6 +25,14 @@ export class ActionQueueSyncWriterLeaseService {
       return null;
     }
 
+    const borrowed = this.syncWriterLease.borrowHeldLease?.({
+      userId,
+      projectId: SYNC_WRITER_LEASE_PROJECT_SCOPE,
+    });
+    if (borrowed) {
+      return borrowed;
+    }
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), SYNC_WRITER_LEASE_WAIT_MS);
     let leaseHandle: ActionQueueSyncWriterLeaseHandle | null = null;

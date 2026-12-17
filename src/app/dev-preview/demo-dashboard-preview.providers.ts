@@ -1,5 +1,6 @@
 import { computed, Injectable, signal, type Provider } from '@angular/core';
 import { ActionQueueService } from '../../services/action-queue.service';
+import { getPendingActionsForProject as filterPendingActionsForProject } from '../../services/action-queue-query.helpers';
 import { SyncStateService } from '../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../core/services/sync/retry-queue.service';
 import { AuthService } from '../../services/auth.service';
@@ -19,8 +20,9 @@ import { UserSessionService } from '../../services/user-session.service';
 import { FocusConflictRecoveryService } from '../../services/focus-conflict-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService } from '../../services/task-replay-identity-conflict-recovery.service';
 import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
-import type { Connection, Task } from '../../models';
+import type { Connection, Project, Task } from '../../models';
 import type { LegacyRetryReviewDeviceState } from '../../services/legacy-retry-review-backup.helpers';
+import { hasProjectRetryForOwner as hasProjectRetryForOwnerInQueue } from '../core/services/sync/retry-queue-item-selectors.helpers';
 import type {
   LegacyRetryReviewArchiveRecord,
   LegacyRetryReviewEntry,
@@ -60,6 +62,7 @@ export class DemoDashboardMemoryService {
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false, pendingCount: 0 });
   readonly pendingActions = signal<QueuedAction[]>([]);
   private readonly retryItems = signal<RetryQueueItem[]>([]);
+  private readonly pendingWriteStateListeners = new Set<() => void>();
   private readonly reviewEntries = signal<LegacyRetryReviewEntry[]>([]);
   private readonly reviewArchive = signal<LegacyRetryReviewArchiveRecord[]>([]);
   private readonly deviceReview = signal<LegacyRetryReviewDeviceState | null>(null);
@@ -88,6 +91,7 @@ export class DemoDashboardMemoryService {
     this.queueSize.set(queueState || reviewState ? 2 : 0);
     this.pendingActions.set(queueState || reviewState ? createActionQueueFixture() : []);
     this.retryItems.set(queueState || reviewState ? createRetryQueueFixture() : []);
+    this.notifyPendingWriteStateListeners();
     this.reviewEntries.set(state === 'review' || reviewRecoveryState ? createLegacyReviewFixture() : []);
     this.reviewArchive.set(state === 'review-archived' ? createLegacyReviewArchiveFixture() : []);
     this.deviceReview.set(state.startsWith('legacy-device-') ? {
@@ -118,6 +122,7 @@ export class DemoDashboardMemoryService {
       this.pendingActions.set(createActionQueueFixture());
       this.queueSize.set(2);
       this.retryItems.set(createRetryQueueFixture());
+      this.notifyPendingWriteStateListeners();
       this.syncState.update(value => ({ ...value, pendingCount: 1 }));
     }
     this.message.set('');
@@ -125,12 +130,28 @@ export class DemoDashboardMemoryService {
     this.rejectDismiss = state === 'dismiss-failed';
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
     const strictBlocked = state === 'conflicts-strict-v1-blocked';
+    const metadataOnlyState = state.startsWith('conflicts-metadata-only');
+    const connectionOnlyState = state.startsWith('conflicts-connection-only');
+    const queueBlockedAlignmentState = state.startsWith('conflicts-queue-blocked');
     this.conflict = strictBlocked || state.startsWith('conflicts-aligned')
+      || metadataOnlyState || connectionOnlyState || queueBlockedAlignmentState
       || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? (strictBlocked ? createStrictV1ConflictFixture() : createConflictFixture())
       : state === 'conflicts-tombstone' ? createRemoteTombstoneConflictFixture() : null;
     if (state.startsWith('conflicts-design') && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
-    if (state.startsWith('conflicts-aligned') && this.conflict) this.conflict = createAlignedConflictFixture(this.conflict);
+    if ((state.startsWith('conflicts-aligned') || queueBlockedAlignmentState) && this.conflict) {
+      this.conflict = createAlignedConflictFixture(this.conflict);
+    }
+    if (metadataOnlyState && this.conflict) this.conflict = createProjectMetadataConflictFixture(this.conflict);
+    if (connectionOnlyState && this.conflict) this.conflict = createConnectionOnlyConflictFixture(this.conflict);
+    if (queueBlockedAlignmentState && !state.endsWith('-result') && this.conflict) {
+      const ownerUserId = this.conflict.ownerUserId ?? DEMO_EXPORT_OWNER;
+      this.pendingActions.set(createProjectActionQueueFixture(this.conflict.projectId));
+      this.retryItems.set(createProjectRetryQueueFixture(this.conflict.localProject, ownerUserId));
+      this.notifyPendingWriteStateListeners();
+      this.queueSize.set(1);
+      this.syncState.update(value => ({ ...value, pendingCount: 2 }));
+    }
     if (state === 'conflicts-preview-unconfirmed') {
       this.message.set('预览结果：云端未执行同步，冲突仍保留。');
     }
@@ -241,10 +262,30 @@ export class DemoDashboardMemoryService {
     this.queueSize.set(0);
     this.pendingActions.set([]);
     this.retryItems.set([]);
+    this.notifyPendingWriteStateListeners();
     this.syncState.update(value => ({ ...value, pendingCount: 0 }));
     return { processed, failed: 0, movedToDeadLetter: 0, remoteSuccessCount: processed, settledRemoteSuccessCount: processed };
   }
   getItems(): RetryQueueItem[] { return structuredClone(this.retryItems()); }
+  subscribeToPendingWriteStateChanges(listener: () => void): () => void {
+    this.pendingWriteStateListeners.add(listener);
+    return () => { this.pendingWriteStateListeners.delete(listener); };
+  }
+  private notifyPendingWriteStateListeners(): void {
+    for (const listener of [...this.pendingWriteStateListeners]) {
+      try {
+        listener();
+      } catch {
+        // Preview listeners stay isolated and must not interrupt fixture mutation.
+      }
+    }
+  }
+  getPendingActionsForProject(projectId: string): QueuedAction[] {
+    return filterPendingActionsForProject(this.pendingActions(), projectId);
+  }
+  hasProjectRetryForOwner(projectId: string, ownerUserId?: string): boolean {
+    return hasProjectRetryForOwnerInQueue(this.retryItems(), projectId, ownerUserId);
+  }
   getLegacyDeviceReviewState(): LegacyRetryReviewDeviceState | null {
     const state = this.deviceReview();
     return state ? structuredClone(state) : null;
@@ -386,6 +427,7 @@ export class DemoDashboardMemoryService {
     }
     if (!this.retryItems().some(item => item.operationId === entry.item.operationId)) {
       this.retryItems.update(list => [...list, structuredClone(entry.item)]);
+      this.notifyPendingWriteStateListeners();
     }
     if (this.legacyRecoveryMarkFails) {
       return {
@@ -707,6 +749,140 @@ function createAlignedConflictFixture(record: ConflictRecord): ConflictRecord {
   };
 }
 
+function createProjectMetadataConflictFixture(record: ConflictRecord): ConflictRecord {
+  const now = new Date().toISOString();
+  const localTime = new Date(Date.now() - 120_000).toISOString();
+  const baseTask = record.localProject.tasks[0];
+  const localTask: Task = {
+    ...baseTask,
+    title: '同一任务',
+    content: '任务内容保持一致',
+    updatedAt: localTime,
+    displayId: '1',
+  };
+  const remoteTask: Task = { ...localTask, updatedAt: now, structureRevision: '7' };
+  const nextVersion = (record.localProject.version ?? 0) + 1;
+  const localProject = {
+    ...record.localProject,
+    name: '项目元数据差异',
+    description: '项目说明保持一致',
+    updatedAt: localTime,
+    tasks: [localTask],
+    connections: [],
+  };
+  const remoteProject = {
+    ...record.remoteProject!,
+    name: '项目元数据差异（云端）',
+    description: '项目说明保持一致',
+    updatedAt: now,
+    version: nextVersion,
+    tasks: [remoteTask],
+    connections: [],
+  };
+  return {
+    ...record,
+    localProject,
+    remoteProject,
+    remoteSnapshotFresh: true,
+    conflictedAt: now,
+    localVersion: localProject.version ?? 0,
+    remoteVersion: nextVersion,
+    fieldConflicts: [{
+      entityType: 'project',
+      entityId: localProject.id,
+      field: 'name',
+      localValue: JSON.stringify(localProject.name),
+      remoteValue: JSON.stringify(remoteProject.name),
+      localUpdatedAt: localTime,
+      remoteUpdatedAt: now,
+      baseUpdatedAt: null,
+      baseEvidence: 'unavailable',
+      valueTruncated: false,
+      source: 'project-sync',
+    }],
+    operationConflicts: [],
+  };
+}
+
+function createConnectionOnlyConflictFixture(record: ConflictRecord): ConflictRecord {
+  const now = new Date().toISOString();
+  const localTime = new Date(Date.now() - 120_000).toISOString();
+  const baseTask = record.localProject.tasks[0];
+  const localTaskA: Task = {
+    ...baseTask,
+    title: '任务 A',
+    content: '任务内容保持一致',
+    updatedAt: localTime,
+    displayId: '1',
+  };
+  const localTaskB: Task = {
+    ...localTaskA,
+    id: crypto.randomUUID(),
+    title: '任务 B',
+    order: 1,
+    displayId: '2',
+  };
+  const remoteTaskA: Task = { ...localTaskA, updatedAt: now, structureRevision: '7' };
+  const remoteTaskB: Task = { ...localTaskB, updatedAt: now, structureRevision: '7' };
+  const connectionId = crypto.randomUUID();
+  const localConnection: Connection = {
+    id: connectionId,
+    source: localTaskA.id,
+    target: localTaskB.id,
+    title: '本地关系标题',
+    description: '同一关系说明',
+    updatedAt: localTime,
+    identityVersion: 2,
+    relationKind: 'dependency',
+  };
+  const remoteConnection: Connection = {
+    ...localConnection,
+    title: '云端关系标题',
+    updatedAt: now,
+  };
+  const nextVersion = (record.localProject.version ?? 0) + 1;
+  const localProject = {
+    ...record.localProject,
+    name: '连接差异示例',
+    description: '项目信息保持一致',
+    updatedAt: localTime,
+    tasks: [localTaskA, localTaskB],
+    connections: [localConnection],
+  };
+  const remoteProject = {
+    ...record.remoteProject!,
+    name: '连接差异示例',
+    description: '项目信息保持一致',
+    updatedAt: now,
+    version: nextVersion,
+    tasks: [remoteTaskA, remoteTaskB],
+    connections: [remoteConnection],
+  };
+  return {
+    ...record,
+    localProject,
+    remoteProject,
+    remoteSnapshotFresh: true,
+    conflictedAt: now,
+    localVersion: localProject.version ?? 0,
+    remoteVersion: nextVersion,
+    fieldConflicts: [{
+      entityType: 'connection',
+      entityId: connectionId,
+      field: 'title',
+      localValue: JSON.stringify(localConnection.title),
+      remoteValue: JSON.stringify(remoteConnection.title),
+      localUpdatedAt: localTime,
+      remoteUpdatedAt: now,
+      baseUpdatedAt: null,
+      baseEvidence: 'unavailable',
+      valueTruncated: false,
+      source: 'project-sync',
+    }],
+    operationConflicts: [],
+  };
+}
+
 /**
  * Strict v1 conflict: two v1 connections share endpoints but not IDs; preview only,
  * no real storage or network access.
@@ -787,6 +963,48 @@ function createActionQueueFixture(): QueuedAction[] {
         projectId, timestamp: Date.now(), retryCount: 0, syncState: 'pending_sync' } as QueuedAction['payload'],
       timestamp: Date.now(), retryCount: 0, syncState: 'pending_sync' },
   ];
+}
+
+function createProjectActionQueueFixture(projectId: string): QueuedAction[] {
+  const timestamp = Date.now();
+  return [{
+    id: crypto.randomUUID(),
+    operationId: crypto.randomUUID(),
+    type: 'update',
+    entityType: 'project',
+    entityId: projectId,
+    payload: {
+      projectId,
+      timestamp,
+      retryCount: 0,
+      syncState: 'pending_sync',
+    } as unknown as QueuedAction['payload'],
+    timestamp,
+    retryCount: 1,
+    syncState: 'pending_sync',
+    lastError: '项目快照等待同步确认',
+    errorType: 'timeout',
+  }];
+}
+
+function createProjectRetryQueueFixture(project: Project, ownerUserId: string): RetryQueueItem[] {
+  return [{
+    id: crypto.randomUUID(),
+    type: 'project',
+    operation: 'upsert',
+    data: structuredClone(project),
+    projectId: project.id,
+    retryCount: 2,
+    createdAt: Date.now(),
+    sourceUserId: ownerUserId,
+    operationId: crypto.randomUUID(),
+    lastFailure: {
+      errorType: 'unknown',
+      message: '项目写入结果未知，等待对账',
+      recordedAt: Date.now(),
+      remoteOutcome: 'unknown',
+    },
+  }];
 }
 
 function createRetryQueueFixture(): RetryQueueItem[] {

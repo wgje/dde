@@ -1207,10 +1207,9 @@ function selectRetryQueueExportWinner(
   existing: UnknownRecord,
   incoming: UnknownRecord,
 ): UnknownRecord | null {
-  if (canonicalRetryQueueExportItem(existing) === canonicalRetryQueueExportItem(incoming)) {
-    return existing;
-  }
-  if (canonicalRetryQueueExportItem(existing, true) !== canonicalRetryQueueExportItem(incoming, true)) {
+  const samePayload = canonicalRetryQueueExportItem(existing, true)
+    === canonicalRetryQueueExportItem(incoming, true);
+  if (!samePayload) {
     return null;
   }
 
@@ -1224,7 +1223,14 @@ function selectRetryQueueExportWinner(
   if (existingFailureAt !== incomingFailureAt) {
     return incomingFailureAt > existingFailureAt ? incoming : existing;
   }
-  return null;
+  const existingCreatedAt = numericSortValue(existing['createdAt']);
+  const incomingCreatedAt = numericSortValue(incoming['createdAt']);
+  if (existingCreatedAt !== incomingCreatedAt) {
+    return incomingCreatedAt > existingCreatedAt ? incoming : existing;
+  }
+  return canonicalRetryQueueExportItem(existing) === canonicalRetryQueueExportItem(incoming)
+    ? existing
+    : null;
 }
 
 function retryQueueFailureRecordedAt(item: UnknownRecord): number {
@@ -1257,6 +1263,10 @@ function isCanonicalProjectCursorRecord(
 
 function canonicalRetryQueueExportItem(item: UnknownRecord, omitRetryState = false): string {
   const comparable: UnknownRecord = { ...item };
+  // createdAt is a persistence lifecycle field. Refresh/rewrite can update it
+  // while the durable operation payload remains identical, so it must not
+  // turn an otherwise recoverable mirror into content divergence.
+  delete comparable['createdAt'];
   if (omitRetryState) {
     delete comparable['retryCount'];
     delete comparable['lastFailure'];

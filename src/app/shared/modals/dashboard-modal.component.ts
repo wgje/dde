@@ -1,9 +1,9 @@
-import { Component, inject, Injector, Output, EventEmitter, computed, signal, OnInit, ChangeDetectionStrategy, input } from '@angular/core';
+import { Component, inject, Injector, Output, EventEmitter, computed, signal, OnInit, OnDestroy, ChangeDetectionStrategy, input } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService, type TaskReplayIdentityConflictInspection } from '../../../services/task-replay-identity-conflict-recovery.service';
-import type { DeadLetterItem, TaskPayload } from '../../../services/action-queue.types';
+import type { DeadLetterItem, QueuedAction, TaskPayload } from '../../../services/action-queue.types';
 import {
   isPreservedRemoteFocusConflict as isPreservedRemoteFocusConflictPure,
   isSupersededFocusRecoveryAttempt,
@@ -48,7 +48,10 @@ import {
   type ConflictResolutionFingerprint,
 } from '../../../services/project-operation-conflict-fingerprint';
 import type { Connection, Project, Task } from '../../../models';
-import { isConflictProjectContentAligned } from '../../../services/project-operation-conflict-project-state';
+import {
+  analyzeConflictContent,
+  type ConflictContentAnalysis,
+} from '../../../services/conflict-content-diff.helpers';
 import type {
   LegacyRetryReviewArchiveRecord,
   LegacyRetryReviewEntry,
@@ -128,6 +131,12 @@ interface ConnectionConflictGroup {
   label: string;
   reason: string;
   candidates: ConnectionConflictCandidate[];
+}
+
+interface ConflictBlockerItem {
+  id: string;
+  label: string;
+  detail: string;
 }
 
 function connectionIdentityVersion(connection: Connection): 1 | 2 | 'unknown' {
@@ -304,6 +313,8 @@ interface ConflictItem {
   autoReport?: AutoResolutionReport;
   /** 当前云端快照是否为本轮冲突中新鲜抓取的版本 */
   remoteSnapshotFresh: boolean;
+  /** 当前快照的统一内容差异投影；云端快照不新鲜时不生成。 */
+  contentAnalysis?: ConflictContentAnalysis;
   /** 双方项目信息、任务与连接是否仅在同步元数据上不同。 */
   alignedProjectContent: boolean;
   /** 冲突仍携带未完成的待删除任务意图，不能按“内容一致”归档。 */
@@ -336,7 +347,7 @@ interface ConflictItem {
   templateUrl: './dashboard-modal.component.html',
   styleUrl: './dashboard-modal.component.css',
 })
-export class DashboardModalComponent implements OnInit {
+export class DashboardModalComponent implements OnInit, OnDestroy {
   private actionQueue = inject(ActionQueueService);
   private syncService = inject(SyncStateService);
   private retryQueue = inject(RetryQueueService);
@@ -398,6 +409,101 @@ export class DashboardModalComponent implements OnInit {
     return this.selectedTaskCount(conflict) + Math.max(0, selectedConnections);
   }
 
+  private getPendingProjectActionRecords(conflict: ConflictItem): QueuedAction[] {
+    const reader = (this.actionQueue as {
+      getPendingActionsForProject?: (projectId: string) => unknown[];
+    }).getPendingActionsForProject;
+    if (typeof reader !== 'function') return [];
+    try {
+      const actions = reader.call(this.actionQueue, conflict.projectId);
+      return Array.isArray(actions) ? actions as QueuedAction[] : [];
+    } catch {
+      return [];
+    }
+  }
+
+  pendingProjectActionCount(conflict: ConflictItem): number {
+    return this.getPendingProjectActionRecords(conflict).length;
+  }
+
+  pendingProjectActionItems(conflict: ConflictItem): ConflictBlockerItem[] {
+    return this.getPendingProjectActionRecords(conflict).map((action, index) => {
+      const record = action as Partial<QueuedAction>;
+      const entityId = record.entityId || record.id || `action-${index + 1}`;
+      const id = record.id || `${record.entityType || 'action'}:${entityId}:${index}`;
+      const detail = [
+        record.id || '',
+        record.id === entityId ? '' : entityId,
+        record.syncState || '状态未知',
+        record.lastError || '',
+      ].filter(Boolean).join(' · ');
+      return {
+        id,
+        label: `${record.entityType || '操作'} · ${record.type || 'update'}`,
+        detail,
+      };
+    });
+  }
+
+  private getProjectRetryRecords(conflict: ConflictItem): RetryQueueItem[] {
+    const ownerUserId = this.authService.currentUserId();
+    if (!ownerUserId) return [];
+    return this.readRetryQueueItems().filter(item => {
+      const dataId = item.data && typeof item.data === 'object'
+        ? (item.data as { id?: unknown }).id
+        : undefined;
+      return item.type === 'project'
+        && dataId === conflict.projectId
+        && item.sourceUserId === ownerUserId;
+    });
+  }
+
+  private hasPendingProjectRetryReader(conflict: ConflictItem): boolean {
+    const ownerUserId = this.authService.currentUserId();
+    const reader = (this.retryQueue as {
+      hasProjectRetryForOwner?: (projectId: string, ownerUserId: string) => boolean;
+    }).hasProjectRetryForOwner;
+    if (!ownerUserId || typeof reader !== 'function') return false;
+    try {
+      return reader.call(this.retryQueue, conflict.projectId, ownerUserId) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  hasPendingProjectRetry(conflict: ConflictItem): boolean {
+    return this.getProjectRetryRecords(conflict).length > 0
+      || this.hasPendingProjectRetryReader(conflict);
+  }
+
+  pendingProjectRetryItems(conflict: ConflictItem): ConflictBlockerItem[] {
+    const sourceRecords = this.getProjectRetryRecords(conflict);
+    if (sourceRecords.length === 0) {
+      return this.hasPendingProjectRetryReader(conflict) ? [{
+        id: `retry:${conflict.projectId}`,
+        label: `项目 · ${conflict.projectId}`,
+        detail: '重试队列待处理',
+      }] : [];
+    }
+    return sourceRecords.map((item, index) => {
+      const dataId = item.data && typeof item.data === 'object'
+        ? (item.data as { id?: unknown }).id
+        : undefined;
+      const entityId = String(dataId ?? item.projectId ?? item.id);
+      const detail = [
+        item.id || '',
+        item.id === entityId ? '' : entityId,
+        `重试 ${item.retryCount} 次`,
+        item.lastFailure?.message || '',
+      ].filter(Boolean).join(' · ');
+      return {
+        id: item.id || `retry:${entityId}:${index}`,
+        label: `${item.type} · ${item.operation}`,
+        detail,
+      };
+    });
+  }
+
 
   readonly isLoggedIn = computed(() => !!this.authService.currentUserId());
 
@@ -433,8 +539,9 @@ export class DashboardModalComponent implements OnInit {
       default: return '本地队列保存未获确认。';
     }
   });
-  /** RetryQueue 当前条目快照；读取时刷新，不伪造实时性。 */
+  /** RetryQueue 当前条目快照；由队列写入状态订阅驱动刷新。 */
   readonly retryQueueItems = signal<RetryQueueItem[]>([]);
+  private readonly unsubscribeRetryQueueState = this.watchRetryQueueStateChanges();
   /** SyncState 记录的待同步数，与两个队列实际长度分开显示。 */
   readonly syncStatePendingCount = computed(() => this.syncService.syncState().pendingCount ?? 0);
   readonly queueCountMismatch = computed(
@@ -1086,6 +1193,10 @@ export class DashboardModalComponent implements OnInit {
     void this.loadQueueDiagnostics();
   }
 
+  ngOnDestroy(): void {
+    this.unsubscribeRetryQueueState();
+  }
+
   /**
    * 2026-05-15 新增：供 WorkspaceModalCoordinatorService 在仪表盘已打开时
    * 命令式切换 Tab（例如从仪表盘内部"去解决冲突"按钮）。
@@ -1163,6 +1274,21 @@ export class DashboardModalComponent implements OnInit {
       this.logger.warn('读取本机旧记录状态失败', error);
     }
     return reviewState;
+  }
+
+  private watchRetryQueueStateChanges(): () => void {
+    const subscribe = (this.retryQueue as {
+      subscribeToPendingWriteStateChanges?: (listener: () => void) => (() => void) | void;
+    }).subscribeToPendingWriteStateChanges;
+    if (typeof subscribe !== 'function') return () => undefined;
+    try {
+      const unsubscribe = subscribe.call(this.retryQueue, () => {
+        this.retryQueueItems.set(this.readRetryQueueItems());
+      });
+      return typeof unsubscribe === 'function' ? unsubscribe : () => undefined;
+    } catch {
+      return () => undefined;
+    }
   }
 
   private readRetryQueueItems(): RetryQueueItem[] {
@@ -1523,12 +1649,16 @@ export class DashboardModalComponent implements OnInit {
         projectConnections(record.remoteProject),
       )
       : [];
-    const alignedProjectContent = remoteSnapshotFresh && !!record.remoteProject
-      && !(record.pendingTaskDeleteIds?.length)
-      && isConflictProjectContentAligned(
+    const hasPendingTaskDeletes = (record.pendingTaskDeleteIds?.length ?? 0) > 0;
+    const contentAnalysis = remoteSnapshotFresh && record.remoteProject
+      ? analyzeConflictContent(
         { ...record.localProject, tasks: localTasks },
         { ...record.remoteProject, tasks: remoteTasks },
-      );
+      )
+      : undefined;
+    const alignedProjectContent = remoteSnapshotFresh
+      && !!contentAnalysis?.aligned
+      && !hasPendingTaskDeletes;
 
     // Historical operation evidence is auditable context, not a current remote baseline.
     const autoReport = remoteSnapshotFresh && (resolutionLocalTasks.length > 0 || resolutionRemoteTasks.length > 0)
@@ -1573,8 +1703,9 @@ export class DashboardModalComponent implements OnInit {
       hasStoredDecision: !!record.localHandoff,
       autoReport,
       remoteSnapshotFresh,
+      contentAnalysis,
       alignedProjectContent,
-      hasPendingTaskDeletes: (record.pendingTaskDeleteIds?.length ?? 0) > 0,
+      hasPendingTaskDeletes,
       sourceFingerprint: captureConflictFingerprint(record, null, this.authService.currentUserId()),
       resolutionFingerprint,
       selectiveMode: true,
@@ -1970,6 +2101,13 @@ export class DashboardModalComponent implements OnInit {
 
   private async applyConflictPlan(conflict: ConflictItem, mode: 'auto' | 'selective'): Promise<void> {
     if (this.activeResolutions.has(conflict.projectId)) return;
+    if ((conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
+      this.toastService.warning(
+        '无法应用冲突方案',
+        '冲突实体 ID 无效或重复；请保留本地或云端版本，或重新同步后核对。',
+      );
+      return;
+    }
     const hasTaskSelections = (conflict.taskResolutions?.size ?? 0) > 0;
     if (!conflict.autoReport && !(conflict.connectionConflictGroups?.length) && !(mode === 'selective' && hasTaskSelections)) return;
     if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
@@ -2066,6 +2204,14 @@ export class DashboardModalComponent implements OnInit {
   }
 
   async resolveKeepBoth(projectId: string): Promise<void> {
+    const conflict = this.conflictItems().find(item => item.projectId === projectId);
+    if ((conflict?.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
+      this.toastService.warning(
+        '无法安全合并',
+        '冲突实体 ID 无效或重复；请保留本地或云端版本，或重新同步后核对。',
+      );
+      return;
+    }
     return this.runConflictAction(projectId, 'merge');
   }
 
@@ -2282,7 +2428,8 @@ export class DashboardModalComponent implements OnInit {
   }
 
   canApplySuggestedResolution(conflict: ConflictItem): boolean {
-    if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
+    if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh
+      || (conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
       return false;
     }
 
@@ -2291,6 +2438,7 @@ export class DashboardModalComponent implements OnInit {
     const hasConnectionChoices = (conflict.connectionConflictGroups?.length ?? 0) > 0;
     return (hasTaskChoices || hasConnectionChoices)
       && this.getPendingManualSelections(conflict) === 0
+      && this.getPendingUncoveredTaskIds(conflict).length === 0
       && this.getPendingConnectionSelections(conflict) === 0;
   }
 
@@ -2306,11 +2454,12 @@ export class DashboardModalComponent implements OnInit {
     }
 
     const manualPending = this.getPendingManualSelections(conflict);
+    const uncoveredPending = this.getPendingUncoveredTaskIds(conflict).length;
     const connectionPending = this.getPendingConnectionSelections(conflict);
     const userSelectionCount = (conflict.taskResolutions?.size ?? 0)
       + (conflict.connectionResolutions?.size ?? 0);
-    if (manualPending > 0 || connectionPending > 0) {
-      return `仍有 ${manualPending + connectionPending} 项高风险冲突需要您确认。`;
+    if (manualPending > 0 || uncoveredPending > 0 || connectionPending > 0) {
+      return `仍有 ${manualPending + uncoveredPending + connectionPending} 项冲突需要您确认。`;
     }
 
     if (userSelectionCount > 0) {
@@ -2330,6 +2479,16 @@ export class DashboardModalComponent implements OnInit {
 
     const selections = conflict.taskResolutions ?? new Map<string, 'local' | 'remote'>();
     return report.recommendations.filter(rec => rec.confidence === 'manual' && !selections.has(rec.taskId)).length;
+  }
+
+  private getPendingUncoveredTaskIds(conflict: ConflictItem): string[] {
+    const tombstoneIds = new Set(conflict.remoteTombstoneTaskIds);
+    const recommendedIds = new Set(
+      (conflict.autoReport?.recommendations ?? []).map(recommendation => recommendation.taskId),
+    );
+    const selections = conflict.taskResolutions ?? new Map<string, 'local' | 'remote'>();
+    return getSelectableConflictTaskIds(conflict.localTasks, conflict.remoteTasks)
+      .filter(id => !tombstoneIds.has(id) && !recommendedIds.has(id) && !selections.has(id));
   }
 
   private getPendingConnectionSelections(conflict: ConflictItem): number {
@@ -2353,7 +2512,51 @@ export class DashboardModalComponent implements OnInit {
     return selected > 0 ? `已选 ${selected} 项${pending > 0 ? ` · 待确认 ${pending} 项` : ''}` : '尚未选择';
   }
 
-  canConfirmAlignedResolution(conflict: ConflictItem): boolean {
+  alignmentBlockers(conflict: ConflictItem): string[] {
+    const blockers: string[] = [];
+    if (!conflict.remoteSnapshotFresh) {
+      blockers.push('云端快照已过期，需重新读取云端');
+    }
+    if (conflict.hasPendingTaskDeletes) {
+      blockers.push('仍有待删除任务意图，不能按一致归档');
+    }
+    const pendingActions = this.pendingProjectActionItems(conflict);
+    if (pendingActions.length > 0) {
+      blockers.push(
+        `仍有 ${pendingActions.length} 个待同步操作：`
+        + pendingActions.map(item => `${item.label} ${item.detail}`).join('；'),
+      );
+    }
+    const pendingRetries = this.pendingProjectRetryItems(conflict);
+    if (pendingRetries.length > 0) {
+      blockers.push(
+        '重试队列仍有本项目的待处理记录：'
+        + pendingRetries.map(item => `${item.label} ${item.detail}`).join('；'),
+      );
+    }
+    const analysis = conflict.contentAnalysis;
+    if (analysis) {
+      blockers.push(...analysis.blockingIssues);
+      if (analysis.projectDiffs.length > 0) {
+        blockers.push(`项目信息仍有 ${analysis.projectDiffs.length} 项差异`);
+      }
+      if (analysis.taskDiffs.length > 0) {
+        blockers.push(`任务内容仍有 ${analysis.taskDiffs.length} 项差异`);
+      }
+      if (analysis.connectionDiffs.length > 0) {
+        blockers.push(`连接内容仍有 ${analysis.connectionDiffs.length} 项差异`);
+      }
+    }
+    if (conflict.remoteTombstoneTaskIds.length > 0) {
+      blockers.push('云端已删除的任务尚待确认');
+    }
+    return blockers;
+  }
+
+  private canConfirmAlignedResolutionWithBlockers(
+    conflict: ConflictItem,
+    blockers: readonly string[],
+  ): boolean {
     return conflict.alignedProjectContent
       && conflict.remoteSnapshotFresh
       && !conflict.hasPendingTaskDeletes
@@ -2363,7 +2566,33 @@ export class DashboardModalComponent implements OnInit {
       && !conflict.mergeFailure
       && conflict.remoteTombstoneTaskIds.length === 0
       && this.taskChoiceCount(conflict) === 0
-      && (conflict.connectionConflictGroups?.length ?? 0) === 0;
+      && (conflict.connectionConflictGroups?.length ?? 0) === 0
+      && blockers.length === 0;
+  }
+
+  canConfirmAlignedResolution(conflict: ConflictItem): boolean {
+    return this.canConfirmAlignedResolutionWithBlockers(conflict, this.alignmentBlockers(conflict));
+  }
+
+  canShowSelectiveFooter(conflict: ConflictItem): boolean {
+    return conflict.remoteSnapshotFresh
+      && !conflict.hasStoredDecision
+      && !conflict.isOrphan
+      && !conflict.mergeFailure
+      && conflict.remoteTombstoneTaskIds.length === 0
+      && (this.taskChoiceCount(conflict) > 0 || (conflict.connectionConflictGroups?.length ?? 0) > 0);
+  }
+
+  canShowWholeProjectFooter(conflict: ConflictItem): boolean {
+    const blockers = this.alignmentBlockers(conflict);
+    return conflict.remoteSnapshotFresh
+      && !conflict.hasStoredDecision
+      && !conflict.isOrphan
+      && !conflict.mergeFailure
+      && conflict.remoteTombstoneTaskIds.length === 0
+      && !this.canShowSelectiveFooter(conflict)
+      && !this.canConfirmAlignedResolutionWithBlockers(conflict, blockers)
+      && blockers.length > 0;
   }
 
   canApplySelectiveResolution(conflict: ConflictItem): boolean {
@@ -2372,6 +2601,7 @@ export class DashboardModalComponent implements OnInit {
       && !conflict.hasStoredDecision
       && !conflict.isResolving
       && conflict.remoteSnapshotFresh
+      && (conflict.contentAnalysis?.blockingIssues.length ?? 0) === 0
       && this.getPendingConflictSelections(conflict) === 0
       && ((conflict.taskResolutions?.size ?? 0) + (conflict.connectionResolutions?.size ?? 0) > 0);
   }

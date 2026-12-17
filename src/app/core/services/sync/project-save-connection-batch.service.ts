@@ -623,6 +623,8 @@ export class ProjectSaveConnectionBatchService {
       localVersion: context.projectSnapshot.version ?? 0,
       reason: 'version_mismatch',
       acknowledged: false,
+      pendingTaskDeleteIds: context.pendingTaskIdsToDelete,
+      pendingTaskDeleteBaseUpdatedAtMap: context.taskDeleteBaseUpdatedAtMap,
       operationConflicts: [{
         actionType: connection.deletedAt ? 'connection:delete' : 'connection:update',
         entityType: 'connection',

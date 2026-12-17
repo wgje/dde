@@ -422,6 +422,156 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
+  it.each([
+    ['conflicts-metadata-only', '项目名称', '项目元数据差异（云端）'],
+    ['conflicts-connection-only', '关系标题', '云端关系标题'],
+  ] as const)(
+    'shows project and connection-only differences through the executable whole-project footer in %s',
+    async (state, fieldLabel, remoteValue) => {
+      const network = vi.spyOn(globalThis, 'fetch');
+      const storage = vi.spyOn(Storage.prototype, 'setItem');
+      const resolve = vi.spyOn(DemoDashboardMemoryService.prototype, 'resolveConflict');
+      const fixture = await render(state);
+      try {
+        const element = fixture.nativeElement as HTMLElement;
+        const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+        const conflict = dashboard.conflictItems()[0];
+        expect(conflict.contentAnalysis?.taskDiffs).toEqual([]);
+        expect(conflict.contentAnalysis?.blockingIssues).toEqual([]);
+        expect(dashboard.conflictChoiceCount(conflict)).toBe(0);
+        expect(dashboard.canShowSelectiveFooter(conflict)).toBe(false);
+        expect(dashboard.canShowWholeProjectFooter(conflict)).toBe(true);
+        expect(element.querySelector('[data-testid="conflict-current-content-differences"]')).toBeTruthy();
+        expect(element.textContent).toContain(fieldLabel);
+        expect(element.textContent).toContain(remoteValue);
+        expect(element.querySelector('[data-testid="conflict-selection-summary"]')).toBeNull();
+        expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeTruthy();
+        expect(element.querySelector('[data-testid="conflict-footer-local"]')).toBeTruthy();
+        expect(element.querySelector('[data-testid="conflict-footer-remote"]')).toBeTruthy();
+        expect(element.querySelector('[data-testid="conflict-footer-merge"]')).toBeTruthy();
+        expect(element.querySelector('[data-testid="conflict-field-evidence-historical"]')).toBeTruthy();
+        if (state === 'conflicts-metadata-only') {
+          (element.querySelector('[data-testid="conflict-footer-local"]') as HTMLButtonElement).click();
+          await vi.waitFor(() => expect(resolve).toHaveBeenCalledOnce());
+          fixture.detectChanges();
+          expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+        } else {
+          expect(resolve).not.toHaveBeenCalled();
+        }
+        expect(network).not.toHaveBeenCalled();
+        expect(storage).not.toHaveBeenCalled();
+      } finally {
+        fixture.destroy();
+        resolve.mockRestore();
+        network.mockRestore();
+        storage.mockRestore();
+      }
+    },
+  );
+
+  it('shows exact queue blockers and completes the in-memory queue before aligned confirmation', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('conflicts-queue-blocked');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      const conflict = dashboard.conflictItems()[0];
+      expect(conflict.alignedProjectContent).toBe(true);
+      expect(dashboard.pendingProjectActionCount(conflict)).toBe(1);
+      expect(dashboard.hasPendingProjectRetry(conflict)).toBe(true);
+      expect(dashboard.canConfirmAlignedResolution(conflict)).toBe(false);
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeNull();
+      const blockers = element.querySelector('[data-testid="conflict-alignment-blockers"]')?.textContent ?? '';
+      const action = dashboard.pendingProjectActionItems(conflict)[0];
+      const retry = dashboard.pendingProjectRetryItems(conflict)[0];
+      expect(blockers).toContain(action.id);
+      expect(blockers).toContain(conflict.projectId);
+      expect(blockers).toContain('项目快照等待同步确认');
+      expect(blockers).toContain(retry.id);
+      expect(blockers).toContain('项目写入结果未知');
+      const sync = element.querySelector('[data-testid="conflict-footer-sync"]') as HTMLButtonElement;
+      expect(sync).toBeTruthy();
+      expect(sync.disabled).toBe(false);
+
+      sync.click();
+      await vi.waitFor(() => {
+        fixture.detectChanges();
+        expect(fixture.nativeElement.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+      });
+      expect(fixture.componentInstance.memory.queueSize()).toBe(0);
+      expect(fixture.componentInstance.memory.getItems()).toEqual([]);
+      expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      storage.mockRestore();
+    }
+  });
+
+  it('refreshes queue blockers through the retry queue subscription without reopening the dialog', async () => {
+    const subscribe = vi.spyOn(DemoDashboardMemoryService.prototype, 'subscribeToPendingWriteStateChanges');
+    const fixture = await render('conflicts-queue-blocked');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(subscribe).toHaveBeenCalledOnce();
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeNull();
+
+      await fixture.componentInstance.memory.processQueue();
+      fixture.detectChanges();
+
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+    } finally {
+      fixture.destroy();
+      subscribe.mockRestore();
+    }
+  });
+
+  it.each([
+    ['conflicts-metadata-only-result', '项目信息差异仍待选择'],
+    ['conflicts-connection-only-result', '连接内容差异仍待选择'],
+    ['conflicts-queue-blocked-result', '内存队列已清空'],
+  ] as const)(
+    'opens %s without executing a resolution or queue action',
+    async (state, resultText) => {
+      const network = vi.spyOn(globalThis, 'fetch');
+      const storage = vi.spyOn(Storage.prototype, 'setItem');
+      const resolve = vi.spyOn(DemoDashboardMemoryService.prototype, 'resolveConflict');
+      const confirm = vi.spyOn(DemoDashboardMemoryService.prototype, 'confirmAlignedConflict');
+      const plan = vi.spyOn(DemoDashboardMemoryService.prototype, 'resolveConflictWithPlan');
+      const processQueue = vi.spyOn(DemoDashboardMemoryService.prototype, 'processQueue');
+      const fixture = await render(state);
+      try {
+        const element = fixture.nativeElement as HTMLElement;
+        expect(fixture.componentInstance.memory.message()).toContain(resultText);
+        expect(fixture.componentInstance.memory.conflictCount()).toBe(1);
+        if (state === 'conflicts-queue-blocked-result') {
+          expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+        } else {
+          expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeTruthy();
+        }
+        expect(resolve).not.toHaveBeenCalled();
+        expect(confirm).not.toHaveBeenCalled();
+        expect(plan).not.toHaveBeenCalled();
+        expect(processQueue).not.toHaveBeenCalled();
+        expect(network).not.toHaveBeenCalled();
+        expect(storage).not.toHaveBeenCalled();
+      } finally {
+        fixture.destroy();
+        resolve.mockRestore();
+        confirm.mockRestore();
+        plan.mockRestore();
+        processQueue.mockRestore();
+        network.mockRestore();
+        storage.mockRestore();
+      }
+    },
+  );
+
   it('keeps two task choices and one application footer within the project surface', async () => {
     const fixture = await render('conflicts-design');
     const element = fixture.nativeElement as HTMLElement;
@@ -572,7 +722,8 @@ describe('DemoDashboardPreviewComponent', () => {
     const fieldEvidence = fixture.nativeElement.querySelector('[data-testid=conflict-field-evidence]') as HTMLDetailsElement;
     expect(fieldEvidence).toBeTruthy();
     expect(fieldEvidence.open).toBe(false);
-    expect(fixture.nativeElement.textContent).toContain('字段来源');
+    expect(fixture.nativeElement.textContent).toContain('捕获时字段证据');
+    expect(fixture.nativeElement.textContent).toContain('历史捕获');
     expect(fixture.nativeElement.textContent).toContain('待确认的本地编辑');
     expect(fixture.nativeElement.textContent).toContain('云端保存的更新内容');
     expect(fixture.nativeElement.textContent).toContain('共同基线不可用');

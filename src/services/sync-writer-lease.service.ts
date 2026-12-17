@@ -155,6 +155,27 @@ export class SyncWriterLeaseService {
     }
   }
 
+  /**
+   * Explicitly lend the exact lock already held by this instance to a nested
+   * local mutation (for example RetryQueue -> ActionQueue handoff). The borrowed
+   * view shares the live abort signal, but release is a no-op so only the outer
+   * owner can release the cross-tab lease.
+   */
+  borrowHeldLease(options: LeaseRequestOptions): LeaseHandle | null {
+    if (options.signal?.aborted) return null;
+    const held = this.holding();
+    if (!held || held.signal?.aborted || held.mode === 'memory-only') return null;
+    const lockName = this.buildLockName(options.userId, options.projectId);
+    if (held.lockName !== lockName) return null;
+    return {
+      tabId: held.tabId,
+      lockName: held.lockName,
+      mode: held.mode,
+      signal: held.signal,
+      release: async () => { /* borrowed view: the outer holder releases */ },
+    };
+  }
+
   // ---------------- Web Locks 路径 ----------------
 
   private acquireViaWebLocks(lockName: string, options: LeaseRequestOptions): Promise<LeaseHandle> {

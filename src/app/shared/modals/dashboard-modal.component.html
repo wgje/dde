@@ -283,6 +283,67 @@
                   </details>
                 }
 
+                @if (conflict.remoteSnapshotFresh && conflict.contentAnalysis
+                  && (conflict.contentAnalysis.projectDiffs.length > 0 || conflict.contentAnalysis.connectionDiffs.length > 0)) {
+                  <section class="conflict-task-section" data-testid="conflict-current-content-differences">
+                    <h3 class="conflict-tasks-title">当前内容差异</h3>
+                    @if (conflict.contentAnalysis.projectDiffs.length > 0) {
+                      <div class="conflict-field-evidence-list">
+                        @for (diff of conflict.contentAnalysis.projectDiffs; track diff.field) {
+                          <div class="conflict-field-evidence-row" data-testid="conflict-project-content-diff">
+                            <div class="conflict-field-head">
+                              <span class="conflict-field-label">{{ diff.label }}</span>
+                            </div>
+                            <div class="conflict-evidence-pair">
+                              <div class="conflict-evidence-value">
+                                <span class="conflict-side-label">本地</span>
+                                <div>{{ diff.localDisplay || '空' }}</div>
+                              </div>
+                              <div class="conflict-evidence-value">
+                                <span class="conflict-side-label">云端</span>
+                                <div>{{ diff.remoteDisplay || '空' }}</div>
+                              </div>
+                            </div>
+                          </div>
+                        }
+                      </div>
+                    }
+                    @if (conflict.contentAnalysis.connectionDiffs.length > 0) {
+                      <div class="conflict-field-evidence-list">
+                        @for (connectionDiff of conflict.contentAnalysis.connectionDiffs; track connectionDiff.connectionId) {
+                          <div class="conflict-field-evidence-row" data-testid="conflict-connection-content-diff">
+                            <div class="conflict-field-head">
+                              <span class="conflict-field-label">{{ connectionDiff.label }}</span>
+                              <span class="conflict-tag">{{ connectionDiff.status === 'modified' ? '有修改' : connectionDiff.status === 'local-only' ? '仅本地' : '仅云端' }}</span>
+                            </div>
+                            @for (diff of connectionDiff.fields; track diff.field) {
+                              <div class="conflict-evidence-pair">
+                                <div class="conflict-evidence-value">
+                                  <span class="conflict-side-label">本地</span>
+                                  <div>{{ diff.localDisplay || '空' }}</div>
+                                </div>
+                                <div class="conflict-evidence-value">
+                                  <span class="conflict-side-label">云端</span>
+                                  <div>{{ diff.remoteDisplay || '空' }}</div>
+                                </div>
+                              </div>
+                            }
+                          </div>
+                        }
+                      </div>
+                    }
+                  </section>
+                }
+
+                @if (conflict.contentAnalysis && conflict.contentAnalysis.blockingIssues.length > 0) {
+                  <div class="conflict-notice conflict-notice--warning" data-testid="conflict-content-blocking-issues">
+                    <div class="conflict-notice-title">冲突身份需要先核对</div>
+                    @for (issue of conflict.contentAnalysis.blockingIssues; track issue) {
+                      <p class="conflict-notice-copy">{{ issue }}</p>
+                    }
+                  </div>
+                }
+
                 @if (conflict.remoteTombstoneTaskIds.length === 0) {
                   <!-- 字段级差异对比（含系统推荐） -->
                   <div class="conflict-task-section">
@@ -328,8 +389,8 @@
                         {{ conflict.isResolving && conflict.activeResolution === 'remote' ? '正在云端覆盖本地' : '云端覆盖本地' }}
                       </button>
                       <button data-testid="conflict-project-merge" (click)="resolveKeepBoth(conflict.projectId)"
-                        [disabled]="conflict.isResolving || (conflict.connectionConflictGroups?.length ?? 0) > 0"
-                        [title]="(conflict.connectionConflictGroups?.length ?? 0) > 0 ? '存在连接身份冲突，请先逐项选择连接保留侧' : '合并并保留两边修改'"
+                        [disabled]="conflict.isResolving || (conflict.connectionConflictGroups?.length ?? 0) > 0 || (conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0"
+                        [title]="(conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0 ? '存在无效或重复 ID，请选择本地或云端版本' : (conflict.connectionConflictGroups?.length ?? 0) > 0 ? '存在连接身份冲突，请先逐项选择连接保留侧' : '合并并保留两边修改'"
                         class="conflict-button conflict-button--secondary conflict-project-action">
                         @if (conflict.isResolving && conflict.activeResolution === 'merge') {
                           <svg class="conflict-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
@@ -396,10 +457,11 @@
                     </details>
                   }
                   @if (conflict.fieldConflicts.length > 0) {
+                    <section data-testid="conflict-field-evidence-historical">
                     <details data-testid="conflict-field-evidence" class="conflict-evidence-group">
                       <summary class="conflict-evidence-summary">
-                        <span>字段来源</span>
-                        <span class="conflict-meta">{{ conflict.fieldConflicts.length }} 项不同</span>
+                        <span>捕获时字段证据</span>
+                        <span class="conflict-meta">历史捕获 · {{ conflict.fieldConflicts.length }} 项不同</span>
                       </summary>
                       <div class="conflict-field-evidence-list">
                         @for (evidence of conflict.fieldConflicts; track evidence.entityType + ':' + evidence.entityId + ':' + evidence.field) {
@@ -430,6 +492,7 @@
                         }
                       </div>
                     </details>
+                    </section>
                   }
                   <button type="button" (click)="exportConflictEvidence(conflict.projectId)" class="conflict-button conflict-button--secondary conflict-export-button">导出冲突原件</button>
                 </details>
@@ -771,10 +834,45 @@
           <div class="conflict-selection-summary" aria-live="polite">本地与云端内容一致</div>
           <button type="button" data-testid="conflict-confirm-aligned" (click)="confirmAlignedResolution(conflict)" [disabled]="conflict.isResolving" class="conflict-apply">{{ conflict.isResolving ? '正在确认一致…' : '确认一致并归档' }}</button>
         </footer>
-      } @else if (!conflict.hasStoredDecision && !conflict.isOrphan && !conflict.mergeFailure && conflict.remoteTombstoneTaskIds.length === 0) {
+      } @else if (canShowSelectiveFooter(conflict)) {
         <footer class="conflict-fixed-footer" data-testid="conflict-selection-summary">
           <div class="conflict-selection-summary" aria-live="polite">已选择 <strong>{{ selectedConflictChoiceCount(conflict) }} / {{ conflictChoiceCount(conflict) }}</strong></div>
           <button type="button" data-testid="conflict-apply-selective" (click)="applySelectiveResolution(conflict)" [disabled]="!canApplySelectiveResolution(conflict)" class="conflict-apply">{{ conflict.isResolving ? '正在提交…' : '应用选择' }}</button>
+        </footer>
+      } @else if (canShowWholeProjectFooter(conflict)) {
+        @let blockers = alignmentBlockers(conflict);
+        <footer class="conflict-fixed-footer" data-testid="conflict-whole-project-summary">
+          <div class="conflict-selection-summary" aria-live="polite">整项目差异需要选择保留版本</div>
+          @if (blockers.length > 0) {
+            <div data-testid="conflict-alignment-blockers">
+              @for (blocker of blockers; track blocker) {
+                <p class="conflict-meta-copy">{{ blocker }}</p>
+              }
+            </div>
+          }
+          @if (pendingProjectActionCount(conflict) > 0 || hasPendingProjectRetry(conflict)) {
+            <button type="button" data-testid="conflict-footer-sync" (click)="retryAll()"
+              [disabled]="isProcessing() || isRetrying() || checkingLocalStorage()"
+              class="conflict-button conflict-button--primary conflict-project-action">
+              {{ manualSyncStage() ?? (isProcessing() || isRetrying() ? '正在恢复待同步队列…' : '完成待同步队列') }}
+            </button>
+          }
+          <div class="conflict-action-grid conflict-alt-actions">
+            <button type="button" data-testid="conflict-footer-local" (click)="resolveUseLocal(conflict.projectId)" [disabled]="conflict.isResolving"
+              class="conflict-button conflict-button--secondary conflict-project-action">
+              {{ conflict.isResolving && conflict.activeResolution === 'local' ? '正在本地覆盖云端' : '本地覆盖云端' }}
+            </button>
+            <button type="button" data-testid="conflict-footer-remote" (click)="resolveUseRemote(conflict.projectId)" [disabled]="conflict.isResolving"
+              class="conflict-button conflict-button--secondary conflict-project-action">
+              {{ conflict.isResolving && conflict.activeResolution === 'remote' ? '正在云端覆盖本地' : '云端覆盖本地' }}
+            </button>
+            <button type="button" data-testid="conflict-footer-merge" (click)="resolveKeepBoth(conflict.projectId)"
+              [disabled]="conflict.isResolving || (conflict.connectionConflictGroups?.length ?? 0) > 0 || (conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0"
+              [title]="(conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0 ? '存在无效或重复 ID，请选择本地或云端版本' : '合并并保留两边修改'"
+              class="conflict-button conflict-button--secondary conflict-project-action">
+              {{ conflict.isResolving && conflict.activeResolution === 'merge' ? '正在合并两边修改' : '合并保留两边' }}
+            </button>
+          </div>
         </footer>
       }
     }

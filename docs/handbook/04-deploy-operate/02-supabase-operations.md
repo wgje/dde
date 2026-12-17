@@ -650,3 +650,7 @@ RLS/FORCE与表权限。不要为了消除顾问提示给表新增访问权，�
 不要对新项目重新执行归档文件，也不要把目录中不存在索引当成数据或 ACL 等价证明。
 迁移门禁从 98 条未匹配来源降到 90 条，仍未通过，继续保持 `PRODUCTION_GATE_HOLD`。
 批次回执见 `docs/audits/2026-12-13-retired-index-archive-readback.json`。
+
+### 任务 metadata 空值比较
+
+`20261217040000_task_metadata_null_equivalence.sql` 只修正停车和注意力 metadata 的 SQL NULL/JSONB null 比较。执行前要求 helper 正文哈希、postgres owner、私有权限和 search_path 全部匹配；任何漂移都会停止事务。该迁移不改业务行、不改写旧回执或删除冲突。仅选择这一文件应用，不运行全量 db push。回滚文件位于 `supabase/rollbacks/20261217040000_task_metadata_null_equivalence.sql`，同样要求精确后像。部署后分别核对函数哈希/权限、迁移账本和真实账号冲突处理；空差异列表不代表同步完成。

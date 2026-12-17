@@ -99,6 +99,13 @@ export interface ConflictRecord {
   acknowledged?: boolean;
 }
 
+export type ConflictPendingTaskDeleteIntent = 'replace' | 'preserve';
+
+export interface MergeConflictRecordsOptions {
+  /** Operation-level evidence patches preserve unmentioned project delete intent; full captures replace it. */
+  pendingTaskDeleteIntent?: ConflictPendingTaskDeleteIntent;
+}
+
 export interface ProjectConflictLocalHandoffIdentity {
   ownerUserId: string;
   projectId: string;
@@ -171,37 +178,63 @@ export function toStoredConflictRecord(
   record: ConflictRecord,
   defaultOwnerUserId = LEGACY_UNKNOWN_OWNER_USER_ID,
 ): StoredConflictRecord {
+  const normalizedRecord = normalizeConflictRecordState(record);
   const ownerUserId = resolveConflictOwnerUserId(record, defaultOwnerUserId);
   return {
-    ...record,
+    ...normalizedRecord,
     ownerUserId,
     scopedId: getScopedConflictId(record.projectId, ownerUserId),
   };
 }
 
+function normalizeConflictRecordState(record: ConflictRecord): ConflictRecord {
+  if (record.localHandoff
+    && record.localHandoff.state !== 'complete'
+    && record.acknowledged !== false) {
+    return { ...record, acknowledged: false };
+  }
+  return record;
+}
+
 export function mergeConflictRecords(
   existingRecord: ConflictRecord | null | undefined,
   incomingRecord: ConflictRecord,
+  options: MergeConflictRecordsOptions = {},
 ): ConflictRecord {
-  if (!existingRecord) {
-    return incomingRecord;
+  const normalizedExisting = existingRecord
+    ? normalizeConflictRecordState(existingRecord)
+    : null;
+  const normalizedIncoming = normalizeConflictRecordState(incomingRecord);
+  if (!normalizedExisting) {
+    return normalizedIncoming;
   }
 
-  if (isRetiredHandoffSave(incomingRecord, existingRecord)) {
-    return mergeRetiredHandoffSave(incomingRecord, existingRecord);
+  if (isRetiredHandoffSave(normalizedIncoming, normalizedExisting)) {
+    return mergeRetiredHandoffSave(normalizedIncoming, normalizedExisting);
   }
-  if (isRetiredHandoffSave(existingRecord, incomingRecord)) {
-    return mergeRetiredHandoffSave(existingRecord, incomingRecord);
+  if (isRetiredHandoffSave(normalizedExisting, normalizedIncoming)) {
+    return mergeRetiredHandoffSave(normalizedExisting, normalizedIncoming);
+  }
+  if (isRetiredPreimageSave(normalizedExisting, normalizedIncoming)) {
+    return mergeRetiredPreimageSave(normalizedExisting, normalizedIncoming);
+  }
+  if (isRetiredPreimageSave(normalizedIncoming, normalizedExisting)) {
+    return mergeRetiredPreimageSave(normalizedIncoming, normalizedExisting);
   }
 
   const localHandoff = selectConflictLocalHandoff(
-    existingRecord.localHandoff,
-    incomingRecord.localHandoff,
+    normalizedExisting.localHandoff,
+    normalizedIncoming.localHandoff,
   );
-  if (existingRecord.localHandoff) {
-    return mergePendingHandoffSave(existingRecord, incomingRecord, localHandoff);
+  if (normalizedExisting.localHandoff) {
+    return mergePendingHandoffSave(normalizedExisting, normalizedIncoming, localHandoff);
   }
-  return mergeUnboundConflictSave(existingRecord, incomingRecord, localHandoff);
+  return mergeUnboundConflictSave(
+    normalizedExisting,
+    normalizedIncoming,
+    localHandoff,
+    options.pendingTaskDeleteIntent ?? 'replace',
+  );
 }
 
 /**
@@ -234,6 +267,45 @@ function mergeRetiredHandoffSave(
 }
 
 /**
+ * A pre-handoff localStorage mirror has no handoff receipt, so it cannot win
+ * over an acknowledged durable record for the exact same conflict basis. A
+ * genuinely newer conflict has a different fingerprint and still reopens.
+ */
+function isRetiredPreimageSave(
+  durableRecord: ConflictRecord,
+  candidate: ConflictRecord,
+): boolean {
+  if (candidate.localHandoff) return false;
+  const candidateFingerprint = createProjectConflictRecordFingerprint(candidate);
+  if (durableRecord.retiredLocalHandoffs?.some(receipt =>
+    receipt.conflictFingerprint === candidateFingerprint)) return true;
+  return durableRecord.acknowledged === true
+    && createProjectConflictRecordFingerprint(durableRecord) === candidateFingerprint;
+}
+
+function mergeRetiredPreimageSave(
+  retiredRecord: ConflictRecord,
+  stalePreimage: ConflictRecord,
+): ConflictRecord {
+  const staleSnapshot = toDeferredConflictSnapshot(retiredRecord, stalePreimage);
+  return {
+    ...retiredRecord,
+    historicalConflictSnapshots: mergeDeferredConflictSnapshots(
+      retiredRecord.historicalConflictSnapshots,
+      stalePreimage.historicalConflictSnapshots,
+      staleSnapshot,
+      stalePreimage.deferredConflictSnapshots,
+    ),
+    historicalOperationConflicts: mergeDeferredOperationConflicts(
+      retiredRecord.historicalOperationConflicts,
+      stalePreimage.historicalOperationConflicts,
+      stalePreimage.operationConflicts,
+      stalePreimage.deferredOperationConflicts,
+    ),
+  };
+}
+
+/**
  * handoff 已绑定一次决策的身份：晚到的快照/证据不得改写指纹字段，
  * 否则 restore 会永久停在 identity-mismatch。新证据转入 deferred 保留。
  */
@@ -245,6 +317,7 @@ function mergePendingHandoffSave(
   return {
     ...existingRecord,
     ...incomingRecord,
+    acknowledged: false,
     ownerUserId: existingRecord.ownerUserId,
     retiredLocalHandoffs: existingRecord.retiredLocalHandoffs ?? incomingRecord.retiredLocalHandoffs,
     localProject: existingRecord.localProject,
@@ -277,17 +350,23 @@ function mergeUnboundConflictSave(
   existingRecord: ConflictRecord,
   incomingRecord: ConflictRecord,
   localHandoff: ProjectConflictLocalHandoff | undefined,
+  pendingTaskDeleteIntent: ConflictPendingTaskDeleteIntent,
 ): ConflictRecord {
   const operationConflicts = mergeOperationConflicts(
     existingRecord.operationConflicts,
     incomingRecord.operationConflicts,
   );
   const merged = mergeRemoteSnapshotForUnboundSave(existingRecord, incomingRecord);
+  const pendingTaskDeleteState = mergePendingTaskDeleteIntent(
+    existingRecord,
+    incomingRecord,
+    pendingTaskDeleteIntent,
+  );
 
   return {
     ...existingRecord,
     ...incomingRecord,
-    acknowledged: incomingRecord.acknowledged ?? false,
+    acknowledged: localHandoff ? false : (incomingRecord.acknowledged ?? false),
     retiredLocalHandoffs: existingRecord.retiredLocalHandoffs ?? incomingRecord.retiredLocalHandoffs,
     historicalConflictSnapshots: mergeDeferredConflictSnapshots(
       existingRecord.historicalConflictSnapshots, incomingRecord.historicalConflictSnapshots,
@@ -300,9 +379,7 @@ function mergeUnboundConflictSave(
       ? incomingRecord.conflictedFields
       : existingRecord.conflictedFields,
     fieldConflicts: incomingRecord.fieldConflicts ?? existingRecord.fieldConflicts,
-    pendingTaskDeleteIds: incomingRecord.pendingTaskDeleteIds ?? existingRecord.pendingTaskDeleteIds,
-    pendingTaskDeleteBaseUpdatedAtMap: incomingRecord.pendingTaskDeleteBaseUpdatedAtMap
-      ?? existingRecord.pendingTaskDeleteBaseUpdatedAtMap,
+    ...pendingTaskDeleteState,
     operationConflicts: operationConflicts.length > 0 ? operationConflicts : undefined,
     deferredOperationConflicts: mergeDeferredOperationConflicts(
       existingRecord.deferredOperationConflicts,
@@ -313,6 +390,39 @@ function mergeUnboundConflictSave(
       incomingRecord.deferredConflictSnapshots,
     ),
     localHandoff,
+  };
+}
+
+function mergePendingTaskDeleteIntent(
+  existingRecord: ConflictRecord,
+  incomingRecord: ConflictRecord,
+  intent: ConflictPendingTaskDeleteIntent,
+): Pick<ConflictRecord, 'pendingTaskDeleteIds' | 'pendingTaskDeleteBaseUpdatedAtMap'> {
+  const pendingTaskDeleteIds = intent === 'preserve'
+    ? incomingRecord.pendingTaskDeleteIds ?? existingRecord.pendingTaskDeleteIds
+    : incomingRecord.pendingTaskDeleteIds;
+  if (!pendingTaskDeleteIds?.length) {
+    return { pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap: undefined };
+  }
+  if (incomingRecord.pendingTaskDeleteBaseUpdatedAtMap !== undefined) {
+    return {
+      pendingTaskDeleteIds,
+      pendingTaskDeleteBaseUpdatedAtMap: incomingRecord.pendingTaskDeleteBaseUpdatedAtMap,
+    };
+  }
+  if (existingRecord.pendingTaskDeleteBaseUpdatedAtMap === undefined) {
+    return { pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap: undefined };
+  }
+  const retainedIds = new Set(pendingTaskDeleteIds);
+  const retainedBaselines = Object.fromEntries(
+    Object.entries(existingRecord.pendingTaskDeleteBaseUpdatedAtMap)
+      .filter(([taskId]) => retainedIds.has(taskId)),
+  );
+  return {
+    pendingTaskDeleteIds,
+    pendingTaskDeleteBaseUpdatedAtMap: Object.keys(retainedBaselines).length > 0
+      ? retainedBaselines
+      : undefined,
   };
 }
 
@@ -448,7 +558,10 @@ function attachOrRecoverHandoffRequirement(
       result: matches ? { status: 'committed' } : { status: 'contended' },
     };
   }
-  return { record: { ...current, localHandoff: requiredHandoff(input) }, result: { status: 'committed' } };
+  return {
+    record: { ...current, acknowledged: false, localHandoff: requiredHandoff(input) },
+    result: { status: 'committed' },
+  };
 }
 
 /**
@@ -468,7 +581,7 @@ function recoverDriftedHandoffRequirement(
     return { result: { status: 'identity-mismatch' } };
   }
   const frozen = toStoredConflictRecord({
-    ...input.conflictRecord, localHandoff: current.localHandoff,
+    ...input.conflictRecord, acknowledged: false, localHandoff: current.localHandoff,
     retiredLocalHandoffs: current.retiredLocalHandoffs,
   }, input.ownerUserId);
   return {
@@ -883,11 +996,11 @@ export function selectPreferredConflictRecord(
   fallbackRecord: ConflictRecord | null,
 ): ConflictRecord | null {
   if (!fallbackRecord) {
-    return indexedRecord;
+    return indexedRecord ? normalizeConflictRecordState(indexedRecord) : null;
   }
 
   if (!indexedRecord) {
-    return fallbackRecord;
+    return normalizeConflictRecordState(fallbackRecord);
   }
 
   const indexedProtected = indexedRecord.localHandoff

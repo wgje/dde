@@ -234,6 +234,19 @@ describe('BatchSyncService owner isolation', () => {
     expect((await service.saveProjectToCloud(project, 'user-a')).success).toBe(true);
   });
 
+  it('does not publish a rejected SDK initialization into a retired session', async () => {
+    let rejectClient!: (error: Error) => void;
+    mockSupabase.clientAsync.mockReturnValueOnce(new Promise((_, reject) => { rejectClient = reject; }));
+    const saving = service.saveProjectToCloud(createProject({ id: 'project-stale-sdk-rejection' }), 'user-a');
+    await Promise.resolve();
+    for (const reset of sessionResetCallbacks.values()) reset('owner-switch' as SessionRuntimeResetReason);
+    rejectClient(new Error('deferred SDK import unavailable'));
+    const result = await saving;
+    expect(result.success).toBe(false);
+    expect(mockSyncState.setSyncError).not.toHaveBeenCalled();
+    expect(mockSentry.captureMessage).not.toHaveBeenCalled();
+  });
+
   it('session owner 不匹配时不应调用 pushProject，而应回退到原 owner 重试队列', async () => {
     const project = createProject({ id: 'project-owner-mismatch' });
     mockChangeTracker.getProjectChanges.mockReturnValueOnce(createProjectChanges({

@@ -8,6 +8,7 @@ import type { BatchSyncCallbacks, ProjectSaveBatchContext, ProjectSaveState } fr
 import { ProjectSaveEntityStateService } from './project-save-entity-state.service';
 import { ProjectSaveTaskBatchService } from './project-save-task-batch.service';
 import { RetryQueueService } from './retry-queue.service';
+import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import type { StructuralFenceFootprint } from '../../../../services/project-save-structural-fence';
 
 const PROJECT_ID = 'project-1';
@@ -115,5 +116,56 @@ describe('ProjectSaveTaskBatchService structural fence', () => {
     expect(state.failedTaskIds).toEqual([TASK_B]);
     expect(state.structuralFenceBlocked).toBe(true);
     expect(resolveStructuralFence).toHaveBeenCalledTimes(2);
+  });
+
+  it('persists the batch full pending-delete intent with permanent task conflict evidence', async () => {
+    const saveConflict = vi.fn(async () => true);
+    const injector = Injector.create({
+      providers: [
+        { provide: ProjectSaveTaskBatchService, useClass: ProjectSaveTaskBatchService },
+        {
+          provide: LoggerService,
+          useValue: { category: vi.fn(() => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() })) },
+        },
+        { provide: RetryQueueService, useValue: { removeByEntityForOwner: vi.fn() } },
+        { provide: ProjectSaveEntityStateService, useValue: {
+          clearTaskChangeAfterSuccessfulPush: vi.fn(),
+          suppressTaskUntilFingerprintChanges: vi.fn(),
+          shouldClearDirtyMarkerAfterPermanentFailure: vi.fn(() => false),
+        } },
+        { provide: ConflictStorageService, useValue: { saveConflict } },
+      ],
+    });
+    const taskBatch = runInInjectionContext(injector, () => injector.get(ProjectSaveTaskBatchService)) as unknown as {
+      persistTaskTerminalConflict(context: ProjectSaveBatchContext, task: Task, error: unknown): Promise<boolean | undefined>;
+    };
+    const remoteTask = createTask(TASK_A);
+    const remoteError = Object.assign(new Error('remote newer'), {
+      name: 'VersionConflictError',
+      code: 'TASK_REMOTE_NEWER',
+      details: { remoteTask, remoteUpdatedAt: remoteTask.updatedAt },
+    });
+    const context = {
+      projectSnapshot: {
+        id: PROJECT_ID, name: 'Project 1', description: '', createdDate: '2026-12-12T00:00:00.000Z',
+        version: 4, tasks: [createTask(TASK_A)], connections: [],
+      },
+      userId: 'user-1',
+      pendingTaskIdsToDelete: ['pending-delete-task'],
+      taskDeleteBaseUpdatedAtMap: { 'pending-delete-task': '2026-12-12T00:00:00.000Z' },
+      project: { id: PROJECT_ID, tasks: [], connections: [] },
+    } as unknown as ProjectSaveBatchContext;
+
+    await expect(taskBatch.persistTaskTerminalConflict(
+      context,
+      createTask(TASK_A),
+      new PermanentFailureError('Version conflict', remoteError),
+    )).resolves.toBe(true);
+
+    expect(saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+      pendingTaskDeleteIds: ['pending-delete-task'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'pending-delete-task': '2026-12-12T00:00:00.000Z' },
+      operationConflicts: [expect.objectContaining({ code: 'TASK_REMOTE_NEWER' })],
+    }));
   });
 });

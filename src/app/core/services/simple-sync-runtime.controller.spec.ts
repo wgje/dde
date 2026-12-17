@@ -6,6 +6,14 @@ import {
   type SimpleSyncRuntimeControllerDeps,
 } from './simple-sync-runtime.controller';
 import { FEATURE_FLAGS } from '../../../config/feature-flags.config';
+import type { Project } from '../../../models';
+import type { RetryOperationHandler } from './sync';
+import { isRetryDeferredError } from '../../../utils/retry-deferred-error';
+
+function retryProject(id = 'project-retry'): Project {
+  return { id, name: 'Retry project', description: '', createdDate: '2026-12-17T00:00:00.000Z',
+    tasks: [], connections: [] } as Project;
+}
 
 describe('SimpleSyncRuntimeController', () => {
   let controller: SimpleSyncRuntimeController;
@@ -146,6 +154,113 @@ describe('SimpleSyncRuntimeController', () => {
       '网络断开后的 Realtime 传输挂起失败',
       expect.objectContaining({ reason: 'offline-event', error: suspendError }),
     );
+  });
+
+  describe('project retry handoff deferral', () => {
+    function projectHandler(): RetryOperationHandler {
+      controller.setupRetryQueueHandler();
+      return vi.mocked(deps.retryQueueService.setOperationHandler).mock.calls[0]?.[0] as RetryOperationHandler;
+    }
+
+    it.each([
+      ['ActionQueue unavailable', () => null],
+      ['ActionQueue owner storage loading', () => ({
+        getCurrentOwnerStorageLoadState: () => 'loading',
+        enqueueDurablyForOwner: vi.fn(),
+      })],
+      ['ActionQueue owner storage unknown', () => ({
+        getCurrentOwnerStorageLoadState: () => 'unknown',
+        enqueueDurablyForOwner: vi.fn(),
+      })],
+    ])('treats %s as controlled deferred without consuming retry budget', async (_label, getQueue) => {
+      const actionQueue = getQueue();
+      vi.mocked(deps.getActionQueue).mockReturnValue(actionQueue as never);
+      const project = retryProject();
+
+      await expect(projectHandler().pushProject(project, 'owner-a'))
+        .rejects.toSatisfy(isRetryDeferredError);
+
+      if (actionQueue && 'enqueueDurablyForOwner' in actionQueue) {
+        expect(actionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      }
+    });
+
+    it('defers a project retry with missing owner identity instead of treating it as a failed retry', async () => {
+      const enqueueDurablyForOwner = vi.fn();
+      vi.mocked(deps.getActionQueue).mockReturnValue({
+        getCurrentOwnerStorageLoadState: () => 'loaded',
+        enqueueDurablyForOwner,
+      } as never);
+
+      await expect(projectHandler().pushProject(retryProject(), undefined))
+        .rejects.toSatisfy(isRetryDeferredError);
+      expect(enqueueDurablyForOwner).not.toHaveBeenCalled();
+    });
+
+    it('defers when durable ActionQueue acceptance returns no action id', async () => {
+      const enqueueDurablyForOwner = vi.fn(async () => '');
+      vi.mocked(deps.getActionQueue).mockReturnValue({
+        getCurrentOwnerStorageLoadState: () => 'loaded',
+        enqueueDurablyForOwner,
+      } as never);
+      const project = retryProject('project-empty-action');
+
+      await expect(projectHandler().pushProject(project, 'owner-a', ['task-delete'], {
+        'task-delete': '2026-12-17T00:01:00.000Z',
+      }, 'operation-project-retry')).rejects.toSatisfy(isRetryDeferredError);
+      expect(enqueueDurablyForOwner).toHaveBeenCalledWith('owner-a', {
+        operationId: 'operation-project-retry',
+        type: 'update',
+        entityType: 'project',
+        entityId: project.id,
+        payload: {
+          project,
+          sourceUserId: 'owner-a',
+          taskIdsToDelete: ['task-delete'],
+          taskDeleteBaseUpdatedAtMap: { 'task-delete': '2026-12-17T00:01:00.000Z' },
+        },
+      }, { deferProcessing: true });
+    });
+
+    it('reloads a lazily-created ActionQueue before handing off a project retry', async () => {
+      let ownerStorageState: 'unknown' | 'loaded' = 'unknown';
+      const reloadFromStorageForCurrentOwner = vi.fn(async () => {
+        ownerStorageState = 'loaded';
+      });
+      const enqueueDurablyForOwner = vi.fn(async () => 'lazy-reloaded-action');
+      vi.mocked(deps.getActionQueue).mockReturnValue({
+        getCurrentOwnerStorageLoadState: () => ownerStorageState,
+        reloadFromStorageForCurrentOwner,
+        enqueueDurablyForOwner,
+      } as never);
+      const project = retryProject('project-lazy-action-queue');
+
+      await expect(projectHandler().pushProject(project, 'owner-a'))
+        .resolves.toBe(true);
+
+      expect(reloadFromStorageForCurrentOwner).toHaveBeenCalledOnce();
+      expect(enqueueDurablyForOwner).toHaveBeenCalledOnce();
+    });
+
+    it('returns true only after durable ActionQueue acceptance and defers automatic processing', async () => {
+      const enqueueDurablyForOwner = vi.fn(async () => 'durable-action-id');
+      vi.mocked(deps.getActionQueue).mockReturnValue({
+        getCurrentOwnerStorageLoadState: () => 'loaded',
+        enqueueDurablyForOwner,
+      } as never);
+      const project = retryProject('project-accepted');
+
+      await expect(projectHandler().pushProject(project, 'owner-a', [], undefined, 'operation-accepted'))
+        .resolves.toBe(true);
+
+      expect(enqueueDurablyForOwner).toHaveBeenCalledWith('owner-a', {
+        operationId: 'operation-accepted',
+        type: 'update',
+        entityType: 'project',
+        entityId: project.id,
+        payload: { project, sourceUserId: 'owner-a', taskIdsToDelete: [], taskDeleteBaseUpdatedAtMap: undefined },
+      }, { deferProcessing: true });
+    });
   });
 
   it('offline 事件应作废已排队或在途的连接恢复', async () => {

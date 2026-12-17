@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Connection, Project, Task } from '../../../models';
 import type { TaskWriteIntent } from '../../../services/sync-rpc-client.service';
 import { PermanentFailureError } from '../../../utils/permanent-failure-error';
+import { isRetryDeferredError } from '../../../utils/retry-deferred-error';
 import type { SimpleSyncService } from './simple-sync.service';
 import {
   createMockConnection,
@@ -660,9 +661,8 @@ export function registerSimpleSyncBatchRetrySpecs(context: SimpleSyncBatchRetryS
       };
       mockActionQueue.enqueueDurablyForOwner.mockResolvedValueOnce('');
 
-      const accepted = await retryHandlers.pushProject(project, 'owner-a', ['task-delete-1']);
-
-      expect(accepted).toBe(false);
+      await expect(retryHandlers.pushProject(project, 'owner-a', ['task-delete-1']))
+        .rejects.toSatisfy(isRetryDeferredError);
       expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledWith('owner-a', {
         type: 'update',
         entityType: 'project',
@@ -672,7 +672,7 @@ export function registerSimpleSyncBatchRetrySpecs(context: SimpleSyncBatchRetryS
           sourceUserId: 'owner-a',
           taskIdsToDelete: ['task-delete-1'],
         },
-      });
+      }, { deferProcessing: true });
       expect(mockLoggerCategory.warn).toHaveBeenCalledWith(
         '项目重试转交 ActionQueue 失败，保留在 RetryQueue 中等待后续回放',
         expect.objectContaining({

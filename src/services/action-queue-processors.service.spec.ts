@@ -682,7 +682,7 @@ describe('ActionQueueProcessorsService', () => {
           remoteEntity: expect.objectContaining({ title: 'Remote connection title' }),
         }),
       ],
-    }));
+    }), { pendingTaskDeleteIntent: 'preserve' });
     expect(mockProjectStateService.getProjectWithCurrentData).toHaveBeenCalledWith('project-1');
     expect(mockActionQueueService.markActionResolvedWithoutRemote).toHaveBeenCalledWith('action-connection-remote-newer');
     expect(mockActionQueueService.failRetry).not.toHaveBeenCalled();

@@ -100,6 +100,7 @@ function createRetryQueueItem(overrides: Partial<TestRetryQueueItem> = {}): Test
     data: overrides.data ?? { id: `task-${id}`, content: 'must survive export' },
     projectId: overrides.projectId ?? 'project-1',
     retryCount: overrides.retryCount ?? 0,
+    ...(overrides.lastFailure ? { lastFailure: overrides.lastFailure } : {}),
     createdAt: overrides.createdAt ?? 1,
   };
 }
@@ -923,6 +924,157 @@ describe('DisasterBackupLocalStateReader', () => {
           data: expect.objectContaining({ content: 'content remains authoritative' }),
         }),
       ]);
+    });
+
+    it.each([
+      ['IndexedDB is newer', 200, 100],
+      ['localStorage is newer', 100, 200],
+    ] as const)(
+      'selects the newer createdAt when owner, operation, payload and retry state match (%s)',
+      async (_label, indexedDbCreatedAt, localStorageCreatedAt) => {
+        const indexedDbItem = createRetryQueueItem({
+          id: 'same-lifecycle-identity',
+          operationId: 'same-lifecycle-operation',
+          createdAt: indexedDbCreatedAt,
+        });
+        const fallbackItem = { ...indexedDbItem, createdAt: localStorageCreatedAt };
+        await seedRetryQueue([indexedDbItem]);
+        const fallbackRaw = JSON.stringify({ version: 1, items: [fallbackItem], savedAt: 2 });
+        localStorage.setItem('nanoflow.retry-queue', fallbackRaw);
+        const indexedDbBefore = await readRetryQueueIndexedDbRows();
+        const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+        expect(localState.retryQueue).toEqual([
+          expect.objectContaining({
+            id: indexedDbItem.id,
+            operationId: indexedDbItem.operationId,
+            createdAt: Math.max(indexedDbCreatedAt, localStorageCreatedAt),
+          }),
+        ]);
+        expect(await readRetryQueueIndexedDbRows()).toEqual(indexedDbBefore);
+        expect(localStorage.getItem('nanoflow.retry-queue')).toBe(fallbackRaw);
+      },
+    );
+
+    it('uses the newer createdAt when retryCount and recorded failure are also identical', async () => {
+      const lastFailure = {
+        errorType: 'network',
+        message: 'same failure',
+        remoteOutcome: 'unknown' as const,
+        recordedAt: 10,
+      };
+      const indexedDbItem = createRetryQueueItem({
+        id: 'same-failure-lifecycle',
+        operationId: 'same-failure-operation',
+        retryCount: 2,
+        lastFailure,
+        createdAt: 100,
+      });
+      const fallbackItem = { ...indexedDbItem, createdAt: 200 };
+      await seedRetryQueue([indexedDbItem]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [fallbackItem],
+        savedAt: 2,
+      }));
+
+      const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+      expect(localState.retryQueue).toEqual([expect.objectContaining({
+        id: indexedDbItem.id,
+        operationId: indexedDbItem.operationId,
+        retryCount: 2,
+        createdAt: 200,
+      })]);
+    });
+
+    it('orders higher retryCount before createdAt for the same operation payload', async () => {
+      const indexedDbItem = createRetryQueueItem({
+        id: 'retry-count-before-created-at',
+        operationId: 'retry-count-before-created-at-operation',
+        retryCount: 2,
+        createdAt: 100,
+      });
+      const fallbackItem = {
+        ...indexedDbItem,
+        retryCount: 1,
+        createdAt: 200,
+      };
+      await seedRetryQueue([indexedDbItem]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [fallbackItem],
+        savedAt: 2,
+      }));
+
+      const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+      expect(localState.retryQueue).toEqual([expect.objectContaining({
+        id: indexedDbItem.id,
+        retryCount: 2,
+        createdAt: 100,
+      })]);
+    });
+
+    it('orders newer lastFailure.recordedAt before createdAt when retryCount ties', async () => {
+      const indexedDbItem = createRetryQueueItem({
+        id: 'failure-before-created-at',
+        operationId: 'failure-before-created-at-operation',
+        retryCount: 1,
+        lastFailure: {
+          errorType: 'network',
+          message: 'older failure',
+          remoteOutcome: 'unknown',
+          recordedAt: 10,
+        },
+        createdAt: 100,
+      });
+      const fallbackItem = {
+        ...indexedDbItem,
+        createdAt: 200,
+        lastFailure: {
+          ...indexedDbItem.lastFailure!,
+          message: 'newer failure',
+          recordedAt: 20,
+        },
+      };
+      await seedRetryQueue([indexedDbItem]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [fallbackItem],
+        savedAt: 2,
+      }));
+
+      const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+      expect(localState.retryQueue).toEqual([expect.objectContaining({
+        id: indexedDbItem.id,
+        retryCount: 1,
+        lastFailure: fallbackItem.lastFailure,
+        createdAt: 200,
+      })]);
+    });
+
+    it('does not relax unknown-owner rejection when the queue and operation identity match', async () => {
+      const ownerItem = createRetryQueueItem({
+        id: 'unknown-owner-same-identity',
+        operationId: 'unknown-owner-same-operation',
+        createdAt: 100,
+      });
+      await seedRetryQueue([ownerItem]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [{ ...ownerItem, sourceUserId: '' }],
+        savedAt: 2,
+      }));
+
+      const error = await createReader()
+        .readLocalState('user-1', new Set(['project-1']))
+        .then(() => null, (rejected: unknown) => rejected);
+
+      expect(isRetryQueueRawInspectError(error)).toBe(true);
+      expect((error as { code?: string }).code).toBe(RETRY_QUEUE_ITEM_INVALID_CODE);
+      expect((error as { field?: string }).field).toBe('sourceUserId');
     });
 
     it('exports the monotonic newer retry state for the same queue identity', async () => {

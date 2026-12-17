@@ -458,6 +458,7 @@ export class ActionQueueTaskFocusProcessorsService {
         this.conflictStorage,
         (title, message) => this.toast.warning(title, message),
         isCurrent,
+        { pendingTaskDeleteIntent: 'preserve' },
       );
       return !isCurrent() ? 'stale' : saved ? 'saved' : 'failed';
     } catch (saveError) {
@@ -630,7 +631,8 @@ export class ActionQueueTaskFocusProcessorsService {
         reason: 'version_mismatch',
         acknowledged: false,
         operationConflicts: [operationConflict],
-      }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent);
+      }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent,
+      { pendingTaskDeleteIntent: 'preserve' });
       if (!isCurrent()) return { status: 'stale' };
       return saved
         ? { status: 'saved' }

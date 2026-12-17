@@ -44,7 +44,11 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
   @Input({ alias: 'state' }) set stateInput(value: string) {
     this.state.set(value);
     const explicitLight = value === 'conflicts-design' || value === 'conflicts-design-result'
-      || value === 'conflicts-aligned' || value === 'conflicts-aligned-result' || value.endsWith('-light');
+      || value === 'conflicts-aligned' || value === 'conflicts-aligned-result'
+      || value.startsWith('conflicts-metadata-only')
+      || value.startsWith('conflicts-connection-only')
+      || value.startsWith('conflicts-queue-blocked')
+      || value.endsWith('-light');
     this.previewColorMode.set(value.endsWith('-dark') ? 'dark' : explicitLight ? 'light' : null);
     const baseState = value.replace(/-(dark|light)$/, '');
     this.memory.reset(baseState === 'conflicts-empty' ? 'status' : baseState);
@@ -52,6 +56,15 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     if (baseState === 'conflicts-design-result') this.memory.message.set('预览结果：云端未执行同步，冲突仍保留。');
     if (baseState === 'conflicts-aligned-result') {
       this.memory.message.set('预览结果：未执行云端同步；原冲突与操作证据仍保留。');
+    }
+    if (baseState === 'conflicts-metadata-only-result') {
+      this.memory.message.set('预览结果：项目信息差异仍待选择；未执行云端写入，冲突仍保留。');
+    }
+    if (baseState === 'conflicts-connection-only-result') {
+      this.memory.message.set('预览结果：连接内容差异仍待选择；未执行云端写入，冲突仍保留。');
+    }
+    if (baseState === 'conflicts-queue-blocked-result') {
+      this.memory.message.set('预览结果：内存队列已清空；未执行云端同步，确认一致仍需另行操作。');
     }
     this.applyFixtureTab();
   }

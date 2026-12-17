@@ -673,6 +673,8 @@ describe('DisasterBackupService', () => {
         localVersion: 1, conflictedAt: '2026-12-03T00:00:30.000Z' }],
       decisionGeneration: 'decision-after-stale-receipt',
       remoteProject: { ...localProject, name: 'Remote retained version' },
+      pendingTaskDeleteIds: ['task-backup-delete'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-backup-delete': '2026-12-03T00:00:00.000Z' },
       fieldConflicts: [{ entityType: 'project', entityId: localProject.id, field: 'name',
         localValue: 'Local retained version', remoteValue: 'Remote retained version',
         localTruncated: false, remoteTruncated: false }],
@@ -689,8 +691,11 @@ describe('DisasterBackupService', () => {
     expect(JSON.stringify(exported)).toContain('retired-operation');
     expect(JSON.stringify(exported)).toContain('decision-after-stale-receipt');
     expect(JSON.stringify(exported)).toContain('Remote retained version');
+    expect(JSON.stringify(exported)).toContain('task-backup-delete');
     expect(exported.localState?.conflicts?.[0]).toEqual(expect.objectContaining({
       fieldConflicts: conflict.fieldConflicts, decisionGeneration: conflict.decisionGeneration,
+      pendingTaskDeleteIds: ['task-backup-delete'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-backup-delete': '2026-12-03T00:00:00.000Z' },
     }));
   });
 

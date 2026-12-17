@@ -14,8 +14,8 @@ function createHarness() {
   const records = new Map<string, ConflictRecord>();
   const storage = {
     getConflict: vi.fn(async (id: string) => records.get(id) ?? null),
-    saveConflict: vi.fn(async (record: ConflictRecord) => {
-      records.set(record.projectId, mergeConflictRecords(records.get(record.projectId), record));
+    saveConflict: vi.fn(async (record: ConflictRecord, options?: { pendingTaskDeleteIntent?: 'replace' | 'preserve' }) => {
+      records.set(record.projectId, mergeConflictRecords(records.get(record.projectId), record, options));
       return true;
     }),
   };
@@ -79,6 +79,29 @@ describe('RetryQueue durable conflict capture and notification', () => {
     });
     expect(h.service.length).toBe(0);
     expect(h.toastMock.warning).toHaveBeenCalledOnce();
+  });
+
+  it('preserves an existing project pending-delete intent during a task operation-conflict patch', async () => {
+    const h = createHarness();
+    h.records.set(h.project.id, {
+      projectId: h.project.id,
+      ownerUserId: 'test-user',
+      localProject: h.project,
+      conflictedAt: '2026-12-01T09:00:00.000Z',
+      localVersion: 1,
+      reason: 'version_mismatch',
+      pendingTaskDeleteIds: ['pending-delete'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'pending-delete': '2026-12-01T08:00:00.000Z' },
+    });
+    vi.mocked(h.handler.pushTask).mockRejectedValue(h.fail('TASK_REMOTE_NEWER'));
+    h.service.add('task', 'upsert', createTask('retry-task-patch'), h.project.id, 'test-user', undefined, 'task_full_upsert', undefined, OPERATION);
+    h.setOnline(true);
+    await h.service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+
+    const record = h.records.get(h.project.id)!;
+    expect(record.pendingTaskDeleteIds).toEqual(['pending-delete']);
+    expect(record.pendingTaskDeleteBaseUpdatedAtMap).toEqual({ 'pending-delete': '2026-12-01T08:00:00.000Z' });
+    expect(h.storage.saveConflict).toHaveBeenLastCalledWith(expect.anything(), { pendingTaskDeleteIntent: 'preserve' });
   });
 
   it('keeps the original pending operation without retry burn or success toast when durable conflict storage rejects it', async () => {
