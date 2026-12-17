@@ -17,12 +17,18 @@ export interface PrimaryRawProjectionCoverage {
   readonly connectionProjectMismatchIds: string[];
   readonly ambiguousTaskIds: string[];
   readonly ambiguousConnectionIds: string[];
+  readonly duplicateProjectIds: string[];
+  readonly duplicateTaskIds: string[];
+  readonly duplicateConnectionIds: string[];
 }
 
 interface ProjectionIndexes {
   readonly projectIds: Set<string>;
   readonly taskProjects: Map<string, Set<string>>;
   readonly connectionProjects: Map<string, Set<string>>;
+  readonly duplicateProjectIds: string[];
+  readonly duplicateTaskIds: string[];
+  readonly duplicateConnectionIds: string[];
 }
 
 /**
@@ -35,25 +41,10 @@ export function assessPrimaryRawProjectionCoverage(
   evidence: PrimaryRawEvidence,
   projects: readonly Project[],
 ): PrimaryRawProjectionCoverage {
-  if (evidence.coverage.status === 'missing') {
-    return {
-      evaluated: false,
-      complete: true,
-      requiresRawEvidence: false,
-      missingProjectIds: [],
-      missingTaskIds: [],
-      missingConnectionIds: [],
-      taskProjectMismatchIds: [],
-      connectionProjectMismatchIds: [],
-      ambiguousTaskIds: [],
-      ambiguousConnectionIds: [],
-    };
-  }
-
   const indexes = buildProjectionIndexes(projects);
-  const projectRows = rowsForStore(evidence, DB_CONFIG.stores.projects);
-  const taskRows = rowsForStore(evidence, DB_CONFIG.stores.tasks);
-  const connectionRows = rowsForStore(evidence, DB_CONFIG.stores.connections);
+  const duplicateProjectIds = indexes.duplicateProjectIds;
+  const duplicateTaskIds = indexes.duplicateTaskIds;
+  const duplicateConnectionIds = indexes.duplicateConnectionIds;
   const missingProjectIds: string[] = [];
   const missingTaskIds: string[] = [];
   const missingConnectionIds: string[] = [];
@@ -62,46 +53,55 @@ export function assessPrimaryRawProjectionCoverage(
   const ambiguousTaskIds: string[] = [];
   const ambiguousConnectionIds: string[] = [];
 
-  for (const row of projectRows) {
-    const projectId = entityId(row);
-    if (projectId !== null && !indexes.projectIds.has(projectId)) {
-      missingProjectIds.push(projectId);
+  if (evidence.coverage.status !== 'missing') {
+    const projectRows = rowsForStore(evidence, DB_CONFIG.stores.projects);
+    const taskRows = rowsForStore(evidence, DB_CONFIG.stores.tasks);
+    const connectionRows = rowsForStore(evidence, DB_CONFIG.stores.connections);
+
+    for (const row of projectRows) {
+      const projectId = entityId(row);
+      if (projectId !== null && !indexes.projectIds.has(projectId)) {
+        missingProjectIds.push(projectId);
+      }
+    }
+
+    for (const row of taskRows) {
+      const taskId = entityId(row);
+      if (taskId === null) continue;
+      const assignments = indexes.taskProjects.get(taskId);
+      if (assignments === undefined || assignments.size === 0) {
+        missingTaskIds.push(taskId);
+        continue;
+      }
+      assessEntityAssignment(
+        row,
+        assignments,
+        taskProjectMismatchIds,
+        ambiguousTaskIds,
+      );
+    }
+
+    for (const row of connectionRows) {
+      const connectionId = entityId(row);
+      if (connectionId === null) continue;
+      const assignments = indexes.connectionProjects.get(connectionId);
+      if (assignments === undefined || assignments.size === 0) {
+        missingConnectionIds.push(connectionId);
+        continue;
+      }
+      assessEntityAssignment(
+        row,
+        assignments,
+        connectionProjectMismatchIds,
+        ambiguousConnectionIds,
+      );
     }
   }
 
-  for (const row of taskRows) {
-    const taskId = entityId(row);
-    if (taskId === null) continue;
-    const assignments = indexes.taskProjects.get(taskId);
-    if (assignments === undefined || assignments.size === 0) {
-      missingTaskIds.push(taskId);
-      continue;
-    }
-    assessEntityAssignment(
-      row,
-      assignments,
-      taskProjectMismatchIds,
-      ambiguousTaskIds,
-    );
-  }
-
-  for (const row of connectionRows) {
-    const connectionId = entityId(row);
-    if (connectionId === null) continue;
-    const assignments = indexes.connectionProjects.get(connectionId);
-    if (assignments === undefined || assignments.size === 0) {
-      missingConnectionIds.push(connectionId);
-      continue;
-    }
-    assessEntityAssignment(
-      row,
-      assignments,
-      connectionProjectMismatchIds,
-      ambiguousConnectionIds,
-    );
-  }
-
-  const reasons = projectionCoverageReasons({
+  const result: PrimaryRawProjectionCoverage = {
+    evaluated: evidence.coverage.status !== 'missing',
+    complete: false,
+    requiresRawEvidence: false,
     missingProjectIds,
     missingTaskIds,
     missingConnectionIds,
@@ -109,18 +109,15 @@ export function assessPrimaryRawProjectionCoverage(
     connectionProjectMismatchIds,
     ambiguousTaskIds,
     ambiguousConnectionIds,
-  });
+    duplicateProjectIds,
+    duplicateTaskIds,
+    duplicateConnectionIds,
+  };
+  const reasons = projectionCoverageReasons(result);
   return {
-    evaluated: true,
+    ...result,
     complete: reasons.length === 0,
     requiresRawEvidence: reasons.length > 0,
-    missingProjectIds,
-    missingTaskIds,
-    missingConnectionIds,
-    taskProjectMismatchIds,
-    connectionProjectMismatchIds,
-    ambiguousTaskIds,
-    ambiguousConnectionIds,
   };
 }
 
@@ -150,7 +147,10 @@ export function projectionCoverageReasons(
     | 'taskProjectMismatchIds'
     | 'connectionProjectMismatchIds'
     | 'ambiguousTaskIds'
-    | 'ambiguousConnectionIds'>,
+    | 'ambiguousConnectionIds'
+    | 'duplicateProjectIds'
+    | 'duplicateTaskIds'
+    | 'duplicateConnectionIds'>,
 ): string[] {
   const reasons: string[] = [];
   const add = (label: string, count: number): void => {
@@ -163,6 +163,9 @@ export function projectionCoverageReasons(
   add('projection-connection-project-mismatch', coverage.connectionProjectMismatchIds.length);
   add('projection-ambiguous-task-project', coverage.ambiguousTaskIds.length);
   add('projection-ambiguous-connection-project', coverage.ambiguousConnectionIds.length);
+  add('projection-duplicate-project-ids', coverage.duplicateProjectIds.length);
+  add('projection-duplicate-task-ids', coverage.duplicateTaskIds.length);
+  add('projection-duplicate-connection-ids', coverage.duplicateConnectionIds.length);
   return reasons;
 }
 
@@ -170,16 +173,41 @@ function buildProjectionIndexes(projects: readonly Project[]): ProjectionIndexes
   const projectIds = new Set<string>();
   const taskProjects = new Map<string, Set<string>>();
   const connectionProjects = new Map<string, Set<string>>();
+  const projectIdCounts = new Map<string, number>();
+  const taskIdCounts = new Map<string, number>();
+  const connectionIdCounts = new Map<string, number>();
   for (const project of projects) {
-    if (typeof project.id === 'string') projectIds.add(project.id);
+    if (typeof project.id === 'string') {
+      projectIds.add(project.id);
+      incrementCount(projectIdCounts, project.id);
+    }
     for (const task of Array.isArray(project.tasks) ? project.tasks : []) {
+      if (typeof task.id === 'string') incrementCount(taskIdCounts, task.id);
       addAssignment(taskProjects, task.id, project.id);
     }
     for (const connection of Array.isArray(project.connections) ? project.connections : []) {
+      if (typeof connection.id === 'string') incrementCount(connectionIdCounts, connection.id);
       addAssignment(connectionProjects, connection.id, project.id);
     }
   }
-  return { projectIds, taskProjects, connectionProjects };
+  return {
+    projectIds,
+    taskProjects,
+    connectionProjects,
+    duplicateProjectIds: duplicatedIds(projectIdCounts),
+    duplicateTaskIds: duplicatedIds(taskIdCounts),
+    duplicateConnectionIds: duplicatedIds(connectionIdCounts),
+  };
+}
+
+function incrementCount(counts: Map<string, number>, id: string): void {
+  counts.set(id, (counts.get(id) ?? 0) + 1);
+}
+
+function duplicatedIds(counts: Map<string, number>): string[] {
+  return [...counts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([id]) => id);
 }
 
 function addAssignment(

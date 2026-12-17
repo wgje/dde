@@ -242,6 +242,33 @@ describe('primary raw projection coverage', () => {
     });
   });
 
+  it('rejects duplicate project, task, and connection IDs while keeping unique extra-memory entities representable', () => {
+    const coverage = assessPrimaryRawProjectionCoverage(
+      evidence({ status: 'missing' }),
+      [
+        project('project-1', [task('task-1'), task('task-1')], [connection('conn-1')]),
+        project('project-1', [task('task-extra')]),
+        project('project-2', [task('task-1')], [connection('conn-1'), connection('conn-extra')]),
+      ],
+    );
+
+    expect(coverage).toMatchObject({
+      evaluated: false,
+      complete: false,
+      requiresRawEvidence: true,
+      duplicateProjectIds: ['project-1'],
+      duplicateTaskIds: ['task-1'],
+      duplicateConnectionIds: ['conn-1'],
+    });
+    expect(projectionCoverageReasons(coverage)).toEqual([
+      'projection-duplicate-project-ids:1',
+      'projection-duplicate-task-ids:1',
+      'projection-duplicate-connection-ids:1',
+    ]);
+    expect(coverage.duplicateTaskIds).not.toContain('task-extra');
+    expect(coverage.duplicateConnectionIds).not.toContain('conn-extra');
+  });
+
   it('merges projection reasons into the existing typed raw assessment', () => {
     const coverage = assessPrimaryRawProjectionCoverage(
       evidence({ projects: [{ id: 'project-1' }] }),

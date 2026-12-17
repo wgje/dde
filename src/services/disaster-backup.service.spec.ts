@@ -735,6 +735,89 @@ describe('DisasterBackupService', () => {
       }));
   });
 
+  it('rejects duplicate projection project IDs even when the physical database is missing', async () => {
+    const original = createProject();
+    const projection = [
+      original,
+      { ...createProject(), name: 'duplicate project', tasks: [], connections: [] },
+    ];
+    const service = createLocalBackupService();
+
+    const error = await service.buildLocalBlob(projection, {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining(['projection-duplicate-project-ids:1']),
+    );
+    const raw = await service.readRawExportEvidence(
+      () => projection,
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+    expect(raw.source.projects.map(project => project['id'])).toEqual(['project-1', 'project-1']);
+  });
+
+  it('rejects duplicate task and connection IDs across projects and preserves raw projection and physical rows', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1' }],
+      [DB_CONFIG.stores.projects, { id: 'project-2' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-1', projectId: 'project-1' }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-1', source: 'task-1', target: 'task-1', projectId: 'project-1',
+      }],
+    ]);
+    const before = await readPrimaryRawEvidence();
+    const projectOne = createProject();
+    projectOne.tasks.push({ ...projectOne.tasks[0] });
+    const projectTwo = {
+      ...createProject(),
+      id: 'project-2',
+      name: 'second project',
+      tasks: [{ ...projectOne.tasks[0] }],
+      connections: [{ ...projectOne.connections[0] }],
+    };
+    const extra = {
+      ...createProject(),
+      id: 'project-extra',
+      name: 'extra project',
+      tasks: [{ ...projectOne.tasks[0], id: 'task-extra' }],
+      connections: [{ ...projectOne.connections[0], id: 'conn-extra' }],
+    };
+    const projection = [projectOne, projectTwo, extra];
+    const service = createLocalBackupService();
+
+    const error = await service.buildLocalBlob(projection, {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'projection-duplicate-task-ids:1',
+        'projection-duplicate-connection-ids:1',
+      ]),
+    );
+    expect((await readPrimaryRawEvidence()).stores).toEqual(before.stores);
+
+    const raw = await service.readRawExportEvidence(
+      () => projection,
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+    const rawProjects = raw.source.projects as Array<{ id?: unknown; tasks?: unknown[] }>;
+    expect(rawProjects.map(project => project.id)).toEqual(['project-1', 'project-2', 'project-extra']);
+    expect(rawProjects[0]?.tasks).toHaveLength(2);
+    expect(rawProjects[1]?.tasks).toHaveLength(1);
+    expect(raw.localState.primaryStoreEvidence?.stores
+      .find(store => store.name === DB_CONFIG.stores.tasks)?.rows)
+      .toContainEqual(expect.objectContaining({
+        physicalKey: 'task-1',
+        value: expect.objectContaining({ projectId: 'project-1' }),
+      }));
+  });
+
   it('rejects projection mutation during deferred primary evidence so the gate and payload stay on one captured snapshot', async () => {
     await seedPrimaryDatabase([
       [DB_CONFIG.stores.projects, { id: 'project-1' }],
