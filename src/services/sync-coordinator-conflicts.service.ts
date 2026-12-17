@@ -254,6 +254,10 @@ export class SyncCoordinatorConflictService {
 
   clearActiveConflict(): void {
     this.syncStateService.clearConflict();
+    // A resolved conflict is a recoverable sync error. Clear the red status
+    // only when both durable queues are idle; historical evidence remains in
+    // ConflictStorage and the diagnostics view.
+    this.syncStateService.markSyncRecoveredIfIdle?.(new Date().toISOString());
   }
 
   smartMerge(localProject: Project, remoteProject: Project, tombstoneIds: TaskTombstones) {
