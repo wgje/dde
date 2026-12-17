@@ -1048,10 +1048,6 @@ export class ActionQueueStorageService {
     }
     const supersededAttempts = [...new Map((options.supersededAttempts ?? [])
       .map(candidate => [canonicalizePersistedValue(candidate), candidate])).values()];
-    const resolvedSignatures = new Set([
-      canonicalizePersistedValue(item),
-      ...supersededAttempts.map(canonicalizePersistedValue),
-    ]);
     const fence = this.captureCurrentOwnerStorageFence();
     const providedFence = options.isCurrent;
     const isCurrent = (): boolean => !!fence?.()
@@ -1065,8 +1061,13 @@ export class ActionQueueStorageService {
       );
       if (result.status !== 'archived' && result.status !== 'already-archived') return result;
       if (!isCurrent()) return { status: 'owner-stale' };
-      const retained = this.deadLetterQueue().filter(candidate =>
-        !resolvedSignatures.has(canonicalizePersistedValue(candidate)));
+      const archiveRecord = await this.queueBackup.readFocusConflictArchiveRecordForOwner(ownerUserId);
+      if (!archiveRecord
+        || !archiveRecord.archives.some(candidate => candidate.archiveId === result.archive.archiveId)) {
+        return { status: 'storage-failed' };
+      }
+      if (!isCurrent()) return { status: 'owner-stale' };
+      const retained = filterArchivedFocusDeadLetters(this.deadLetterQueue(), archiveRecord);
       const signatures = new Set(retained.map(canonicalizePersistedValue));
       for (const candidate of result.deadLetters) {
         const signature = canonicalizePersistedValue(candidate);
@@ -1077,8 +1078,7 @@ export class ActionQueueStorageService {
         const raw = localStorage.getItem(key);
         const mirror: unknown = raw === null ? [] : JSON.parse(raw);
         if (!Array.isArray(mirror)) return { status: 'storage-failed' };
-        const mirrorRetained = mirror.filter(candidate =>
-          !resolvedSignatures.has(canonicalizePersistedValue(candidate)));
+        const mirrorRetained = filterArchivedFocusDeadLetters(mirror, archiveRecord);
         const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
         for (const candidate of retained) {
           if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);
