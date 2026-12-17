@@ -251,26 +251,44 @@ describe('conflict content diff helpers', () => {
     expect(isConflictProjectContentAligned(invalidProject, invalidProject)).toBe(false);
   });
 
-  it('显式选择后创建时间、完成时间与删除时间会实际进入解决结果', async () => {
+  it('显式选择本地或云端后五项隐藏字段都会实际进入解决结果', async () => {
     const service = createConflictResolutionHarness();
     const taskId = 'task-hidden-fields';
+    const localDeletedConnection = createConnection({
+      id: 'conn-local-hidden',
+      source: taskId,
+      target: 'target-local-hidden',
+      title: '本地删除连接',
+    });
+    const remoteDeletedConnection = createConnection({
+      id: 'conn-remote-hidden',
+      source: taskId,
+      target: 'target-remote-hidden',
+      title: '云端删除连接',
+    });
     const localTask = createTask({
       id: taskId,
       createdDate: '2026-03-30T00:00:01.000Z',
       completedAt: '2026-03-30T00:00:02.000Z',
       deletedAt: '2026-03-30T00:00:03.000Z',
+      deletedMeta: { parentId: 'local-parent', stage: 1, order: 2, rank: 3000, x: 1, y: 2 },
+      deletedConnections: [localDeletedConnection],
     });
     const remoteTask = createTask({
       id: taskId,
       createdDate: '2026-03-30T00:00:11.000Z',
       completedAt: '2026-03-30T00:00:12.000Z',
       deletedAt: '2026-03-30T00:00:13.000Z',
+      deletedMeta: { parentId: null, stage: 2, order: 3, rank: 4000, x: 3, y: 4 },
+      deletedConnections: [remoteDeletedConnection],
     });
     const local = createProject({ id: 'project-hidden-fields', tasks: [localTask] });
     const remote = createProject({ id: 'project-hidden-fields', tasks: [remoteTask] });
 
     expect(getConflictTaskContentDiffs(localTask, remoteTask).map(diff => diff.field))
-      .toEqual(expect.arrayContaining(['createdDate', 'completedAt', 'deletedAt']));
+      .toEqual(expect.arrayContaining([
+        'createdDate', 'completedAt', 'deletedAt', 'deletedMeta', 'deletedConnections',
+      ]));
     expect(getSelectableConflictTaskIds([localTask], [remoteTask])).toEqual([taskId]);
 
     const localResult = await service.resolveConflictWithPlan(
@@ -285,6 +303,8 @@ describe('conflict content diff helpers', () => {
       createdDate: localTask.createdDate,
       completedAt: localTask.completedAt,
       deletedAt: localTask.deletedAt,
+      deletedMeta: localTask.deletedMeta,
+      deletedConnections: localTask.deletedConnections,
     });
 
     const remoteResult = await service.resolveConflictWithPlan(
@@ -299,6 +319,49 @@ describe('conflict content diff helpers', () => {
       createdDate: remoteTask.createdDate,
       completedAt: remoteTask.completedAt,
       deletedAt: remoteTask.deletedAt,
+      deletedMeta: remoteTask.deletedMeta,
+      deletedConnections: remoteTask.deletedConnections,
+    });
+  });
+
+  it('整项目 merge 沿用现有字段合并策略并保留隐藏字段', async () => {
+    const service = createConflictResolutionHarness();
+    const taskId = 'task-hidden-merge';
+    const remoteDeletedConnection = createConnection({
+      id: 'conn-remote-merge',
+      source: taskId,
+      target: 'target-remote-merge',
+      title: '云端合并删除连接',
+    });
+    const localTask = createTask({
+      id: taskId,
+      updatedAt: '2026-03-30T00:00:01.000Z',
+      createdDate: '2026-03-30T00:00:01.000Z',
+      completedAt: '2026-03-30T00:00:02.000Z',
+      deletedAt: null,
+    });
+    const remoteTask = createTask({
+      id: taskId,
+      updatedAt: '2026-03-30T00:00:11.000Z',
+      createdDate: '2026-03-30T00:00:11.000Z',
+      completedAt: '2026-03-30T00:00:12.000Z',
+      deletedAt: '2026-03-30T00:00:13.000Z',
+      deletedMeta: { parentId: null, stage: 2, order: 3, rank: 4000, x: 3, y: 4 },
+      deletedConnections: [remoteDeletedConnection],
+    });
+    const local = createProject({ id: 'project-hidden-merge', tasks: [localTask] });
+    const remote = createProject({ id: 'project-hidden-merge', tasks: [remoteTask] });
+
+    const result = await service.resolveConflict(local.id, 'merge', local, remote);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.value.tasks.find(task => task.id === taskId)).toMatchObject({
+      createdDate: remoteTask.createdDate,
+      completedAt: remoteTask.completedAt,
+      deletedAt: remoteTask.deletedAt,
+      deletedMeta: remoteTask.deletedMeta,
+      deletedConnections: remoteTask.deletedConnections,
     });
   });
 });

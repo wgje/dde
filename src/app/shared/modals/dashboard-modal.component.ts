@@ -1,4 +1,4 @@
-import { Component, inject, Injector, Output, EventEmitter, computed, signal, OnInit, ChangeDetectionStrategy, input } from '@angular/core';
+import { Component, inject, Injector, Output, EventEmitter, computed, signal, OnInit, OnDestroy, ChangeDetectionStrategy, input } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
@@ -347,7 +347,7 @@ interface ConflictItem {
   templateUrl: './dashboard-modal.component.html',
   styleUrl: './dashboard-modal.component.css',
 })
-export class DashboardModalComponent implements OnInit {
+export class DashboardModalComponent implements OnInit, OnDestroy {
   private actionQueue = inject(ActionQueueService);
   private syncService = inject(SyncStateService);
   private retryQueue = inject(RetryQueueService);
@@ -539,8 +539,9 @@ export class DashboardModalComponent implements OnInit {
       default: return '本地队列保存未获确认。';
     }
   });
-  /** RetryQueue 当前条目快照；读取时刷新，不伪造实时性。 */
+  /** RetryQueue 当前条目快照；由队列写入状态订阅驱动刷新。 */
   readonly retryQueueItems = signal<RetryQueueItem[]>([]);
+  private readonly unsubscribeRetryQueueState = this.watchRetryQueueStateChanges();
   /** SyncState 记录的待同步数，与两个队列实际长度分开显示。 */
   readonly syncStatePendingCount = computed(() => this.syncService.syncState().pendingCount ?? 0);
   readonly queueCountMismatch = computed(
@@ -1192,6 +1193,10 @@ export class DashboardModalComponent implements OnInit {
     void this.loadQueueDiagnostics();
   }
 
+  ngOnDestroy(): void {
+    this.unsubscribeRetryQueueState();
+  }
+
   /**
    * 2026-05-15 新增：供 WorkspaceModalCoordinatorService 在仪表盘已打开时
    * 命令式切换 Tab（例如从仪表盘内部"去解决冲突"按钮）。
@@ -1269,6 +1274,21 @@ export class DashboardModalComponent implements OnInit {
       this.logger.warn('读取本机旧记录状态失败', error);
     }
     return reviewState;
+  }
+
+  private watchRetryQueueStateChanges(): () => void {
+    const subscribe = (this.retryQueue as {
+      subscribeToPendingWriteStateChanges?: (listener: () => void) => (() => void) | void;
+    }).subscribeToPendingWriteStateChanges;
+    if (typeof subscribe !== 'function') return () => undefined;
+    try {
+      const unsubscribe = subscribe.call(this.retryQueue, () => {
+        this.retryQueueItems.set(this.readRetryQueueItems());
+      });
+      return typeof unsubscribe === 'function' ? unsubscribe : () => undefined;
+    } catch {
+      return () => undefined;
+    }
   }
 
   private readRetryQueueItems(): RetryQueueItem[] {
@@ -2081,6 +2101,13 @@ export class DashboardModalComponent implements OnInit {
 
   private async applyConflictPlan(conflict: ConflictItem, mode: 'auto' | 'selective'): Promise<void> {
     if (this.activeResolutions.has(conflict.projectId)) return;
+    if ((conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
+      this.toastService.warning(
+        '无法应用冲突方案',
+        '冲突实体 ID 无效或重复；请保留本地或云端版本，或重新同步后核对。',
+      );
+      return;
+    }
     const hasTaskSelections = (conflict.taskResolutions?.size ?? 0) > 0;
     if (!conflict.autoReport && !(conflict.connectionConflictGroups?.length) && !(mode === 'selective' && hasTaskSelections)) return;
     if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
@@ -2177,6 +2204,14 @@ export class DashboardModalComponent implements OnInit {
   }
 
   async resolveKeepBoth(projectId: string): Promise<void> {
+    const conflict = this.conflictItems().find(item => item.projectId === projectId);
+    if ((conflict?.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
+      this.toastService.warning(
+        '无法安全合并',
+        '冲突实体 ID 无效或重复；请保留本地或云端版本，或重新同步后核对。',
+      );
+      return;
+    }
     return this.runConflictAction(projectId, 'merge');
   }
 
@@ -2393,7 +2428,8 @@ export class DashboardModalComponent implements OnInit {
   }
 
   canApplySuggestedResolution(conflict: ConflictItem): boolean {
-    if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh) {
+    if (conflict.hasStoredDecision || !conflict.remoteSnapshotFresh
+      || (conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0) {
       return false;
     }
 

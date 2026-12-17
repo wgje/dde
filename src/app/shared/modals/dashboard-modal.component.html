@@ -389,8 +389,8 @@
                         {{ conflict.isResolving && conflict.activeResolution === 'remote' ? '正在云端覆盖本地' : '云端覆盖本地' }}
                       </button>
                       <button data-testid="conflict-project-merge" (click)="resolveKeepBoth(conflict.projectId)"
-                        [disabled]="conflict.isResolving || (conflict.connectionConflictGroups?.length ?? 0) > 0"
-                        [title]="(conflict.connectionConflictGroups?.length ?? 0) > 0 ? '存在连接身份冲突，请先逐项选择连接保留侧' : '合并并保留两边修改'"
+                        [disabled]="conflict.isResolving || (conflict.connectionConflictGroups?.length ?? 0) > 0 || (conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0"
+                        [title]="(conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0 ? '存在无效或重复 ID，请选择本地或云端版本' : (conflict.connectionConflictGroups?.length ?? 0) > 0 ? '存在连接身份冲突，请先逐项选择连接保留侧' : '合并并保留两边修改'"
                         class="conflict-button conflict-button--secondary conflict-project-action">
                         @if (conflict.isResolving && conflict.activeResolution === 'merge') {
                           <svg class="conflict-spin" fill="none" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"/><path fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/></svg>
@@ -867,7 +867,8 @@
               {{ conflict.isResolving && conflict.activeResolution === 'remote' ? '正在云端覆盖本地' : '云端覆盖本地' }}
             </button>
             <button type="button" data-testid="conflict-footer-merge" (click)="resolveKeepBoth(conflict.projectId)"
-              [disabled]="conflict.isResolving || (conflict.connectionConflictGroups?.length ?? 0) > 0"
+              [disabled]="conflict.isResolving || (conflict.connectionConflictGroups?.length ?? 0) > 0 || (conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0"
+              [title]="(conflict.contentAnalysis?.blockingIssues.length ?? 0) > 0 ? '存在无效或重复 ID，请选择本地或云端版本' : '合并并保留两边修改'"
               class="conflict-button conflict-button--secondary conflict-project-action">
               {{ conflict.isResolving && conflict.activeResolution === 'merge' ? '正在合并两边修改' : '合并保留两边' }}
             </button>

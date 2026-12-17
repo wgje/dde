@@ -420,7 +420,7 @@ describe('ConflictTaskDiffComponent', () => {
     expect(diff.fieldDiffs).toHaveLength(0);
   });
 
-  it('创建时间、完成时间与删除状态差异会显示为可裁决字段，不再误报一致', async () => {
+  it('创建、完成、删除与恢复元数据差异会显示为可裁决字段，不再误报一致', async () => {
     await TestBed.configureTestingModule({ imports: [ConflictTaskDiffComponent] }).compileComponents();
     const fixture = TestBed.createComponent(ConflictTaskDiffComponent);
     const component = fixture.componentInstance;
@@ -435,6 +435,11 @@ describe('ConflictTaskDiffComponent', () => {
       createdDate: '2026-03-30T00:00:04.000Z',
       completedAt: '2026-03-30T00:05:00.000Z',
       deletedAt: '2026-03-30T00:06:00.000Z',
+      deletedMeta: { parentId: null, stage: 1, order: 2, rank: 3000, x: 3, y: 4 },
+      deletedConnections: [{
+        id: 'conn-hidden', source: 'task-hidden', target: 'task-peer', title: '删除连接',
+        description: '', updatedAt: '2026-03-30T00:06:00.000Z',
+      }],
     });
 
     Object.assign(component, {
@@ -450,9 +455,11 @@ describe('ConflictTaskDiffComponent', () => {
     const diff = component.allDiffs()[0];
     expect(diff.status).toBe('modified');
     expect(diff.fieldDiffs.map(item => item.field)).toEqual(expect.arrayContaining([
-      'createdDate', 'completedAt', 'deletedAt',
+      'createdDate', 'completedAt', 'deletedAt', 'deletedMeta', 'deletedConnections',
     ]));
     expect(diff.fieldDiffs.find(item => item.field === 'createdDate')?.label).toBe('创建时间');
+    expect(diff.fieldDiffs.find(item => item.field === 'deletedMeta')?.label).toBe('删除恢复位置');
+    expect(diff.fieldDiffs.find(item => item.field === 'deletedConnections')?.label).toBe('删除连接记录');
     expect(getSelectableConflictTaskIds([localTask], [remoteTask])).toEqual(['task-hidden']);
     expect(component.selectableDiffCount()).toBe(1);
   });

@@ -62,6 +62,7 @@ export class DemoDashboardMemoryService {
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false, pendingCount: 0 });
   readonly pendingActions = signal<QueuedAction[]>([]);
   private readonly retryItems = signal<RetryQueueItem[]>([]);
+  private readonly pendingWriteStateListeners = new Set<() => void>();
   private readonly reviewEntries = signal<LegacyRetryReviewEntry[]>([]);
   private readonly reviewArchive = signal<LegacyRetryReviewArchiveRecord[]>([]);
   private readonly deviceReview = signal<LegacyRetryReviewDeviceState | null>(null);
@@ -90,6 +91,7 @@ export class DemoDashboardMemoryService {
     this.queueSize.set(queueState || reviewState ? 2 : 0);
     this.pendingActions.set(queueState || reviewState ? createActionQueueFixture() : []);
     this.retryItems.set(queueState || reviewState ? createRetryQueueFixture() : []);
+    this.notifyPendingWriteStateListeners();
     this.reviewEntries.set(state === 'review' || reviewRecoveryState ? createLegacyReviewFixture() : []);
     this.reviewArchive.set(state === 'review-archived' ? createLegacyReviewArchiveFixture() : []);
     this.deviceReview.set(state.startsWith('legacy-device-') ? {
@@ -120,6 +122,7 @@ export class DemoDashboardMemoryService {
       this.pendingActions.set(createActionQueueFixture());
       this.queueSize.set(2);
       this.retryItems.set(createRetryQueueFixture());
+      this.notifyPendingWriteStateListeners();
       this.syncState.update(value => ({ ...value, pendingCount: 1 }));
     }
     this.message.set('');
@@ -145,6 +148,7 @@ export class DemoDashboardMemoryService {
       const ownerUserId = this.conflict.ownerUserId ?? DEMO_EXPORT_OWNER;
       this.pendingActions.set(createProjectActionQueueFixture(this.conflict.projectId));
       this.retryItems.set(createProjectRetryQueueFixture(this.conflict.localProject, ownerUserId));
+      this.notifyPendingWriteStateListeners();
       this.queueSize.set(1);
       this.syncState.update(value => ({ ...value, pendingCount: 2 }));
     }
@@ -258,10 +262,24 @@ export class DemoDashboardMemoryService {
     this.queueSize.set(0);
     this.pendingActions.set([]);
     this.retryItems.set([]);
+    this.notifyPendingWriteStateListeners();
     this.syncState.update(value => ({ ...value, pendingCount: 0 }));
     return { processed, failed: 0, movedToDeadLetter: 0, remoteSuccessCount: processed, settledRemoteSuccessCount: processed };
   }
   getItems(): RetryQueueItem[] { return structuredClone(this.retryItems()); }
+  subscribeToPendingWriteStateChanges(listener: () => void): () => void {
+    this.pendingWriteStateListeners.add(listener);
+    return () => { this.pendingWriteStateListeners.delete(listener); };
+  }
+  private notifyPendingWriteStateListeners(): void {
+    for (const listener of [...this.pendingWriteStateListeners]) {
+      try {
+        listener();
+      } catch {
+        // Preview listeners stay isolated and must not interrupt fixture mutation.
+      }
+    }
+  }
   getPendingActionsForProject(projectId: string): QueuedAction[] {
     return filterPendingActionsForProject(this.pendingActions(), projectId);
   }
@@ -409,6 +427,7 @@ export class DemoDashboardMemoryService {
     }
     if (!this.retryItems().some(item => item.operationId === entry.item.operationId)) {
       this.retryItems.update(list => [...list, structuredClone(entry.item)]);
+      this.notifyPendingWriteStateListeners();
     }
     if (this.legacyRecoveryMarkFails) {
       return {

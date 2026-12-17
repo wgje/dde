@@ -511,6 +511,26 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
+  it('refreshes queue blockers through the retry queue subscription without reopening the dialog', async () => {
+    const subscribe = vi.spyOn(DemoDashboardMemoryService.prototype, 'subscribeToPendingWriteStateChanges');
+    const fixture = await render('conflicts-queue-blocked');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(subscribe).toHaveBeenCalledOnce();
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeNull();
+
+      await fixture.componentInstance.memory.processQueue();
+      fixture.detectChanges();
+
+      expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
+      expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
+    } finally {
+      fixture.destroy();
+      subscribe.mockRestore();
+    }
+  });
+
   it.each([
     ['conflicts-metadata-only-result', '项目信息差异仍待选择'],
     ['conflicts-connection-only-result', '连接内容差异仍待选择'],
