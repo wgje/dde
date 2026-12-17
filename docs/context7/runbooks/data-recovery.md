@@ -165,6 +165,12 @@ its physical primary key and observed object-store schema. Missing or unread
 stores, aborts and wrong schemas are explicit coverage failures, not empty
 tables. The device-scoped envelope has ownerProven=false and restorable=false;
 retaining a foreign row does not attribute it to the exporting account.
+Date and nonfinite numeric physical keys, including compound-key leaves, use
+versioned descriptors so split JSON serialization preserves their types.
+Complete backup also requires every captured physical entity ID to appear in
+the fixed authoritative projection, with matching project assignment where
+known. Extra/newer memory entities are allowed. Missing or ambiguous coverage
+uses the typed raw-evidence exit instead of replacing memory with old rows.
 
 The primary value codec is iterative. Ordinary JSON rows keep their shape;
 special structured-clone values use a flat StructuredCloneGraph envelope with
@@ -175,6 +181,11 @@ and proxies are outside this guarantee. Per-row node, entry, depth and binary-by
 explicit partial evidence and paths when exhausted. Such a descriptor is an
 inspection aid, never a complete replacement for the retained database bytes.
 The generic raw-evidence serializer retains its independent rejection rules.
+Raw download can serialize the already encoded primary graph separately when
+the generic whole-package node budget is exceeded. Companion fields are then
+encoded independently; unavailable fields carry omission markers and partial
+reason codes. This is a per-row/per-field bound, not a global output-size bound.
+Assembly uses object composition rather than string placeholders.
 
 Minimum:
 

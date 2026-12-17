@@ -746,7 +746,14 @@ describe('data-safety IndexedDB adapter', () => {
       const raw = await readPrimaryRawEvidence({ db: customDb });
       const projectRows = raw.stores.find(store => store.name === DB_CONFIG.stores.projects)?.rows ?? [];
       expect(projectRows).toEqual(expect.arrayContaining([
-        expect.objectContaining({ physicalKeyKind: 'date', physicalKey: expect.any(Date) }),
+        expect.objectContaining({
+          physicalKeyKind: 'date',
+          physicalKey: {
+            encoding: 'primary-date-key',
+            encodingVersion: 1,
+            milliseconds: Date.parse('2026-12-17T00:00:00.000Z'),
+          },
+        }),
         expect.objectContaining({
           physicalKeyKind: 'binary',
           physicalKey: expect.objectContaining({ bytes: [0, 1, 255] }),
