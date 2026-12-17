@@ -24,6 +24,7 @@ import type {
   TaskDeleteBaseUpdatedAtMap,
 } from './sync';
 import type { RetryableEntityType, RetryableOperation } from './sync/retry-queue.types';
+import { createRetryDeferredError } from '../../../utils/retry-deferred-error';
 
 export interface SimpleSyncRuntimeControllerDeps {
   logger: CategoryLogger;
@@ -331,7 +332,7 @@ export class SimpleSyncRuntimeController {
         sourceUserId,
         pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
       });
-      return false;
+      throw createRetryDeferredError('ActionQueueService unavailable; project retry retained');
     }
 
     if (!sourceUserId) {
@@ -339,7 +340,33 @@ export class SimpleSyncRuntimeController {
         projectId: project.id,
         pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
       });
-      return false;
+      throw createRetryDeferredError('Project retry missing sourceUserId; retained in RetryQueue');
+    }
+
+    let ownerStorageState = actionQueue.getCurrentOwnerStorageLoadState?.();
+    if (ownerStorageState === 'unknown'
+      && typeof actionQueue.reloadFromStorageForCurrentOwner === 'function') {
+      try {
+        await actionQueue.reloadFromStorageForCurrentOwner();
+      } catch (error) {
+        this.deps.logger.warn('ActionQueue owner storage 懒加载失败，项目重试保持在 RetryQueue 中等待后续回放', {
+          projectId: project.id,
+          sourceUserId,
+          error,
+          pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
+        });
+        throw createRetryDeferredError('ActionQueue owner storage load deferred; project retry retained');
+      }
+      ownerStorageState = actionQueue.getCurrentOwnerStorageLoadState?.();
+    }
+    if (ownerStorageState !== undefined && ownerStorageState !== 'loaded') {
+      this.deps.logger.warn('ActionQueue owner storage 尚未就绪，项目重试保持在 RetryQueue 中等待后续回放', {
+        projectId: project.id,
+        sourceUserId,
+        ownerStorageState,
+        pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
+      });
+      throw createRetryDeferredError('ActionQueue owner storage is not ready; project retry retained');
     }
 
     const actionId = await actionQueue.enqueueDurablyForOwner(sourceUserId, {
@@ -353,7 +380,7 @@ export class SimpleSyncRuntimeController {
         taskIdsToDelete,
         taskDeleteBaseUpdatedAtMap,
       },
-    });
+    }, { deferProcessing: true });
 
     if (!actionId) {
       this.deps.logger.warn('项目重试转交 ActionQueue 失败，保留在 RetryQueue 中等待后续回放', {
@@ -361,7 +388,7 @@ export class SimpleSyncRuntimeController {
         sourceUserId,
         pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
       });
-      return false;
+      throw createRetryDeferredError('ActionQueue did not durably accept project retry; retained');
     }
 
     return true;

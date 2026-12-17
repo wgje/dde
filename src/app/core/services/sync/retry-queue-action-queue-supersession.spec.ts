@@ -1265,4 +1265,74 @@ describe('ActionQueue cross-queue supersession orchestration', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('borrows the active RetryQueue writer lease for a nested project enqueue without self-reserving the source', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    resetActionQueueServiceMocks();
+    mockQueueBackupState.recordFound = true;
+    mockQueueBackupState.persistedQueue = [];
+    const retryQueueRecord = mockRetryQueueService as unknown as Record<string, unknown>;
+    const leaseRecord = mockSyncWriterLeaseService as unknown as Record<string, unknown>;
+    const previousInspect = retryQueueRecord['inspectActionQueueSupersessionTargets'];
+    const previousReserve = retryQueueRecord['reserveActionQueueSupersession'];
+    const previousSettle = retryQueueRecord['settleActionQueueSupersessions'];
+    const previousBorrow = leaseRecord['borrowHeldLease'];
+    const outer = createSupersessionLease();
+    const borrowed = { ...outer, release: vi.fn(async () => undefined) };
+    const inspect = vi.fn(() => ({ status: 'ready' as const, retryItems: [] }));
+    const reserve = vi.fn(async () => true);
+    const settle = vi.fn(async () => true);
+    const borrowHeldLease = vi.fn(() => borrowed);
+    Object.assign(retryQueueRecord, {
+      inspectActionQueueSupersessionTargets: inspect,
+      reserveActionQueueSupersession: reserve,
+      settleActionQueueSupersessions: settle,
+    });
+    leaseRecord['borrowHeldLease'] = borrowHeldLease;
+    mockSyncWriterLeaseService.isFeatureEnabled.mockReturnValue(true);
+    mockSyncWriterLeaseService.requestLease.mockRejectedValueOnce(
+      new Error('SyncWriterLease 已持有 lease；同一服务实例禁止重入'),
+    );
+    const { destroyRef, destroy } = createMockDestroyRef();
+    const injector = createSupersessionActionQueueTestInjector(OWNER, destroyRef);
+    const service = runInInjectionContext(injector, () => injector.get(ActionQueueService));
+    try {
+      await service.reloadFromStorageForCurrentOwner();
+      await vi.waitFor(() => expect(service.getCurrentOwnerStorageLoadState()).toBe('loaded'));
+      service.storage.isOnline = false;
+      const project = {
+        id: '10000000-0000-4000-8000-000000000099',
+        name: 'Retry project', description: '', createdDate: '2026-12-17T00:00:00.000Z',
+        tasks: [], connections: [],
+      };
+      const actionId = await service.enqueueDurablyForOwner(OWNER, {
+        operationId: '10000000-0000-4000-8000-000000000098',
+        type: 'update', entityType: 'project', entityId: project.id,
+        payload: { project, sourceUserId: OWNER },
+      }, { deferProcessing: true });
+
+      expect(actionId).toBeTruthy();
+      expect(service.pendingActions()).toHaveLength(1);
+      expect(borrowHeldLease).toHaveBeenCalledWith({ userId: OWNER, projectId: '__global__' });
+      expect(mockSyncWriterLeaseService.requestLease).not.toHaveBeenCalled();
+      expect(inspect).toHaveBeenCalledWith(expect.objectContaining({
+        entityType: 'project', entityId: project.id, operationId: '10000000-0000-4000-8000-000000000098',
+      }), OWNER, expect.any(AbortSignal));
+      expect(reserve).not.toHaveBeenCalled();
+      expect(outer.release).not.toHaveBeenCalled();
+    } finally {
+      service.reset();
+      destroy();
+      if (previousInspect === undefined) delete retryQueueRecord['inspectActionQueueSupersessionTargets'];
+      else retryQueueRecord['inspectActionQueueSupersessionTargets'] = previousInspect;
+      if (previousReserve === undefined) delete retryQueueRecord['reserveActionQueueSupersession'];
+      else retryQueueRecord['reserveActionQueueSupersession'] = previousReserve;
+      if (previousSettle === undefined) delete retryQueueRecord['settleActionQueueSupersessions'];
+      else retryQueueRecord['settleActionQueueSupersessions'] = previousSettle;
+      if (previousBorrow === undefined) delete leaseRecord['borrowHeldLease'];
+      else leaseRecord['borrowHeldLease'] = previousBorrow;
+      resetActionQueueServiceMocks();
+      vi.unstubAllGlobals();
+    }
+  });
 });
