@@ -46,6 +46,7 @@ const BEHAVIOR_TEST_FILES = Object.freeze([
   'task-content-type-guard.sql',
   'task-delete-connection-cascade.sql',
   'task-delete-input-bound.sql',
+  'task-metadata-null-equivalence.sql',
   'task-mutation-semantic.sql',
   'task-structure-claim-retention.sql',
   'task-structure-claim-write-fences.sql',
