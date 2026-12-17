@@ -1049,6 +1049,14 @@ describe('Widget backend foundation contract', () => {
 
   it('widget summary only treats active non-deleted task rows as operable and remembers inactive rows', () => {
     const summaryFn = readText('supabase/functions/widget-summary/index.ts');
+    const lookupPredicate = summaryFn.match(/const needsTaskLookup = ([^;]+);/)?.[1];
+    expect(lookupPredicate).toBeDefined();
+    const needsLookup = new Function('taskIds', 'accessibleProjectIds', `return ${lookupPredicate};`) as
+      (taskIds: string[], accessibleProjectIds: string[]) => boolean;
+    // Zero accessible projects must not turn an existing inactive/foreign row
+    // into an apparently missing row eligible for dock-created inline fallback.
+    expect(needsLookup(['existing-task'], [])).toBe(true);
+    expect(needsLookup([], [])).toBe(false);
 
     expect(summaryFn).toMatch(
       /collectWidgetSummaryRowsById<TaskRow>\([\s\S]*?\.from\('tasks'\)[\s\S]*?\.select<TaskRow\[\]>\([^)]*status[^)]*deleted_at[^)]*\)[\s\S]*?\.in\('id', chunk\)/,

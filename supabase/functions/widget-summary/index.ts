@@ -1572,7 +1572,9 @@ Deno.serve(async (req: Request) => {
   // Wave 2：tasks 校验 / projects 校验 这 2 个查询依赖 wave1 解出的 taskIds/projectIds，
   // dockCount/dockWatermark 已在 wave1 RPC 内一次性算出，这里无需再查。
   const accessibleProjectIdSet = new Set(accessibleProjectIds);
-  const needsTaskLookup = taskIds.length > 0 && accessibleProjectIds.length > 0;
+  // Existence checks remain necessary even when no project is accessible:
+  // an existing inactive/foreign row must never masquerade as an inline task.
+  const needsTaskLookup = taskIds.length > 0;
   const needsProjectLookup = projectIds.length > 0 && accessibleProjectIds.length > 0;
   const [
     taskLookupResult,
