@@ -1310,6 +1310,97 @@ class NanoflowWidgetDurableReplayTest {
     }
   }
 
+  @Test
+  fun `missing privacy preference is treated as disabled during gate review recovery`() = runBlocking {
+    withBoundStore("device-gate-privacy-null", 66, 14_066) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      context.widgetDataStore.edit { prefs ->
+        prefs.remove(booleanPreferencesKey("settings.privacyMode"))
+      }
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-privacy-null",
+        "operation-gate-privacy-null",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+
+      val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "needs-review")
+      assertEquals(NanoflowWidgetGateVisualRecoveryKind.NEEDS_REVIEW, recovery.kind)
+      assertNotNull(recovery.ticket)
+      assertEquals(WIDGET_GATE_REPLAY_REVIEW_CODE, store.readSummary(appWidgetId)?.code)
+    }
+  }
+
+  @Test
+  fun `gate recovery rechecks widget instance inside the commit transaction`() = runBlocking {
+    withBoundStore("device-gate-instance-race", 67, 14_067) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-instance-race",
+        "operation-gate-instance-race",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val repository = NanoflowWidgetRepository(context, store)
+      assertTrue(
+        repository.applyOptimisticBlackBoxAction(
+          appWidgetId,
+          entryId,
+          BlackBoxEntryAction.READ,
+          event,
+        ) is WidgetOptimisticResult.Committed,
+      )
+      val optimistic = assertNotNull(store.readSummary(appWidgetId))
+      gateRecoveryBeforeCommitForTest = {
+        store.persistInstanceId(appWidgetId, "instance-replaced-before-commit")
+      }
+      try {
+        val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "rejected")
+        assertEquals(NanoflowWidgetGateVisualRecoveryKind.NOT_APPLIED, recovery.kind)
+        assertEquals(optimistic, store.readSummary(appWidgetId))
+      } finally {
+        gateRecoveryBeforeCommitForTest = null
+      }
+    }
+
+    withBoundStore("device-gate-instance-review-race", 68, 14_068) { context, store, _, appWidgetId ->
+      val entryId = "entry-$appWidgetId"
+      commitGateSummary(store, appWidgetId, gateSummary(entryId, "private gate payload"))
+      val binding = assertNotNull(store.readBinding())
+      val instanceId = assertNotNull(store.readInstanceId(appWidgetId))
+      val event = event(
+        "gate-instance-review-race",
+        "operation-gate-instance-review-race",
+        "gate-action",
+        appWidgetId,
+        binding.deviceId,
+        binding.bindingGeneration,
+      ).copy(appWidgetInstanceId = instanceId)
+      val before = assertNotNull(store.readSummary(appWidgetId))
+      gateRecoveryBeforeCommitForTest = {
+        store.persistInstanceId(appWidgetId, "instance-replaced-before-review-commit")
+      }
+      try {
+        val recovery = store.recoverGateOptimisticVisual(appWidgetId, event, "needs-review")
+        assertEquals(NanoflowWidgetGateVisualRecoveryKind.NOT_APPLIED, recovery.kind)
+        assertEquals(before, store.readSummary(appWidgetId))
+        assertNull(store.readSummary(appWidgetId)?.code)
+      } finally {
+        gateRecoveryBeforeCommitForTest = null
+      }
+    }
+  }
+
   private suspend fun commitGateSummary(
     store: NanoflowWidgetStore,
     appWidgetId: Int,

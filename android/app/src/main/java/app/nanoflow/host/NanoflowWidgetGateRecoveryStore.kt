@@ -44,6 +44,8 @@ internal data class NanoflowWidgetGateVisualRecovery(
 
 internal const val WIDGET_GATE_REPLAY_REVIEW_CODE = "WIDGET_GATE_REPLAY_REVIEW_REQUIRED"
 
+internal var gateRecoveryBeforeCommitForTest: (suspend () -> Unit)? = null
+
 internal fun MutablePreferences.removeGateRollbackPreimages() {
   val preimageKeys = asMap().keys.filter { key ->
     key.name.startsWith("instance.") && key.name.contains(".gateRollback.")
@@ -122,6 +124,7 @@ internal suspend fun NanoflowWidgetStore.recoverGateOptimisticVisual(
   if (readInstanceId(appWidgetId) != event.appWidgetInstanceId) {
     return NanoflowWidgetGateVisualRecovery(NanoflowWidgetGateVisualRecoveryKind.NOT_APPLIED)
   }
+  gateRecoveryBeforeCommitForTest?.invoke()
 
   if (preimage == null) {
     val current = attempt.summary ?: return NanoflowWidgetGateVisualRecovery(
@@ -135,7 +138,9 @@ internal suspend fun NanoflowWidgetStore.recoverGateOptimisticVisual(
       attempt.ticket,
       NanoflowWidgetAuthoritativeRefreshCommit(summary = review),
       validateBeforeCommit = { prefs ->
-        prefs[gateRecoveryPrivacyModeKey] == privacyMode && prefs[key] == null
+        (prefs[gateRecoveryPrivacyModeKey] == true) == privacyMode &&
+          prefs[key] == null &&
+          prefs[instanceIdKey(appWidgetId)] == event.appWidgetInstanceId
       },
     ) {
       remove(key)
@@ -176,9 +181,10 @@ internal suspend fun NanoflowWidgetStore.recoverGateOptimisticVisual(
     NanoflowWidgetAuthoritativeRefreshCommit(summary = restored),
     validateBeforeCommit = { prefs ->
       preimageRaw != null && prefs[key] == preimageRaw &&
-        prefs[gateRecoveryPrivacyModeKey] == privacyMode &&
+        (prefs[gateRecoveryPrivacyModeKey] == true) == privacyMode &&
         prefs[widgetAuthoritativePublicationEpochKey(appWidgetId)] == preimage.optimisticPublicationEpoch &&
-        prefs[selectedKey] == preimage.optimisticSelectedEntryId
+        prefs[selectedKey] == preimage.optimisticSelectedEntryId &&
+        prefs[instanceIdKey(appWidgetId)] == event.appWidgetInstanceId
     },
   ) {
     preimage.previousSelectedEntryId?.let { this[selectedKey] = it } ?: remove(selectedKey)
