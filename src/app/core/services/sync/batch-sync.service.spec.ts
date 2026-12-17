@@ -64,6 +64,7 @@ describe('BatchSyncService owner isolation', () => {
   const mockSupabase = {
     isConfigured: true,
     client: vi.fn(() => mockClient),
+    clientAsync: vi.fn(async () => mockClient),
   };
 
   const loggerCategory = {
@@ -133,6 +134,7 @@ describe('BatchSyncService owner isolation', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockSupabase.clientAsync.mockReset().mockResolvedValue(mockClient);
     resetBrowserNetworkSuspensionTrackingForTests();
     setVisibilityState('visible');
     taskLookupRows = [];
@@ -195,6 +197,41 @@ describe('BatchSyncService owner isolation', () => {
     };
 
     service.setCallbacks(callbacks);
+  });
+
+  it('waits for deferred SDK readiness before saving without creating a failed retry', async () => {
+    let ready!: (client: typeof mockClient) => void;
+    mockSupabase.clientAsync.mockReturnValueOnce(new Promise(resolve => { ready = resolve; }));
+    mockClient.auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'user-a' } } } });
+    const saving = service.saveProjectToCloud(createProject({ id: 'project-sdk-starting' }), 'user-a');
+    await Promise.resolve();
+    expect(callbacks.pushProject).not.toHaveBeenCalled();
+    ready(mockClient);
+    expect((await saving).success).toBe(true);
+    expect(callbacks.addToRetryQueueDurably).not.toHaveBeenCalled();
+    expect(mockSupabase.client).not.toHaveBeenCalled();
+  });
+
+  it('does not write through a client that finishes initialization after session retirement', async () => {
+    let ready!: (client: typeof mockClient) => void;
+    mockSupabase.clientAsync.mockReturnValueOnce(new Promise(resolve => { ready = resolve; }));
+    const saving = service.saveProjectToCloud(createProject({ id: 'project-stale-sdk' }), 'user-a');
+    await Promise.resolve();
+    for (const reset of sessionResetCallbacks.values()) reset('owner-switch' as SessionRuntimeResetReason);
+    ready(mockClient);
+    expect((await saving).success).toBe(false);
+    expect(callbacks.pushProject).not.toHaveBeenCalled();
+    expect(mockClient.auth.getSession).not.toHaveBeenCalled();
+  });
+
+  it('retains initialization failure as a deferred result and retries when the SDK becomes ready', async () => {
+    mockSupabase.clientAsync.mockRejectedValueOnce(new Error('deferred SDK import unavailable'));
+    const project = createProject({ id: 'project-sdk-offline' });
+    const deferred = await service.saveProjectToCloud(project, 'user-a');
+    expect(deferred).toEqual(expect.objectContaining({ success: false, deferred: true }));
+    expect(callbacks.pushProject).not.toHaveBeenCalled();
+    mockClient.auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'user-a' } } } });
+    expect((await service.saveProjectToCloud(project, 'user-a')).success).toBe(true);
   });
 
   it('session owner 不匹配时不应调用 pushProject，而应回退到原 owner 重试队列', async () => {

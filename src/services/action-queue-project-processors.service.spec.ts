@@ -1089,6 +1089,21 @@ describe('ActionQueueProjectProcessorsService', () => {
     expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
   });
 
+  it('project:update client readiness deferral retains the operation without a failed retry', async () => {
+    const project = createProject({ id: 'proj-client-starting', pendingSync: true, syncSource: 'synced' });
+    projectSave.save.mockResolvedValueOnce({
+      success: false, deferred: true, failureReason: 'supabase client unavailable for project sync',
+    });
+    const result = await processor('project:update')(projectAction('update', project));
+    expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
+    expect(actionQueue.deferRetry).toHaveBeenCalledWith(expect.objectContaining({
+      details: expect.objectContaining({ retryable: true, deferred: true }),
+    }));
+    expect(actionQueue.failRetry).not.toHaveBeenCalled();
+    expect(actionQueue.markActionSyncedRemotely).not.toHaveBeenCalled();
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).not.toHaveBeenCalled();
+  });
+
   it('project:delete 成功时应携带 operationId 并清理同项目挂起 mutation', async () => {
     const action = projectDeleteAction('proj-delete-queued');
 
