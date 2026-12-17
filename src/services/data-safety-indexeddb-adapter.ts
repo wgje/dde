@@ -9,6 +9,7 @@ import {
   validateDataSafetyExportPackage,
   type DataSafetyAppSnapshot,
   type DataSafetyDeadLetterItem,
+  type DataSafetyEntityRecord,
   type DataSafetyExportPackage,
   type DataSafetyLastWriteExplain,
   type DataSafetyLocalStateSnapshot,
@@ -17,6 +18,7 @@ import {
   type DataSafetyReplayEntry,
   type DataSafetyRestorePlan,
   type DataSafetyRetryQueueItem,
+  type DataSafetySyncCursorRecord,
 } from './data-safety-package';
 import {
   assertLegacyActionReviewOwnerEnvelope,
@@ -41,12 +43,16 @@ import {
 } from './sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import {
+  assessPrimaryRawEvidenceForStrictExport,
+  PrimaryRawEvidenceRequiredError,
+  readPrimaryRawEvidence,
+  type PrimaryRawEvidence,
+} from './primary-raw-evidence';
+import {
   clearDataSafetyRestoreMarker,
   claimExpiredDataSafetyRestoreMarker,
   collectTombstoneRestoreValidationErrors,
   formatRestoreError,
-  getAllFromStore,
-  getFromStore,
   hasDataSafetyRestoreMarkerSentinelOwnership,
   isEntityRecord,
   isDataSafetyRestoreMarkerActive,
@@ -78,10 +84,10 @@ import {
 } from './data-safety-pending-snapshot.helpers';
 
 interface IndexedDbDataSafetySnapshotRows {
-  projects: UnknownRecord[];
-  tasks: UnknownRecord[];
-  connections: UnknownRecord[];
-  syncCursors: UnknownRecord[];
+  projects: DataSafetyEntityRecord[];
+  tasks: DataSafetyEntityRecord[];
+  connections: DataSafetyEntityRecord[];
+  syncCursors: DataSafetySyncCursorRecord[];
   meta: UnknownRecord | null;
 }
 
@@ -180,6 +186,15 @@ export async function exportDataSafetyPackageFromIndexedDb(
   db: IDBDatabase,
   options: IndexedDbDataSafetyExportOptions,
 ): Promise<DataSafetyExportPackage> {
+  const primaryStoreEvidence = await readPrimaryRawEvidence({ db });
+  const primaryAssessment = assessPrimaryRawEvidenceForStrictExport(
+    primaryStoreEvidence,
+    options.ownerUserId,
+  );
+  if (primaryAssessment.requiresRawEvidence) {
+    throw new PrimaryRawEvidenceRequiredError(primaryAssessment);
+  }
+  const rows = readStrictPrimaryRows(primaryStoreEvidence);
   // Synchronous owner fence before any async work, with full union validation (foreign/rebind rejects).
   const pendingWrites = collectExportPendingWrites(
     options.ownerUserId,
@@ -191,13 +206,6 @@ export async function exportDataSafetyPackageFromIndexedDb(
     pendingWrites,
     durableJournal,
   );
-  const [projects, tasks, connections, syncCursors, meta] = await Promise.all([
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.projects),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.tasks),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.connections),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.syncCursors),
-    getFromStore<UnknownRecord>(db, DB_CONFIG.stores.meta, 'meta'),
-  ]);
   const retryQueue = options.retryQueue ?? [];
   const localMutationRecovery = await exportLocalMutationRecoveryEvidence(options.ownerUserId);
   const focusConflictArchives = await readFocusConflictArchiveBackupRecord(options.ownerUserId);
@@ -217,7 +225,7 @@ export async function exportDataSafetyPackageFromIndexedDb(
     ?? captureLegacyActionReviewForOwner(options.ownerUserId);
 
   return buildDataSafetyExportPackageFromRows(
-    { projects, tasks, connections, syncCursors, meta },
+    rows,
     { retryQueue, actionQueue, deadLetters, focusConflictArchives, localMutationRecovery },
     { ...options, offlineSnapshots, legacyActionReview },
     offlineCommandStoreExport,
@@ -268,13 +276,11 @@ function buildDataSafetyExportPackageFromRows(
   options: IndexedDbDataSafetyExportOptions,
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>,
 ): DataSafetyExportPackage {
-  const syncCursors = rows.syncCursors.filter(isSyncCursorRecord);
-
   const localData = {
-    projects: rows.projects.filter(isEntityRecord),
-    tasks: rows.tasks.filter(isEntityRecord),
-    connections: rows.connections.filter(isEntityRecord),
-    syncCursors,
+    projects: rows.projects,
+    tasks: rows.tasks,
+    connections: rows.connections,
+    syncCursors: rows.syncCursors,
     meta: rows.meta,
   };
   const legacyRetryReviewDevice = options.legacyRetryReviewDevice ?? captureLegacyRetryReviewDeviceRecovery();
@@ -299,7 +305,7 @@ function buildDataSafetyExportPackageFromRows(
       lastSyncTime: readLastSyncTime(rows.meta),
       pendingCount: queues.retryQueue.length + queues.actionQueue.length,
     },
-    projectCursors: syncCursors.map(cursor => ({
+    projectCursors: rows.syncCursors.map(cursor => ({
       projectId: parseProjectIdFromCursorKey(cursor['key']),
       userId: options.ownerUserId,
       cursor: cursor['cursor'] ?? cursor,
@@ -340,6 +346,20 @@ function buildDataSafetyExportPackageFromRows(
     replayLog: options.replayLog ?? [],
     lastWriteExplain: options.lastWriteExplain ?? null,
   });
+}
+
+function readStrictPrimaryRows(evidence: PrimaryRawEvidence): IndexedDbDataSafetySnapshotRows {
+  const storeRows = <T>(storeName: string): T[] => (
+    evidence.stores.find(store => store.name === storeName)?.rows.map(row => row.value as T) ?? []
+  );
+  const metaRows = storeRows<UnknownRecord>(DB_CONFIG.stores.meta);
+  return {
+    projects: storeRows<DataSafetyEntityRecord>(DB_CONFIG.stores.projects),
+    tasks: storeRows<DataSafetyEntityRecord>(DB_CONFIG.stores.tasks),
+    connections: storeRows<DataSafetyEntityRecord>(DB_CONFIG.stores.connections),
+    syncCursors: storeRows<DataSafetySyncCursorRecord>(DB_CONFIG.stores.syncCursors),
+    meta: metaRows[0] ?? null,
+  };
 }
 
 function isPendingOfflineCommand(status: unknown): boolean {

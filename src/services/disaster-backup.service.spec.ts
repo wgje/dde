@@ -64,6 +64,11 @@ import {
   buildTaskReplayIdentityConflictError,
 } from './action-queue-task-conflict-evidence.helpers';
 import { buildDeadLetterRetryAction } from './action-queue-storage-dead-letter-transition.helpers';
+import { DB_CONFIG } from '../app/core/state/persistence/indexeddb.service';
+import {
+  PRIMARY_RAW_EVIDENCE_REQUIRED_CODE,
+  PrimaryRawEvidenceRequiredError,
+} from './primary-raw-evidence';
 
 import {
   createBackupTableClient,
@@ -159,6 +164,34 @@ function createLocalBackupService(
       ? [{ provide: RetryQueueService, useFactory: retryQueueFactory }]
       : []),
   ] }).get(DisasterBackupService);
+}
+
+async function seedPrimaryDatabase(rows: Array<[string, Record<string, unknown>]> = []): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open(DB_CONFIG.name, DB_CONFIG.version);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.projects)) db.createObjectStore(DB_CONFIG.stores.projects, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.tasks)) db.createObjectStore(DB_CONFIG.stores.tasks, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.connections)) db.createObjectStore(DB_CONFIG.stores.connections, { keyPath: 'id' });
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.meta)) db.createObjectStore(DB_CONFIG.stores.meta, { keyPath: 'key' });
+      if (!db.objectStoreNames.contains(DB_CONFIG.stores.syncCursors)) db.createObjectStore(DB_CONFIG.stores.syncCursors, { keyPath: 'key' });
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      if (rows.length === 0) {
+        db.close();
+        resolve();
+        return;
+      }
+      const tx = db.transaction([...new Set(rows.map(([store]) => store))], 'readwrite');
+      for (const [storeName, value] of rows) tx.objectStore(storeName).put(value);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+      tx.onabort = () => { db.close(); reject(tx.error ?? new Error('primary seed aborted')); };
+    };
+    request.onerror = () => reject(request.error);
+  });
 }
 
 function createRemoteBackupService(
@@ -569,6 +602,96 @@ describe('DisasterBackupService', () => {
     } finally {
       getItemSpy.mockRestore();
     }
+  });
+
+  it('rejects filtered primary evidence strictly and preserves exact raw rows through the raw exit', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1', name: 'valid' }],
+      [DB_CONFIG.stores.projects, { id: '', name: 'broken project' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-1' }],
+      [DB_CONFIG.stores.connections, { id: 'connection-1' }],
+      [DB_CONFIG.stores.meta, { key: 'meta' }],
+      [DB_CONFIG.stores.meta, { key: 'extra-meta', raw: 'unrepresented' }],
+    ]);
+    const service = createLocalBackupService();
+
+    const error = await service.buildLocalBlob([createProject()], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).code).toBe(PRIMARY_RAW_EVIDENCE_REQUIRED_CODE);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.invalidEntityRowCounts)
+      .toMatchObject({ [DB_CONFIG.stores.projects]: 1 });
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.unexpectedMetaRowCount).toBe(2);
+
+    const raw = await service.readRawExportEvidence(
+      () => [createProject()],
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+    const primary = raw.localState.primaryStoreEvidence;
+    expect(primary).toMatchObject({ restorable: false, deviceScoped: true, ownerProven: false });
+    expect(primary?.stores.find(store => store.name === DB_CONFIG.stores.projects)?.rows)
+      .toContainEqual({ physicalKey: '', physicalKeyKind: 'string', value: { id: '', name: 'broken project' } });
+    expect(primary?.stores.find(store => store.name === DB_CONFIG.stores.meta)?.rows).toEqual([
+      { physicalKey: 'extra-meta', physicalKeyKind: 'string', value: { key: 'extra-meta', raw: 'unrepresented' } },
+      { physicalKey: 'meta', physicalKeyKind: 'string', value: { key: 'meta' } },
+    ]);
+  });
+
+  it('returns explicit partial companion coverage while retaining a foreign primary cursor row', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.syncCursors, {
+        key: 'project:user-1:project-1',
+        scope: 'task',
+        userId: 'user-2',
+        projectId: 'project-1',
+        cursor: { updatedAt: '2026-03-11T00:00:00.000Z', entityType: 'task', id: 'task-9' },
+        committedAt: '2026-03-11T00:00:01.000Z',
+      }],
+    ]);
+
+    const raw = await createLocalBackupService().readRawExportEvidence(
+      () => [createProject()],
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+
+    expect(raw.localState.partialEvidence?.reasonCodes).toEqual(
+      expect.arrayContaining(['owner-scoped-evidence-unverified', 'companion-owner-mismatch']),
+    );
+    expect(raw.localState.coverage).toMatchObject({
+      cursorStoreRead: false,
+      cursors: { missingProjectIds: ['project-1'] },
+    });
+    expect(raw.localState.primaryStoreEvidence).toMatchObject({
+      restorable: false,
+      deviceScoped: true,
+      ownerProven: false,
+    });
+    const cursorStore = raw.localState.primaryStoreEvidence?.stores
+      .find(store => store.name === DB_CONFIG.stores.syncCursors);
+    expect(cursorStore?.rows).toEqual([expect.objectContaining({
+      physicalKey: 'project:user-1:project-1',
+      value: expect.objectContaining({ userId: 'user-2' }),
+    })]);
+  });
+
+  it('rejects raw export when the owner changes while primary evidence is being read', async () => {
+    await seedPrimaryDatabase([[DB_CONFIG.stores.projects, { id: 'project-1' }]]);
+    let ownerUserId = 'user-1';
+    const service = createLocalBackupService([], undefined, undefined, () => ownerUserId);
+    const originalOpenCursor = IDBObjectStore.prototype.openCursor;
+    vi.spyOn(IDBObjectStore.prototype, 'openCursor').mockImplementation(function (this: IDBObjectStore) {
+      const request = originalOpenCursor.call(this);
+      ownerUserId = 'user-2';
+      return request;
+    });
+
+    await expect(service.readRawExportEvidence(
+      () => [createProject()],
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    )).rejects.toThrow(/owner changed/i);
   });
 
   it('buildLocalPayload should export the current owner dock snapshot', async () => {
@@ -1479,10 +1602,16 @@ describe('DisasterBackupService', () => {
     vi.stubGlobal('Blob', blobConstructor);
 
     try {
-      await expect(injector.get(DisasterBackupService).buildLocalBlob([createProject()], {
+      const error = await injector.get(DisasterBackupService).buildLocalBlob([createProject()], {
         autoBackupEnabled: false,
         autoBackupIntervalMs: 900000,
-      })).rejects.toThrow(/sync cursor/i);
+      }).then(() => null, (rejected: unknown) => rejected);
+      expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+      expect((error as PrimaryRawEvidenceRequiredError).assessment).toMatchObject({
+        cursorOwnerMismatchRowCount: 1,
+      });
+      expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons)
+        .toContain('cursor-owner-mismatch:1');
       expect(digest).not.toHaveBeenCalled();
       expect(blobConstructor).not.toHaveBeenCalled();
     } finally {

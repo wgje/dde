@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AuthService } from './auth.service';
 import { DisasterBackupService } from './disaster-backup.service';
 import { createBackupPreferenceEvidenceIncompleteError } from './disaster-backup-preference-evidence';
+import type { RawEvidenceRead } from './data-safety-export-evidence';
+import { PrimaryRawEvidenceRequiredError, type PrimaryRawEvidence } from './primary-raw-evidence';
 import { FullRecoveryDownloadService } from './full-recovery-download.service';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
@@ -136,7 +138,82 @@ function rawEvidenceFixture() {
   };
 }
 
-function rawExportReadFixture() {
+function primaryRawEvidenceFixture(
+  rows: PrimaryRawEvidence['stores'][number]['rows'] = [],
+  structuredValueCount = 0,
+): PrimaryRawEvidence {
+  const store = (
+    name: PrimaryRawEvidence['stores'][number]['name'],
+    keyPath: 'id' | 'key',
+    storeRows: PrimaryRawEvidence['stores'][number]['rows'] = [],
+  ): PrimaryRawEvidence['stores'][number] => ({
+    name,
+    status: 'captured',
+    complete: true,
+    schema: { keyPath, autoIncrement: false, expectedKeyPath: keyPath, canonical: true },
+    rows: storeRows,
+    observedRowCount: storeRows.length,
+    failures: [],
+  });
+  return {
+    schemaVersion: 1,
+    exportKind: 'raw-primary-store-evidence',
+    restorable: false,
+    deviceScoped: true,
+    ownerProven: false,
+    dbName: 'nanoflow-store-cache',
+    capturedAt: '2026-12-17T00:00:00.000Z',
+    coverage: {
+      status: 'complete',
+      complete: true,
+      storeNamesRequested: ['projects', 'tasks', 'connections', 'meta', 'sync_cursors'],
+      storeNamesRead: ['projects', 'tasks', 'connections', 'meta', 'sync_cursors'],
+      missingStoreNames: [],
+      schemaMismatchStoreNames: [],
+      failures: [],
+      structuredValueCount,
+    },
+    stores: [
+      store('projects', 'id', rows),
+      store('tasks', 'id'),
+      store('connections', 'id'),
+      store('meta', 'key'),
+      store('sync_cursors', 'key'),
+    ],
+  };
+}
+
+function primaryGraphRow(rowIndex: number, nodeCount: number): PrimaryRawEvidence['stores'][number]['rows'][number] {
+  return {
+    physicalKey: `project-${rowIndex}`,
+    physicalKeyKind: 'string',
+    value: {
+      encoding: 'primary-raw-value',
+      encodingVersion: 1,
+      type: 'StructuredCloneGraph',
+      root: { ref: 0 },
+      nodes: Array.from({ length: nodeCount }, (_, id) => ({
+        id,
+        type: 'Object',
+        properties: id === 0 ? [['id', `project-${rowIndex}`]] : [],
+      })),
+    },
+  };
+}
+
+function requirePrimaryRawEvidenceRequiredError(): PrimaryRawEvidenceRequiredError {
+  return new PrimaryRawEvidenceRequiredError({
+    requiresRawEvidence: true,
+    coverageStatus: 'partial',
+    reasons: ['filtered-cursor-rows:1'],
+    invalidEntityRowCounts: {},
+    invalidCursorRowCount: 1,
+    unexpectedMetaRowCount: 0,
+    schemaMismatchStoreNames: [],
+  });
+}
+
+function rawExportReadFixture(): RawEvidenceRead {
   const now = '2026-12-16T00:00:00.000Z';
   return {
     source: { projects: [], tasks: [], connections: [], syncCursors: [], meta: null },
@@ -389,6 +466,193 @@ describe('FullRecoveryDownloadService', () => {
     );
     expect(toast.success).not.toHaveBeenCalled();
     expect(service.rawEvidenceAvailable()).toBe(false);
+  });
+
+  it('exposes primary raw evidence through the existing raw exit and preserves codec anomalies', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(new PrimaryRawEvidenceRequiredError({
+      requiresRawEvidence: true,
+      coverageStatus: 'partial',
+      reasons: ['filtered-cursor-rows:1'],
+      invalidEntityRowCounts: {},
+      invalidCursorRowCount: 1,
+      unexpectedMetaRowCount: 0,
+      schemaMismatchStoreNames: [],
+    }));
+    const primaryRead = rawExportReadFixture();
+    primaryRead.localState.primaryStoreEvidence = {
+      schemaVersion: 1,
+      exportKind: 'raw-primary-store-evidence',
+      restorable: false,
+      deviceScoped: true,
+      ownerProven: false,
+      dbName: 'nanoflow-store-cache',
+      capturedAt: '2026-12-17T00:00:00.000Z',
+      coverage: {
+        status: 'partial',
+        complete: false,
+        storeNamesRequested: ['projects', 'tasks', 'connections', 'meta', 'sync_cursors'],
+        storeNamesRead: ['projects'],
+        missingStoreNames: ['tasks', 'connections', 'meta', 'sync_cursors'],
+        schemaMismatchStoreNames: [],
+        failures: [{ code: 'store-missing', storeName: 'tasks' }],
+      },
+      stores: [{
+        name: 'projects',
+        status: 'captured',
+        complete: true,
+        schema: { keyPath: null, autoIncrement: false, expectedKeyPath: 'id', canonical: false },
+        observedRowCount: 1,
+        failures: [],
+        rows: [{
+          physicalKey: {
+            encoding: 'primary-binary-key',
+            encodingVersion: 1,
+            constructorName: 'ArrayBuffer',
+            byteLength: 3,
+            bytes: [0, 1, 255],
+          },
+          physicalKeyKind: 'binary',
+          value: {
+            id: 'project-1',
+            nan: Number.NaN,
+            bigint: 7n,
+            date: new Date('2026-12-17T00:00:00.000Z'),
+            missing: undefined,
+          },
+        }],
+      }],
+    };
+    backup.readRawExportEvidence.mockResolvedValueOnce(primaryRead);
+
+    await expect(service.export()).rejects.toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect(service.rawEvidenceAvailable()).toBe(true);
+    await service.exportRawEvidence();
+
+    const downloaded = createObjectUrl.mock.calls[0]?.[0] as Blob;
+    const parsed = JSON.parse(await downloaded.text());
+    expect(parsed).toMatchObject({
+      exportKind: 'raw-evidence',
+      restorable: false,
+      reason: 'primary-raw-evidence-required',
+      localState: {
+        primaryStoreEvidence: {
+          deviceScoped: true,
+          ownerProven: false,
+        },
+      },
+    });
+    expect(parsed.encoding.anomalies.map((anomaly: { type: string }) => anomaly.type)).toEqual(
+      expect.arrayContaining(['nan', 'bigint', 'date', 'undefined']),
+    );
+    expect(parsed.localState.primaryStoreEvidence.stores[0].rows[0].physicalKey.bytes).toEqual([0, 1, 255]);
+    expect(toast.warning).toHaveBeenCalledWith(
+      '原始证据已导出（读取不完整）',
+      '仅供检查，不能直接恢复。',
+    );
+  });
+
+  it('downloads complete structured primary raw evidence without mislabeling it partial', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(new PrimaryRawEvidenceRequiredError({
+      requiresRawEvidence: true,
+      coverageStatus: 'complete',
+      reasons: ['structured-clone-values-require-raw-evidence'],
+      invalidEntityRowCounts: {},
+      invalidCursorRowCount: 0,
+      unexpectedMetaRowCount: 0,
+      schemaMismatchStoreNames: [],
+    }));
+    const raw = rawExportReadFixture();
+    const collision = '__NANOFLOW_PRIMARY_RAW_EVIDENCE_00000000-0000-4000-8000-000000000000-1__';
+    vi.spyOn(globalThis.crypto, 'randomUUID').mockReturnValue('00000000-0000-4000-8000-000000000000');
+    vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    const userPreferences = raw.localState['userPreferences'] as {
+      fields: { colorMode: { storage: { raw: string | null } } };
+    };
+    userPreferences.fields.colorMode.storage.raw = collision;
+    raw.localState.primaryStoreEvidence = primaryRawEvidenceFixture(
+      [primaryGraphRow(0, 1)],
+      1,
+    );
+    backup.readRawExportEvidence.mockResolvedValueOnce(raw);
+
+    await expect(service.export()).rejects.toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    await service.exportRawEvidence();
+
+    const downloaded = createObjectUrl.mock.calls[0]?.[0] as Blob;
+    const parsed = JSON.parse(await downloaded.text());
+    expect(parsed.localState.primaryStoreEvidence.coverage).toMatchObject({
+      status: 'complete',
+      complete: true,
+      structuredValueCount: 1,
+    });
+    expect(parsed.localState.primaryStoreEvidence.stores[0].rows[0].value).toMatchObject({
+      type: 'StructuredCloneGraph',
+      root: { ref: 0 },
+    });
+    expect(parsed.localState.userPreferences.fields.colorMode.storage.raw).toBe(collision);
+    expect(toast.warning).toHaveBeenCalledWith(
+      '原始证据已导出',
+      '仅供检查，不能直接恢复。',
+    );
+  });
+
+  it('downloads primary evidence over the generic node budget while preserving companion material', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(requirePrimaryRawEvidenceRequiredError());
+    const raw = rawExportReadFixture();
+    raw.localState.primaryStoreEvidence = primaryRawEvidenceFixture(
+      Array.from({ length: 20 }, (_, rowIndex) => primaryGraphRow(rowIndex, 3_000)),
+      20,
+    );
+    backup.readRawExportEvidence.mockResolvedValueOnce(raw);
+
+    await expect(service.export()).rejects.toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    await service.exportRawEvidence();
+
+    expect(createObjectUrl).toHaveBeenCalledOnce();
+    const downloaded = createObjectUrl.mock.calls[0]?.[0] as Blob;
+    const parsed = JSON.parse(await downloaded.text());
+    expect(parsed.localState.primaryStoreEvidence.stores[0].rows).toHaveLength(20);
+    expect(parsed.localState.primaryStoreEvidence.stores[0].rows[19].value.nodes).toHaveLength(3_000);
+    expect(parsed.localState.userPreferences.fields.colorMode.storage.raw).toBe('  "dark"  ');
+    expect(parsed.encoding.anomalyCount).toBe(0);
+    expect(toast.warning).toHaveBeenCalledWith(
+      '原始证据已导出',
+      '仅供检查，不能直接恢复。',
+    );
+  }, 15_000);
+
+  it('isolates an unencodable companion field as explicit partial while keeping primary evidence', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(requirePrimaryRawEvidenceRequiredError());
+    const raw = rawExportReadFixture();
+    raw.localState.primaryStoreEvidence = primaryRawEvidenceFixture([primaryGraphRow(0, 1)], 1);
+    raw.localState.offlineSnapshot = {
+      localStorage: null,
+      indexedDb: null,
+      pendingWrites: [new Map([['secret', 'payload']])],
+    };
+    backup.readRawExportEvidence.mockResolvedValueOnce(raw);
+
+    await expect(service.export()).rejects.toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    await service.exportRawEvidence();
+
+    expect(createObjectUrl).toHaveBeenCalledOnce();
+    const downloaded = createObjectUrl.mock.calls[0]?.[0] as Blob;
+    const parsed = JSON.parse(await downloaded.text());
+    expect(parsed.localState.offlineSnapshot).toMatchObject({
+      encoding: 'raw-export-field-omitted',
+      encodingVersion: 1,
+      field: 'localState.offlineSnapshot',
+      reason: 'map',
+    });
+    expect(parsed.localState.primaryStoreEvidence.stores[0].rows).toHaveLength(1);
+    expect(parsed.localState.userPreferences.fields.colorMode.storage.raw).toBe('  "dark"  ');
+    expect(parsed.localState.partialEvidence.reasonCodes).toContain(
+      'raw-export-field-omitted:localState.offlineSnapshot:map',
+    );
+    expect(toast.warning).toHaveBeenCalledWith(
+      '原始证据已导出（读取不完整）',
+      '仅供检查，不能直接恢复。',
+    );
   });
 
   it('does not expose raw evidence for a message-only divergence or generic failure', async () => {
