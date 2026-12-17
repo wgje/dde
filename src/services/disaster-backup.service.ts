@@ -82,6 +82,10 @@ import {
   PrimaryRawEvidenceRequiredError,
   readPrimaryRawEvidence,
 } from './primary-raw-evidence';
+import {
+  applyProjectionCoverageToAssessment,
+  assessPrimaryRawProjectionCoverage,
+} from './primary-raw-projection-coverage.helpers';
 
 /**
  * 允许被动态查询的备份表白名单
@@ -239,14 +243,17 @@ export class DisasterBackupService {
   ): Promise<BackupData> {
     const userId = this.resolveEffectiveUserId();
     const backupOwnerUserId = userId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
-    const visibleProjectIds = new Set(projects.map((project) => project.id));
+    // Freeze one input snapshot before the first await. The payload, local-state scope, and
+    // physical projection gate must all inspect the same authoritative caller snapshot.
+    const capturedProjects = structuredClone(projects);
+    const visibleProjectIds = new Set(capturedProjects.map((project) => project.id));
     const remoteReadState: RemoteBackupReadState = { deferred: false };
 
     await this.externalSourceLinks.ensureLoaded();
     if (this.resolveEffectiveUserId() !== userId) {
       throw new Error('Backup owner changed while external source links were loading');
     }
-    const payloadBase = this.buildProjectPayload(projects, userId);
+    const payloadBase = this.buildProjectPayload(capturedProjects, userId);
     const preferenceEvidence = await this.collectUserPreferences(
       userId,
       options,
@@ -269,6 +276,15 @@ export class DisasterBackupService {
     );
     if (primaryAssessment.requiresRawEvidence) {
       throw new PrimaryRawEvidenceRequiredError(primaryAssessment);
+    }
+    const projectionCoverage = assessPrimaryRawProjectionCoverage(
+      primaryStoreEvidence,
+      capturedProjects,
+    );
+    if (projectionCoverage.requiresRawEvidence) {
+      throw new PrimaryRawEvidenceRequiredError(
+        applyProjectionCoverageToAssessment(primaryAssessment, projectionCoverage),
+      );
     }
     const localState = await this.localStateReader.readLocalState(
       backupOwnerUserId,

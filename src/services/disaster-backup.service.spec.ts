@@ -69,6 +69,7 @@ import { DB_CONFIG } from '../app/core/state/persistence/indexeddb.service';
 import {
   PRIMARY_RAW_EVIDENCE_REQUIRED_CODE,
   PrimaryRawEvidenceRequiredError,
+  readPrimaryRawEvidence,
 } from './primary-raw-evidence';
 
 import {
@@ -693,6 +694,180 @@ describe('DisasterBackupService', () => {
       () => [createProject()],
       { ownerUserId: 'user-1', authFence: 'fence-user-1' },
     )).rejects.toThrow(/owner changed/i);
+  });
+
+  it('rejects strict export when captured physical entities are missing from the authoritative projection', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1', name: 'physical project' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-1', content: 'physical task', projectId: 'project-1' }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-1', source: 'task-1', target: 'task-1', projectId: 'project-1',
+      }],
+    ]);
+    const before = await readPrimaryRawEvidence();
+    const projected = { ...createProject(), id: 'project-extra', tasks: [], connections: [] };
+    const service = createLocalBackupService();
+
+    const error = await service.buildLocalBlob([projected], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'projection-missing-projects:1',
+        'projection-missing-tasks:1',
+        'projection-missing-connections:1',
+      ]),
+    );
+    expect((await readPrimaryRawEvidence()).stores).toEqual(before.stores);
+
+    const raw = await service.readRawExportEvidence(
+      () => [projected],
+      { ownerUserId: 'user-1', authFence: 'fence-user-1' },
+    );
+    expect(raw.localState.primaryStoreEvidence?.stores
+      .find(store => store.name === DB_CONFIG.stores.projects)?.rows)
+      .toContainEqual(expect.objectContaining({
+        physicalKey: 'project-1',
+        value: expect.objectContaining({ id: 'project-1' }),
+      }));
+  });
+
+  it('rejects projection mutation during deferred primary evidence so the gate and payload stay on one captured snapshot', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1' }],
+      [DB_CONFIG.stores.projects, { id: 'project-2' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-2', projectId: 'project-2' }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-2', source: 'task-2', target: 'task-2', projectId: 'project-2',
+      }],
+    ]);
+    const originalProjection: Array<ReturnType<typeof createProject>> = [
+      { ...createProject(), tasks: [], connections: [] },
+    ];
+    const lateProject = {
+      ...createProject(),
+      id: 'project-2',
+      tasks: [{ ...createProject().tasks[0], id: 'task-2' }],
+      connections: [{ ...createProject().connections[0], id: 'conn-2' }],
+    };
+    let mutated = false;
+    const originalOpenCursor = IDBObjectStore.prototype.openCursor;
+    const cursorSpy = vi.spyOn(IDBObjectStore.prototype, 'openCursor').mockImplementation(function (this: IDBObjectStore) {
+      const request = originalOpenCursor.call(this);
+      if (!mutated && this.name === DB_CONFIG.stores.tasks) {
+        mutated = true;
+        originalProjection.push(lateProject);
+      }
+      return request;
+    });
+
+    let error: unknown;
+    try {
+      error = await createLocalBackupService().buildLocalBlob(originalProjection, {
+        autoBackupEnabled: false,
+        autoBackupIntervalMs: 900000,
+      }).then(() => null, (rejected: unknown) => rejected);
+    } finally {
+      cursorSpy.mockRestore();
+    }
+
+    expect(mutated).toBe(true);
+    expect(originalProjection).toHaveLength(2);
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'projection-missing-projects:1',
+        'projection-missing-tasks:1',
+        'projection-missing-connections:1',
+      ]),
+    );
+  });
+
+  it('keeps strict export complete for newer, extra-memory, soft-deleted, and legacy projectId-less physical rows', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1', name: 'older physical project' }],
+      [DB_CONFIG.stores.tasks, {
+        id: 'task-1', content: 'older physical task', deletedAt: '2026-12-16T00:00:00.000Z',
+      }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-1', source: 'task-1', target: 'task-1', title: 'older physical connection',
+        deletedAt: '2026-12-16T00:00:00.000Z',
+      }],
+    ]);
+    const before = await readPrimaryRawEvidence();
+    const current = createProject();
+    current.name = 'newer memory project';
+    current.tasks[0].content = 'newer memory task';
+    current.tasks[0].deletedAt = '2026-12-16T00:00:00.000Z';
+    current.connections[0].title = 'newer memory connection';
+    current.connections[0].deletedAt = '2026-12-16T00:00:00.000Z';
+    const extra = {
+      ...createProject(),
+      id: 'project-extra',
+      name: 'extra memory project',
+      tasks: [{ ...current.tasks[0], id: 'task-extra', content: 'extra memory task' }],
+      connections: [{ ...current.connections[0], id: 'conn-extra', title: 'extra memory connection' }],
+    };
+
+    const { payload } = await createLocalBackupService().buildLocalBlob([current, extra], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    });
+
+    expect(payload.projects.map(project => project.id)).toEqual(['project-1', 'project-extra']);
+    expect(payload.tasks.find(item => item.id === 'task-1')?.content).toBe('newer memory task');
+    expect(payload.tasks.find(item => item.id === 'task-extra')?.content).toBe('extra memory task');
+    expect(payload.connections.find(item => item.id === 'conn-1')?.title).toBe('newer memory connection');
+    expect(payload.connections.find(item => item.id === 'conn-extra')?.title).toBe('extra memory connection');
+    expect((await readPrimaryRawEvidence()).stores).toEqual(before.stores);
+  });
+
+  it('rejects cross-project foreign assignment even when the entity ID exists in memory', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1' }],
+      [DB_CONFIG.stores.projects, { id: 'project-2' }],
+      [DB_CONFIG.stores.tasks, { id: 'task-1', projectId: 'project-1' }],
+      [DB_CONFIG.stores.connections, {
+        id: 'conn-1', source: 'task-1', target: 'task-1', projectId: 'project-1',
+      }],
+    ]);
+    const before = await readPrimaryRawEvidence();
+    const projectOne = { ...createProject(), tasks: [], connections: [] };
+    const projectTwo = { ...createProject(), id: 'project-2' };
+
+    const error = await createLocalBackupService().buildLocalBlob([projectOne, projectTwo], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment.reasons).toEqual(
+      expect.arrayContaining([
+        'projection-task-project-mismatch:1',
+        'projection-connection-project-mismatch:1',
+      ]),
+    );
+    expect((await readPrimaryRawEvidence()).stores).toEqual(before.stores);
+  });
+
+  it('keeps foreign physical owners fail-closed before projection coverage', async () => {
+    await seedPrimaryDatabase([
+      [DB_CONFIG.stores.projects, { id: 'project-1', ownerUserId: 'user-2' }],
+    ]);
+    const projected = { ...createProject(), tasks: [], connections: [] };
+
+    const error = await createLocalBackupService().buildLocalBlob([projected], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    }).then(() => null, (rejected: unknown) => rejected);
+
+    expect(error).toBeInstanceOf(PrimaryRawEvidenceRequiredError);
+    expect((error as PrimaryRawEvidenceRequiredError).assessment).toMatchObject({
+      entityOwnerMismatchRowCounts: { projects: 1, tasks: 0, connections: 0 },
+    });
   });
 
   it('buildLocalPayload should export the current owner dock snapshot', async () => {
