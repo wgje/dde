@@ -4,6 +4,7 @@ const predecessor = require('./codegraph-nanoflow-overlay-v1-schema-graph.cjs');
 const EXTENSION_ID = 'nanoflow-current-metadata/2';
 const NODE_METADATA_ORDERS = Object.freeze([
   ['route-target', [['relation', 'framework', 'path']]],
+  ['@none:route', [['framework', 'path', 'pathMatch']]],
   ['migration-constraint-validation', [['relation', 'table']]],
   ['migration-constraint', [
     ['relation', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onDeleteColumns', 'notValid'],
@@ -19,6 +20,19 @@ function canonical(value) {
 }
 function freeze(value) { if (value && typeof value === 'object') { for (const child of Object.values(value)) freeze(child); Object.freeze(value); } return value; }
 const descriptor = JSON.parse(JSON.stringify(predecessor));
+const genericInterfaceMethodNodeOrder = [
+  'id', 'kind', 'name', 'qualifiedName', 'filePath', 'language',
+  'startLine', 'endLine', 'startColumn', 'endColumn', 'docstring',
+  'signature', 'typeParameters', 'updatedAt',
+];
+const methodNodeOrders = descriptor.nodeOrdersByKind.find(([kind]) => kind === 'method')[1];
+if (!methodNodeOrders.some(order => JSON.stringify(order) === JSON.stringify(genericInterfaceMethodNodeOrder))) {
+  methodNodeOrders.push([...genericInterfaceMethodNodeOrder]);
+}
+const nodeObjectRule = descriptor.objectRules.find(([name]) => name === 'graph.nodes[]');
+if (!nodeObjectRule[2].some(order => JSON.stringify(order) === JSON.stringify(genericInterfaceMethodNodeOrder))) {
+  nodeObjectRule[2].push([...genericInterfaceMethodNodeOrder]);
+}
 for (const [relation, orders] of NODE_METADATA_ORDERS) {
   const row = descriptor.nodeMetadataOrders.find(([name]) => name === relation);
   if (row) row[1].push(...orders); else descriptor.nodeMetadataOrders.push([relation, orders]);
