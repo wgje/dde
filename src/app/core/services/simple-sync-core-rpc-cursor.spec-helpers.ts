@@ -139,11 +139,14 @@ export function registerSimpleSyncCoreRpcCursorSpecs(context: SimpleSyncCoreRpcS
       expect(service.getLastSyncTime('project-1')).toBe('2026-04-29T08:00:30.000Z');
     });
 
-    it('checkForDrift should ignore already-processed rows returned by the safety lookback window', async () => {
+    it.each([
+      { rowTimestamp: '2026-04-29T08:00:29.000Z', replayBoundary: false },
+      { rowTimestamp: '2026-04-29T08:00:30.000Z', replayBoundary: true },
+    ])('checkForDrift filters older lookback rows but replays the timestamp boundary: $replayBoundary', async ({ rowTimestamp, replayBoundary }) => {
       const taskRows = [{
         id: 'task-a',
         title: 'Task A',
-        content: 'old',
+        content: 'lookback row',
         stage: 1,
         parent_id: null,
         order: 0,
@@ -151,7 +154,7 @@ export function registerSimpleSyncCoreRpcCursorSpecs(context: SimpleSyncCoreRpcS
         status: 'active',
         x: 0,
         y: 0,
-        updated_at: '2026-04-29T08:00:30.000Z',
+        updated_at: rowTimestamp,
         deleted_at: null,
         short_id: 'aaaa',
         attachments: [],
@@ -164,7 +167,7 @@ export function registerSimpleSyncCoreRpcCursorSpecs(context: SimpleSyncCoreRpcS
         title: '',
         description: '',
         deleted_at: null,
-        updated_at: '2026-04-29T08:00:30.000Z',
+        updated_at: rowTimestamp,
       }];
       const taskQuery = createOrderedQuery(taskRows);
       const connectionQuery = createOrderedQuery(connectionRows);
@@ -183,7 +186,25 @@ export function registerSimpleSyncCoreRpcCursorSpecs(context: SimpleSyncCoreRpcS
 
       const drift = await service.checkForDrift('project-1');
 
-      expect(drift).toEqual({ tasks: [], connections: [], nextCursor: null });
+      if (replayBoundary) {
+        // A task can become visible after a same-timestamp connection advanced the cursor.
+        expect(drift.tasks.map((task: { id: string }) => task.id)).toEqual(['task-a']);
+        expect(drift.tasks[0].content).toBe('lookback row');
+        expect(drift.connections.map((connection: { id: string }) => connection.id)).toEqual(['conn-z']);
+        expect(drift.nextCursor).toEqual({
+          updatedAt: '2026-04-29T08:00:30.000Z',
+          entityType: 'connection',
+          id: 'conn-z',
+        });
+      } else {
+        expect(drift).toEqual({ tasks: [], connections: [], nextCursor: null });
+      }
+      expect(service.getProjectSyncCursor('project-1')).toEqual({
+        updatedAt: '2026-04-29T08:00:30.000Z',
+        entityType: 'connection',
+        id: 'conn-z',
+      });
+      expect(mockSyncCursorPersistence.commitProjectCursor).not.toHaveBeenCalled();
     });
 
     it('checkForDrift should keep same-timestamp rows that sort after the persisted combination cursor', async () => {
