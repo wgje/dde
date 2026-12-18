@@ -80,7 +80,7 @@
 
     <!-- 内容区域 -->
     <div class="dashboard-main min-h-0 flex-1 space-y-3 overflow-y-auto p-3 custom-scrollbar sm:space-y-4 sm:p-4">
-      @if (manualSyncResult(); as result) {
+      @if (manualSyncPresentation(); as result) {
         <div class="manual-sync-result" role="status" aria-live="polite" data-testid="manual-sync-result">
           <strong>{{ result.title }}</strong>
           <p>{{ result.message }}</p>

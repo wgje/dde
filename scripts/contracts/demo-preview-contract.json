@@ -180,7 +180,7 @@
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
       "scenario": {
         "widget": "dashboard",
-        "state": "conflicts-queue-blocked"
+        "state": "queue-completed-result"
       }
     },
     "app-flow-batch-delete-dialog": {

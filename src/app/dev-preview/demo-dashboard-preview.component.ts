@@ -52,6 +52,7 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     this.previewColorMode.set(value.endsWith('-dark') ? 'dark' : explicitLight ? 'light' : null);
     const baseState = value.replace(/-(dark|light)$/, '');
     this.memory.reset(baseState === 'conflicts-empty' ? 'status' : baseState);
+    if (baseState === 'queue-completed-before') this.memory.reset('queue');
     if (baseState === 'conflicts-empty') {
       this.memory.currentUserId.set('preview-owner');
       this.memory.queueSize.set(38);
@@ -103,6 +104,11 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
       this.dashboard.conflictRecoveryMessage.set(null);
     }
     if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
+    if (value === 'queue-completed-result' || value === 'queue-completed-before') {
+      this.dashboard.manualSyncResult.set({ title: '本次已同步 1 项',
+        message: '另有 1 项冲突、失败或历史记录待核对。', requiresConflictReview: true,
+        completedSync: { ownerUserId: this.memory.currentUserId(), explanations: [] } });
+    }
     if (value === 'conflicts-queue-unknown') this.dashboard.manualSyncResult.set(null);
     if (value === 'conflicts-queue-unknown-result') {
       this.dashboard.manualSyncResult.set({

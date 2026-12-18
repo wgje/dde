@@ -25,6 +25,26 @@ async function settleExport(): Promise<void> {
 }
 
 describe('DemoDashboardPreviewComponent', () => {
+  it('mounts a completed pass with current counts and never replays on a result link', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const fixture = await render('queue-completed-result');
+    try {
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      const banner = fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]');
+      expect(banner.textContent).toContain('本次已同步 1 项');
+      expect(banner.textContent).not.toContain('另有 1 项');
+      expect(banner.querySelector('button')).toBeNull();
+      fixture.componentInstance.memory.conflictCount.set(1);
+      fixture.detectChanges();
+      expect(banner.textContent).toContain('冲突与历史记录待确认');
+      expect(banner.querySelector('button')).toBeNull();
+      fixture.componentInstance.memory.conflictCount.set(0);
+      fixture.detectChanges();
+      expect(banner.querySelector('button')).toBeNull();
+      expect(dashboard.manualSyncResult()?.title).toBe('本次已同步 1 项');
+      expect(network).not.toHaveBeenCalled();
+    } finally { fixture.destroy(); network.mockRestore(); }
+  });
   it('mounts the real queue waiting stage without starting a replay', async () => {
     const network = vi.spyOn(globalThis, 'fetch');
     try {

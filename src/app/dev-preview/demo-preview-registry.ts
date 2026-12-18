@@ -218,6 +218,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"decision-ready","title":"仪表盘 · 继续完成原选择","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"status","title":"仪表盘 · 同步状态","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"queue","title":"仪表盘 · 待同步队列","steps":"只操作虚拟同步队列，不发送网络请求。"},
+  {"widget":"dashboard","state":"queue-completed-result","title":"同步中心 · 完成后当前状态","steps":"保留上次已同步数量，显示当前空队列与冲突状态；打开不执行同步或归档。"},
+  {"widget":"dashboard","state":"queue-completed-before","title":"同步中心 · 完成后新增待同步","steps":"保留上轮成功记录，同时显示当前待同步项；点击立即同步只处理本页内存样例。"},
   {"widget":"dashboard","state":"queue-retrying-dark","title":"仪表盘 · 重试处理中","steps":"真实队列页显示当前等待阶段；只呈现状态，不启动同步。"},
   {"widget":"dashboard","state":"queue-blocked","title":"仪表盘 · 同步阻塞","steps":"点击立即同步，查看页内真实阻塞原因；不发送网络请求。"},
   {"widget":"dashboard","state":"queue-blocked-result","title":"仪表盘 · 同步阻塞结果","steps":"只呈现结果，不自动执行同步或下载。"},

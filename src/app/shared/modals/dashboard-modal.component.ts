@@ -70,7 +70,12 @@ import type { LegacyRetryReviewDeviceState } from '../../../services/legacy-retr
 import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
 import { SyncQueueStatusProjectionService } from '../components/sync-queue-status-projection.service';
 
-interface ManualSyncResult { title: string; message: string; requiresConflictReview?: boolean; }
+interface ManualSyncResult {
+  title: string;
+  message: string;
+  requiresConflictReview?: boolean;
+  completedSync?: { ownerUserId: string | null; explanations: readonly string[] };
+}
 
 type TabKey = 'status' | 'conflicts' | 'queue';
 type ConflictAction = 'local' | 'remote' | 'merge' | 'plan' | 'resume' | 'aligned';
@@ -709,6 +714,30 @@ export class DashboardModalComponent implements OnInit {
   });
 
   readonly manualSyncResult = signal<ManualSyncResult | null>(null);
+  /** Keep the completed pass receipt, but never freeze its current backlog/review claims. */
+  readonly manualSyncPresentation = computed<ManualSyncResult | null>(() => {
+    const result = this.manualSyncResult();
+    if (!result?.completedSync) return result;
+    if (result.completedSync.ownerUserId !== this.authService.currentUserId()) return null;
+    const remaining = this.totalPendingCount();
+    const queueReady = this.queueStorageReady();
+    const conflicts = this.conflictItems().length;
+    const reviewReady = queueReady && this.conflictsReadReady() && this.conflictCount() === conflicts
+      && typeof this.retryQueue.getLegacyReviewEntries === 'function'
+      && !this.legacyReviewLoading() && !this.legacyReviewReadError();
+    const unresolved = conflicts + this.deadLetterCount() + this.legacyReviewCount();
+    return {
+      ...result,
+      message: [
+        !queueReady ? '本地队列待确认。' : remaining > 0 ? `仍有 ${remaining} 项待同步。` : '当前待同步队列为空。',
+        queueReady && remaining > 0 && result.completedSync.explanations.length
+          ? result.completedSync.explanations.join('；') + '。' : '',
+        !reviewReady ? '冲突与历史记录待确认。'
+          : unresolved > 0 ? `另有 ${unresolved} 项冲突、失败或历史记录待核对。` : '',
+      ].filter(Boolean).join(''),
+      requiresConflictReview: reviewReady && conflicts > 0,
+    };
+  });
   readonly manualSyncStage = signal<string | null>(null);
 
   async recheckLocalStorage(): Promise<void> {
@@ -990,6 +1019,7 @@ export class DashboardModalComponent implements OnInit {
           unresolved > 0 ? `另有 ${unresolved} 项冲突、失败或历史记录待核对。` : '',
         ].filter(Boolean).join(''),
         requiresConflictReview: this.conflictCount() > 0,
+        completedSync: { ownerUserId: this.authService.currentUserId(), explanations },
       });
     } catch {
       if (isCurrent()) this.manualSyncResult.set({ title: '本次同步未完成', message: '操作仍保留，请查看队列明细后重试。' });
@@ -1765,11 +1795,13 @@ export class DashboardModalComponent implements OnInit {
   private readonly exportingEvidence = new Set<string>();
   private conflictLoadGeneration = 0;
   private conflictReadVerified = false;
+  readonly conflictsReadReady = signal(false);
 
   async loadConflicts(): Promise<void> {
     const generation = ++this.conflictLoadGeneration;
     const owner = this.authService.currentUserId();
     this.conflictReadVerified = false;
+    this.conflictsReadReady.set(false);
     let conflicts: ConflictRecord[];
     try {
       conflicts = await this.conflictStorage.getAllConflicts({ requireCompleteRead: true });
@@ -1803,6 +1835,7 @@ export class DashboardModalComponent implements OnInit {
       return item;
     });
     this.conflictItems.set(items);
+    this.conflictsReadReady.set(true);
     const currentPermits = new Map(items.flatMap(item => {
       const permit = this.tombstoneExportPermitKey(item);
       return permit ? [[item.conflictKey, permit] as const] : [];
