@@ -35,6 +35,7 @@ import { registerUserSessionMetadataAndSnapshotSpecs } from './user-session-meta
 import { registerUserSessionSetCurrentUserSpecs } from './user-session-set-current-user.spec-helpers';
 import { registerUserSessionSwitchActiveProjectSpecs } from './user-session-switch-active-project.spec-helpers';
 import type { UserSessionServiceSpecContext } from './user-session.service.spec-context';
+import { registerUserSessionStartupFenceSpecs } from './user-session-startup-fence.spec-helpers';
 
 function setVisibilityState(state: DocumentVisibilityState): void {
   Object.defineProperty(document, 'visibilityState', {
@@ -232,6 +233,7 @@ describe('UserSessionService', () => {
     destroyCallbacks = [];
     let projectsState: Project[] = [];
     let activeProjectIdState: string | null = null;
+    let projectMutationRevision = 0;
 
     // Create a real writable signal for currentUserId
     userIdSignal = signal<string | null>(null);
@@ -249,10 +251,12 @@ describe('UserSessionService', () => {
       projects: projectsMock,
       setProjects: vi.fn((projects: Project[]) => {
         projectsState = projects;
+        projectMutationRevision += 1;
         projectsMock.mockReturnValue(projectsState);
       }),
       updateProjects: vi.fn((updater: (projects: Project[]) => Project[]) => {
         projectsState = updater(projectsMock());
+        projectMutationRevision += 1;
         projectsMock.mockReturnValue(projectsState);
       }),
       activeProjectId: vi.fn(() => activeProjectIdState),
@@ -268,15 +272,28 @@ describe('UserSessionService', () => {
       clearData: vi.fn(() => {
         projectsState = [];
         activeProjectIdState = null;
+        projectMutationRevision += 1;
         projectsMock.mockReturnValue(projectsState);
       }),
       clearAll: vi.fn(),
       setProjectsMetadataOnly: vi.fn((projects: Project[]) => {
         // 只更新项目元数据（与 setProjects 行为一致，但语义上不触碰 TaskStore）
         projectsState = projects;
+        projectMutationRevision += 1;
         projectsMock.mockReturnValue(projectsState);
       }),
       getProjectsWithCurrentData: vi.fn(() => projectsMock()),
+      captureMutationFence: vi.fn(() => ({
+        ownerUserId: userIdSignal() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
+        taskRevision: projectMutationRevision,
+        connectionRevision: projectMutationRevision,
+        projectRevision: projectMutationRevision,
+        authoritativeCatalogRevision: projectMutationRevision,
+      })),
+      isMutationFenceCurrent: vi.fn((fence: { taskRevision: number; connectionRevision: number; projectRevision: number }) =>
+        fence.taskRevision === projectMutationRevision
+        && fence.connectionRevision === projectMutationRevision
+        && fence.projectRevision === projectMutationRevision),
     };
 
     const syncCoordinatorCore: MockSyncCoordinatorCore = {
@@ -971,5 +988,6 @@ describe('UserSessionService', () => {
   registerUserSessionLoadAndSyncSpecs(getUserSessionSpecContext);
 
   registerUserSessionMetadataAndSnapshotSpecs(getUserSessionSpecContext);
+  registerUserSessionStartupFenceSpecs(getUserSessionSpecContext);
 
 });

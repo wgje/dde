@@ -106,6 +106,23 @@ function createService(): ProjectStateService {
 }
 
 describe('ProjectStateService data safety', () => {
+  it('invalidates a startup fence across empty authoritative catalog changes, including ABA', () => {
+    const service = createService();
+    const beforeAuthority = service.captureMutationFence();
+    service.setProjects([]);
+    expect(service.hasAuthoritativeProjectCatalog()).toBe(true);
+    expect(service.isMutationFenceCurrent(beforeAuthority)).toBe(false);
+    const withAuthority = service.captureMutationFence();
+    service.setProjects([]);
+    expect(service.isMutationFenceCurrent(withAuthority)).toBe(true);
+    service.setProjectsMetadataOnly([]);
+    expect(service.hasAuthoritativeProjectCatalog()).toBe(false);
+    expect(service.isMutationFenceCurrent(withAuthority)).toBe(false);
+    service.setProjects([]);
+    expect(service.hasAuthoritativeProjectCatalog()).toBe(true);
+    expect(service.isMutationFenceCurrent(withAuthority)).toBe(false);
+  });
+
   it('activeProject and updateProjects must preserve authoritative ConnectionStore data', () => {
     const service = createService();
     service.setProjects([project([], [connection('connection-1', { title: 'Stale shell' })])]);

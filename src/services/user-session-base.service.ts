@@ -12,7 +12,7 @@ import { ConflictStorageService } from './conflict-storage.service';
 import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
 import { LayoutService } from './layout.service';
 import { LoggerService } from './logger.service';
-import { ProjectStateService } from './project-state.service';
+import { ProjectStateService, type ProjectStateMutationFence } from './project-state.service';
 import { StartupPlaceholderStateService } from './startup-placeholder-state.service';
 import { SupabaseClientService } from './supabase-client.service';
 import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
@@ -82,6 +82,14 @@ export abstract class UserSessionBase implements OnDestroy {
   protected uiState = inject(UiStateService);
 
   protected projectState = inject(ProjectStateService);
+
+  protected captureProjectStateFence(ownerUserId: string | null = this.currentUserId()): ProjectStateMutationFence {
+    return this.projectState.captureMutationFence(ownerUserId ?? undefined);
+  }
+
+  protected isProjectStateFenceCurrent(fence: ProjectStateMutationFence): boolean {
+    return this.projectState.isMutationFenceCurrent(fence);
+  }
 
   protected changeTracker = inject(ChangeTrackerService);
 

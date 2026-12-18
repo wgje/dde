@@ -22,11 +22,32 @@ export interface OfflineSyncCommandReplayDispatchOutcome {
   readonly serverUpdatedAt?: string;
 }
 
+export interface OfflineSyncCommandReconciliationEvidence {
+  readonly decision: string;
+  readonly rawResponse?: unknown;
+  readonly serverUpdatedAt?: string;
+  readonly reconciledAt: string;
+}
+
+export type OfflineSyncCommandReconcileResult =
+  | RetryQueueUnknownOutcomeReconcileResult
+  | {
+    readonly outcome: RetryQueueUnknownOutcomeReconcileResult;
+    readonly decision?: string;
+    readonly rawResponse?: unknown;
+    readonly serverUpdatedAt?: string;
+  };
+
+type ReconciliationEvidenceCarrier = {
+  readonly reconciliationEvidence?: OfflineSyncCommandReconciliationEvidence;
+};
+
 export type OfflineSyncCommandReplayResult =
-  | { readonly status: 'acked' }
-  | { readonly status: 'replayed'; readonly success: boolean; readonly decision?: string; readonly rawResponse?: unknown; readonly serverUpdatedAt?: string }
-  | { readonly status: 'unknown'; readonly decision?: string; readonly rawResponse?: unknown }
-  | { readonly status: 'skipped'; readonly reason: 'terminal' | 'unsupported' };
+  | ({ readonly status: 'acked' } & ReconciliationEvidenceCarrier)
+  | ({ readonly status: 'replayed'; readonly success: boolean; readonly decision?: string; readonly rawResponse?: unknown; readonly serverUpdatedAt?: string } & ReconciliationEvidenceCarrier)
+  | ({ readonly status: 'unknown'; readonly decision?: string; readonly rawResponse?: unknown } & ReconciliationEvidenceCarrier)
+  | ({ readonly status: 'deferred'; readonly reason: 'pre-dispatch-fence' } & ReconciliationEvidenceCarrier)
+  | ({ readonly status: 'skipped'; readonly reason: 'terminal' | 'unsupported' } & ReconciliationEvidenceCarrier);
 
 export type OfflineSyncCommandFor<TEntity extends OfflineSyncEntityType> =
   Omit<OfflineSyncCommandEnvelope, 'entityType'> & { readonly entityType: TEntity };
@@ -562,10 +583,19 @@ export interface OfflineSyncCommandReplayOptions {
   /** Per-command routes take precedence over entity routes and legacy fallbacks. */
   readonly commands?: Partial<Record<KnownOfflineSyncCommandKind, OfflineSyncCommandReplayDispatcher>>;
   readonly entities?: OfflineSyncCommandEntityHandlers;
+  /**
+   * Optional durable pre-dispatch fence. Returning false (or throwing) records
+   * no remote outcome and prevents any real send for this command.
+   */
+  readonly beforeDispatch?: (command: OfflineSyncCommandEnvelope) => boolean | Promise<boolean>;
+  /** Synchronous owner/lease fence checked immediately before the sender call. */
+  readonly isCurrent?: () => boolean;
+  /** Clock used for fresh reconciliation evidence timestamps. */
+  readonly now?: () => string;
   /** Reconciles non-RetryQueue entities that have an unknown remote outcome. */
   readonly reconcileUnknownOutcome?: (
     command: OfflineSyncCommandEnvelope,
-  ) => Promise<RetryQueueUnknownOutcomeReconcileResult>;
+  ) => Promise<OfflineSyncCommandReconcileResult>;
   /** Include RPC decision/response evidence in the replay result. */
   readonly captureRemoteEvidence?: boolean;
   /** Persist unsupported/unknown commands for export and later review. */
@@ -589,11 +619,17 @@ export async function replayOfflineSyncCommand(
     return { status: 'skipped', reason: 'unsupported' };
   }
 
-  if (command.status === 'unknown') {
-    const reconcile = await reconcileUnknownCommand(command, handler, options);
-    if (reconcile === 'settled') return { status: 'acked' };
-    if (reconcile === 'unknown') return { status: 'unknown' };
+  if (!isDispatchCurrent(options)) {
+    return { status: 'deferred', reason: 'pre-dispatch-fence' };
   }
+  const reconciled = await reconcilePreDispatchCommand(command, handler, options);
+  if (!isDispatchCurrent(options)) {
+    return withReconciliationEvidence(
+      { status: 'deferred', reason: 'pre-dispatch-fence' },
+      reconciled.evidence,
+    );
+  }
+  if (reconciled.result) return reconciled.result;
 
   const hasExplicitReplayHandler = Boolean(
     options.commands?.[command.command as KnownOfflineSyncCommandKind]
@@ -601,15 +637,66 @@ export async function replayOfflineSyncCommand(
   );
   if (isIntentionallyQuarantinedCommand(command.command) && !hasExplicitReplayHandler) {
     await quarantineUnsupportedCommand(command, 'intentionally-quarantined-command', options);
-    return { status: 'skipped', reason: 'unsupported' };
+    return withReconciliationEvidence(
+      { status: 'skipped', reason: 'unsupported' },
+      reconciled.evidence,
+    );
   }
 
-  const success = await sendCommand(command, handler, options);
+  return await dispatchCommand(command, handler, options, reconciled.evidence);
+}
+
+async function dispatchCommand(
+  command: OfflineSyncCommandEnvelope,
+  handler: RetryOperationHandler,
+  options: OfflineSyncCommandReplayOptions,
+  reconciliationEvidence?: OfflineSyncCommandReconciliationEvidence,
+): Promise<OfflineSyncCommandReplayResult> {
+  const sender = resolveCommandSender(command, handler, options);
+  if (!sender) {
+    await quarantineUnsupportedCommand(command, 'no-replay-handler', options);
+    return withReconciliationEvidence(
+      { status: 'skipped', reason: 'unsupported' },
+      reconciliationEvidence,
+    );
+  }
+  if (!await allowDispatch(command, options)) {
+    return withReconciliationEvidence(
+      { status: 'deferred', reason: 'pre-dispatch-fence' },
+      reconciliationEvidence,
+    );
+  }
+  // Keep this sync fence directly adjacent to sender(): no await may intervene
+  // between the final ownership check and the real remote call.
+  if (!isDispatchCurrent(options)) {
+    return withReconciliationEvidence(
+      { status: 'deferred', reason: 'pre-dispatch-fence' },
+      reconciliationEvidence,
+    );
+  }
+  let success: boolean | null | OfflineSyncCommandReplayDispatchOutcome;
+  try {
+    success = await sender();
+  } catch (error) {
+    if (!reconciliationEvidence) throw error;
+    return {
+      status: 'unknown',
+      decision: 'transport-error',
+      rawResponse: { error: error instanceof Error ? error.message : String(error) },
+      reconciliationEvidence,
+    };
+  }
   if (success === null) {
     await quarantineUnsupportedCommand(command, 'no-replay-handler', options);
-    return { status: 'skipped', reason: 'unsupported' };
+    return withReconciliationEvidence(
+      { status: 'skipped', reason: 'unsupported' },
+      reconciliationEvidence,
+    );
   }
-  return toOfflineSyncCommandReplayResult(success, options.captureRemoteEvidence === true);
+  return withReconciliationEvidence(
+    toOfflineSyncCommandReplayResult(success, options.captureRemoteEvidence === true),
+    reconciliationEvidence,
+  );
 }
 
 function toOfflineSyncCommandReplayResult(
@@ -661,39 +748,115 @@ async function reconcileUnknownCommand(
   command: OfflineSyncCommandEnvelope,
   handler: RetryOperationHandler,
   options: OfflineSyncCommandReplayOptions,
-): Promise<RetryQueueUnknownOutcomeReconcileResult> {
+): Promise<OfflineSyncCommandReconcileResult> {
   if (options.reconcileUnknownOutcome) return options.reconcileUnknownOutcome(command);
   if (!isLegacyRetryEntity(command.entityType) || !handler.reconcileUnknownOutcome) return 'unknown';
   return handler.reconcileUnknownOutcome(toRetryQueueItem(command));
 }
 
-async function sendCommand(
+async function reconcilePreDispatchCommand(
   command: OfflineSyncCommandEnvelope,
   handler: RetryOperationHandler,
   options: OfflineSyncCommandReplayOptions,
-): Promise<boolean | null | OfflineSyncCommandReplayDispatchOutcome> {
+): Promise<{
+  result: OfflineSyncCommandReplayResult | null;
+  evidence?: OfflineSyncCommandReconciliationEvidence;
+}> {
+  if (command.status !== 'unknown' && command.status !== 'sent') return { result: null };
+  const raw = await reconcileUnknownCommand(command, handler, options);
+  const { outcome, evidence } = normalizeReconciliationOutcome(
+    raw,
+    options.now?.() ?? new Date().toISOString(),
+  );
+  if (outcome === 'settled') {
+    const result = withReconciliationEvidence({ status: 'acked' }, evidence);
+    return evidence ? { result, evidence } : { result };
+  }
+  if (outcome === 'unknown') {
+    const result = withReconciliationEvidence({ status: 'unknown' }, evidence);
+    return evidence ? { result, evidence } : { result };
+  }
+  return evidence ? { result: null, evidence } : { result: null };
+}
+
+function normalizeReconciliationOutcome(
+  raw: OfflineSyncCommandReconcileResult,
+  reconciledAt: string,
+): {
+  outcome: RetryQueueUnknownOutcomeReconcileResult;
+  evidence?: OfflineSyncCommandReconciliationEvidence;
+} {
+  if (typeof raw === 'string') return { outcome: raw };
+  return {
+    outcome: raw.outcome,
+    evidence: {
+      decision: raw.decision ?? raw.outcome,
+      ...(raw.rawResponse === undefined ? {} : { rawResponse: raw.rawResponse }),
+      ...(raw.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: raw.serverUpdatedAt }),
+      reconciledAt,
+    },
+  };
+}
+
+function withReconciliationEvidence<T extends OfflineSyncCommandReplayResult>(
+  result: T,
+  evidence?: OfflineSyncCommandReconciliationEvidence,
+): T {
+  if (!evidence) return result;
+  return { ...result, reconciliationEvidence: evidence };
+}
+
+type OfflineSyncCommandSender = () => Promise<
+  boolean | null | OfflineSyncCommandReplayDispatchOutcome
+>;
+
+function resolveCommandSender(
+  command: OfflineSyncCommandEnvelope,
+  handler: RetryOperationHandler,
+  options: OfflineSyncCommandReplayOptions,
+): OfflineSyncCommandSender | null {
   const commandDispatcher = options.commands?.[command.command as KnownOfflineSyncCommandKind];
-  if (commandDispatcher) return commandDispatcher(command);
+  if (commandDispatcher) return () => commandDispatcher(command);
 
   const entityDispatcher = options.entities?.[command.entityType] as
     | OfflineSyncEntityReplayHandler<OfflineSyncEntityType>
     | undefined;
-  if (entityDispatcher) return entityDispatcher(command as OfflineSyncCommandFor<OfflineSyncEntityType>);
+  if (entityDispatcher) return () => entityDispatcher(command as OfflineSyncCommandFor<OfflineSyncEntityType>);
 
-  return replayWithLegacyHandler(command, handler);
+  return resolveLegacyCommandSender(command, handler);
 }
 
-function replayWithLegacyHandler(
+async function allowDispatch(
+  command: OfflineSyncCommandEnvelope,
+  options: OfflineSyncCommandReplayOptions,
+): Promise<boolean> {
+  if (!options.beforeDispatch) return true;
+  try {
+    return await options.beforeDispatch(command);
+  } catch {
+    return false;
+  }
+}
+
+function isDispatchCurrent(options: OfflineSyncCommandReplayOptions): boolean {
+  try {
+    return options.isCurrent?.() ?? true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveLegacyCommandSender(
   command: OfflineSyncCommandEnvelope,
   handler: RetryOperationHandler,
-): Promise<boolean> | null {
+): OfflineSyncCommandSender | null {
   const payload = asRecord(command.normalizedResultPatch);
   const ownerUserId = command.ownerUserId;
   const projectId = command.projectId ?? '';
 
   if (command.entityType === 'task') {
     if (isDeleteCommand(command)) {
-      return handler.deleteTask(
+      return () => handler.deleteTask(
         command.entityId,
         projectId,
         ownerUserId,
@@ -704,7 +867,7 @@ function replayWithLegacyHandler(
     }
     const task = readPayloadEntity<Task>(payload, 'task');
     if (!task) return null;
-    return handler.pushTask(task, projectId, ownerUserId, readWriteIntent(command), command.operationId);
+    return () => handler.pushTask(task, projectId, ownerUserId, readWriteIntent(command), command.operationId);
   }
 
   if (command.entityType === 'project') {
@@ -712,21 +875,21 @@ function replayWithLegacyHandler(
     if (isDeleteCommand(command)) return null;
     const project = readPayloadEntity<Project>(payload, 'project');
     if (!project) return null;
-    return handler.pushProject(project, ownerUserId, readStringArray(command.intent.taskIdsToDelete), undefined, command.operationId);
+    return () => handler.pushProject(project, ownerUserId, readStringArray(command.intent.taskIdsToDelete), undefined, command.operationId);
   }
 
   if (command.entityType === 'connection') {
     if (isDeleteCommand(command)) return null;
     const connection = readPayloadEntity<Connection>(payload, 'connection');
     if (!connection) return null;
-    return handler.pushConnection(connection, projectId, ownerUserId, command.operationId);
+    return () => handler.pushConnection(connection, projectId, ownerUserId, command.operationId);
   }
 
   if (command.entityType === 'black_box_entry') {
     if (!handler.pushBlackBoxEntry || isDeleteCommand(command)) return null;
     const entry = readPayloadEntity<BlackBoxEntry>(payload, 'entry');
     if (!entry) return null;
-    return handler.pushBlackBoxEntry(entry, ownerUserId, command.operationId);
+    return () => handler.pushBlackBoxEntry!(entry, ownerUserId, command.operationId);
   }
 
   return null;
@@ -746,7 +909,7 @@ function toRetryQueueItem(command: OfflineSyncCommandEnvelope): RetryQueueItem {
     createdAt: Date.parse(command.createdAtIso) || 0,
     sourceUserId: command.ownerUserId,
     operationId: command.operationId,
-    ...(command.status === 'unknown' ? {
+    ...(command.status === 'unknown' || command.status === 'sent' ? {
       lastFailure: {
         errorType: 'unknown',
         message: 'offline command remote outcome unknown',

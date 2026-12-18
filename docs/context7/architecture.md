@@ -77,6 +77,10 @@ The package includes local recovery evidence even when a retryable cloud read fa
 
 The development preview states `gate-recovery-export-before` and `gate-recovery-export-result` exercise this boundary with an in-memory exporter; they do not create files, touch storage, or perform network writes.
 
+The IndexedDB data-safety export reads the primary `projects`, `tasks`, `connections`, `sync_cursors`, and `meta` stores in one readonly transaction and waits for transaction completion before building the package. Request errors, transaction errors, and aborts fail closed; a missing required store is reported rather than replaced with an empty snapshot. Other databases and localStorage remain separate consistency domains and are not presented as one global cut.
+
+The isolated offline projection pull adapter distinguishes malformed RPC envelopes/rows from an empty result. It retains malformed current-owner material in owner-scoped quarantine before any valid row from that response is applied; failure to persist the evidence rejects the pull. Explicitly foreign rows are excluded rather than copied into the current owner's evidence. This shadow projection path still does not hydrate domain Stores or advance an atomic domain cursor.
+
 ## Rendering Model
 
 Angular components should be standalone and use `ChangeDetectionStrategy.OnPush`. Angular 19 function APIs such as `input()`, `output()`, and `viewChild()` are preferred for new code.
@@ -111,6 +115,8 @@ ProjectStore / TaskStore / ConnectionStore
 ```
 
 `StorePersistenceService` verifies written task and connection counts after IndexedDB writes. If IndexedDB write verification fails, it retries once and can fall back to a localStorage emergency backup.
+
+Project snapshot writes attach transaction completion/error/abort handlers before enqueueing requests. A synchronous enqueue failure aborts the entire transaction and waits for its terminal event before reporting failure, so earlier project/child writes or stale-record pruning cannot commit independently. Explicit aborts reject the writer instead of leaving its promise pending.
 
 ## Cloud Architecture
 

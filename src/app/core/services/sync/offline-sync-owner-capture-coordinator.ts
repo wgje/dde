@@ -34,7 +34,11 @@ export interface OfflineSyncOwnerCaptureCoordinatorOptions {
   ) => Promise<void>;
   /** Drains durable commands only after the capability gate enables command mode. */
   readonly capturePendingLegacyCommands?: (ownerUserId: string, store: OfflineCommandStore) => Promise<void>;
-  readonly replayPendingCommands?: (ownerUserId: string, store: OfflineCommandStore) => Promise<void>;
+  readonly replayPendingCommands?: (
+    ownerUserId: string,
+    store: OfflineCommandStore,
+    isCurrentOwner: () => boolean,
+  ) => Promise<void>;
 }
 
 const REPLAYABLE_STATUSES: readonly OfflineCommandStoreCommandStatus[] = ['pending', 'sent', 'unknown'];
@@ -183,13 +187,11 @@ export class OfflineSyncOwnerCaptureCoordinator {
 
     const capability = negotiateOfflineSyncCapabilities({
       clientProtocolVersion: 1,
-      server: protocol
-        ? {
-          minProtocolVersion: protocol.minProtocolVersion,
-          deploymentEpoch: protocol.deploymentEpoch,
-          capabilities: protocol.capabilities,
-        }
-        : null,
+      server: protocol ? {
+        minProtocolVersion: protocol.minProtocolVersion,
+        deploymentEpoch: protocol.deploymentEpoch,
+        capabilities: protocol.capabilities,
+      } : null,
       requiredCapabilities: this.options.requiredCapabilities,
     });
     this.capability = capability;
@@ -201,7 +203,9 @@ export class OfflineSyncOwnerCaptureCoordinator {
       // Pull before replay so dependency decisions use the latest projection; a failed pull keeps capture alive and defers replay.
       if (this.options.pullProjections) await this.options.pullProjections(ownerUserId, store, isCurrentOwner);
       if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
-      if (this.options.replayPendingCommands) await this.options.replayPendingCommands(ownerUserId, store);
+      if (this.options.replayPendingCommands) {
+        await this.options.replayPendingCommands(ownerUserId, store, isCurrentOwner);
+      }
       if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;
       if (this.options.pullProjections) await this.options.pullProjections(ownerUserId, store, isCurrentOwner);
       if (!this.isCurrentOwner(ownerUserId, store, generation)) return null;

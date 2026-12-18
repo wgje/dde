@@ -424,6 +424,101 @@ describe('BackupDataSafetyMetadataRestoreService', () => {
     expect(restored.quarantine).toEqual([expect.objectContaining({ reason: 'legacy-review' })]);
     expect((await commandStore.exportOwner('user-2')).audits).toEqual([]);
   });
+  it('rejects malformed nested command-store records before creating a marker or mutating metadata', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const backup = createBackup();
+    const dataSafety = backup.localState?.dataSafety;
+    if (!dataSafety) throw new Error('test backup must contain dataSafety');
+    dataSafety.offlineCommandStore = {
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      projections: [],
+      commands: [],
+      audits: [{
+        key: 'user-1:audit:different-operation',
+        ownerUserId: 'user-1',
+        operationId: 'op-legacy',
+        entityType: 'task',
+        entityId: 'task-1',
+        operation: 'task.update',
+        localTimestamp: '2026-06-18T00:00:20.000Z',
+        schemaVersion: 1,
+      }],
+      quarantine: [],
+      conflictEvidence: [],
+    };
+    const markerKey = 'nanoflow.backup-metadata-restore-marker.user-1';
+    const cursorRowsBefore = await readCursorRows(db);
+    const writes = [
+      vi.spyOn(IDBObjectStore.prototype, 'put'),
+      vi.spyOn(IDBObjectStore.prototype, 'delete'),
+      vi.spyOn(IDBObjectStore.prototype, 'add'),
+      vi.spyOn(IDBObjectStore.prototype, 'clear'),
+    ];
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    await expect(service.restore(backup, 'user-1'))
+      .rejects.toThrow(/offlineCommandStore|restore key mismatch|restore record schema/i);
+
+    expect(writes.every(spy => spy.mock.calls.length === 0)).toBe(true);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    await expect(readCursorRows(db)).resolves.toEqual(cursorRowsBefore);
+  });
+
+  it('rejects an existing command-store key conflict before creating a restore marker', async () => {
+    const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const commandStore = createOfflineCommandStore();
+    await commandStore.restoreOwner({
+      schemaVersion: 1,
+      ownerUserId: 'user-2',
+      projections: [],
+      commands: [],
+      audits: [],
+      quarantine: [{
+        key: 'shared-quarantine-key',
+        ownerUserId: 'user-2',
+        reason: 'existing',
+        raw: { version: 'old' },
+        quarantinedAt: '2026-06-18T00:00:10.000Z',
+        schemaVersion: 1,
+      }],
+      conflictEvidence: [],
+    });
+    const backup = createBackup();
+    const dataSafety = backup.localState?.dataSafety;
+    if (!dataSafety) throw new Error('test backup must contain dataSafety');
+    dataSafety.offlineCommandStore = {
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      projections: [],
+      commands: [],
+      audits: [],
+      quarantine: [{
+        key: 'shared-quarantine-key',
+        ownerUserId: null,
+        reason: 'incoming',
+        raw: { version: 'new' },
+        quarantinedAt: '2026-06-18T00:00:20.000Z',
+        schemaVersion: 1,
+      }],
+      conflictEvidence: [],
+    };
+    const writes = [
+      vi.spyOn(IDBObjectStore.prototype, 'put'),
+      vi.spyOn(IDBObjectStore.prototype, 'delete'),
+      vi.spyOn(IDBObjectStore.prototype, 'add'),
+      vi.spyOn(IDBObjectStore.prototype, 'clear'),
+    ];
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    await expect(service.restore(backup, 'user-1'))
+      .rejects.toThrow(/restore key conflict/i);
+
+    expect(writes.every(spy => spy.mock.calls.length === 0)).toBe(true);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem('nanoflow.backup-metadata-restore-marker.user-1')).toBeNull();
+  });
   it('preserves distinct attempts for one operation through restore and readback without re-collapsing them', async () => {
     const service = TestBed.inject(BackupDataSafetyMetadataRestoreService);
     const backup = createBackup();

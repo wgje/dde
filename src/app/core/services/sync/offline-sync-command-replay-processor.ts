@@ -1,4 +1,5 @@
 import type {
+  OfflineAuditRecord,
   OfflineCommandRecord,
   OfflineCommandReplayQuarantineEvidence,
   OfflineCommandReplayUpdate,
@@ -8,6 +9,7 @@ import type {
 import type { OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
 import {
   replayOfflineSyncCommand,
+  type OfflineSyncCommandReconciliationEvidence,
   type OfflineSyncCommandReplayOptions,
   type OfflineSyncCommandReplayResult,
 } from './offline-sync-command-replay-adapter';
@@ -18,8 +20,13 @@ export interface OfflineSyncReplayProcessorOptions {
   readonly store: OfflineCommandStore;
   readonly ownerUserId: string;
   readonly handler: RetryOperationHandler;
-  readonly replayOptions?: Omit<OfflineSyncCommandReplayOptions, 'quarantineUnsupported'>;
+  readonly replayOptions?: Omit<
+    OfflineSyncCommandReplayOptions,
+    'quarantineUnsupported' | 'beforeDispatch' | 'isCurrent'
+  >;
   readonly now?: () => string;
+  /** Runtime owner/lease fence checked around every async replay boundary. */
+  readonly isCurrent?: () => boolean;
 }
 
 export interface OfflineSyncReplayDrainResult {
@@ -56,17 +63,21 @@ export class OfflineSyncCommandReplayProcessor {
   }
 
   async drain(): Promise<OfflineSyncReplayDrainResult> {
+    const result = { attempted: 0, acked: 0, rejected: 0, unknown: 0, unsupported: 0 };
+    if (!this.isCurrent()) return result;
+    const candidates = await this.loadCandidates();
+    if (!this.isCurrent()) return result;
     const frontier = new OfflineSyncReplayDependencyFrontier({
       ownerUserId: this.options.ownerUserId,
-      records: await this.loadCandidates(),
+      records: candidates,
     });
-    const result = { attempted: 0, acked: 0, rejected: 0, unknown: 0, unsupported: 0 };
     const replayOptions: OfflineSyncCommandReplayOptions = {
       ...this.options.replayOptions,
       captureRemoteEvidence: true,
+      now: () => this.now(),
     };
 
-    while (true) {
+    while (this.isCurrent()) {
       const record = frontier.takeReady();
       if (!record || !await this.replayOne(record, frontier, result, replayOptions)) break;
     }
@@ -79,11 +90,67 @@ export class OfflineSyncCommandReplayProcessor {
     result: { attempted: number; acked: number; rejected: number; unknown: number; unsupported: number },
     replayOptions: OfflineSyncCommandReplayOptions,
   ): Promise<boolean> {
+    if (!this.isCurrent()) return false;
     const command = record.command;
     result.attempted += 1;
+    const claimState = { claimed: false };
     const pendingQuarantine: { value: PendingQuarantine | null } = { value: null };
-    const replayOptionsForCommand: OfflineSyncCommandReplayOptions = {
+    const replayOptionsForCommand = this.createReplayOptionsForCommand(
+      record,
+      replayOptions,
+      claimState,
+      pendingQuarantine,
+    );
+    let replay: OfflineSyncCommandReplayResult;
+    try {
+      replay = await replayOfflineSyncCommand(command, this.options.handler, replayOptionsForCommand);
+    } catch (error) {
+      // An exception before the durable sent claim cannot prove any remote send.
+      // Leave the original pending/sent/unknown row and its evidence untouched.
+      if (!claimState.claimed || !await this.persistTransportFailure(record, error)) return false;
+      result.unknown += 1;
+      return true;
+    }
+
+    if (!this.isCurrent()) return false;
+    if (replay.status === 'deferred') return false;
+    const status = this.mapStatus(replay);
+    if (status === null) return true;
+    const storedStatus = this.statusForPersistence(record, status, claimState.claimed);
+    const expectedStatus: OfflineCommandStoreCommandStatus = claimState.claimed ? 'sent' : record.status;
+    const baseQuarantineEvidence = this.quarantineEvidenceFor(record, status, replay, pendingQuarantine.value);
+    const quarantineEvidence = await this.resolvePersistenceEvidence(
+      record, replay, claimState.claimed, baseQuarantineEvidence,
+    );
+    if (quarantineEvidence === null || !this.isCurrent()) return false;
+    if (!await this.persistResult(
+      record,
+      storedStatus,
+      this.replayUpdateFields(replay),
+      quarantineEvidence ?? undefined,
+      expectedStatus,
+    )) return false;
+    if (!this.isCurrent()) return false;
+
+    result[status] += 1;
+    if (status === 'acked') frontier.acknowledge(record.operationId);
+    return true;
+  }
+
+  private createReplayOptionsForCommand(
+    record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
+    replayOptions: OfflineSyncCommandReplayOptions,
+    claimState: { claimed: boolean },
+    pendingQuarantine: { value: PendingQuarantine | null },
+  ): OfflineSyncCommandReplayOptions {
+    return {
       ...replayOptions,
+      isCurrent: () => this.isCurrent(),
+      beforeDispatch: async expectedCommand => {
+        if (!this.isCurrent() || !await this.claimDispatch(record, expectedCommand)) return false;
+        claimState.claimed = true;
+        return this.isCurrent();
+      },
       quarantineUnsupported: async (unsupportedCommand, reason) => {
         if (unsupportedCommand.ownerUserId !== this.options.ownerUserId
           || unsupportedCommand.operationId !== record.operationId
@@ -97,40 +164,128 @@ export class OfflineSyncCommandReplayProcessor {
         };
       },
     };
-    let replay: OfflineSyncCommandReplayResult;
+  }
+
+  private async persistTransportFailure(
+    record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
+    error: unknown,
+  ): Promise<boolean> {
+    if (!this.isCurrent()) return false;
+    const persisted = await this.persistResult(record, 'unknown', {
+      decision: 'transport-error',
+      rawResponse: { error: error instanceof Error ? error.message : String(error) },
+    }, undefined, 'sent');
+    return persisted && this.isCurrent();
+  }
+
+  private statusForPersistence(
+    record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
+    status: 'acked' | 'rejected' | 'unknown' | 'unsupported',
+    dispatchClaimed: boolean,
+  ): OfflineCommandStoreCommandStatus {
+    if (status === 'unsupported') return 'rejected';
+    if (status === 'unknown' && !dispatchClaimed && record.status === 'sent') return 'sent';
+    return status;
+  }
+
+  private async resolvePersistenceEvidence(
+    record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
+    replay: OfflineSyncCommandReplayResult,
+    dispatchClaimed: boolean,
+    baseQuarantineEvidence: OfflineCommandReplayQuarantineEvidence | undefined,
+  ): Promise<OfflineCommandReplayQuarantineEvidence | null | undefined> {
+    const reconciliation = replay.reconciliationEvidence;
+    if (!reconciliation) return baseQuarantineEvidence;
+    return await this.buildReconciliationEvidence(
+      record,
+      replay,
+      reconciliation,
+      dispatchClaimed,
+      baseQuarantineEvidence,
+    );
+  }
+
+  private async buildReconciliationEvidence(
+    record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
+    replay: OfflineSyncCommandReplayResult,
+    reconciliation: OfflineSyncCommandReconciliationEvidence,
+    dispatchClaimed: boolean,
+    baseQuarantineEvidence: OfflineCommandReplayQuarantineEvidence | undefined,
+  ): Promise<OfflineCommandReplayQuarantineEvidence | null> {
+    if (!this.isCurrent()) return null;
+    let priorAudit: OfflineAuditRecord | null;
     try {
-      replay = await replayOfflineSyncCommand(command, this.options.handler, replayOptionsForCommand);
-    } catch (error) {
-      if (!await this.persistResult(record, 'unknown', {
-        decision: 'transport-error',
-        rawResponse: { error: error instanceof Error ? error.message : String(error) },
-      })) return false;
-      result.unknown += 1;
-      return true;
+      priorAudit = await this.options.store.getAudit(
+        this.options.ownerUserId,
+        record.operationId,
+      );
+    } catch {
+      // eslint-disable-next-line no-restricted-syntax -- fail closed: unreadable prior audit must not publish ACK.
+      return null;
+    }
+    if (!this.isCurrent()) return null;
+    if (!priorAudit
+      || priorAudit.ownerUserId !== this.options.ownerUserId
+      || priorAudit.operationId !== record.operationId
+      || priorAudit.entityType !== record.command.entityType
+      || priorAudit.entityId !== record.command.entityId) {
+      return null;
     }
 
-    const status = this.mapStatus(replay);
-    if (status === null) return true;
-    const storedStatus: OfflineCommandStoreCommandStatus = status === 'unsupported' ? 'rejected' : status;
-    const quarantineEvidence = this.quarantineEvidenceFor(record, status, replay, pendingQuarantine.value);
-    if (!await this.persistResult(record, storedStatus, this.replayUpdateFields(replay), quarantineEvidence)) return false;
+    const dispatch = dispatchClaimed ? this.dispatchEvidenceFor(replay) : undefined;
+    return {
+      reason: baseQuarantineEvidence?.reason ?? 'replay-reconciliation-evidence',
+      raw: buildReconciliationEvidenceRaw({
+        record,
+        priorAudit,
+        reconciliation,
+        dispatch,
+        baseQuarantineEvidence,
+      }),
+      quarantinedAt: this.now(),
+      key: `${this.options.ownerUserId}:quarantine:reconciliation:${record.operationId}:${crypto.randomUUID()}`,
+    };
+  }
 
-    result[status] += 1;
-    if (status === 'acked') frontier.acknowledge(record.operationId);
-    return true;
+  private dispatchEvidenceFor(replay: OfflineSyncCommandReplayResult): Record<string, unknown> {
+    if (replay.status === 'replayed') {
+      return {
+        status: 'replayed',
+        success: replay.success,
+        ...(replay.decision === undefined ? {} : { decision: replay.decision }),
+        ...(replay.rawResponse === undefined ? {} : { rawResponse: replay.rawResponse }),
+        ...(replay.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: replay.serverUpdatedAt }),
+      };
+    }
+    if (replay.status === 'unknown') {
+      return {
+        status: 'unknown',
+        ...(replay.decision === undefined ? {} : { decision: replay.decision }),
+        ...(replay.rawResponse === undefined ? {} : { rawResponse: replay.rawResponse }),
+      };
+    }
+    return { status: replay.status };
   }
 
   private replayUpdateFields(replay: OfflineSyncCommandReplayResult): PersistedReplayFields {
+    if (replay.status === 'skipped') {
+      return { decision: replay.status, rawResponse: replay };
+    }
+    if (replay.status === 'deferred') return {};
+    const evidence = replay.reconciliationEvidence;
+    const decision = replay.status === 'replayed' || replay.status === 'unknown'
+      ? (replay.decision ?? evidence?.decision)
+      : evidence?.decision;
+    const rawResponse = replay.status === 'replayed' || replay.status === 'unknown'
+      ? (replay.rawResponse !== undefined ? replay.rawResponse : evidence?.rawResponse)
+      : evidence?.rawResponse;
+    const serverUpdatedAt = replay.status === 'replayed' && replay.serverUpdatedAt !== undefined
+      ? replay.serverUpdatedAt
+      : evidence?.serverUpdatedAt;
     return {
-      ...(replay.status === 'replayed' && replay.decision === undefined ? {} : {
-        decision: replay.status === 'replayed' ? replay.decision : replay.status,
-      }),
-      ...(replay.status === 'replayed' && replay.rawResponse === undefined ? {} : {
-        rawResponse: replay.status === 'replayed' ? replay.rawResponse : replay,
-      }),
-      ...(replay.status === 'replayed' && replay.serverUpdatedAt === undefined ? {} : {
-        serverUpdatedAt: replay.status === 'replayed' ? replay.serverUpdatedAt : undefined,
-      }),
+      ...(decision === undefined ? {} : { decision }),
+      ...(rawResponse === undefined ? {} : { rawResponse }),
+      ...(serverUpdatedAt === undefined ? {} : { serverUpdatedAt }),
     };
   }
 
@@ -174,27 +329,73 @@ export class OfflineSyncCommandReplayProcessor {
     status: OfflineCommandStoreCommandStatus,
     fields: PersistedReplayFields,
     quarantineEvidence?: OfflineCommandReplayQuarantineEvidence,
+    expectedStatus: OfflineCommandStoreCommandStatus = record.status,
   ): Promise<boolean> {
     try {
       const updated = await this.options.store.updateReplayResult<OfflineSyncCommandEnvelope>({
         ownerUserId: this.options.ownerUserId,
         operationId: record.operationId,
         status,
-        expectedStatus: record.status,
+        expectedStatus,
         ...(quarantineEvidence === undefined ? {} : { quarantineEvidence }),
         ...fields,
         updatedAt: this.now(),
       });
-      return updated?.ownerUserId === this.options.ownerUserId
-        && updated.operationId === record.operationId
-        && updated.status === status
-        && replayOperationIdentity(updated.command) === replayOperationIdentity(record.command);
+      return this.matchesRecordIdentity(record, updated, status);
+    } catch {
+      return false;
+    }
+  }
+
+  private async claimDispatch(
+    record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
+    command: OfflineSyncCommandEnvelope,
+  ): Promise<boolean> {
+    if (!this.isCurrent()
+      || (record.status !== 'pending' && record.status !== 'unknown' && record.status !== 'sent')
+      || command.ownerUserId !== this.options.ownerUserId
+      || command.operationId !== record.operationId
+      || replayOperationIdentity(command) !== replayOperationIdentity(record.command)) {
+      return false;
+    }
+    try {
+      const claimed = await this.options.store.updateReplayResult<OfflineSyncCommandEnvelope>({
+        ownerUserId: this.options.ownerUserId,
+        operationId: record.operationId,
+        status: 'sent',
+        expectedStatus: record.status,
+        updatedAt: this.now(),
+      });
+      return this.matchesRecordIdentity(record, claimed, 'sent');
+    } catch {
+      return false;
+    }
+  }
+
+  private matchesRecordIdentity(
+    record: OfflineCommandRecord<OfflineSyncCommandEnvelope>,
+    updated: OfflineCommandRecord<OfflineSyncCommandEnvelope> | null,
+    status: OfflineCommandStoreCommandStatus,
+  ): boolean {
+    return updated?.ownerUserId === this.options.ownerUserId
+      && updated.operationId === record.operationId
+      && updated.key === record.key
+      && updated.entityType === record.command.entityType
+      && updated.entityId === record.command.entityId
+      && updated.status === status
+      && replayOperationIdentity(updated.command) === replayOperationIdentity(record.command);
+  }
+
+  private isCurrent(): boolean {
+    try {
+      return this.options.isCurrent?.() ?? true;
     } catch {
       return false;
     }
   }
 
   private mapStatus(result: OfflineSyncCommandReplayResult): 'acked' | 'rejected' | 'unknown' | 'unsupported' | null {
+    if (result.status === 'deferred') return null;
     if (result.status === 'acked') return 'acked';
     if (result.status === 'unknown') return 'unknown';
     if (result.status === 'skipped') return result.reason === 'unsupported' ? 'unsupported' : null;
@@ -222,4 +423,39 @@ function replayOperationIdentity(command: OfflineSyncCommandEnvelope): string {
     dependencyOperationIds: command.dependencyOperationIds,
     createdAtIso: command.createdAtIso,
   });
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function buildReconciliationEvidenceRaw(input: {
+  record: OfflineCommandRecord<OfflineSyncCommandEnvelope>;
+  priorAudit: OfflineAuditRecord;
+  reconciliation: OfflineSyncCommandReconciliationEvidence;
+  dispatch: Record<string, unknown> | undefined;
+  baseQuarantineEvidence: OfflineCommandReplayQuarantineEvidence | undefined;
+}): Record<string, unknown> {
+  const baseObject = isPlainRecord(input.baseQuarantineEvidence?.raw)
+    ? input.baseQuarantineEvidence!.raw
+    : undefined;
+  const preservedBase = baseObject
+    ? Object.fromEntries(Object.entries(baseObject).filter(([key]) => ![
+      'kind', 'command', 'priorAudit', 'reconciliation', 'dispatch',
+    ].includes(key)))
+    : {};
+  return {
+    ...preservedBase,
+    ...(input.baseQuarantineEvidence && !baseObject
+      ? { legacyQuarantineRaw: structuredClone(input.baseQuarantineEvidence.raw) }
+      : {}),
+    ...(input.baseQuarantineEvidence
+      ? { legacyQuarantineReason: input.baseQuarantineEvidence.reason }
+      : {}),
+    kind: 'replay-reconciliation-evidence',
+    command: structuredClone(input.record.command),
+    priorAudit: structuredClone(input.priorAudit),
+    reconciliation: structuredClone(input.reconciliation),
+    ...(input.dispatch === undefined ? {} : { dispatch: structuredClone(input.dispatch) }),
+  };
 }
