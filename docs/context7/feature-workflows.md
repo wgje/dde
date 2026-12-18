@@ -66,6 +66,7 @@ Architectural expectations:
 - Text operations go through task services and stores.
 - Edits persist locally first.
 - UI should not wait for cloud sync before reflecting user input.
+- Text list press feedback paints on the outer rounded card contour for both unfinished and unassigned DOM shapes; nested create actions keep independent feedback.
 
 ## Flow View
 
@@ -306,7 +307,7 @@ This is not cross-tab serialization or a cryptographically bound snapshot receip
 
 The mobile detail drawer uses the surrounding theme. Its primary row shows complete or undo, add child, and More. More reveals parking planning, reminders, add sibling, archive, and delete. Delete uses the existing confirmation. Clicking More temporarily lifts a manual height cap, animates the drawer toward the intrinsic height within the viewport limit, and scrolls the action area into view when needed. Closing restores the manual cap. Reduced motion applies the target layout directly. Real in-memory fixtures: `flow/detail-actions-mobile`, `flow/detail-actions-more-mobile`, and `flow/detail-drag-released-mobile`.
 
-Mobile navigation keeps its historical compact face (6px padding, 16px icon, existing border/radius/theme) within a separate transparent 44px touch target. Its shared TemplateRef and drawer-boundary positioning are unchanged. Pointer/focus feedback follows the small rounded face. The template is projected outside its declaration host, so feedback must not depend on host-context ancestry. Real fixtures cover expanded and collapsed navigation, sidebar/text events and fresh initialization.
+Mobile navigation keeps its historical compact face (6px padding, 16px icon, existing border/radius/theme) within a separate transparent 44px touch target. Its shared TemplateRef and drawer-boundary positioning are unchanged. The two visible faces are top-aligned with zero flex gap so they sit close to the drawer edge without shrinking the touch targets. Pointer/focus feedback follows the small rounded face. The template is projected outside its declaration host, so feedback must not depend on host-context ancestry. Real fixtures cover expanded and collapsed navigation, sidebar/text events and fresh initialization.
 
 ## Flow detail gesture elasticity (2026-12-07)
 
