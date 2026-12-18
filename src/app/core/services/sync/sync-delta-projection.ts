@@ -103,6 +103,26 @@ export function isProjectRowAfterCursor(
   return compareProjectSyncCursor({ updatedAt, entityType, id }, cursor) > 0;
 }
 
+/**
+ * Independent task and connection queries are not one database snapshot. A same-timestamp row
+ * from the lower-ranked table can become visible after the higher-ranked table advanced the
+ * shared cursor. Re-read the complete timestamp boundary; cursor commits remain monotonic and
+ * idempotent local merges make boundary replay safe.
+ */
+export function isProjectRowAtOrAfterCursorTimestamp(
+  entityType: ProjectSyncCursorEntityType,
+  id: unknown,
+  updatedAt: unknown,
+  cursor: ProjectSyncCursor | null,
+): boolean {
+  if (!cursor) return true;
+  if (typeof id !== 'string' || typeof updatedAt !== 'string') return false;
+  return compareProjectSyncCursor(
+    { updatedAt, entityType, id },
+    { updatedAt: cursor.updatedAt, entityType: 'project', id: '' },
+  ) >= 0;
+}
+
 /** 从本地项目（含任务/连接）计算其最大游标，用于远端写入后推进本地增量基线。 */
 export function buildProjectSyncCursorFromProject(project: Project): ProjectSyncCursor | null {
   let cursor: ProjectSyncCursor | null = null;

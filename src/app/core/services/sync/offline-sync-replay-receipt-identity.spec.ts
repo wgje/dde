@@ -20,7 +20,7 @@ it('does not release a dependent from an ACK receipt bound to a different immuta
   const update = store.updateReplayResult.bind(store);
   vi.spyOn(store, 'updateReplayResult').mockImplementation(async request => {
     const receipt = await update<OfflineSyncCommandEnvelope>(request);
-    if (request.operationId !== 'parent' || !receipt) return receipt;
+    if (request.operationId !== 'parent' || request.status !== 'acked' || !receipt) return receipt;
     return { ...receipt, entityId: 'replacement-parent', command: { ...receipt.command,
       entityId: 'replacement-parent', normalizedResultPatch: { id: 'replacement-parent', content: 'different immutable bytes' } } };
   });
@@ -31,6 +31,8 @@ it('does not release a dependent from an ACK receipt bound to a different immuta
     replayOptions: { commands: { 'task.update': dispatch } } });
   await processor.drain();
   expect(dispatch.mock.calls.map(call => (call as unknown as [OfflineSyncCommandEnvelope])[0].operationId)).toEqual(['parent']);
+  expect((await store.listCommands<OfflineSyncCommandEnvelope>('receipt-owner', 'pending')).map(item => item.operationId))
+    .toEqual(['child']);
 });
 
 it('does not satisfy children from two conflicting ACK envelopes sharing one operation identity', () => {

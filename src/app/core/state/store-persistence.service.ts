@@ -207,14 +207,20 @@ export class StorePersistenceService {
       [DB_CONFIG.stores.projects, DB_CONFIG.stores.tasks, DB_CONFIG.stores.connections],
       'readwrite'
     );
-    const stores = this.getProjectPersistenceStores(transaction);
-
-    stores.projectStore.put(snapshot.project);
-    if (pruneStaleRecords) {
-      this.pruneStaleProjectRecords(projectId, snapshot, stores);
+    const completion = this.waitForTransaction(transaction);
+    try {
+      const stores = this.getProjectPersistenceStores(transaction);
+      stores.projectStore.put(snapshot.project);
+      if (pruneStaleRecords) {
+        this.pruneStaleProjectRecords(projectId, snapshot, stores);
+      }
+      this.putProjectChildRecords(projectId, snapshot, stores);
+      await completion;
+    } catch (error) {
+      try { transaction.abort(); } catch { /* Transaction may already be aborted. */ }
+      await completion.catch(() => undefined);
+      throw error;
     }
-    this.putProjectChildRecords(projectId, snapshot, stores);
-    await this.waitForTransaction(transaction);
   }
 
   private getProjectPersistenceStores(transaction: IDBTransaction): ProjectPersistenceStores {
@@ -268,7 +274,8 @@ export class StorePersistenceService {
   private waitForTransaction(transaction: IDBTransaction): Promise<void> {
     return new Promise<void>((resolve, reject) => {
       transaction.oncomplete = () => resolve();
-      transaction.onerror = () => reject(transaction.error);
+      transaction.onerror = () => reject(transaction.error ?? new Error('project snapshot transaction failed'));
+      transaction.onabort = () => reject(transaction.error ?? new Error('project snapshot transaction aborted'));
     });
   }
 

@@ -8,6 +8,7 @@ import { pushStartupTrace } from '../utils/startup-trace';
 import { UserSessionLayer4 } from './user-session-layer-4.service';
 import { applyPendingLocalActionsToSnapshot } from './user-session-pending-project-actions.helpers';
 import { type LocalProjectRestorePlan, type OwnerChangePreparation, type SessionGuardContext, type SetCurrentUserContext, type StartupSnapshotResult } from './user-session-base.service';
+import type { ProjectStateMutationFence } from './project-state.service';
 
 export abstract class UserSessionLayer5 extends UserSessionLayer4 {
 
@@ -323,6 +324,7 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
       return;
     }
 
+    const stateFence = this.captureProjectStateFence(sessionGuard?.userId ?? this.currentUserId());
     const snapshot = snapshotOverride ?? await this.loadStartupSnapshotResult();
     const startupTargetUserId = this.resolveStartupTargetUserId(sessionGuard?.userId ?? null);
     if (this.shouldAbortStaleSession(sessionGuard, 'loadFromCacheOrSeed:snapshot-loaded')) {
@@ -341,18 +343,12 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
     if (this.shouldAbortStaleSession(sessionGuard, 'loadFromCacheOrSeed:apply-projects')) {
       return;
     }
+    if (!this.isProjectStateFenceCurrent(stateFence)) {
+      this.logger.debug('跳过过期启动快照，保留异步期间产生的本地投影');
+      return;
+    }
 
-    this.projectState.setProjects(restorePlan.projects);
-
-    this.projectState.setActiveProjectId(restorePlan.projects[0]?.id ?? null);
-    this.syncStartupProjectCatalogStageAfterLocalRestore(startupTargetUserId);
-    pushStartupTrace('user_session.snapshot_applied', {
-      source: snapshot.source,
-      projectCount: restorePlan.projects.length,
-      bytes: snapshot.bytes,
-      migratedLegacy: snapshot.migratedLegacy,
-      usedSeed: restorePlan.usedSeed,
-    });
+    this.applyLocalProjectRestorePlan(restorePlan, startupTargetUserId, snapshot);
     if (isDevelopmentDemoWorkspace() && restorePlan.usedSeed) {
       try {
         const current = this.projectState.getProjectsWithCurrentData();
@@ -370,6 +366,29 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
         this.warnUserSessionLifecycleSafely('开发示例尚未持久化，保留重试机会', error);
       }
     }
+  }
+
+
+  protected applyLocalProjectRestorePlan(
+    restorePlan: LocalProjectRestorePlan,
+    startupTargetUserId: string | null,
+    snapshot: StartupSnapshotResult,
+  ): void {
+    const activeProjectBeforeRestore = this.projectState.activeProjectId();
+    this.projectState.setProjects(restorePlan.projects);
+    this.projectState.setActiveProjectId(
+      activeProjectBeforeRestore && restorePlan.projects.some(project => project.id === activeProjectBeforeRestore)
+        ? activeProjectBeforeRestore
+        : restorePlan.projects[0]?.id ?? null,
+    );
+    this.syncStartupProjectCatalogStageAfterLocalRestore(startupTargetUserId);
+    pushStartupTrace('user_session.snapshot_applied', {
+      source: snapshot.source,
+      projectCount: restorePlan.projects.length,
+      bytes: snapshot.bytes,
+      migratedLegacy: snapshot.migratedLegacy,
+      usedSeed: restorePlan.usedSeed,
+    });
   }
 
 
@@ -482,12 +501,15 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
     previousActive: string | null,
     userId: string,
   ): void {
+    const currentActive = this.projectState.activeProjectId();
     this.projectState.setProjects(validProjects);
     this.markContentProjectsHydrated(validProjects);
     this.projectState.setActiveProjectId(
-      previousActive && validProjects.some(project => project.id === previousActive)
-        ? previousActive
-        : validProjects[0]?.id ?? null,
+      currentActive && validProjects.some(project => project.id === currentActive)
+        ? currentActive
+        : previousActive && validProjects.some(project => project.id === previousActive)
+          ? previousActive
+          : validProjects[0]?.id ?? null,
     );
     const activeProject = validProjects.find(project => project.id === this.projectState.activeProjectId());
     if (activeProject) {
@@ -504,6 +526,7 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
     sessionGuard: SessionGuardContext,
     previousActive: string | null,
     userId: string,
+    stateFence: ProjectStateMutationFence = this.captureProjectStateFence(userId),
   ): Promise<boolean> {
     const snapshotProjects = this.getSnapshotProjectsForSession(
       startupSnapshot,
@@ -516,8 +539,14 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
     const pendingProjection = await this.applyPendingLocalActionsForStartup(
       snapshotProjects.ownerMatched ? snapshotProjects.projects : [],
       userId,
+      stateFence,
+      sessionGuard,
     );
     if (this.shouldAbortStaleSession(sessionGuard, 'loadProjects:pending-project-actions')) {
+      return true;
+    }
+    if (!this.isProjectStateFenceCurrent(stateFence)) {
+      this.logger.debug('跳过过期本地启动快照，保留异步期间产生的本地投影');
       return true;
     }
     if (pendingProjection.projects.length === 0) {
@@ -549,10 +578,17 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
   protected async applyPendingLocalActionsForStartup(
     snapshotProjects: Project[],
     ownerUserId: string,
+    stateFence: ProjectStateMutationFence = this.captureProjectStateFence(ownerUserId),
+    sessionGuard?: SessionGuardContext,
   ): Promise<{ projects: Project[]; appliedCount: number }> {
     try {
       const pendingActions = await this.actionQueue.storage.loadQueueSnapshotForOwner(ownerUserId);
       const projection = applyPendingLocalActionsToSnapshot(snapshotProjects, pendingActions);
+      if (this.shouldAbortStaleSession(sessionGuard, 'startup-queue:before-persist')
+        || !this.isProjectStateFenceCurrent(stateFence)) {
+        this.logger.debug('跳过过期启动队列投影，避免回写旧离线快照');
+        return { projects: snapshotProjects, appliedCount: 0 };
+      }
       if (projection.appliedCount > 0) {
         this.logger.debug('启动快照已叠加未同步本地队列', {
           ownerUserId,
@@ -586,6 +622,7 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
     }
 
     const previousActive = this.projectState.activeProjectId();
+    const stateFence = this.captureProjectStateFence(userId);
     const startupSnapshot = await this.loadStartupSnapshotResult();
     if (this.shouldAbortStaleSession(sessionGuard, 'loadProjects:startup-snapshot')) {
       return;
@@ -601,6 +638,7 @@ export abstract class UserSessionLayer5 extends UserSessionLayer4 {
       sessionGuard,
       previousActive,
       userId,
+      stateFence,
     );
     if (!renderedLocalProjects) {
       await this.loadFromCacheOrSeed(startupSnapshot, sessionGuard);

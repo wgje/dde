@@ -22,7 +22,7 @@ import type { RetryOperationHandler } from './retry-queue.types';
 import type { SyncRpcResult } from '../../../../services/sync-rpc-client.service';
 
 function command(
-  status: 'pending' | 'unknown' = 'pending',
+  status: 'pending' | 'unknown' | 'sent' = 'pending',
   commandKind: KnownOfflineSyncCommandKind = 'task.update',
   entityType: OfflineSyncEntityType = entityForCommand(commandKind),
 ): OfflineSyncCommandEnvelope {
@@ -801,5 +801,160 @@ describe('offline-sync-command-replay-adapter', () => {
     expect(reconcileUnknownOutcome).toHaveBeenCalledOnce();
     expect(dispatch).toHaveBeenCalledOnce();
     expect(result).toEqual({ status: 'replayed', success: true });
+  });
+
+  it('runs beforeDispatch after route resolution and before the real sender', async () => {
+    const order: string[] = [];
+    const dispatch = vi.fn(async () => {
+      order.push('dispatch');
+      return true;
+    });
+
+    const result = await replayOfflineSyncCommand(command('pending'), handler(), {
+      commands: { 'task.update': dispatch },
+      beforeDispatch: async () => {
+        order.push('before-dispatch');
+        return true;
+      },
+    });
+
+    expect(result).toEqual({ status: 'replayed', success: true });
+    expect(order).toEqual(['before-dispatch', 'dispatch']);
+  });
+
+  it('does not dispatch when beforeDispatch refuses or throws', async () => {
+    const dispatch = vi.fn().mockResolvedValue(true);
+
+    await expect(replayOfflineSyncCommand(command('pending'), handler(), {
+      commands: { 'task.update': dispatch },
+      beforeDispatch: () => false,
+    })).resolves.toEqual({ status: 'deferred', reason: 'pre-dispatch-fence' });
+    await expect(replayOfflineSyncCommand(command('pending'), handler(), {
+      commands: { 'task.update': dispatch },
+      beforeDispatch: () => {
+        throw new Error('claim write failed');
+      },
+    })).resolves.toEqual({ status: 'deferred', reason: 'pre-dispatch-fence' });
+
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('rechecks runtime ownership after an async send fence resolves and before invoking the sender', async () => {
+    let current = true;
+    let releaseFence!: (allowed: boolean) => void;
+    let fenceStarted!: () => void;
+    const started = new Promise<void>(resolve => {
+      fenceStarted = resolve;
+    });
+    const dispatch = vi.fn().mockResolvedValue(true);
+    const replay = replayOfflineSyncCommand(command('pending'), handler(), {
+      commands: { 'task.update': dispatch },
+      isCurrent: () => current,
+      beforeDispatch: () => {
+        fenceStarted();
+        return new Promise<boolean>(resolve => {
+          releaseFence = resolve;
+        });
+      },
+    });
+
+    await started;
+    releaseFence(true);
+    queueMicrotask(() => {
+      current = false;
+    });
+
+    await expect(replay).resolves.toEqual({ status: 'deferred', reason: 'pre-dispatch-fence' });
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('returns deferred when runtime ownership turns invalid during receipt reconciliation', async () => {
+    let current = true;
+    const reconcileUnknownOutcome = vi.fn(async () => {
+      current = false;
+      return 'settled' as const;
+    });
+    const beforeDispatch = vi.fn().mockResolvedValue(true);
+    const dispatch = vi.fn().mockResolvedValue(true);
+
+    await expect(replayOfflineSyncCommand(command('sent'), handler(), {
+      commands: { 'task.update': dispatch },
+      beforeDispatch,
+      reconcileUnknownOutcome,
+      isCurrent: () => current,
+    })).resolves.toEqual({ status: 'deferred', reason: 'pre-dispatch-fence' });
+
+    expect(reconcileUnknownOutcome).toHaveBeenCalledOnce();
+    expect(beforeDispatch).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('does not read reconciliation receipts after runtime ownership is already invalid', async () => {
+    const reconcileUnknownOutcome = vi.fn().mockResolvedValue('settled');
+
+    await expect(replayOfflineSyncCommand(command('sent'), handler(), {
+      reconcileUnknownOutcome,
+      isCurrent: () => false,
+    })).resolves.toEqual({ status: 'deferred', reason: 'pre-dispatch-fence' });
+
+    expect(reconcileUnknownOutcome).not.toHaveBeenCalled();
+  });
+
+  it('keeps a recovered sent command unknown without resend when reconciliation cannot decide', async () => {
+    const dispatch = vi.fn().mockResolvedValue(true);
+    const beforeDispatch = vi.fn().mockResolvedValue(true);
+    const candidate = command('sent');
+
+    const result = await replayOfflineSyncCommand(candidate, handler(), {
+      commands: { 'task.update': dispatch },
+      beforeDispatch,
+      reconcileUnknownOutcome: vi.fn().mockResolvedValue('unknown'),
+    });
+
+    expect(result).toEqual({ status: 'unknown' });
+    expect(beforeDispatch).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('settles a recovered sent command without resend when reconciliation proves the receipt', async () => {
+    const dispatch = vi.fn().mockResolvedValue(true);
+    const beforeDispatch = vi.fn().mockResolvedValue(true);
+
+    const result = await replayOfflineSyncCommand(command('sent'), handler(), {
+      commands: { 'task.update': dispatch },
+      beforeDispatch,
+      reconcileUnknownOutcome: vi.fn().mockResolvedValue('settled'),
+    });
+
+    expect(result).toEqual({ status: 'acked' });
+    expect(beforeDispatch).not.toHaveBeenCalled();
+    expect(dispatch).not.toHaveBeenCalled();
+  });
+
+  it('resubmits a recovered sent command under the same identity only when reconciliation proves absence', async () => {
+    const order: string[] = [];
+    const candidate = command('sent');
+    const dispatch = vi.fn(async () => {
+      order.push('dispatch');
+      return { success: true, decision: 'idempotent-replay' };
+    });
+
+    const result = await replayOfflineSyncCommand(candidate, handler(), {
+      commands: { 'task.update': dispatch },
+      captureRemoteEvidence: true,
+      beforeDispatch: async () => {
+        order.push('before-dispatch');
+        return true;
+      },
+      reconcileUnknownOutcome: vi.fn().mockResolvedValue('replay'),
+    });
+
+    expect(result).toMatchObject({ status: 'replayed', success: true, decision: 'idempotent-replay' });
+    expect(order).toEqual(['before-dispatch', 'dispatch']);
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      operationId: candidate.operationId,
+      idempotencyKey: candidate.idempotencyKey,
+      createdAtIso: candidate.createdAtIso,
+    }));
   });
 });

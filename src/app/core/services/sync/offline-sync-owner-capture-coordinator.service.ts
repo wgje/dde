@@ -23,6 +23,10 @@ import { createOfflineSyncCommandEnvelopeDispatchers, reconcileOfflineSyncComman
 import { OfflineSyncCommandReplayProcessor } from './offline-sync-command-replay-processor';
 import type { AppResumeReason } from '../../../../services/app-lifecycle-orchestrator.types';
 import {
+  ActionQueueSyncWriterLeaseService,
+  type ActionQueueSyncWriterLeaseHandle,
+} from '../../../../services/action-queue-sync-writer-lease.service';
+import {
   OfflineSyncOwnerCaptureCoordinator,
   type OfflineSyncOwnerCaptureCoordinatorOptions,
 } from './offline-sync-owner-capture-coordinator';
@@ -44,6 +48,7 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
   private readonly syncRpc = inject(SyncRpcClientService);
   private readonly retryQueue = inject(RetryQueueService);
   private readonly actionQueue = inject(ActionQueueService);
+  private readonly actionQueueSyncWriterLease = inject(ActionQueueSyncWriterLeaseService);
   private readonly logger = inject(LoggerService).category('OfflineSyncOwnerCapture');
   private readonly coordinator: OfflineSyncOwnerCaptureCoordinator;
   private unsubscribeOwnerCommit: (() => void) | null = null;
@@ -71,24 +76,8 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
         transport: createOfflineSyncProjectionRpcTransport(this.syncRpc),
         isCurrentOwner,
       }).then(() => undefined),
-      replayPendingCommands: async (ownerUserId, store) => {
-        const handler = this.retryQueue.getOperationHandler();
-        if (!handler) return;
-        const processor = new OfflineSyncCommandReplayProcessor({
-          store,
-          ownerUserId,
-          handler,
-          replayOptions: {
-            commands: createOfflineSyncCommandEnvelopeDispatchers(this.syncRpc),
-            // Readback must bind the exact durable command before settling an unknown result.
-            reconcileUnknownOutcome: async command => reconcileOfflineSyncCommandReceipt(
-              command,
-              await this.syncRpc.getOfflineCommandStatus({ operationId: command.operationId }),
-            ),
-          },
-        });
-        await processor.drain();
-      },
+      replayPendingCommands: (ownerUserId, store, isCurrentOwner) =>
+        this.replayPendingCommands(ownerUserId, store, isCurrentOwner),
     });
   }
 
@@ -130,6 +119,89 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
     }
     this.clearConnectivityRetryTimer();
     this.coordinator.dispose();
+  }
+
+  private async replayPendingCommands(
+    ownerUserId: string,
+    store: OfflineCommandStore,
+    isCurrentOwner: () => boolean,
+  ): Promise<void> {
+    if (!this.isReplayOwnerCurrent(ownerUserId, isCurrentOwner)) return;
+    const handler = this.retryQueue.getOperationHandler();
+    if (!handler) return;
+    const lease = await this.actionQueueSyncWriterLease.acquire(ownerUserId);
+    if (!lease) return;
+    try {
+      if (!isUsableActionQueueWriterLease(lease)) {
+        this.logger.debug('offline command replay skipped: writer lease unavailable', { ownerUserId });
+        return;
+      }
+      if (!this.isReplayIdentityCurrent(ownerUserId, isCurrentOwner, lease, null)) return;
+      const authIdentityFence = this.auth.captureAuthIdentityFence();
+      const isReplayCurrent = () => this.isReplayIdentityCurrent(
+        ownerUserId,
+        isCurrentOwner,
+        lease,
+        authIdentityFence,
+      );
+      if (!isReplayCurrent()) return;
+      const processor = new OfflineSyncCommandReplayProcessor({
+        store,
+        ownerUserId,
+        handler,
+        replayOptions: {
+          commands: createOfflineSyncCommandEnvelopeDispatchers(this.syncRpc),
+          // Readback must bind the exact durable command before settling an unknown result.
+          reconcileUnknownOutcome: command => this.reconcilePendingCommand(command),
+        },
+        isCurrent: isReplayCurrent,
+      });
+      await processor.drain();
+    } finally {
+      await lease.release().catch(error => {
+        this.logger.warn('offline command replay writer lease release failed', { ownerUserId, error });
+      });
+    }
+  }
+
+  private async reconcilePendingCommand(command: OfflineSyncCommandEnvelope) {
+    const readback = await this.syncRpc.getOfflineCommandStatus({
+      operationId: command.operationId,
+    });
+    const outcome = reconcileOfflineSyncCommandReceipt(command, readback);
+    const decision = readback.decision ?? readback.reason ?? readback.status;
+    return {
+      outcome,
+      // Preserve the complete SyncRpcResult (including its raw payload and
+      // top-level domain-apply proof), not only the enum classification.
+      rawResponse: readback,
+      ...(typeof decision === 'string' && decision.length > 0 ? { decision } : {}),
+      ...(readback.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: readback.serverUpdatedAt }),
+    };
+  }
+
+  private isReplayOwnerCurrent(ownerUserId: string, isCurrentOwner: () => boolean): boolean {
+    try {
+      return isCurrentOwner() && this.auth.currentUserId() === ownerUserId;
+    } catch {
+      return false;
+    }
+  }
+
+  private isReplayIdentityCurrent(
+    ownerUserId: string,
+    isCurrentOwner: () => boolean,
+    lease: ActionQueueSyncWriterLeaseHandle | null,
+    authIdentityFence: string | null,
+  ): boolean {
+    try {
+      return this.isReplayOwnerCurrent(ownerUserId, isCurrentOwner)
+        && isUsableActionQueueWriterLease(lease)
+        && (authIdentityFence === null
+          || this.auth.captureAuthIdentityFence() === authIdentityFence);
+    } catch {
+      return false;
+    }
   }
 
   private async capturePendingLegacyCommands(ownerUserId: string, store: OfflineCommandStore): Promise<void> {
@@ -312,4 +384,20 @@ function sameOfflineCommandIntent(
     });
   };
   return identity(existingCommand) === identity(candidate);
+}
+
+type UsableActionQueueWriterLease = ActionQueueSyncWriterLeaseHandle & { readonly signal: AbortSignal };
+
+function isUsableActionQueueWriterLease(
+  lease: ActionQueueSyncWriterLeaseHandle | null,
+): lease is UsableActionQueueWriterLease {
+  if (!lease || (lease.mode !== 'weblocks' && lease.mode !== 'idb-lease')) return false;
+  const signal = lease.signal;
+  return signal !== undefined
+    && typeof signal === 'object'
+    && typeof signal.aborted === 'boolean'
+    && typeof signal.addEventListener === 'function'
+    && typeof signal.removeEventListener === 'function'
+    && !signal.aborted
+    && typeof lease.release === 'function';
 }
