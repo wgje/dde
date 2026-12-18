@@ -29,17 +29,21 @@ export class LocalMutationStartupRecoveryService {
     if (!input.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
     // A prepared mutation cannot have been written on a platform without IndexedDB.
     if (typeof indexedDB === 'undefined') return { status: 'CLEAR', recovered: false };
+    // Capture the auth incarnation before the first asynchronous read. An A-B-A
+    // session transition must not become the baseline for this recovery attempt.
+    const authFence = this.auth.captureAuthIdentityFence();
+    const guardCurrent = () => input.isCurrent() && this.auth.currentUserId() === input.ownerUserId
+      && this.auth.captureAuthIdentityFence() === authFence;
+    if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_AUTH_UNCONFIRMED' };
     const authority = new SnapshotDurableAuthority({ indexedDB, ownerUserId: input.ownerUserId });
     try {
       const current = await authority.readCommittedCurrent(input.ownerUserId);
-      if (!input.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
+      if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
       if (!current) return { status: 'CLEAR', recovered: false };
       const value = currentMutationMarker(current.payload);
-      if (!value) return this.reconcileHistoricalCommittedPreparedIntent(input, false);
-      const authFence = this.auth.captureAuthIdentityFence();
-      const guard = { isCurrent: () => input.isCurrent() && this.auth.currentUserId() === input.ownerUserId
-        && this.auth.captureAuthIdentityFence() === authFence };
-      if (!guard.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_AUTH_UNCONFIRMED' };
+      if (!value) return this.reconcileHistoricalCommittedPreparedIntent(input, false, guardCurrent);
+      const guard = { isCurrent: guardCurrent };
+      if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_AUTH_UNCONFIRMED' };
       const inspected = await this.queue.inspectLocalMutationJournalEntry(input.ownerUserId, value['intentIdentity']);
       if (!guard.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
       if (inspected.status !== 'present') return { status: 'HOLD', reason: `LOCAL_MUTATION_ENTRY_${inspected.status}` };
@@ -65,7 +69,7 @@ export class LocalMutationStartupRecoveryService {
       }
       // An activated current marker can coexist with older committed-but-prepared
       // history. Reconcile that history after the current entry is already sealed.
-      return this.reconcileHistoricalCommittedPreparedIntent(input, recovered, guard.isCurrent);
+      return this.reconcileHistoricalCommittedPreparedIntent(input, recovered, guardCurrent);
     } catch (error) {
       this.log.warn('Local mutation startup recovery held; original bytes retained', { error });
       return { status: 'HOLD', reason: 'LOCAL_MUTATION_EVIDENCE_UNREADABLE' };
@@ -75,11 +79,8 @@ export class LocalMutationStartupRecoveryService {
   private async reconcileHistoricalCommittedPreparedIntent(
     input: { ownerUserId: string; isCurrent(): boolean },
     recovered: boolean,
-    inheritedGuard?: () => boolean,
+    guardCurrent: () => boolean,
   ): Promise<LocalMutationStartupRecoveryResult> {
-    const authFence = this.auth.captureAuthIdentityFence();
-    const guardCurrent = inheritedGuard ?? (() => input.isCurrent() && this.auth.currentUserId() === input.ownerUserId
-      && this.auth.captureAuthIdentityFence() === authFence);
     const inspection = await this.queue.inspectLocalMutationJournalForReload(input.ownerUserId);
     if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
     if (inspection.status === 'unreadable') {

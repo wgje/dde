@@ -40,6 +40,32 @@ async function exported() {
   return pkg;
 }
 describe('real DataSafety export of prepared mutation evidence', () => {
+  it.each([42, [['missing', 'leaf']], [['journal'], ['journal']]])('retains malformed imported undefined paths without blocking export: %j', async paths => {
+    await preparedJournal(true);
+    const bridge = await import('./local-mutation-data-safety-bridge');
+    const recovery = (await exported()).localState.localMutationRecovery!;
+    const evidence = { ...recovery.evidence[0], undefinedPaths: paths };
+    const row = { id: '__local-mutation-inspect:' + encodeURIComponent(owner) + ':' + evidence.binding,
+      kind: 'local-mutation-inspect', ownerUserId: owner, evidence };
+    await putStoreValue(queueDb, QUEUE_BACKUP_STORE_NAME, row);
+    const next = await bridge.exportLocalMutationRecoveryEvidence(owner);
+    expect(next?.evidence).toHaveLength(1);
+    expect(next?.unreadableImports).toEqual([row]);
+  });
+  it('preserves persisted Date and negative zero identity through download and inspect-only restore', async () => {
+    const original = await preparedJournal();
+    const journal = structuredClone(original.journal);
+    Object.assign(journal, { rawDateEvidence: new Date('2026-12-18T00:00:00.000Z'), rawNumberEvidence: -0 });
+    await putStoreValue(queueDb, QUEUE_BACKUP_STORE_NAME, { id: 'queue-backup:' + owner, ownerUserId: owner, actions: [],
+      savedAt: 'typed-evidence', localMutationJournal: journal });
+    const bridge = await import('./local-mutation-data-safety-bridge');
+    const recovery = JSON.parse(JSON.stringify(await bridge.exportLocalMutationRecoveryEvidence(owner)));
+    expect(recovery.evidence[0].persistedTypes).toHaveLength(2);
+    expect(await bridge.collectLocalMutationRecoveryValidationErrors(recovery, owner)).toEqual([]);
+    await bridge.restoreLocalMutationRecoveryEvidence(owner, recovery);
+    const next = JSON.parse(JSON.stringify(await bridge.exportLocalMutationRecoveryEvidence(owner)));
+    expect(await bridge.collectLocalMutationRecoveryValidationErrors(next, owner)).toEqual([]);
+  });
   it('keeps explicit undefined identity evidence valid after a downloaded JSON round trip', async () => {
     await preparedJournal(true);
     const bridge = await import('./local-mutation-data-safety-bridge');
