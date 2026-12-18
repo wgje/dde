@@ -322,6 +322,46 @@ describe('reload checkpoint local-mutation coupling', () => {
     }
   });
 
+  it('keeps ordinary offline-snapshot writers blocked while snapshot admission is awaiting', async () => {
+    const f = fixture();
+    const barrier = await f.persist.beginReloadCheckpointBarrier();
+    let releaseAdmission!: () => void;
+    let admissionEntered!: () => void;
+    const admissionGate = new Promise<void>(resolve => {
+      releaseAdmission = resolve;
+    });
+    const entered = new Promise<void>(resolve => {
+      admissionEntered = resolve;
+    });
+    const originalReserve = SnapshotDurableAuthority.prototype.reserve;
+    const reserveSpy = vi.spyOn(SnapshotDurableAuthority.prototype, 'reserve')
+      .mockImplementationOnce(async function (this: SnapshotDurableAuthority, candidate) {
+        admissionEntered();
+        await admissionGate;
+        return originalReserve.call(this, candidate);
+      });
+    const persistPromise = f.persist.persistLocalSnapshotForReload('pwa-version-reload');
+    try {
+      await vi.waitFor(() => expect(reserveSpy).toHaveBeenCalledOnce());
+      await entered;
+      const ordinaryWriter = vi.fn(async () => 'ordinary');
+      await expect(localBackupUiRestoreWriterQuiescence.runAsync(
+        owner,
+        'offline-snapshot',
+        ordinaryWriter,
+      )).rejects.toBeInstanceOf(LocalBackupUiRestoreWriterPausedError);
+      expect(ordinaryWriter).not.toHaveBeenCalled();
+
+      releaseAdmission();
+      await expect(persistPromise).resolves.toBeUndefined();
+      expect((await inspector().exportOwner(owner)).current).not.toBeNull();
+    } finally {
+      releaseAdmission();
+      await persistPromise.catch(() => undefined);
+      await barrier.release().catch(() => undefined);
+    }
+  });
+
   it('waits for a real committed-unsealed mutation and never advances snapshot authority concurrently', async () => {
     const f = fixture();
     let sealEntered!: () => void;
