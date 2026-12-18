@@ -328,6 +328,8 @@ PostgreSQL timestamp/timestamptz resolution is one microsecond (fractional preci
 
 The delta task/connection dedupe must compare the original updatedAt strings with the same precise comparator used by the project cursor. Only identical IDs are deduplicated. Equivalent instants retain the later input object; missing/malformed timestamp fallback remains the existing contract. Payloads, IDs, content and original timestamp strings are not rewritten. The algorithm remains one pass with one Map entry per ID; it does not introduce an all-pairs scan.
 
+Independent task and connection delta reads replay the complete timestamp boundary instead of discarding rows by the shared cursor's entity-rank/ID tie-break. A late-visible task at the current connection cursor timestamp must still reach the protected LWW merge. The candidate next cursor is clamped to the existing cursor to preserve monotonic progress. Exact keyset ordering within each table and the durable snapshot-before-cursor commit remain unchanged. This boundary replay does not prove recovery of transactions whose old timestamps become visible only after the bounded lookback has passed.
+
 The selected payload and nextCursor must agree even when a newer microsecond record precedes an older one. Advancing the cursor still requires the existing durable merge boundary; this fix adds no acknowledgement, replay, queue mutation or database migration. Export/restore retains original IDs, queues and cursor representation. Regression evidence and production status are tracked separately in `docs/audits/2026-12-07-full-chain-continuation.md`; a local precision fix is not evidence that every conflict or production data path is closed.
 
 ## Recovering a task after keeping its children

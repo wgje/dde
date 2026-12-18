@@ -1,11 +1,11 @@
 import type { Connection, Task } from '../../../../models';
 import type { ConnectionRow, TaskRow } from '../../../../models/supabase-types';
-import type { ProjectSyncCursor } from '../../state/persistence';
+import { compareProjectSyncCursor, type ProjectSyncCursor } from '../../state/persistence';
 import {
   computeProjectSyncCursor,
   dedupeConnectionsByLatest,
   dedupeTasksByLatest,
-  isProjectRowAfterCursor,
+  isProjectRowAtOrAfterCursorTimestamp,
 } from './sync-delta-projection';
 import type { ProjectDeltaDrift } from './project-sync-cursor.service';
 
@@ -48,11 +48,15 @@ export function buildProjectDeltaDrift(
     options.connectionRows,
     options.lastCursor,
   );
+  const candidate = computeProjectSyncCursor(taskRows, connectionRows);
+  const nextCursor = candidate && options.lastCursor
+    && compareProjectSyncCursor(candidate, options.lastCursor) < 0
+    ? options.lastCursor : candidate;
 
   return {
     tasks: dedupeTasksByLatest(taskRows.map(options.rowToTask)),
     connections: dedupeConnectionsByLatest(connectionRows.map(options.rowToConnection)),
-    nextCursor: computeProjectSyncCursor(taskRows, connectionRows),
+    nextCursor,
   };
 }
 
@@ -61,7 +65,7 @@ function filterTaskRowsAfterCursor(
   lastCursor: ProjectSyncCursor | null,
 ): TaskRow[] {
   return taskRows.filter((row) => (
-    isProjectRowAfterCursor('task', row.id, row.updated_at, lastCursor)
+    isProjectRowAtOrAfterCursorTimestamp('task', row.id, row.updated_at, lastCursor)
   ));
 }
 
@@ -70,6 +74,6 @@ function filterConnectionRowsAfterCursor(
   lastCursor: ProjectSyncCursor | null,
 ): ConnectionRow[] {
   return connectionRows.filter((row) => (
-    isProjectRowAfterCursor('connection', row.id, row.updated_at, lastCursor)
+    isProjectRowAtOrAfterCursorTimestamp('connection', row.id, row.updated_at, lastCursor)
   ));
 }
