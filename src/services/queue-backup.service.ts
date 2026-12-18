@@ -40,7 +40,12 @@ import type {
   QueueBackupPersonalRestoreTransitionV2,
 } from './action-queue.types';
 import { inspectLocalHandoffProtection } from './action-queue-held-action.controller';
-import { verifySnapshotLocalMutationProof } from './offline-snapshot-durable-authority';
+import { SnapshotDurableAuthority, verifySnapshotLocalMutationProof, type SnapshotLocalMutationCommitLineageInspection } from './offline-snapshot-durable-authority';
+import {
+  classifyHistoricalLocalMutationCoverage,
+  formatHistoricalLocalMutationCoverageReason,
+  type HistoricalLocalMutationCoverage,
+} from './queue-backup-local-mutation-recovery.helpers';
 import {
   QUEUE_BACKUP_LOCAL_MUTATION_MAX_INLINE_WINDOW,
   boundQueueBackupLocalMutationJournal,
@@ -167,6 +172,60 @@ export const QUEUE_BACKUP_DB_NAME = 'nanoflow-queue-backup';
 export const QUEUE_BACKUP_DB_VERSION = 1;
 export const QUEUE_BACKUP_STORE_NAME = 'queue-backup';
 export const QUEUE_BACKUP_NO_WRITE = Symbol('queue-backup-no-write');
+export interface QueueBackupLocalMutationReloadEntryInspection {
+  readonly intentIdentity: string;
+  readonly candidateId: string;
+  readonly ordinal?: number;
+  readonly preparedAt: string;
+  readonly actionIds: readonly string[];
+  readonly operationIds: readonly string[];
+  readonly touchedEntities: readonly { readonly entityType: string; readonly entityId: string }[];
+  readonly disposition: 'current-unsealed' | 'historical-committed-covered'
+    | 'historical-committed-retained' | 'not-current-committed' | 'unreadable';
+  readonly reason: string;
+  readonly currentCandidateId?: string;
+  readonly currentOrdinal?: number;
+  readonly coverage?: HistoricalLocalMutationCoverage;
+  readonly matchedActionIds?: readonly string[];
+  readonly successorActionIds?: readonly string[];
+  readonly successorIntentIdentities?: readonly string[];
+  readonly lineageReason?: string;
+}
+
+export type QueueBackupLocalMutationReloadInspection =
+  | { readonly status: 'clear'; readonly reason: 'NO_PREPARED_INTENT' | 'HISTORICAL_COMMITTED_INTENT_COVERED';
+    readonly entries: readonly QueueBackupLocalMutationReloadEntryInspection[] }
+  | { readonly status: 'pending'; readonly reason: 'CURRENT_UNSEALED_INTENT'
+    | 'PREPARED_INTENT_NOT_CURRENT_COMMITTED' | 'HISTORICAL_COMMITTED_INTENT_RETAINED';
+    readonly entries: readonly QueueBackupLocalMutationReloadEntryInspection[] }
+  | { readonly status: 'unreadable'; readonly reason: 'LOCAL_MUTATION_JOURNAL_UNREADABLE' | 'LOCAL_MUTATION_RECOVERY_UNREADABLE';
+    readonly entries: readonly QueueBackupLocalMutationReloadEntryInspection[] };
+
+export type QueueBackupLocalMutationSettlementResult =
+  | { readonly status: 'settled'; readonly entries: readonly QueueBackupLocalMutationJournal['entries'][number][] }
+  | { readonly status: 'nothing-to-settle' }
+  | { readonly status: 'conflict'; readonly reason: string }
+  | { readonly status: 'storage-failed' };
+
+interface QueueBackupCoveredHistoricalDecision {
+  readonly entry: QueueBackupLocalMutationJournal['entries'][number];
+  readonly historicalOrdinal: number;
+  readonly coverage: HistoricalLocalMutationCoverage;
+  readonly successorActionIds: readonly string[];
+}
+
+interface QueueBackupValidatedActivatedSuccessor {
+  readonly ordinal: number;
+  readonly entry: QueueBackupLocalMutationJournal['entries'][number];
+  readonly canonicalEntry: string;
+}
+
+interface QueueBackupLocalMutationReloadInternal {
+  readonly inspection: QueueBackupLocalMutationReloadInspection;
+  readonly covered: readonly QueueBackupCoveredHistoricalDecision[];
+  readonly activatedSuccessors: readonly QueueBackupValidatedActivatedSuccessor[];
+}
+
 export function preserveQueueBackupWithoutWrite(queue: QueuedAction[]): QueuedAction[] {
   Object.defineProperty(queue, QUEUE_BACKUP_NO_WRITE, {
     value: true,
@@ -1003,16 +1062,34 @@ export class QueueBackupService {
     }
   }
 
-  /** Reload gate: clear, current prepared intent, or unprovable owner evidence. */
+  /** Reload gate: explainable clear, pending, or unreadable owner evidence. */
   async inspectLocalMutationJournalForReload(
     ownerUserId: string,
-  ): Promise<'clear' | 'pending' | 'unreadable'> {
-    if (typeof indexedDB === 'undefined' || !ownerUserId) return 'unreadable';
+  ): Promise<QueueBackupLocalMutationReloadInspection> {
+    return (await this.inspectLocalMutationJournalForReloadInternal(ownerUserId)).inspection;
+  }
+
+  private async inspectLocalMutationJournalForReloadInternal(
+    ownerUserId: string,
+  ): Promise<QueueBackupLocalMutationReloadInternal> {
+    const unreadable = (reason: 'LOCAL_MUTATION_JOURNAL_UNREADABLE' | 'LOCAL_MUTATION_RECOVERY_UNREADABLE'):
+      QueueBackupLocalMutationReloadInternal => ({
+        inspection: { status: 'unreadable', reason, entries: [] }, covered: [], activatedSuccessors: [],
+      });
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return unreadable('LOCAL_MUTATION_JOURNAL_UNREADABLE');
     let db: IDBDatabase | undefined;
+    let journal: QueueBackupLocalMutationJournal;
+    let durableActions: QueuedAction[];
     try {
       db = await this.openQueueBackupDb();
       const recordId = this.getQueueBackupRecordId(ownerUserId);
       const tx = db.transaction(QUEUE_BACKUP_STORE_NAME, 'readonly');
+      const completion = new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error('Queue journal read transaction aborted'));
+        tx.onerror = () => reject(tx.error ?? new Error('Queue journal read transaction failed'));
+      });
+      void completion.catch(() => undefined);
       const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
       const rowsRequest = readQueueBackupLocalMutationEntryRows(store, ownerUserId);
       const recordRequest = store.get(recordId);
@@ -1023,27 +1100,305 @@ export class QueueBackupService {
           recordRequest.onerror = () => reject(recordRequest.error);
         }),
       ]);
+      await completion;
       if (rawRecord !== undefined && !this.isQueueBackupRecordForOwner(rawRecord, recordId, ownerUserId)) {
-        return 'unreadable';
+        return unreadable('LOCAL_MUTATION_JOURNAL_UNREADABLE');
       }
       const inline = rawRecord?.localMutationJournal;
-      if (inline === undefined && rows.length === 0) return 'clear';
-      const journal = mergeQueueBackupLocalMutationJournalRows(ownerUserId, inline, rows);
+      if (inline === undefined && rows.length === 0) {
+        return { inspection: { status: 'clear', reason: 'NO_PREPARED_INTENT', entries: [] }, covered: [], activatedSuccessors: [] };
+      }
+      journal = mergeQueueBackupLocalMutationJournalRows(ownerUserId, inline, rows);
+      durableActions = Array.isArray(rawRecord?.actions) ? rawRecord.actions : [];
       if (journal.journalEntryCount !== undefined && journal.journalEntryCount > journal.entries.length) {
-        return 'unreadable';
+        return unreadable('LOCAL_MUTATION_JOURNAL_UNREADABLE');
       }
-      const prepared = journal.entries.filter(entry => entry.phase === 'prepared');
-      for (const entry of prepared) {
-        if (!await validateQueueBackupLocalMutationJournalEntry(entry)) return 'unreadable';
-      }
-      return prepared.length > 0 ? 'pending' : 'clear';
     } catch {
-      return 'unreadable';
+      return unreadable('LOCAL_MUTATION_JOURNAL_UNREADABLE');
+    } finally {
+      db?.close();
+    }
+    const prepared = journal.entries.filter(entry => entry.phase === 'prepared');
+    if (prepared.length === 0) {
+      return { inspection: { status: 'clear', reason: 'NO_PREPARED_INTENT', entries: [] }, covered: [], activatedSuccessors: [] };
+    }
+    for (const entry of prepared) {
+      if (!await validateQueueBackupLocalMutationJournalEntry(entry)) return unreadable('LOCAL_MUTATION_JOURNAL_UNREADABLE');
+    }
+    const deadLetterItems: DeadLetterItem[] = [];
+    const activatedCandidates: QueueBackupValidatedActivatedSuccessor[] = [];
+    for (const entry of journal.entries) {
+      if (entry.phase !== 'activated' || entry.proof === null) continue;
+      if (!isQueueBackupLocalMutationEntryCurrent(journal, entry)) continue;
+      if (!await validateQueueBackupLocalMutationJournalEntry(entry)) continue;
+      const proof = entry.proof;
+      if (proof.ownerUserId !== ownerUserId || proof.intentIdentity !== entry.intentIdentity
+        || proof.payloadBinding !== entry.intent.expectedSnapshot.payloadBinding
+        || proof.candidateId !== entry.intent.expectedSnapshot.candidateId) continue;
+      activatedCandidates.push({ ordinal: proof.ordinal, entry, canonicalEntry: canonicalizePersistedValue(entry) });
+    }
+
+    const authority = new SnapshotDurableAuthority({ indexedDB, ownerUserId });
+    const lineageCache = new Map<string, SnapshotLocalMutationCommitLineageInspection>();
+    const inspectLineage = async (entry: QueueBackupLocalMutationJournal['entries'][number]) => {
+      const existing = lineageCache.get(entry.intentIdentity);
+      if (existing) return existing;
+      const lineage = await authority.inspectLocalMutationCommitLineage({
+        ownerUserId, candidateId: entry.intent.expectedSnapshot.candidateId,
+        intentIdentity: entry.intentIdentity, payloadBinding: entry.intent.expectedSnapshot.payloadBinding,
+      });
+      lineageCache.set(entry.intentIdentity, lineage);
+      return lineage;
+    };
+    const entries: QueueBackupLocalMutationReloadEntryInspection[] = [];
+    const covered: QueueBackupCoveredHistoricalDecision[] = [];
+    const activatedSuccessors: QueueBackupValidatedActivatedSuccessor[] = [];
+    try {
+      for (const entry of prepared) {
+        const candidateId = entry.intent.expectedSnapshot.candidateId;
+        const summary = {
+          intentIdentity: entry.intentIdentity, candidateId, preparedAt: entry.preparedAt,
+          actionIds: [...entry.intent.actionIds], operationIds: [...entry.intent.operationIds],
+          touchedEntities: entry.intent.touchedEntities.map(entity => ({
+            entityType: entity.entityType, entityId: entity.entityId,
+          })),
+        };
+        if (!isQueueBackupLocalMutationEntryCurrent(journal, entry)) {
+          entries.push({ ...summary, disposition: 'not-current-committed',
+            reason: 'PREPARED_INTENT_NOT_CURRENT_COMMITTED', lineageReason: 'journal-entry-retired' });
+          continue;
+        }
+        const lineage = await inspectLineage(entry);
+        if (lineage.status === 'unreadable') {
+          entries.push({ ...summary, disposition: 'unreadable', reason: 'LOCAL_MUTATION_RECOVERY_UNREADABLE',
+            lineageReason: lineage.reason });
+          continue;
+        }
+        if (lineage.status === 'exact-current') {
+          entries.push({ ...summary, ordinal: lineage.ordinal, disposition: 'current-unsealed',
+            reason: 'CURRENT_UNSEALED_INTENT', currentCandidateId: lineage.currentCandidateId,
+            currentOrdinal: lineage.currentOrdinal });
+          continue;
+        }
+        if (lineage.status !== 'committed-historical') {
+          entries.push({ ...summary, ordinal: lineage.ordinal, disposition: 'not-current-committed',
+            reason: 'PREPARED_INTENT_NOT_CURRENT_COMMITTED', currentCandidateId: lineage.currentCandidateId,
+            currentOrdinal: lineage.currentOrdinal, lineageReason: lineage.reason });
+          continue;
+        }
+        const validatedSuccessors: QueueBackupValidatedActivatedSuccessor[] = [];
+        for (const candidate of activatedCandidates) {
+          if (candidate.ordinal <= lineage.ordinal) continue;
+          const successorLineage = await inspectLineage(candidate.entry);
+          if ((successorLineage.status === 'exact-current' || successorLineage.status === 'committed-historical')
+            && successorLineage.ordinal === candidate.ordinal) validatedSuccessors.push(candidate);
+        }
+        if (validatedSuccessors.length > 0) {
+          const known = new Set(activatedSuccessors.map(item => item.entry.intentIdentity));
+          for (const item of validatedSuccessors) if (!known.has(item.entry.intentIdentity)) {
+            activatedSuccessors.push(item); known.add(item.entry.intentIdentity);
+          }
+        }
+        const coverage = classifyHistoricalLocalMutationCoverage(entry, {
+          historicalOrdinal: lineage.ordinal, durableActions, deadLetterItems,
+          activatedSuccessors: validatedSuccessors,
+        });
+        if (coverage.covered && (coverage.reason === 'exact-durable-actions' || coverage.reason === 'later-durable-successor')) {
+          covered.push({ entry, historicalOrdinal: lineage.ordinal, coverage: coverage.reason,
+            successorActionIds: coverage.successorActionIds });
+          entries.push({ ...summary, ordinal: lineage.ordinal, disposition: 'historical-committed-covered',
+            reason: 'HISTORICAL_COMMITTED_INTENT_COVERED', currentCandidateId: lineage.currentCandidateId,
+            currentOrdinal: lineage.currentOrdinal, coverage: coverage.reason,
+            matchedActionIds: coverage.matchedActionIds, successorActionIds: coverage.successorActionIds,
+            successorIntentIdentities: coverage.successorIntentIdentities });
+        } else {
+          entries.push({ ...summary, ordinal: lineage.ordinal, disposition: 'historical-committed-retained',
+            reason: 'HISTORICAL_COMMITTED_INTENT_RETAINED', currentCandidateId: lineage.currentCandidateId,
+            currentOrdinal: lineage.currentOrdinal, lineageReason: coverage.reason });
+        }
+      }
+    } catch {
+      return unreadable('LOCAL_MUTATION_RECOVERY_UNREADABLE');
+    } finally {
+      authority.close();
+    }
+    if (entries.some(entry => entry.disposition === 'unreadable')) {
+      return { inspection: { status: 'unreadable', reason: 'LOCAL_MUTATION_RECOVERY_UNREADABLE', entries }, covered: [], activatedSuccessors: [] };
+    }
+    if (entries.some(entry => entry.disposition === 'current-unsealed')) {
+      return { inspection: { status: 'pending', reason: 'CURRENT_UNSEALED_INTENT', entries }, covered, activatedSuccessors };
+    }
+    if (entries.some(entry => entry.disposition === 'historical-committed-retained')) {
+      return { inspection: { status: 'pending', reason: 'HISTORICAL_COMMITTED_INTENT_RETAINED', entries }, covered, activatedSuccessors };
+    }
+    if (entries.some(entry => entry.disposition === 'not-current-committed')) {
+      return { inspection: { status: 'pending', reason: 'PREPARED_INTENT_NOT_CURRENT_COMMITTED', entries }, covered, activatedSuccessors };
+    }
+    return { inspection: { status: 'clear', reason: 'HISTORICAL_COMMITTED_INTENT_COVERED', entries }, covered, activatedSuccessors };
+  }
+
+  /**
+   * Atomically retain prepared evidence as blocked only when the same durable
+   * exact action or same-field successor coverage is still provable inside the
+   * queue write transaction. Snapshot authority is never modified here.
+   */
+  async settleCoveredHistoricalLocalMutationJournalEntries(
+    ownerUserId: string,
+    authGuard?: QueueBackupLocalMutationAuthGuard,
+  ): Promise<QueueBackupLocalMutationSettlementResult> {
+    if (typeof indexedDB === 'undefined' || !ownerUserId) return { status: 'storage-failed' };
+    if (authGuard !== undefined && !authGuard.isCurrent()) return { status: 'conflict', reason: 'auth-incarnation-retired' };
+    const inspected = await this.inspectLocalMutationJournalForReloadInternal(ownerUserId);
+    if (inspected.inspection.status === 'unreadable') {
+      return { status: 'conflict', reason: inspected.inspection.reason };
+    }
+    if (inspected.covered.length === 0) return { status: 'nothing-to-settle' };
+    if (inspected.inspection.status !== 'clear') {
+      return { status: 'conflict', reason: inspected.inspection.reason };
+    }
+    const decisions = new Map(inspected.covered.map(decision => [decision.entry.intentIdentity, decision]));
+    const successorById = new Map(inspected.activatedSuccessors.map(successor => [successor.entry.intentIdentity, successor]));
+    const recordId = this.getQueueBackupRecordId(ownerUserId);
+    let db: IDBDatabase | undefined;
+    try {
+      db = await this.openQueueBackupDb();
+      return await new Promise<QueueBackupLocalMutationSettlementResult>((resolve) => {
+        let settled = false;
+        let pendingResult: QueueBackupLocalMutationSettlementResult | null = null;
+        const settle = (result: QueueBackupLocalMutationSettlementResult): void => {
+          if (!settled) { settled = true; resolve(result); }
+        };
+        const tx = db!.transaction(QUEUE_BACKUP_STORE_NAME, 'readwrite');
+        const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
+        const recordRequest = store.get(recordId);
+        recordRequest.onsuccess = () => {
+          const existing = recordRequest.result as QueueBackupRecord | undefined;
+          if (!existing || !this.isQueueBackupRecordForOwner(existing, recordId, ownerUserId)) {
+            pendingResult = { status: 'conflict', reason: 'queue-record-unavailable' };
+            tx.abort();
+            return;
+          }
+          if (authGuard !== undefined && !authGuard.isCurrent()) {
+            pendingResult = { status: 'conflict', reason: 'auth-incarnation-retired' };
+            tx.abort();
+            return;
+          }
+          void readQueueBackupLocalMutationEntryRows(store, ownerUserId).then(rows => {
+            try {
+              const inlineJournal = preservedQueueBackupLocalMutationJournal(existing.localMutationJournal);
+              const rawById = new Map<string, unknown>();
+              for (const raw of rows) {
+                if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+                  const identity = (raw as { intentIdentity?: unknown }).intentIdentity;
+                  if (typeof identity === 'string') rawById.set(identity, raw);
+                }
+              }
+              const selected = (id: string): QueueBackupLocalMutationJournal['entries'][number] | null => {
+                const raw = rawById.get(id);
+                if (raw !== undefined && !isQueueBackupLocalMutationEntryRow(raw, ownerUserId, id)) return null;
+                const rowEntry = raw !== undefined ? raw.entry : undefined;
+                const inlineEntry = inlineJournal.entries.find(entry => entry.intentIdentity === id);
+                if (rowEntry && inlineEntry && canonicalizePersistedValue(rowEntry) !== canonicalizePersistedValue(inlineEntry)) return null;
+                return rowEntry ?? inlineEntry ?? null;
+              };
+              const validSuccessors: QueueBackupValidatedActivatedSuccessor[] = [];
+              for (const successor of successorById.values()) {
+                const stored = selected(successor.entry.intentIdentity);
+                if (!stored || canonicalizePersistedValue(stored) !== successor.canonicalEntry) {
+                  pendingResult = { status: 'conflict', reason: 'successor-evidence-changed' };
+                  tx.abort();
+                  return;
+                }
+                if (!isQueueBackupLocalMutationEntryCurrent(inlineJournal, stored)) {
+                  pendingResult = { status: 'conflict', reason: 'successor-entry-retired' };
+                  tx.abort();
+                  return;
+                }
+                validSuccessors.push(successor);
+              }
+              const blockedAt = new Date().toISOString();
+              const updatedEntries: QueueBackupLocalMutationJournal['entries'][number][] = [];
+              const updatedById = new Map<string, QueueBackupLocalMutationJournal['entries'][number]>();
+              for (const decision of decisions.values()) {
+                const stored = selected(decision.entry.intentIdentity);
+                if (!stored || canonicalizePersistedValue(stored) !== canonicalizePersistedValue(decision.entry)) {
+                  pendingResult = { status: 'conflict', reason: 'journal-entry-changed' };
+                  tx.abort();
+                  return;
+                }
+                if (stored.phase === 'blocked' && stored.blockedReason?.startsWith('historical-committed-intent-covered-by-')) {
+                  updatedEntries.push(stored);
+                  updatedById.set(stored.intentIdentity, stored);
+                  continue;
+                }
+                if (stored.phase !== 'prepared') {
+                  pendingResult = { status: 'conflict', reason: 'journal-entry-not-prepared' };
+                  tx.abort();
+                  return;
+                }
+                if (!isQueueBackupLocalMutationEntryCurrent(inlineJournal, stored)) {
+                  pendingResult = { status: 'conflict', reason: 'journal-entry-retired' };
+                  tx.abort();
+                  return;
+                }
+                const coverage = classifyHistoricalLocalMutationCoverage(stored, {
+                  historicalOrdinal: decision.historicalOrdinal,
+                  durableActions: Array.isArray(existing.actions) ? existing.actions : [],
+                  deadLetterItems: [],
+                  activatedSuccessors: validSuccessors,
+                });
+                if (!coverage.covered || (coverage.reason !== 'exact-durable-actions' && coverage.reason !== 'later-durable-successor')) {
+                  pendingResult = { status: 'conflict', reason: 'durable-coverage-changed' };
+                  tx.abort();
+                  return;
+                }
+                const blockedReason = formatHistoricalLocalMutationCoverageReason(coverage);
+                if (!blockedReason) {
+                  pendingResult = { status: 'conflict', reason: 'durable-coverage-unexplainable' };
+                  tx.abort();
+                  return;
+                }
+                const retained: QueueBackupLocalMutationJournal['entries'][number] = {
+                  ...stored, phase: 'blocked', blockedAt, blockedReason,
+                };
+                updatedEntries.push(retained);
+                updatedById.set(retained.intentIdentity, retained);
+                const raw = rawById.get(retained.intentIdentity);
+                if (raw !== undefined) store.put({ ...(raw as object), entry: retained });
+                if (authGuard !== undefined && !authGuard.isCurrent()) {
+                  pendingResult = { status: 'conflict', reason: 'auth-incarnation-retired' };
+                  tx.abort();
+                  return;
+                }
+              }
+              const inlineEntries = inlineJournal.entries.map(entry => updatedById.get(entry.intentIdentity) ?? entry);
+              if (inlineJournal.entries.length > 0) {
+                const nextInline = inlineJournal.journalEntryRows === 1
+                  ? boundQueueBackupLocalMutationJournal({ ...inlineJournal, entries: inlineEntries })
+                  : { ...inlineJournal, entries: inlineEntries };
+                store.put({ ...existing, localMutationJournal: nextInline, savedAt: blockedAt } satisfies QueueBackupRecord);
+              }
+              pendingResult = { status: 'settled', entries: updatedEntries };
+            } catch {
+              pendingResult = { status: 'conflict', reason: 'malformed-journal' };
+              tx.abort();
+            }
+          }, () => {
+            pendingResult = { status: 'storage-failed' };
+            tx.abort();
+          });
+        };
+        tx.oncomplete = () => settle(pendingResult ?? { status: 'storage-failed' });
+        recordRequest.onerror = () => { pendingResult = { status: 'storage-failed' }; settle(pendingResult); };
+        tx.onerror = () => { if (!settled) { settled = true; resolve(pendingResult ?? { status: 'storage-failed' }); } };
+        tx.onabort = () => { if (!settled) { settled = true; resolve(pendingResult ?? { status: 'storage-failed' }); } };
+      });
+    } catch {
+      return { status: 'storage-failed' };
     } finally {
       db?.close();
     }
   }
-
   /**
    * Seal exactly one prepared journal entry after a synchronous, in-transaction
    * proof recheck. The supplied proof is never authoritative by itself.

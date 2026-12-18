@@ -118,6 +118,37 @@ export interface SnapshotCommittedCurrent {
   readonly savedAt: string; readonly payload: string;
 }
 
+export interface SnapshotLocalMutationLineageQuery {
+  readonly ownerUserId: string;
+  readonly candidateId: string;
+  readonly intentIdentity: string;
+  readonly payloadBinding: string;
+}
+
+export type SnapshotLocalMutationCommitLineageInspection =
+  | {
+    readonly status: 'exact-current';
+    readonly ownerUserId: string; readonly candidateId: string; readonly ordinal: number;
+    readonly receiptId: string; readonly currentCandidateId: string; readonly currentOrdinal: number;
+    readonly currentMarker: 'exact';
+  }
+  | {
+    readonly status: 'committed-historical';
+    readonly ownerUserId: string; readonly candidateId: string; readonly ordinal: number;
+    readonly receiptId: string; readonly currentCandidateId: string; readonly currentOrdinal: number;
+    readonly currentMarker: 'absent' | 'present';
+  }
+  | {
+    readonly status: 'not-committed';
+    readonly ownerUserId: string; readonly candidateId: string; readonly reason: string;
+    readonly ordinal?: number; readonly currentCandidateId?: string; readonly currentOrdinal?: number;
+    readonly currentMarker?: 'absent' | 'present' | 'malformed';
+  }
+  | {
+    readonly status: 'unreadable';
+    readonly ownerUserId: string; readonly candidateId: string; readonly reason: string;
+  };
+
 export type SnapshotMirrorStatus = 'mirrored' | 'mirror-unavailable' | 'skipped-newer-current';
 
 /** Controlled restore CAS request: `acceptCurrent` is the marker-captured expected lineage. */
@@ -329,6 +360,121 @@ export class SnapshotDurableAuthority {
     return { ownerUserId: current.ownerUserId, candidateId: current.candidateId, ordinal: current.ordinal, savedAt: current.savedAt, payload: current.payload };
   }
 
+  /**
+   * Read-only local-mutation lineage inspection. It never issues a proof, commits a
+   * historical candidate, or changes the current pointer/projection. Corrupt or
+   * ambiguous evidence is reported as unreadable so callers can retain the prepared
+   * journal entry and fail closed.
+   */
+  async inspectLocalMutationCommitLineage(query: SnapshotLocalMutationLineageQuery): Promise<SnapshotLocalMutationCommitLineageInspection> {
+    const ownerForResult = typeof query?.ownerUserId === 'string' ? query.ownerUserId : '';
+    const candidateId = typeof query?.candidateId === 'string' ? query.candidateId : '';
+    const intentIdentity = typeof query?.intentIdentity === 'string' ? query.intentIdentity : '';
+    const payloadBinding = typeof query?.payloadBinding === 'string' ? query.payloadBinding : '';
+    try {
+      const owner = this.assertOwnerScope(ownerForResult);
+      this.assertOpen();
+      if (!isUuid(candidateId) || !intentIdentity.trim()
+        || !/^sha256:[a-f0-9]{64}$/.test(payloadBinding)) {
+        return { status: 'unreadable', ownerUserId: owner, candidateId, reason: 'invalid-request' };
+      }
+      const snapshot = await this.txn('readonly', async store => {
+        const current = await this.readCommittedInStore(store, owner);
+        const candidateRaw = await requestResult(store.get(candidateKey(owner, candidateId)));
+        if (candidateRaw === undefined) {
+          return { kind: 'not-committed' as const, reason: current === null ? 'current-missing' as const : 'candidate-missing' as const };
+        }
+        const candidate = await materializeCandidate(store, candidateRaw, owner, candidateId);
+        if (candidate.origin !== 'reservation') {
+          return { kind: 'not-committed' as const, reason: 'candidate-not-reservation' as const, ordinal: candidate.ordinal };
+        }
+        if (candidate.ordinal <= 0 || candidate.payload.length === 0) {
+          throw corrupt(candidateKey(owner, candidateId), 'Historical candidate evidence is malformed');
+        }
+        const receiptRaw = await requestResult(store.get(`${receiptPrefix(owner)}${candidate.ordinal}`));
+        if (receiptRaw === undefined) {
+          const committedJournal = await requestResult(store.get(journalKey(owner, candidate.ordinal, 'committed')));
+          if (committedJournal !== undefined) {
+            throw corrupt(journalKey(owner, candidate.ordinal, 'committed'), 'Committed journal exists without its receipt');
+          }
+          return { kind: 'not-committed' as const, reason: 'candidate-not-committed' as const, ordinal: candidate.ordinal };
+        }
+        const receipt = readReceipt(receiptRaw, owner);
+        if (receipt.ordinal !== candidate.ordinal || receipt.candidateId !== candidate.candidateId
+          || receipt.savedAt !== candidate.savedAt || receipt.snapshotRecordId !== snapshotKey(owner)
+          || receipt.payloadLength !== candidate.payload.length) {
+          throw corrupt(receipt.id, 'Historical receipt does not match the immutable candidate');
+        }
+        const journalId = journalKey(owner, candidate.ordinal, 'committed');
+        const journalRaw = await requestResult(store.get(journalId));
+        if (journalRaw === undefined) throw corrupt(journalId, 'Committed receipt exists without its committed journal');
+        const journal = readJournal(journalRaw, owner);
+        if (journal.id !== journalId || journal.outcome !== 'committed' || journal.ordinal !== candidate.ordinal
+          || journal.candidateId !== candidate.candidateId || journal.receiptId !== receipt.id) {
+          throw corrupt(journalId, 'Historical committed journal does not match the receipt');
+        }
+        if (current === null) throw corrupt(currentKey(owner), 'Committed historical lineage exists without current');
+        return { kind: 'committed' as const, current, candidate, receipt };
+      });
+      if (snapshot.kind === 'not-committed') {
+        return { status: 'not-committed', ownerUserId: owner, candidateId, reason: snapshot.reason,
+          ...(snapshot.ordinal !== undefined ? { ordinal: snapshot.ordinal } : {}) };
+      }
+      await verifyCandidateWholeDigest(snapshot.candidate);
+      const currentNow = await this.readCommittedCurrent(owner);
+      if (currentNow === null || currentNow.candidateId !== snapshot.current.candidateId
+        || currentNow.ordinal !== snapshot.current.ordinal || currentNow.savedAt !== snapshot.current.savedAt) {
+        return { status: 'not-committed', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
+          reason: 'current-changed-during-inspection', currentOrdinal: currentNow?.ordinal, currentCandidateId: currentNow?.candidateId };
+      }
+      const candidateMarker = inspectSnapshotLocalMutationMarker(snapshot.candidate.payload, candidateId);
+      if (candidateMarker.status === 'malformed') {
+        return { status: 'unreadable', ownerUserId: owner, candidateId, reason: 'corrupt-metadata' };
+      }
+      if (candidateMarker.status !== 'present' || candidateMarker.intentIdentity !== intentIdentity
+        || candidateMarker.payloadBinding !== payloadBinding) {
+        return { status: 'not-committed', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
+          reason: 'candidate-marker-mismatch', currentCandidateId: currentNow.candidateId, currentOrdinal: currentNow.ordinal };
+      }
+      const currentMarker = inspectSnapshotLocalMutationMarker(currentNow.payload, currentNow.candidateId);
+      if (currentMarker.status === 'malformed') {
+        return { status: 'unreadable', ownerUserId: owner, candidateId, reason: 'corrupt-metadata' };
+      }
+      const matchesQuery = currentMarker.status === 'present'
+        && currentMarker.intentIdentity === intentIdentity && currentMarker.payloadBinding === payloadBinding;
+      if (currentNow.candidateId === candidateId && currentNow.ordinal === snapshot.candidate.ordinal) {
+        if (matchesQuery) {
+          return { status: 'exact-current', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
+            receiptId: snapshot.receipt.id, currentCandidateId: currentNow.candidateId,
+            currentOrdinal: currentNow.ordinal, currentMarker: 'exact' };
+        }
+        return { status: 'not-committed', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
+          reason: 'current-marker-mismatch', currentCandidateId: currentNow.candidateId,
+          currentOrdinal: currentNow.ordinal, currentMarker: currentMarker.status === 'present' ? 'present' : 'absent' };
+      }
+      if (currentNow.ordinal > snapshot.candidate.ordinal) {
+        if (currentMarker.status === 'absent') {
+          return { status: 'committed-historical', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
+            receiptId: snapshot.receipt.id, currentCandidateId: currentNow.candidateId,
+            currentOrdinal: currentNow.ordinal, currentMarker: 'absent' };
+        }
+        if (!matchesQuery) {
+          return { status: 'committed-historical', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
+            receiptId: snapshot.receipt.id, currentCandidateId: currentNow.candidateId,
+            currentOrdinal: currentNow.ordinal, currentMarker: 'present' };
+        }
+        return { status: 'not-committed', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
+          reason: 'current-marker-binding-mismatch', currentCandidateId: currentNow.candidateId,
+          currentOrdinal: currentNow.ordinal, currentMarker: 'present' };
+      }
+      return { status: 'not-committed', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
+        reason: 'current-not-later', currentCandidateId: currentNow.candidateId,
+        currentOrdinal: currentNow.ordinal, currentMarker: currentMarker.status === 'present' ? 'present' : 'absent' };
+    } catch (error) {
+      const reason = error instanceof SnapshotAuthorityError ? error.code : 'storage-failure';
+      return { status: 'unreadable', ownerUserId: ownerForResult, candidateId, reason };
+    }
+  }
   /**
    * Verify the actual committed bytes before minting a process-local opaque token.
    * The marker binds a prepared queue intent to THIS immutable snapshot. It is not
@@ -1031,6 +1177,26 @@ function assertPayloadBinding(payload: string, owner: string, savedAt: string, c
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw invalid('Candidate payload must be a JSON object', candidateId);
   const envelope = parsed as Record<string, unknown>;
   if (envelope['ownerUserId'] !== owner || envelope['savedAt'] !== savedAt || !Array.isArray(envelope['projects'])) throw new SnapshotAuthorityError('rebinding', 'Candidate payload owner/savedAt/projects disagree with the immutable binding', { candidateId });
+}
+
+type SnapshotLocalMutationMarkerInspection =
+  | { readonly status: 'absent' }
+  | { readonly status: 'malformed' }
+  | { readonly status: 'present'; readonly intentIdentity: string; readonly payloadBinding: string };
+
+function inspectSnapshotLocalMutationMarker(payload: string, candidateId: string): SnapshotLocalMutationMarkerInspection {
+  let parsed: unknown;
+  try { parsed = JSON.parse(payload); } catch { throw invalid('Snapshot payload must be a JSON object', candidateId); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw invalid('Snapshot payload must be a JSON object', candidateId);
+  const envelope = parsed as Record<string, unknown>;
+  if (!Object.prototype.hasOwnProperty.call(envelope, 'localMutationIntent')) return { status: 'absent' };
+  const raw = envelope['localMutationIntent'];
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { status: 'malformed' };
+  const marker = raw as Record<string, unknown>;
+  if (marker['schemaVersion'] !== 1 || typeof marker['intentIdentity'] !== 'string'
+    || !marker['intentIdentity'].trim() || typeof marker['payloadBinding'] !== 'string'
+    || !/^sha256:[a-f0-9]{64}$/.test(marker['payloadBinding'])) return { status: 'malformed' };
+  return { status: 'present', intentIdentity: marker['intentIdentity'], payloadBinding: marker['payloadBinding'] };
 }
 
 function assertOwner(value: unknown): asserts value is string {

@@ -205,7 +205,7 @@ describe('reload checkpoint local-mutation coupling', () => {
       },
     }));
     expect(mutation.status).toBe('failed');
-    expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toBe('pending');
+    expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toMatchObject({ status: 'pending', reason: 'PREPARED_INTENT_NOT_CURRENT_COMMITTED' });
 
     const before = await inspector().exportOwner(owner);
     const barrier = await f.persist.beginReloadCheckpointBarrier();
@@ -216,7 +216,7 @@ describe('reload checkpoint local-mutation coupling', () => {
       const after = await inspector().exportOwner(owner);
       expect(after.current).toEqual(before.current);
       expect(after.snapshot).toEqual(before.snapshot);
-      expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toBe('pending');
+      expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toMatchObject({ status: 'pending', reason: 'PREPARED_INTENT_NOT_CURRENT_COMMITTED' });
     } finally {
       await barrier.release();
     }
@@ -255,7 +255,7 @@ describe('reload checkpoint local-mutation coupling', () => {
     }));
 
     await entered;
-    expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toBe('pending');
+    expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toMatchObject({ status: 'pending', reason: 'CURRENT_UNSEALED_INTENT' });
     const before = await inspector().exportOwner(owner);
 
     let barrierSettled = false;
@@ -272,7 +272,7 @@ describe('reload checkpoint local-mutation coupling', () => {
     const barrier = await barrierPromise;
     try {
       expect((await inspector().exportOwner(owner)).current).toEqual(before.current);
-      expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toBe('clear');
+      expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toMatchObject({ status: 'clear', reason: 'NO_PREPARED_INTENT' });
     } finally {
       await barrier.release();
     }

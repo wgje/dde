@@ -175,7 +175,7 @@ function createHarness() {
     captureConflict: vi.fn(async () => true),
   };
   const queueBackup = {
-    inspectLocalMutationJournalForReload: vi.fn(async () => 'clear'),
+    inspectLocalMutationJournalForReload: vi.fn(async () => ({ status: 'clear', reason: 'NO_PREPARED_INTENT' })),
   };
 
   const injector = Injector.create({

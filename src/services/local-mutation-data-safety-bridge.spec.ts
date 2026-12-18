@@ -20,10 +20,11 @@ beforeEach(async () => {
   authority = new SnapshotDurableAuthority({ indexedDB: indexedDB as IDBFactory });
 });
 afterEach(() => { db.close(); queueDb.close(); authority.close(); vi.unstubAllGlobals(); localStorage.clear(); });
-async function preparedJournal() {
+async function preparedJournal(withUndefined = false) {
   const projectId = crypto.randomUUID(); const candidateId = crypto.randomUUID();
   const action = { id: crypto.randomUUID(), operationId: crypto.randomUUID(), type: 'update', entityType: 'project', entityId: projectId,
     payload: { project: { id: projectId, name: 'original content', tasks: [], connections: [] }, sourceUserId: owner }, timestamp: 10, retryCount: 0 } as unknown as QueuedAction;
+  if (withUndefined) Object.assign(action.payload, { optionalEvidence: undefined });
   const built = await createQueueBackupLocalMutationIntent({ ownerUserId: owner, operationIds: [action.operationId], projectIds: [projectId], actionIds: [action.id], actions: [action],
     touchedEntities: [{ entityType: 'project', entityId: projectId, before: null, after: action.payload, structuralReceiptBindings: [] }], structuralReceiptBindings: [], baseline: 'original', timestamp: 10, expectedSnapshot: { candidateId } });
   const planned = planPrepareQueueBackupLocalMutationJournal(emptyQueueBackupLocalMutationJournal(), built.intent, built.intentIdentity, new Date().toISOString());
@@ -39,6 +40,16 @@ async function exported() {
   return pkg;
 }
 describe('real DataSafety export of prepared mutation evidence', () => {
+  it('keeps explicit undefined identity evidence valid after a downloaded JSON round trip', async () => {
+    await preparedJournal(true);
+    const bridge = await import('./local-mutation-data-safety-bridge');
+    const recovery = (await exported()).localState.localMutationRecovery!;
+    const downloaded = JSON.parse(JSON.stringify(recovery));
+    expect(await bridge.collectLocalMutationRecoveryValidationErrors(downloaded, owner)).toEqual([]);
+    await bridge.restoreLocalMutationRecoveryEvidence(owner, downloaded);
+    const next = await bridge.exportLocalMutationRecoveryEvidence(owner);
+    expect(await bridge.collectLocalMutationRecoveryValidationErrors(JSON.parse(JSON.stringify(next)), owner)).toEqual([]);
+  });
   it('exports original non-runnable actions and reserved candidate bytes through the actual package adapter', async () => {
     const original = await preparedJournal(); const pkg = await exported();
     const recovery = pkg.localState.localMutationRecovery;

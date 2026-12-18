@@ -35,7 +35,7 @@ export class LocalMutationStartupRecoveryService {
       if (!input.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
       if (!current) return { status: 'CLEAR', recovered: false };
       const value = currentMutationMarker(current.payload);
-      if (!value) return { status: 'CLEAR', recovered: false };
+      if (!value) return this.reconcileHistoricalCommittedPreparedIntent(input, false);
       const authFence = this.auth.captureAuthIdentityFence();
       const guard = { isCurrent: () => input.isCurrent() && this.auth.currentUserId() === input.ownerUserId
         && this.auth.captureAuthIdentityFence() === authFence };
@@ -48,20 +48,73 @@ export class LocalMutationStartupRecoveryService {
         || entry.intent.expectedSnapshot.payloadBinding !== value['payloadBinding']) {
         return { status: 'HOLD', reason: 'LOCAL_MUTATION_EXACT_BINDING_MISMATCH' };
       }
-      if (entry.phase === 'activated') return { status: 'CLEAR', recovered: false };
-      if (entry.phase !== 'prepared') return { status: 'HOLD', reason: 'LOCAL_MUTATION_ENTRY_RETIRED' };
-      const binding = { ownerUserId: input.ownerUserId, candidateId: current.candidateId, ordinal: current.ordinal,
-        intentIdentity: value['intentIdentity'], payloadBinding: value['payloadBinding'] };
-      const token = await authority.issueLocalMutationProof(binding);
-      if (!guard.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
-      const result = await this.queue.activateLocalMutationJournal(input.ownerUserId, binding, binding, token, guard);
-      if (!guard.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
-      return result.status === 'activated' || result.status === 'already-activated'
-        ? { status: 'CLEAR', recovered: true }
-        : { status: 'HOLD', reason: `LOCAL_MUTATION_SEAL_${result.status}` };
+      let recovered = false;
+      if (entry.phase === 'prepared') {
+        const binding = { ownerUserId: input.ownerUserId, candidateId: current.candidateId, ordinal: current.ordinal,
+          intentIdentity: value['intentIdentity'], payloadBinding: value['payloadBinding'] };
+        const token = await authority.issueLocalMutationProof(binding);
+        if (!guard.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
+        const result = await this.queue.activateLocalMutationJournal(input.ownerUserId, binding, binding, token, guard);
+        if (!guard.isCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
+        if (result.status !== 'activated' && result.status !== 'already-activated') {
+          return { status: 'HOLD', reason: `LOCAL_MUTATION_SEAL_${result.status}` };
+        }
+        recovered = true;
+      } else if (entry.phase !== 'activated') {
+        return { status: 'HOLD', reason: 'LOCAL_MUTATION_ENTRY_RETIRED' };
+      }
+      // An activated current marker can coexist with older committed-but-prepared
+      // history. Reconcile that history after the current entry is already sealed.
+      return this.reconcileHistoricalCommittedPreparedIntent(input, recovered, guard.isCurrent);
     } catch (error) {
       this.log.warn('Local mutation startup recovery held; original bytes retained', { error });
       return { status: 'HOLD', reason: 'LOCAL_MUTATION_EVIDENCE_UNREADABLE' };
     } finally { authority.close(); }
+  }
+
+  private async reconcileHistoricalCommittedPreparedIntent(
+    input: { ownerUserId: string; isCurrent(): boolean },
+    recovered: boolean,
+    inheritedGuard?: () => boolean,
+  ): Promise<LocalMutationStartupRecoveryResult> {
+    const authFence = this.auth.captureAuthIdentityFence();
+    const guardCurrent = inheritedGuard ?? (() => input.isCurrent() && this.auth.currentUserId() === input.ownerUserId
+      && this.auth.captureAuthIdentityFence() === authFence);
+    const inspection = await this.queue.inspectLocalMutationJournalForReload(input.ownerUserId);
+    if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
+    if (inspection.status === 'unreadable') {
+      return { status: 'HOLD', reason: 'LOCAL_MUTATION_EVIDENCE_UNREADABLE' };
+    }
+    if (inspection.status === 'clear') {
+      if (inspection.reason !== 'HISTORICAL_COMMITTED_INTENT_COVERED') {
+        return { status: 'CLEAR', recovered };
+      }
+      const settled = await this.queue.settleCoveredHistoricalLocalMutationJournalEntries(
+        input.ownerUserId, { isCurrent: guardCurrent },
+      );
+      if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
+      if (settled.status !== 'settled') {
+        return { status: 'HOLD', reason: settled.status === 'storage-failed'
+          ? 'LOCAL_MUTATION_HISTORICAL_SETTLEMENT_STORAGE_FAILED'
+          : 'LOCAL_MUTATION_HISTORICAL_SETTLEMENT_CONFLICT' };
+      }
+      const afterSettlement = await this.queue.inspectLocalMutationJournalForReload(input.ownerUserId);
+      if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
+      return afterSettlement.status === 'clear' && afterSettlement.reason === 'NO_PREPARED_INTENT'
+        ? { status: 'CLEAR', recovered }
+        : { status: 'HOLD', reason: 'LOCAL_MUTATION_HISTORICAL_SETTLEMENT_UNCONFIRMED' };
+    }
+    if (inspection.reason === 'HISTORICAL_COMMITTED_INTENT_RETAINED') {
+      return { status: 'HOLD', reason: 'LOCAL_MUTATION_HISTORICAL_COMMITTED_RETAINED' };
+    }
+    if (inspection.reason === 'CURRENT_UNSEALED_INTENT') {
+      return { status: 'HOLD', reason: 'LOCAL_MUTATION_CURRENT_CHANGED' };
+    }
+    if (inspection.reason === 'PREPARED_INTENT_NOT_CURRENT_COMMITTED') {
+      // Reserved-only history remains non-runnable and is retained; current marker recovery
+      // still reports the same CLEAR result as before rather than claiming a seal.
+      return { status: 'CLEAR', recovered };
+    }
+    return { status: 'HOLD', reason: 'LOCAL_MUTATION_EVIDENCE_RETAINED' };
   }
 }
