@@ -116,6 +116,8 @@ ProjectStore / TaskStore / ConnectionStore
 
 `StorePersistenceService` verifies written task and connection counts after IndexedDB writes. If IndexedDB write verification fails, it retries once and can fall back to a localStorage emergency backup.
 
+Project snapshot writes attach transaction completion/error/abort handlers before enqueueing requests. A synchronous enqueue failure aborts the entire transaction and waits for its terminal event before reporting failure, so earlier project/child writes or stale-record pruning cannot commit independently. Explicit aborts reject the writer instead of leaving its promise pending.
+
 ## Cloud Architecture
 
 Supabase provides:
