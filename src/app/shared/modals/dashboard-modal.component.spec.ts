@@ -2508,6 +2508,54 @@ describe('DashboardModalComponent conflict resolution', () => {
     }
   });
 
+  it('keeps the completed pass receipt while current conflicts and backlog change', async () => {
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([createConflictRecord(true)]);
+    await component.loadConflicts();
+    component.manualSyncResult.set({
+      title: '本次已同步 1 项', message: '另有 1 项冲突、失败或历史记录待核对。',
+      requiresConflictReview: true,
+      completedSync: { ownerUserId: authUserId(), explanations: [] },
+    });
+    expect(component.manualSyncPresentation()?.message).toContain('另有 1 项');
+    conflictStorageCount.set(0);
+    component.conflictItems.set([]);
+    expect(component.manualSyncPresentation()?.title).toBe('本次已同步 1 项');
+    expect(component.manualSyncPresentation()?.message).not.toContain('另有 1 项');
+    expect(component.manualSyncPresentation()?.requiresConflictReview).toBe(false);
+    actionQueueMock.queueSize.set(2);
+    expect(component.manualSyncPresentation()?.message).toContain('仍有 2 项待同步');
+    expect(component.manualSyncPresentation()?.message).not.toContain('队列为空');
+    component.conflictsReadReady.set(false);
+    expect(component.manualSyncPresentation()?.message).toContain('冲突与历史记录待确认');
+    expect(component.manualSyncPresentation()?.requiresConflictReview).toBe(false);
+    authUserId.set('another-owner');
+    expect(component.manualSyncPresentation()).toBeNull();
+  });
+
+  it('never renders an empty queue from a completed pass when current queue storage becomes unknown', async () => {
+    await component.loadConflicts();
+    component.manualSyncResult.set({ title: '本次已同步 1 项', message: '当前待同步队列为空。',
+      completedSync: { ownerUserId: authUserId(), explanations: [] } });
+    actionQueueOwnerLoadState = 'unknown';
+    for (const listener of actionQueueOwnerStorageListeners) listener();
+    expect(component.manualSyncPresentation()?.message).toContain('本地队列待确认');
+    expect(component.manualSyncPresentation()?.message).not.toContain('队列为空');
+  });
+
+  it('keeps the latest complete conflict read when an older read returns late', async () => {
+    let finishOlder!: (records: ConflictRecord[]) => void;
+    conflictStorageMock.getAllConflicts.mockReturnValueOnce(new Promise<ConflictRecord[]>(resolve => { finishOlder = resolve; }));
+    const older = component.loadConflicts();
+    expect(component.conflictsReadReady()).toBe(false);
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([]);
+    await component.loadConflicts();
+    expect(component.conflictsReadReady()).toBe(true);
+    finishOlder([createConflictRecord(true)]);
+    await older;
+    expect(component.conflictItems()).toEqual([]);
+    expect(component.conflictsReadReady()).toBe(true);
+  });
+
   it('manual sync uses the settled remote count instead of subtracting every settle failure', async () => {
     actionQueueMock.processQueue.mockResolvedValueOnce({
       processed: 4,
