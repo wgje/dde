@@ -176,6 +176,76 @@ function startDataSafetyRestoreMarkerHeartbeat(
   };
 }
 
+async function readDataSafetyPrimarySnapshotRows(
+  db: IDBDatabase,
+): Promise<IndexedDbDataSafetySnapshotRows> {
+  const missingStores = DATA_SAFETY_STORE_NAMES.filter(
+    storeName => !db.objectStoreNames.contains(storeName),
+  );
+  if (missingStores.length > 0) {
+    throw new Error(
+      `data-safety primary snapshot is missing required object stores: ${missingStores.join(', ')}`,
+    );
+  }
+
+  const transaction = db.transaction([...DATA_SAFETY_STORE_NAMES], 'readonly');
+  const completion = waitForDataSafetyPrimaryTransaction(transaction);
+  try {
+    const [[projects, tasks, connections, syncCursors, meta]] = await Promise.all([
+      Promise.all([
+        readDataSafetyStoreRows(transaction, DB_CONFIG.stores.projects),
+        readDataSafetyStoreRows(transaction, DB_CONFIG.stores.tasks),
+        readDataSafetyStoreRows(transaction, DB_CONFIG.stores.connections),
+        readDataSafetyStoreRows(transaction, DB_CONFIG.stores.syncCursors),
+        readDataSafetyMetaRow(transaction),
+      ]),
+      completion,
+    ]);
+    return { projects, tasks, connections, syncCursors, meta };
+  } catch (error) {
+    try {
+      transaction.abort();
+    } catch {
+      // A failed request may already have moved the transaction into aborting.
+    }
+    throw error;
+  }
+}
+
+function waitForDataSafetyPrimaryTransaction(transaction: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(
+      transaction.error ?? new Error('data-safety primary snapshot transaction failed'),
+    );
+    transaction.onabort = () => reject(
+      transaction.error ?? new Error('data-safety primary snapshot transaction aborted'),
+    );
+  });
+}
+
+function readDataSafetyStoreRows(
+  transaction: IDBTransaction,
+  storeName: string,
+): Promise<UnknownRecord[]> {
+  return new Promise((resolve, reject) => {
+    const request = transaction.objectStore(storeName).getAll();
+    request.onsuccess = () => resolve((request.result ?? []) as UnknownRecord[]);
+    request.onerror = () => reject(
+      request.error ?? new Error(`data-safety primary snapshot request failed for store ${storeName}`),
+    );
+  });
+}
+
+function readDataSafetyMetaRow(transaction: IDBTransaction): Promise<UnknownRecord | null> {
+  return new Promise((resolve, reject) => {
+    const request = transaction.objectStore(DB_CONFIG.stores.meta).get('meta');
+    request.onsuccess = () => resolve((request.result ?? null) as UnknownRecord | null);
+    request.onerror = () => reject(
+      request.error ?? new Error('data-safety primary snapshot request failed for meta store'),
+    );
+  });
+}
 export async function exportDataSafetyPackageFromIndexedDb(
   db: IDBDatabase,
   options: IndexedDbDataSafetyExportOptions,
@@ -191,13 +261,7 @@ export async function exportDataSafetyPackageFromIndexedDb(
     pendingWrites,
     durableJournal,
   );
-  const [projects, tasks, connections, syncCursors, meta] = await Promise.all([
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.projects),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.tasks),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.connections),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.syncCursors),
-    getFromStore<UnknownRecord>(db, DB_CONFIG.stores.meta, 'meta'),
-  ]);
+  const primaryRows = await readDataSafetyPrimarySnapshotRows(db);
   const retryQueue = options.retryQueue ?? [];
   const localMutationRecovery = await exportLocalMutationRecoveryEvidence(options.ownerUserId);
   const focusConflictArchives = await readFocusConflictArchiveBackupRecord(options.ownerUserId);
@@ -217,7 +281,7 @@ export async function exportDataSafetyPackageFromIndexedDb(
     ?? captureLegacyActionReviewForOwner(options.ownerUserId);
 
   return buildDataSafetyExportPackageFromRows(
-    { projects, tasks, connections, syncCursors, meta },
+    primaryRows,
     { retryQueue, actionQueue, deadLetters, focusConflictArchives, localMutationRecovery },
     { ...options, offlineSnapshots, legacyActionReview },
     offlineCommandStoreExport,

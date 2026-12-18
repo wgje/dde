@@ -156,6 +156,157 @@ describe('data-safety IndexedDB adapter', () => {
     });
   });
 
+  it('reads all primary stores in one readonly transaction and waits for it', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    await putStoreValue(db, DB_CONFIG.stores.connections, connection);
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, cursor);
+    await putStoreValue(db, DB_CONFIG.stores.meta, meta);
+    const transactionCalls: Array<{ storeNames: string[]; mode: IDBTransactionMode | undefined }> = [];
+    const originalTransaction = db.transaction.bind(db);
+    const trackedDb = new Proxy(db, {
+      get(target, property) {
+        if (property === 'transaction') {
+          return (storeNames: string | Iterable<string>, mode?: IDBTransactionMode) => {
+            const normalized = typeof storeNames === 'string'
+              ? [storeNames]
+              : Array.from(storeNames);
+            transactionCalls.push({ storeNames: normalized, mode });
+            return originalTransaction(normalized, mode);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as IDBDatabase;
+
+    await exportDataSafetyPackageFromIndexedDb(trackedDb, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+      retryQueue: [],
+      actionQueue: [],
+      deadLetters: [],
+      conflicts: [],
+    });
+
+    expect(transactionCalls).toHaveLength(1);
+    expect(transactionCalls[0].mode).toBe('readonly');
+    expect([...transactionCalls[0].storeNames].sort()).toEqual([...Object.values(DB_CONFIG.stores)].sort());
+  });
+
+  it('rejects export when all primary requests succeed but their transaction aborts', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    await putStoreValue(db, DB_CONFIG.stores.connections, connection);
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, cursor);
+    await putStoreValue(db, DB_CONFIG.stores.meta, meta);
+    const originalGetAll = IDBObjectStore.prototype.getAll;
+    const originalGet = IDBObjectStore.prototype.get;
+    const successfulStores: string[] = [];
+    const track = (store: IDBObjectStore, request: IDBRequest) => {
+      if (store.transaction.db !== db) return;
+      request.addEventListener('success', () => {
+        successfulStores.push(store.name);
+        if (successfulStores.length === 5) store.transaction.abort();
+      });
+    };
+    vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementation(function (this: IDBObjectStore) {
+      const request = originalGetAll.call(this);
+      track(this, request);
+      return request;
+    });
+    vi.spyOn(IDBObjectStore.prototype, 'get').mockImplementation(function (this: IDBObjectStore, key) {
+      const request = originalGet.call(this, key);
+      track(this, request);
+      return request;
+    });
+
+    await expect(exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+      retryQueue: [],
+      actionQueue: [],
+      deadLetters: [],
+      conflicts: [],
+    })).rejects.toThrow(/data-safety primary snapshot transaction/);
+    expect(successfulStores.sort()).toEqual(Object.values(DB_CONFIG.stores).sort());
+  });
+
+  it('exports one primary generation while a concurrent writer changes project, task and cursor', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, cursor);
+    const originalTransaction = db.transaction.bind(db);
+    let writer: Promise<void> | undefined;
+    const trackedDb = new Proxy(db, {
+      get(target, property) {
+        if (property === 'transaction') return (stores: string | Iterable<string>, mode?: IDBTransactionMode) => {
+          const reader = originalTransaction(stores, mode);
+          if (!writer) {
+            const update = originalTransaction([DB_CONFIG.stores.projects, DB_CONFIG.stores.tasks, DB_CONFIG.stores.syncCursors], 'readwrite');
+            writer = new Promise<void>((resolve, reject) => {
+              update.oncomplete = () => resolve();
+              update.onabort = () => reject(update.error);
+              update.onerror = () => reject(update.error);
+            });
+            update.objectStore(DB_CONFIG.stores.projects).put({ ...project, name: 'next generation' });
+            update.objectStore(DB_CONFIG.stores.tasks).put({ ...task, content: 'next generation' });
+            update.objectStore(DB_CONFIG.stores.syncCursors).put({ ...cursor, cursor: 'next generation' });
+          }
+          return reader;
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as IDBDatabase;
+
+    const pkg = await exportDataSafetyPackageFromIndexedDb(trackedDb, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    });
+    await writer;
+    expect(pkg.localData.projects).toEqual([project]);
+    expect(pkg.localData.tasks).toEqual([task]);
+    expect(pkg.localData.syncCursors).toEqual([cursor]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.projects)).toEqual([{ ...project, name: 'next generation' }]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.tasks)).toEqual([{ ...task, content: 'next generation' }]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.syncCursors)).toEqual([{ ...cursor, cursor: 'next generation' }]);
+  });
+
+  it('fails closed when a required primary store is missing', async () => {
+    const missingDbName = 'data-safety-indexeddb-adapter-missing-store-test';
+    await deleteRawIndexedDbDatabase(missingDbName).catch(() => undefined);
+    const missingDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(missingDbName, 1);
+      request.onupgradeneeded = () => {
+        const database = request.result;
+        database.createObjectStore(DB_CONFIG.stores.projects, { keyPath: 'id' });
+        database.createObjectStore(DB_CONFIG.stores.tasks, { keyPath: 'id' });
+        database.createObjectStore(DB_CONFIG.stores.connections, { keyPath: 'id' });
+        database.createObjectStore(DB_CONFIG.stores.meta, { keyPath: 'key' });
+      };
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result);
+    });
+
+    try {
+      await expect(exportDataSafetyPackageFromIndexedDb(missingDb, {
+        exportedAt: '2026-06-16T00:00:00.000Z',
+        ownerUserId: 'user-1',
+        app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+        retryQueue: [],
+        actionQueue: [],
+        deadLetters: [],
+        conflicts: [],
+      })).rejects.toThrow(/objectStore named|missing required/i);
+    } finally {
+      missingDb.close();
+      await deleteRawIndexedDbDatabase(missingDbName).catch(() => undefined);
+    }
+  });
   it('auto-captures owner review/archive bytes after async reads and validates an explicit envelope', async () => {
     const reviewKey = 'nanoflow.action-queue.legacy-review.user-1';
     const archiveKey = 'nanoflow.action-queue.legacy-review-archive.user-1';

@@ -77,6 +77,8 @@ The package includes local recovery evidence even when a retryable cloud read fa
 
 The development preview states `gate-recovery-export-before` and `gate-recovery-export-result` exercise this boundary with an in-memory exporter; they do not create files, touch storage, or perform network writes.
 
+The IndexedDB data-safety export reads the primary `projects`, `tasks`, `connections`, `sync_cursors`, and `meta` stores in one readonly transaction and waits for transaction completion before building the package. Request errors, transaction errors, and aborts fail closed; a missing required store is reported rather than replaced with an empty snapshot. Other databases and localStorage remain separate consistency domains and are not presented as one global cut.
+
 ## Rendering Model
 
 Angular components should be standalone and use `ChangeDetectionStrategy.OnPush`. Angular 19 function APIs such as `input()`, `output()`, and `viewChild()` are preferred for new code.

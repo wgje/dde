@@ -2,7 +2,7 @@
 
 ## Scope and baseline
 
-The objective remains closure of every sync chain, with algorithm improvements implemented by DeepSeek 1214 workers and reviewed by the coordinator. At most three workers run concurrently. A working recovery button, a command registry, or a green focused suite alone does not complete this objective.
+The objective remains closure of every sync chain, with implementation shared by the coordinator and DeepSeek 1214 workers. The latest user limit is one concurrent worker. A working recovery button, a command registry, or a green focused suite alone does not complete this objective.
 
 Source baseline: `eedd7ff7d94382151f98db66c7c5cb72b5af6098`, branch `codex/sync-chain-closure-20261218`, isolated checkout `C:/Users/MI/.codex/worktrees/conflict-production-20261214/dde`. The unrelated `D:/Code/dde` checkout is preserved. Exact-root context adapter completed with `rootIdentityVerified=true`; the connected direct MCP remains rooted at the main checkout.
 
@@ -14,7 +14,7 @@ Cloudflare canonical deployment `e2d97f0a-da46-442d-b5bf-340ec2a16231` reports p
 
 On the original account, recovery recheck, replay, aligned archive, offline edit, reconnect and reload succeeded on the preceding release. Readback after the final release retained the edited task, original IDs and expected owner. The recovery package downloaded from the final release passed current import validators, original-ID checks and conflict/audit preservation checks. Restoring that package over the real profile was not performed. Resolved conflict evidence remains in the package; its presence is not a current active-conflict count.
 
-The final presentation-only completion-banner click has not been rerun in production: the cross-day Sediment Gate intercepts input with one unrelated historical entry. Do not mark it read/completed or manipulate storage just to bypass acceptance. Local real-component interaction and CI passed for that change. Browser viewport emulation is not physical-device acceptance.
+On 2026-12-18, after exporting the original recovery package and receiving explicit authorization to operate the continuing acceptance goal, the Gate's normal read action produced one pending retry. The real production sync button progressed from one pending operation through syncing to one synchronized item; ActionQueue, RetryQueue and sync-status records then each showed zero. The conflict center showed no actionable conflict. Reload retained the task content and reached the cloud-saved status. No entry was completed/deleted and no storage was cleared. Cloudflare MCP readback again bound this existing production deployment to `0efbb8318e8023c4f60a6b0dbd9881e5218ea0cc`; it is not proof that the candidate branch is deployed. Browser viewport emulation is not physical-device acceptance. Two screenshot attempts timed out while DOM snapshots remained usable, so no screenshot completion is claimed.
 
 ## New reproducible gaps
 
@@ -140,4 +140,10 @@ The coordinator supplied the R1 design and independent RED reproducer. Separate 
 
 Do not weaken a regression to obtain green or delete retained operations/conflicts. Required order: targeted RED-to-GREEN tests, existing replay/coordinator/lease/data-safety tests, typecheck, scoped lint, relevant contract/documentation gates, clean task-scoped publication, current CI, production source readback and authenticated acceptance. Visible changes additionally need real-component previews and the development-preview coverage guard. Keep the command capture flag at its existing default during this work.
 
-Ego lifecycle remains separate: the current process disables its documented 30-minute agent-space auto-close, and the original space remains present. Desktop/taskbar launch arguments were read back; the system Start Menu entry remains unchanged at its permission boundary. Historical individual disappearances are UNKNOWN, never assumed to be user actions.
+### Primary-database export candidate
+
+The five primary stores now share one readonly transaction and export waits for transaction completion. Missing stores, request errors and transaction aborts reject instead of yielding a complete-looking package. The real fake-indexeddb suite aborts after all five read requests succeed and verifies rejection; a concurrent readwrite update confirms task and cursor values in the package come from one generation. This closes the primary-database read boundary only; command-store, queue, snapshot and localStorage reads still lack a shared global cut. Root passed the adapter's 95 tests and the demo seed suite's 8 tests (103 combined), typecheck, and scoped lint (0 errors, 3 length warnings). Current SHA `47d9c8f4` CI ended with one failed test job, one skipped deploy job and one successful Pages preview check. Its three demo seed failures came from a prototype-only test fixture missing the session fence surface; the fixture is corrected without weakening the production fence. New-revision CI remains a separate receipt.
+
+Final local candidate verification for the primary-database export change: six related adapter, session and recovery-roundtrip files passed 357/357 tests; full contracts passed 160 files / 1562 tests. Typecheck passed, scoped lint had no errors, diff-check and secret/encoding/coupled/handbook guards passed. The preview guard reported 374 scenarios and zero changed components. These are candidate receipts, not new production deployment.
+
+Ego lifecycle remains separate: the current process disables its documented 30-minute agent-space auto-close, and the original space remains present. Round 20 observed the original agent-owned space and a cloud-saved status with no dialog; the production script remained `main-362O3WOR.js`. Desktop/taskbar launch arguments were read back; the system Start Menu entry remains unchanged at its permission boundary. Historical individual disappearances are UNKNOWN, never assumed to be user actions.
