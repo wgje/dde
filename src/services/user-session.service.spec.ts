@@ -288,6 +288,7 @@ describe('UserSessionService', () => {
         taskRevision: projectMutationRevision,
         connectionRevision: projectMutationRevision,
         projectRevision: projectMutationRevision,
+        authoritativeCatalogRevision: projectMutationRevision,
       })),
       isMutationFenceCurrent: vi.fn((fence: { taskRevision: number; connectionRevision: number; projectRevision: number }) =>
         fence.taskRevision === projectMutationRevision
