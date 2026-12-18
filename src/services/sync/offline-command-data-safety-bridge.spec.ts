@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { createOfflineSyncCommand } from './offline-sync-command-envelope';
 import {
   buildOfflineCommandDataSafetyPackage,
   extractOfflineCommandStoreExportForRestore,
+  preflightOfflineCommandStoreRestoreFromPackage,
   restoreOfflineCommandStoreFromPackage,
 } from './offline-command-data-safety-bridge';
 import { IndexedDbOfflineCommandStore } from './offline-command-store';
@@ -377,6 +378,59 @@ describe('offline-command-data-safety-bridge', () => {
       winningValue: 'winning',
     });
   });
+  it('preflights current-store conflicts without business writes after the target exists', async () => {
+    const target = new IndexedDbOfflineCommandStore({
+      indexedDb: new IDBFactory(),
+      dbName: 'bridge-preflight-conflict',
+    });
+    const foreign = storeExport();
+    foreign.ownerUserId = 'owner-2';
+    foreign.projections = [];
+    foreign.commands = [];
+    foreign.quarantine = [{
+      key: 'shared-quarantine-key',
+      ownerUserId: 'owner-2',
+      reason: 'foreign',
+      raw: { foreign: true },
+      quarantinedAt: '2026-11-14T00:00:00.000Z',
+      schemaVersion: 1,
+    }];
+    await target.restoreOwner(foreign);
+    const exported = storeExport();
+    exported.quarantine = [{
+      key: 'shared-quarantine-key',
+      ownerUserId: null,
+      reason: 'incoming',
+      raw: { incoming: true },
+      quarantinedAt: '2026-11-14T00:00:00.000Z',
+      schemaVersion: 1,
+    }];
+    const pkg = buildOfflineCommandDataSafetyPackage({
+      storeExport: exported,
+      exportedAt: '2026-11-14T00:00:00.000Z',
+      ownerUserId: 'owner-1',
+      app: { appVersion: 'test', syncProtocolVersion: 1, deploymentEpoch: 1 },
+      syncSnapshot: {
+        syncState: { lastSyncTime: null, pendingCount: 0 },
+        projectCursors: [],
+        queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+      },
+    });
+    const writes = [
+      vi.spyOn(IDBObjectStore.prototype, 'put'),
+      vi.spyOn(IDBObjectStore.prototype, 'delete'),
+      vi.spyOn(IDBObjectStore.prototype, 'add'),
+      vi.spyOn(IDBObjectStore.prototype, 'clear'),
+    ];
+
+    try {
+      await expect(preflightOfflineCommandStoreRestoreFromPackage(pkg, target))
+        .rejects.toThrow(/restore key conflict/i);
+      expect(writes.every(spy => spy.mock.calls.length === 0)).toBe(true);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
   it('retains ownerless quarantine diagnostics without weakening owner fences', () => {
     const exported = storeExport();
     exported.quarantine = [{
@@ -395,6 +449,51 @@ describe('offline-command-data-safety-bridge', () => {
     expect(extractOfflineCommandStoreExportForRestore(pkg)?.quarantine).toEqual([
       expect.objectContaining({ ownerUserId: null, reason: 'future-command' }),
     ]);
+  });
+  it.each([
+    ['missing quarantine evidence', (embedded: OfflineCommandStoreExport) => {
+      delete (embedded.quarantine[0] as { raw?: unknown }).raw;
+    }],
+    ['mismatched audit key', (embedded: OfflineCommandStoreExport) => {
+      embedded.audits.push({
+        key: 'owner-1:audit:different-operation',
+        ownerUserId: 'owner-1',
+        operationId: 'operation-1',
+        entityType: 'task',
+        entityId: 'task-1',
+        operation: 'task.update',
+        localTimestamp: '2026-11-14T00:00:00.000Z',
+        schemaVersion: 1,
+      });
+    }],
+    ['foreign nested record owner', (embedded: OfflineCommandStoreExport) => {
+      embedded.audits.push({
+        key: 'owner-2:audit:operation-1',
+        ownerUserId: 'owner-2',
+        operationId: 'operation-1',
+        entityType: 'task',
+        entityId: 'task-1',
+        operation: 'task.update',
+        localTimestamp: '2026-11-14T00:00:00.000Z',
+        schemaVersion: 1,
+      });
+    }],
+  ])('rejects malformed nested command-store records on extraction: %s', (_label, mutate) => {
+    const pkg = buildOfflineCommandDataSafetyPackage({
+      storeExport: storeExport(),
+      exportedAt: '2026-11-14T00:00:00.000Z',
+      ownerUserId: 'owner-1',
+      app: { appVersion: 'test', syncProtocolVersion: 1, deploymentEpoch: 1 },
+      syncSnapshot: {
+        syncState: { lastSyncTime: null, pendingCount: 0 },
+        projectCursors: [],
+        queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+      },
+    });
+    const meta = pkg.localData.meta as Record<string, unknown>;
+    mutate(meta.offlineCommandStore as OfflineCommandStoreExport);
+
+    expect(extractOfflineCommandStoreExportForRestore(pkg)).toBeNull();
   });
   it('rejects a cross-owner store export before building a package', () => {
     expect(() => buildOfflineCommandDataSafetyPackage({

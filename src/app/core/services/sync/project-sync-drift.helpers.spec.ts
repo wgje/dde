@@ -28,9 +28,10 @@ describe('project sync drift helpers', () => {
     expect(second).toEqual({ tasks: [], connections: [], nextCursor: null });
   });
 
-  it('filters already processed rows and computes the next cursor from remaining rows', () => {
+  it('replays the whole timestamp boundary while filtering older rows and advancing the cursor', () => {
     const drift = buildProjectDeltaDrift({
       taskRows: [
+        taskRow('task-older', '2026-04-29T08:00:29.000Z', 'before boundary'),
         taskRow('task-a', '2026-04-29T08:00:30.000Z', 'old'),
         taskRow('task-b', '2026-04-29T08:00:30.000Z', 'newer-same-timestamp'),
         taskRow('task-c', '2026-04-29T08:00:35.000Z', 'latest'),
@@ -46,6 +47,7 @@ describe('project sync drift helpers', () => {
     });
 
     expect(drift.tasks.map((item) => [item.id, item.title])).toEqual([
+      ['task-a', 'old'],
       ['task-b', 'newer-same-timestamp'],
       ['task-c', 'latest'],
     ]);
@@ -83,6 +85,22 @@ describe('project sync drift helpers', () => {
       ['conn-a', connNewer],
     ]);
     expect(drift.nextCursor).toEqual({ updatedAt: taskNewer, entityType: 'task', id: 'task-a' });
+  });
+
+  it('keeps a late-visible task at the connection cursor timestamp', () => {
+    const updatedAt = '2026-12-18T05:00:00.000Z';
+    const drift = buildProjectDeltaDrift({
+      taskRows: [taskRow('task-late', updatedAt, 'arrived after cursor read')],
+      connectionRows: [],
+      lastCursor: { updatedAt, entityType: 'connection', id: 'conn-z' },
+      rowToTask: row => task(row.id, row.updated_at, row.title),
+      rowToConnection: row => connection(row.id, row.updated_at),
+    });
+
+    expect(drift.tasks.map(row => [row.id, row.content])).toEqual([
+      ['task-late', 'arrived after cursor read'],
+    ]);
+    expect(drift.nextCursor).toEqual({ updatedAt, entityType: 'connection', id: 'conn-z' });
   });
 });
 

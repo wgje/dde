@@ -194,6 +194,7 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     rollbackState: DataSafetyMetadataRestoreState,
     checkpoint: BackupMetadataRestoreCheckpoint = NOOP_RESTORE_CHECKPOINT,
   ): Promise<void> {
+    await this.preflightOfflineCommandStoreRestore(ownerUserId, target.offlineCommandStoreExport);
     await checkpoint();
     await this.recoverInterruptedRestore(ownerUserId);
     await checkpoint();
@@ -236,6 +237,14 @@ export class BackupDataSafetyMetadataRestoreService implements DataSafetyMetadat
     } finally {
       markerHeartbeat.stop();
     }
+  }
+
+  private async preflightOfflineCommandStoreRestore(
+    ownerUserId: string,
+    payload: DataSafetyMetadataRestoreState['offlineCommandStoreExport'],
+  ): Promise<void> {
+    if (!payload) return;
+    await this.offlineCommandStore.preflightRestoreOwner(payload, ownerUserId);
   }
 
   private async applyRestoreTarget(

@@ -51,6 +51,14 @@ export type ActiveProjectOwner = Readonly<{
   generation: number;
 }>;
 
+export type ProjectStateMutationFence = Readonly<{
+  ownerUserId: string;
+  taskRevision: number;
+  connectionRevision: number;
+  projectRevision: number;
+  authoritativeCatalogRevision: number;
+}>;
+
 function assertUniqueAuthoritativeIds(projects: Project[]): void {
   const projectIds = new Set<string>();
   const taskIds = new Set<string>();
@@ -113,6 +121,7 @@ export class ProjectStateService {
   private readonly beforeActiveProjectChangeListeners = new Set<BeforeActiveProjectChangeListener>();
   private activeProjectGeneration = 0;
   private authoritativeCatalogOwnerUserId: string | null = null;
+  private authoritativeCatalogRevision = 0;
   
   // ========== 核心数据状态（代理到 Store） ==========
   
@@ -451,7 +460,10 @@ export class ProjectStateService {
       const snapshot = this.captureStoreSnapshot();
       try {
         this.replaceProjects(projects, owner, continuation);
-        this.authoritativeCatalogOwnerUserId = owner;
+        if (this.authoritativeCatalogOwnerUserId !== owner) {
+          this.authoritativeCatalogRevision += 1;
+          this.authoritativeCatalogOwnerUserId = owner;
+        }
       } catch (error) {
         this.restoreStoreSnapshot(snapshot, owner);
         throw error;
@@ -471,6 +483,30 @@ export class ProjectStateService {
   hasAuthoritativeProjectCatalog(ownerUserId?: string): boolean {
     try {
       return this.authoritativeCatalogOwnerUserId === this.resolveWriteOwner(ownerUserId);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Captures all authoritative Store writers, including direct parking/hydration writes. */
+  captureMutationFence(ownerUserId?: string): ProjectStateMutationFence {
+    const owner = this.resolveWriteOwner(ownerUserId);
+    return {
+      ownerUserId: owner,
+      taskRevision: this.taskStore.mutationRevision,
+      connectionRevision: this.connectionStore.mutationRevision,
+      projectRevision: this.projectStore.mutationRevision,
+      authoritativeCatalogRevision: this.authoritativeCatalogRevision,
+    };
+  }
+
+  isMutationFenceCurrent(fence: ProjectStateMutationFence): boolean {
+    try {
+      return fence.ownerUserId === this.resolveWriteOwner(fence.ownerUserId)
+        && fence.taskRevision === this.taskStore.mutationRevision
+        && fence.connectionRevision === this.connectionStore.mutationRevision
+        && fence.projectRevision === this.projectStore.mutationRevision
+        && fence.authoritativeCatalogRevision === this.authoritativeCatalogRevision;
     } catch {
       return false;
     }
@@ -540,6 +576,7 @@ export class ProjectStateService {
     const owner = this.resolveWriteOwner(ownerUserId);
     this.runGuardedProjectStateMutation(() => {
       if (this.authoritativeCatalogOwnerUserId !== owner || projects.length === 0) {
+        if (this.authoritativeCatalogOwnerUserId !== null) this.authoritativeCatalogRevision += 1;
         this.authoritativeCatalogOwnerUserId = null;
       }
       const incomingProjectIds = new Set(projects.map(project => project.id));
@@ -644,6 +681,7 @@ export class ProjectStateService {
       this.projectStore.clear();
       this.taskStore.clear();
       this.connectionStore.clear();
+      if (this.authoritativeCatalogOwnerUserId !== null) this.authoritativeCatalogRevision += 1;
       this.authoritativeCatalogOwnerUserId = null;
     }, owner);
   }

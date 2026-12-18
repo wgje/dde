@@ -74,11 +74,15 @@ describe('Demo seed restore planning', () => {
     const { context, sample } = planner();
     const warn = vi.fn();
     const ctx = { ...context,
+      currentUserId: () => 'local-user',
+      captureProjectStateFence: () => ({ ownerUserId: 'local-user' }),
+      isProjectStateFenceCurrent: () => true,
       shouldAbortStaleSession: () => false,
       resolveStartupTargetUserId: () => 'local-user',
       loadStartupSnapshotResult: vi.fn(async()=>({source:'indexeddb',projects:readback?[sample]:[]})),
       getSnapshotProjectsForSession: (snapshot:{source:string}) => ({ownerMatched:true,projects:snapshot.source==='indexeddb'&&readback?[sample]:[]}),
       createLocalProjectRestorePlan: () => ({projects:[sample],usedSeed:true}),
+      applyLocalProjectRestorePlan: vi.fn(),
       projectState: {setProjects:vi.fn(),setActiveProjectId:vi.fn(),getProjectsWithCurrentData:()=>[sample]},
       syncStartupProjectCatalogStageAfterLocalRestore: vi.fn(),
       saveProjectsToOfflineSnapshot: vi.fn(async () => {await pending; if (!durable) throw new Error('quota');}),

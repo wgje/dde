@@ -4,6 +4,7 @@ import {
   buildDataSafetyMetadataRestorePlan,
   restoreDataSafetyMetadataFromBackup,
 } from './import-backup-data-safety-metadata.helpers';
+import type { OfflineCommandStoreExport } from './sync/offline-command-store';
 
 describe('buildDataSafetyMetadataRestorePlan', () => {
   function createReplayEntry(
@@ -506,6 +507,17 @@ describe('buildDataSafetyMetadataRestorePlan', () => {
     expect(plan.counts.replayLog).toBe(1);
   });
 
+
+  it('rejects malformed nested offline command-store records before producing a restore target', () => {
+    const backup = createMetadataBackup();
+    backup.localState!.dataSafety!.offlineCommandStore = malformedOfflineCommandStoreExport();
+
+    expect(() => buildDataSafetyMetadataRestorePlan(
+      backup,
+      'user-1',
+      createEmptyMetadataState(),
+    )).toThrow(/offlineCommandStore/i);
+  });
   it('rejects a replay plan owned by another account before producing a restore target', () => {
     const backup = createMetadataBackup({ replayPlanOwnerUserId: 'user-2' });
 
@@ -517,7 +529,72 @@ describe('buildDataSafetyMetadataRestorePlan', () => {
   });
 });
 
+
+function malformedOfflineCommandStoreExport(): OfflineCommandStoreExport {
+  return {
+    schemaVersion: 1,
+    ownerUserId: 'user-1',
+    projections: [],
+    commands: [],
+    audits: [{
+      key: 'user-1:audit:different-operation',
+      ownerUserId: 'user-1',
+      operationId: 'op-incoming',
+      entityType: 'task',
+      entityId: 'task-1',
+      operation: 'task.update',
+      localTimestamp: '2026-06-18T00:00:20.000Z',
+      schemaVersion: 1,
+    }],
+    quarantine: [],
+    conflictEvidence: [],
+  };
+}
+
 describe('restoreDataSafetyMetadataFromBackup', () => {
+  it('rejects malformed nested command-store records before reading or replacing current metadata', async () => {
+    const backup = {
+      projects: [{ id: 'project-1', userId: 'user-1' }],
+      tasks: [],
+      connections: [],
+      localState: {
+        dataSafety: {
+          schemaVersion: '1.0.0',
+          exportedAt: '2026-06-18T00:00:20.000Z',
+          ownerUserId: 'user-1',
+          syncSnapshot: {
+            syncState: { lastSyncTime: null, pendingCount: 0 },
+            projectCursors: [],
+            queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+          },
+          replayLog: [],
+          replayPlan: {
+            idempotencyKey: 'restore-plan-1',
+            ownerUserId: 'user-1',
+            exportedAt: '2026-06-18T00:00:20.000Z',
+            steps: [],
+            summary: {
+              replayable: 0,
+              inspectOnly: 0,
+              retryQueue: 0,
+              actionQueue: 0,
+              auditLog: 0,
+            },
+          },
+          lastWriteExplain: null,
+          offlineCommandStore: malformedOfflineCommandStoreExport(),
+        },
+      },
+    } as unknown as BackupData;    const adapter = {
+      readCurrent: vi.fn(),
+      replaceAtomically: vi.fn(),
+    };
+
+    await expect(restoreDataSafetyMetadataFromBackup(backup, 'user-1', adapter))
+      .rejects.toThrow(/offlineCommandStore/i);
+    expect(adapter.readCurrent).not.toHaveBeenCalled();
+    expect(adapter.replaceAtomically).not.toHaveBeenCalled();
+  });
   it('reads current metadata and delegates one atomic replacement with the validated merge target', async () => {
     const backup = {
       projects: [{ id: 'project-1', userId: 'user-1' }],

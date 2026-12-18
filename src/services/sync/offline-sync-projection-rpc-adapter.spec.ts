@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { IndexedDbOfflineCommandStore } from './offline-command-store';
 import { pullAndApplyOfflineSyncProjections } from './offline-sync-projection-rpc-adapter';
@@ -23,7 +23,11 @@ describe('offline-sync-projection-rpc-adapter', () => {
         ],
       },
     });
-    expect(result).toEqual({ applied: 1, skipped: 0 });
+    expect(result).toEqual({ applied: 1, skipped: 1 });
+    expect((await store.exportOwner('owner-1')).quarantine).toEqual([expect.objectContaining({
+      reason: 'offline-projection-rpc-invalid-row-shape',
+      raw: { entity_type: 'task', entity_id: 'task-2', fields: null, field_versions: {}, updated_at: 'bad' },
+    })]);
     await expect(store.getProjection('owner-1', 'owner-1:projection:task:task-1'))
       .resolves.toMatchObject({ value: { fields: { content: 'remote' } }, version: 4 });
   });
@@ -102,7 +106,78 @@ describe('offline-sync-projection-rpc-adapter', () => {
     await expect(pullAndApplyOfflineSyncProjections({
       ownerUserId: 'owner-1', store,
       transport: { fetchProjections: async () => ({ data: [] }) },
+    })).rejects.toThrow('offline-projection-rpc-invalid-response');
+    const exported = await store.exportOwner('owner-1');
+    expect(exported.projections).toEqual([]);
+    expect(exported.quarantine).toEqual([expect.objectContaining({ raw: { data: [] } })]);
+  });
+
+  it('retains each malformed row independently even when entity identity is identical', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'projection-rpc-evidence' });
+    const rows = [
+      { entity_type: 'task', entity_id: 'task-1', fields: null, evidence: 'first' },
+      { entity_type: 'task', entity_id: 'task-1', fields: null, evidence: 'second' },
+    ];
+    await expect(pullAndApplyOfflineSyncProjections({
+      ownerUserId: 'owner-1', store, transport: { fetchProjections: async () => rows },
+    })).resolves.toEqual({ applied: 0, skipped: 2 });
+    const exported = await store.exportOwner('owner-1');
+    expect(exported.quarantine.map(row => row.raw)).toEqual(expect.arrayContaining(rows));
+    expect(new Set(exported.quarantine.map(row => row.key)).size).toBe(2);
+  });
+
+  it('does not apply valid rows when rejected-row evidence cannot be persisted', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'projection-rpc-quota' });
+    vi.spyOn(store, 'quarantine').mockRejectedValue(new Error('quota'));
+    const apply = vi.spyOn(store, 'updateProjection');
+    await expect(pullAndApplyOfflineSyncProjections({
+      ownerUserId: 'owner-1', store, transport: { fetchProjections: async () => [
+        { entity_type: 'task', entity_id: 'task-1', fields: {}, field_versions: {}, updated_at: '2026-12-18T00:00:00Z' },
+        { entity_type: 'task', entity_id: 'task-2', fields: null },
+      ] },
+    })).rejects.toThrow('quota');
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it.each(['invalid', null, -1, 0.5])('retains an explicitly malformed version %j instead of treating it as legacy', async invalidVersion => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'projection-rpc-malformed-version' });
+    const raw = { entity_type: 'task', entity_id: 'task-1', fields: { content: 'evidence' },
+      field_versions: { content: version(10) }, updated_at: '2026-12-18T00:00:00Z', version: invalidVersion };
+    await expect(pullAndApplyOfflineSyncProjections({
+      ownerUserId: 'owner-1', store, transport: { fetchProjections: async () => [raw] },
+    })).resolves.toEqual({ applied: 0, skipped: 1 });
+    const exported = await store.exportOwner('owner-1');
+    expect(exported.projections).toEqual([]);
+    expect(exported.quarantine).toEqual([expect.objectContaining({ raw })]);
+  });
+
+  it('does not retain foreign payloads as evidence under the current owner', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'projection-rpc-foreign-evidence' });
+    await pullAndApplyOfflineSyncProjections({
+      ownerUserId: 'owner-1', store, transport: { fetchProjections: async () => [
+        { owner_user_id: 'owner-2', fields: null, content: 'foreign bytes' },
+      ] },
+    });
+    expect((await store.exportOwner('owner-1')).quarantine).toEqual([]);
+  });
+
+  it('stops remaining evidence writes and projection updates when owner changes during quarantine', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'projection-rpc-owner-retired' });
+    let current = true;
+    const save = store.quarantine.bind(store);
+    const capture = vi.spyOn(store, 'quarantine').mockImplementation(async row => {
+      await save(row);
+      current = false;
+    });
+    const apply = vi.spyOn(store, 'updateProjection');
+    await expect(pullAndApplyOfflineSyncProjections({
+      ownerUserId: 'owner-1', store, isCurrentOwner: () => current,
+      transport: { fetchProjections: async () => [null, 42] },
     })).resolves.toEqual({ applied: 0, skipped: 0 });
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(apply).not.toHaveBeenCalled();
+    expect((await store.exportOwner('owner-1')).quarantine).toHaveLength(1);
+    expect((await store.exportOwner('owner-2')).quarantine).toEqual([]);
   });
 });
 

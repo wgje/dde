@@ -69,6 +69,39 @@ describe('offline-sync-owner-capture-coordinator', () => {
     coordinator.dispose();
   });
 
+  it('binds the replay lifecycle guard to the active owner and flips it false on invalidation', async () => {
+    let guardDuringReplay: boolean | null = null;
+    let guardAfterInvalidation: boolean | null = null;
+    let replayOwner: string | null = null;
+    let replayStore: unknown = null;
+    let invalidate = (): void => undefined;
+    const coordinator = new OfflineSyncOwnerCaptureCoordinator({
+      identityStorage: storage,
+      storeOptions: { indexedDb: new IDBFactory(), dbName: 'owner-runtime-replay-invalidation' },
+      featureEnabled: true,
+      requiredCapabilities: ['command-envelope-v1', 'field-lww-v1'],
+      protocolProbe: async () => ({ minProtocolVersion: 1, deploymentEpoch: 1, capabilities: ['command-envelope-v1', 'field-lww-v1'] }),
+      replayPendingCommands: async (ownerUserId, store, isCurrentOwner) => {
+        replayOwner = ownerUserId;
+        replayStore = store;
+        guardDuringReplay = isCurrentOwner();
+        invalidate();
+        guardAfterInvalidation = isCurrentOwner();
+      },
+    });
+    invalidate = () => coordinator.onOwnerInvalidated();
+
+    const capability = await coordinator.onOwnerCommitted('owner-replay-invalidation');
+
+    expect(replayOwner).toBe('owner-replay-invalidation');
+    expect(replayStore).not.toBeNull();
+    expect(guardDuringReplay).toBe(true);
+    expect(guardAfterInvalidation).toBe(false);
+    expect(capability.mode).toBe('shadow');
+    expect(coordinator.currentOwnerUserId()).toBeNull();
+    expect(coordinator.requiresConnectivityRetry('owner-replay-invalidation')).toBe(false);
+  });
+
   it('installs owner-local capture before awaiting a network capability probe', async () => {
     let resolveProbe!: (value: null) => void;
     const coordinator = new OfflineSyncOwnerCaptureCoordinator({
