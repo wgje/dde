@@ -1,5 +1,6 @@
 import { mergeQueueBackupLocalMutationJournalRows, queueBackupLocalMutationEntryRow, queueBackupLocalMutationEntryRowPrefix } from './queue-backup-local-mutation-entry-store';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { projectArchiveJsonValue, projectArchiveUndefinedPaths, restoreProjectArchiveUndefined } from './project-conflict-archive-json.helpers';
 import { SnapshotDurableAuthority, type SnapshotOwnerExport } from './offline-snapshot-durable-authority';
 import { isQueueBackupLocalMutationJournal, validateQueueBackupLocalMutationJournalEntry } from './queue-backup-local-mutation-journal';
 import { QUEUE_BACKUP_DB_NAME, QUEUE_BACKUP_DB_VERSION, QUEUE_BACKUP_STORE_NAME } from './queue-backup.service';
@@ -7,6 +8,8 @@ import { QUEUE_BACKUP_DB_NAME, QUEUE_BACKUP_DB_VERSION, QUEUE_BACKUP_STORE_NAME 
 export interface LocalMutationRecoveryEvidence {
   /** Content binding of inspect-only metadata; not a business entity ID. */
   binding: string;
+  /** Own undefined properties omitted by JSON; preserve exact original identity on download. */
+  undefinedPaths?: string[][];
   journal: unknown;
   snapshotAuthority: SnapshotOwnerExport | null;
   /** Exact hot header and per-entry rows, retained even when malformed or divergent. */
@@ -83,6 +86,9 @@ function evidencePayload(value: { journal: unknown; snapshotAuthority: unknown; 
   return { journal: value.journal, snapshotAuthority: value.snapshotAuthority,
     ...(value.sourceJournal !== undefined ? { sourceJournal: value.sourceJournal } : {}) };
 }
+function decodeEvidencePayload(value: LocalMutationRecoveryEvidence) {
+  return restoreProjectArchiveUndefined(evidencePayload(value), value.undefinedPaths);
+}
 function assertOwner(owner: string): void {
   if (typeof owner !== 'string' || !owner.trim() || owner.length > 256) throw new Error('Invalid local mutation recovery owner');
 }
@@ -104,7 +110,7 @@ async function collectImportedEvidence(imported: unknown[], owner: string,
     if (isRecord(row) && row['ownerUserId'] === owner && row['kind'] === 'local-mutation-inspect' && isRecord(row['evidence'])) {
       const value = row['evidence'] as unknown as LocalMutationRecoveryEvidence;
       if (typeof value.binding === 'string' && row['id'] === `${prefix(owner)}${value.binding}`
-        && await digest(evidencePayload(value)) === value.binding) {
+        && await digest(decodeEvidencePayload(value)) === value.binding) {
         evidence.set(value.binding, value); continue;
       }
     }
@@ -139,7 +145,11 @@ export async function exportLocalMutationRecoveryEvidence(owner: string): Promis
         snapshotAuthority: await authority.exportOwner(owner),
         ...(entryRows.length > 0 ? { sourceJournal: { inline: inline ?? null, entryRows } } : {}) };
 
-      const binding = await digest(value); evidence.set(binding, { binding, ...value });
+      const binding = await digest(value);
+      const undefinedPaths = projectArchiveUndefinedPaths(value);
+      evidence.set(binding, undefinedPaths.length > 0
+        ? { binding, ...projectArchiveJsonValue(value), undefinedPaths }
+        : { binding, ...value });
     } finally { authority.close(); }
   }
   await collectImportedEvidence(imported, owner, evidence, unreadableImports);
@@ -188,12 +198,14 @@ function validateSourceJournal(source: unknown, owner: string, journal: unknown)
   return true;
 }
 async function validateRecoveryEvidence(raw: unknown, owner: string): Promise<boolean> {
-  if (!isRecord(raw) || typeof raw['binding'] !== 'string' || !isQueueBackupLocalMutationJournal(raw['journal'])) return false;
+  if (!isRecord(raw) || typeof raw['binding'] !== 'string') return false;
+  const decoded = decodeEvidencePayload(raw as unknown as LocalMutationRecoveryEvidence);
+  if (!isQueueBackupLocalMutationJournal(decoded.journal)) return false;
   if (!isSnapshotEvidenceForOwner(raw['snapshotAuthority'], owner)) return false;
-  const source = raw['sourceJournal'];
-  if (!validateSourceJournal(source, owner, raw['journal'])) return false;
-  if (await digest(evidencePayload({ journal: raw['journal'], snapshotAuthority: raw['snapshotAuthority'], sourceJournal: source })) !== raw['binding']) return false;
-  for (const entry of raw['journal'].entries) {
+  const source = decoded.sourceJournal;
+  if (!validateSourceJournal(source, owner, decoded.journal)) return false;
+  if (await digest(decoded) !== raw['binding']) return false;
+  for (const entry of decoded.journal.entries) {
     if (entry.intent.ownerUserId !== owner || !await validateQueueBackupLocalMutationJournalEntry(entry)) return false;
   }
   return true;
