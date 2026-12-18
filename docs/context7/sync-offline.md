@@ -16,6 +16,8 @@ Project deferred results are classified by their structured project error marker
 
 ## Reload durability witness (2026-12-18)
 
+The reload checkpoint reader reads only the owner-scoped durable snapshot, RetryQueue and project cursors. It does not invoke full-export attachment, conflict, external-source or recovery-history readers while writer quiescence is held: even an attachment list operation can claim a writer lease and reject the checkpoint. Omitted evidence is not represented as a verified empty outbox. Full recovery-package export still uses its strict attachment readers and preserves all recovery evidence; snapshot validation, owner/auth fences and exact queue/cursor comparisons remain required for reload.
+
 The actual Dashboard recovery download and Settings safety download use DisasterBackupService. Its full localState now includes owner-scoped localMutationRecovery from the same bridge as the IndexedDB data-safety adapter. Restore preflights the inner owner/digest before mutation, imports evidence without making historical actions runnable, and captures inspect-store expected writes in the action-queue stage pre-image for CAS rollback. Reload checkpoint reads intentionally omit the history export to keep reload scheduling bounded.
 
 Local mutation recovery captures the auth incarnation before its first asynchronous read and passes that same fence through current-marker and historical settlement paths. Settlement rechecks the fence after its final header write and aborts before commit on a changed incarnation. Inspect-only recovery JSON records explicit undefined paths plus Date/negative-zero type paths, preserving the persisted identity digest after download. Invalid imported path metadata is retained in unreadableImports; it cannot become runnable work and does not prevent exporting other evidence.
@@ -464,7 +466,7 @@ The capability-gated command replay candidate persists a `sent` claim in the exi
 
 The owner coordinator passes its lifecycle-generation closure into the replay callback. The Angular service acquires the existing global ActionQueue writer lease for the complete replay round and rejects unavailable, memory-only, signal-less or aborted handles. Processor checks combine owner generation, auth identity and lease validity around asynchronous work and immediately before dispatch. A stale runtime retains the original evidence and stops before the next command. Only the handle acquired by this round is released.
 
-These changes retain the existing default command-capture flag and do not replace the legacy synchronization path. The candidate requires crash/reopen, storage failure, owner switch and lease-loss regression evidence plus target deployment readback before production completion can be claimed. The independent delete/edit/restore arrival-order convergence failure remains open; see [the closure register](../sync-logic-closure-20261218.md).
+These changes retain the existing default command-capture flag and do not replace the legacy synchronization path. The candidate requires crash/reopen, storage failure, owner switch and lease-loss regression evidence plus target deployment readback before production completion can be claimed. The independent delete/edit/restore arrival-order convergence failure remains open and is outside the reload-checkpoint acceptance scope.
 
 ## Historical local mutation recovery (2026-12-18 candidate)
 

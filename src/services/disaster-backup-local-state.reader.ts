@@ -236,13 +236,28 @@ export class DisasterBackupLocalStateReader {
     ownerUserId: string,
     visibleProjectIds: Set<string>,
   ): Promise<{
-    localState: BackupLocalState;
+    localState: Pick<BackupLocalState, 'offlineSnapshot' | 'retryQueue'>;
     projectCursorRead: DisasterBackupProjectCursorReadReceipt | null;
   }> {
-    const parts = await this.readLocalStateParts(ownerUserId, visibleProjectIds, ownerUserId);
+    // Reload proofs require only durable snapshot, RetryQueue and cursor evidence.
+    // Optional full-export readers can claim writer-quiescence leases and must not
+    // run inside the reload barrier.
+    const [indexedSnapshot, retryQueueRead, projectCursorRead] = await Promise.all([
+      this.readSnapshotFromIndexedDb(ownerUserId),
+      this.readRetryQueue(ownerUserId, false),
+      this.readProjectCursors(ownerUserId, visibleProjectIds),
+    ]);
+    const pendingWrites = offlineSnapshotWriteOrder.exportOwner(ownerUserId);
     return {
-      localState: this.buildLocalState(ownerUserId, visibleProjectIds, parts, ownerUserId),
-      projectCursorRead: parts.projectCursorRead,
+      localState: {
+        offlineSnapshot: {
+          localStorage: this.readOfflineSnapshotFromLocalStorage(ownerUserId),
+          indexedDb: indexedSnapshot,
+          ...(pendingWrites.length ? { pendingWrites } : {}),
+        },
+        retryQueue: retryQueueRead.items,
+      },
+      projectCursorRead,
     };
   }
 
