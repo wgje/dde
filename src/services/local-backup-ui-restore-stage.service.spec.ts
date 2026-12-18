@@ -37,9 +37,21 @@ import {
 } from './local-backup-ui-restore-types';
 import type { LocalBackupUiRestoreStageOperationContext } from './local-backup-ui-restore-stage-protocol';
 import type {
+  LocalBackupUiRestoreActionQueuePreImage,
   LocalBackupUiRestoreRetryQueuePreImage,
   LocalBackupUiRestoreStageSnapshots,
 } from './local-backup-ui-restore-stage-snapshots';
+import {
+  captureLocalMutationRecoveryStoreSnapshot,
+  exportLocalMutationRecoveryEvidence,
+} from './local-mutation-data-safety-bridge';
+import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
+import {
+  deleteQueueBackupOwnerRecord,
+  readQueueBackupRows,
+  seedPreparedLocalMutationJournal,
+  writeQueueBackupRows,
+} from './local-mutation-recovery-full-backup.spec-helpers';
 import {
   ownerScopedLegacyRetryReviewArchiveStorageKey,
   serializeLegacyRetryReviewArchiveMarks,
@@ -103,6 +115,137 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
       existingProjects: [],
       actionQueueRestore: makeActionQueueRestore(),
     })).not.toThrow();
+  });
+
+  it('rejects malformed local mutation recovery evidence before project restore writes', async () => {
+    const prepareLocalBackupRestorePlan = vi.fn(async () => ({
+      projects: [],
+      externalSourceLinks: [],
+      importedCount: 0,
+    }));
+    const projectState = {
+      getProjectsWithCurrentData: vi.fn(() => []),
+      updateProjects: vi.fn(),
+    };
+    const service = makeStageService(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      projectState,
+      { prepareLocalBackupRestorePlan },
+    );
+    const backup = makeConflictBackup();
+    backup.localState = {
+      ...backup.localState,
+      localMutationRecovery: {
+        schemaVersion: 1,
+        ownerUserId: OWNER_USER_ID,
+        evidence: [{ binding: 'sha256:tampered' }],
+      },
+    };
+    const marker = makeStageMarker();
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+
+    await expect(operations.apply('projects', makeContext(marker)))
+      .rejects.toThrow(/local mutation recovery/i);
+    expect(prepareLocalBackupRestorePlan).not.toHaveBeenCalled();
+    expect(projectState.updateProjects).not.toHaveBeenCalled();
+  });
+
+  it('restores local mutation recovery evidence inspect-only and rolls the store back with CAS', async () => {
+    const seeded = await seedPreparedLocalMutationJournal(OWNER_USER_ID, { withUndefined: true });
+    const recovery = await exportLocalMutationRecoveryEvidence(OWNER_USER_ID);
+    expect(recovery).toBeDefined();
+    const authority = new SnapshotDurableAuthority({ indexedDB: indexedDB as IDBFactory });
+    let committedCurrent: { candidateId: string; ordinal: number } | null;
+    try {
+      await authority.commit({ ownerUserId: OWNER_USER_ID, candidateId: seeded.candidateId });
+      committedCurrent = await authority.readCommittedCurrent(OWNER_USER_ID);
+    } finally {
+      authority.close();
+    }
+    expect(committedCurrent).toMatchObject({ candidateId: seeded.candidateId });
+
+    await deleteQueueBackupOwnerRecord(OWNER_USER_ID);
+    const prefix = `__local-mutation-inspect:${encodeURIComponent(OWNER_USER_ID)}:`;
+    const originalRow = {
+      id: `${prefix}original`,
+      kind: 'local-mutation-inspect',
+      schemaVersion: 1,
+      ownerUserId: OWNER_USER_ID,
+      marker: 'original-before-restore',
+    };
+    await writeQueueBackupRows([originalRow]);
+    const originalQueueRowIds = (await readQueueBackupRows())
+      .map(row => (row as { id?: unknown }).id)
+      .filter((id): id is string => typeof id === 'string')
+      .sort();
+    const recoverySnapshot = await captureLocalMutationRecoveryStoreSnapshot(
+      OWNER_USER_ID,
+      recovery,
+    );
+    expect(recoverySnapshot.rows).toEqual([originalRow]);
+    expect(recoverySnapshot.expectedWrites).toHaveLength(1);
+
+    const marker = makeStageMarker();
+    const actionQueuePreImage = marker.preImage.actionQueue as unknown as LocalBackupUiRestoreActionQueuePreImage;
+    actionQueuePreImage.localMutationRecoveryStoreSnapshot = recoverySnapshot;
+    const backup = makeConflictBackup();
+    backup.localState = {
+      ...backup.localState,
+      localMutationRecovery: recovery,
+    };
+    const participant = makeActionQueueRestore();
+    const operations = makeStageService().createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: participant,
+    });
+    operations.decodePreImage(marker);
+    const context = makeContext(marker);
+
+    await operations.apply('action-queue', context);
+    await operations.verifyApplied('action-queue', context);
+    const importedId = recoverySnapshot.expectedWrites?.[0];
+    const afterApply = await readQueueBackupRows();
+    expect(afterApply).toEqual(expect.arrayContaining([originalRow, importedId]));
+    expect(afterApply.some(row => (row as { id?: unknown }).id === `queue-backup:${OWNER_USER_ID}`)).toBe(false);
+    expect(participant.confirmPrepared).toHaveBeenCalledOnce();
+
+    const concurrentRow = {
+      id: `${prefix}concurrent`,
+      kind: 'local-mutation-inspect',
+      schemaVersion: 1,
+      ownerUserId: OWNER_USER_ID,
+      marker: 'written-during-restore',
+    };
+    await writeQueueBackupRows([concurrentRow]);
+    await operations.rollback('action-queue', context);
+
+    const afterRollback = await readQueueBackupRows();
+    expect(afterRollback.map(row => (row as { id?: unknown }).id).sort())
+      .toEqual([...originalQueueRowIds, concurrentRow.id].sort());
+    expect(afterRollback).not.toEqual(expect.arrayContaining([importedId]));
+    expect(participant.rollback).toHaveBeenCalledOnce();
+
+    const verifyAuthority = new SnapshotDurableAuthority({ indexedDB: indexedDB as IDBFactory });
+    try {
+      expect(await verifyAuthority.readCommittedCurrent(OWNER_USER_ID))
+        .toMatchObject({ candidateId: seeded.candidateId, ordinal: committedCurrent?.ordinal });
+    } finally {
+      verifyAuthority.close();
+    }
   });
 
   it('rejects new-format incomplete RetryQueue coverage before creating stage operations', () => {

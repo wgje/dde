@@ -371,6 +371,12 @@ export interface BackupLocalState {
    */
   attachmentRestoreHoldRegistry?: unknown;
   /**
+   * Owner-scoped raw local-mutation journal and snapshot-authority evidence.
+   * Inspect-only on restore; client restore paths validate binding and owner
+   * through the local-mutation bridge before admitting it.
+   */
+  localMutationRecovery?: unknown;
+  /**
    * Personal data safety protocol snapshot.
    *
    * This is intentionally structural and dependency-free because this file is

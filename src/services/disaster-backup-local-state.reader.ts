@@ -42,6 +42,7 @@ import {
 } from './disaster-backup-local-state.helpers';
 import type { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { createOfflineCommandStore, type OfflineCommandStoreExport } from './sync/offline-command-store';
+import { exportLocalMutationRecoveryEvidence } from './local-mutation-data-safety-bridge';
 import type { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-registry.service';
 import type { AttachmentRestoreHoldRegistrySnapshot } from './attachment-restore-hold-registry.types';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
@@ -188,6 +189,7 @@ interface DisasterBackupLocalStateParts {
   projectCursorRead: DisasterBackupProjectCursorReadReceipt | null;
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
   attachmentRestoreHoldRegistry?: AttachmentRestoreHoldRegistrySnapshot;
+  localMutationRecovery?: BackupLocalState['localMutationRecovery'];
 }
 
 interface RetryQueueReadResult {
@@ -220,6 +222,7 @@ export class DisasterBackupLocalStateReader {
       true,
       true,
       options.requireRestorableMemoryCoverage === true,
+      true,
     );
     return this.buildLocalState(
       ownerUserId,
@@ -250,6 +253,7 @@ export class DisasterBackupLocalStateReader {
     includeAttachmentRestoreHoldRegistry = false,
     strictAttachmentExport = false,
     requireRestorableMemoryCoverage = false,
+    includeLocalMutationRecovery = false,
   ): Promise<DisasterBackupLocalStateParts> {
     const [
       indexedSnapshot,
@@ -269,6 +273,7 @@ export class DisasterBackupLocalStateReader {
       projectCursorRead,
       offlineCommandStoreExport,
       attachmentRestoreHoldRegistry,
+      localMutationRecovery,
     ] = await Promise.all([
       this.readSnapshotFromIndexedDb(snapshotOwnerUserId),
       this.readDockSnapshot(snapshotOwnerUserId),
@@ -292,6 +297,9 @@ export class DisasterBackupLocalStateReader {
       includeAttachmentRestoreHoldRegistry
         ? this.readAttachmentRestoreHoldRegistry(ownerUserId)
         : Promise.resolve<AttachmentRestoreHoldRegistrySnapshot | undefined>(undefined),
+      includeLocalMutationRecovery && ownerUserId
+        ? exportLocalMutationRecoveryEvidence(ownerUserId)
+        : Promise.resolve<BackupLocalState['localMutationRecovery']>(undefined),
     ]);
 
     const { deadLetters, focusConflictArchives, actionQueue } = deadLetterState;
@@ -320,6 +328,7 @@ export class DisasterBackupLocalStateReader {
       projectCursorRead,
       offlineCommandStoreExport,
       attachmentRestoreHoldRegistry,
+      ...(localMutationRecovery === undefined ? {} : { localMutationRecovery }),
     };
   }
 
@@ -373,6 +382,9 @@ export class DisasterBackupLocalStateReader {
       ...(parts.attachmentRestoreHoldRegistry
         ? { attachmentRestoreHoldRegistry: parts.attachmentRestoreHoldRegistry }
         : {}),
+      ...(parts.localMutationRecovery === undefined
+        ? {}
+        : { localMutationRecovery: parts.localMutationRecovery }),
       dataSafety: buildDisasterBackupDataSafetySnapshot({
         ownerUserId,
         retryQueue: parts.retryQueue,

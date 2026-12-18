@@ -45,6 +45,11 @@ import { registerDisasterBackupReconciliationIdbSpecs } from './disaster-backup-
 import { registerDisasterBackupOwnerScopeSpecs } from './disaster-backup-owner-scope.spec-helpers';
 import { registerDisasterBackupOwnerRestoreSpecs } from './disaster-backup-owner-restore.spec-helpers';
 import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
+import {
+  collectLocalMutationRecoveryValidationErrors,
+  type DataSafetyLocalMutationRecovery,
+} from './local-mutation-data-safety-bridge';
+import { seedPreparedLocalMutationJournal } from './local-mutation-recovery-full-backup.spec-helpers';
 import { RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE } from './retry-queue-raw-evidence';
 import { RetryQueueMemorySnapshotRegistry } from './retry-queue-memory-snapshot-provider';
 import { RetryQueueService } from '../core-bridge';
@@ -718,6 +723,32 @@ describe('DisasterBackupService', () => {
     expect(activeLinksForTask).toHaveBeenCalledWith('task-1');
     expect(exportedLinks?.map(link => link.id)).toEqual([currentOwnerLink.id]);
     expect(exportedLinks?.some(link => link.id === foreignOwnerLink.id)).toBe(false);
+  });
+
+  it('buildLocalBlob exports raw local mutation recovery evidence in the full disaster package', async () => {
+    const seeded = await seedPreparedLocalMutationJournal('user-1', { withUndefined: true });
+
+    const { payload, blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false,
+      autoBackupIntervalMs: 900000,
+    });
+    const downloaded = JSON.parse(await blob.text()) as BackupData;
+    const recovery = downloaded.localState?.localMutationRecovery as DataSafetyLocalMutationRecovery;
+    const evidence = recovery.evidence[0];
+
+    expect(payload.type).toBe('full');
+    expect(downloaded.type).toBe('full');
+    expect(recovery.ownerUserId).toBe('user-1');
+    expect(recovery.evidence).toHaveLength(1);
+    expect(evidence.journal).toEqual({
+      ...JSON.parse(JSON.stringify(seeded.journal)),
+      journalEntryCount: 1,
+      journalEntryRows: 1,
+    });
+    expect(evidence.sourceJournal?.entryRows).toHaveLength(1);
+    expect(evidence.undefinedPaths?.some(path => path.at(-1) === 'optionalEvidence')).toBe(true);
+    expect(downloaded.localState?.actionQueue).toEqual([]);
+    expect(await collectLocalMutationRecoveryValidationErrors(recovery, 'user-1')).toEqual([]);
   });
 
   it('buildLocalBlob exports complete offline conflict evidence through the legacy backup entry point', async () => {

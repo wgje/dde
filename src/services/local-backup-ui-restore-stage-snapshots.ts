@@ -8,6 +8,10 @@ import type { BackupPendingAttachmentUpload } from '../../supabase/functions/_sh
 import type { DataSafetyConflictRestoreSnapshot } from './data-safety-conflict-restore.helpers';
 import type { DataSafetyOfflineSnapshotRestoreSnapshot } from './data-safety-offline-snapshot-restore.helpers';
 import type { DataSafetyMetadataRestoreState } from './import-backup-data-safety-metadata.helpers';
+import {
+  isLocalMutationRecoveryStoreSnapshotForOwner,
+  type LocalMutationRecoveryStoreSnapshot,
+} from './local-mutation-data-safety-bridge';
 import type { DeadLetterBackupRecord, QueueBackupRecord } from './queue-backup.service';
 import type {
   LocalBackupUiRestoreMarker,
@@ -55,6 +59,7 @@ export interface LocalBackupUiRestoreProjectPreImage {
 export interface LocalBackupUiRestoreActionQueuePreImage {
   indexedDb: QueueBackupRecord | null;
   localStorage: string | null;
+  localMutationRecoveryStoreSnapshot?: LocalMutationRecoveryStoreSnapshot;
 }
 
 export interface LocalBackupUiRestoreRetryQueuePreImage {
@@ -190,7 +195,9 @@ export function serializeLocalBackupUiRestoreStageSnapshot(
       ? normalizeRetryQueueStageSnapshot(value)
       : stage === 'projects'
         ? normalizeProjectStageSnapshot(value)
-        : value,
+        : stage === 'action-queue'
+          ? normalizeActionQueueStageSnapshot(value)
+          : value,
   ));
 }
 
@@ -205,6 +212,18 @@ function normalizeProjectStageSnapshot(value: unknown): unknown {
     if (key !== 'authorityBefore') rest[key] = offlineSnapshot[key];
   }
   return { ...value, offlineSnapshot: rest };
+}
+
+// expectedWrites is rollback CAS metadata, not current durable state. Both pre-image
+// and post-apply comparisons still include the exact current rows.
+function normalizeActionQueueStageSnapshot(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const recoverySnapshot = value['localMutationRecoveryStoreSnapshot'];
+  if (!isRecord(recoverySnapshot) || recoverySnapshot['expectedWrites'] === undefined) return value;
+  const comparableSnapshot = Object.fromEntries(
+    Object.entries(recoverySnapshot).filter(([key]) => key !== 'expectedWrites'),
+  );
+  return { ...value, localMutationRecoveryStoreSnapshot: comparableSnapshot };
 }
 
 function normalizeProjectSnapshot(
@@ -363,11 +382,20 @@ function decodeAttachmentOutbox(
 function decodeActionQueue(value: unknown, ownerUserId: string): LocalBackupUiRestoreActionQueuePreImage {
   const record = requireRecord(value, 'actionQueue');
   const indexedDb = record['indexedDb'];
+  const localMutationRecoveryStoreSnapshot = record['localMutationRecoveryStoreSnapshot'];
   if (!isNullableString(record['localStorage'])
-    || (indexedDb !== null && !isQueueBackupRecord(indexedDb, ownerUserId))) {
+    || (indexedDb !== null && !isQueueBackupRecord(indexedDb, ownerUserId))
+    || (localMutationRecoveryStoreSnapshot !== undefined
+      && !isLocalMutationRecoveryStoreSnapshotForOwner(localMutationRecoveryStoreSnapshot, ownerUserId))) {
     throw invalidSlot('actionQueue');
   }
-  return { indexedDb, localStorage: record['localStorage'] };
+  return {
+    indexedDb,
+    localStorage: record['localStorage'],
+    ...(localMutationRecoveryStoreSnapshot === undefined
+      ? {}
+      : { localMutationRecoveryStoreSnapshot }),
+  };
 }
 
 function decodeRetryQueue(

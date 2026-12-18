@@ -485,6 +485,42 @@ describe('LocalBackupUIService', () => {
     expect(events).toEqual(['evidence', 'prepare']);
   });
 
+  it('rejects malformed local mutation recovery before importing hold evidence or preparing restore', async () => {
+    const holdEvidence = {
+      schemaVersion: 1,
+      format: 'ATTACHMENT_RESTORE_HOLD_REGISTRY_V1',
+      ownerUserId: 'user-1',
+      exportedAt: '2026-12-13T00:00:00.000Z',
+      records: [],
+      malformed: [],
+    };
+    const backupData = {
+      payloadVersion: '2.0.0',
+      projects: [],
+      tasks: [],
+      connections: [],
+      localState: {
+        dataSafety: { ownerUserId: 'user-1' },
+        attachmentRestoreHoldRegistry: holdEvidence,
+        localMutationRecovery: {
+          schemaVersion: 1,
+          ownerUserId: 'user-1',
+          evidence: [{ binding: 'sha256:tampered' }],
+        },
+      },
+    } as unknown as BackupData;
+    await prepareRestorePreview(backupData, createExportDataForRestore());
+    const service = TestBed.inject(LocalBackupUIService);
+
+    await service.confirmRestore([]);
+
+    expect(attachmentRestoreHoldRegistryMock.importEvidence).not.toHaveBeenCalled();
+    expect(restoreTransactionMock.prepare).not.toHaveBeenCalled();
+    expect(preparedRestoreRun).not.toHaveBeenCalled();
+    expect(service.restoreStep()).toBe('error');
+    expect(service.restoreError()).toMatch(/local mutation recovery/i);
+  });
+
   it.each([{ imported: 0, rejected: 1, conflicts: 0 }, { imported: 0, rejected: 0, conflicts: 1 }])(
     'blocks entity restore when imported hold evidence is rejected or conflicting: %j', async result => {
       const backupData = { payloadVersion: '2.0.0', projects: [], tasks: [], connections: [],

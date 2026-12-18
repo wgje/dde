@@ -442,7 +442,8 @@ describe('real snapshot/queue local mutation crash cuts', () => {
     expect(await f.queue.inspectLocalMutationJournalForReload(owner)).toMatchObject({
       status: 'clear', reason: 'NO_PREPARED_INTENT',
     });
-  });  it('leaves prepared evidence unchanged when auth A-B-A retires the fence after settlement preflight', async () => {
+  });
+  it('leaves prepared evidence unchanged when auth A-B-A retires the fence after settlement preflight', async () => {
     const { f, before } = await prepareCoveredHistoricalProject();
     let fence = 0;
     const guard = { isCurrent: () => fence === 0 };
@@ -503,7 +504,58 @@ describe('real snapshot/queue local mutation crash cuts', () => {
       status: 'unreadable', reason: 'LOCAL_MUTATION_JOURNAL_UNREADABLE',
     });
     expect(abortInjected).toBe(true);
-  });  it('startup Auth A-B-A during proof recovery holds the original pending intent and never activates it', async () => {
+  });
+  it('holds no-marker recovery when auth A-B-A occurs while readCommittedCurrent is pending', async () => {
+    const { f, before } = await prepareCoveredHistoricalProject();
+    let fenceTransitions = 0;
+    const originalRead = SnapshotDurableAuthority.prototype.readCommittedCurrent;
+    vi.spyOn(SnapshotDurableAuthority.prototype, 'readCommittedCurrent').mockImplementation(
+      async function (this: SnapshotDurableAuthority, ownerUserId: string) {
+        const result = await originalRead.call(this, ownerUserId);
+        if (fenceTransitions === 0) {
+          fenceTransitions = 2;
+          incarnation += 1;
+          incarnation += 1; // A -> B -> A with a new auth incarnation fence.
+        }
+        return result;
+      },
+    );
+    await expect(f.recovery.recover({ ownerUserId: owner, isCurrent: () => true }))
+      .resolves.toEqual({ status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' });
+    expect(fenceTransitions).toBe(2);
+    expect(await f.queue.restoreQueue(owner)).toEqual(f.intent.actions);
+    const retained = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries
+      .find(entry => entry.intentIdentity === before.intentIdentity);
+    expect(retained?.phase).toBe('prepared');
+    expect(retained?.blockedReason).toBeNull();
+    expect(retained?.intent).toEqual(before.intent);
+  });
+  it('aborts settlement and leaves prepared evidence when auth advances during the final header put', async () => {
+    const { f, before } = await prepareCoveredHistoricalProject();
+    const recordId = f.queue.getQueueBackupRecordId(owner);
+    let headerPutObserved = false;
+    const originalPut = IDBObjectStore.prototype.put;
+    vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(
+      function (this: IDBObjectStore, value: unknown, key?: IDBValidKey) {
+        const request = originalPut.call(this, value, key);
+        if (value && typeof value === 'object' && (value as { id?: unknown }).id === recordId) {
+          headerPutObserved = true;
+        }
+        return request;
+      },
+    );
+    const guard = { isCurrent: () => !headerPutObserved };
+    await expect(f.queue.settleCoveredHistoricalLocalMutationJournalEntries(owner, guard))
+      .resolves.toEqual({ status: 'conflict', reason: 'auth-incarnation-retired' });
+    expect(headerPutObserved).toBe(true);
+    expect(await f.queue.restoreQueue(owner)).toEqual(f.intent.actions);
+    const retained = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries
+      .find(entry => entry.intentIdentity === before.intentIdentity);
+    expect(retained?.phase).toBe('prepared');
+    expect(retained?.blockedReason).toBeNull();
+    expect(retained?.intent).toEqual(before.intent);
+  });
+  it('startup Auth A-B-A during proof recovery holds the original pending intent and never activates it', async () => {
     const f = fixture();
     await commitLocalMutation({ projects: [f.project], intent: f.intent, guard: f.guard,
       runtime: { ...f.runtime, activate: async () => { throw new Error('crash'); } } });

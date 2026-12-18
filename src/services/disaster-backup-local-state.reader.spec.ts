@@ -3,6 +3,11 @@ import { IDBFactory } from 'fake-indexeddb';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
+import {
+  collectLocalMutationRecoveryValidationErrors,
+  type DataSafetyLocalMutationRecovery,
+} from './local-mutation-data-safety-bridge';
+import { seedPreparedLocalMutationJournal } from './local-mutation-recovery-full-backup.spec-helpers';
 import { normalizeParkedTaskCacheRestoreSnapshot } from './data-safety-indexeddb-local-state';
 import { DisasterBackupLocalStateReader, stableStringify } from './disaster-backup-local-state.reader';
 import { DisasterBackupService } from './disaster-backup.service';
@@ -254,6 +259,29 @@ describe('DisasterBackupLocalStateReader', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('exports raw owner local mutation journal evidence with explicit undefined paths', async () => {
+    const seeded = await seedPreparedLocalMutationJournal('user-1', { withUndefined: true });
+
+    const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+    const recovery = localState.localMutationRecovery as DataSafetyLocalMutationRecovery;
+    const evidence = recovery.evidence[0];
+
+    expect(recovery.ownerUserId).toBe('user-1');
+    expect(recovery.evidence).toHaveLength(1);
+    expect(evidence.journal).toEqual({
+      ...JSON.parse(JSON.stringify(seeded.journal)),
+      journalEntryCount: 1,
+      journalEntryRows: 1,
+    });
+    expect(evidence.sourceJournal?.entryRows).toHaveLength(1);
+    expect(evidence.undefinedPaths?.some(path => path.at(-1) === 'optionalEvidence')).toBe(true);
+    expect(localState.actionQueue).toEqual([]);
+
+    const roundTripped = JSON.parse(JSON.stringify(localState.localMutationRecovery)) as unknown;
+    expect(roundTripped).toEqual(localState.localMutationRecovery);
+    expect(await collectLocalMutationRecoveryValidationErrors(roundTripped, 'user-1')).toEqual([]);
   });
 
   it('exports only the captured owner offline command store including conflict evidence', async () => {

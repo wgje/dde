@@ -1378,6 +1378,13 @@ export class QueueBackupService {
                   : { ...inlineJournal, entries: inlineEntries };
                 store.put({ ...existing, localMutationJournal: nextInline, savedAt: blockedAt } satisfies QueueBackupRecord);
               }
+              // The header write is the final durable mutation. Abort before the
+              // transaction can commit if the owner incarnation changed after row writes.
+              if (authGuard !== undefined && !authGuard.isCurrent()) {
+                pendingResult = { status: 'conflict', reason: 'auth-incarnation-retired' };
+                tx.abort();
+                return;
+              }
               pendingResult = { status: 'settled', entries: updatedEntries };
             } catch {
               pendingResult = { status: 'conflict', reason: 'malformed-journal' };

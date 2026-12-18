@@ -1,6 +1,7 @@
 import { mergeQueueBackupLocalMutationJournalRows, queueBackupLocalMutationEntryRow, queueBackupLocalMutationEntryRowPrefix } from './queue-backup-local-mutation-entry-store';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { projectArchiveJsonValue, projectArchiveUndefinedPaths, restoreProjectArchiveUndefined } from './project-conflict-archive-json.helpers';
+import { localMutationPersistedTypes, restoreLocalMutationPersistedTypes, type LocalMutationPersistedType } from './local-mutation-recovery-json.helpers';
 import { SnapshotDurableAuthority, type SnapshotOwnerExport } from './offline-snapshot-durable-authority';
 import { isQueueBackupLocalMutationJournal, validateQueueBackupLocalMutationJournalEntry } from './queue-backup-local-mutation-journal';
 import { QUEUE_BACKUP_DB_NAME, QUEUE_BACKUP_DB_VERSION, QUEUE_BACKUP_STORE_NAME } from './queue-backup.service';
@@ -10,6 +11,7 @@ export interface LocalMutationRecoveryEvidence {
   binding: string;
   /** Own undefined properties omitted by JSON; preserve exact original identity on download. */
   undefinedPaths?: string[][];
+  persistedTypes?: LocalMutationPersistedType[];
   journal: unknown;
   snapshotAuthority: SnapshotOwnerExport | null;
   /** Exact hot header and per-entry rows, retained even when malformed or divergent. */
@@ -87,7 +89,8 @@ function evidencePayload(value: { journal: unknown; snapshotAuthority: unknown; 
     ...(value.sourceJournal !== undefined ? { sourceJournal: value.sourceJournal } : {}) };
 }
 function decodeEvidencePayload(value: LocalMutationRecoveryEvidence) {
-  return restoreProjectArchiveUndefined(evidencePayload(value), value.undefinedPaths);
+  return restoreLocalMutationPersistedTypes(
+    restoreProjectArchiveUndefined(evidencePayload(value), value.undefinedPaths), value.persistedTypes);
 }
 function assertOwner(owner: string): void {
   if (typeof owner !== 'string' || !owner.trim() || owner.length > 256) throw new Error('Invalid local mutation recovery owner');
@@ -107,12 +110,16 @@ function open(): Promise<IDBDatabase> {
 async function collectImportedEvidence(imported: unknown[], owner: string,
   evidence: Map<string, LocalMutationRecoveryEvidence>, unreadableImports: unknown[]): Promise<void> {
   for (const row of imported) {
+    try {
     if (isRecord(row) && row['ownerUserId'] === owner && row['kind'] === 'local-mutation-inspect' && isRecord(row['evidence'])) {
       const value = row['evidence'] as unknown as LocalMutationRecoveryEvidence;
       if (typeof value.binding === 'string' && row['id'] === `${prefix(owner)}${value.binding}`
         && await digest(decodeEvidencePayload(value)) === value.binding) {
         evidence.set(value.binding, value); continue;
       }
+    }
+    } catch {
+      // Preserve malformed imported evidence in the export envelope for diagnosis.
     }
     unreadableImports.push(row);
   }
@@ -147,9 +154,10 @@ export async function exportLocalMutationRecoveryEvidence(owner: string): Promis
 
       const binding = await digest(value);
       const undefinedPaths = projectArchiveUndefinedPaths(value);
-      evidence.set(binding, undefinedPaths.length > 0
-        ? { binding, ...projectArchiveJsonValue(value), undefinedPaths }
-        : { binding, ...value });
+      const persistedTypes = localMutationPersistedTypes(value);
+      evidence.set(binding, { binding, ...projectArchiveJsonValue(value),
+        ...(undefinedPaths.length ? { undefinedPaths } : {}),
+        ...(persistedTypes.length ? { persistedTypes } : {}) });
     } finally { authority.close(); }
   }
   await collectImportedEvidence(imported, owner, evidence, unreadableImports);
