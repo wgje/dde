@@ -33,6 +33,11 @@ import {
 import { seedStore } from './disaster-backup.service.spec-helpers';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
+import { LocalBackupUiRestoreWriterQuiescenceService } from './local-backup-ui-restore-writer-quiescence.service';
+import {
+  LocalBackupUiRestoreWriterPausedError,
+  trackLocalBackupUiRestoreWriterPromise,
+} from './local-backup-ui-restore-writer-quiescence-tracker';
 
 const TEST_DBS = [
   'nanoflow-offline-snapshots',
@@ -213,6 +218,26 @@ async function seedProjectCursorRows(rows: TestProjectCursorRecord[]): Promise<v
       const tx = db.transaction('sync_cursors', 'readwrite');
       rows.forEach(row => tx.objectStore('sync_cursors').put(row));
       await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+  );
+}
+
+async function seedOfflineSnapshot(ownerUserId: string, data: string): Promise<void> {
+  await seedStore(
+    'nanoflow-offline-snapshots',
+    1,
+    (db) => {
+      if (!db.objectStoreNames.contains('snapshots')) {
+        db.createObjectStore('snapshots', { keyPath: 'id' });
+      }
+    },
+    async (db) => {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('snapshots', 'readwrite');
+        tx.objectStore('snapshots').put({ id: `offline-snapshot:${ownerUserId}`, data });
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
@@ -2139,11 +2164,90 @@ describe('DisasterBackupLocalStateReader', () => {
       .rejects.toThrow(/attachment upload outbox/i);
   });
 
+  it('reads required reload checkpoint evidence under a real quiescence fence without calling side-effect exporters', async () => {
+    const ownerUserId = 'user-1';
+    const rawSnapshot = JSON.stringify({ ownerUserId, projects: [] });
+    await seedOfflineSnapshot(ownerUserId, rawSnapshot);
+    await seedProjectCursorRows([createProjectCursorRecord()]);
+    localStorage.setItem('nanoflow.retry-queue', '[]');
+
+    const quiescence = new LocalBackupUiRestoreWriterQuiescenceService({ pollIntervalMs: 1 });
+    const handle = await quiescence.prepare(ownerUserId);
+    try {
+      const snapshotPendingUploadsForExport = vi.fn(() => trackLocalBackupUiRestoreWriterPromise(
+        ownerUserId, 'attachment-outbox', async () => ({ records: [], legacyEvidence: [] }),
+      ));
+      const listPendingUploads = vi.fn(() => trackLocalBackupUiRestoreWriterPromise(
+        ownerUserId, 'attachment-outbox', async () => [],
+      ));
+      const getAllConflicts = vi.fn(async () => {
+        throw new LocalBackupUiRestoreWriterPausedError(ownerUserId);
+      });
+      const loadPendingLinks = vi.fn(async () => {
+        throw new LocalBackupUiRestoreWriterPausedError(ownerUserId);
+      });
+      const snapshotPendingCleanups = vi.fn(async () => {
+        throw new LocalBackupUiRestoreWriterPausedError(ownerUserId);
+      });
+      const exportSnapshot = vi.fn(async () => {
+        throw new LocalBackupUiRestoreWriterPausedError(ownerUserId);
+      });
+
+      const checkpoint = await createReader({
+        conflictStorage: { getAllConflicts } as never,
+        externalSourceCache: { loadPendingLinks } as never,
+        attachmentUploadOutbox: {
+          snapshotPendingUploadsForExport,
+          listPendingUploads,
+        } as never,
+        attachmentCleanupOutbox: { snapshotPendingCleanups } as never,
+        attachmentRestoreHoldRegistry: { exportSnapshot } as never,
+      }).readReloadCheckpointState(ownerUserId, new Set(['project-1']));
+
+      expect(checkpoint.localState.offlineSnapshot?.indexedDb).toBe(rawSnapshot);
+      expect(checkpoint.localState.retryQueue).toEqual([]);
+      expect(checkpoint.localState).not.toHaveProperty('attachmentUploadOutbox');
+      expect(checkpoint.projectCursorRead?.rows).toEqual([{
+        projectId: 'project-1',
+        userId: ownerUserId,
+        cursor: createProjectCursorRecord().cursor,
+      }]);
+      expect(snapshotPendingUploadsForExport).not.toHaveBeenCalled();
+      expect(listPendingUploads).not.toHaveBeenCalled();
+      expect(getAllConflicts).not.toHaveBeenCalled();
+      expect(loadPendingLinks).not.toHaveBeenCalled();
+      expect(snapshotPendingCleanups).not.toHaveBeenCalled();
+      expect(exportSnapshot).not.toHaveBeenCalled();
+    } finally {
+      await handle.abortBeforeMutation();
+    }
+  });
+
+  it('keeps full local-state export on the strict attachment path and propagates a paused writer', async () => {
+    const ownerUserId = 'user-1';
+    const quiescence = new LocalBackupUiRestoreWriterQuiescenceService({ pollIntervalMs: 1 });
+    const handle = await quiescence.prepare(ownerUserId);
+    try {
+      const snapshotPendingUploadsForExport = vi.fn(() => trackLocalBackupUiRestoreWriterPromise(
+        ownerUserId, 'attachment-outbox', async () => ({ records: [], legacyEvidence: [] }),
+      ));
+      const reader = createReader({
+        attachmentUploadOutbox: { snapshotPendingUploadsForExport } as never,
+      });
+
+      await expect(reader.readLocalState(ownerUserId, new Set(['project-1'])))
+        .rejects.toBeInstanceOf(LocalBackupUiRestoreWriterPausedError);
+      expect(snapshotPendingUploadsForExport).toHaveBeenCalledWith(ownerUserId);
+    } finally {
+      await handle.abortBeforeMutation();
+    }
+  });
+
   it('keeps the reload checkpoint path compatible when the attachment outbox is unavailable', async () => {
     const checkpoint = await createReader({ attachmentUploadOutbox: null })
       .readReloadCheckpointState('user-1', new Set(['project-1']));
 
-    expect(checkpoint.localState.attachmentUploadOutbox).toEqual([]);
+    expect(checkpoint.localState).not.toHaveProperty('attachmentUploadOutbox');
   });
 
   it('uses the strict export snapshot rather than the tolerant list path', async () => {

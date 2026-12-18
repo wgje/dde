@@ -1638,6 +1638,34 @@ describe('DisasterBackupService', () => {
     });
   });
 
+  it('reads the reload checkpoint without attachment export while writers are paused', async () => {
+    const project = { ...createProject(), connections: [] };
+    await seedStore('nanoflow-store-cache', 3, db => {
+      if (!db.objectStoreNames.contains('sync_cursors')) db.createObjectStore('sync_cursors', { keyPath: 'key' });
+    }, async () => undefined);
+    localStorage.setItem('nanoflow.offline-cache-v2.user-1', JSON.stringify({
+      ownerUserId: 'user-1', projects: [project],
+    }));
+    localStorage.setItem('nanoflow.retry-queue', '[]');
+    const snapshotPendingUploadsForExport = vi.fn(async () => {
+      throw new LocalBackupUiRestoreWriterPausedError('user-1');
+    });
+    const listPendingUploads = vi.fn(async () => {
+      throw new LocalBackupUiRestoreWriterPausedError('user-1');
+    });
+    const { service } = createLocalBackupServiceContext([], undefined, undefined, undefined, [], undefined, [{
+      provide: AttachmentUploadOutboxService,
+      useValue: { snapshotPendingUploadsForExport, listPendingUploads },
+    }]);
+
+    expect(await service.buildLocalReloadCheckpoint([project], 'user-1')).toEqual({
+      projects: canonicalProjects([project]), retryQueue: [],
+      cursors: { [project.id]: canonicalize(null) }, metadata: true,
+    });
+    expect(snapshotPendingUploadsForExport).not.toHaveBeenCalled();
+    expect(listPendingUploads).not.toHaveBeenCalled();
+  });
+
   it('rejects a durable snapshot owned by a different account', async () => {
     const project = createProject();
     localStorage.setItem('nanoflow.offline-cache-v2.user-1', JSON.stringify({
