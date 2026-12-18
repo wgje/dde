@@ -3,7 +3,10 @@ import type {
   BackupDataSafetyLastWriteExplain,
   BackupDataSafetyReplayEntry,
 } from '../../supabase/functions/_shared/backup-utils';
-import type { OfflineCommandStoreExport } from './sync/offline-command-store';
+import {
+  validateOfflineCommandStoreRestorePayload,
+  type OfflineCommandStoreExport,
+} from './sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import {
   compareProjectSyncCursor,
@@ -135,7 +138,11 @@ export async function restoreDataSafetyMetadataFromBackup(
       .filter(project => project.userId === ownerUserId)
       .map(project => project.id),
   );
-  const captureOfflineCommandStore = backup.localState?.dataSafety?.offlineCommandStore !== undefined;
+  const incomingOfflineCommandStore = backup.localState?.dataSafety?.offlineCommandStore;
+  const captureOfflineCommandStore = incomingOfflineCommandStore !== undefined;
+  if (captureOfflineCommandStore) {
+    readOfflineCommandStoreExport(incomingOfflineCommandStore, ownerUserId);
+  }
   const current = captureOfflineCommandStore
     ? await adapter.readCurrent(ownerUserId, visibleProjectIds, undefined, { captureOfflineCommandStore: true })
     : await adapter.readCurrent(ownerUserId, visibleProjectIds);
@@ -196,30 +203,22 @@ function readOfflineCommandStoreExport(
   value: unknown,
   ownerUserId: string,
 ): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new DataSafetyMetadataValidationError('localState.dataSafety.offlineCommandStore is invalid');
+  try {
+    return validateOfflineCommandStoreRestorePayload<OfflineSyncCommandEnvelope, unknown>(
+      value,
+      ownerUserId,
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'validation failed';
+    if (/owner mismatch/i.test(detail)) {
+      throw new DataSafetyMetadataValidationError(
+        'localState.dataSafety.offlineCommandStore owner mismatch',
+      );
+    }
+    throw new DataSafetyMetadataValidationError(
+      `localState.dataSafety.offlineCommandStore is invalid: ${detail}`,
+    );
   }
-  const record = value as Record<string, unknown>;
-  if (record['schemaVersion'] !== 1 || record['ownerUserId'] !== ownerUserId
-    || !Array.isArray(record['projections']) || !Array.isArray(record['commands'])
-    || !Array.isArray(record['audits']) || !Array.isArray(record['quarantine'])
-    || (record['conflictEvidence'] !== undefined && !Array.isArray(record['conflictEvidence']))) {
-    throw new DataSafetyMetadataValidationError('localState.dataSafety.offlineCommandStore is invalid');
-  }
-  const businessRecords = [
-    ...record['projections'], ...record['commands'], ...record['audits'],
-    ...(Array.isArray(record['conflictEvidence']) ? record['conflictEvidence'] : []),
-  ];
-  if (businessRecords.some(item => !item || typeof item !== 'object' || Array.isArray(item)
-    || (item as Record<string, unknown>)['ownerUserId'] !== ownerUserId)) {
-    throw new DataSafetyMetadataValidationError('localState.dataSafety.offlineCommandStore owner mismatch');
-  }
-  if (record['quarantine'].some((item: unknown) => !item || typeof item !== 'object' || Array.isArray(item)
-    || ((item as Record<string, unknown>)['ownerUserId'] !== null
-      && (item as Record<string, unknown>)['ownerUserId'] !== ownerUserId))) {
-    throw new DataSafetyMetadataValidationError('localState.dataSafety.offlineCommandStore quarantine owner mismatch');
-  }
-  return value as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
 }
 function readProjectCursorSnapshots(
   value: unknown,

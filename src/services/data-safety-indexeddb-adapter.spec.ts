@@ -455,6 +455,128 @@ describe('data-safety IndexedDB adapter', () => {
     await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
   });
 
+  it('rejects malformed nested command-store records before any marker or business write', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const commandStore = createOfflineCommandStore();
+    await commandStore.quarantine({
+      ownerUserId: 'user-1',
+      reason: 'preflight-sentinel',
+      raw: { sentinel: true },
+      quarantinedAt: '2026-06-16T00:00:00.000Z',
+      key: 'user-1:quarantine:preflight-sentinel',
+    });
+    let pkg = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    });
+    const meta = pkg.localData.meta as Record<string, unknown>;
+    const embedded = meta.offlineCommandStore as {
+      projections: Array<Record<string, unknown>>;
+    };
+    embedded.projections.push({
+      key: 'user-1:projection:task:malformed',
+      ownerUserId: 'user-1',
+      entityType: 'task',
+      entityId: 'malformed',
+      value: { fields: {}, fieldVersions: {} },
+      version: 1,
+      updatedAt: 'not-a-timestamp',
+      schemaVersion: 1,
+    });
+    pkg = buildDataSafetyExportPackage({
+      exportedAt: pkg.exportedAt,
+      ownerUserId: pkg.ownerUserId,
+      app: pkg.app,
+      localData: pkg.localData,
+      localState: pkg.localState,
+      syncSnapshot: pkg.syncSnapshot,
+      replayLog: pkg.replayLog,
+      lastWriteExplain: pkg.lastWriteExplain,
+    });
+    const commandBefore = await commandStore.exportOwner('user-1');
+    const writes = [
+      vi.spyOn(IDBObjectStore.prototype, 'put'),
+      vi.spyOn(IDBObjectStore.prototype, 'delete'),
+      vi.spyOn(IDBObjectStore.prototype, 'add'),
+      vi.spyOn(IDBObjectStore.prototype, 'clear'),
+    ];
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/offline command store|offlineCommandStore/i);
+    expect(writes.every(spy => spy.mock.calls.length === 0)).toBe(true);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(
+      `${DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX}.user-1`,
+    )).toBeNull();
+    await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
+    await expect(commandStore.exportOwner('user-1')).resolves.toEqual(commandBefore);
+  });
+  it('rejects stored command-store key conflicts before any marker or business write', async () => {
+    const commandStore = createOfflineCommandStore();
+    await commandStore.restoreOwner({
+      schemaVersion: 1,
+      ownerUserId: 'user-2',
+      projections: [],
+      commands: [],
+      audits: [],
+      quarantine: [{
+        key: 'shared-quarantine-key',
+        ownerUserId: 'user-2',
+        reason: 'foreign-sentinel',
+        raw: { owner: 'user-2' },
+        quarantinedAt: '2026-06-16T00:00:00.000Z',
+        schemaVersion: 1,
+      }],
+      conflictEvidence: [],
+    });
+    let pkg = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    });
+    const meta = pkg.localData.meta as Record<string, unknown>;
+    const embedded = meta.offlineCommandStore as {
+      quarantine: Array<Record<string, unknown>>;
+    };
+    embedded.quarantine = [{
+      key: 'shared-quarantine-key',
+      ownerUserId: null,
+      reason: 'incoming',
+      raw: { owner: null },
+      quarantinedAt: '2026-06-16T00:00:20.000Z',
+      schemaVersion: 1,
+    }];
+    pkg = buildDataSafetyExportPackage({
+      exportedAt: pkg.exportedAt,
+      ownerUserId: pkg.ownerUserId,
+      app: pkg.app,
+      localData: pkg.localData,
+      localState: pkg.localState,
+      syncSnapshot: pkg.syncSnapshot,
+      replayLog: pkg.replayLog,
+      lastWriteExplain: pkg.lastWriteExplain,
+    });
+    const foreignBefore = await commandStore.exportOwner('user-2');
+    const writes = [
+      vi.spyOn(IDBObjectStore.prototype, 'put'),
+      vi.spyOn(IDBObjectStore.prototype, 'delete'),
+      vi.spyOn(IDBObjectStore.prototype, 'add'),
+      vi.spyOn(IDBObjectStore.prototype, 'clear'),
+    ];
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/restore key conflict/i);
+    expect(writes.every(spy => spy.mock.calls.length === 0)).toBe(true);
+    expect(setItem).not.toHaveBeenCalled();
+    await expect(commandStore.exportOwner('user-2')).resolves.toEqual(foreignBefore);
+  });
   it('restores a valid package into IndexedDB without ID remapping', async () => {
     await putStoreValue(db, DB_CONFIG.stores.projects, { ...project, name: 'stale local project' });
     const retryQueueItem = {

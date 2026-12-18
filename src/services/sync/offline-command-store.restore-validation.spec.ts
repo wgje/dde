@@ -3,6 +3,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import {
   IndexedDbOfflineCommandStore,
   LocalStorageOfflineCommandStore,
+  validateOfflineCommandStoreRestorePayload,
   type OfflineCommandStore,
   type OfflineCommandStoreExport,
 } from './offline-command-store';
@@ -173,6 +174,49 @@ describe.each(STORE_KINDS)('%s restore validation', kind => {
     expect(await snapshot(store)).toEqual(restored);
   });
 
+
+  it('validates owner and nested records through the shared pure entrypoint', () => {
+    const payload = validPayload();
+    expect(validateOfflineCommandStoreRestorePayload<TestCommand, TestProjection>(payload, OWNER))
+      .toEqual(payload);
+    expect(() => validateOfflineCommandStoreRestorePayload(payload, FOREIGN_OWNER))
+      .toThrow(/owner mismatch/i);
+    const malformed = validPayload();
+    delete (malformed.quarantine[0] as { raw?: unknown }).raw;
+    expect(() => validateOfflineCommandStoreRestorePayload(malformed, OWNER))
+      .toThrow(/restore record schema/i);
+  });
+
+  it('preflights schema and stored conflicts without changing the owner slice', async () => {
+    const store = createStore(kind);
+    const foreignWithSharedKey = foreignPayload();
+    foreignWithSharedKey.quarantine = [{
+      key: 'shared-quarantine-key',
+      ownerUserId: FOREIGN_OWNER,
+      reason: 'foreign-sentinel',
+      raw: { owner: FOREIGN_OWNER },
+      quarantinedAt: TIMESTAMP,
+      schemaVersion: 1,
+    }];
+    await store.restoreOwner(foreignWithSharedKey);
+    const ownerBefore = await snapshot(store, OWNER);
+    const foreignBefore = await snapshot(store, FOREIGN_OWNER);
+    const incoming = validPayload();
+    incoming.quarantine = [{
+      key: 'shared-quarantine-key',
+      ownerUserId: null,
+      reason: 'ownerless-incoming',
+      raw: { owner: null },
+      quarantinedAt: TIMESTAMP,
+      schemaVersion: 1,
+    }];
+
+    await expect(store.preflightRestoreOwner(incoming, OWNER)).rejects.toThrow(/restore key conflict/i);
+    await expect(store.preflightRestoreOwner({ ...validPayload(), commands: null }, OWNER))
+      .rejects.toThrow(/restore payload/i);
+    expect(await snapshot(store, OWNER)).toEqual(ownerBefore);
+    expect(await snapshot(store, FOREIGN_OWNER)).toEqual(foreignBefore);
+  });
   it('rejects a conflicting cross-owner quarantine key without overwriting the other owner', async () => {
     const store = createStore(kind);
     const foreign = foreignPayload();

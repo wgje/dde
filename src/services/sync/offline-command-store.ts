@@ -212,6 +212,11 @@ export interface OfflineCommandStore {
   listConflictEvidence(ownerUserId: string): Promise<Array<OfflineConflictEvidenceRecord>>;
   exportOwner<TCommand, TProjection>(ownerUserId: string): Promise<OfflineCommandStoreExport<TCommand, TProjection>>;
   restoreOwner<TCommand, TProjection>(payload: OfflineCommandStoreExport<TCommand, TProjection>): Promise<void>;
+  /** Read-only schema, owner, key and stored-collision preflight; never mutates stored records. */
+  preflightRestoreOwner(
+    payload: unknown,
+    expectedOwnerUserId?: string,
+  ): Promise<void>;
 }
 
 export type OfflineCommandStoreLocalStorageState =
@@ -859,7 +864,7 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
   async restoreOwner<TCommand, TProjection>(
     payload: OfflineCommandStoreExport<TCommand, TProjection>,
   ): Promise<void> {
-    const validated = validateRestorePayload(payload);
+    const validated = validateRestorePayloadForOwner<TCommand, TProjection>(payload);
     const db = await this.open();
     const storeNames = Object.values(OFFLINE_COMMAND_STORE_NAMES);
     const transaction = db.transaction(storeNames, 'readwrite');
@@ -888,6 +893,27 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
     validated.quarantine.forEach(item => stores[3].put(item));
     validated.conflictEvidence?.forEach(item => stores[4].put(item));
     await transactionToPromise(transaction);
+  }
+
+  async preflightRestoreOwner(
+    payload: unknown,
+    expectedOwnerUserId?: string,
+  ): Promise<void> {
+    const validated = validateRestorePayloadForOwner<unknown, unknown>(payload, expectedOwnerUserId);
+    const db = await this.open();
+    const transaction = db.transaction(Object.values(OFFLINE_COMMAND_STORE_NAMES), 'readonly');
+    const [projections, commands, audits, quarantine, conflictEvidence] = await Promise.all([
+      readAll<OfflineProjectionRecord<unknown>>(transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.projections)),
+      readAll<OfflineCommandRecord<unknown>>(transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands)),
+      readAll<OfflineAuditRecord>(transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.audits)),
+      readAll<OfflineQuarantineRecord>(transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.quarantine)),
+      readAll<OfflineConflictEvidenceRecord>(transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.conflictEvidence)),
+    ]);
+    await transactionToPromise(transaction);
+    assertNoStoredRestoreKeyConflicts(
+      { projections, commands, audits, quarantine, conflictEvidence },
+      validated,
+    );
   }
 
   private open(): Promise<IDBDatabase> {
@@ -1135,7 +1161,7 @@ export class LocalStorageOfflineCommandStore implements OfflineCommandStore {
     payload: OfflineCommandStoreExport<TCommand, TProjection>,
   ): Promise<void> {
     return this.withEnvelopeWriteLock(() => {
-      const validated = validateRestorePayload(payload);
+      const validated = validateRestorePayloadForOwner<TCommand, TProjection>(payload);
       const envelope = this.readEnvelope();
       assertNoStoredRestoreKeyConflicts(
         {
@@ -1171,6 +1197,24 @@ export class LocalStorageOfflineCommandStore implements OfflineCommandStore {
       });
       this.writeEnvelope(envelope);
     });
+  }
+
+  async preflightRestoreOwner(
+    payload: unknown,
+    expectedOwnerUserId?: string,
+  ): Promise<void> {
+    const validated = validateRestorePayloadForOwner<unknown, unknown>(payload, expectedOwnerUserId);
+    const envelope = this.readEnvelope();
+    assertNoStoredRestoreKeyConflicts(
+      {
+        projections: envelope.projections,
+        commands: envelope.commands,
+        audits: envelope.audits,
+        quarantine: envelope.quarantine,
+        conflictEvidence: envelope.conflictEvidence,
+      },
+      validated,
+    );
   }
 
   private withEnvelopeWriteLock<T>(write: () => T | Promise<T>): Promise<T> {
@@ -1557,9 +1601,9 @@ function assertRestoreKeyConsistency(
 }
 
 function validateRestorePayload<TCommand, TProjection>(
-  payload: OfflineCommandStoreExport<TCommand, TProjection>,
+  payload: unknown,
 ): ValidatedRestorePayload<TCommand, TProjection> {
-  const sections = readRestorePayloadSections(payload);
+  const sections = readRestorePayloadSections(payload as OfflineCommandStoreExport<TCommand, TProjection>);
   const collections = validateRestoreCollections<TCommand, TProjection>(sections);
   assertRestoreOwnerConsistency(sections.ownerUserId, collections);
   assertRestoreKeyConsistency(collections);
@@ -1572,6 +1616,32 @@ function validateRestorePayload<TCommand, TProjection>(
     ...(collections.conflictEvidence === undefined
       ? {}
       : { conflictEvidence: uniqueRestoreRecords(collections.conflictEvidence, 'conflictEvidence') }),
+  };
+}
+
+function validateRestorePayloadForOwner<TCommand, TProjection>(
+  payload: unknown,
+  expectedOwnerUserId?: string,
+): ValidatedRestorePayload<TCommand, TProjection> {
+  const validated = validateRestorePayload<TCommand, TProjection>(payload);
+  if (expectedOwnerUserId !== undefined && validated.ownerUserId !== expectedOwnerUserId) {
+    throw new Error('Offline command store restore owner mismatch');
+  }
+  return validated;
+}
+
+/** Shared validation entrypoint for callers that must reject malformed backups before any write. */
+export function validateOfflineCommandStoreRestorePayload<
+  TCommand = unknown,
+  TProjection = unknown,
+>(
+  payload: unknown,
+  expectedOwnerUserId?: string,
+): OfflineCommandStoreExport<TCommand, TProjection> {
+  const validated = validateRestorePayloadForOwner<TCommand, TProjection>(payload, expectedOwnerUserId);
+  return {
+    schemaVersion: OFFLINE_COMMAND_STORE_SCHEMA_VERSION,
+    ...validated,
   };
 }
 

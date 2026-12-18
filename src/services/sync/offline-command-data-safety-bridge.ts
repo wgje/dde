@@ -17,6 +17,7 @@ import {
   OfflineConflictEvidenceRecord,
   OfflineProjectionRecord,
   OfflineAuditRecord,
+  validateOfflineCommandStoreRestorePayload,
 } from './offline-command-store';
 import type {
   OfflineSyncCommandEnvelope,
@@ -76,17 +77,29 @@ export function hasEmbeddedOfflineCommandStoreExport(pkg: DataSafetyExportPackag
   return meta !== null && Object.prototype.hasOwnProperty.call(meta, OFFLINE_COMMAND_STORE_META_KEY);
 }
 
+function embeddedOfflineCommandStoreRestoreError(): Error {
+  return new Error('Embedded offline command store export is malformed or owner-mismatched');
+}
+
+/** Validates an embedded store and its current-store key/owner preconditions without writes. */
+export async function preflightOfflineCommandStoreRestoreFromPackage(
+  pkg: DataSafetyExportPackage,
+  store: OfflineCommandStore = createOfflineCommandStore(),
+): Promise<boolean> {
+  if (!hasEmbeddedOfflineCommandStoreExport(pkg)) return false;
+  const payload = extractOfflineCommandStoreExportForRestore(pkg);
+  if (!payload) throw embeddedOfflineCommandStoreRestoreError();
+  await store.preflightRestoreOwner(payload, pkg.ownerUserId);
+  return true;
+}
+
 export async function restoreOfflineCommandStoreFromPackage(
   pkg: DataSafetyExportPackage,
   store: OfflineCommandStore = createOfflineCommandStore(),
 ): Promise<boolean> {
+  if (!await preflightOfflineCommandStoreRestoreFromPackage(pkg, store)) return false;
   const payload = extractOfflineCommandStoreExportForRestore(pkg);
-  if (!payload) {
-    if (hasEmbeddedOfflineCommandStoreExport(pkg)) {
-      throw new Error('Embedded offline command store export is malformed or owner-mismatched');
-    }
-    return false;
-  }
+  if (!payload) throw embeddedOfflineCommandStoreRestoreError();
   await store.restoreOwner(payload);
   return true;
 }
@@ -98,21 +111,17 @@ export function extractOfflineCommandStoreExportForRestore(
   if (!isRecord(localData)) return null;
   const meta = isRecord(localData.meta) ? localData.meta : null;
   const value = meta?.[OFFLINE_COMMAND_STORE_META_KEY];
-  if (!isRecord(value) || value.schemaVersion !== 1) return null;
-  if (value.ownerUserId !== pkg.ownerUserId) return null;
-  if (!Array.isArray(value.projections)
-    || !Array.isArray(value.commands)
-    || !Array.isArray(value.audits)
-    || !Array.isArray(value.quarantine)
-    || (value.conflictEvidence !== undefined && !Array.isArray(value.conflictEvidence))) {
-    return null;
+  if (!isRecord(value)) return null;
+  let validated: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | null = null;
+  try {
+    validated = validateOfflineCommandStoreRestorePayload<OfflineSyncCommandEnvelope, unknown>(
+      value,
+      pkg.ownerUserId,
+    );
+  } catch {
+    validated = null;
   }
-  return {
-    ...(value as unknown as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>),
-    ...(Array.isArray(value.conflictEvidence)
-      ? { conflictEvidence: value.conflictEvidence as OfflineConflictEvidenceRecord[] }
-      : {}),
-  };
+  return validated;
 }
 
 function assertStoreOwner<TProjection>(
