@@ -1,0 +1,239 @@
+/**
+ * Pure, fail-closed coverage checks for a committed historical local-mutation
+ * journal entry. A newer snapshot ordinal is never sufficient by itself: the
+ * original durable action must still exist, or a strictly later active action or
+ * independently verified committed-and-activated successor must carry every field
+ * the historical write intent was allowed to change.
+ */
+import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import type { QueueBackupLocalMutationJournalEntry } from './queue-backup-local-mutation-journal';
+import type { TaskWriteIntent } from './sync-rpc-client.service';
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+
+export type HistoricalLocalMutationCoverage =
+  | 'exact-durable-actions'
+  | 'later-durable-successor';
+
+export interface HistoricalLocalMutationDurableSuccessor {
+  readonly ordinal: number;
+  readonly entry: QueueBackupLocalMutationJournalEntry;
+}
+
+export interface HistoricalLocalMutationCoverageContext {
+  readonly historicalOrdinal: number;
+  readonly durableActions: readonly QueuedAction[];
+  readonly deadLetterItems?: readonly DeadLetterItem[];
+  readonly activatedSuccessors?: readonly HistoricalLocalMutationDurableSuccessor[];
+}
+
+export interface HistoricalLocalMutationCoverageResult {
+  readonly covered: boolean;
+  readonly reason: HistoricalLocalMutationCoverage | 'malformed-intent' | 'identity-conflict'
+    | 'no-durable-evidence' | 'successor-does-not-cover';
+  readonly matchedActionIds: readonly string[];
+  readonly successorActionIds: readonly string[];
+  readonly successorIntentIdentities: readonly string[];
+}
+
+type UnknownRecord = Record<string, unknown>;
+type TaskWriteFields = readonly string[] | null;
+
+const TASK_WRITE_FIELDS: Readonly<Record<TaskWriteIntent, TaskWriteFields>> = Object.freeze({
+  task_full_upsert: null,
+  task_text_update: ['title', 'content', 'updatedAt'],
+  task_structure_update: ['stage', 'parentId', 'order', 'rank', 'x', 'y', 'updatedAt'],
+  task_attachment_update: ['attachments', 'updatedAt'],
+  task_soft_delete: ['deletedAt', 'updatedAt'],
+});
+
+function isRecord(value: unknown): value is UnknownRecord {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function canonical(value: unknown): string {
+  return canonicalizePersistedValue(value);
+}
+
+function actionIdentity(action: QueuedAction): string {
+  return canonical({
+    id: action.id, operationId: action.operationId, type: action.type,
+    entityType: action.entityType, entityId: action.entityId,
+    payload: action.payload, timestamp: action.timestamp,
+  });
+}
+
+function actionConflict(left: QueuedAction, right: QueuedAction): boolean {
+  return (left.id === right.id || left.operationId === right.operationId)
+    && actionIdentity(left) !== actionIdentity(right);
+}
+
+function taskWriteIntent(action: QueuedAction): TaskWriteIntent | null {
+  if (action.entityType !== 'task') return null;
+  if (action.type === 'create') return 'task_full_upsert';
+  const payload = isRecord(action.payload) ? action.payload : null;
+  const value = payload?.['writeIntent'];
+  return typeof value === 'string' && Object.prototype.hasOwnProperty.call(TASK_WRITE_FIELDS, value)
+    ? value as TaskWriteIntent : null;
+}
+
+function fieldsWrittenByAction(action: QueuedAction): TaskWriteFields | 'unknown' {
+  if (action.entityType !== 'task') return null;
+  const intent = taskWriteIntent(action);
+  return intent ? TASK_WRITE_FIELDS[intent] : 'unknown';
+}
+
+function changedFields(before: unknown, after: unknown): string[] | null {
+  let fields: string[];
+  if (before === null || before === undefined) {
+    if (!isRecord(after)) return null;
+    fields = Object.keys(after);
+  } else if (after === null || after === undefined) {
+    if (!isRecord(before)) return null;
+    fields = Object.keys(before);
+  } else {
+    if (!isRecord(before) || !isRecord(after)) return null;
+    const keys = new Set([...Object.keys(before), ...Object.keys(after)]);
+    fields = [...keys].filter(key => canonical(before[key]) !== canonical(after[key]) || (key in before) !== (key in after));
+  }
+  return fields.length > 0 ? fields : null;
+}
+
+function effectiveChangedFields(action: QueuedAction, delta: { before: unknown; after: unknown }): string[] | null {
+  const fields = changedFields(delta.before, delta.after);
+  if (!fields) return null;
+  const written = fieldsWrittenByAction(action);
+  if (written === 'unknown') return null;
+  return written === null ? fields : fields.filter(field => written.includes(field));
+}
+
+function successorEntityState(action: QueuedAction): unknown {
+  if (action.type === 'delete') return null;
+  if (!isRecord(action.payload)) return undefined;
+  if (action.entityType === 'project') return action.payload.project;
+  if (action.entityType === 'task') return action.payload.task;
+  if (action.entityType === 'connection') return action.payload.connection;
+  return undefined;
+}
+
+function successorCovers(
+  historical: QueueBackupLocalMutationJournalEntry,
+  action: QueuedAction,
+  successor: QueuedAction,
+  fields: readonly string[],
+): boolean {
+  // First release is intentionally narrow: only same-owner, same-project full task
+  // upserts may supersede a historical task write. Partial intents (for example
+  // task_attachment_update) must never clear a content change.
+  if (action.entityType !== 'task' || successor.entityType !== 'task') return false;
+  if (successor.entityId !== action.entityId || taskWriteIntent(successor) !== 'task_full_upsert') return false;
+  if (!Number.isFinite(successor.timestamp) || !Number.isFinite(action.timestamp)
+    || successor.timestamp <= action.timestamp) return false;
+  if (actionConflict(action, successor)) return false;
+  const successorPayload = isRecord(successor.payload) ? successor.payload : null;
+  const oldPayload = isRecord(action.payload) ? action.payload : null;
+  if (successorPayload?.['sourceUserId'] !== historical.intent.ownerUserId) return false;
+  const projectId = successorPayload?.['projectId'];
+  if (typeof projectId !== 'string' || !historical.intent.projectIds.includes(projectId)) return false;
+  if (oldPayload?.['projectId'] !== undefined && oldPayload['projectId'] !== projectId) return false;
+  const state = successorEntityState(successor);
+  const oldEntity = historical.intent.touchedEntities.find(entity =>
+    entity.entityType === action.entityType && entity.entityId === action.entityId)?.after;
+  if (!isRecord(state) || !isRecord(oldEntity) || fields.length === 0) return false;
+  if (!fields.every(field => Object.prototype.hasOwnProperty.call(state, field))) return false;
+  // Exact business-field handoff: metadata timestamp may advance, but every field the
+  // historical task intent changed must still carry the historical after-value in the
+  // full-upsert successor. Do not infer coverage for a different later value.
+  const businessFields = fields.filter(field => field !== 'updatedAt');
+  if (businessFields.length === 0) return false;
+  const exactFields = businessFields.every(field => canonical(state[field]) === canonical(oldEntity[field]));
+  const oldTime = typeof oldEntity['updatedAt'] === 'string' ? Date.parse(oldEntity['updatedAt']) : Number.NaN;
+  const newTime = typeof state['updatedAt'] === 'string' ? Date.parse(state['updatedAt']) : Number.NaN;
+  if (Number.isFinite(oldTime) && Number.isFinite(newTime) && newTime < oldTime) return false;
+  return exactFields;
+}
+
+function validSuccessorActions(
+  historical: QueueBackupLocalMutationJournalEntry,
+  historicalOrdinal: number,
+  successors: readonly HistoricalLocalMutationDurableSuccessor[],
+): { action: QueuedAction; intentIdentity: string }[] {
+  return successors.flatMap(successor => {
+    if (successor.ordinal <= historicalOrdinal || successor.entry.phase !== 'activated'
+      || successor.entry.proof === null || successor.entry.intentIdentity === historical.intentIdentity
+      || successor.entry.intent.ownerUserId !== historical.intent.ownerUserId) return [];
+    return successor.entry.intent.actions.map(action => ({
+      action, intentIdentity: successor.entry.intentIdentity,
+    }));
+  });
+}
+
+export function classifyHistoricalLocalMutationCoverage(
+  entry: QueueBackupLocalMutationJournalEntry,
+  context: HistoricalLocalMutationCoverageContext,
+): HistoricalLocalMutationCoverageResult {
+  const deadLetterActions = (context.deadLetterItems ?? []).map(item => item.action)
+    .filter((action): action is QueuedAction => isRecord(action));
+  const snapshotSuccessors = validSuccessorActions(entry, context.historicalOrdinal, context.activatedSuccessors ?? []);
+  const durable = [...context.durableActions, ...deadLetterActions, ...snapshotSuccessors.map(item => item.action)];
+  if (!Array.isArray(entry.intent.actions) || entry.intent.actions.length === 0) {
+    return { covered: false, reason: 'malformed-intent', matchedActionIds: [], successorActionIds: [],
+      successorIntentIdentities: [] };
+  }
+  for (const expected of entry.intent.actions) {
+    if (durable.some(candidate => actionConflict(expected, candidate))) {
+      return { covered: false, reason: 'identity-conflict', matchedActionIds: [], successorActionIds: [],
+        successorIntentIdentities: [] };
+    }
+  }
+  const matchedActionIds: string[] = [];
+  const unresolved: QueuedAction[] = [];
+  for (const expected of entry.intent.actions) {
+    const exact = durable.find(candidate => actionIdentity(candidate) === actionIdentity(expected));
+    if (exact) matchedActionIds.push(exact.id);
+    else unresolved.push(expected);
+  }
+  if (unresolved.length === 0) {
+    return { covered: true, reason: 'exact-durable-actions', matchedActionIds, successorActionIds: [],
+      successorIntentIdentities: [] };
+  }
+  const successorActionIds = new Set<string>();
+  const successorIntentIdentities = new Set<string>();
+  for (const expected of unresolved) {
+    const delta = entry.intent.touchedEntities.find(entity =>
+      entity.entityType === expected.entityType && entity.entityId === expected.entityId);
+    const fields = delta ? effectiveChangedFields(expected, delta) : null;
+    if (!delta || !fields || fields.length === 0) {
+      return { covered: false, reason: 'successor-does-not-cover', matchedActionIds,
+        successorActionIds: [...successorActionIds], successorIntentIdentities: [...successorIntentIdentities] };
+    }
+    const activeSuccessor = context.durableActions.find(candidate => !matchedActionIds.includes(candidate.id)
+      && successorCovers(entry, expected, candidate, fields));
+    if (activeSuccessor) {
+      successorActionIds.add(activeSuccessor.id);
+      continue;
+    }
+    const journalSuccessor = snapshotSuccessors.find(item => !matchedActionIds.includes(item.action.id)
+      && successorCovers(entry, expected, item.action, fields));
+    if (journalSuccessor) {
+      successorActionIds.add(journalSuccessor.action.id);
+      successorIntentIdentities.add(journalSuccessor.intentIdentity);
+      continue;
+    }
+    return { covered: false, reason: context.durableActions.length === 0 && snapshotSuccessors.length === 0
+      ? 'no-durable-evidence' : 'successor-does-not-cover', matchedActionIds,
+      successorActionIds: [...successorActionIds], successorIntentIdentities: [...successorIntentIdentities] };
+  }
+  return { covered: true, reason: 'later-durable-successor', matchedActionIds,
+    successorActionIds: [...successorActionIds], successorIntentIdentities: [...successorIntentIdentities] };
+}
+export function formatHistoricalLocalMutationCoverageReason(
+  result: HistoricalLocalMutationCoverageResult,
+): string | null {
+  if (!result.covered) return null;
+  const ids = (values: readonly string[]) => [...values].sort().join(',');
+  if (result.reason === 'exact-durable-actions') {
+    return `historical-committed-intent-covered-by-exact-durable-actions:actions=${ids(result.matchedActionIds)}`;
+  }
+  return `historical-committed-intent-covered-by-later-durable-successor:actions=${ids(result.successorActionIds)}`
+    + `;intents=${ids(result.successorIntentIdentities)}`;
+}

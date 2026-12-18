@@ -99,4 +99,41 @@ describe('snapshot-backed local mutation proof (not cross-database atomicity)', 
   it.each([0, -1, Number.MAX_SAFE_INTEGER + 1, NaN])('rejects invalid ordinal %s', async ordinal => {
     await expect(authority.issueLocalMutationProof({ ...await committed(), ordinal })).rejects.toMatchObject({ code: 'invalid-request' });
   });
+  it('classifies exact-current and committed-historical lineage without mutating current', async () => {
+    const binding = await committed();
+    const query = { ownerUserId: owner, candidateId: binding.candidateId,
+      intentIdentity: binding.intentIdentity, payloadBinding: binding.payloadBinding };
+    await expect(authority.inspectLocalMutationCommitLineage(query)).resolves.toMatchObject({
+      status: 'exact-current', ownerUserId: owner, candidateId: binding.candidateId,
+      ordinal: binding.ordinal, currentCandidateId: binding.candidateId,
+      currentOrdinal: binding.ordinal, currentMarker: 'exact',
+    });
+
+    const savedAt = '2026-12-06T01:00:00.000Z';
+    const newer = { id: crypto.randomUUID(), ownerUserId: owner, savedAt,
+      payload: JSON.stringify({ ownerUserId: owner, savedAt, projects: [] }) };
+    const reserved = await authority.reserve(newer);
+    await authority.commit({ ownerUserId: owner, candidateId: newer.id });
+    const before = await authority.exportOwner(owner);
+
+    await expect(authority.inspectLocalMutationCommitLineage(query)).resolves.toMatchObject({
+      status: 'committed-historical', ownerUserId: owner, candidateId: binding.candidateId,
+      ordinal: binding.ordinal, currentCandidateId: newer.id,
+      currentOrdinal: reserved.ordinal, currentMarker: 'absent',
+    });
+    const after = await authority.exportOwner(owner);
+    expect(after.current).toEqual(before.current);
+    expect(after.snapshot).toEqual(before.snapshot);
+    expect(after.candidates).toEqual(before.candidates);
+    expect(after.receipts).toEqual(before.receipts);
+    expect(after.journal).toEqual(before.journal);
+  });
+  it('reports corrupt historical receipt lineage as unreadable instead of inferring superseded', async () => {
+    const binding = await committed();
+    await mutateRow(`__snapshot-authority:receipt:${owner}:${binding.ordinal}`, row => ({ ...row, ordinal: 2 }));
+    await expect(authority.inspectLocalMutationCommitLineage({ ownerUserId: owner, candidateId: binding.candidateId,
+      intentIdentity: binding.intentIdentity, payloadBinding: binding.payloadBinding })).resolves.toMatchObject({
+      status: 'unreadable', reason: 'corrupt-metadata',
+    });
+  });
 });

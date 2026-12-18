@@ -383,8 +383,18 @@ export class SyncCoordinatorPersistService {
 
   private async assertReloadStorageSettled(ownerUserId: string): Promise<void> {
     if (readActiveLocalBackupUiRestoreWriters(ownerUserId).length > 0) throw new Error('reload checkpoint local writer is active');
-    if (await this.queueBackup.inspectLocalMutationJournalForReload(ownerUserId) !== 'clear') {
-      throw new Error('reload checkpoint local mutation journal is not settled');
+    const inspection: unknown = await this.queueBackup.inspectLocalMutationJournalForReload(ownerUserId);
+    // Covered historical intents must finish their atomic retained-evidence
+    // settlement before a reload checkpoint can accept the queue as settled.
+    const settled = inspection === 'clear'
+      || (inspection !== null && typeof inspection === 'object'
+        && 'status' in inspection && inspection.status === 'clear'
+        && 'reason' in inspection && inspection.reason === 'NO_PREPARED_INTENT');
+    if (!settled) {
+      const reason = inspection !== null && typeof inspection === 'object' && 'reason' in inspection
+        ? String((inspection as { reason?: unknown }).reason ?? 'unknown')
+        : String(inspection);
+      throw new Error(`reload checkpoint local mutation journal is not settled (${reason})`);
     }
   }
   /** Only the pending-edit path forces the retry queue write to durable storage. */

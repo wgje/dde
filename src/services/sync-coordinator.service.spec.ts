@@ -211,7 +211,7 @@ const mockRetryQueueService = {
 const mockQueueBackupService = {
   restoreQueue: vi.fn().mockResolvedValue([]),
   restoreDeadLetters: vi.fn().mockResolvedValue([]),
-  inspectLocalMutationJournalForReload: vi.fn().mockResolvedValue('clear'),
+  inspectLocalMutationJournalForReload: vi.fn().mockResolvedValue({ status: 'clear', reason: 'NO_PREPARED_INTENT' }),
 };
 
 const mockBlackBoxSyncService = {
@@ -560,7 +560,7 @@ describe('SyncCoordinatorService', () => {
     mockProjectStateService.hasAuthoritativeProjectCatalog.mockReset();
     mockProjectStateService.hasAuthoritativeProjectCatalog.mockReturnValue(true);
     mockQueueBackupService.inspectLocalMutationJournalForReload.mockReset();
-    mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValue('clear');
+    mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValue({ status: 'clear', reason: 'NO_PREPARED_INTENT' });
     mockTaskSyncOpsService.getTombstoneIdsWithStatus.mockReset();
     mockTaskSyncOpsService.getTombstoneIdsWithStatus.mockImplementation(async (projectId: string) => ({
       ids: await mockSyncService.getTombstoneIds(projectId),
@@ -721,21 +721,29 @@ describe('SyncCoordinatorService', () => {
     expect(mockProjectStateService.projects()).toEqual([localProject]);
   });
 
-  it('holds reload capture for pending or unreadable local mutation journals', async () => {
+  it('holds reload capture for pending, unsettled covered, or unreadable local mutation journals', async () => {
     vi.useRealTimers();
     try {
       const pendingBarrier = await service.beginReloadCheckpointBarrier();
       try {
-        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce('pending');
-        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled/i);
+        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce({ status: 'pending', reason: 'HISTORICAL_COMMITTED_INTENT_RETAINED' });
+        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled.*HISTORICAL_COMMITTED_INTENT_RETAINED/i);
       } finally {
         await pendingBarrier.release();
       }
 
+      const coveredBarrier = await service.beginReloadCheckpointBarrier();
+      try {
+        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce({ status: 'clear', reason: 'HISTORICAL_COMMITTED_INTENT_COVERED' });
+        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled.*HISTORICAL_COMMITTED_INTENT_COVERED/i);
+      } finally {
+        await coveredBarrier.release();
+      }
+
       const unreadableBarrier = await service.beginReloadCheckpointBarrier();
       try {
-        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce('unreadable');
-        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled/i);
+        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce({ status: 'unreadable', reason: 'MALFORMED_OWNER_EVIDENCE' });
+        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled.*MALFORMED_OWNER_EVIDENCE/i);
       } finally {
         await unreadableBarrier.release();
       }
