@@ -366,10 +366,31 @@ export class SyncCoordinatorPersistService {
     };
   }
 
-  private assertReloadCheckpointBarrier(ownerUserId: string, ownerFence?: string): void {
-    if (this.activeReloadCheckpointBarrier?.ownerUserId !== ownerUserId
-      || (ownerFence !== undefined && this.activeReloadCheckpointBarrier.ownerFence !== ownerFence)) {
+  private assertReloadCheckpointBarrier(
+    ownerUserId: string,
+    ownerFence?: string,
+  ): ActiveReloadCheckpointBarrier {
+    const barrier = this.activeReloadCheckpointBarrier;
+    if (barrier?.ownerUserId !== ownerUserId
+      || (ownerFence !== undefined && barrier.ownerFence !== ownerFence)) {
       throw new Error('reload checkpoint barrier is required');
+    }
+    return barrier;
+  }
+
+  private assertReloadWriteFence(
+    ownerUserId: string,
+    ownerFence: string,
+    barrier: ActiveReloadCheckpointBarrier,
+  ): void {
+    const liveOwnerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const liveOwnerFence = this.authService.captureAuthIdentityFence();
+    if (barrier.ownerUserId !== ownerUserId
+      || barrier.ownerFence !== ownerFence
+      || this.activeReloadCheckpointBarrier !== barrier
+      || liveOwnerUserId !== ownerUserId
+      || liveOwnerFence !== ownerFence) {
+      throw new Error('reload checkpoint owner or barrier changed');
     }
   }
 
@@ -405,20 +426,30 @@ export class SyncCoordinatorPersistService {
   /** Writes the snapshot and cursors only; no localMutationIntent marker or journal write. */
   async persistLocalSnapshotForReload(reason: string): Promise<void> {
     const ownerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
-    this.assertReloadCheckpointBarrier(ownerUserId, this.authService.captureAuthIdentityFence());
+    const ownerFence = this.authService.captureAuthIdentityFence();
+    const barrier = this.assertReloadCheckpointBarrier(ownerUserId, ownerFence);
     await this.assertReloadStorageSettled(ownerUserId);
+    this.assertReloadWriteFence(ownerUserId, ownerFence, barrier);
     if (!this.projectState.hasAuthoritativeProjectCatalog(ownerUserId)) {
       throw new Error('reload checkpoint project catalog is not hydrated');
     }
     const projects = this.projectState.getProjectsWithCurrentData();
     const validation = validateReloadProjects(projects);
     if (!validation.ok) throw new Error(`reload checkpoint projects invalid: ${validation.errors[0]}`);
-    await this.projectData.saveOfflineSnapshotAndWait(projects, ownerUserId, { restoreWriterContinuation: true });
+    await barrier.prepared.runMutationAsync('offline-snapshot', () => {
+      this.assertReloadWriteFence(ownerUserId, ownerFence, barrier);
+      return this.projectData.saveOfflineSnapshotAndWait(projects, ownerUserId, {
+        restoreWriterContinuation: true,
+      });
+    });
+    this.assertReloadWriteFence(ownerUserId, ownerFence, barrier);
     for (const project of projects) {
+      this.assertReloadWriteFence(ownerUserId, ownerFence, barrier);
       const cursor = this.projectSyncCursor.getProjectSyncCursor(project.id);
       if (cursor) await this.projectSyncCursor.commitProjectSyncCursor(project.id, cursor);
     }
     await this.assertReloadStorageSettled(ownerUserId);
+    this.assertReloadWriteFence(ownerUserId, ownerFence, barrier);
     this.logger.info('PWA reload local durable snapshot written', { reason, projectCount: projects.length });
   }
 

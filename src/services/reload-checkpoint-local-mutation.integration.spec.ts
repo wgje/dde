@@ -23,7 +23,10 @@ import { SyncCoordinatorPersistService } from './sync-coordinator-persist.servic
 import { SyncStateService } from '../app/core/services/sync/sync-state.service';
 import { TabSyncService } from './tab-sync.service';
 import { ToastService } from './toast.service';
-import { localBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
+import {
+  localBackupUiRestoreWriterQuiescence,
+  LocalBackupUiRestoreWriterPausedError,
+} from './local-backup-ui-restore-writer-quiescence.service';
 import { markLocalEditorInputAttempt, resetLocalEditorInputEpochForTests } from './local-editor-input-epoch';
 import type { QueueBackupLocalMutationIntentInput } from './queue-backup-local-mutation-journal';
 import type { Project } from '../models';
@@ -233,6 +236,92 @@ describe('reload checkpoint local-mutation coupling', () => {
       await barrier.release();
     }
   });
+  it('authorizes the reload snapshot through the active barrier while ordinary writers stay blocked', async () => {
+    const f = fixture();
+    const barrier = await f.persist.beginReloadCheckpointBarrier();
+    try {
+      const ordinaryWriter = vi.fn(async () => 'ordinary');
+      await expect(localBackupUiRestoreWriterQuiescence.runAsync(
+        owner,
+        'offline-snapshot',
+        ordinaryWriter,
+      )).rejects.toBeInstanceOf(LocalBackupUiRestoreWriterPausedError);
+      expect(ordinaryWriter).not.toHaveBeenCalled();
+
+      await expect(f.persist.persistLocalSnapshotForReload('pwa-version-reload'))
+        .resolves.toBeUndefined();
+      expect((await inspector().exportOwner(owner)).current).not.toBeNull();
+    } finally {
+      await barrier.release();
+    }
+  });
+
+  it.each(['owner', 'incarnation'] as const)(
+    'rejects a live %s change during the pre-write journal await before snapshot save',
+    async (change) => {
+      const f = fixture();
+      const originalOwner = owner;
+      const originalIncarnation = incarnation;
+      const barrier = await f.persist.beginReloadCheckpointBarrier();
+      const clearInspection = {
+        status: 'clear',
+        reason: 'NO_PREPARED_INTENT',
+        entries: [],
+      } as const;
+      let releaseJournal!: (value: typeof clearInspection) => void;
+      const journalGate = new Promise<typeof clearInspection>(resolve => {
+        releaseJournal = resolve;
+      });
+      const inspectSpy = vi.spyOn(f.queue, 'inspectLocalMutationJournalForReload')
+        .mockReturnValueOnce(journalGate);
+      const saveSpy = vi.spyOn(f.snapshot, 'saveOfflineSnapshotAndWait');
+      try {
+        const pending = f.persist.persistLocalSnapshotForReload('pwa-version-reload');
+        expect(inspectSpy).toHaveBeenCalledOnce();
+        if (change === 'owner') owner = crypto.randomUUID();
+        else incarnation += 1;
+        releaseJournal(clearInspection);
+        await expect(pending).rejects.toThrow('reload checkpoint owner or barrier changed');
+        expect(saveSpy).not.toHaveBeenCalled();
+      } finally {
+        owner = originalOwner;
+        incarnation = originalIncarnation;
+        await barrier.release().catch(() => undefined);
+      }
+    },
+  );
+
+  it('rejects replacing the active reload barrier during the pre-write journal await', async () => {
+    const f = fixture();
+    const originalBarrier = await f.persist.beginReloadCheckpointBarrier();
+    let replacementBarrier: Awaited<ReturnType<typeof f.persist.beginReloadCheckpointBarrier>> | null = null;
+    const clearInspection = {
+      status: 'clear',
+      reason: 'NO_PREPARED_INTENT',
+      entries: [],
+    } as const;
+    let releaseJournal!: (value: typeof clearInspection) => void;
+    const journalGate = new Promise<typeof clearInspection>(resolve => {
+      releaseJournal = resolve;
+    });
+    const inspectSpy = vi.spyOn(f.queue, 'inspectLocalMutationJournalForReload')
+      .mockReturnValueOnce(journalGate);
+    const saveSpy = vi.spyOn(f.snapshot, 'saveOfflineSnapshotAndWait');
+    try {
+      const pending = f.persist.persistLocalSnapshotForReload('pwa-version-reload');
+      expect(inspectSpy).toHaveBeenCalledOnce();
+      await originalBarrier.release();
+      replacementBarrier = await f.persist.beginReloadCheckpointBarrier();
+      releaseJournal(clearInspection);
+      await expect(pending).rejects.toThrow('reload checkpoint owner or barrier changed');
+      expect(saveSpy).not.toHaveBeenCalled();
+    } finally {
+      releaseJournal(clearInspection);
+      await replacementBarrier?.release().catch(() => undefined);
+      await originalBarrier.release().catch(() => undefined);
+    }
+  });
+
   it('waits for a real committed-unsealed mutation and never advances snapshot authority concurrently', async () => {
     const f = fixture();
     let sealEntered!: () => void;
