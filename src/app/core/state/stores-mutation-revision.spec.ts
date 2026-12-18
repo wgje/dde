@@ -311,4 +311,92 @@ describe('store mutationRevision', () => {
     expect(connectionStore.mutationRevision).toBeGreaterThan(connectionBefore);
     expect(store.mutationRevision).toBeGreaterThan(projectBefore);
   });
+
+  it('advances revision when empty batches first materialize project index keys', () => {
+    const taskStore = new TaskStore();
+    expect(taskStore.mutationRevision).toBe(0);
+
+    taskStore.setTasks([], 'task-empty');
+    expect(taskStore.captureState().tasksByProject.has('task-empty')).toBe(true);
+    expect(taskStore.mutationRevision).toBe(1);
+
+    taskStore.setTasks([], 'task-empty');
+    expect(taskStore.mutationRevision).toBe(1);
+
+    taskStore.setTasksForMultipleProjects([{ projectId: 'task-multi-empty', tasks: [] }]);
+    expect(taskStore.captureState().tasksByProject.has('task-multi-empty')).toBe(true);
+    expect(taskStore.mutationRevision).toBe(2);
+
+    taskStore.setTasksForMultipleProjects([{ projectId: 'task-multi-empty', tasks: [] }]);
+    expect(taskStore.mutationRevision).toBe(2);
+
+    const connectionStore = new ConnectionStore();
+    expect(connectionStore.mutationRevision).toBe(0);
+
+    connectionStore.setConnections([], 'connection-empty');
+    expect(connectionStore.captureState().connectionsByProject.has('connection-empty')).toBe(true);
+    expect(connectionStore.mutationRevision).toBe(1);
+
+    connectionStore.setConnections([], 'connection-empty');
+    expect(connectionStore.mutationRevision).toBe(1);
+
+    connectionStore.setConnectionsForMultipleProjects([
+      { projectId: 'connection-multi-empty', connections: [] },
+    ]);
+    expect(connectionStore.captureState().connectionsByProject.has('connection-multi-empty')).toBe(true);
+    expect(connectionStore.mutationRevision).toBe(2);
+
+    connectionStore.setConnectionsForMultipleProjects([
+      { projectId: 'connection-multi-empty', connections: [] },
+    ]);
+    expect(connectionStore.mutationRevision).toBe(2);
+  });
+
+  it('preserves unchanged task and connection references in mixed bulk updates', () => {
+    const taskStore = new TaskStore();
+    const stableTask = task('task-stable');
+    const changedTask = task('task-changed');
+    taskStore.setTasks([stableTask, changedTask], 'project-a');
+    const stableTaskRef = taskStore.getTask(stableTask.id);
+
+    taskStore.bulkSetTasks([
+      { ...stableTask },
+      { ...changedTask, title: 'Changed task', updatedAt: '2026-07-15T00:01:00.000Z' },
+    ], 'project-a');
+
+    expect(taskStore.getTask(stableTask.id)).toBe(stableTaskRef);
+    expect(taskStore.getTask(changedTask.id)?.title).toBe('Changed task');
+
+    const connectionStore = new ConnectionStore();
+    const stableConnection = connection('connection-stable');
+    const changedConnection = connection('connection-changed');
+    connectionStore.setConnections([stableConnection, changedConnection], 'project-a');
+    const stableConnectionRef = connectionStore.getConnection(stableConnection.id);
+
+    connectionStore.bulkSetConnections([
+      { ...stableConnection },
+      { ...changedConnection, title: 'Changed connection', updatedAt: '2026-07-15T00:01:00.000Z' },
+    ], 'project-a');
+
+    expect(connectionStore.getConnection(stableConnection.id)).toBe(stableConnectionRef);
+    expect(connectionStore.getConnection(changedConnection.id)?.title).toBe('Changed connection');
+  });
+
+  it('preserves sequential last-input semantics for duplicate project ids in bulkSetProjects', () => {
+    const store = new ProjectStore();
+    const original = project('project-1');
+    store.setProject(original);
+    const renamed = {
+      ...original,
+      name: 'Renamed duplicate',
+      updatedAt: '2026-07-15T00:01:00.000Z',
+    };
+    const before = store.mutationRevision;
+
+    store.bulkSetProjects([renamed, original]);
+
+    expect(store.getProject(original.id)).toBe(original);
+    expect(store.mutationRevision).toBe(before + 1);
+  });
+
 });

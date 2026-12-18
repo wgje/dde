@@ -226,22 +226,33 @@ export class TaskStore {
     );
     let hasEntityChange = false;
     let hasOwnershipChange = false;
+    let mutationMarked = false;
+    const markLocalMutationOnce = (): void => {
+      if (mutationMarked) return;
+      mutationMarked = true;
+      this.markMutation();
+    };
     for (const t of tasks) {
       const existing = map.get(t.id);
-      if (!existing || !isSameRevision(existing, t)) hasEntityChange = true;
-      if (previousProjectByTaskId.get(t.id) !== projectId) hasOwnershipChange = true;
+      if (!existing || !isSameRevision(existing, t)) {
+        markLocalMutationOnce();
+        map.set(t.id, t);
+        hasEntityChange = true;
+      }
+      if (previousProjectByTaskId.get(t.id) !== projectId) {
+        markLocalMutationOnce();
+        this.taskProjectMap().set(t.id, projectId);
+        hasOwnershipChange = true;
+      }
     }
-    if (hasEntityChange || hasOwnershipChange) this.markMutation();
     // 仅在有实际变化时才触发 signal 通知，避免级联风暴
     if (hasEntityChange) {
-      for (const taskItem of tasks) map.set(taskItem.id, taskItem);
       this.tasksMap.update(m => m);
       // 维护停泊索引
       for (const t of tasks) this.updateParkedIndex(t);
       this.parkedTaskIds.update(s => s);
     }
     if (hasOwnershipChange) {
-      for (const taskItem of tasks) this.taskProjectMap().set(taskItem.id, projectId);
       this.taskProjectMap.update(m => m);
     }
     this.tasksByProject.update(indexMap => {
@@ -379,6 +390,7 @@ export class TaskStore {
   }
 
   private hasTaskBatchChange(tasks: readonly Task[], projectId: string): boolean {
+    if (!this.tasksByProject().has(projectId)) return true;
     const incomingById = new Map(tasks.map(taskItem => [taskItem.id, taskItem]));
     const currentIds = this.tasksByProject().get(projectId) ?? new Set<string>();
     const currentOrder = Array.from(currentIds);
@@ -398,6 +410,7 @@ export class TaskStore {
 
   private hasMultiProjectTaskChange(entries: readonly { tasks: Task[]; projectId: string }[]): boolean {
     return entries.some(({ tasks, projectId }) => {
+      if (!this.tasksByProject().has(projectId)) return true;
       const incomingIds = new Set(tasks.map(taskItem => taskItem.id));
       const currentIds = this.tasksByProject().get(projectId) ?? new Set<string>();
       const currentOrder = Array.from(currentIds);
@@ -570,15 +583,21 @@ export class ProjectStore {
   /** 批量更新项目 - 含脏检查 */
   bulkSetProjects(projects: Project[]): void {
     const map = this.projectsMap();
-    const changedProjects: Project[] = [];
+    let hasChange = false;
+    let mutationMarked = false;
     for (const p of projects) {
       const existing = map.get(p.id);
-      if (!existing || !isSameRevision(existing, p)) changedProjects.push(p);
+      if (existing && isSameRevision(existing, p)) continue;
+      if (!mutationMarked) {
+        mutationMarked = true;
+        this.markMutation();
+      }
+      map.set(p.id, p);
+      hasChange = true;
     }
-    if (changedProjects.length === 0) return;
-    this.markMutation();
-    for (const changed of changedProjects) map.set(changed.id, changed);
-    this.projectsMap.update(m => m);
+    if (hasChange) {
+      this.projectsMap.update(m => m);
+    }
   }
 
   /** 批量删除项目 */
@@ -743,18 +762,29 @@ export class ConnectionStore {
     );
     let hasEntityChange = false;
     let hasOwnershipChange = false;
+    let mutationMarked = false;
+    const markLocalMutationOnce = (): void => {
+      if (mutationMarked) return;
+      mutationMarked = true;
+      this.markMutation();
+    };
     for (const c of connections) {
       const existing = map.get(c.id);
-      if (!existing || !isSameRevision(existing, c)) hasEntityChange = true;
-      if (previousProjectByConnectionId.get(c.id) !== projectId) hasOwnershipChange = true;
+      if (!existing || !isSameRevision(existing, c)) {
+        markLocalMutationOnce();
+        map.set(c.id, c);
+        hasEntityChange = true;
+      }
+      if (previousProjectByConnectionId.get(c.id) !== projectId) {
+        markLocalMutationOnce();
+        this.connectionProjectMap().set(c.id, projectId);
+        hasOwnershipChange = true;
+      }
     }
-    if (hasEntityChange || hasOwnershipChange) this.markMutation();
     if (hasEntityChange) {
-      for (const connectionItem of connections) map.set(connectionItem.id, connectionItem);
       this.connectionsMap.update(m => m);
     }
     if (hasOwnershipChange) {
-      for (const connectionItem of connections) this.connectionProjectMap().set(connectionItem.id, projectId);
       this.connectionProjectMap.update(m => m);
     }
     this.connectionsByProject.update(indexMap => {
@@ -891,6 +921,7 @@ export class ConnectionStore {
   }
 
   private hasConnectionBatchChange(connections: readonly Connection[], projectId: string): boolean {
+    if (!this.connectionsByProject().has(projectId)) return true;
     const incomingById = new Map(connections.map(connectionItem => [connectionItem.id, connectionItem]));
     const currentIds = this.connectionsByProject().get(projectId) ?? new Set<string>();
     const currentOrder = Array.from(currentIds);
@@ -911,6 +942,7 @@ export class ConnectionStore {
     entries: readonly { connections: Connection[]; projectId: string }[],
   ): boolean {
     return entries.some(({ connections, projectId }) => {
+      if (!this.connectionsByProject().has(projectId)) return true;
       const incomingIds = new Set(connections.map(connectionItem => connectionItem.id));
       const currentIds = this.connectionsByProject().get(projectId) ?? new Set<string>();
       const currentOrder = Array.from(currentIds);
