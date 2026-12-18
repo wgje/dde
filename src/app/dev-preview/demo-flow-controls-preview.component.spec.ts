@@ -65,6 +65,8 @@ describe('DemoFlowControlsPreviewComponent real safe controls', () => {
     expect(navigation).not.toBeNull();
     expect(navigation.parentElement.style.top).not.toContain('vh');
     expect(navigation.parentElement.classList.contains('top-2')).toBe(true);
+    expect(navigation.classList.contains('gap-0')).toBe(true);
+    expect(navigation.classList.contains('gap-2')).toBe(false);
     const menu = navigation.querySelector('[title="打开项目列表"]') as HTMLButtonElement;
     menu.click(); fixture.detectChanges();
     fixture.destroy();
