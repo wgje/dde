@@ -36,6 +36,17 @@ import { assertUniqueEntityIds, cloneSetIndex, detachEntityFromPreviousProject, 
   providedIn: 'root'
 })
 export class TaskStore {
+  private mutationRevisionState = 0;
+
+  /** Monotonic revision for successful entity/ownership/metadata mutations. */
+  get mutationRevision(): number {
+    return this.mutationRevisionState;
+  }
+
+  private markMutation(): void {
+    this.mutationRevisionState += 1;
+  }
+
   /** 任务 Map - O(1) 查找，equal: () => false 允许原地修改 */
   readonly tasksMap = signal<Map<string, Task>>(new Map(), { equal: () => false });
 
@@ -65,6 +76,7 @@ export class TaskStore {
   }
 
   restoreState(snapshot: TaskStoreStateSnapshot): void {
+    this.markMutation();
     this.tasksMap.set(new Map(snapshot.tasksMap));
     this.tasksByProject.set(cloneSetIndex(snapshot.tasksByProject));
     this.taskProjectMap.set(new Map(snapshot.taskProjectMap));
@@ -124,6 +136,7 @@ export class TaskStore {
     const previousProjectId = this.taskProjectMap().get(task.id);
     // 脏检查：数据未变化时跳过 signal 通知
     if (existing && previousProjectId === projectId && isSameRevision(existing, task)) return;
+    this.markMutation();
     this.tasksMap.update(map => { map.set(task.id, task); return map; });
     this.tasksByProject.update(map => {
       detachEntityFromPreviousProject(map, task.id, previousProjectId, projectId);
@@ -148,6 +161,7 @@ export class TaskStore {
       tasks.map(task => [task.id, this.taskProjectMap().get(task.id)]),
     );
     const ownershipSnapshot = new Map(this.taskProjectMap());
+    if (this.hasTaskBatchChange(tasks, projectId)) this.markMutation();
 
     this.tasksMap.update(map => {
       for (const id of previousIds) {
@@ -185,6 +199,12 @@ export class TaskStore {
   /** 删除任务 - O(1) */
   removeTask(id: string, projectId: string): void {
     const ownerProjectId = this.taskProjectMap().get(id) ?? projectId;
+    const hasMutation = this.tasksMap().has(id)
+      || this.taskProjectMap().has(id)
+      || this.parkedTaskIds().has(id)
+      || (this.tasksByProject().get(ownerProjectId)?.has(id) ?? false)
+      || (this.tasksByProject().get(projectId)?.has(id) ?? false);
+    if (hasMutation) this.markMutation();
     this.tasksMap.update(map => { map.delete(id); return map; });
     this.tasksByProject.update(map => {
       map.get(ownerProjectId)?.delete(id);
@@ -208,23 +228,20 @@ export class TaskStore {
     let hasOwnershipChange = false;
     for (const t of tasks) {
       const existing = map.get(t.id);
-      if (!existing || !isSameRevision(existing, t)) {
-        map.set(t.id, t);
-        hasEntityChange = true;
-      }
-      if (previousProjectByTaskId.get(t.id) !== projectId) {
-        this.taskProjectMap().set(t.id, projectId);
-        hasOwnershipChange = true;
-      }
+      if (!existing || !isSameRevision(existing, t)) hasEntityChange = true;
+      if (previousProjectByTaskId.get(t.id) !== projectId) hasOwnershipChange = true;
     }
+    if (hasEntityChange || hasOwnershipChange) this.markMutation();
     // 仅在有实际变化时才触发 signal 通知，避免级联风暴
     if (hasEntityChange) {
+      for (const taskItem of tasks) map.set(taskItem.id, taskItem);
       this.tasksMap.update(m => m);
       // 维护停泊索引
       for (const t of tasks) this.updateParkedIndex(t);
       this.parkedTaskIds.update(s => s);
     }
     if (hasOwnershipChange) {
+      for (const taskItem of tasks) this.taskProjectMap().set(taskItem.id, projectId);
       this.taskProjectMap.update(m => m);
     }
     this.tasksByProject.update(indexMap => {
@@ -245,6 +262,12 @@ export class TaskStore {
   /** 批量删除任务 */
   bulkRemoveTasks(taskIds: string[], projectId: string): void {
     const ownerProjectByTaskId = new Map(taskIds.map(id => [id, this.taskProjectMap().get(id) ?? projectId]));
+    const indexSets = Array.from(this.tasksByProject().values());
+    const hasMutation = taskIds.some(id => this.tasksMap().has(id)
+      || this.taskProjectMap().has(id)
+      || this.parkedTaskIds().has(id)
+      || indexSets.some(ids => ids.has(id)));
+    if (hasMutation) this.markMutation();
     this.tasksMap.update(map => { for (const id of taskIds) map.delete(id); return map; });
     this.tasksByProject.update(map => {
       for (const id of taskIds) {
@@ -277,6 +300,7 @@ export class TaskStore {
     for (const { tasks, projectId } of entries) {
       for (const task of tasks) incomingProjectByTaskId.set(task.id, projectId);
     }
+    if (this.hasMultiProjectTaskChange(entries)) this.markMutation();
     const previousProjectByIncomingTaskId = new Map(
       Array.from(incomingProjectByTaskId.keys(), taskId => [taskId, this.taskProjectMap().get(taskId)]),
     );
@@ -354,10 +378,65 @@ export class TaskStore {
     });
   }
 
+  private hasTaskBatchChange(tasks: readonly Task[], projectId: string): boolean {
+    const incomingById = new Map(tasks.map(taskItem => [taskItem.id, taskItem]));
+    const currentIds = this.tasksByProject().get(projectId) ?? new Set<string>();
+    const currentOrder = Array.from(currentIds);
+    const incomingOrder = Array.from(incomingById.keys());
+    if (currentOrder.length !== incomingOrder.length
+      || currentOrder.some((id, index) => id !== incomingOrder[index])) {
+      return true;
+    }
+    return Array.from(incomingById.values()).some(taskItem => {
+      const existingTask = this.tasksMap().get(taskItem.id);
+      return !existingTask
+        || !isSameRevision(existingTask, taskItem)
+        || this.taskProjectMap().get(taskItem.id) !== projectId
+        || (!!taskItem.parkingMeta) !== this.parkedTaskIds().has(taskItem.id);
+    });
+  }
+
+  private hasMultiProjectTaskChange(entries: readonly { tasks: Task[]; projectId: string }[]): boolean {
+    return entries.some(({ tasks, projectId }) => {
+      const incomingIds = new Set(tasks.map(taskItem => taskItem.id));
+      const currentIds = this.tasksByProject().get(projectId) ?? new Set<string>();
+      const currentOrder = Array.from(currentIds);
+      const incomingOrder = Array.from(incomingIds);
+      if (currentOrder.length !== incomingOrder.length
+        || currentOrder.some((id, index) => id !== incomingOrder[index])) {
+        return true;
+      }
+      return tasks.some(taskItem => {
+        const existingTask = this.tasksMap().get(taskItem.id);
+        return !existingTask
+          || !isSameRevision(existingTask, taskItem)
+          || this.taskProjectMap().get(taskItem.id) !== projectId
+          || (!!taskItem.parkingMeta) !== this.parkedTaskIds().has(taskItem.id);
+      });
+    });
+  }
+
   /** 清除项目的所有任务 */
   clearProject(projectId: string): void {
     const taskIds = this.tasksByProject().get(projectId);
     if (!taskIds) return;
+    this.markMutation();
+    this.clearProjectState(projectId, taskIds);
+  }
+
+  /** 清除不在权威项目集合中的任务及全部二级索引 */
+  clearProjectsExcept(projectIds: ReadonlySet<string>): void {
+    const projectIdsToClear = Array.from(this.tasksByProject().keys())
+      .filter(projectId => !projectIds.has(projectId));
+    if (projectIdsToClear.length === 0) return;
+    this.markMutation();
+    for (const projectId of projectIdsToClear) {
+      const taskIds = this.tasksByProject().get(projectId);
+      if (taskIds) this.clearProjectState(projectId, taskIds);
+    }
+  }
+
+  private clearProjectState(projectId: string, taskIds: ReadonlySet<string>): void {
     this.tasksMap.update(map => { taskIds.forEach(id => map.delete(id)); return map; });
     this.tasksByProject.update(map => { map.delete(projectId); return map; });
     this.taskProjectMap.update(map => {
@@ -370,18 +449,12 @@ export class TaskStore {
       return s;
     });
   }
-
-  /** 清除不在权威项目集合中的任务及全部二级索引 */
-  clearProjectsExcept(projectIds: ReadonlySet<string>): void {
-    for (const projectId of Array.from(this.tasksByProject().keys())) {
-      if (!projectIds.has(projectId)) this.clearProject(projectId);
-    }
-  }
   
   /**
    * 清除所有任务
    */
   clear(): void {
+    this.markMutation();
     this.tasksMap.set(new Map());
     this.tasksByProject.set(new Map());
     this.taskProjectMap.set(new Map());
@@ -410,6 +483,17 @@ export class TaskStore {
   providedIn: 'root'
 })
 export class ProjectStore {
+  private mutationRevisionState = 0;
+
+  /** Monotonic revision for successful entity/ownership/metadata mutations. */
+  get mutationRevision(): number {
+    return this.mutationRevisionState;
+  }
+
+  private markMutation(): void {
+    this.mutationRevisionState += 1;
+  }
+
   /** 项目 Map - O(1) 查找，equal: () => false 允许原地修改 */
   readonly projectsMap = signal<Map<string, Project>>(new Map(), { equal: () => false });
 
@@ -423,7 +507,11 @@ export class ProjectStore {
 
   captureState(): ProjectStoreStateSnapshot { return { projectsMap: new Map(this.projectsMap()), activeProjectId: this.activeProjectId() }; }
 
-  restoreState(snapshot: ProjectStoreStateSnapshot): void { this.projectsMap.set(new Map(snapshot.projectsMap)); this.activeProjectId.set(snapshot.activeProjectId); }
+  restoreState(snapshot: ProjectStoreStateSnapshot): void {
+    this.markMutation();
+    this.projectsMap.set(new Map(snapshot.projectsMap));
+    this.activeProjectId.set(snapshot.activeProjectId);
+  }
   
   /**
    * 当前活动项目
@@ -444,6 +532,7 @@ export class ProjectStore {
   setProject(project: Project): void {
     const existing = this.projectsMap().get(project.id);
     if (existing && isSameRevision(existing, project)) return;
+    this.markMutation();
     this.projectsMap.update(map => { map.set(project.id, project); return map; });
   }
 
@@ -451,11 +540,22 @@ export class ProjectStore {
   setProjects(projects: Project[]): void {
     const newMap = new Map<string, Project>();
     projects.forEach(p => newMap.set(p.id, p));
+    const currentMap = this.projectsMap();
+    const currentIds = Array.from(currentMap.keys());
+    const nextIds = Array.from(newMap.keys());
+    const hasChange = currentIds.length !== nextIds.length
+      || currentIds.some((id, index) => id !== nextIds[index])
+      || Array.from(newMap).some(([id, projectItem]) => {
+        const existing = currentMap.get(id);
+        return !existing || !isSameRevision(existing, projectItem);
+      });
+    if (hasChange) this.markMutation();
     this.projectsMap.set(newMap);
   }
 
   /** 删除项目 */
   removeProject(id: string): void {
+    if (this.projectsMap().has(id)) this.markMutation();
     this.projectsMap.update(map => { map.delete(id); return map; });
     if (this.activeProjectId() === id) this.activeProjectId.set(null);
   }
@@ -470,21 +570,20 @@ export class ProjectStore {
   /** 批量更新项目 - 含脏检查 */
   bulkSetProjects(projects: Project[]): void {
     const map = this.projectsMap();
-    let hasChange = false;
+    const changedProjects: Project[] = [];
     for (const p of projects) {
       const existing = map.get(p.id);
-      if (!existing || !isSameRevision(existing, p)) {
-        map.set(p.id, p);
-        hasChange = true;
-      }
+      if (!existing || !isSameRevision(existing, p)) changedProjects.push(p);
     }
-    if (hasChange) {
-      this.projectsMap.update(m => m);
-    }
+    if (changedProjects.length === 0) return;
+    this.markMutation();
+    for (const changed of changedProjects) map.set(changed.id, changed);
+    this.projectsMap.update(m => m);
   }
 
   /** 批量删除项目 */
   bulkRemoveProjects(projectIds: string[]): void {
+    if (projectIds.some(id => this.projectsMap().has(id))) this.markMutation();
     this.projectsMap.update(map => { for (const id of projectIds) map.delete(id); return map; });
     const activeId = this.activeProjectId();
     if (activeId && projectIds.includes(activeId)) this.activeProjectId.set(null);
@@ -494,6 +593,7 @@ export class ProjectStore {
    * 清除所有项目
    */
   clear(): void {
+    this.markMutation();
     this.projectsMap.set(new Map());
     this.activeProjectId.set(null);
   }
@@ -506,6 +606,17 @@ export class ProjectStore {
   providedIn: 'root'
 })
 export class ConnectionStore {
+  private mutationRevisionState = 0;
+
+  /** Monotonic revision for successful entity/ownership/metadata mutations. */
+  get mutationRevision(): number {
+    return this.mutationRevisionState;
+  }
+
+  private markMutation(): void {
+    this.mutationRevisionState += 1;
+  }
+
   /** 连接 Map - O(1) 查找，equal: () => false 允许原地修改 */
   readonly connectionsMap = signal<Map<string, Connection>>(new Map(), { equal: () => false });
 
@@ -524,6 +635,7 @@ export class ConnectionStore {
   }
 
   restoreState(snapshot: ConnectionStoreStateSnapshot): void {
+    this.markMutation();
     this.connectionsMap.set(new Map(snapshot.connectionsMap));
     this.connectionsByProject.set(cloneSetIndex(snapshot.connectionsByProject));
     this.connectionProjectMap.set(new Map(snapshot.connectionProjectMap));
@@ -562,6 +674,7 @@ export class ConnectionStore {
     const existing = this.connectionsMap().get(connection.id);
     const previousProjectId = this.connectionProjectMap().get(connection.id);
     if (existing && previousProjectId === projectId && isSameRevision(existing, connection)) return;
+    this.markMutation();
     this.connectionsMap.update(map => { map.set(connection.id, connection); return map; });
     this.connectionsByProject.update(map => {
       detachEntityFromPreviousProject(map, connection.id, previousProjectId, projectId);
@@ -580,6 +693,7 @@ export class ConnectionStore {
       connections.map(connection => [connection.id, this.connectionProjectMap().get(connection.id)]),
     );
     const ownershipSnapshot = new Map(this.connectionProjectMap());
+    if (this.hasConnectionBatchChange(connections, projectId)) this.markMutation();
 
     this.connectionsMap.update(map => {
       for (const id of previousIds) {
@@ -607,6 +721,11 @@ export class ConnectionStore {
   /** 删除连接 */
   removeConnection(id: string, projectId: string): void {
     const ownerProjectId = this.connectionProjectMap().get(id) ?? projectId;
+    const hasMutation = this.connectionsMap().has(id)
+      || this.connectionProjectMap().has(id)
+      || (this.connectionsByProject().get(ownerProjectId)?.has(id) ?? false)
+      || (this.connectionsByProject().get(projectId)?.has(id) ?? false);
+    if (hasMutation) this.markMutation();
     this.connectionsMap.update(map => { map.delete(id); return map; });
     this.connectionsByProject.update(map => {
       map.get(ownerProjectId)?.delete(id);
@@ -626,20 +745,17 @@ export class ConnectionStore {
     let hasOwnershipChange = false;
     for (const c of connections) {
       const existing = map.get(c.id);
-      if (!existing || !isSameRevision(existing, c)) {
-        map.set(c.id, c);
-        hasEntityChange = true;
-      }
-      if (previousProjectByConnectionId.get(c.id) !== projectId) {
-        this.connectionProjectMap().set(c.id, projectId);
-        hasOwnershipChange = true;
-      }
+      if (!existing || !isSameRevision(existing, c)) hasEntityChange = true;
+      if (previousProjectByConnectionId.get(c.id) !== projectId) hasOwnershipChange = true;
     }
+    if (hasEntityChange || hasOwnershipChange) this.markMutation();
     if (hasEntityChange) {
+      for (const connectionItem of connections) map.set(connectionItem.id, connectionItem);
       this.connectionsMap.update(m => m);
     }
     if (hasOwnershipChange) {
-      this.connectionProjectMap.update(map => map);
+      for (const connectionItem of connections) this.connectionProjectMap().set(connectionItem.id, projectId);
+      this.connectionProjectMap.update(m => m);
     }
     this.connectionsByProject.update(indexMap => {
       for (const connection of connections) {
@@ -658,6 +774,11 @@ export class ConnectionStore {
   /** 批量删除连接 */
   bulkRemoveConnections(connectionIds: string[], projectId: string): void {
     const ownerProjectByConnectionId = new Map(connectionIds.map(id => [id, this.connectionProjectMap().get(id) ?? projectId]));
+    const indexSets = Array.from(this.connectionsByProject().values());
+    const hasMutation = connectionIds.some(id => this.connectionsMap().has(id)
+      || this.connectionProjectMap().has(id)
+      || indexSets.some(ids => ids.has(id)));
+    if (hasMutation) this.markMutation();
     this.connectionsMap.update(map => { for (const id of connectionIds) map.delete(id); return map; });
     this.connectionsByProject.update(map => {
       for (const id of connectionIds) {
@@ -685,6 +806,7 @@ export class ConnectionStore {
     for (const { connections, projectId } of entries) {
       for (const connection of connections) incomingProjectByConnectionId.set(connection.id, projectId);
     }
+    if (this.hasMultiProjectConnectionChange(entries)) this.markMutation();
     const incomingConnectionIds = new Set(incomingProjectByConnectionId.keys());
     const previousProjectByIncomingConnectionId = new Map(
       Array.from(incomingConnectionIds, connectionId => [
@@ -768,10 +890,65 @@ export class ConnectionStore {
     });
   }
 
+  private hasConnectionBatchChange(connections: readonly Connection[], projectId: string): boolean {
+    const incomingById = new Map(connections.map(connectionItem => [connectionItem.id, connectionItem]));
+    const currentIds = this.connectionsByProject().get(projectId) ?? new Set<string>();
+    const currentOrder = Array.from(currentIds);
+    const incomingOrder = Array.from(incomingById.keys());
+    if (currentOrder.length !== incomingOrder.length
+      || currentOrder.some((id, index) => id !== incomingOrder[index])) {
+      return true;
+    }
+    return Array.from(incomingById.values()).some(connectionItem => {
+      const existingConnection = this.connectionsMap().get(connectionItem.id);
+      return !existingConnection
+        || !isSameRevision(existingConnection, connectionItem)
+        || this.connectionProjectMap().get(connectionItem.id) !== projectId;
+    });
+  }
+
+  private hasMultiProjectConnectionChange(
+    entries: readonly { connections: Connection[]; projectId: string }[],
+  ): boolean {
+    return entries.some(({ connections, projectId }) => {
+      const incomingIds = new Set(connections.map(connectionItem => connectionItem.id));
+      const currentIds = this.connectionsByProject().get(projectId) ?? new Set<string>();
+      const currentOrder = Array.from(currentIds);
+      const incomingOrder = Array.from(incomingIds);
+      if (currentOrder.length !== incomingOrder.length
+        || currentOrder.some((id, index) => id !== incomingOrder[index])) {
+        return true;
+      }
+      return connections.some(connectionItem => {
+        const existingConnection = this.connectionsMap().get(connectionItem.id);
+        return !existingConnection
+          || !isSameRevision(existingConnection, connectionItem)
+          || this.connectionProjectMap().get(connectionItem.id) !== projectId;
+      });
+    });
+  }
+
   /** 清除项目的所有连接 */
   clearProject(projectId: string): void {
     const ids = this.connectionsByProject().get(projectId);
     if (!ids) return;
+    this.markMutation();
+    this.clearProjectState(projectId, ids);
+  }
+
+  /** 清除不在权威项目集合中的连接及项目索引 */
+  clearProjectsExcept(projectIds: ReadonlySet<string>): void {
+    const projectIdsToClear = Array.from(this.connectionsByProject().keys())
+      .filter(projectId => !projectIds.has(projectId));
+    if (projectIdsToClear.length === 0) return;
+    this.markMutation();
+    for (const projectId of projectIdsToClear) {
+      const ids = this.connectionsByProject().get(projectId);
+      if (ids) this.clearProjectState(projectId, ids);
+    }
+  }
+
+  private clearProjectState(projectId: string, ids: ReadonlySet<string>): void {
     this.connectionsMap.update(map => { ids.forEach(id => map.delete(id)); return map; });
     this.connectionsByProject.update(map => { map.delete(projectId); return map; });
     this.connectionProjectMap.update(map => {
@@ -779,18 +956,12 @@ export class ConnectionStore {
       return map;
     });
   }
-
-  /** 清除不在权威项目集合中的连接及项目索引 */
-  clearProjectsExcept(projectIds: ReadonlySet<string>): void {
-    for (const projectId of Array.from(this.connectionsByProject().keys())) {
-      if (!projectIds.has(projectId)) this.clearProject(projectId);
-    }
-  }
   
   /**
    * 清除所有连接
    */
   clear(): void {
+    this.markMutation();
     this.connectionsMap.set(new Map());
     this.connectionsByProject.set(new Map());
     this.connectionProjectMap.set(new Map());

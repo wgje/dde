@@ -51,6 +51,13 @@ export type ActiveProjectOwner = Readonly<{
   generation: number;
 }>;
 
+export type ProjectStateMutationFence = Readonly<{
+  ownerUserId: string;
+  taskRevision: number;
+  connectionRevision: number;
+  projectRevision: number;
+}>;
+
 function assertUniqueAuthoritativeIds(projects: Project[]): void {
   const projectIds = new Set<string>();
   const taskIds = new Set<string>();
@@ -471,6 +478,28 @@ export class ProjectStateService {
   hasAuthoritativeProjectCatalog(ownerUserId?: string): boolean {
     try {
       return this.authoritativeCatalogOwnerUserId === this.resolveWriteOwner(ownerUserId);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Captures all authoritative Store writers, including direct parking/hydration writes. */
+  captureMutationFence(ownerUserId?: string): ProjectStateMutationFence {
+    const owner = this.resolveWriteOwner(ownerUserId);
+    return {
+      ownerUserId: owner,
+      taskRevision: this.taskStore.mutationRevision,
+      connectionRevision: this.connectionStore.mutationRevision,
+      projectRevision: this.projectStore.mutationRevision,
+    };
+  }
+
+  isMutationFenceCurrent(fence: ProjectStateMutationFence): boolean {
+    try {
+      return fence.ownerUserId === this.resolveWriteOwner(fence.ownerUserId)
+        && fence.taskRevision === this.taskStore.mutationRevision
+        && fence.connectionRevision === this.connectionStore.mutationRevision
+        && fence.projectRevision === this.projectStore.mutationRevision;
     } catch {
       return false;
     }
