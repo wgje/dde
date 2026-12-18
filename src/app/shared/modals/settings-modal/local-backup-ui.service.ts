@@ -43,6 +43,7 @@ import type {
 } from '../../../../services/attachment-restore-hold-registry.types';
 import { AUTH_CONFIG } from '../../../../config/auth.config';
 import { LocalBackupUiRestoreTransactionService } from '../../../../services/local-backup-ui-restore-transaction.service';
+import { validateLocalMutationRecoveryForFullBackupRestore } from '../../../../services/local-mutation-recovery-full-backup.helpers';
 import { LocalBackupUiRestoreStageService } from '../../../../services/local-backup-ui-restore-stage.service';
 import type {
   LocalBackupUiRestoreStageProtocolResult,
@@ -513,6 +514,19 @@ export class LocalBackupUIService {
     context: PendingRestoreContext,
     existingProjects: Project[],
   ): Promise<void> {
+    try {
+      await validateLocalMutationRecoveryForFullBackupRestore(
+        context.rawBackupData.localState,
+        context.ownerUserId,
+      );
+    } catch (error) {
+      if (!this.isRestoreContextCurrent(context)) return;
+      this.setRestoreError(
+        `本地变更恢复证据校验失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+    if (!this.ensureRestoreContextCurrent(context)) return;
     this.restoreStep.set('restoring');
     this.isRestoringFromBackup.set(true);
     let prepared = false;

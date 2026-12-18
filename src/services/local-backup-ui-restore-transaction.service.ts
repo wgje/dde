@@ -57,6 +57,7 @@ import {
   type PrepareLocalBackupUiBlackBoxRestoreInput,
 } from './local-backup-ui-black-box-restore.service';
 import type { LocalBackupUiBlackBoxRestoreSnapshot } from './local-backup-ui-black-box-restore.types';
+import { validateLocalMutationRecoveryForFullBackupRestore } from './local-mutation-recovery-full-backup.helpers';
 
 export interface PrepareLocalBackupUiRestoreTransactionInput {
   ownerUserId: string;
@@ -160,6 +161,10 @@ export async function prepareLocalBackupUiRestoreTransaction(
 ): Promise<PreparedLocalBackupUiRestoreTransaction> {
   input = { ...input, blackBoxBackup: structuredClone(input.blackBoxBackup),
     restoredActionQueueItems: structuredClone([...input.restoredActionQueueItems]) };
+  const localMutationRecovery = await validateLocalMutationRecoveryForFullBackupRestore(
+    input.blackBoxBackup.localState,
+    input.ownerUserId,
+  );
   const archives = await preflightFocusArchiveActionQueue(input.ownerUserId,
     input.blackBoxBackup?.localState?.focusConflictArchives, input.restoredActionQueueItems);
   input = { ...input, restoredActionQueueItems: filterArchivedFocusActions(input.restoredActionQueueItems, archives) };
@@ -174,6 +179,7 @@ export async function prepareLocalBackupUiRestoreTransaction(
       touchedProjectIds,
       retryQueueRestoreItems: input.retryQueueRestoreItems,
       ...(input.captureOfflineCommandStore ? { captureOfflineCommandStore: true } : {}),
+      ...(localMutationRecovery === undefined ? {} : { localMutationRecovery }),
     });
     const blackBox = await dependencies.prepareBlackBox({
       ownerUserId: input.ownerUserId,

@@ -128,6 +128,59 @@ describe('prepareLocalBackupUiRestoreTransaction', () => {
     expect(order).not.toContain('quiescence.release');
   });
 
+  it('rejects malformed local mutation recovery evidence before quiescence or pre-image capture', async () => {
+    const order: string[] = [];
+    const markerStore = { current: null as unknown };
+    const dependencies = makeDependencies(order, markerStore);
+    const backup = makeBackup([]);
+    backup.localState = {
+      localMutationRecovery: {
+        schemaVersion: 1,
+        ownerUserId: OWNER_USER_ID,
+        evidence: [{ binding: 'sha256:tampered' }],
+      },
+    };
+
+    await expect(prepareLocalBackupUiRestoreTransaction({
+      ownerUserId: OWNER_USER_ID,
+      source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+      touchedProjectIds: [],
+      retryQueueRestoreItems: [],
+      restoredActionQueueItems: [],
+      blackBoxBackup: backup,
+    }, dependencies)).rejects.toThrow(/local mutation recovery/i);
+
+    expect(dependencies.prepareQuiescence).not.toHaveBeenCalled();
+    expect(dependencies.capturePreImage).not.toHaveBeenCalled();
+    expect(markerStore.current).toBeNull();
+  });
+
+  it('captures local mutation recovery rollback metadata only after preflight succeeds', async () => {
+    const order: string[] = [];
+    const markerStore = { current: null as unknown };
+    const dependencies = makeDependencies(order, markerStore);
+    const recovery = {
+      schemaVersion: 1 as const,
+      ownerUserId: OWNER_USER_ID,
+      evidence: [],
+    };
+    const backup = makeBackup([]);
+    backup.localState = { localMutationRecovery: recovery };
+
+    await prepareLocalBackupUiRestoreTransaction({
+      ownerUserId: OWNER_USER_ID,
+      source: { kind: 'local-file', reference: 'backup.json', checksum: SOURCE_DIGEST },
+      touchedProjectIds: [],
+      retryQueueRestoreItems: [],
+      restoredActionQueueItems: [],
+      blackBoxBackup: backup,
+    }, dependencies);
+
+    expect(dependencies.capturePreImage).toHaveBeenCalledWith(expect.objectContaining({
+      localMutationRecovery: recovery,
+    }));
+  });
+
   it('drains writers, captures the pre-image, and verifies the durable marker in order', async () => {
     const order: string[] = [];
     const markerStore = { current: null as unknown };

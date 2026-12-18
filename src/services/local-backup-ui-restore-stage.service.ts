@@ -83,6 +83,11 @@ import type {
   LocalBackupUiBlackBoxRestoreSnapshot,
 } from './local-backup-ui-black-box-restore.types';
 import {
+  restoreLocalMutationRecoveryEvidence,
+  restoreLocalMutationRecoveryStoreSnapshot,
+} from './local-mutation-data-safety-bridge';
+import { validateLocalMutationRecoveryForFullBackupRestore } from './local-mutation-recovery-full-backup.helpers';
+import {
   decodeLocalBackupUiRestoreStageSnapshots,
   deriveLocalBackupUiRestoreRetryQueueRestoredItems,
   mergeExternalSourceLinks,
@@ -319,8 +324,17 @@ export class LocalBackupUiRestoreStageService {
       ),
       'action-queue': createStageEffect<LocalBackupUiRestoreActionQueuePreImage>(
         context => this.applyActionQueue(input, context),
-        context => this.readActionQueue(input.ownerUserId, context),
-        (_snapshot, context) => this.restoreActionQueue(input.actionQueueRestore, context),
+        (context, snapshots) => this.readActionQueue(
+          input.ownerUserId,
+          snapshots.actionQueue,
+          context,
+        ),
+        (snapshot, context) => this.restoreActionQueue(
+          input.ownerUserId,
+          input.actionQueueRestore,
+          snapshot,
+          context,
+        ),
       ),
       'retry-queue': createStageEffect<LocalBackupUiRestoreRetryQueuePreImage>(
         (context, snapshots) => this.applyRetryQueue(
@@ -628,6 +642,11 @@ export class LocalBackupUiRestoreStageService {
   ): Promise<number> {
     return context.runWriterMutation('action-queue', async () => {
       await context.checkpoint();
+      await restoreLocalMutationRecoveryEvidence(
+        input.ownerUserId,
+        input.backup.localState?.localMutationRecovery,
+      );
+      await context.checkpoint();
       const restoredCount = await input.actionQueueRestore.confirmPrepared();
       await context.checkpoint();
       return restoredCount;
@@ -636,24 +655,50 @@ export class LocalBackupUiRestoreStageService {
 
   private async readActionQueue(
     ownerUserId: string,
+    preImage: LocalBackupUiRestoreActionQueuePreImage,
     context: LocalBackupUiRestoreStageOperationContext,
   ): Promise<LocalBackupUiRestoreActionQueuePreImage> {
     const snapshot = await readLocalStateRestoreSnapshot(ownerUserId);
     await context.checkpoint();
+    if (preImage.localMutationRecoveryStoreSnapshot !== undefined
+      && snapshot.localMutationRecoveryStoreSnapshot === undefined) {
+      throw new Error('local backup UI restore local mutation recovery snapshot is unavailable');
+    }
     return {
       indexedDb: snapshot.actionQueueBackupRecord,
       localStorage: snapshot.actionQueueLocalStorageValue,
+      ...(preImage.localMutationRecoveryStoreSnapshot === undefined
+        ? {}
+        : { localMutationRecoveryStoreSnapshot: snapshot.localMutationRecoveryStoreSnapshot }),
     };
   }
 
   private restoreActionQueue(
+    ownerUserId: string,
     participant: LocalBackupUiRestoreActionQueueParticipant,
+    snapshot: LocalBackupUiRestoreActionQueuePreImage,
     context: LocalBackupUiRestoreStageOperationContext,
   ): Promise<void> {
     return context.runWriterMutation('action-queue', async () => {
       await context.checkpoint();
-      await participant.rollback();
+      const errors: string[] = [];
+      if (snapshot.localMutationRecoveryStoreSnapshot !== undefined) {
+        try {
+          await restoreLocalMutationRecoveryStoreSnapshot(
+            ownerUserId,
+            snapshot.localMutationRecoveryStoreSnapshot,
+          );
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      try {
+        await participant.rollback();
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+      }
       await context.checkpoint();
+      if (errors.length > 0) throw new Error(errors.join('; '));
     });
   }
 
@@ -1038,6 +1083,10 @@ export function createLocalBackupUiRestoreStageOperations(
   let archivePreflight: Promise<void> | undefined;
   const validateBeforeWrite = (): Promise<void> => archivePreflight ??= (async () => {
     if (!input.ownerUserId) return;
+    await validateLocalMutationRecoveryForFullBackupRestore(
+      input.backup?.localState,
+      input.ownerUserId,
+    );
     await preflightFocusArchiveActionQueue(input.ownerUserId,
       input.backup?.localState?.focusConflictArchives, input.backup?.localState?.actionQueue);
     await decodeFocusConflictArchiveRecord(snapshots?.deadLetters?.focusConflictArchives, input.ownerUserId);
