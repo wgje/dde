@@ -54,31 +54,6 @@
   }
 }
 
-.radar-orbit {
-  position: absolute;
-  left: 0;
-  top: 0;
-  transform: translate(-50%, -50%);
-  border: 1px solid rgba(53, 66, 56, 0.48);
-  border-radius: 50%;
-  transition:
-    width var(--radar-view-transition, 240ms) var(--pk-ease-standard, ease),
-    height var(--radar-view-transition, 240ms) var(--pk-ease-standard, ease),
-    border-color var(--radar-view-transition, 240ms) var(--pk-ease-standard, ease);
-  pointer-events: none;
-}
-
-.radar-orbit-candidate {
-  width: calc(var(--combo-r, 280px) * 1.75);
-  height: calc(var(--combo-r, 280px) * 1.12);
-}
-
-.radar-orbit-backup {
-  width: calc(var(--backup-r, 420px) * 1.7);
-  height: calc(var(--backup-r, 420px) * 1.02);
-  border-color: rgba(53, 66, 56, 0.28);
-}
-
 .radar-label {
   position: absolute;
   left: 0;
@@ -812,7 +787,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .radar-orbit,
   .radar-label,
   .radar-float,
   .radar-magnet-slide,
