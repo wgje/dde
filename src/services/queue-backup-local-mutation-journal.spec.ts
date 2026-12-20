@@ -125,14 +125,21 @@ describe('QueueBackup local mutation journal', () => {
     const { service } = fixture();
     const owner = crypto.randomUUID();
 
-    await expect(service.inspectLocalMutationJournalForReload(owner)).resolves.toBe('clear');
+    await expect(service.inspectLocalMutationJournalForReload(owner)).resolves.toMatchObject({
+      status: 'clear', reason: 'NO_PREPARED_INTENT', entries: [],
+    });
     await expect(service.prepareLocalMutationJournal(owner, intentInput(owner))).resolves.toMatchObject({ status: 'prepared' });
-    await expect(service.inspectLocalMutationJournalForReload(owner)).resolves.toBe('pending');
+    await expect(service.inspectLocalMutationJournalForReload(owner)).resolves.toMatchObject({
+      status: 'pending', reason: 'PREPARED_INTENT_NOT_CURRENT_COMMITTED',
+      entries: [expect.objectContaining({ disposition: 'not-current-committed' })],
+    });
 
     const record = await readRecord(owner);
     expect(record).toBeDefined();
     await putRecord({ ...record!, ownerUserId: 'foreign-owner' });
-    await expect(service.inspectLocalMutationJournalForReload(owner)).resolves.toBe('unreadable');
+    await expect(service.inspectLocalMutationJournalForReload(owner)).resolves.toMatchObject({
+      status: 'unreadable', reason: 'LOCAL_MUTATION_JOURNAL_UNREADABLE',
+    });
   });
 
   it('persists prepared evidence without runnable actions, then seals exactly once with the trusted authority', async () => {

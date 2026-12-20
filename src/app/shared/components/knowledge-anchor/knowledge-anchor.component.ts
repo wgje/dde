@@ -172,8 +172,8 @@ function loadPopoverModule(): Promise<typeof import('./knowledge-anchor-popover.
     .knowledge-anchor {
       --nf-field-surface: #fbfbff;
       --nf-field-text: #2f2b45;
-      --nf-field-muted: #77728d;
-      --nf-field-border: #b4afc9;
+      --nf-field-muted: #726d88;
+      --nf-field-border: #8b849f;
       --nf-field-hover: #8e88a8;
       --nf-field-focus: #6366f1;
       --nf-field-error: #b3261e;
@@ -184,7 +184,7 @@ function loadPopoverModule(): Promise<typeof import('./knowledge-anchor-popover.
       --nf-field-surface: #1e1c2b;
       --nf-field-text: #e6e3f5;
       --nf-field-muted: #aaa5c2;
-      --nf-field-border: #625d7c;
+      --nf-field-border: #79728f;
       --nf-field-hover: #928daa;
       --nf-field-focus: #a5b4fc;
       --nf-field-error: #f2b8b5;

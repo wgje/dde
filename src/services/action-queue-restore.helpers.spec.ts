@@ -7,6 +7,7 @@ import {
   mergeRestoredQueuedActions,
 } from './action-queue-restore.helpers';
 import type { PreferencePayload, QueuedAction } from './action-queue.types';
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { buildActionQueueEscapeExportJson } from './action-queue-escape-export.helpers';
 import { getSyncReplayReconciliationRetryDelay } from '../utils/sync-replay-reconciliation-error';
 
@@ -38,6 +39,20 @@ describe('action-queue-restore.helpers', () => {
         syncReplayReconciliationRetry: restored.syncReplayReconciliationRetry });
       expect(getSyncReplayReconciliationRetryDelay(result.queue[0], 'user-1', 100_000)).toBe(350_000);
       expect([current, restored]).toEqual(before);
+    },
+  );
+
+  it.each([mergeRestoredQueuedActions, mergeLoadedQueuedActionsWithBackup])(
+    'does not materialize omitted optional failure fields while merging identical actions', merge => {
+      const action = createQueuedPreferenceAction();
+      const before = structuredClone(action);
+      const result = merge([action], [structuredClone(action)]);
+      expect(result.queue).toHaveLength(1);
+      expect(result.queue[0]).not.toHaveProperty('lastError');
+      expect(result.queue[0]).not.toHaveProperty('errorType');
+      expect(canonicalizePersistedValue(result.queue[0]))
+        .toBe(canonicalizePersistedValue(action));
+      expect(action).toEqual(before);
     },
   );
 

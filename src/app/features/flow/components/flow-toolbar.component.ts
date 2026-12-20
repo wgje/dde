@@ -21,7 +21,7 @@ import type { FlowRelationDisplayMode } from '../services/flow-diagram-config.se
   template: `
     <!-- Share the same navigation template with the drawer: its boundary owns positioning. -->
     <ng-template #mobileNavigation>
-      <nav data-testid="flow-mobile-navigation" aria-label="流程图导航" class="flex items-center gap-2">
+      <nav data-testid="flow-mobile-navigation" aria-label="流程图导航" class="flex items-center gap-0">
         <!-- Keep the historical compact face; the transparent button owns the touch target. -->
         <button
           type="button"
@@ -301,7 +301,7 @@ import type { FlowRelationDisplayMode } from '../services/flow-diagram-config.se
     }
   `,
   styles: [`
-    .flow-mobile-nav-hit { display: flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 8px; background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+    .flow-mobile-nav-hit { display: flex; align-items: flex-start; justify-content: center; min-width: 44px; min-height: 44px; padding: 0; border: 0; border-radius: 8px; background: transparent; cursor: pointer; -webkit-tap-highlight-color: transparent; }
     .flow-mobile-nav-face { pointer-events: none; }
     .flow-mobile-nav-hit:active .flow-mobile-nav-face { filter: brightness(.94); }
     .flow-mobile-nav-hit:focus-visible { outline: none; }

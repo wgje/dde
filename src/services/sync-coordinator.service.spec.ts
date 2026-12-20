@@ -97,6 +97,7 @@ const mockSyncService = {
   saveOfflineSnapshot: vi.fn(),
   saveOfflineSnapshotAndWait: vi.fn().mockResolvedValue(undefined),
   loadOfflineSnapshot: vi.fn().mockReturnValue(null),
+  clearOfflineSnapshot: vi.fn(),
   clearOfflineCache: vi.fn(),
   loadProjectListMetadataFromCloud: vi.fn().mockResolvedValue([]),
   loadProjectsFromCloud: vi.fn().mockResolvedValue([]),
@@ -204,13 +205,13 @@ const mockRetryQueueService = {
   removeByEntities: vi.fn().mockReturnValue([]),
   removeConnectionsReferencingTasks: vi.fn().mockReturnValue([]),
   pressureEvents: 0,
-  clear: vi.fn(),
+  clear: vi.fn().mockResolvedValue(undefined),
 };
 
 const mockQueueBackupService = {
   restoreQueue: vi.fn().mockResolvedValue([]),
   restoreDeadLetters: vi.fn().mockResolvedValue([]),
-  inspectLocalMutationJournalForReload: vi.fn().mockResolvedValue('clear'),
+  inspectLocalMutationJournalForReload: vi.fn().mockResolvedValue({ status: 'clear', reason: 'NO_PREPARED_INTENT' }),
 };
 
 const mockBlackBoxSyncService = {
@@ -342,6 +343,8 @@ const mockChangeTrackerService = {
   clearProjectChanges: vi.fn(),
   getChangedProjectIds: vi.fn().mockReturnValue([]),
   hasProjectChanges: vi.fn().mockReturnValue(false),
+  getCurrentChangeRevision: vi.fn().mockReturnValue(1),
+  exportPendingChanges: vi.fn().mockReturnValue([]),
   clearAllChanges: vi.fn(),
   getOldestChangeAgeMs: vi.fn().mockReturnValue(0),
 };
@@ -557,7 +560,7 @@ describe('SyncCoordinatorService', () => {
     mockProjectStateService.hasAuthoritativeProjectCatalog.mockReset();
     mockProjectStateService.hasAuthoritativeProjectCatalog.mockReturnValue(true);
     mockQueueBackupService.inspectLocalMutationJournalForReload.mockReset();
-    mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValue('clear');
+    mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValue({ status: 'clear', reason: 'NO_PREPARED_INTENT' });
     mockTaskSyncOpsService.getTombstoneIdsWithStatus.mockReset();
     mockTaskSyncOpsService.getTombstoneIdsWithStatus.mockImplementation(async (projectId: string) => ({
       ids: await mockSyncService.getTombstoneIds(projectId),
@@ -594,6 +597,10 @@ describe('SyncCoordinatorService', () => {
     mockChangeTrackerService.getChangedProjectIds.mockReturnValue([]);
     mockChangeTrackerService.hasProjectChanges.mockReset();
     mockChangeTrackerService.hasProjectChanges.mockReturnValue(false);
+    mockChangeTrackerService.getCurrentChangeRevision.mockReset();
+    mockChangeTrackerService.getCurrentChangeRevision.mockReturnValue(1);
+    mockChangeTrackerService.exportPendingChanges.mockReset();
+    mockChangeTrackerService.exportPendingChanges.mockReturnValue([]);
 
     // 重置 mock signals
     mockSyncService.syncState.set(createMockSyncState());
@@ -631,6 +638,37 @@ describe('SyncCoordinatorService', () => {
     service.destroy();
 
     expect(mockRetryQueueService.clear).not.toHaveBeenCalled();
+  });
+
+  it('clearOfflineCache 等待 RetryQueue 清理完成后再归零待同步计数', async () => {
+    let resolveClear!: () => void;
+    mockRetryQueueService.clear.mockReturnValueOnce(new Promise<void>((resolve) => {
+      resolveClear = resolve;
+    }));
+    mockSyncStateService.update.mockClear();
+
+    const clearPromise = service.clearOfflineCache();
+
+    expect(mockRetryQueueService.clear).toHaveBeenCalledOnce();
+    expect(mockSyncService.clearOfflineSnapshot).not.toHaveBeenCalled();
+    expect(mockSyncStateService.update).not.toHaveBeenCalledWith({ pendingCount: 0 });
+
+    resolveClear();
+    await clearPromise;
+
+    expect(mockSyncService.clearOfflineSnapshot).toHaveBeenCalledWith(undefined);
+    expect(mockSyncStateService.update).toHaveBeenCalledWith({ pendingCount: 0 });
+  });
+
+  it('clearOfflineCache 在 RetryQueue 清理失败时拒绝且不归零待同步计数', async () => {
+    const failure = new Error('retry queue clear persistence failed');
+    mockRetryQueueService.clear.mockRejectedValueOnce(failure);
+    mockSyncStateService.update.mockClear();
+
+    await expect(service.clearOfflineCache()).rejects.toBe(failure);
+
+    expect(mockSyncService.clearOfflineSnapshot).not.toHaveBeenCalled();
+    expect(mockSyncStateService.update).not.toHaveBeenCalledWith({ pendingCount: 0 });
   });
 
   it('ActionQueue 已结算但 RetryQueue 仍有项目写入时应继续判定本地有待同步修改', () => {
@@ -683,21 +721,29 @@ describe('SyncCoordinatorService', () => {
     expect(mockProjectStateService.projects()).toEqual([localProject]);
   });
 
-  it('holds reload capture for pending or unreadable local mutation journals', async () => {
+  it('holds reload capture for pending, unsettled covered, or unreadable local mutation journals', async () => {
     vi.useRealTimers();
     try {
       const pendingBarrier = await service.beginReloadCheckpointBarrier();
       try {
-        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce('pending');
-        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled/i);
+        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce({ status: 'pending', reason: 'HISTORICAL_COMMITTED_INTENT_RETAINED' });
+        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled.*HISTORICAL_COMMITTED_INTENT_RETAINED/i);
       } finally {
         await pendingBarrier.release();
       }
 
+      const coveredBarrier = await service.beginReloadCheckpointBarrier();
+      try {
+        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce({ status: 'clear', reason: 'HISTORICAL_COMMITTED_INTENT_COVERED' });
+        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled.*HISTORICAL_COMMITTED_INTENT_COVERED/i);
+      } finally {
+        await coveredBarrier.release();
+      }
+
       const unreadableBarrier = await service.beginReloadCheckpointBarrier();
       try {
-        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce('unreadable');
-        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled/i);
+        mockQueueBackupService.inspectLocalMutationJournalForReload.mockResolvedValueOnce({ status: 'unreadable', reason: 'MALFORMED_OWNER_EVIDENCE' });
+        await expect(service.captureReloadWitness()).rejects.toThrow(/journal is not settled.*MALFORMED_OWNER_EVIDENCE/i);
       } finally {
         await unreadableBarrier.release();
       }
@@ -902,6 +948,7 @@ describe('SyncCoordinatorService', () => {
     mockRetryQueueService: () => mockRetryQueueService,
     mockConflictStorageService: () => mockConflictStorageService,
     mockLoggerCategory: () => mockLoggerCategory,
+    sessionRuntimeReset: () => injector.get(SessionRuntimeResetRegistry),
     mockConflictService: () => mockConflictService,
     mockProjectSyncOperationsService: () => mockProjectSyncOperationsService,
     mockBlackBoxSyncService: () => mockBlackBoxSyncService,

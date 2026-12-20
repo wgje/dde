@@ -66,6 +66,7 @@ Architectural expectations:
 - Text operations go through task services and stores.
 - Edits persist locally first.
 - UI should not wait for cloud sync before reflecting user input.
+- Text list press feedback paints on the outer rounded card contour for both unfinished and unassigned DOM shapes; nested create actions keep independent feedback.
 
 ## Flow View
 
@@ -219,9 +220,11 @@ keyboard shortcuts and local-first persistence are unchanged.
 
 ## Mobile Dock transparent entry
 
-The collapsed mobile Dock uses a transparent label/count and upward chevron with a 44px touch target. Focus is a secondary text action; the existing drawer and confirmation logic are unchanged. Isolated development previews: `/#/dev-preview/dock/mobile-entry` (tap to open), `/#/dev-preview/dock/mobile-open` (expanded result). Fixture data stays in page memory only.
+The collapsed mobile Dock uses a transparent label/count and upward chevron with a 44px touch target. In Focus the current task card owns the available viewport; the Dock entry stays visually subordinate. Isolated development previews: `/#/dev-preview/dock/mobile-entry` (tap to open), `/#/dev-preview/dock/mobile-open` (expanded result), `/#/dev-preview/dock/mobile-focus` (Focus main task), `/#/dev-preview/dock/mobile-focus-open` (drawer over the task), and `/#/dev-preview/dock/mobile-focus-preview` (candidate preview). Fixture data stays in page memory only.
 
-The expanded drawer's 96x44px drag handle separates hover, press, and drag feedback. A fine-pointer hover only changes the neutral bar contrast and raises it by 1px; it does not add a capsule background, glow, or widen the bar. Touch press compresses the bar without moving the sheet. Drag starts only after 6px of pointer movement; upward motion expands to the bounded 92dvh height, a drag released while expanded below 56px returns to the compact height, and a drag released after more than 120px or with downward velocity closes the drawer. Keyboard ArrowUp/Home expands and ArrowDown/End collapses before closing. Reduced-motion mode removes decorative transforms while retaining the same states and controls. The ready expanded result is `/#/dev-preview/dock/mobile-expanded`; all fixtures remain virtual and local to the preview.
+The expanded drawer keeps a 44px drag handle and follows the pointer after a 6px activation threshold. The same gesture can reverse direction; release chooses compact, expanded, or closed from distance and velocity. At the top of the list, a downward gesture can hand off to the drawer, while normal list movement keeps scrolling. In Focus, selecting a candidate replaces the sheet with a transparent wall preview; closing it returns to the current task, while confirming emits the task switch only after explicit action. Keyboard ArrowUp/Home expands and ArrowDown/End collapses before closing. Reduced-motion mode removes decorative transforms while retaining the same states and controls. The ready expanded result is `/#/dev-preview/dock/mobile-expanded`; all fixtures remain virtual and local to the preview.
+
+Desktop Focus keeps the quiet console card centered while the radar supplies sparse candidate and waiting rails. A selected candidate opens a text-first preview on the left wall with the confirmation action attached to the preview; the main card does not move. Isolated real-component previews: `/#/dev-preview/desktop-dock/main` and `/#/dev-preview/desktop-dock/radar-preview`.
 
 ## Archived task visibility boundary
 
@@ -302,9 +305,9 @@ This is not cross-tab serialization or a cryptographically bound snapshot receip
 
 ## Flow mobile detail layout and size (2026-12-07)
 
-User scope is layout and size only. Keep the existing parking fieldset, colored outline button tokens and all direct action events; do not add progressive disclosure, a primary filled action, or new interaction state. Omit an empty planning summary, tighten fieldset spacing and render the five existing task actions in equal grid columns with intrinsic height. Delete still emits into the existing confirmation. Desktop template and persistence contracts remain unchanged. Real in-memory preview: flow/detail-actions-mobile.
+The mobile detail drawer uses the surrounding theme. Its primary row shows complete or undo, add child, and More. More reveals parking planning, reminders, add sibling, archive, and delete. Delete uses the existing confirmation. Clicking More temporarily lifts a manual height cap, animates the drawer toward the intrinsic height within the viewport limit, and scrolls the action area into view when needed. Closing restores the manual cap. Reduced motion applies the target layout directly. Real in-memory fixtures: `flow/detail-actions-mobile`, `flow/detail-actions-more-mobile`, and `flow/detail-drag-released-mobile`.
 
-Mobile navigation keeps its historical compact face (6px padding, 16px icon, existing border/radius/theme) within a separate transparent 44px touch target. Its shared TemplateRef and drawer-boundary positioning are unchanged. Pointer/focus feedback follows the small rounded face. The template is projected outside its declaration host, so feedback must not depend on host-context ancestry. Real fixtures cover expanded and collapsed navigation, sidebar/text events and fresh initialization.
+Mobile navigation keeps its historical compact face (6px padding, 16px icon, existing border/radius/theme) within a separate transparent 44px touch target. Its shared TemplateRef and drawer-boundary positioning are unchanged. The two visible faces are top-aligned with zero flex gap so they sit close to the drawer edge without shrinking the touch targets. Pointer/focus feedback follows the small rounded face. The template is projected outside its declaration host, so feedback must not depend on host-context ancestry. Real fixtures cover expanded and collapsed navigation, sidebar/text events and fresh initialization.
 
 ## Flow detail gesture elasticity (2026-12-07)
 

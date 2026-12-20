@@ -63,6 +63,8 @@ interface FocusTaskSlotLike {
   waitStartedAt?: string | null;
   waitEndAt?: string | null;
   focusStatus?: string;
+  // Internal provenance, never accepted from or serialized to the API.
+  focusAuthorityAmbiguous?: boolean;
   isMaster?: boolean;
   isMain?: boolean;
 }
@@ -278,6 +280,77 @@ async function loadWidgetDeviceById(
   return (data as WidgetDeviceRow | null) ?? null;
 }
 
+interface WidgetBindingTouchResult {
+  matched: boolean;
+  errorMessage: string | null;
+}
+
+type WidgetBindingFinalizeResult =
+  | { status: 'matched'; errorMessage: null }
+  | { status: 'device_mismatch' | 'instance_mismatch'; errorMessage: null }
+  | { status: 'error'; errorMessage: string };
+
+async function touchWidgetDeviceBinding(
+  client: ReturnType<typeof createServiceRoleClient>,
+  input: {
+    device: WidgetDeviceRow;
+    tokenHash: string;
+    parsedToken: ReturnType<typeof parseWidgetToken>;
+    platform: WidgetPlatform;
+    capabilities: unknown;
+    nowIso: string;
+  },
+): Promise<WidgetBindingTouchResult> {
+  // Active-lookup contract forbids expires_at query predicates; re-check the snapshot at touch time.
+  const expiresAtMs = Date.parse(input.device.expires_at);
+  // The disabled-response path has no summary data to release, so a device-only touch is sufficient.
+  const nowMs = Date.parse(input.nowIso);
+  if (!Number.isFinite(expiresAtMs) || !Number.isFinite(nowMs) || expiresAtMs <= nowMs) {
+    return { matched: false, errorMessage: null };
+  }
+  let query = client
+    .from('widget_devices')
+    .update({
+      last_seen_at: input.nowIso,
+      updated_at: input.nowIso,
+      capabilities: input.capabilities,
+    })
+    .eq('id', input.device.id)
+    .eq('user_id', input.device.user_id)
+    .eq('platform', input.platform)
+    .eq('installation_id', input.device.installation_id)
+    .eq('secret_hash', input.device.secret_hash)
+    .eq('binding_generation', input.device.binding_generation)
+    .is('revoked_at', null);
+  query = input.parsedToken
+    ? query.is('token_hash', null)
+    : query.eq('token_hash', input.tokenHash);
+  const { data, error } = await query.select('id').maybeSingle();
+  return {
+    matched: !error && Boolean(data),
+    errorMessage: error?.message ?? null,
+  };
+}
+
+function interpretWidgetBindingFinalizeResult(
+  data: unknown,
+  errorMessage: string | null,
+): WidgetBindingFinalizeResult {
+  if (errorMessage) {
+    return { status: 'error', errorMessage };
+  }
+
+  const row = (Array.isArray(data) ? data[0] : data) as { status?: unknown } | null;
+  const status = row?.status;
+  if (status === 'matched' || status === 'device_mismatch' || status === 'instance_mismatch') {
+    return { status, errorMessage: null };
+  }
+  return {
+    status: 'error',
+    errorMessage: 'finalize_widget_summary_binding returned an invalid status',
+  };
+}
+
 function isUuidLike(value: string | null | undefined): value is string {
   return typeof value === 'string' && UUID_LIKE_PATTERN.test(value);
 }
@@ -365,7 +438,8 @@ function toSlotList(value: unknown): FocusTaskSlotLike[] {
 }
 
 function isMasterSlot(slot: FocusTaskSlotLike | null | undefined): boolean {
-  return slot?.isMaster === true || slot?.isMain === true;
+  return slot?.focusAuthorityAmbiguous !== true
+    && (slot?.isMaster === true || slot?.isMain === true);
 }
 
 function toStringArray(value: unknown): string[] {
@@ -412,11 +486,9 @@ function mapDockEntryToFocusSlot(entry: DockEntryLike, forceMaster = false): Foc
     estimatedMinutes: entry.expectedMinutes ?? null,
     waitMinutes: entry.waitMinutes ?? null,
     waitStartedAt: entry.waitStartedAt ?? null,
-    waitEndAt: entry.waitEndAt ?? (
-      entry.waitStartedAt && entry.waitMinutes
-        ? new Date(new Date(entry.waitStartedAt).getTime() + entry.waitMinutes * 60_000).toISOString()
-        : null
-    ),
+    waitEndAt: resolveWaitEndAt({
+      waitEndAt: entry.waitEndAt, waitStartedAt: entry.waitStartedAt, waitMinutes: entry.waitMinutes,
+    }),
     focusStatus: entry.status,
     isMaster,
     isMain: isMaster,
@@ -436,10 +508,138 @@ function applyMainTaskHint(slots: FocusTaskSlotLike[], mainTaskId: string | null
   });
 }
 
+interface EntryStatusAuthority {
+  kind: 'active' | 'completed' | 'ambiguous';
+  status?: string;
+  entry?: DockEntryLike;
+  statusAmbiguous?: boolean;
+  waitMetadataAmbiguous?: boolean;
+  mainAmbiguous?: boolean;
+  estimateAmbiguous?: boolean;
+}
+
+function hasSameEntryWaitMetadata(left: DockEntryLike, right: DockEntryLike): boolean {
+  return (left.waitMinutes ?? null) === (right.waitMinutes ?? null)
+    && (left.waitStartedAt ?? null) === (right.waitStartedAt ?? null)
+    && (left.waitEndAt ?? null) === (right.waitEndAt ?? null);
+}
+
+function buildEntryStatusAuthority(entries: DockEntryLike[]): Map<string, EntryStatusAuthority> {
+  const authority = new Map<string, EntryStatusAuthority>();
+  for (const entry of entries) {
+    if (typeof entry.taskId !== 'string' || entry.taskId.length === 0) continue;
+    const next: EntryStatusAuthority = entry.status === 'completed'
+      ? { kind: 'completed' }
+      : { kind: 'active', status: entry.status, entry };
+    const previous = authority.get(entry.taskId);
+    if (!previous) {
+      authority.set(entry.taskId, next);
+      continue;
+    }
+    if (previous.kind !== next.kind) {
+      authority.set(entry.taskId, { kind: 'ambiguous' });
+      continue;
+    }
+    if (previous.kind === 'completed') continue;
+    // A status conflict is terminal for this task: later duplicates must not
+    // resurrect a first-entry status, main flag, or wait window.
+    if (previous.statusAmbiguous) continue;
+    if (previous.status !== next.status) {
+      // Status conflict makes every duplicate field non-authoritative for this
+      // task. Keep it visible, but never retain a first-entry main or wait.
+      authority.set(entry.taskId, {
+        kind: 'active',
+        statusAmbiguous: true,
+        waitMetadataAmbiguous: true,
+        mainAmbiguous: true,
+        estimateAmbiguous: true,
+      });
+      continue;
+    }
+    if (!previous.entry) continue;
+    // Ambiguity is monotonic across every duplicate. Comparing each new entry
+    // with the first retained entry detects any disagreement without letting a
+    // later entry clear an earlier conflict.
+    const waitMetadataAmbiguous = previous.waitMetadataAmbiguous === true
+      || !hasSameEntryWaitMetadata(previous.entry, entry);
+    const mainAmbiguous = previous.mainAmbiguous === true
+      || ((previous.entry.isMain === true) !== (entry.isMain === true));
+    const estimateAmbiguous = previous.estimateAmbiguous === true
+      || (previous.entry.expectedMinutes ?? null) !== (entry.expectedMinutes ?? null);
+    if (waitMetadataAmbiguous || mainAmbiguous || estimateAmbiguous) {
+      authority.set(entry.taskId, {
+        kind: 'active',
+        status: previous.status,
+        entry: previous.entry,
+        waitMetadataAmbiguous: waitMetadataAmbiguous || undefined,
+        mainAmbiguous: mainAmbiguous || undefined,
+        estimateAmbiguous: estimateAmbiguous || undefined,
+      });
+    }
+  }
+  return authority;
+}
+
+function reconcileSlotWithEntryAuthority(
+  slot: FocusTaskSlotLike,
+  authority: Map<string, EntryStatusAuthority>,
+): FocusTaskSlotLike | null {
+  if (typeof slot.taskId !== 'string' || slot.taskId.length === 0) return slot;
+  const entryAuthority = authority.get(slot.taskId);
+  if (!entryAuthority) return slot;
+  // Completed and ambiguous duplicate IDs stay hidden. Only an explicitly
+  // active entry may revive a stale completed slot.
+  if (entryAuthority.kind !== 'active') return null;
+
+  const entry = entryAuthority.entry;
+  const revivedStatus = entryAuthority.statusAmbiguous
+    ? undefined
+    : entryAuthority.status
+      ?? (slot.focusStatus === 'completed' ? undefined : slot.focusStatus);
+  const mainOverride = entryAuthority.mainAmbiguous || entryAuthority.statusAmbiguous
+    ? { isMaster: false, isMain: false }
+    : {};
+  const base = {
+    ...slot, ...mainOverride, focusStatus: revivedStatus,
+    focusAuthorityAmbiguous: entryAuthority.statusAmbiguous === true,
+  };
+  if (entryAuthority.waitMetadataAmbiguous) {
+    // A status conflict makes every duplicate field non-authoritative; clear
+    // stale wait fields before any slot-level fallback can retain them.
+    return {
+      ...base,
+      waitMinutes: null,
+      waitStartedAt: null,
+      waitEndAt: null,
+    };
+  }
+  if (!entry) return base;
+
+  const waitStartedAt = entry.waitStartedAt ?? null;
+  const waitMinutes = entry.waitMinutes ?? null;
+  const waitEndAt = resolveWaitEndAt({
+    waitEndAt: entry.waitEndAt,
+    waitStartedAt,
+    waitMinutes,
+  });
+  return {
+    ...base,
+    // Planning estimate is independent from wait authority. If duplicate
+    // entries disagree, retain the slot estimate rather than choosing one.
+    estimatedMinutes: entryAuthority.estimateAmbiguous
+      ? slot.estimatedMinutes
+      : entry.expectedMinutes ?? null,
+    waitMinutes,
+    waitStartedAt,
+    waitEndAt,
+  };
+}
 function isCommandCenterEntry(entry: DockEntryLike): boolean {
-  return entry.isMain === true
+  return entry.status !== 'completed' && (
+    entry.isMain === true
     || entry.status === 'focusing'
-    || entry.lane === 'combo-select';
+    || entry.lane === 'combo-select'
+  );
 }
 
 function toLegacyFocusStateFromDockSnapshot(snapshot: DockSnapshotLike): FocusSessionStateLike {
@@ -462,29 +662,31 @@ function toLegacyFocusStateFromDockSnapshot(snapshot: DockSnapshotLike): FocusSe
   const commandCenterTasks = explicitMainEntry
     ? [mapDockEntryToFocusSlot(explicitMainEntry, true)]
     : (
-        mainTaskId && entryMap.has(mainTaskId)
+        mainTaskId && entryMap.has(mainTaskId) && entryMap.get(mainTaskId)!.status !== 'completed'
           ? [mapDockEntryToFocusSlot(entryMap.get(mainTaskId)!, true)]
-          : entries.filter(entry => entry.isMain === true).slice(0, 1).map(entry => mapDockEntryToFocusSlot(entry))
+          : entries.filter(entry => entry.isMain === true && entry.status !== 'completed').slice(0, 1).map(entry => mapDockEntryToFocusSlot(entry))
       );
 
   const comboSelectTasks = comboSelectIds.length > 0
     ? comboSelectIds
         .filter(taskId => taskId !== mainTaskId)
         .map(taskId => entryMap.get(taskId))
-        .filter((entry): entry is DockEntryLike => !!entry && entry.isMain !== true)
+        .filter((entry): entry is DockEntryLike => !!entry && entry.isMain !== true && entry.status !== 'completed')
       .map(entry => mapDockEntryToFocusSlot(entry))
     : entries
         .filter(entry => entry.taskId !== mainTaskId && entry.isMain !== true && entry.lane === 'combo-select')
+        .filter(entry => entry.status !== 'completed')
       .map(entry => mapDockEntryToFocusSlot(entry));
 
   const backupTasks = backupIds.length > 0
     ? backupIds
         .filter(taskId => taskId !== mainTaskId)
         .map(taskId => entryMap.get(taskId))
-        .filter((entry): entry is DockEntryLike => !!entry && entry.isMain !== true)
+        .filter((entry): entry is DockEntryLike => !!entry && entry.isMain !== true && entry.status !== 'completed')
       .map(entry => mapDockEntryToFocusSlot(entry))
     : entries
         .filter(entry => entry.taskId !== mainTaskId && entry.isMain !== true && entry.lane === 'backup')
+        .filter(entry => entry.status !== 'completed')
       .map(entry => mapDockEntryToFocusSlot(entry));
 
   return {
@@ -520,35 +722,53 @@ function toFocusSessionState(value: unknown): FocusSessionStateLike {
   if (dockSnapshot.focusSessionState && isPlainObject(dockSnapshot.focusSessionState)) {
     const state = toFocusSessionState(dockSnapshot.focusSessionState);
     const entryDerivedState = toLegacyFocusStateFromDockSnapshot(dockSnapshot);
+    const entryAuthority = buildEntryStatusAuthority(toDockEntryList(dockSnapshot.entries));
+    const reconcileSlots = (slots: FocusTaskSlotLike[]): FocusTaskSlotLike[] => slots
+      .map(slot => reconcileSlotWithEntryAuthority(slot, entryAuthority))
+      .filter((slot): slot is FocusTaskSlotLike => slot !== null);
     const commandCenterOrderIds = (state.commandCenterOrderIds?.length ?? 0) > 0
       ? state.commandCenterOrderIds
       : entryDerivedState.commandCenterOrderIds;
+    const activeCommandCenterOrderIds = (commandCenterOrderIds ?? [])
+      .filter(taskId => entryAuthority.get(taskId)?.kind !== 'completed'
+        && entryAuthority.get(taskId)?.kind !== 'ambiguous');
 
-    const commandCenterTasks: FocusTaskSlotLike[] =
+    const commandCenterTasks: FocusTaskSlotLike[] = reconcileSlots(
       (state.commandCenterTasks?.length ?? 0) > 0
         ? (state.commandCenterTasks ?? [])
-        : (entryDerivedState.commandCenterTasks ?? []);
-    const comboSelectTasks: FocusTaskSlotLike[] =
+        : (entryDerivedState.commandCenterTasks ?? []),
+    );
+    const comboSelectTasks: FocusTaskSlotLike[] = reconcileSlots(
       (state.comboSelectTasks?.length ?? 0) > 0
         ? (state.comboSelectTasks ?? [])
-        : (entryDerivedState.comboSelectTasks ?? []);
-    const backupTasks: FocusTaskSlotLike[] =
+        : (entryDerivedState.comboSelectTasks ?? []),
+    );
+    const backupTasks: FocusTaskSlotLike[] = reconcileSlots(
       (state.backupTasks?.length ?? 0) > 0
         ? (state.backupTasks ?? [])
-        : (entryDerivedState.backupTasks ?? []);
-    const derivedMainSlot = entryDerivedState.commandCenterTasks?.find(isMasterSlot) ?? null;
-    const hintedMainTaskId = derivedMainSlot?.taskId ?? null;
+        : (entryDerivedState.backupTasks ?? []),
+    );
+    const derivedMainSlot = entryDerivedState.commandCenterTasks?.find(isMasterSlot)
+      ?? [...commandCenterTasks, ...comboSelectTasks, ...backupTasks].find(isMasterSlot)
+      ?? null;
+    const reconciledDerivedMainSlot = derivedMainSlot
+      ? reconcileSlotWithEntryAuthority(derivedMainSlot, entryAuthority)
+      : null;
+    const hintedMainTaskId = reconciledDerivedMainSlot && isMasterSlot(reconciledDerivedMainSlot)
+      ? reconciledDerivedMainSlot.taskId ?? null
+      : null;
     const hasMainSlot = hintedMainTaskId
-      ? [...commandCenterTasks, ...comboSelectTasks, ...backupTasks].some(slot => slot.taskId === hintedMainTaskId)
+      ? [...commandCenterTasks, ...comboSelectTasks].some(slot => slot.taskId === hintedMainTaskId)
       : true;
-    const commandCenterTasksWithMain = !hasMainSlot && derivedMainSlot
-      ? [derivedMainSlot, ...commandCenterTasks]
+    const reconciledMainSlot = reconciledDerivedMainSlot;
+    const commandCenterTasksWithMain = !hasMainSlot && reconciledMainSlot
+      ? [reconciledMainSlot, ...commandCenterTasks]
       : commandCenterTasks;
 
     return {
       ...state,
-      isActive: dockSnapshot.focusMode === true || state.isActive === true,
-      commandCenterOrderIds,
+      isActive: dockSnapshot.focusMode === true,
+      commandCenterOrderIds: activeCommandCenterOrderIds,
       commandCenterTasks: applyMainTaskHint(commandCenterTasksWithMain, hintedMainTaskId),
       comboSelectTasks: applyMainTaskHint(comboSelectTasks, hintedMainTaskId),
       backupTasks: applyMainTaskHint(backupTasks, hintedMainTaskId),
@@ -556,7 +776,21 @@ function toFocusSessionState(value: unknown): FocusSessionStateLike {
   }
 
   if (typeof dockSnapshot.version === 'number' && dockSnapshot.version >= 2 && dockSnapshot.version <= 7) {
-    return toLegacyFocusStateFromDockSnapshot(dockSnapshot);
+    const legacyState = toLegacyFocusStateFromDockSnapshot(dockSnapshot);
+    const entryAuthority = buildEntryStatusAuthority(toDockEntryList(dockSnapshot.entries));
+    const reconcileSlots = (slots: FocusTaskSlotLike[] | undefined): FocusTaskSlotLike[] => (slots ?? [])
+      .map(slot => reconcileSlotWithEntryAuthority(slot, entryAuthority))
+      .filter((slot): slot is FocusTaskSlotLike => slot !== null);
+    return {
+      ...legacyState,
+      commandCenterTasks: reconcileSlots(legacyState.commandCenterTasks),
+      comboSelectTasks: reconcileSlots(legacyState.comboSelectTasks),
+      backupTasks: reconcileSlots(legacyState.backupTasks),
+      commandCenterOrderIds: (legacyState.commandCenterOrderIds ?? []).filter(taskId => {
+        const status = entryAuthority.get(taskId)?.kind;
+        return status === undefined || status === 'active';
+      }),
+    };
   }
 
   return {
@@ -587,38 +821,38 @@ function resolveCommandCenterSlots(state: FocusSessionStateLike): FocusTaskSlotL
   const commandCenter = (state.commandCenterTasks ?? []).filter(isRenderableFocusSlot);
   const comboSelect = (state.comboSelectTasks ?? []).filter(isRenderableFocusSlot);
   const fallbackOrdered: FocusTaskSlotLike[] = [];
+  const fallbackSeen = new Set<FocusTaskSlotLike>();
+  const pushFirstSeen = (slot: FocusTaskSlotLike | null) => {
+    if (!slot || fallbackSeen.has(slot)) return;
+    fallbackSeen.add(slot);
+    fallbackOrdered.push(slot);
+  };
+  // Explicit ordering is presentation authority, not proof of focus status.
+  // Retain neutral conflicted slots, behind eligible slots, in stable order.
+  const visibleOrder = (slots: FocusTaskSlotLike[]): FocusTaskSlotLike[] => [
+    ...slots.filter(slot => slot.focusAuthorityAmbiguous !== true),
+    ...slots.filter(slot => slot.focusAuthorityAmbiguous === true),
+  ].slice(0, 4);
   const focusingSlot = [
     ...commandCenter,
     ...comboSelect,
-  ].find(slot => slot.focusStatus === 'focusing') ?? null;
+  ].find(slot => slot.focusAuthorityAmbiguous !== true && slot.focusStatus === 'focusing') ?? null;
   const masterSlot = [
     ...commandCenter,
     ...comboSelect,
   ].find(isMasterSlot) ?? null;
 
-  if (focusingSlot) {
-    fallbackOrdered.push(focusingSlot);
-  }
-  if (masterSlot && !fallbackOrdered.includes(masterSlot)) {
-    fallbackOrdered.push(masterSlot);
-  }
-  for (const slot of comboSelect) {
-    if (!fallbackOrdered.includes(slot)) {
-      fallbackOrdered.push(slot);
-    }
-  }
-  for (const slot of commandCenter) {
-    if (!fallbackOrdered.includes(slot)) {
-      fallbackOrdered.push(slot);
-    }
-  }
+  pushFirstSeen(focusingSlot);
+  pushFirstSeen(masterSlot);
+  for (const slot of comboSelect) pushFirstSeen(slot);
+  for (const slot of commandCenter) pushFirstSeen(slot);
   if (orderedFromState.length > 0) {
     const masterTaskId = masterSlot?.taskId ?? null;
     const focusingTaskId = focusingSlot?.taskId ?? null;
     const hasMasterSlot = !masterTaskId || orderedFromState.some(slot => slot.taskId === masterTaskId);
     const hasFocusingSlot = !focusingTaskId || orderedFromState.some(slot => slot.taskId === focusingTaskId);
     if (hasMasterSlot && hasFocusingSlot) {
-      return orderedFromState.slice(0, 4);
+      return visibleOrder(orderedFromState);
     }
 
     const orderedWithPriority = [...fallbackOrdered];
@@ -630,18 +864,18 @@ function resolveCommandCenterSlots(state: FocusSessionStateLike): FocusTaskSlotL
         seenSlotKeys.add(slotKey);
       }
     }
-    return orderedWithPriority.slice(0, 4);
+    return visibleOrder(orderedWithPriority);
   }
-  return fallbackOrdered.slice(0, 4);
+  return visibleOrder(fallbackOrdered);
 }
 
 function pickPrimaryFocusSlot(state: FocusSessionStateLike): FocusTaskSlotLike | null {
-  return resolveCommandCenterSlots(state)[0]
+  return resolveCommandCenterSlots(state).find(slot => slot.focusAuthorityAmbiguous !== true)
     ?? null;
 }
 
 function isRenderableFocusSlot(slot: FocusTaskSlotLike | null | undefined): slot is FocusTaskSlotLike {
-  if (!slot) {
+  if (!slot || slot.focusStatus === 'completed') {
     return false;
   }
 
@@ -649,14 +883,15 @@ function isRenderableFocusSlot(slot: FocusTaskSlotLike | null | undefined): slot
     || typeof slot.inlineTitle === 'string' && slot.inlineTitle.trim().length > 0;
 }
 
-function resolveWaitEndAt(slot: FocusTaskSlotLike): string | null {
+function resolveWaitEndAt(slot: Pick<FocusTaskSlotLike, 'waitEndAt' | 'waitStartedAt' | 'waitMinutes'>): string | null {
   const explicit = normalizeIsoTimestamp(slot.waitEndAt ?? null);
   if (explicit) return explicit;
   const startedAt = normalizeIsoTimestamp(slot.waitStartedAt ?? null);
   if (!startedAt || typeof slot.waitMinutes !== 'number' || !Number.isFinite(slot.waitMinutes) || slot.waitMinutes <= 0) {
     return null;
   }
-  return new Date(new Date(startedAt).getTime() + Math.floor(slot.waitMinutes) * 60_000).toISOString();
+  const deadline = new Date(new Date(startedAt).getTime() + slot.waitMinutes * 60_000);
+  return Number.isFinite(deadline.getTime()) ? deadline.toISOString() : null;
 }
 
 function isWaitExpiredSlot(slot: FocusTaskSlotLike, nowMs = Date.now()): boolean {
@@ -796,6 +1031,36 @@ function summaryResponse(
     }
   }
   return jsonResponse(buildSummaryEnvelope(overrides), responseHeaders, status);
+}
+
+function summaryBindingMismatchResponse(
+  responseHeaders: Record<string, string>,
+  capabilities: ReturnType<typeof toPublicWidgetCapabilities>,
+  scope: 'device' | 'instance',
+): Response {
+  const device = scope === 'device';
+  return summaryResponse(responseHeaders, 401, {
+    error: device ? 'Widget binding changed during summary request' : 'Widget instance changed during summary request',
+    code: device ? 'BINDING_MISMATCH' : 'INSTANCE_BINDING_MISMATCH',
+    trustState: 'auth-required' as WidgetTrustState,
+    degradedReasons: [device ? 'binding-changed' : 'instance-binding-changed'],
+    capabilities,
+    warnings: ['open-app-to-finish-setup'],
+  });
+}
+
+function summaryTouchFailedResponse(
+  responseHeaders: Record<string, string>,
+  capabilities: ReturnType<typeof toPublicWidgetCapabilities>,
+): Response {
+  return summaryResponse(responseHeaders, 503, {
+    error: 'Failed to finalize widget summary request',
+    code: 'SUMMARY_TOUCH_FAILED',
+    trustState: 'provisional' as WidgetTrustState,
+    degradedReasons: ['summary-touch-failed'],
+    capabilities,
+    warnings: ['open-app-to-finish-setup'],
+  });
 }
 
 Deno.serve(async (req: Request) => {
@@ -1129,20 +1394,25 @@ Deno.serve(async (req: Request) => {
   const shouldRepairPushToken = capabilityDecision.pushAllowed && clientSupportsPush && pushTokenMissing;
   const publicCapabilities = toPublicWidgetCapabilities(capabilityDecision);
   if (!capabilityDecision.widgetEnabled || !capabilityDecision.refreshAllowed) {
-    const { error: disabledTouchError } = await client
-      .from('widget_devices')
-      .update({
-        last_seen_at: nowIso,
-        updated_at: nowIso,
-        capabilities: nextDeviceCapabilities,
-      })
-      .eq('id', device.id);
+    const disabledTouchNowIso = new Date().toISOString();
+    const disabledTouch = await touchWidgetDeviceBinding(client, {
+      device,
+      tokenHash,
+      parsedToken,
+      platform: body.platform,
+      capabilities: nextDeviceCapabilities,
+      nowIso: disabledTouchNowIso,
+    });
 
-    if (disabledTouchError) {
+    if (disabledTouch.errorMessage) {
       console.warn('[WidgetSummary] failed to persist disabled client context', {
         deviceId: redactId(device.id),
-        message: disabledTouchError.message,
+        message: disabledTouch.errorMessage,
       });
+    }
+
+    if (!disabledTouch.errorMessage && !disabledTouch.matched) {
+      return summaryBindingMismatchResponse(responseHeaders, publicCapabilities, 'device');
     }
 
     logWidgetEvent('widget_killswitch_applied', {
@@ -1232,13 +1502,14 @@ Deno.serve(async (req: Request) => {
   const dockTasksWatermark = normalizeIsoTimestamp(wave1.dockWatermark ?? null);
   const state = toFocusSessionState(latestSession?.session_state ?? null);
   const commandCenterSlots = resolveCommandCenterSlots(state);
-  const primarySlot = commandCenterSlots[0] ?? null;
-  const visibleDockSlots = commandCenterSlots.slice(1);
+  const primarySlot = commandCenterSlots.find(slot => slot.focusAuthorityAmbiguous !== true) ?? null;
+  const visibleDockSlots = commandCenterSlots.filter(slot => slot !== primarySlot);
+  const seenDockTaskIds = new Set<string>();
   const allDockSlots = [
     ...visibleDockSlots,
     ...(state.comboSelectTasks ?? []),
     ...(state.backupTasks ?? []),
-  ].filter((slot, index, slots) => {
+  ].filter(slot => slot.focusStatus !== 'completed').filter(slot => {
     if (slot.taskId && slot.taskId === primarySlot?.taskId) {
       return false;
     }
@@ -1246,7 +1517,9 @@ Deno.serve(async (req: Request) => {
     if (typeof taskId !== 'string' || taskId.length === 0) {
       return true;
     }
-    return slots.findIndex(candidate => candidate.taskId === taskId) === index;
+    if (seenDockTaskIds.has(taskId)) return false;
+    seenDockTaskIds.add(taskId);
+    return true;
   });
   const taskIds = uniqueIds([
     primarySlot?.taskId ?? null,
@@ -1363,7 +1636,8 @@ Deno.serve(async (req: Request) => {
       waitExpired: isWaitExpiredSlot(slot),
       focusStatus: slot.focusStatus ?? null,
       isMain: isMasterSlot(slot),
-      isFocused: position === 1 || slot.focusStatus === 'focusing',
+      isFocused: slot.focusAuthorityAmbiguous !== true
+        && (slot === primarySlot || slot.focusStatus === 'focusing'),
       valid: validTask && validProject,
     };
   };
@@ -1520,7 +1794,7 @@ Deno.serve(async (req: Request) => {
     commandCenter: {
       slots: commandCenterItems,
       mainTaskId: commandCenterItems.find(item => item.isMain)?.taskId ?? null,
-      focusedTaskId: commandCenterItems[0]?.taskId ?? null,
+      focusedTaskId: primarySlot?.taskId ?? null,
       backupCount,
     },
     blackBox: {
@@ -1575,7 +1849,7 @@ Deno.serve(async (req: Request) => {
     commandCenter: {
       slots: commandCenterItems,
       mainTaskId: commandCenterItems.find(item => item.isMain)?.taskId ?? null,
-      focusedTaskId: commandCenterItems[0]?.taskId ?? null,
+      focusedTaskId: primarySlot?.taskId ?? null,
       backupCount,
     },
     blackBox: {
@@ -1594,28 +1868,41 @@ Deno.serve(async (req: Request) => {
     ],
   });
 
-  const { error: touchError } = await client
-    .from('widget_devices')
-    .update({ last_seen_at: nowIso, updated_at: nowIso, capabilities: nextDeviceCapabilities })
-    .eq('id', device.id);
+  // A single RPC locks and revalidates both rows before any touch so device-only
+  // revokes cannot slip between separate device and instance CAS transactions.
+  const { data: finalizeData, error: finalizeError } = await client.rpc('finalize_widget_summary_binding', {
+    p_device_id: device.id,
+    p_user_id: device.user_id,
+    p_platform: body.platform,
+    p_installation_id: device.installation_id,
+    p_secret_hash: device.secret_hash,
+    p_token_hash: parsedToken ? null : tokenHash,
+    p_require_null_token_hash: Boolean(parsedToken),
+    p_binding_generation: device.binding_generation,
+    p_capabilities: nextDeviceCapabilities,
+    p_instance_id: instance.id,
+    p_host_instance_id: body.hostInstanceId,
+  });
+  const bindingFinalize = interpretWidgetBindingFinalizeResult(
+    finalizeData,
+    finalizeError?.message ?? null,
+  );
 
-  if (touchError) {
-    console.warn('[WidgetSummary] failed to update last_seen_at', {
+  if (bindingFinalize.status === 'error') {
+    console.warn('[WidgetSummary] failed to finalize binding touch', {
       deviceId: redactId(device.id),
-      message: touchError.message,
+      instanceId: redactId(instance.id),
+      message: bindingFinalize.errorMessage,
     });
+    return summaryTouchFailedResponse(responseHeaders, publicCapabilities);
   }
 
-  const { error: touchInstanceError } = await client
-    .from('widget_instances')
-    .update({ last_seen_at: nowIso, updated_at: nowIso })
-    .eq('id', instance.id);
-
-  if (touchInstanceError) {
-    console.warn('[WidgetSummary] failed to update instance last_seen_at', {
-      instanceId: redactId(instance.id),
-      message: touchInstanceError.message,
-    });
+  if (bindingFinalize.status !== 'matched') {
+    return summaryBindingMismatchResponse(
+      responseHeaders,
+      publicCapabilities,
+      bindingFinalize.status === 'device_mismatch' ? 'device' : 'instance',
+    );
   }
 
   logWidgetEvent('widget_summary_fetch_success', {

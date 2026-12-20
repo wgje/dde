@@ -1,12 +1,12 @@
 import { resolveBackupOwnerUserId, emptyDataSafetyMetadataRestoreCounts, readStageCount, readMetadataCounts } from './local-backup-file-preview.helpers';
-import { signal, inject, Injectable, computed } from '@angular/core';
+import { signal, inject, Injector, Injectable, computed } from '@angular/core';
 import { previewQueueEscapeFile, queueEscapeEvidenceForFile, restoreQueueEscapeFile, type QueueEscapeFile, type QueueEscapePreview } from './local-backup-queue-escape.helpers';
 import { readLatestQueueEscapeEvidence, type QueueEscapeEvidence } from './local-backup-queue-escape-evidence';
 import { LocalBackupService } from '../../../../services/local-backup.service';
 import { ImportService } from '../../../../services/import.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { LOCAL_BACKUP_CONFIG } from '../../../../config/local-backup.config';
-import type { Project } from '../../../../models';
+import type { Attachment, Project } from '../../../../models';
 import type { ExportData } from '../../../../services/export.service';
 import type { BackupData } from '../../../../../supabase/functions/_shared/backup-utils';
 import {
@@ -23,18 +23,55 @@ import {
 } from '../../../../services/import-backup-conversion.helpers';
 import { BackupDataSafetyMetadataRestoreService } from '../../../../services/backup-data-safety-metadata-restore.service';
 import { DisasterBackupService } from '../../../../services/disaster-backup.service';
+import { hasAttachmentCleanupEvidence } from '../../../../services/attachment-cleanup-quarantine.helpers';
+import { ProjectStateService } from '../../../../services/project-state.service';
+import { adaptDataSafetyExport } from '../../../../services/data-safety-export-evidence';
+import { serializeRawEvidence } from '../../../../services/data-safety-evidence-json';
 import {
   buildLocalBackupFilename,
   createLocalBackupTimestamp,
 } from '../../../../services/local-backup-file.helpers';
 import { AuthService } from '../../../../services/auth.service';
+import {
+  AttachmentRestoreHoldService,
+  type AttachmentRestoreHoldRunResult,
+  type AttachmentRestoreHoldTask,
+} from '../../../../services/attachment-restore-hold.service';
+import { AttachmentRestoreHoldRegistryService } from '../../../../services/attachment-restore-hold-registry.service';
+import type {
+  AttachmentRestoreHoldRegistryAcquireResult,
+} from '../../../../services/attachment-restore-hold-registry.types';
 import { AUTH_CONFIG } from '../../../../config/auth.config';
 import { LocalBackupUiRestoreTransactionService } from '../../../../services/local-backup-ui-restore-transaction.service';
+import { validateLocalMutationRecoveryForFullBackupRestore } from '../../../../services/local-mutation-recovery-full-backup.helpers';
 import { LocalBackupUiRestoreStageService } from '../../../../services/local-backup-ui-restore-stage.service';
 import type {
   LocalBackupUiRestoreStageProtocolResult,
 } from '../../../../services/local-backup-ui-restore-stage-protocol';
-import type { LocalBackupUiRestoreSource } from '../../../../services/local-backup-ui-restore-types';
+import type {
+  LocalBackupUiRestoreMarker,
+  LocalBackupUiRestoreSource,
+} from '../../../../services/local-backup-ui-restore-types';
+import {
+  assertOwnerFence,
+  captureRetryQueueDualSourceHoldBundle,
+  createRetryQueueDualSourceHoldOwnerFence,
+  decodeRetryQueueDualSourceHoldBundle,
+  RetryQueueDualSourceHoldError,
+  RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_MAX_TEXT_BYTES,
+  serializeRetryQueueDualSourceHoldBundle,
+  type RetryQueueDualSourceHoldBundle,
+  type RetryQueueDualSourceHoldOwnerFence,
+  type RetryQueueDualSourceHoldSummary,
+} from '../../../../services/retry-queue-dual-source-hold-bundle';
+import {
+  listRetryQueueDualSourceHoldDigests,
+  readRetryQueueDualSourceHoldRecord,
+  restoreRetryQueueDualSourceHoldBundle,
+  RETRY_QUEUE_DUAL_SOURCE_HOLD_LIST_DEFAULT_LIMIT,
+  serializeRetryQueueDualSourceHoldRecordForExport,
+} from '../../../../services/retry-queue-dual-source-hold-store';
+import { RetryQueueDualSourceRawSnapshotError } from '../../../../services/data-safety-indexeddb-retry-queue-local-state';
 
 export interface LocalBackupRestorePreview {
   projects: number;
@@ -70,6 +107,69 @@ interface PendingRestoreContext extends RestoreRunContext {
   source: LocalBackupUiRestoreSource;
 }
 
+export interface RetryQueueHoldSavedListState {
+  open: boolean;
+  items: string[];
+  nextCursor: string | null;
+  loading: boolean;
+  exportingContentDigest: string | null;
+  error: string;
+  notice: string;
+}
+
+interface RetryQueueHoldSavedListInternalState extends RetryQueueHoldSavedListState {
+  ownerUserId: string;
+  authIdentityFence: string;
+}
+
+function emptyRetryQueueHoldSavedListState(): RetryQueueHoldSavedListState {
+  return { open: false, items: [], nextCursor: null, loading: false, exportingContentDigest: null, error: '', notice: '' };
+}
+
+function emptyRetryQueueHoldSavedListInternalState(
+  ownerUserId = '',
+  authIdentityFence = '',
+): RetryQueueHoldSavedListInternalState {
+  return { ...emptyRetryQueueHoldSavedListState(), ownerUserId, authIdentityFence };
+}
+
+function publicRetryQueueHoldSavedListState(
+  state: RetryQueueHoldSavedListInternalState,
+): RetryQueueHoldSavedListState {
+  return {
+    open: state.open,
+    items: state.items,
+    nextCursor: state.nextCursor,
+    loading: state.loading,
+    exportingContentDigest: state.exportingContentDigest,
+    error: state.error,
+    notice: state.notice,
+  };
+}
+
+interface PendingRetryQueueHoldContext {
+  bundle: RetryQueueDualSourceHoldBundle | null;
+  summary: RetryQueueDualSourceHoldSummary | null;
+  generation: number;
+  ownerUserId: string;
+  authIdentityFence: string;
+  savedContentDigest: string | null;
+}
+
+type RetryQueueHoldOperationKind = 'export' | 'load' | 'restore' | 'reexport' | 'saved-list' | 'saved-export';
+interface RetryQueueHoldOperation {
+  readonly kind: RetryQueueHoldOperationKind;
+  readonly generation: number;
+  readonly ownerUserId: string;
+  readonly authIdentityFence: string;
+}
+
+interface AttachmentHoldOutcome {
+  missingCount: number;
+  objectCount: number;
+  registryRunId: string | null;
+}
+
 class RestoreContextChangedError extends Error {}
 class ActionQueueRestoreReadbackError extends Error {}
 
@@ -90,10 +190,13 @@ export class LocalBackupUIService {
   private readonly importService = inject(ImportService);
   private readonly logger = inject(LoggerService);
   private readonly authService = inject(AuthService);
+  private readonly attachmentRestoreHold = inject(AttachmentRestoreHoldService);
+  private readonly attachmentRestoreHoldRegistry = inject(AttachmentRestoreHoldRegistryService);
   private readonly actionQueue = inject(ActionQueueService);
   private readonly queueBackup = inject(QueueBackupService);
   private readonly metadataRestore = inject(BackupDataSafetyMetadataRestoreService);
   private readonly disasterBackup = inject(DisasterBackupService);
+  private readonly injector = inject(Injector);
   private readonly restoreTransaction = inject(LocalBackupUiRestoreTransactionService);
   private readonly restoreStages = inject(LocalBackupUiRestoreStageService);
 
@@ -106,6 +209,35 @@ export class LocalBackupUIService {
   readonly restoreResultMsg = signal<string>('');
   readonly isRestoringFromBackup = signal(false);
   readonly isExportingDataSafetyPackage = signal(false);
+  readonly isExportingDeviceLocalOriginal = signal(false);
+  readonly isExportingRetryQueueHold = signal(false);
+  readonly retryQueueHoldStep = signal<'idle' | 'loading' | 'preview' | 'restoring' | 'done' | 'error'>('idle');
+  readonly retryQueueHoldPreview = signal<RetryQueueDualSourceHoldSummary | null>(null);
+  readonly retryQueueHoldNotice = signal('');
+  readonly retryQueueHoldResult = signal('');
+  readonly retryQueueHoldError = signal('');
+  private readonly retryQueueHoldSavedState = signal<RetryQueueHoldSavedListInternalState>(
+    emptyRetryQueueHoldSavedListInternalState(),
+  );
+  readonly retryQueueHoldSaved = computed<RetryQueueHoldSavedListState>(() => {
+    const state = this.retryQueueHoldSavedState();
+    if (!state.open
+      || (state.ownerUserId === this.resolveRestoreOwnerUserId()
+        && state.authIdentityFence === this.authService.captureAuthIdentityFence())) {
+      return publicRetryQueueHoldSavedListState(state);
+    }
+    return {
+      ...emptyRetryQueueHoldSavedListState(),
+      open: true,
+      error: '账号或会话已变化；已清空旧账号列表，未导出任何内容。',
+    };
+  });
+  readonly isRetryQueueHoldBusy = computed(() => this.isExportingRetryQueueHold()
+    || this.retryQueueHoldStep() === 'loading'
+    || this.retryQueueHoldStep() === 'restoring'
+    || this.retryQueueHoldSavedState().loading
+    || this.retryQueueHoldSavedState().exportingContentDigest !== null);
+  readonly attachmentRestoreHoldStatus = signal<'idle' | 'acquiring' | 'held' | 'unknown'>('idle');
   readonly restoreOrigin = signal<'directory' | 'file'>('directory');
   readonly queueEscapePreview = signal<QueueEscapePreview | null>(null);
   private readonly queueEscapeEvidenceState = signal<QueueEscapeEvidence | null>(null);
@@ -117,6 +249,10 @@ export class LocalBackupUIService {
 
   private restoreGeneration = 0;
   private dataSafetyExportGeneration = 0;
+  private deviceLocalOriginalExportGeneration = 0;
+  private retryQueueHoldGeneration = 0;
+  private retryQueueHoldOperation: RetryQueueHoldOperation | null = null;
+  private pendingRetryQueueHold: PendingRetryQueueHoldContext | null = null;
   private pendingRestoreContext: PendingRestoreContext | null = null;
   private confirmRestorePromise: Promise<void> | null = null;
 
@@ -178,19 +314,42 @@ export class LocalBackupUIService {
 
     const generation = ++this.dataSafetyExportGeneration;
     const ownerUserId = this.resolveRestoreOwnerUserId();
+    const authFence = this.authService.captureAuthIdentityFence();
     this.isExportingDataSafetyPackage.set(true);
     try {
-      const { blob, deferredCloudUserState } = await this.disasterBackup.buildLocalBlob(projects, {
-        autoBackupEnabled: this.localBackupService.autoBackupEnabled(),
-        autoBackupIntervalMs: this.localBackupService.autoBackupIntervalMs(),
+      const result = await adaptDataSafetyExport({
+        strict: () => this.disasterBackup.buildLocalBlob(projects, {
+          autoBackupEnabled: this.localBackupService.autoBackupEnabled(),
+          autoBackupIntervalMs: this.localBackupService.autoBackupIntervalMs(),
+        }).then(value => ({ value, deferredCloudUserState: value.deferredCloudUserState })),
+        // Raw fallback only: resolve ProjectStateService lazily inside this provider callback so
+        // construction, normal restore, and strict export never construct it (no eager edge, no
+        // optional-inject error swallowing). Each invocation reads current authoritative entities.
+        readEvidence: (_error, context) => this.disasterBackup.readRawExportEvidence(
+          () => this.injector.get(ProjectStateService).getProjectsWithCurrentData(),
+          context,
+        ),
+        ownerUserId: () => this.resolveRestoreOwnerUserId(),
+        authFence: () => this.authService.captureAuthIdentityFence(),
+        initialOwnerUserId: ownerUserId,
+        initialAuthFence: authFence,
       });
       if (!this.isDataSafetyExportRunCurrent(generation, ownerUserId)) return;
 
+      if (result.kind === 'raw-evidence') {
+        this.downloadDataSafetyBlob(
+          new Blob([serializeRawEvidence(result.evidence).text], { type: 'application/json' }),
+          `nanoflow-export-evidence-${createLocalBackupTimestamp()}.json`,
+        );
+        alert('原始证据已导出；不可直接恢复。连接 identityVersion 无法校验，原始项目、任务、连接与本地队列证据已保留。');
+        return;
+      }
+
       this.downloadDataSafetyBlob(
-        blob,
+        result.value.blob,
         buildLocalBackupFilename(createLocalBackupTimestamp()),
       );
-      if (deferredCloudUserState) {
+      if (result.deferredCloudUserState) {
         alert('安全包已导出；云端用户状态本次未完整读取，包内 coverage.includesCloudUserState=false。');
       }
     } catch (error) {
@@ -200,6 +359,41 @@ export class LocalBackupUIService {
     } finally {
       if (generation === this.dataSafetyExportGeneration) {
         this.isExportingDataSafetyPackage.set(false);
+      }
+    }
+  }
+
+  /** Explicit, device-scoped original export for a corrupt/future fixed key. */
+  async handleDownloadDeviceLocalOriginal(): Promise<void> {
+    if (this.isExportingDeviceLocalOriginal()) return;
+
+    const generation = ++this.deviceLocalOriginalExportGeneration;
+    const authFence = this.authService.captureAuthIdentityFence();
+    this.isExportingDeviceLocalOriginal.set(true);
+    try {
+      if (!confirm('设备原件可能含其他账号数据，仅供检查，不能直接恢复。是否导出？')) return;
+      if (generation !== this.deviceLocalOriginalExportGeneration
+        || this.authService.captureAuthIdentityFence() !== authFence) {
+        alert('设备原件导出失败：身份已变化');
+        return;
+      }
+
+      const result = await this.disasterBackup.buildDeviceLocalOriginalBlob({ authFence });
+      if (generation !== this.deviceLocalOriginalExportGeneration
+        || this.authService.captureAuthIdentityFence() !== authFence) return;
+      if (!result) {
+        alert('没有可导出的异常原件');
+        return;
+      }
+      this.downloadDataSafetyBlob(result.blob, result.filename);
+    } catch (error) {
+      if (generation !== this.deviceLocalOriginalExportGeneration
+        || this.authService.captureAuthIdentityFence() !== authFence) return;
+      this.logger.error('导出设备原件失败', error instanceof Error ? error.message : String(error));
+      alert(`设备原件导出失败：${error instanceof Error ? error.message : '未知错误'}`);
+    } finally {
+      if (generation === this.deviceLocalOriginalExportGeneration) {
+        this.isExportingDeviceLocalOriginal.set(false);
       }
     }
   }
@@ -320,12 +514,41 @@ export class LocalBackupUIService {
     context: PendingRestoreContext,
     existingProjects: Project[],
   ): Promise<void> {
+    try {
+      await validateLocalMutationRecoveryForFullBackupRestore(
+        context.rawBackupData.localState,
+        context.ownerUserId,
+      );
+    } catch (error) {
+      if (!this.isRestoreContextCurrent(context)) return;
+      this.setRestoreError(
+        `本地变更恢复证据校验失败：${error instanceof Error ? error.message : String(error)}`,
+      );
+      return;
+    }
+    if (!this.ensureRestoreContextCurrent(context)) return;
     this.restoreStep.set('restoring');
     this.isRestoringFromBackup.set(true);
     let prepared = false;
     let runStarted = false;
     let transaction: Awaited<ReturnType<LocalBackupUiRestoreTransactionService['prepare']>> | null = null;
+    let preparedAborted = false;
     try {
+      const evidence = context.rawBackupData.localState?.attachmentRestoreHoldRegistry;
+      if (evidence !== undefined) {
+        // Imported receipts are read-only evidence. Preserve them before touching
+        // entities; rollback must not erase evidence of an attempted restore.
+        if (typeof evidence !== 'object' || evidence === null
+          || !('ownerUserId' in evidence) || evidence.ownerUserId !== context.ownerUserId) {
+          throw new Error('附件恢复保护证据的账号不匹配；请保留原始备份核对。');
+        }
+        this.requireRestoreContextCurrent(context);
+        const imported = await this.attachmentRestoreHoldRegistry.importEvidence(evidence, context.ownerUserId);
+        this.requireRestoreContextCurrent(context);
+        if (imported.rejected > 0 || imported.conflicts > 0) {
+          throw new Error('附件恢复保护证据需要核对，已保留原始记录，未开始本地恢复。');
+        }
+      }
       transaction = await this.restoreTransaction.prepare({
         ownerUserId: context.ownerUserId,
         source: context.source,
@@ -335,10 +558,17 @@ export class LocalBackupUIService {
           context.rawBackupData.localState?.actionQueue,
         ),
         blackBoxBackup: context.rawBackupData,
-        captureOfflineCommandStore: context.rawBackupData.localState?.dataSafety?.offlineCommandStore !== undefined,
+        captureOfflineCommandStore: context.rawBackupData.localState?.dataSafety?.offlineCommandStore !== undefined
+          || hasAttachmentCleanupEvidence({
+            metadata: context.rawBackupData.localState?.attachmentCleanupMetadata,
+            entries: context.rawBackupData.localState?.attachmentCleanupOutbox,
+          }),
       });
       prepared = true;
       this.requireRestoreContextCurrent(context);
+      const marker = transaction.marker();
+      const attachmentRestoreHold = await this.acquireAttachmentRestoreHold(context, marker);
+      await this.markAttachmentHoldRestoreRunning(context, attachmentRestoreHold);
       const operations = this.restoreStages.createOperations({
         ownerUserId: context.ownerUserId,
         data: context.data,
@@ -356,10 +586,11 @@ export class LocalBackupUIService {
       });
       runStarted = true;
       const result = await transaction.run(operations);
-      if (!this.isRestoreContextCurrent(context)) return;
-      this.completeRestoreResult(context, result);
+      if (!await this.finalizeAttachmentHold(context, attachmentRestoreHold, result)) return;
+      this.completeRestoreResult(context, result, attachmentRestoreHold);
     } catch (error: unknown) {
-      if (prepared && !runStarted && transaction) {
+      if (prepared && !runStarted && transaction && !preparedAborted) {
+        preparedAborted = true;
         await transaction.abortBeforeMutation().catch(abortError => {
           if (this.isRestoreContextCurrent(context)) {
             this.logger.error(
@@ -377,6 +608,15 @@ export class LocalBackupUIService {
         : '恢复过程中发生错误');
       this.restoreStep.set('error');
     } finally {
+      if (transaction && !runStarted && !preparedAborted) {
+        preparedAborted = true;
+        await transaction.abortBeforeMutation().catch(abortError => {
+          this.logger.error(
+            '未开始本地恢复时释放 prepared transaction 失败',
+            abortError instanceof Error ? abortError.message : String(abortError),
+          );
+        });
+      }
       this.isRestoringFromBackup.set(false);
       if (this.pendingRestoreContext === context) {
         this.pendingRestoreContext = null;
@@ -413,6 +653,497 @@ export class LocalBackupUIService {
     const evidence = this.queueEscapeEvidence();
     if (!evidence || evidence.ownerUserId !== this.resolveRestoreOwnerUserId()) return;
     this.downloadDataSafetyBlob(new Blob([evidence.sourceJson], { type: 'application/json' }), evidence.filename);
+  }
+
+  async handleExportRetryQueueHoldBundle(): Promise<void> {
+    if (this.isRetryQueueHoldBusy()
+      || this.retryQueueHoldOperation !== null
+      || this.retryQueueHoldStep() !== 'idle') return;
+    if (!confirm('证据包会保留本账号在两源中的队列内容，可能包含敏感字段；仅用于本地核对。是否导出？')) return;
+    const generation = ++this.retryQueueHoldGeneration;
+    const operation = this.beginRetryQueueHoldOperation(
+      'export',
+      generation,
+      this.resolveRestoreOwnerUserId(),
+      this.authService.captureAuthIdentityFence(),
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    this.retryQueueHoldError.set('');
+    this.retryQueueHoldNotice.set('');
+    this.isExportingRetryQueueHold.set(true);
+    try {
+      const bundle = await captureRetryQueueDualSourceHoldBundle(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      this.downloadDataSafetyBlob(
+        new Blob([serializeRetryQueueDualSourceHoldBundle(bundle)], { type: 'application/json' }),
+        `nanoflow-retry-queue-dual-source-hold-${createLocalBackupTimestamp()}.json`,
+      );
+      this.retryQueueHoldNotice.set('本账号证据包已导出。');
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+        this.retryQueueHoldStep.set('error');
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  async loadRetryQueueHoldPreviewFromFile(file: File): Promise<void> {
+    if (this.isRetryQueueHoldBusy() || this.retryQueueHoldOperation !== null) return;
+    const generation = ++this.retryQueueHoldGeneration;
+    const operation = this.beginRetryQueueHoldOperation(
+      'load',
+      generation,
+      this.resolveRestoreOwnerUserId(),
+      this.authService.captureAuthIdentityFence(),
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    this.pendingRetryQueueHold = null;
+    this.retryQueueHoldPreview.set(null);
+    this.retryQueueHoldNotice.set('');
+    this.retryQueueHoldResult.set('');
+    this.retryQueueHoldError.set('');
+    this.retryQueueHoldStep.set('loading');
+    try {
+      await assertOwnerFence(fence);
+      const rawText = await readBoundedRetryQueueHoldFile(file);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const decoded = await decodeRetryQueueDualSourceHoldBundle(rawText);
+      await assertOwnerFence(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      if (decoded.bundle.ownerUserId !== operation.ownerUserId) {
+        throw new RetryQueueDualSourceHoldError('owner-mismatch');
+      }
+      this.pendingRetryQueueHold = {
+        bundle: decoded.bundle,
+        summary: decoded.summary,
+        generation: operation.generation,
+        ownerUserId: operation.ownerUserId,
+        authIdentityFence: operation.authIdentityFence,
+        savedContentDigest: null,
+      };
+      this.retryQueueHoldPreview.set(decoded.summary);
+      this.retryQueueHoldStep.set('preview');
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        this.pendingRetryQueueHold = null;
+        this.retryQueueHoldPreview.set(null);
+        this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+        this.retryQueueHoldStep.set('error');
+      }
+    } finally {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        this.releaseRetryQueueHoldOperation(operation);
+        if (this.retryQueueHoldStep() === 'loading') {
+          this.pendingRetryQueueHold = null;
+          this.retryQueueHoldPreview.set(null);
+          this.retryQueueHoldError.set('证据包处理失败；未写回待同步队列。');
+          this.retryQueueHoldStep.set('error');
+        }
+      }
+    }
+  }
+
+  async confirmRetryQueueHoldRestore(): Promise<void> {
+    const pending = this.pendingRetryQueueHold;
+    const bundle = pending?.bundle ?? null;
+    if (!pending || !bundle || this.retryQueueHoldStep() !== 'preview' || this.retryQueueHoldOperation !== null) return;
+    const operation = this.beginRetryQueueHoldOperation(
+      'restore',
+      pending.generation,
+      pending.ownerUserId,
+      pending.authIdentityFence,
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    this.retryQueueHoldError.set('');
+    this.retryQueueHoldStep.set('restoring');
+    try {
+      const result = await restoreRetryQueueDualSourceHoldBundle(bundle, fence);
+      if (!this.ownsRetryQueueHoldOperation(operation) || this.pendingRetryQueueHold !== pending) return;
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed-after-commit'));
+        return;
+      }
+      pending.savedContentDigest = result.record.contentDigest;
+      pending.bundle = null;
+      pending.summary = null;
+      this.retryQueueHoldResult.set(result.metadataRetained
+        ? '隔离区已有相同证据内容，保留首次元数据；未写回待同步队列。'
+        : result.status === 'idempotent'
+          ? '证据已在隔离待核对区；未写回待同步队列。'
+          : '已保留到隔离待核对区；未写回待同步队列。');
+      this.retryQueueHoldStep.set('done');
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation) && this.pendingRetryQueueHold === pending) {
+        this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+        this.retryQueueHoldStep.set('error');
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  async handleDownloadRetryQueueHoldBundle(): Promise<void> {
+    const pending = this.pendingRetryQueueHold;
+    const contentDigest = pending?.savedContentDigest ?? null;
+    if (!pending || !contentDigest || this.retryQueueHoldOperation !== null) return;
+    const operation = this.beginRetryQueueHoldOperation(
+      'reexport',
+      pending.generation,
+      pending.ownerUserId,
+      pending.authIdentityFence,
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    try {
+      await assertOwnerFence(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const record = await readRetryQueueDualSourceHoldRecord(contentDigest, fence);
+      if (!record) throw new RetryQueueDualSourceHoldError('hold-store-conflict');
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const exported = await serializeRetryQueueDualSourceHoldRecordForExport(record);
+      await assertOwnerFence(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonRetryQueueHoldOperation(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      this.downloadDataSafetyBlob(
+        new Blob([exported], { type: 'application/json' }),
+        `nanoflow-retry-queue-dual-source-hold-${createLocalBackupTimestamp()}.json`,
+      );
+      this.retryQueueHoldResult.set('原件已重新导出；未写回待同步队列。');
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation) && this.pendingRetryQueueHold === pending) {
+        this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+        this.retryQueueHoldStep.set('error');
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  async toggleRetryQueueHoldSavedList(): Promise<void> {
+    const saved = this.retryQueueHoldSaved();
+    const internal = this.retryQueueHoldSavedState();
+    const identityChanged = internal.open
+      && (internal.ownerUserId !== this.resolveRestoreOwnerUserId()
+        || internal.authIdentityFence !== this.authService.captureAuthIdentityFence());
+    if (saved.open) {
+      this.closeRetryQueueHoldSavedList();
+      if (!identityChanged) return;
+    }
+    if (this.retryQueueHoldOperation !== null
+      || this.retryQueueHoldStep() === 'loading'
+      || this.retryQueueHoldStep() === 'restoring') return;
+    await this.loadRetryQueueHoldSavedPage(null, false);
+  }
+
+  async loadMoreRetryQueueHoldSaved(): Promise<void> {
+    const saved = this.retryQueueHoldSaved();
+    if (!saved.open
+      || !saved.nextCursor
+      || saved.loading
+      || saved.exportingContentDigest !== null
+      || this.retryQueueHoldOperation !== null) return;
+    await this.loadRetryQueueHoldSavedPage(saved.nextCursor, true);
+  }
+
+  closeRetryQueueHoldSavedList(): void {
+    if (this.retryQueueHoldOperation?.kind === 'saved-export') return;
+    if (this.retryQueueHoldOperation?.kind === 'saved-list') {
+      this.retryQueueHoldOperation = null;
+    }
+    this.retryQueueHoldSavedState.set(emptyRetryQueueHoldSavedListInternalState());
+  }
+
+  async exportSavedRetryQueueHoldRecord(contentDigest: string): Promise<void> {
+    if (typeof contentDigest !== 'string'
+      || !/^sha256:[a-f0-9]{64}$/.test(contentDigest)
+      || this.retryQueueHoldOperation !== null) return;
+    const operation = this.beginRetryQueueHoldOperation(
+      'saved-export',
+      this.retryQueueHoldGeneration,
+      this.resolveRestoreOwnerUserId(),
+      this.authService.captureAuthIdentityFence(),
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    this.updateRetryQueueHoldSaved({
+      exportingContentDigest: contentDigest,
+      error: '',
+      notice: '',
+    });
+    try {
+      const record = await readRetryQueueDualSourceHoldRecord(contentDigest, fence);
+      if (!record) throw new RetryQueueDualSourceHoldError('hold-store-conflict');
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonSavedRetryQueueHoldList(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const exported = await serializeRetryQueueDualSourceHoldRecordForExport(record);
+      await assertOwnerFence(fence);
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonSavedRetryQueueHoldList(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      this.downloadDataSafetyBlob(
+        new Blob([exported], { type: 'application/json' }),
+        `nanoflow-retry-queue-dual-source-hold-${createLocalBackupTimestamp()}.json`,
+      );
+      this.updateRetryQueueHoldSaved({
+        exportingContentDigest: null,
+        notice: '已核对并导出原包；未写回待同步队列。',
+      });
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        const message = this.retryQueueHoldSavedErrorMessage(error);
+        if (this.isRetryQueueHoldOwnerLoss(error)) {
+          this.resetRetryQueueHoldSavedForOwnerLoss(message);
+        } else {
+          this.updateRetryQueueHoldSaved({
+            exportingContentDigest: null,
+            error: message,
+          });
+        }
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  private async loadRetryQueueHoldSavedPage(
+    cursor: string | null,
+    append: boolean,
+  ): Promise<void> {
+    if (this.retryQueueHoldOperation !== null) return;
+    const operation = this.beginRetryQueueHoldOperation(
+      'saved-list',
+      this.retryQueueHoldGeneration,
+      this.resolveRestoreOwnerUserId(),
+      this.authService.captureAuthIdentityFence(),
+    );
+    const fence = this.createRetryQueueHoldOwnerFence(operation);
+    if (append) {
+      this.updateRetryQueueHoldSaved({ loading: true, error: '', notice: '' });
+    } else {
+      this.retryQueueHoldSavedState.set({
+        ...emptyRetryQueueHoldSavedListState(),
+        open: true,
+        loading: true,
+        ownerUserId: operation.ownerUserId,
+        authIdentityFence: operation.authIdentityFence,
+      });
+    }
+    try {
+      const page = await listRetryQueueDualSourceHoldDigests(fence, {
+        limit: RETRY_QUEUE_DUAL_SOURCE_HOLD_LIST_DEFAULT_LIMIT,
+        cursor,
+      });
+      if (!this.isRetryQueueHoldOperationCurrent(operation)) {
+        this.abandonSavedRetryQueueHoldList(operation, new RetryQueueDualSourceHoldError('owner-fence-changed'));
+        return;
+      }
+      const current = this.retryQueueHoldSavedState();
+      this.updateRetryQueueHoldSaved({
+        items: append ? [...current.items, ...page.digests] : page.digests,
+        nextCursor: page.nextCursor,
+        loading: false,
+      });
+    } catch (error) {
+      if (this.ownsRetryQueueHoldOperation(operation)) {
+        const message = this.retryQueueHoldSavedErrorMessage(error);
+        if (this.isRetryQueueHoldOwnerLoss(error)) {
+          this.resetRetryQueueHoldSavedForOwnerLoss(message);
+        } else {
+          this.updateRetryQueueHoldSaved({ loading: false, error: message });
+        }
+      }
+    } finally {
+      this.releaseRetryQueueHoldOperation(operation);
+    }
+  }
+
+  private updateRetryQueueHoldSaved(patch: Partial<RetryQueueHoldSavedListState>): void {
+    this.retryQueueHoldSavedState.update(state => ({ ...state, ...patch }));
+  }
+
+  private abandonSavedRetryQueueHoldList(
+    operation: RetryQueueHoldOperation,
+    error: RetryQueueDualSourceHoldError,
+  ): void {
+    if (!this.ownsRetryQueueHoldOperation(operation)) return;
+    const message = this.retryQueueHoldSavedErrorMessage(error);
+    if (this.isRetryQueueHoldOwnerLoss(error)) {
+      this.resetRetryQueueHoldSavedForOwnerLoss(message);
+      return;
+    }
+    this.updateRetryQueueHoldSaved({
+      loading: false,
+      exportingContentDigest: null,
+      error: message,
+    });
+  }
+
+  private isRetryQueueHoldOwnerLoss(error: unknown): boolean {
+    return error instanceof RetryQueueDualSourceHoldError
+      && (error.code === 'owner-fence-changed' || error.code === 'owner-mismatch');
+  }
+
+  private resetRetryQueueHoldSavedForOwnerLoss(message: string): void {
+    this.retryQueueHoldSavedState.set({
+      ...emptyRetryQueueHoldSavedListState(),
+      open: true,
+      error: message,
+      ownerUserId: this.resolveRestoreOwnerUserId(),
+      authIdentityFence: this.authService.captureAuthIdentityFence(),
+    });
+  }
+
+  private retryQueueHoldSavedErrorMessage(error: unknown): string {
+    if (error instanceof RetryQueueDualSourceHoldError) {
+      switch (error.code) {
+        case 'owner-fence-changed':
+        case 'owner-mismatch':
+          return '账号或会话已变化；已清空旧账号列表，未导出任何内容。';
+        case 'digest-mismatch':
+          return '已保存原件摘要校验失败；未导出任何内容。';
+        case 'invalid-bundle':
+        case 'non-canonical-bundle':
+          return '已保存原件结构校验失败；未导出任何内容。';
+        case 'bundle-too-large':
+        case 'source-too-large':
+        case 'decode-budget-exceeded':
+          return '已保存原件超过安全读取上限；未导出任何内容。';
+        case 'hold-store-unavailable':
+          return '已保存记录暂不可读取；未导出任何内容。';
+        case 'hold-store-conflict':
+          return '已保存记录损坏、缺失或发生变化；未导出任何内容。';
+        case 'hold-store-commit-unknown':
+          return '已保存记录状态未能确认；未导出任何内容。';
+        default:
+          return '读取已保存记录失败；未导出任何内容。';
+      }
+    }
+    return '读取已保存记录失败；未导出任何内容。';
+  }
+  cancelRetryQueueHold(): void {
+    if (this.retryQueueHoldStep() === 'restoring'
+      || this.retryQueueHoldOperation?.kind === 'restore') return;
+    this.retryQueueHoldGeneration += 1;
+    this.retryQueueHoldOperation = null;
+    this.isExportingRetryQueueHold.set(false);
+    this.pendingRetryQueueHold = null;
+    this.retryQueueHoldStep.set('idle');
+    this.retryQueueHoldPreview.set(null);
+    this.retryQueueHoldNotice.set('');
+    this.retryQueueHoldResult.set('');
+    this.retryQueueHoldError.set('');
+    this.retryQueueHoldSavedState.set(emptyRetryQueueHoldSavedListInternalState());
+  }
+
+  private beginRetryQueueHoldOperation(
+    kind: RetryQueueHoldOperationKind,
+    generation: number,
+    ownerUserId: string,
+    authIdentityFence: string,
+  ): RetryQueueHoldOperation {
+    const operation = Object.freeze({ kind, generation, ownerUserId, authIdentityFence });
+    this.retryQueueHoldOperation = operation;
+    return operation;
+  }
+
+  private ownsRetryQueueHoldOperation(operation: RetryQueueHoldOperation): boolean {
+    return this.retryQueueHoldOperation === operation;
+  }
+
+  private isRetryQueueHoldOperationCurrent(operation: RetryQueueHoldOperation): boolean {
+    return this.ownsRetryQueueHoldOperation(operation)
+      && operation.generation === this.retryQueueHoldGeneration
+      && operation.ownerUserId === this.resolveRestoreOwnerUserId()
+      && operation.authIdentityFence === this.authService.captureAuthIdentityFence();
+  }
+
+  private releaseRetryQueueHoldOperation(operation: RetryQueueHoldOperation): void {
+    if (!this.ownsRetryQueueHoldOperation(operation)) return;
+    this.retryQueueHoldOperation = null;
+    if (operation.kind === 'export') this.isExportingRetryQueueHold.set(false);
+  }
+
+  private abandonRetryQueueHoldOperation(
+    operation: RetryQueueHoldOperation,
+    error: RetryQueueDualSourceHoldError,
+  ): void {
+    if (!this.ownsRetryQueueHoldOperation(operation)) return;
+    this.releaseRetryQueueHoldOperation(operation);
+    this.pendingRetryQueueHold = null;
+    this.retryQueueHoldPreview.set(null);
+    this.retryQueueHoldError.set(this.retryQueueHoldErrorMessage(error));
+    this.retryQueueHoldStep.set('error');
+  }
+
+  private createRetryQueueHoldOwnerFence(
+    operation: RetryQueueHoldOperation,
+  ): RetryQueueDualSourceHoldOwnerFence {
+    const epoch = Math.max(1, operation.generation);
+    return createRetryQueueDualSourceHoldOwnerFence({
+      ownerUserId: operation.ownerUserId,
+      authIdentityFence: operation.authIdentityFence,
+      epoch,
+      verify: captured => this.isRetryQueueHoldOperationCurrent(operation)
+        && captured.ownerUserId === operation.ownerUserId
+        && captured.authIdentityFence === operation.authIdentityFence
+        && captured.epoch === epoch,
+    });
+  }
+  private retryQueueHoldErrorMessage(error: unknown): string {
+    if (error instanceof RetryQueueDualSourceRawSnapshotError) {
+      return '证据源读取失败或结构异常；未生成或写入证据包。';
+    }
+    if (!(error instanceof RetryQueueDualSourceHoldError)) {
+      return '证据包处理失败；未写回待同步队列。';
+    }
+    switch (error.code) {
+      case 'owner-fence-changed-after-commit':
+        return '证据已写入原账号隔离待核对区，但账号或会话已变化；未写回待同步队列。';
+      case 'owner-fence-changed':
+        return '账号或会话已变化；证据不会重绑到新账号，未写回待同步队列。';
+      case 'owner-mismatch':
+        return '证据包属于其他账号；未重绑账号。';
+      case 'digest-mismatch':
+        return '证据包摘要校验失败；未写入隔离区或待同步队列。';
+      case 'invalid-bundle':
+      case 'non-canonical-bundle':
+        return '证据包结构校验失败；未写入隔离区或待同步队列。';
+      case 'local-storage-unparseable':
+        return 'localStorage 原文无法解析；未生成或写入完整证据包。';
+      case 'snapshot-incomplete':
+        return '证据源读取不完整；未生成或写入完整证据包。';
+      case 'bundle-too-large':
+      case 'source-too-large':
+      case 'decode-budget-exceeded':
+        return '证据包超过安全读取上限；未写入隔离区或待同步队列。';
+      case 'hold-store-unavailable':
+      case 'hold-store-conflict':
+        return '隔离待核对区暂不可用或存在冲突；未写回待同步队列。';
+      case 'hold-store-commit-unknown':
+        return '隔离区写入结果未知；原证据仍保留，未写回待同步队列。请打开已保存列表核对。';
+      default:
+        return '证据包校验未通过；未写入隔离区或待同步队列。';
+    }
   }
 
   /** 取消/关闭恢复面板 */
@@ -661,7 +1392,17 @@ export class LocalBackupUIService {
   private completeRestoreResult(
     context: PendingRestoreContext,
     result: LocalBackupUiRestoreStageProtocolResult,
+    attachmentHold: { missingCount: number; objectCount: number },
   ): void {
+    // Presence metadata is not proof of bytes nor of a remote publish: any held
+    // object keeps the restore pending instead of reporting full success.
+    if (result.status === 'completed' && attachmentHold.objectCount > 0) {
+      if (!this.ensureRestoreContextCurrent(context)) return;
+      this.attachmentRestoreHoldStatus.set('held');
+      this.restoreResultMsg.set('本地已恢复，附件待确认');
+      this.restoreStep.set('done');
+      return;
+    }
     if (result.status === 'completed') {
       const importedCount = readStageCount(result.stageResults['projects']);
       this.completeSuccessfulRestore(context, importedCount, {
@@ -685,6 +1426,259 @@ export class LocalBackupUIService {
       ? '恢复所有权已丢失'
       : '恢复或回滚未能完成';
     this.setRestoreError(`${reason}；安全标记和写入冻结已保留，请勿继续编辑，等待恢复接管。`);
+  }
+
+  private async acquireAttachmentRestoreHold(
+    context: PendingRestoreContext,
+    marker: LocalBackupUiRestoreMarker,
+  ): Promise<AttachmentHoldOutcome> {
+    const runId = marker.runId;
+    const tasks = collectRestoreHoldTasks(context.rawBackupData);
+    const registryRequired = tasks.some(task => task.attachments.length > 0);
+    this.attachmentRestoreHoldStatus.set('acquiring');
+    this.requireRestoreContextCurrent(context);
+    if (registryRequired) await this.beginAttachmentHoldIntent(context, marker);
+    const hold = await this.attachmentRestoreHold.acquireBatchedRun({
+      ownerUserId: context.ownerUserId,
+      runId,
+      authFence: context.authIdentityFence,
+      tasks,
+    });
+    this.requireRestoreContextCurrent(context);
+    return this.resolveAttachmentHoldAcquire(context, runId, hold, registryRequired);
+  }
+
+  private async beginAttachmentHoldIntent(
+    context: PendingRestoreContext,
+    marker: LocalBackupUiRestoreMarker,
+  ): Promise<void> {
+    try {
+      await this.attachmentRestoreHoldRegistry.begin({
+        ownerUserId: context.ownerUserId,
+        runId: marker.runId,
+        actionQueueRestoreRunId: marker.actionQueueRestoreIdentity.restoreRunId,
+        sourceKind: marker.source.kind,
+        sourceChecksum: marker.source.checksum,
+        authFence: context.authIdentityFence,
+      });
+    } catch (error) {
+      this.attachmentRestoreHoldStatus.set('unknown');
+      throw new Error('附件保护意图未能持久记录，未开始本地恢复', { cause: error });
+    }
+  }
+
+  private async resolveAttachmentHoldAcquire(
+    context: PendingRestoreContext,
+    runId: string,
+    hold: AttachmentRestoreHoldRunResult,
+    registryRequired: boolean,
+  ): Promise<AttachmentHoldOutcome> {
+    if (hold.kind === 'not-required') {
+      if (registryRequired) {
+        const recorded = await this.recordAttachmentHoldAcquire(
+          context, runId, { kind: 'not-required' }, true,
+        );
+        if (!recorded) {
+          this.attachmentRestoreHoldStatus.set('unknown');
+          throw new Error('附件保护记录未确认，未开始本地恢复');
+        }
+      }
+      this.attachmentRestoreHoldStatus.set('idle');
+      return { missingCount: 0, objectCount: 0, registryRunId: null };
+    }
+    if (hold.kind !== 'held') {
+      await this.preserveUnconfirmedAttachmentHold(context, runId, hold, registryRequired);
+      throw new Error('附件恢复保护未确认，未开始本地恢复');
+    }
+    if (registryRequired) {
+      const recorded = await this.recordAttachmentHoldAcquire(context, runId, {
+        kind: 'held',
+        runId,
+        payloadDigest: hold.payloadDigest,
+        objectCount: hold.objectCount,
+        missingCount: hold.missingCount,
+        batchCount: hold.batchCount,
+      }, true);
+      if (!recorded) {
+        this.attachmentRestoreHoldStatus.set('unknown');
+        throw new Error('附件保护记录未确认，未开始本地恢复');
+      }
+    }
+    this.attachmentRestoreHoldStatus.set('held');
+    return {
+      missingCount: hold.missingCount,
+      objectCount: hold.objectCount,
+      registryRunId: registryRequired ? runId : null,
+    };
+  }
+
+  private async preserveUnconfirmedAttachmentHold(
+    context: PendingRestoreContext,
+    runId: string,
+    hold: Extract<AttachmentRestoreHoldRunResult, { kind: 'unknown' }>,
+    registryRequired: boolean,
+  ): Promise<void> {
+    this.attachmentRestoreHoldStatus.set('unknown');
+    // A timeout or partial acquire may already hold objects server-side. Keep the
+    // run and completed-batch evidence discoverable instead of hiding the hold.
+    this.recordUnconfirmedAttachmentHoldRun(context.ownerUserId, runId, hold.reason, {
+      completedBatches: hold.completedBatches,
+      totalBatches: hold.totalBatches,
+      failedBatchIndex: hold.failedBatchIndex,
+    });
+    if (!registryRequired) return;
+    await this.recordAttachmentHoldAcquire(context, runId, {
+      kind: 'unknown',
+      reason: hold.reason,
+      runId,
+      completedBatches: hold.completedBatches,
+      totalBatches: hold.totalBatches,
+      failedBatchIndex: hold.failedBatchIndex,
+    }, false);
+  }
+
+  private async finalizeAttachmentHold(
+    context: PendingRestoreContext,
+    hold: AttachmentHoldOutcome,
+    result: LocalBackupUiRestoreStageProtocolResult,
+  ): Promise<boolean> {
+    if (!this.isRestoreContextCurrent(context)) {
+      await this.recordAttachmentHoldOutcome(context, hold, 'ownership-lost');
+      return false;
+    }
+    // The transaction owns terminal evidence while its journal still fences
+    // writers. Repeating it here can race newly resumed edits or manufacture a
+    // late rollback conflict. Only ownership loss outside that path is recorded.
+    if (result.status === 'blocked' && result.ownershipLost) {
+      await this.recordAttachmentHoldOutcome(context, hold, 'ownership-lost');
+    }
+    if (result.status === 'blocked') this.attachmentRestoreHoldStatus.set('unknown');
+    return true;
+  }
+
+  private async recordAttachmentHoldAcquire(
+    context: PendingRestoreContext,
+    runId: string,
+    result: AttachmentRestoreHoldRegistryAcquireResult,
+    fatal: boolean,
+  ): Promise<boolean> {
+    try {
+      await this.attachmentRestoreHoldRegistry.recordAcquire({
+        ownerUserId: context.ownerUserId,
+        runId,
+        authFence: context.authIdentityFence,
+        result,
+      });
+      return true;
+    } catch (error) {
+      this.logger.error('附件保护获取结果记录失败', error instanceof Error ? error.message : String(error));
+      return !fatal;
+    }
+  }
+
+  private async markAttachmentHoldRestoreRunning(
+    context: PendingRestoreContext,
+    hold: AttachmentHoldOutcome,
+  ): Promise<void> {
+    if (!hold.registryRunId) return;
+    try {
+      await this.attachmentRestoreHoldRegistry.markRestoreRunning(
+        context.ownerUserId,
+        hold.registryRunId,
+        context.authIdentityFence,
+      );
+    } catch (error) {
+      this.attachmentRestoreHoldStatus.set('unknown');
+      throw new Error('附件保护恢复状态未能持久记录，未开始本地恢复', { cause: error });
+    }
+  }
+
+  private async recordAttachmentHoldOutcome(
+    context: PendingRestoreContext,
+    hold: AttachmentHoldOutcome,
+    outcome: 'restored-local' | 'rolled-back' | 'ownership-lost' | null,
+  ): Promise<boolean> {
+    if (!hold.registryRunId || outcome === null) return true;
+    try {
+      await this.attachmentRestoreHoldRegistry.recordRestoreOutcome({
+        ownerUserId: context.ownerUserId,
+        runId: hold.registryRunId,
+        authFence: context.authIdentityFence,
+        outcome,
+      });
+      return true;
+    } catch (error) {
+      this.logger.error('附件保护恢复结果记录失败', error instanceof Error ? error.message : String(error));
+      return false;
+    }
+  }
+
+  /**
+   * A durable hold may already exist server-side even when the client never got a
+   * reply (timeout / transport failure). Without a marker the run would be
+   * invisible and unexplainable, so record it as legacy fallback evidence before
+   * surfacing the error. The registry is authoritative; this list is never
+   * truncated and malformed raw bytes are preserved untouched.
+   */
+  private recordUnconfirmedAttachmentHoldRun(
+    ownerUserId: string,
+    runId: string,
+    reason: string,
+    progress?: { completedBatches: number; totalBatches: number; failedBatchIndex: number | null },
+  ): void {
+    try {
+      const key = 'nanoflow:attachment-restore-hold-runs:' + ownerUserId;
+      const registry = this.readHoldRunRegistry(key);
+      if (!registry.writable) {
+        this.logger.error('附件恢复保护 run 标记原始证据无法解析，保持原值不覆盖', key);
+        return;
+      }
+      const next = registry.entries.filter(entry => entry.runId !== runId);
+      next.push({
+        runId,
+        reason,
+        recordedAt: new Date().toISOString(),
+        ...(progress ? progress : {}),
+      });
+      localStorage.setItem(key, JSON.stringify(next));
+    } catch (error) {
+      this.logger.error('无法记录附件恢复保护 run 标记', error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  private readHoldRunRegistry(key: string): {
+    entries: Array<{
+      runId: string;
+      reason: string;
+      recordedAt: string;
+      completedBatches?: number;
+      totalBatches?: number;
+      failedBatchIndex?: number | null;
+    }>;
+    writable: boolean;
+  } {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return { entries: [], writable: true };
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return { entries: [], writable: false };
+      const entries = parsed.filter((entry): entry is {
+        runId: string;
+        reason: string;
+        recordedAt: string;
+        completedBatches?: number;
+        totalBatches?: number;
+        failedBatchIndex?: number | null;
+      } => {
+        if (!entry || typeof entry !== 'object') return false;
+        const record = entry as Record<string, unknown>;
+        return typeof record['runId'] === 'string' && typeof record['reason'] === 'string'
+          && typeof record['recordedAt'] === 'string';
+      });
+      return { entries, writable: entries.length === parsed.length };
+    } catch {
+      return { entries: [], writable: false };
+    }
   }
 
   private setRestoreError(message: string): void {
@@ -852,6 +1846,21 @@ export class LocalBackupUIService {
   }
 }
 
+async function readBoundedRetryQueueHoldFile(file: File): Promise<string> {
+  if (file.size > RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_MAX_TEXT_BYTES) {
+    throw new RetryQueueDualSourceHoldError('bundle-too-large');
+  }
+  const bytes = await file.arrayBuffer();
+  if (bytes.byteLength > RETRY_QUEUE_DUAL_SOURCE_HOLD_BUNDLE_MAX_TEXT_BYTES) {
+    throw new RetryQueueDualSourceHoldError('bundle-too-large');
+  }
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch {
+    throw new RetryQueueDualSourceHoldError('invalid-bundle');
+  }
+}
+
 async function captureRestoreFileSnapshot(
   source: File,
 ): Promise<{ file: File; sourceDigest: string; sourceJson: string }> {
@@ -909,4 +1918,32 @@ function stableSerialize(value: unknown): string {
     )).join(',')}}`;
   }
   return JSON.stringify(value) ?? 'undefined';
+}
+
+function collectRestoreHoldTasks(backup: BackupData): AttachmentRestoreHoldTask[] {
+  return (backup.tasks ?? []).map(task => ({
+    id: task.id,
+    projectId: task.projectId,
+    attachments: (task.attachments ?? []).map(attachment => {
+      const raw = attachment && typeof attachment === 'object'
+        ? attachment as Record<string, unknown>
+        : {};
+      return {
+        id: String(raw['id'] ?? ''),
+        type: (raw['type'] ?? 'file') as Attachment['type'],
+        name: String(raw['name'] ?? ''),
+        url: String(raw['url'] ?? ''),
+        ...(typeof raw['storageGeneration'] === 'string'
+          ? { storageGeneration: raw['storageGeneration'] }
+          : {}),
+        ...(typeof raw['deletedAt'] === 'string'
+          ? { deletedAt: raw['deletedAt'] }
+          : {}),
+        ...(typeof raw['thumbnailUrl'] === 'string'
+          ? { thumbnailUrl: raw['thumbnailUrl'] }
+          : {}),
+        createdAt: String(raw['createdAt'] ?? ''),
+      };
+    }),
+  }));
 }

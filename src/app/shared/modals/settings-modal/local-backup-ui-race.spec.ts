@@ -13,6 +13,7 @@ import { QueueBackupService } from '../../../../services/queue-backup.service';
 import { RetryQueueService } from '../../../core/services/sync/retry-queue.service';
 import { BackupDataSafetyMetadataRestoreService } from '../../../../services/backup-data-safety-metadata-restore.service';
 import { DisasterBackupService } from '../../../../services/disaster-backup.service';
+import { AttachmentRestoreHoldService } from '../../../../services/attachment-restore-hold.service';
 import {
   createLocalBackupUiRestoreStageOperations,
   LocalBackupUiRestoreStageService,
@@ -66,6 +67,9 @@ describe('LocalBackupUIService restore race boundaries', () => {
   const restoreTransaction = { prepare: vi.fn() };
   const restoreStages = { createOperations: vi.fn() };
   const logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
+  const attachmentRestoreHold = {
+    acquireBatchedRun: vi.fn(async () => ({ kind: 'not-required' as const })),
+  };
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -106,6 +110,7 @@ describe('LocalBackupUIService restore race boundaries', () => {
     });
     preparedRestoreRun.mockResolvedValue({ status: 'completed', stageResults: { projects: 1 } });
     restoreTransaction.prepare.mockResolvedValue({
+      marker: () => ({ runId: '11111111-1111-4111-8111-111111111111' }),
       verifyOwnership: vi.fn().mockResolvedValue(true),
       run: preparedRestoreRun,
       abortBeforeMutation: vi.fn().mockResolvedValue(undefined),
@@ -127,6 +132,7 @@ describe('LocalBackupUIService restore race boundaries', () => {
         { provide: ConflictStorageService, useValue: conflictStorage },
         { provide: BackupDataSafetyMetadataRestoreService, useValue: metadataRestore },
         { provide: DisasterBackupService, useValue: disasterBackup },
+        { provide: AttachmentRestoreHoldService, useValue: attachmentRestoreHold },
         { provide: LocalBackupUiRestoreTransactionService, useValue: restoreTransaction },
         { provide: LocalBackupUiRestoreStageService, useValue: restoreStages },
         { provide: LoggerService, useValue: logger },
@@ -178,6 +184,29 @@ describe('LocalBackupUIService restore race boundaries', () => {
     }));
     expect(restoreStages.createOperations).toHaveBeenCalledWith(expect.objectContaining({
       actionQueueRestore,
+    }));
+  });
+  it('captures a command-store preimage for cleanup-only restore evidence', async () => {
+    const backup = createBackupData({
+      dataSafety: { ownerUserId: 'user-1' },
+      attachmentCleanupOutbox: [{
+        source: 'cleanup-outbox',
+        ownerUserId: 'user-1',
+        path: 'user-1/project-1/task-1/cleanup-only.png',
+        operationId: 'cleanup-only-operation',
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:01:00.000Z',
+        sequence: 1,
+        attemptCount: 0,
+        bucketName: 'attachments',
+      }],
+    } as BackupData['localState']);
+    const service = TestBed.inject(LocalBackupUIService);
+    await preparePreview(service, backup);
+    await service.confirmRestore([]);
+
+    expect(restoreTransaction.prepare).toHaveBeenCalledWith(expect.objectContaining({
+      captureOfflineCommandStore: true,
     }));
   });
   it('preview 后 owner 切换时不得开始导入', async () => {
@@ -265,6 +294,7 @@ describe('LocalBackupUIService restore race boundaries', () => {
       finalize: vi.fn(async () => undefined),
     };
     restoreTransaction.prepare.mockResolvedValueOnce({
+      marker: () => ({ runId: '11111111-1111-4111-8111-111111111111' }),
       actionQueueRestore,
       abortBeforeMutation: vi.fn(async () => undefined),
       run: async (operations: LocalBackupUiRestoreStageOperations) => {

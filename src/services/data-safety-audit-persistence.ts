@@ -121,7 +121,7 @@ function isLastWriteExplain(value: unknown): value is DataSafetyLastWriteExplain
     && ['actor', 'entity', 'queueResult', 'rpcResult', 'lwwDecision', 'lastSyncTime']
       .every(key => !!value[key]);
 }
-function isStrictReplayEntry(value: unknown): value is DataSafetyReplayEntry { return isRecord(value) && isReplayEntry(value) && hasStrictAuditEvidence(value, true); }
+export function isStrictReplayEntry(value: unknown): value is DataSafetyReplayEntry { return isRecord(value) && isReplayEntry(value) && hasStrictAuditEvidence(value, true); }
 function isStrictLastWriteExplain(value: unknown): value is DataSafetyLastWriteExplain { return isRecord(value) && isLastWriteExplain(value) && hasStrictAuditEvidence(value, false); }
 
 function hasStrictAuditEvidence(value: Record<string, unknown>, replay: boolean): boolean {

@@ -5,6 +5,7 @@ import {
   mergeLegacyActionReviewEvidence,
   mergeLegacyDeadLetterEvidence,
 } from './action-queue-legacy-review-evidence.helpers';
+import { CanonicalValueError } from './action-queue-identity.helpers';
 
 function action(id: string, operationId: string, content: string): QueuedAction {
   return {
@@ -47,6 +48,19 @@ describe('legacy ActionQueue review evidence merge', () => {
     expect(merged.records).toHaveLength(1);
     expect(merged.records[0].capturedAt).toBe('2026-12-07T00:00:00.000Z');
     expect(merged.records[0].retainedVersions).toBeUndefined();
+  });
+
+  it('rejects non-JSON evidence before the JSON snapshot can flatten its type', () => {
+    const candidate = action('map-evidence', 'op-map', 'payload');
+    const mapPayload = candidate.payload as unknown as { task: Record<string, unknown> };
+    mapPayload.task.extra = new Map([['a', 1]]);
+    expect(() => mergeLegacyActionReviewEvidence([], [evidence(candidate)]))
+      .toThrow(CanonicalValueError);
+
+    const plain = action('plain-evidence', 'op-plain', 'payload');
+    const plainPayload = plain.payload as unknown as { task: Record<string, unknown> };
+    plainPayload.task.extra = {};
+    expect(mergeLegacyActionReviewEvidence([], [evidence(plain)]).changed).toBe(true);
   });
 
   it('keeps persisted JSON evidence idempotent after JSON round-trip normalization', () => {

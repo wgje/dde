@@ -2,28 +2,30 @@ import { Injectable } from '@angular/core';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { REQUEST_THROTTLE_CONFIG } from '../../../../config';
 import type { Task } from '../../../../models';
+import type { TaskTombstoneRow } from '../../../../models/supabase-auxiliary-types';
 import { nowISO } from '../../../../utils/date';
 import { isPermanentFailureError, PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { createRetryDeferredError, isRetryDeferredError } from '../../../../utils/retry-deferred-error';
-import {
-  getCompatibleTaskSelectFields,
-  getCompatibleTaskWriteRow,
-  markTaskCompletedAtColumnUnavailable,
-} from '../../../../utils/task-schema-compat';
-import { getUnsafeTaskWriteFields } from '../../../../utils/task-write-payload-integrity';
+import { isBrowserNetworkSuspendedWindow } from '../../../../utils/browser-network-suspension';
 import { supabaseErrorToError, type EnhancedError } from '../../../../utils/supabase-error';
 import { TaskSyncOperationsBase } from './task-sync-operations-base.service';
 import type {
   TaskActionQueueReplayInput,
+  TaskActionQueueReplayFence,
   TaskActionQueueReplayResult,
   TaskPushExecutionOutcome,
   TaskPushRequest,
-  TaskWriteRow,
 } from './task-sync-operations.types';
-import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import type { SyncRpcResult, TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import type { TaskReplayRemoteEvidenceReadResult } from '../../../../services/queue-conflict-recovery.helpers';
 import type { RetryQueueUnknownOutcomeReconcileResult } from './retry-queue.types';
 import { TaskSyncPushFailureController } from './task-sync-push-failure.controller';
 import { captureSyncResponseVersion } from './sync-response-version-guard';
+import {
+  assertTaskWritePayloadSafe,
+  doesRemoteTaskMatchExpectedWrite,
+  loadRemoteTaskWriteSnapshot,
+} from './task-sync-push-write-snapshot.helpers';
 
 type TaskPushEntryGuardResult =
   | { status: 'blocked'; result: boolean }
@@ -71,7 +73,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     writeIntent?: TaskWriteIntent,
     operationId?: string,
   ): Promise<boolean> {
-    this.assertTaskWritePayloadSafe(task, projectId);
+    assertTaskWritePayloadSafe(task, projectId);
 
     const request: TaskPushRequest = {
       task,
@@ -109,49 +111,169 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     }
   }
 
+  async readTaskReplayRemoteEvidence(
+    task: Task,
+    projectId: string,
+    ownerUserId: string,
+  ): Promise<TaskReplayRemoteEvidenceReadResult> {
+    if (!task?.id || !projectId || !ownerUserId) {
+      return { status: 'unavailable', reason: 'invalid-identity' };
+    }
+    if (isBrowserNetworkSuspendedWindow()) {
+      return { status: 'unavailable', reason: 'browser-suspended' };
+    }
+    const client = this.getSupabaseClient();
+    if (!client) return { status: 'unavailable', reason: 'client-unavailable' };
+    let sessionUserId: string | undefined;
+    try {
+      const { data: { session } } = await client.auth.getSession();
+      sessionUserId = session?.user?.id;
+    } catch {
+      return { status: 'unavailable', reason: 'session-unavailable' };
+    }
+    if (sessionUserId !== ownerUserId) {
+      return { status: 'unavailable', reason: 'owner-mismatch' };
+    }
+    try {
+      const { remoteRow } = await loadRemoteTaskWriteSnapshot(client, task, projectId);
+      if (remoteRow && (remoteRow['id'] !== task.id || remoteRow['project_id'] !== projectId)) {
+        return { status: 'unavailable', reason: 'remote-identity-mismatch' };
+      }
+      return {
+        status: 'ready',
+        evidence: {
+          ownerUserId,
+          projectId,
+          taskId: task.id,
+          readAt: new Date().toISOString(),
+          row: remoteRow ? structuredClone(remoteRow) : null,
+        },
+      };
+    } catch {
+      return { status: 'unavailable', reason: 'read-failed' };
+    }
+  }
+
   async pushTaskFromActionQueue(
     input: TaskActionQueueReplayInput,
   ): Promise<TaskActionQueueReplayResult> {
-    this.assertTaskWritePayloadSafe(input.task, input.projectId);
+    assertTaskWritePayloadSafe(input.task, input.projectId);
     const fence = this.createTaskReplayFence(input);
     if (!fence.isCurrent()) return { outcome: 'stale' };
 
     let client: SupabaseClient | null = null;
+    let clientError: unknown;
     try {
       client = this.supabase.isConfigured ? this.supabase.client() : null;
-    } catch {
+    } catch (error) {
       client = null;
+      clientError = error;
     }
     if (!fence.isCurrent()) return { outcome: 'stale' };
-    if (client) {
-      await this.primeTaskSyncRpcCapability();
-      if (!fence.isCurrent()) return { outcome: 'stale' };
-    }
-    if (!client || !this.shouldUseSyncRpc()) return await this.handoffTaskReplay(fence);
+    if (!client) return this.handleTaskReplayAmbiguousFailure(fence, 'client-unavailable', clientError);
+    const activeClient = client;
 
+    await this.primeTaskSyncRpcCapability();
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+
+    let sessionUserId: string | undefined;
     try {
-      const { data: { session } } = await client.auth.getSession();
-      if (!fence.isCurrent()) return { outcome: 'stale' };
-      if (session?.user?.id !== fence.sourceUserId) return await this.handoffTaskReplay(fence);
+      const { data: { session } } = await activeClient.auth.getSession();
+      sessionUserId = session?.user?.id;
+    } catch (error) {
+      return this.handleTaskReplayAmbiguousFailure(fence, 'session-read', error);
+    }
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    if (sessionUserId !== fence.sourceUserId) {
+      return this.handleTaskReplayAmbiguousFailure(fence, 'session-mismatch');
+    }
 
-      const request: TaskPushRequest = {
-        task: fence.durableTask,
+    const request: TaskPushRequest = {
+      task: fence.durableTask,
+      projectId: fence.projectId,
+      skipTombstoneCheck: false,
+      fromRetryQueue: false,
+      sourceUserId: fence.sourceUserId,
+      treatTombstoneAsPermanent: true,
+      writeIntent: fence.writeIntent,
+      operationId: fence.actionOperationId,
+      replayFence: fence,
+    };
+
+    let observedTombstone: TaskTombstoneRow | null;
+    try {
+      observedTombstone = await this.readTaskRemoteTombstone(
+        activeClient,
+        request,
+        fence.leaseSignal,
+      );
+    } catch (error) {
+      return this.handleTaskReplayAmbiguousFailure(fence, 'tombstone-read', error);
+    }
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    if (observedTombstone) {
+      return this.createRemoteTombstoneReplayConflict(fence, observedTombstone);
+    }
+
+    // 每次 ActionQueue 重放前先核对完整远端快照：只有 owner/session/fence/tombstone
+    // 与完整 normalized row 全部成立时，才允许把“上一轮响应缺失”结算为 applied。
+    const requestVersion = captureSyncResponseVersion(fence.durableTask);
+    const requestTaskSnapshot = structuredClone(fence.durableTask);
+    const preflightProof = await this.proveTaskRpcReconciliation({
+      client: activeClient,
+      task: requestTaskSnapshot,
+      projectId: fence.projectId,
+      ownerUserId: fence.sourceUserId,
+      operationId: fence.actionOperationId,
+      originalResponsePresent: false,
+      receiptPresent: false,
+      reason: 'preflight_remote_row_match',
+      responseUpdatedAt: null,
+      baselineUpdatedAt: requestVersion.updatedAt,
+      requireStrictlyNewerThanBaseline: false,
+      isStillCurrent: fence.isCurrent,
+    });
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    if (preflightProof.status === 'proven') {
+      this.beginTaskReplayTransportAudit(request, fence.actionOperationId, requestVersion);
+      this.attachTaskRpcReconciliationEvidence(request, preflightProof.evidence, 'reconciled');
+      this.recordTaskRpcWriteAudit(request);
+      this.logger.info('queue-only task replay preflight reconciled committed remote write', {
+        taskId: fence.durableTask.id,
         projectId: fence.projectId,
-        skipTombstoneCheck: false,
-        fromRetryQueue: false,
-        sourceUserId: fence.sourceUserId,
-        treatTombstoneAsPermanent: true,
-        writeIntent: fence.writeIntent,
         operationId: fence.actionOperationId,
-        replayFence: fence,
+        stage: 'preflight',
+        reconciliationReason: preflightProof.evidence.reason,
+      });
+      return { outcome: 'applied' };
+    }
+    if (preflightProof.status === 'deleted') {
+      this.beginTaskReplayTransportAudit(request, fence.actionOperationId, requestVersion);
+      this.attachTaskRpcReconciliationEvidence(request, preflightProof.evidence, 'conflict');
+      this.recordTaskRpcWriteAudit(request);
+      return {
+        outcome: 'conflict',
+        error: this.createTaskRpcReconciliationConflictError(
+          fence.durableTask,
+          fence.projectId,
+          undefined,
+          preflightProof.evidence,
+          fence.actionOperationId,
+        ),
       };
-      if (await this.isTaskRemoteTombstoned(client, request, fence.leaseSignal)) {
-        return fence.isCurrent() ? { outcome: 'deferred' } : { outcome: 'stale' };
-      }
-      if (!fence.isCurrent()) return { outcome: 'stale' };
-
-      const requestVersion = captureSyncResponseVersion(fence.durableTask);
-      const result = await this.syncRpcClient!.upsertTask({
+    }
+    if (preflightProof.status === 'tombstoned') {
+      return this.createRemoteTombstoneReplayConflict(fence, preflightProof.tombstone);
+    }
+    if (preflightProof.status === 'unknown') {
+      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    }
+    if (!this.shouldUseSyncRpc()) {
+      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    }
+    let result: SyncRpcResult;
+    try {
+      result = await this.syncRpcClient!.upsertTask({
         operationId: fence.actionOperationId,
         task: fence.durableTask,
         projectId: fence.projectId,
@@ -160,31 +282,235 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         abortSignal: fence.leaseSignal,
         isCurrent: fence.isCurrent,
       });
-      return this.classifyTaskReplayResult(result, fence)
-        ?? await this.handoffTaskReplay(fence);
-    } catch {
-      return fence.isCurrent()
-        ? await this.handoffTaskReplay(fence)
-        : { outcome: 'stale' };
+    } catch (error) {
+      this.beginTaskReplayTransportAudit(request, fence.actionOperationId, requestVersion);
+      return await this.settleTaskReplayAfterUncertainDispatch(
+        activeClient,
+        fence,
+        request,
+        { error },
+      );
     }
+
+    const receipt = this.classifyTaskWriteReceipt(
+      result,
+      fence.durableTask.id,
+      fence.actionOperationId,
+      fence.projectId,
+    );
+    if ((result.status === 'applied' || result.status === 'idempotent-replay')
+      && receipt === 'exact'
+      && result.reason !== 'replay_fence_stale'
+      && fence.isCurrent()) {
+      return { outcome: 'applied' };
+    }
+
+    this.beginTaskRpcWriteAudit(request, fence.actionOperationId, result, requestVersion);
+    if (!fence.isCurrent() || result.reason === 'replay_fence_stale') {
+      this.recordTaskRpcWriteAudit(request);
+      return { outcome: 'stale' };
+    }
+
+    if (this.isUnsupportedAttachmentStaleTaskPayload(result, fence.writeIntent)) {
+      this.recordTaskRpcWriteAudit(request);
+      if (!fence.isCurrent()) return { outcome: 'stale' };
+      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    }
+
+    if (this.isStaleTaskPayloadRejection(result, fence.writeIntent)) {
+      if (receipt === 'invalid') {
+        this.recordTaskRpcWriteAudit(request);
+        return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+      }
+      const reconciliation = await this.reconcileStaleTaskPayloadNoop({
+        client: activeClient,
+        result,
+        task: fence.durableTask,
+        requestTaskSnapshot,
+        currentTask: this.taskStore?.getTask(fence.durableTask.id) ?? null,
+        projectId: fence.projectId,
+        requestVersion,
+        sourceUserId: fence.sourceUserId,
+        ownerUserId: fence.sourceUserId,
+        writeIntent: fence.writeIntent,
+        operationId: fence.actionOperationId,
+        auditRequest: request,
+        isStillCurrent: fence.isCurrent,
+      });
+      this.recordTaskRpcWriteAudit(request);
+      if (!fence.isCurrent()) return { outcome: 'stale' };
+      if (reconciliation.status === 'reconciled') {
+        this.logger.info('queue-only task replay reconciled verified stale_task_payload no-op', {
+          taskId: fence.durableTask.id,
+          projectId: fence.projectId,
+          operationId: fence.actionOperationId,
+          remoteUpdatedAt: result.remoteUpdatedAt,
+          reconciliationReason: 'stale_task_payload_remote_row_match',
+        });
+        return { outcome: 'applied' };
+      }
+      if (reconciliation.status === 'conflict') {
+        return {
+          outcome: 'conflict',
+          error: this.createTaskRpcReconciliationConflictError(
+            fence.durableTask,
+            fence.projectId,
+            result,
+            reconciliation.evidence,
+            fence.actionOperationId,
+          ),
+        };
+      }
+      if (reconciliation.status === 'tombstoned') {
+        return this.createRemoteTombstoneReplayConflict(fence, reconciliation.tombstone);
+      }
+      if (receipt === 'exact') {
+        return this.classifyTaskReplayResult(result, fence)
+          ?? { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+      }
+      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    }
+
+    const classified = this.classifyTaskReplayResult(result, fence);
+    if (classified) {
+      this.recordTaskRpcWriteAudit(request);
+      return classified;
+    }
+    return await this.settleTaskReplayAfterUncertainDispatch(
+      activeClient,
+      fence,
+      request,
+      { response: result },
+    );
   }
 
-  private assertTaskWritePayloadSafe(task: Task, projectId: string): void {
-    const unsafeFields = getUnsafeTaskWriteFields(task);
-    if (unsafeFields.length === 0) {
-      return;
+  private async settleTaskReplayAfterUncertainDispatch(
+    client: SupabaseClient,
+    fence: TaskActionQueueReplayFence,
+    request: TaskPushRequest,
+    dispatch: { response?: SyncRpcResult; error?: unknown },
+  ): Promise<TaskActionQueueReplayResult> {
+    if (!fence.isCurrent()) {
+      this.recordTaskRpcWriteAudit(request);
+      return { outcome: 'stale' };
     }
 
-    throw new PermanentFailureError(
-      'Task write payload is incomplete; refusing queue or RPC write',
-      undefined,
-      {
-        operation: 'pushTaskPayloadValidation',
-        taskId: typeof task?.id === 'string' ? task.id : null,
-        projectId,
-        unsafeFields,
-      },
-    );
+    const response = dispatch.response;
+    const responseReceipt = response
+      ? this.classifyTaskWriteReceipt(
+        response,
+        fence.durableTask.id,
+        fence.actionOperationId,
+        fence.projectId,
+      )
+      : 'missing';
+    const responseUpdatedAt = response?.remoteUpdatedAt ?? response?.serverUpdatedAt ?? null;
+    const proof = await this.proveTaskRpcReconciliation({
+      client,
+      task: fence.durableTask,
+      projectId: fence.projectId,
+      ownerUserId: fence.sourceUserId,
+      operationId: fence.actionOperationId,
+      originalResponsePresent: response !== undefined,
+      receiptPresent: responseReceipt === 'exact',
+      reason: 'post_dispatch_remote_row_match',
+      responseUpdatedAt,
+      baselineUpdatedAt: fence.durableTask.updatedAt ?? null,
+      requireStrictlyNewerThanBaseline: false,
+      isStillCurrent: fence.isCurrent,
+    });
+
+    if (!fence.isCurrent()) {
+      this.recordTaskRpcWriteAudit(request);
+      return { outcome: 'stale' };
+    }
+    if (proof.status === 'proven' && responseReceipt !== 'invalid') {
+      this.attachTaskRpcReconciliationEvidence(request, proof.evidence);
+      this.recordTaskRpcWriteAudit(request);
+      this.logger.info('queue-only task replay reconciled committed remote write', {
+        taskId: fence.durableTask.id,
+        projectId: fence.projectId,
+        operationId: fence.actionOperationId,
+        stage: 'post-dispatch',
+        reconciliationReason: proof.evidence.reason,
+      });
+      return { outcome: 'applied' };
+    }
+    if (proof.status === 'deleted') {
+      this.attachTaskRpcReconciliationEvidence(request, proof.evidence, 'conflict');
+      this.recordTaskRpcWriteAudit(request);
+      this.logger.warn('queue-only task replay observed a fresh deleted task row during reconciliation', {
+        taskId: fence.durableTask.id,
+        projectId: fence.projectId,
+        operationId: fence.actionOperationId,
+      });
+      return {
+        outcome: 'conflict',
+        error: this.createTaskRpcReconciliationConflictError(
+          fence.durableTask,
+          fence.projectId,
+          response,
+          proof.evidence,
+          fence.actionOperationId,
+        ),
+      };
+    }
+    if (proof.status === 'tombstoned') {
+      this.recordTaskRpcWriteAudit(request);
+      this.logger.warn('queue-only task replay observed a fresh remote tombstone during reconciliation', {
+        taskId: fence.durableTask.id,
+        projectId: fence.projectId,
+        operationId: fence.actionOperationId,
+      });
+      return this.createRemoteTombstoneReplayConflict(fence, proof.tombstone);
+    }
+    if (((proof.status === 'different' || proof.status === 'absent')
+      || (proof.status === 'proven' && responseReceipt === 'invalid'))
+      && this.shouldUseSyncRpc()) {
+      try {
+        return await this.handoffTaskReplay(fence);
+      } finally {
+        this.recordTaskRpcWriteAudit(request);
+      }
+    }
+
+    this.recordTaskRpcWriteAudit(request);
+    this.logger.warn('queue-only task replay blocked because remote outcome is unknown', {
+      taskId: fence.durableTask.id,
+      projectId: fence.projectId,
+      operationId: fence.actionOperationId,
+      stage: 'post-dispatch',
+      proofStatus: proof.status,
+      error: dispatch.error === undefined ? undefined : this.describeReplayError(dispatch.error),
+    });
+    return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+  }
+
+  private handleTaskReplayAmbiguousFailure(
+    fence: TaskActionQueueReplayFence,
+    stage: 'client-unavailable' | 'session-read' | 'session-mismatch' | 'tombstone-read',
+    error?: unknown,
+  ): TaskActionQueueReplayResult {
+    if (!fence.isCurrent()) return { outcome: 'stale' };
+    this.logger.warn('queue-only task replay withheld; remote state is not proven', {
+      taskId: fence.durableTask.id,
+      projectId: fence.projectId,
+      operationId: fence.actionOperationId,
+      stage,
+      ...(error === undefined ? {} : { error: this.describeReplayError(error) }),
+    });
+    return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+  }
+
+  private describeReplayError(error: unknown): string {
+    if (error instanceof Error) return error.message;
+    if (error && typeof error === 'object') {
+      const record = error as { status?: unknown; reason?: unknown };
+      const status = typeof record.status === 'string' ? record.status : null;
+      const reason = typeof record.reason === 'string' ? record.reason : null;
+      if (status || reason) return [status, reason].filter(Boolean).join(':');
+    }
+    return String(error);
   }
 
   private async guardTaskPushEntry(request: TaskPushRequest): Promise<TaskPushEntryGuardResult> {
@@ -410,18 +736,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     request: TaskPushRequest,
     signal?: AbortSignal,
   ): Promise<boolean> {
-    const { data: tombstone, error: tombstoneError } = await this.applyOptionalAbortSignal(
-      client
-        .from('task_tombstones')
-        .select('task_id')
-        .eq('task_id', request.task.id),
-      signal,
-    ).maybeSingle();
-
-    if (tombstoneError) {
-      throw supabaseErrorToError(tombstoneError);
-    }
-
+    const tombstone = await this.readTaskRemoteTombstone(client, request, signal);
     if (!tombstone) {
       return false;
     }
@@ -431,6 +746,76 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       projectId: request.projectId,
     });
     return true;
+  }
+
+  private async readTaskRemoteTombstone(
+    client: SupabaseClient,
+    request: TaskPushRequest,
+    signal?: AbortSignal,
+  ): Promise<TaskTombstoneRow | null> {
+    const { data: tombstone, error: tombstoneError } = await this.applyOptionalAbortSignal(
+      client
+        .from('task_tombstones')
+        .select('task_id, project_id, deleted_at, deleted_by')
+        .eq('task_id', request.task.id),
+      signal,
+    ).maybeSingle();
+
+    if (tombstoneError) {
+      throw supabaseErrorToError(tombstoneError);
+    }
+    return (tombstone as TaskTombstoneRow | null) ?? null;
+  }
+
+  private createRemoteTombstoneReplayConflict(
+    fence: TaskActionQueueReplayFence,
+    tombstone: TaskTombstoneRow,
+  ): TaskActionQueueReplayResult {
+    const remoteUpdatedAt = tombstone.deleted_at;
+    const conflict = this.createRemoteNewerConflictError(
+      fence.durableTask.id,
+      fence.projectId,
+      remoteUpdatedAt,
+      'remote-tombstone',
+      {
+        operationId: fence.actionOperationId,
+        localUpdatedAt: fence.durableTask.updatedAt ?? null,
+        rpcReason: 'remote_tombstone_guard',
+      },
+    );
+    conflict.message = '云端任务已删除，本地写入未应用';
+    const details = (conflict as unknown as { details: Record<string, unknown> }).details;
+    details.localEntity = fence.durableTask;
+    details.remoteEntity = this.buildRemoteTombstoneTask(tombstone);
+    details.remoteTombstone = { ...tombstone };
+    details.remoteEvidenceKind = 'tombstone';
+    this.logger.info('queue-only task replay observed remote tombstone', {
+      taskId: fence.durableTask.id,
+      projectId: fence.projectId,
+      operationId: fence.actionOperationId,
+      remoteDeletedAt: remoteUpdatedAt,
+      remoteDeletedBy: tombstone.deleted_by,
+    });
+    return { outcome: 'conflict', error: conflict };
+  }
+
+  private buildRemoteTombstoneTask(tombstone: TaskTombstoneRow): Task {
+    return {
+      id: tombstone.task_id,
+      title: '',
+      content: '',
+      stage: null,
+      parentId: null,
+      order: 0,
+      rank: 0,
+      status: 'active',
+      x: 0,
+      y: 0,
+      createdDate: tombstone.deleted_at,
+      updatedAt: tombstone.deleted_at,
+      displayId: '',
+      deletedAt: tombstone.deleted_at,
+    };
   }
 
   private async executeTaskPushAttempt(
@@ -543,6 +928,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       return false;
     }
     const requestVersion = captureSyncResponseVersion(request.task);
+    const requestTaskSnapshot = structuredClone(request.task);
     const result = await this.syncRpcClient!.upsertTask({
       operationId,
       task: request.task,
@@ -564,6 +950,8 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         request.writeIntent,
         operationId,
         request,
+        true,
+        requestTaskSnapshot,
       );
       if (!pushed) {
         this.recordTaskRpcWriteAudit(request);
@@ -573,35 +961,6 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       this.recordTaskRpcWriteAudit(request);
       throw error;
     }
-  }
-
-
-  private createTaskWriteRow(task: Task, projectId: string): TaskWriteRow {
-    return {
-      id: task.id,
-      project_id: projectId,
-      title: task.title,
-      content: task.content,
-      stage: task.stage,
-      parent_id: task.parentId,
-      order: task.order,
-      rank: task.rank,
-      status: task.status,
-      x: task.x,
-      y: task.y,
-      short_id: task.shortId,
-      priority: task.priority ?? null,
-      due_date: task.dueDate ?? null,
-      expected_minutes: task.expected_minutes ?? null,
-      cognitive_load: task.cognitive_load ?? null,
-      wait_minutes: task.wait_minutes ?? null,
-      tags: task.tags ?? [],
-      completed_at: task.completedAt ?? null,
-      deleted_at: task.deletedAt || null,
-      attachments: task.attachments ?? [],
-      parking_meta: task.parkingMeta ?? null,
-      attention_meta: task.attentionMeta ?? null,
-    };
   }
 
 
@@ -638,14 +997,22 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     if (!client) {
       return 'unknown';
     }
+    return await this.reconcileTaskWriteAgainstRemote(client, task, projectId, syncRpcAvailable);
+  }
 
+  private async reconcileTaskWriteAgainstRemote(
+    client: SupabaseClient,
+    task: Task,
+    projectId: string,
+    syncRpcAvailable: boolean,
+  ): Promise<RetryQueueUnknownOutcomeReconcileResult> {
     try {
-      const { remoteRow, expectedRow } = await this.loadRemoteTaskWriteSnapshot(
+      const { remoteRow, expectedRow } = await loadRemoteTaskWriteSnapshot(
         client,
         task,
         projectId,
       );
-      if (remoteRow && this.doesRemoteTaskMatchExpectedWrite(remoteRow, expectedRow)) {
+      if (remoteRow && doesRemoteTaskMatchExpectedWrite(remoteRow, expectedRow)) {
         return 'settled';
       }
       if (syncRpcAvailable) {
@@ -666,69 +1033,6 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       });
       return 'unknown';
     }
-  }
-
-  private async loadRemoteTaskWriteSnapshot(
-    client: SupabaseClient,
-    task: Task,
-    projectId: string,
-  ): Promise<{
-    remoteRow: Record<string, unknown> | null;
-    expectedRow: Record<string, unknown>;
-  }> {
-    const maxSchemaFallbackAttempts = 3;
-    let lastError: unknown = null;
-
-    for (let attempt = 0; attempt < maxSchemaFallbackAttempts; attempt += 1) {
-      const expectedRow = getCompatibleTaskWriteRow(
-        this.createTaskWriteRow(task, projectId),
-      ) as Record<string, unknown>;
-      const selectFields = getCompatibleTaskSelectFields(
-        `updated_at,${Object.keys(expectedRow).join(',')}`,
-      );
-      const { data, error } = await client
-        .from('tasks')
-        .select(selectFields)
-        .eq('id', task.id)
-        .eq('project_id', projectId)
-        .maybeSingle();
-
-      if (!error) {
-        return {
-          remoteRow: data ? data as unknown as Record<string, unknown> : null,
-          expectedRow,
-        };
-      }
-      lastError = error;
-      if (!markTaskCompletedAtColumnUnavailable(error)) {
-        break;
-      }
-    }
-
-    throw supabaseErrorToError(lastError);
-  }
-
-  private doesRemoteTaskMatchExpectedWrite(
-    remoteRow: Record<string, unknown>,
-    expectedRow: Record<string, unknown>,
-  ): boolean {
-    return Object.entries(expectedRow).every(([key, expectedValue]) => (
-      expectedValue === undefined ||
-      this.stableTaskWriteValue(remoteRow[key]) === this.stableTaskWriteValue(expectedValue)
-    ));
-  }
-
-  private stableTaskWriteValue(value: unknown): string {
-    if (Array.isArray(value)) {
-      return `[${value.map(item => this.stableTaskWriteValue(item)).join(',')}]`;
-    }
-    if (value && typeof value === 'object') {
-      const record = value as Record<string, unknown>;
-      return `{${Object.keys(record).sort().map(key => (
-        `${JSON.stringify(key)}:${this.stableTaskWriteValue(record[key])}`
-      )).join(',')}}`;
-    }
-    return JSON.stringify(value) ?? 'undefined';
   }
 
 }

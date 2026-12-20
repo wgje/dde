@@ -8,6 +8,12 @@ import type {
   ActionQueueSupersessionBridge,
   ActionQueueSupersessionReadContext,
 } from '../../../../services/action-queue-retry-supersession.controller';
+import {
+  collectStructuralFenceFootprint,
+  hasUnknownStructuralCoverage,
+  isConnectionFenced,
+  isTaskFenced,
+} from '../../../../services/project-save-structural-fence';
 
 export type RetryQueueActionQueueSupersessionContext = ActionQueueSupersessionReadContext;
 export type RetryQueueActionQueueSupersessionBridge = ActionQueueSupersessionBridge;
@@ -24,7 +30,12 @@ export interface RetryQueueActionQueueSupersessionControllerOptions {
 export type RetryQueueSupersessionReplayDecision =
   | 'proceed'
   | 'proceed-after-clear'
-  | 'defer';
+  /** Global gate: bridge / lease / owner snapshot / reservation evidence unavailable. */
+  | 'defer'
+  /** Positive structural fence: this exact task/connection id is covered by a durable plan. */
+  | 'defer-entity'
+  /** Positive project-level structural evidence whose membership cannot be enumerated. */
+  | 'defer-project';
 
 export class RetryQueueActionQueueSupersessionController {
   constructor(
@@ -57,6 +68,9 @@ export class RetryQueueActionQueueSupersessionController {
       return 'defer';
     }
 
+    const fenceDecision = this.structuralFenceDecision(snapshot.actions, item, ownerUserId);
+    if (fenceDecision !== 'proceed') return fenceDecision;
+
     const classifications = reservations.map(current =>
       this.classifyReservation(snapshot.actions, current));
     if (classifications.some(classification => classification !== 'orphan')) {
@@ -75,7 +89,7 @@ export class RetryQueueActionQueueSupersessionController {
   private async beforeUntaggedReplay(
     item: RetryQueueItem,
     lease: LeaseHandle | null,
-  ): Promise<'proceed' | 'defer'> {
+  ): Promise<'proceed' | 'defer' | 'defer-entity' | 'defer-project'> {
     const bridge = this.options.getBridge();
     if (!bridge) return 'proceed';
     if (!item.sourceUserId || !this.hasDurableLiveLease(lease)) return 'defer';
@@ -90,6 +104,8 @@ export class RetryQueueActionQueueSupersessionController {
       || snapshot === null) {
       return 'defer';
     }
+    const fenceDecision = this.structuralFenceDecision(snapshot.actions, item, item.sourceUserId);
+    if (fenceDecision !== 'proceed') return fenceDecision;
     return snapshot.actions.some(action =>
       action.entityType === item.type
       && action.entityId === item.data.id
@@ -174,4 +190,32 @@ export class RetryQueueActionQueueSupersessionController {
       && new Set(reservation.retryItems.map(identity => identity.id)).size
         === reservation.retryItems.length;
   }
+
+  /**
+   * Structural fence decision from the durable snapshot already read by beforeReplay.
+   * A matching entity id is a precise (entity) fence; unknown coverage is a project
+   * fence; anything else proceeds. No retryCount or queue metadata is touched here.
+   */
+  private structuralFenceDecision(
+    actions: QueuedAction[],
+    item: RetryQueueItem,
+    ownerUserId: string,
+  ): 'proceed' | 'defer-entity' | 'defer-project' {
+    if (item.type !== 'task' && item.type !== 'connection') return 'proceed';
+    const projectId = resolveRetryQueueProjectId(item);
+    // No project receipt: this item alone cannot be evaluated.
+    if (!projectId) return 'defer-entity';
+    const footprint = collectStructuralFenceFootprint(actions, { userId: ownerUserId, projectId });
+    if (hasUnknownStructuralCoverage(footprint)) return 'defer-project';
+    const fenced = item.type === 'task'
+      ? isTaskFenced(footprint, item.data.id)
+      : isConnectionFenced(footprint, item.data.id);
+    return fenced ? 'defer-entity' : 'proceed';
+  }
+}
+
+function resolveRetryQueueProjectId(item: RetryQueueItem): string | null {
+  if (typeof item.projectId === 'string' && item.projectId.length > 0) return item.projectId;
+  const dataProjectId = (item.data as { projectId?: unknown }).projectId;
+  return typeof dataProjectId === 'string' && dataProjectId.length > 0 ? dataProjectId : null;
 }

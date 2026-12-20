@@ -43,6 +43,57 @@ afterEach(() => {
 });
 
 describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
+  it.each(['bootstrapTicket', 'bootstrapTicketId'] as const)(
+    'does not publish an old callback or stall a renewed %s with the same nonce', async field => {
+      const owner = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+      const request: AndroidWidgetBootstrapRequest = {
+        ...VALID_BOOTSTRAP_REQUEST, deviceSecret: null, clientVersion: '1.0',
+        originOwnerUserId: owner, bootstrapPhase: 'register',
+        bootstrapTicket: 'v1.abcdefghijklmnop.abcdefghijklmnopqrstuv',
+        bootstrapTicketId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      };
+      const renewed = { ...request, [field]: field === 'bootstrapTicket'
+        ? 'v1.ponmlkjihgfedcba.abcdefghijklmnopqrstuv'
+        : 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' };
+      const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(request);
+      const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+      let resolveFirst!: (value: unknown) => void;
+      let resolveSecond!: (value: unknown) => void;
+      const completeAndroidBootstrap = vi.fn()
+        .mockReturnValueOnce(new Promise(resolve => { resolveFirst = resolve; }))
+        .mockReturnValueOnce(new Promise(resolve => { resolveSecond = resolve; }));
+      const assign = vi.fn();
+      const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+        getStorage: () => window.sessionStorage, pendingBootstrap, pendingCallback,
+        deferredStartupEntryIntent: signal<StartupEntryIntent | null>(null),
+        currentUserId: () => owner, isSessionInitialized: () => true, completeAndroidBootstrap,
+        consumeStartupEntryIntent: vi.fn(),
+        beforeUnloadManager: { suppressNextConfirmation: vi.fn() }, logger: { warn: vi.fn() },
+        getWindow: () => ({ location: { assign, replace: vi.fn() } }),
+        getDocument: () => ({}), readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+        warningToast: vi.fn(),
+      });
+      const first = controller.complete(request);
+      pendingBootstrap.set(renewed);
+      resolveFirst({ ok: true, value: {
+        callbackUrl: 'nanoflow-widget://bootstrap?old=1', callbackIntentUrl: 'intent://bootstrap',
+        deviceId: request.deviceId, instanceId: request.instanceId, bindingGeneration: 1,
+        expiresAt: '2099-01-01T00:00:00.000Z', widgetToken: 'old-token',
+      } });
+      try {
+        await first;
+        expect(pendingCallback()).toBeNull();
+        expect(assign).not.toHaveBeenCalled();
+        expect(pendingBootstrap()).toEqual(renewed);
+        expect(completeAndroidBootstrap).toHaveBeenCalledTimes(2);
+        expect(completeAndroidBootstrap).toHaveBeenLastCalledWith(renewed);
+      } finally {
+        controller.teardown();
+        resolveSecond?.({ ok: false, error: { code: 'test-stop', message: 'stop' } });
+      }
+    },
+  );
+
   it('keeps pre-auth capture local, then stamps and completes the settled owner exactly once', async () => {
     const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
     const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
@@ -79,7 +130,8 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     expect(deferredStartupEntryIntent()).toEqual(STARTUP_ENTRY_INTENT);
     expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).toBeNull();
     expect(window.sessionStorage.getItem('nanoflow.android-widget-startup-intent')).toBeNull();
-    expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
+    // The startup query survives until the settled owner capture is persisted and read back.
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
 
     controller.syncProcessing();
     expect(completeAndroidBootstrap).not.toHaveBeenCalled();
@@ -89,6 +141,7 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     controller.syncProcessing();
     controller.syncProcessing();
 
+    expect(consumeStartupEntryIntent).toHaveBeenCalledTimes(1);
     expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
     expect(completeAndroidBootstrap).toHaveBeenCalledWith({
       ...VALID_BOOTSTRAP_REQUEST,
@@ -99,6 +152,125 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps the durable request and does not re-complete while the callback waits for a gesture', async () => {
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const deferredStartupEntryIntent = signal<StartupEntryIntent | null>(null);
+    const currentUserId = signal<string | null>('user-a');
+    const sessionInitialized = signal(true);
+    const assign = vi.fn();
+    const callback: AndroidWidgetBootstrapCallbackResult = {
+      callbackIntentUrl: 'intent://bootstrap',
+      callbackUrl: 'nanoflow-widget://bootstrap?ok=1',
+      deviceId: VALID_BOOTSTRAP_REQUEST.deviceId,
+      bindingGeneration: 1,
+      expiresAt: '2026-08-01T00:00:00.000Z',
+      instanceId: VALID_BOOTSTRAP_REQUEST.instanceId,
+      widgetToken: 'widget-token',
+    };
+    const completeAndroidBootstrap = vi.fn().mockResolvedValue({ ok: true, value: callback });
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent,
+      currentUserId,
+      isSessionInitialized: sessionInitialized,
+      completeAndroidBootstrap,
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign, replace: vi.fn() } }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast: vi.fn(),
+    });
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    controller.syncProcessing();
+    await vi.waitFor(() => expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(pendingCallback()).toEqual(callback));
+    expect(assign).not.toHaveBeenCalled();
+    expect(pendingBootstrap()).toEqual({ ...VALID_BOOTSTRAP_REQUEST, originOwnerUserId: 'user-a' });
+    expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).not.toBeNull();
+
+    controller.syncProcessing();
+    expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
+
+    controller.dismissManualCallback();
+    expect(pendingCallback()).toBeNull();
+    expect(pendingBootstrap()).toBeNull();
+    expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).toBeNull();
+  });
+
+  it('keeps the durable request after a no-throw dispatch and resumes after a reload', async () => {
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const deferredStartupEntryIntent = signal<StartupEntryIntent | null>(null);
+    const assign = vi.fn();
+    const callback: AndroidWidgetBootstrapCallbackResult = {
+      callbackIntentUrl: 'intent://bootstrap',
+      callbackUrl: 'nanoflow-widget://bootstrap?ok=1',
+      deviceId: VALID_BOOTSTRAP_REQUEST.deviceId,
+      bindingGeneration: 1,
+      expiresAt: '2026-08-01T00:00:00.000Z',
+      instanceId: VALID_BOOTSTRAP_REQUEST.instanceId,
+      widgetToken: 'widget-token',
+    };
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent,
+      currentUserId: () => 'user-a',
+      isSessionInitialized: () => true,
+      completeAndroidBootstrap: vi.fn().mockResolvedValue({ ok: true, value: callback }),
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign, replace: vi.fn() } }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast: vi.fn(),
+    });
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    controller.syncProcessing();
+    await vi.waitFor(() => expect(pendingCallback()).not.toBeNull());
+    controller.continueManualCallback();
+
+    expect(assign).toHaveBeenCalledWith(callback.callbackUrl);
+    expect(pendingBootstrap()).not.toBeNull();
+    expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).not.toBeNull();
+    controller.teardown();
+
+    const reloadedPending = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const reloadedCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const reloadedIntent = signal<StartupEntryIntent | null>(null);
+    const reloadedComplete = vi.fn().mockResolvedValue({ ok: true, value: callback });
+    const reloaded = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap: reloadedPending,
+      pendingCallback: reloadedCallback,
+      deferredStartupEntryIntent: reloadedIntent,
+      currentUserId: () => 'user-a',
+      isSessionInitialized: () => true,
+      completeAndroidBootstrap: reloadedComplete,
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign: vi.fn(), replace: vi.fn() } }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast: vi.fn(),
+    });
+    reloaded.restoreAll();
+    reloaded.syncProcessing();
+
+    await vi.waitFor(() => expect(reloadedComplete).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(reloadedCallback()).toEqual(callback));
+    expect(reloadedPending()).not.toBeNull();
+  });
   it('keeps newest A state when generation changes after the inner completion check', async () => {
     const request = { ...VALID_BOOTSTRAP_REQUEST, originOwnerUserId: 'user-a' };
     const newestNonce = '55555555-5555-4555-8555-555555555555';
@@ -172,7 +344,88 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     expect(assign).not.toHaveBeenCalled();
     expect(pendingCallback()).toBeNull();
     expect(warningToast).not.toHaveBeenCalled();
-    expect(pendingBootstrap()).toEqual(newestRequest);
+    expect(pendingBootstrap()).toEqual({ ...newestRequest, originOwnerUserId: 'user-a' });
     expect(deferredStartupEntryIntent()).toEqual(STARTUP_ENTRY_INTENT);
+  });
+});
+
+
+describe('WorkspaceShellAndroidWidgetLazyLoadController teardown fencing', () => {
+  afterEach(() => {
+    window.sessionStorage.removeItem('nanoflow.android-widget-bootstrap');
+    window.sessionStorage.removeItem('nanoflow.android-widget-startup-intent');
+  });
+
+  it('ignores late capture, persistence, completion, and processing after teardown', async () => {
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const deferredStartupEntryIntent = signal<StartupEntryIntent | null>(null);
+    const currentUserId = signal<string | null>('user-a');
+    const sessionInitialized = signal(true);
+    const completeAndroidBootstrap = vi.fn();
+    const assign = vi.fn();
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent,
+      currentUserId,
+      isSessionInitialized: sessionInitialized,
+      completeAndroidBootstrap,
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign, replace: vi.fn() } }),
+      getDocument: () => undefined,
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast: vi.fn(),
+    });
+
+    controller.teardown();
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(false);
+    expect(pendingBootstrap()).toBeNull();
+    expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).toBeNull();
+
+    controller.persistPendingBootstrap(VALID_BOOTSTRAP_REQUEST);
+    expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).toBeNull();
+
+    await controller.complete(VALID_BOOTSTRAP_REQUEST);
+    controller.syncProcessing();
+    expect(completeAndroidBootstrap).not.toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+  });
+
+  it('skips startup query cleanup when the live route already left the captured route', async () => {
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const deferredStartupEntryIntent = signal<StartupEntryIntent | null>(null);
+    const consumeStartupEntryIntent = vi.fn();
+    const completeAndroidBootstrap = vi.fn().mockResolvedValue({
+      ok: false,
+      error: { code: 'expected-test-stop', message: 'stop after accepted preparation' },
+    });
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent,
+      currentUserId: () => 'user-a',
+      isSessionInitialized: () => true,
+      completeAndroidBootstrap,
+      consumeStartupEntryIntent,
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => undefined,
+      getDocument: () => undefined,
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: false }),
+      routeUrl: () => '/projects/other',
+      warningToast: vi.fn(),
+    });
+
+    expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+    controller.syncProcessing();
+
+    expect(consumeStartupEntryIntent).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1));
   });
 });

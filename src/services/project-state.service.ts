@@ -24,8 +24,8 @@ import type {
  * 用于 O(1) 查询任务的出入连接
  */
 export interface TaskConnectionInfo {
-  outgoing: { targetId: string; targetTask: Task | undefined; description?: string }[];
-  incoming: { sourceId: string; sourceTask: Task | undefined; description?: string }[];
+  outgoing: { connectionId: string; targetId: string; targetTask: Task | undefined; description?: string; relationKind?: Connection['relationKind'] }[];
+  incoming: { connectionId: string; sourceId: string; sourceTask: Task | undefined; description?: string; relationKind?: Connection['relationKind'] }[];
 }
 
 interface TaskTodoSnapshot {
@@ -49,6 +49,14 @@ export type BeforeActiveProjectChangeListener = (
 export type ActiveProjectOwner = Readonly<{
   projectId: string | null;
   generation: number;
+}>;
+
+export type ProjectStateMutationFence = Readonly<{
+  ownerUserId: string;
+  taskRevision: number;
+  connectionRevision: number;
+  projectRevision: number;
+  authoritativeCatalogRevision: number;
 }>;
 
 function assertUniqueAuthoritativeIds(projects: Project[]): void {
@@ -113,6 +121,7 @@ export class ProjectStateService {
   private readonly beforeActiveProjectChangeListeners = new Set<BeforeActiveProjectChangeListener>();
   private activeProjectGeneration = 0;
   private authoritativeCatalogOwnerUserId: string | null = null;
+  private authoritativeCatalogRevision = 0;
   
   // ========== 核心数据状态（代理到 Store） ==========
   
@@ -291,14 +300,6 @@ export class ProjectStateService {
     const tasks = project.tasks;
     const connections = project.connections;
     
-    // 构建父子关系 Set（O(n)）
-    const parentChildPairs = new Set<string>();
-    for (const t of tasks) {
-      if (t.parentId) {
-        parentChildPairs.add(`${t.parentId}->${t.id}`);
-      }
-    }
-    
     // 构建任务 ID -> Task 映射（O(n)）
     const taskMap = new Map<string, Task>();
     for (const t of tasks) {
@@ -315,16 +316,15 @@ export class ProjectStateService {
     for (const conn of connections) {
       // 【P1-13 修复】跳过软删除的连接
       if (conn.deletedAt) continue;
-      const pairKey = `${conn.source}->${conn.target}`;
-      if (parentChildPairs.has(pairKey)) continue; // 跳过父子关系
-      
       // 添加到 source 的 outgoing
       const sourceInfo = result.get(conn.source);
       if (sourceInfo) {
         sourceInfo.outgoing.push({
+          connectionId: conn.id,
           targetId: conn.target,
           targetTask: taskMap.get(conn.target),
-          description: conn.description
+          description: conn.description,
+          ...(conn.relationKind === undefined ? {} : { relationKind: conn.relationKind }),
         });
       }
       
@@ -332,9 +332,11 @@ export class ProjectStateService {
       const targetInfo = result.get(conn.target);
       if (targetInfo) {
         targetInfo.incoming.push({
+          connectionId: conn.id,
           sourceId: conn.source,
           sourceTask: taskMap.get(conn.source),
-          description: conn.description
+          description: conn.description,
+          ...(conn.relationKind === undefined ? {} : { relationKind: conn.relationKind }),
         });
       }
     }
@@ -458,7 +460,10 @@ export class ProjectStateService {
       const snapshot = this.captureStoreSnapshot();
       try {
         this.replaceProjects(projects, owner, continuation);
-        this.authoritativeCatalogOwnerUserId = owner;
+        if (this.authoritativeCatalogOwnerUserId !== owner) {
+          this.authoritativeCatalogRevision += 1;
+          this.authoritativeCatalogOwnerUserId = owner;
+        }
       } catch (error) {
         this.restoreStoreSnapshot(snapshot, owner);
         throw error;
@@ -478,6 +483,30 @@ export class ProjectStateService {
   hasAuthoritativeProjectCatalog(ownerUserId?: string): boolean {
     try {
       return this.authoritativeCatalogOwnerUserId === this.resolveWriteOwner(ownerUserId);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Captures all authoritative Store writers, including direct parking/hydration writes. */
+  captureMutationFence(ownerUserId?: string): ProjectStateMutationFence {
+    const owner = this.resolveWriteOwner(ownerUserId);
+    return {
+      ownerUserId: owner,
+      taskRevision: this.taskStore.mutationRevision,
+      connectionRevision: this.connectionStore.mutationRevision,
+      projectRevision: this.projectStore.mutationRevision,
+      authoritativeCatalogRevision: this.authoritativeCatalogRevision,
+    };
+  }
+
+  isMutationFenceCurrent(fence: ProjectStateMutationFence): boolean {
+    try {
+      return fence.ownerUserId === this.resolveWriteOwner(fence.ownerUserId)
+        && fence.taskRevision === this.taskStore.mutationRevision
+        && fence.connectionRevision === this.connectionStore.mutationRevision
+        && fence.projectRevision === this.projectStore.mutationRevision
+        && fence.authoritativeCatalogRevision === this.authoritativeCatalogRevision;
     } catch {
       return false;
     }
@@ -547,6 +576,7 @@ export class ProjectStateService {
     const owner = this.resolveWriteOwner(ownerUserId);
     this.runGuardedProjectStateMutation(() => {
       if (this.authoritativeCatalogOwnerUserId !== owner || projects.length === 0) {
+        if (this.authoritativeCatalogOwnerUserId !== null) this.authoritativeCatalogRevision += 1;
         this.authoritativeCatalogOwnerUserId = null;
       }
       const incomingProjectIds = new Set(projects.map(project => project.id));
@@ -651,6 +681,7 @@ export class ProjectStateService {
       this.projectStore.clear();
       this.taskStore.clear();
       this.connectionStore.clear();
+      if (this.authoritativeCatalogOwnerUserId !== null) this.authoritativeCatalogRevision += 1;
       this.authoritativeCatalogOwnerUserId = null;
     }, owner);
   }

@@ -38,6 +38,11 @@
     <string name="nanoflow_widget_open_gate">进入大门</string>
     <string name="nanoflow_widget_open_task">打开当前任务</string>
     <string name="nanoflow_widget_refresh">刷新</string>
+    <string name="nanoflow_widget_evidence_share_action">导出诊断</string>
+    <string name="nanoflow_widget_evidence_share_partial">部分诊断证据可能缺失</string>
+    <string name="nanoflow_widget_evidence_share_failed">诊断导出失败，请稍后重试</string>
+    <string name="nanoflow_widget_evidence_share_subject">NanoFlow 小组件诊断</string>
+    <string name="nanoflow_widget_evidence_share_chooser">分享诊断</string>
     <string name="nanoflow_widget_previous_entry">上条</string>
     <string name="nanoflow_widget_next_entry">下条</string>
     <string name="nanoflow_widget_page_indicator">%1$d / %2$d</string>
@@ -90,6 +95,7 @@
     <string name="nanoflow_widget_focus_main_fixed_toast">该任务已在第 1 位</string>
     <string name="nanoflow_widget_focus_promoted_toast">已移到第 1 位</string>
     <string name="nanoflow_widget_focus_promote_failed_toast">网络繁忙，请稍后重试</string>
+    <string name="nanoflow_widget_focus_replay_capacity_toast">操作记录已满，请打开应用检查</string>
     <string name="nanoflow_widget_focus_complete_toast">已完成当前 C 位</string>
     <string name="nanoflow_widget_focus_wait_toast">已移到 C 位队尾</string>
     <string name="nanoflow_widget_focus_wait_menu_label">选择等待</string>
@@ -102,4 +108,11 @@
 主任务</string>
     <string name="nanoflow_widget_tab_secondary">%1$d
 副任务%2$d</string>
+  <string name="nanoflow_widget_recovery_title">绑定需要恢复</string>
+  <string name="nanoflow_widget_recovery_detail">旧绑定证据已保留，点按后确认重新绑定。</string>
+  <string name="nanoflow_widget_recovery_status">需要重新绑定</string>
+  <string name="nanoflow_widget_recovery_confirm_title">重新绑定小组件</string>
+  <string name="nanoflow_widget_recovery_confirm_message">检测到旧绑定状态无法解析。旧证据会保留；确认后用当前账号重新选择实例。</string>
+  <string name="nanoflow_widget_recovery_confirm_action">重新绑定</string>
+  <string name="nanoflow_widget_recovery_cancel_action">取消</string>
 </resources>

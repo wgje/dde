@@ -18,6 +18,7 @@
  */
 
 import { Injectable, inject, Type } from '@angular/core';
+import { UI_CONFIG } from '../../../config';
 import { LoggerService } from '../../../services/logger.service';
 import { ToastService } from '../../../services/toast.service';
 import { DynamicModalService, ModalRef } from '../../../services/dynamic-modal.service';
@@ -365,7 +366,12 @@ export class ModalLoaderService {
    */
   async openLoginModal<R = unknown>(data?: { authError?: string; isLoading?: boolean; resetPasswordSent?: boolean }): Promise<ModalRef<R>> {
     const component = await this.loadLoginModal();
-    return this.dynamicModal.open(component, { data, closeOnBackdropClick: false, closeOnEscape: false });
+    return this.dynamicModal.open(component, {
+      data,
+      zIndex: UI_CONFIG.AUTH_MODAL_Z_INDEX,
+      closeOnBackdropClick: false,
+      closeOnEscape: false,
+    });
   }
   
   /**

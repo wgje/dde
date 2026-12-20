@@ -3,6 +3,7 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { ActionQueueEnqueueMutationService } from './action-queue-enqueue-mutation.service';
 import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
+import { TASK_CONFLICT_EVIDENCE_MARKER } from './action-queue-task-conflict-evidence.helpers';
 import type {
   EnqueueParams,
   QueuedAction,
@@ -195,6 +196,28 @@ describe('ActionQueueEnqueueMutationService', () => {
     expect(mutation.resolvedActionId).toBe('pending-action');
   });
 
+  it('does not merge a new edit into an action holding pending conflict evidence', () => {
+    const marked = createPreferenceQueuedAction({
+      id: 'conflict-action',
+      operationId: 'operation-conflict',
+      lastError: `SYNC_TASK_CONFLICT_EVIDENCE_PENDING | pending ${TASK_CONFLICT_EVIDENCE_MARKER}raw-evidence`,
+      syncState: 'retry_scheduled',
+    });
+    const incoming = createPreferenceQueuedAction({
+      id: 'new-action',
+      operationId: 'operation-new',
+    });
+
+    const mutation = service.buildCurrentOwnerEnqueueMutation(
+      [marked],
+      createPreferenceAction(),
+      incoming,
+    );
+
+    expect(mutation.nextQueue).toEqual([marked, incoming]);
+    expect(mutation.resolvedActionId).toBe('new-action');
+  });
+
   it('does not merge a newly held action into an existing same-entity action', () => {
     const existing = createPreferenceQueuedAction({
       id: 'existing-action',
@@ -341,6 +364,34 @@ describe('ActionQueueEnqueueMutationService', () => {
     const mutation = service.buildCurrentOwnerEnqueueMutation([existing], restoreAction, restoreQueued);
     expect(mutation.wasEnqueued).toBe(true);
     expect(mutation.nextQueue.map(action => action.id)).toEqual(['structure-delete', 'structure-restore']);
+  });
+
+  it('preserves a root-only task recovery after a structural delete', () => {
+    const existing: QueuedAction = {
+      id: 'structure-delete', operationId: 'operation-delete', type: 'delete', entityType: 'task',
+      entityId: 'task-structure',
+      payload: { taskId: 'task-structure', projectId: 'project-structure', structureKeepChildren: {} } as never,
+      timestamp: 1_000, localCommittedAt: 1_000, syncState: 'pending_sync', retryCount: 0,
+    };
+    const action: EnqueueParams = {
+      type: 'update', entityType: 'task', entityId: 'task-structure',
+      payload: {
+        task: { id: 'task-structure' } as never,
+        projectId: 'project-structure',
+        writeIntent: 'task_soft_delete',
+        structureTaskOnlyRestore: {
+          operationId: 'operation-delete', deletedTaskId: 'task-structure',
+          expectedDeletedAt: '2026-12-07T12:00:00.000Z',
+        },
+      },
+    };
+    const queued: QueuedAction = {
+      ...existing, id: 'task-only-restore', operationId: 'operation-restore', type: 'update',
+      payload: action.payload as never, timestamp: 2_000, localCommittedAt: 2_000,
+    };
+    const mutation = service.buildCurrentOwnerEnqueueMutation([existing], action, queued);
+    expect(mutation.wasEnqueued).toBe(true);
+    expect(mutation.nextQueue.map(value => value.id)).toEqual(['structure-delete', 'task-only-restore']);
   });
 });
 

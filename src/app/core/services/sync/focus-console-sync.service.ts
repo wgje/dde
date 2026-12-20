@@ -14,6 +14,11 @@ import {
   RoutineTask,
 } from '../../../../models/parking-dock';
 import { buildSyncReplayReconciliationDetails } from '../../../../utils/sync-replay-reconciliation-error';
+import {
+  FOCUS_REPLAY_IDENTITY_CONFLICT_RPC_REASON,
+  buildFocusReplayIdentityConflictErrorMessage,
+  createFocusReplayIdentityConflictEvidence,
+} from '../../../../services/focus-replay-identity-conflict.helpers';
 import { supabaseErrorToError } from '../../../../utils/supabase-error';
 import {
   isBrowserNetworkSuspendedError,
@@ -135,6 +140,39 @@ export class FocusConsoleSyncService implements OnDestroy {
       rpcReason: result.reason,
       remoteUpdatedAt: result.remoteUpdatedAt,
       serverUpdatedAt: result.serverUpdatedAt,
+    });
+  }
+
+  private buildReplayIdentityConflictFailure<T>(
+    record: FocusSessionRecord,
+    operationId: string,
+    result: SyncRpcResult,
+  ): Result<T, OperationError> {
+    const evidence = createFocusReplayIdentityConflictEvidence({
+      operationId,
+      serverOperationId: result.operationId ?? null,
+      entityId: record.id,
+      rpcStatus: result.status,
+      rpcReason: result.reason ?? FOCUS_REPLAY_IDENTITY_CONFLICT_RPC_REASON,
+      payloadDigest: result.payloadDigest ?? null,
+      existingPayloadDigest: result.existingPayloadDigest ?? null,
+      replayPayloadDigest: result.replayPayloadDigest ?? null,
+      baseUpdatedAt: record.updatedAt ?? null,
+    });
+    return failure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, buildFocusReplayIdentityConflictErrorMessage(evidence), {
+      retryable: false,
+      deferred: false,
+      reason: FOCUS_REPLAY_IDENTITY_CONFLICT_RPC_REASON,
+      rpcStatus: result.status,
+      rpcReason: evidence.rpcReason,
+      operationId,
+      serverOperationId: evidence.serverOperationId,
+      entityId: evidence.entityId,
+      payloadDigest: evidence.payloadDigest,
+      existingPayloadDigest: evidence.existingPayloadDigest,
+      replayPayloadDigest: evidence.replayPayloadDigest,
+      baseUpdatedAt: evidence.baseUpdatedAt,
+      conflictEvidenceEncoding: 'uri-json-v1',
     });
   }
 
@@ -338,6 +376,7 @@ export class FocusConsoleSyncService implements OnDestroy {
       localTimestamp,
       updatedAtBaseline,
     });
+    if (result.status === 'unauthorized' && result.reason === FOCUS_REPLAY_IDENTITY_CONFLICT_RPC_REASON) return this.buildReplayIdentityConflictFailure(record, operationId, result);
     // Unknown baseline: preserve the operation; never manufacture a fresh CAS.
     if (result.status === 'reconciliation-pending') {
       return failure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, '专注快照版本待核对，本地操作已保留', {

@@ -1,6 +1,9 @@
-import { TestBed } from '@angular/core/testing';
+import { readFileSync } from 'node:fs';
+import { DeferBlockBehavior, TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../config/sync.config';
+import { SyncStatusComponent } from '../shared/components/sync-status.component';
 import { WorkspaceSidebarPanelComponent } from '../core/shell/workspace-sidebar-panel.component';
 import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
 
@@ -9,7 +12,10 @@ async function render(state: string) {
     ɵcmp: { inputs: Record<string, unknown> };
   }).ɵcmp;
   definition.inputs = { ...definition.inputs, template: ['template', 1, null] };
-  await TestBed.configureTestingModule({ imports: [DemoSidebarPreviewComponent] }).compileComponents();
+  await TestBed.configureTestingModule({ imports: [DemoSidebarPreviewComponent], deferBlockBehavior: DeferBlockBehavior.Playthrough }).compileComponents();
+  const syncDefinition = (SyncStatusComponent as unknown as { ɵcmp: { inputs: Record<string, unknown>; outputs: Record<string, string> } }).ɵcmp;
+  syncDefinition.inputs = { ...syncDefinition.inputs, embedded: ['embedded', 1, null], sidebarSummary: ['sidebarSummary', 1, null] };
+  syncDefinition.outputs = { ...syncDefinition.outputs, openQueueCenter: 'openQueueCenterEvent', openConflictCenter: 'openConflictCenterEvent' };
   const view = TestBed.createComponent(DemoSidebarPreviewComponent);
   view.componentRef.setInput('state', state);
   view.detectChanges();
@@ -48,7 +54,9 @@ describe('real sidebar preview', () => {
       expect(view.nativeElement.querySelector('[data-testid="login-btn"]') !== null).toBe(
         state !== 'expired' && state !== 'mobile-exception-stack',
       );
-      expect(view.nativeElement.textContent).toContain('检查状态');
+      expect(view.nativeElement.textContent).toContain(
+        state === 'mobile' || state === 'mobile-exception-stack' ? '同步状态' : '检查状态',
+      );
       expect(view.componentInstance.memory.sessionExpired()).toBe(state === 'expired' || state === 'mobile-exception-stack');
       expect(view.componentInstance.memory.isMobile()).toBe(state === 'mobile' || state === 'mobile-exception-stack');
       expect(view.nativeElement.querySelector('[data-testid="project-selector-backdrop"]') !== null).toBe(state === 'mobile' || state === 'mobile-exception-stack');
@@ -112,16 +120,46 @@ describe('real sidebar preview', () => {
     } finally { view.destroy(); }
   });
 
-  it('shows exactly one re-login action for an expired identity', async () => {
+  it('opens the in-page login entry from the expired re-login action', async () => {
     const view = await render('expired');
     try {
       expect(view.nativeElement.querySelector('[data-testid="login-btn"]')).toBeNull();
       expect(view.nativeElement.querySelector('[data-testid="user-menu"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).toBeNull();
       const relogin = view.nativeElement.querySelector('[data-testid="session-expired-relogin-button"]') as HTMLButtonElement;
       expect(relogin).not.toBeNull();
       relogin.click(); view.detectChanges();
+      expect(view.componentInstance.memory.reloginRequested()).toBe(true);
+      expect(view.componentInstance.memory.loginModalOpen()).toBe(true);
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).not.toBeNull();
       expect(view.componentInstance.memory.result()).toContain('没有请求认证');
     } finally { view.destroy(); }
+  });
+
+  it('renders the re-login result state without authenticating', async () => {
+    const fetchSpy = typeof fetch === 'function' ? vi.spyOn(globalThis, 'fetch') : null;
+    const view = await render('relogin-result');
+    try {
+      const memory = view.componentInstance.memory;
+      expect(memory.sessionExpired()).toBe(true);
+      expect(memory.loginModalOpen()).toBe(true);
+      expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="session-expired-relogin-button"]')).not.toBeNull();
+      expect(memory.result()).toBe('');
+      expect(fetchSpy?.mock.calls.length ?? 0).toBe(0);
+    } finally { view.destroy(); }
+  });
+
+  it('wires the real login modal to memory only', () => {
+    const preview = readFileSync('src/app/dev-preview/demo-sidebar-preview.component.ts', 'utf8');
+    const modal = readFileSync('src/app/shared/modals/login-modal.component.ts', 'utf8');
+    expect(preview).toContain('LoginModalComponent');
+    for (const forbidden of ['AuthService', 'AppAuthCoordinator', 'SupabaseClient', 'HttpClient']) {
+      expect(preview).not.toContain(forbidden);
+    }
+    expect(modal.match(/inject[<(]/g)).toHaveLength(2);
+    expect(modal).toContain('inject<ElementRef<HTMLElement>>(ElementRef)');
+    expect(modal).toContain('inject(Injector)');
   });
 
   it('keeps the mobile exception stack scroll-bounded and primary actions outside it', async () => {
@@ -146,6 +184,113 @@ describe('real sidebar preview', () => {
     } finally { view.destroy(); }
   });
 
+  it('renders the deferred mobile sync placeholder as a flat toolbar row', async () => {
+    const view = await render('mobile');
+    try {
+      const placeholder = view.nativeElement.querySelector('[data-testid="sidebar-sync-summary-placeholder"]') as HTMLElement;
+      expect(placeholder).not.toBeNull();
+      expect(placeholder.textContent).toContain('同步状态');
+      expect(placeholder.closest('[data-testid="sidebar-sync-summary"]')).not.toBeNull();
+      const style = getComputedStyle(placeholder);
+      expect(parseFloat(style.height)).toBeCloseTo(44, 0);
+      expect(style.borderTopWidth).toBe('0px');
+      expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(style.backgroundColor);
+    } finally { view.destroy(); }
+  });
+  it.each(['mobile-sync-review', 'mobile-sync-review-dark'])('mounts real compact sync inside the sidebar for %s', async state => {
+    const view = await render(state);
+    try {
+      const sync = view.nativeElement.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
+      expect(sync).not.toBeNull();
+      const style = getComputedStyle(sync);
+      expect(parseFloat(style.height)).toBeCloseTo(44, 0);
+      expect(style.borderTopWidth).toBe('0px');
+      expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(style.backgroundColor);
+      expect(sync.textContent).toContain('3 项待核对');
+      expect(sync.closest('[data-testid="sidebar-sync-summary"]')).not.toBeNull();
+      expect(sync.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="workspace-settings-button"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[aria-label="打开回收站"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="sidebar-desktop-sync"]')).toBeNull();
+      sync.click(); view.detectChanges();
+      expect(view.componentInstance.memory.result()).toContain('待核对队列入口');
+      expect(view.componentInstance.feedback.legacyReviewCount()).toBe(3);
+    } finally { view.destroy(); }
+  });
+  it('shows pending RetryQueue work in the real mobile sidebar when the cached counter is stale', async () => {
+    const view = await render('mobile-sync-review');
+    try {
+      const feedback = view.componentInstance.feedback;
+      feedback.legacyReviewCount.set(0);
+      feedback.accountId.set('preview-user');
+      feedback.syncState.update(value => ({ ...value, pendingCount: 0 }));
+      feedback.setRetryQueueProjection('ready', 2);
+      view.detectChanges();
+      const sync = view.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
+      const summary = view.nativeElement.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
+      expect(feedback.getOwnerItemsSnapshot('preview-user').status).toBe('ready');
+      expect(sync.pendingCount()).toBe(0);
+      expect(sync.retryQueuePendingCount()).toBe(2);
+      expect(sync.sidebarSummaryText()).toBe('2 项待同步');
+      expect(summary.textContent).toContain('2 项待同步');
+      expect(summary.getAttribute('aria-label')).toContain('2 项待同步');
+      expect(summary.querySelector('.sidebar-summary-dot')?.classList.contains('bg-stone-400')).toBe(true);
+      expect(view.nativeElement.querySelector('[data-testid="sync-status-embedded-panel"]')).toBeNull();
+    } finally { view.destroy(); }
+  });
+
+  it('keeps a stale background notice truthful and quiet in the real mobile sidebar', async () => {
+    const view = await render('mobile-sync-review');
+    try {
+      const feedback = view.componentInstance.feedback;
+      feedback.legacyReviewCount.set(0);
+      feedback.accountId.set('preview-user');
+      feedback.syncState.update(value => ({
+        ...value,
+        pendingCount: 0,
+        isSyncing: false,
+        backgroundSyncNotice: RECOVERABLE_SYNC_ERROR_MESSAGES.PARTIAL_RETRY_HANDOFF,
+      }));
+      view.detectChanges();
+      const sync = view.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
+      const summary = view.nativeElement.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
+      expect(sync.isBackgroundRetrying()).toBe(false);
+      expect(sync.sidebarSummaryText()).toBe('后台同步待确认');
+      expect(summary.textContent).toContain('后台同步待确认');
+      expect(summary.textContent).not.toContain('后台同步中');
+      expect(summary.textContent).not.toContain('已保存到云端');
+      expect(summary.querySelector('.sidebar-summary-dot')?.classList.contains('bg-stone-400')).toBe(true);
+
+      feedback.isProcessing.set(true);
+      view.detectChanges();
+      expect(sync.isBackgroundRetrying()).toBe(true);
+      expect(sync.sidebarSummaryText()).toBe('后台同步中');
+      expect(summary.textContent).toContain('后台同步中');
+    } finally { view.destroy(); }
+  });
+  it.each(['desktop-sync-review', 'desktop-sync-review-dark'])(`keeps the desktop sidebar to one compact sync entry in %s`, async state => {
+    const view = await render(state);
+    try {
+      const element = view.nativeElement as HTMLElement;
+      const container = element.querySelector('[data-testid="sidebar-desktop-sync"]') as HTMLElement;
+      const summary = container.querySelector('[data-testid="sync-status-sidebar-summary"]') as HTMLButtonElement;
+      expect(element.querySelector('.sidebar-preview')?.getAttribute('data-color-mode')).toBe(state.endsWith('-dark') ? 'dark' : null);
+      expect(container).not.toBeNull();
+      expect(container.classList.contains('overflow-y-auto')).toBe(false);
+      expect(summary).not.toBeNull();
+      expect(summary.classList.contains('sidebar-summary')).toBe(true);
+      expect(parseFloat(getComputedStyle(summary).height)).toBeCloseTo(44, 0);
+      expect(summary.textContent).toContain('3 项待核对');
+      expect(container.querySelector('[data-testid="sync-status-embedded-panel"]')).toBeNull();
+      expect(container.querySelector('[data-testid="sync-status-export-safety-package-legacy-review"]')).toBeNull();
+      expect(container.querySelector('[data-testid="sync-status-export-focus-conflict"]')).toBeNull();
+      expect(container.querySelector('[data-testid="sync-status-archive-focus-conflict"]')).toBeNull();
+      summary.click(); view.detectChanges();
+      expect(view.componentInstance.memory.result()).toContain('待核对队列入口');
+    } finally {
+      view.destroy();
+    }
+  });
   it('describes mobile tool fallbacks as load actions and preserves click-to-load behavior', async () => {
     const view = await render('mobile-exception-stack');
     try {

@@ -72,9 +72,11 @@ describe('RetryQueue IndexedDB read settlement', () => {
     read.succeed([item]);
     expect(await promiseSettled(result)).toBe(false);
     read.complete();
-    await expect(result).resolves.toEqual([]);
-    expect(read.deleteKey).toHaveBeenCalledWith(item.id);
-    expect(read.readwriteTransactions()).toBe(1);
+    // Invalid rows are returned to the sanitizer as non-executable evidence; startup
+    // read must never delete them before evidence preservation has been confirmed.
+    await expect(result).resolves.toEqual([item]);
+    expect(read.deleteKey).not.toHaveBeenCalled();
+    expect(read.readwriteTransactions()).toBe(0);
     read.abort();
     read.error();
     read.failRequest();

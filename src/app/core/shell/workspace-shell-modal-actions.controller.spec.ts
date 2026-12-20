@@ -45,6 +45,7 @@ interface ModalActionsController {
   openConflictCenterFromDashboard(): void;
   openDashboard(): Promise<void>;
   openDashboardAtConflicts(): Promise<void>;
+  openDashboardAtQueue(): Promise<void>;
   openDashboardFromSettings(): Promise<void>;
   openErrorRecoveryModal(error: ErrorRecoveryModalInput): Promise<void>;
   openLoginModal(): Promise<void>;
@@ -138,6 +139,12 @@ describe('WorkspaceShellModalActionsController', () => {
     expect(context.modalCoord.resolveConflictRemote).toHaveBeenCalledTimes(1);
     expect(context.modalCoord.resolveConflictMerge).toHaveBeenCalledTimes(1);
     expect(context.modalCoord.cancelConflictResolution).toHaveBeenCalledTimes(1);
+  });
+
+  it('opens legacy review directly in the queue tab', async () => {
+    const Controller = await loadController();const context=createContext();
+    await new Controller(context.options).openDashboardAtQueue();
+    expect(context.modalCoord.openDashboard).toHaveBeenCalledWith({initialTab:'queue'});
   });
 
   it('forwards settings and dashboard commands with the conflict tab option', async () => {

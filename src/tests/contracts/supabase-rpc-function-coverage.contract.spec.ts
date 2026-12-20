@@ -72,7 +72,7 @@ const syncTransportNames = [
   'sync_apply_offline_command', 'sync_apply_task_structure_keep_children_v1', 'sync_delete_project', 'sync_delete_tasks',
   'sync_get_offline_command_status', 'sync_get_task_structure_operation_for_task_v1',
   'sync_get_task_structure_operation_v1', 'sync_increment_routine_completion',
-  'sync_read_task_structure_members_v1', 'sync_restore_task_structure_operation_v1',
+  'sync_read_task_structure_members_v1', 'sync_restore_task_only_v1', 'sync_restore_task_structure_operation_v1',
   'sync_upsert_blackbox_entry', 'sync_upsert_connection',
   'sync_upsert_focus_session', 'sync_upsert_project',
   'sync_upsert_routine_task', 'sync_upsert_task',
@@ -86,9 +86,14 @@ function authorizedDirectSource(body: string): string {
   `;
 }
 const repositoryRpcIdentityRows = [
+  'direct-rpc|src/services/sync-rpc-client.service.ts|acquire_attachment_restore_hold',
   'direct-rpc|supabase/functions/widget-black-box-action/index.ts|apply_widget_black_box_action',
+  'direct-rpc|supabase/functions/widget-bootstrap-ticket/index.ts|apply_widget_bootstrap_ticket_binding',
   'direct-rpc|supabase/functions/widget-focus-action/index.ts|apply_widget_focus_action',
   'direct-rpc|supabase/functions/widget-focus-action/index.ts|apply_widget_focus_action',
+  'direct-rpc|supabase/functions/widget-register/index.ts|apply_widget_register_binding',
+  'direct-rpc|supabase/functions/widget-register/index.ts|apply_widget_rotate_with_receipt',
+  'direct-rpc|supabase/functions/widget-uninstall/index.ts|apply_widget_uninstall_instance',
   'direct-rpc|src/app/core/services/sync/tombstone.service.ts|batch_get_tombstones',
   'direct-rpc|supabase/functions/cleanup-attachments/cleanup-outbox.ts|claim_attachment_cleanup_jobs',
   'direct-rpc|supabase/functions/virus-scan/index.ts|claim_attachment_scan_rescan',
@@ -98,6 +103,7 @@ const repositoryRpcIdentityRows = [
   'direct-rpc|supabase/functions/transcribe/index.ts|consume_transcription_quota',
   'direct-rpc|supabase/functions/_shared/widget-common.ts|consume_widget_rate_limit',
   'direct-rpc|supabase/functions/cleanup-attachments/cleanup-outbox.ts|fail_attachment_cleanup_job',
+  'direct-rpc|supabase/functions/widget-summary/index.ts|finalize_widget_summary_binding',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_accessible_project_probe',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_black_box_sync_watermark',
   'direct-rpc|src/services/black-box-sync-pull.helpers.ts|get_black_box_sync_watermark',
@@ -106,8 +112,12 @@ const repositoryRpcIdentityRows = [
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_resume_recovery_probe',
   'direct-rpc|src/services/clock-sync.service.ts|get_server_time',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_user_projects_watermark',
+  'direct-rpc|supabase/functions/widget-bootstrap-ticket/index.ts|inspect_widget_bootstrap_ticket',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|list_project_heads_page',
   'direct-rpc|supabase/functions/widget-notify/index.ts|list_widget_notify_devices',
+  'direct-rpc|src/services/sync-rpc-client.service.ts|read_attachment_restore_hold',
+  'direct-rpc|supabase/functions/widget-bootstrap-ticket/index.ts|redeem_widget_bootstrap_context',
+  'direct-rpc|src/services/sync-rpc-client.service.ts|release_attachment_restore_hold',
   'direct-rpc|supabase/functions/transcribe/index.ts|release_transcription_quota',
   'direct-rpc|supabase/functions/_shared/attachment-object-retirement.ts|retire_attachment_objects',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_apply_offline_command',
@@ -120,7 +130,9 @@ const repositoryRpcIdentityRows = [
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_get_task_structure_operation_v1',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_increment_routine_completion',
   'direct-rpc|src/services/sync-rpc-client.service.ts|sync_pull_offline_projections',
+  'direct-rpc|src/services/sync-rpc-client.service.ts|sync_pull_offline_projections_v2',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_read_task_structure_members_v1',
+  'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_restore_task_only_v1',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_restore_task_structure_operation_v1',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_upsert_blackbox_entry',
   'sync-rpc-transport|src/services/sync-rpc-client.service.ts|sync_upsert_connection',
@@ -770,15 +782,15 @@ class ProjectDataService {
     expect(report.missing).toEqual(['alpha']);
   });
 
-  it('binds the current repository to the exact 44-site identity matrix with no generated-type gaps', () => {
+  it('binds the current repository to the exact 56-site identity matrix with no generated-type gaps', () => {
     const report = coverage.analyzeRepositoryRpcFunctionCoverage(projectRoot);
 
     expect(report.references.map(reference =>
       `${reference.kind}|${reference.path}|${reference.name}`
     )).toEqual(repositoryRpcIdentityRows);
-    expect(report.rpcNames).toHaveLength(42);
+    expect(report.rpcNames).toHaveLength(54);
     expect(report.references.filter(reference => reference.kind === 'sync-rpc-transport'))
-      .toHaveLength(17);
+      .toHaveLength(18);
     expect(report.references
       .filter(reference => reference.kind === 'sync-rpc-transport')
       .map(reference => reference.name)).toEqual(syncTransportNames);

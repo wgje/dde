@@ -962,6 +962,11 @@ describe('ProjectOperationService', () => {
         reason: 'version_mismatch',
         localHandoff: heldHandoff(state),
       });
+      mockActionQueue.getPendingActionsForProject.mockReturnValue([{
+        id: 'action-held', operationId: 'operation-held', type: 'update',
+        entityType: 'project', entityId: 'proj-held', payload: { project: localProject },
+        localHandoff: heldHandoff(state),
+      }]);
       mockProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
       mockProjectState.getProject.mockReturnValue(localProject);
       (mockActionQueue as unknown as { processQueue: ReturnType<typeof vi.fn> }).processQueue

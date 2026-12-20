@@ -251,7 +251,7 @@ import type { TaskTouchStartPayload } from './text-view.types';
       --nf-field-surface: #fffdf9;
       --nf-field-text: #3f3832;
       --nf-field-muted: #7d7064;
-      --nf-field-border: #b5a89b;
+      --nf-field-border: #8e8073;
       --nf-field-hover: #8d7b6b;
       --nf-field-focus: #9d633e;
       --nf-field-error: #b3261e;

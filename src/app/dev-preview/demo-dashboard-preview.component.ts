@@ -10,7 +10,7 @@ import { DEMO_DASHBOARD_PROVIDERS, DemoDashboardMemoryService } from './demo-das
   imports: [DashboardModalComponent, ConflictModalComponent],
   providers: DEMO_DASHBOARD_PROVIDERS,
   template: `
-    <section class="dashboard-preview" data-testid="demo-dashboard-preview" [attr.data-preview-state]="state()">
+    <section class="dashboard-preview" data-testid="demo-dashboard-preview" [attr.data-preview-state]="state()" [attr.data-color-mode]="previewColorMode()">
       @if (state() === 'resolution' || state() === 'resolution-stale') {
         <app-conflict-modal [conflictData]="memory.resolutionData"
           (resolveLocal)="resolveFixture()" (resolveRemote)="resolveFixture()"
@@ -24,34 +24,105 @@ import { DEMO_DASHBOARD_PROVIDERS, DemoDashboardMemoryService } from './demo-das
   `,
   styles: [`
     :host { display:block; min-width:0; }
-    .dashboard-preview { position:relative; transform:translateZ(0); min-height:560px; overflow:auto; border-radius:16px; }
+    /* An explicit light fixture must override an outer dark preview shell. */
+    .dashboard-preview[data-color-mode="light"] {
+      --theme-bg:#F9F8F6; --theme-sidebar-bg:#F9F8F6; --theme-card-bg:#fff;
+      --theme-text:#57534e; --theme-text-dark:#292524; --theme-border:#e7e5e4;
+      --theme-primary:#4f46e5; --theme-primary-light:#eef2ff; --theme-accent:#0d9488;
+    }
+    .dashboard-preview { position:relative; transform:translateZ(0); height:calc(100dvh - 215px); min-height:420px; background:var(--theme-bg); max-height:720px; overflow:hidden; border-radius:16px; }
+    .dashboard-preview ::ng-deep app-dashboard-modal > .fixed { position:absolute; inset:0; height:100%; padding:0; }
+    .dashboard-preview ::ng-deep app-dashboard-modal > .fixed > div { width:100%; height:100%; max-height:100%; border-radius:16px; box-shadow:none; }
     p { margin-top:8px; font-size:12px; color:var(--theme-text,#292524); }
   `],
 })
 export class DemoDashboardPreviewComponent implements AfterViewInit {
   readonly state = signal('status');
+  readonly previewColorMode = signal<string | null>(null);
   readonly memory = inject(DemoDashboardMemoryService);
   @ViewChild(DashboardModalComponent) private dashboard?: DashboardModalComponent;
   @Input({ alias: 'state' }) set stateInput(value: string) {
     this.state.set(value);
-    this.memory.reset(value);
+    const explicitLight = value === 'conflicts-design' || value === 'conflicts-design-result'
+      || value === 'conflicts-aligned' || value === 'conflicts-aligned-result'
+      || value.startsWith('conflicts-metadata-only')
+      || value.startsWith('conflicts-connection-only')
+      || value.startsWith('conflicts-queue-')
+      || value.endsWith('-light');
+    this.previewColorMode.set(value.endsWith('-dark') ? 'dark' : explicitLight ? 'light' : null);
+    const baseState = value.replace(/-(dark|light)$/, '');
+    this.memory.reset(baseState === 'conflicts-empty' ? 'status' : baseState);
+    if (baseState === 'queue-completed-before') this.memory.reset('queue');
+    if (baseState === 'conflicts-empty') {
+      this.memory.currentUserId.set('preview-owner');
+      this.memory.queueSize.set(38);
+    }
+    if (baseState === 'conflicts-design-result') this.memory.message.set('预览结果：云端未执行同步，冲突仍保留。');
+    if (baseState === 'conflicts-aligned-result') {
+      this.memory.message.set('预览结果：未执行云端同步；原冲突与操作证据仍保留。');
+    }
+    if (baseState === 'conflicts-metadata-only-result') {
+      this.memory.message.set('预览结果：项目信息差异仍待选择；未执行云端写入，冲突仍保留。');
+    }
+    if (baseState === 'conflicts-connection-only-result') {
+      this.memory.message.set('预览结果：连接内容差异仍待选择；未执行云端写入，冲突仍保留。');
+    }
+    if (baseState === 'conflicts-queue-blocked-result') {
+      this.memory.message.set('预览结果：内存队列已清空；未执行云端同步，确认一致仍需另行操作。');
+    }
     this.applyFixtureTab();
   }
   async resolveFixture(): Promise<void> {
     const data = this.memory.resolutionData;
-    if (data) await this.memory.resolveConflict(data.projectId);
+    if (!data || !(await this.memory.resolveConflict(data.projectId))) {
+      this.memory.message.set('预览未执行云端同步；冲突记录仍保留。');
+      return;
+    }
     this.state.set('resolved');
   }
   ngAfterViewInit(): void {
     queueMicrotask(() => this.applyFixtureTab());
   }
   private applyFixtureTab(): void {
-    const value = this.state();
-    const tab = value === 'queue' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
+    const value = this.state().replace(/-(dark|light)$/, '');
+    const tab = value.startsWith('safety-export') || value.startsWith('queue') || value.startsWith('legacy-device-') || value === 'review' || value.startsWith('review-recover') || value === 'review-archived' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
       ? 'queue'
-      : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolved'].includes(value) ? 'conflicts' : 'status';
+      : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
     if (!this.dashboard) return;
     this.dashboard.setActiveTab(tab);
+    if (value === 'failures-focus-result') {
+      this.dashboard.conflictRecoveryMessage.set({
+        kind: 'success',
+        text: '已保留原操作与云端证据，并采用远端专注快照；原始材料仍可导出。',
+      });
+    } else if (value === 'failures-task-replay-result') {
+      this.dashboard.conflictRecoveryMessage.set({
+        kind: 'success',
+        text: '已保留原 operation/payload，并归档候选后重新排入原操作；候选替换关系已记录。',
+      });
+    } else {
+      this.dashboard.conflictRecoveryMessage.set(null);
+    }
+    if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
+    if (value === 'queue-completed-result' || value === 'queue-completed-before') {
+      this.dashboard.manualSyncResult.set({ title: '本次已同步 1 项',
+        message: '另有 1 项冲突、失败或历史记录待核对。', requiresConflictReview: true,
+        completedSync: { ownerUserId: this.memory.currentUserId(), explanations: [] } });
+    }
+    if (value === 'conflicts-queue-unknown') this.dashboard.manualSyncResult.set(null);
+    if (value === 'conflicts-queue-unknown-result') {
+      this.dashboard.manualSyncResult.set({
+        title: '本地队列已确认',
+        message: '队列已重新读取；后台仍会按原同步策略处理，未自动确认或归档冲突。',
+      });
+    }
+    if (value === 'queue-storage-result') {
+      this.dashboard.localStorageCheckMessage.set('本地队列已确认可写；云端同步仍需另行确认。');
+    }
+    if (value === 'queue-retrying') {
+      this.dashboard.isRetrying.set(true);
+      this.dashboard.manualSyncStage.set('正在重试未确认更改…');
+    }
     if (tab === 'queue' && value !== 'queue') this.dashboard.showDeadLetters.set(true);
   }
 }

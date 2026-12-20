@@ -16,6 +16,7 @@ import {
   buildAuthPendingRetryError,
   buildOperationError,
   buildTaskProcessorRetryError,
+  buildTaskStructureReconciliationPendingRetryError,
   buildTaskSyncRetryError,
   isDeferredQueueError,
   resolveActionSourceUserId,
@@ -25,13 +26,27 @@ import {
   type TaskRetryItem,
   wasTaskDeleteTransferredToRetryQueue as wasTaskDeleteTransferredToRetryQueuePure,
 } from './action-queue-task-focus-processors.helpers';
-import { resolveRemoteVersionConflictEvidence } from './action-queue-operation-conflict.helpers';
+import {
+  resolveRemoteVersionConflictEvidence,
+  type RemoteVersionConflictEvidence,
+} from './action-queue-operation-conflict.helpers';
 import { buildActionQueuePayloadSignature } from './action-queue-identity.helpers';
+import {
+  buildInvalidPendingTaskConflictEvidenceError,
+  buildTaskConflictEvidencePendingError,
+  buildTaskReplayIdentityConflictError,
+  createPendingTaskConflictEvidence,
+  readPendingTaskConflictEvidence,
+  type PendingTaskConflictEvidence,
+} from './action-queue-task-conflict-evidence.helpers';
+import { createSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
 import {
   buildTaskStructureDeclarationFromReadback,
   parseTaskStructureOperationManifest,
 } from './task-structure-operation-manifest.adapter';
 import {
+  assertCanonicalUuid,
+  assertSha256Digest,
   buildTaskStructureKeepChildrenRpcPayload,
   parseTaskStructureKeepChildrenAppliedReceipt,
   parseTaskStructureKeepChildrenRestoreReceipt,
@@ -49,14 +64,29 @@ import {
 } from './action-queue.types';
 import { AuthService } from './auth.service';
 import { ConflictStorageService } from './conflict-storage.service';
-import type { OperationConflictActionType } from './conflict-storage.helpers';
+import type { ConflictRecord, OperationConflictActionType, OperationConflictRecord } from './conflict-storage.helpers';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
 import { UserSessionService } from './user-session.service';
+import { isQueuedEntityWriteFenced, isStructuralSettlementPayload, resolveStructuralQueueWriteGate } from './structural-queue-write-gate';
 type FocusSessionActionType = 'focus-session:create' | 'focus-session:update';
 type RoutineTaskActionType = 'routine-task:create' | 'routine-task:update';
 type RoutineCompletionActionType = 'routine-completion:create' | 'routine-completion:update';
+
+// Date.parse compares offset-adjusted milliseconds. PostgreSQL retains another three digits.
+function matchesTaskOnlyDeletionInstant(value: unknown, expected: string): boolean {
+  if (typeof value !== 'string' || Date.parse(value) !== Date.parse(expected)) return false;
+  const remainingPrecision = (timestamp: string): string =>
+    (timestamp.match(/\.(\d+)(?:Z|[+-]\d{2}:\d{2})$/i)?.[1] ?? '').padEnd(6, '0').slice(3);
+  return remainingPrecision(value) === remainingPrecision(expected);
+}
+
+type TaskConflictPersistenceResult =
+  | { status: 'saved' }
+  | { status: 'stale' }
+  | { status: 'unsupported' }
+  | { status: 'persistence-failed'; evidence: PendingTaskConflictEvidence };
 
 @Injectable({
   providedIn: 'root'
@@ -227,10 +257,41 @@ export class ActionQueueTaskFocusProcessorsService {
     if (!leaseSignal || leaseSignal.aborted) return this.deferTaskReplay(actionType, payload);
     const isFenceCurrent = this.createTaskReplayFence(action, payload, userId, context!);
     if (!isFenceCurrent()) return this.deferTaskReplay(actionType, payload);
+    const pendingConflict = readPendingTaskConflictEvidence({
+      action,
+      payload,
+      actionType,
+      expectedOwnerUserId: userId,
+    });
+    if (pendingConflict.status === 'invalid') {
+      return this.actionQueue.failRetry(buildInvalidPendingTaskConflictEvidenceError({
+        actionId: action.id,
+        operationId: action.operationId ?? '',
+        taskId: payload.task.id,
+        projectId: payload.projectId,
+        actionType,
+        validationReason: pendingConflict.reason,
+      }));
+    }
+    if (pendingConflict.status === 'valid') {
+      return await this.flushPendingTaskConflictEvidence(
+        action,
+        actionType,
+        pendingConflict.evidence,
+        isFenceCurrent,
+      );
+    }
+    // 结构计划依赖的 preimage 不允许被普通 task replay 改写；结算 action 自身豁免。
+    if (!isStructuralSettlementPayload(payload)) {
+      const gateStop = this.structuralQueueWriteGateStop(actionType, payload.task.id, payload.projectId, userId);
+      if (gateStop) return gateStop;
+    }
     try {
-      return payload.structureRestore
-        ? await this.flushTaskStructureRestore(action, payload.structureRestore, leaseSignal, isFenceCurrent)
-        : await this.flushTaskUpsert(action, payload, actionType, leaseSignal, isFenceCurrent);
+      return payload.structureTaskOnlyRestore
+        ? await this.flushTaskTaskOnlyRestore(action, payload, leaseSignal, isFenceCurrent)
+        : payload.structureRestore
+          ? await this.flushTaskStructureRestore(action, payload.structureRestore, leaseSignal, isFenceCurrent)
+          : await this.flushTaskUpsert(action, payload, actionType, leaseSignal, isFenceCurrent);
     } catch (error) {
       if (!isFenceCurrent()) return this.deferTaskReplay(actionType, payload);
       this.logProcessorFailure(actionType, error, { taskId: payload.task.id, projectId: payload.projectId });
@@ -260,15 +321,174 @@ export class ActionQueueTaskFocusProcessorsService {
       return this.markRemoteActionSuccess(action.id);
     }
     if (result.outcome === 'handoff') return true;
-    if (result.outcome === 'conflict'
-      && await this.persistTaskOperationConflict(action, payload, actionType, result.error, isFenceCurrent)
-      && isFenceCurrent()) {
-      this.actionQueue.markActionResolvedWithoutRemote(action.id);
-      return true;
+    if (result.outcome === 'blocked') {
+      return this.actionQueue.failRetry(buildTaskReplayIdentityConflictError({
+        actionId: action.id,
+        operationId: action.operationId ?? '',
+        actionType,
+        taskId: payload.task.id,
+        projectId: payload.projectId,
+        sourceUserId: payload.sourceUserId,
+        writeIntent: payload.writeIntent,
+        conflictKind: result.reason,
+        retryCandidates: result.retryCandidates ?? [],
+      }));
+    }
+    if (result.outcome === 'deferred'
+      && (result.reason === 'remote-outcome-unknown' || result.reason === 'handoff-deferred')) {
+      // Remote/handoff state is not yet durable: keep the original action and wait
+      // at the reconciliation cadence before the next authoritative preflight.
+      // Never turn either failure into a generic 1s hot loop.
+      return this.actionQueue.deferRetry(createSyncReplayReconciliationError(
+        action.operationId ?? '',
+        {
+          reason: result.reason === 'remote-outcome-unknown'
+            ? 'remote_outcome_unknown'
+            : 'handoff_deferred',
+        },
+      ));
+    }
+    if (result.outcome === 'conflict') {
+      const persistence = await this.persistTaskOperationConflict(
+        action,
+        payload,
+        actionType,
+        result.error,
+        isFenceCurrent,
+      );
+      if (!isFenceCurrent() || persistence.status === 'stale') {
+        return this.deferTaskReplay(actionType, payload);
+      }
+      if (persistence.status === 'saved') {
+        this.actionQueue.markActionResolvedWithoutRemote(action.id);
+        return true;
+      }
+      if (persistence.status === 'unsupported') {
+        return this.actionQueue.failRetry(buildInvalidPendingTaskConflictEvidenceError({
+          actionId: action.id,
+          operationId: action.operationId ?? '',
+          taskId: payload.task.id,
+          projectId: payload.projectId,
+          actionType,
+          validationReason: 'unsupported-conflict-evidence',
+        }));
+      }
+      return this.deferPendingTaskConflictEvidence(action, actionType, persistence.evidence);
     }
     return this.deferTaskReplay(actionType, payload);
   }
 
+  private async flushPendingTaskConflictEvidence(
+    action: QueuedAction,
+    actionType: 'task:create' | 'task:update',
+    evidence: PendingTaskConflictEvidence,
+    isFenceCurrent: () => boolean,
+  ): Promise<ActionQueueProcessorResult> {
+    const persistence = await this.savePendingTaskConflictEvidence(evidence, isFenceCurrent);
+    const payload = action.payload as TaskPayload;
+    if (!isFenceCurrent() || persistence === 'stale') return this.deferTaskReplay(actionType, payload);
+    if (persistence === 'saved') {
+      this.actionQueue.markActionResolvedWithoutRemote(action.id);
+      return true;
+    }
+    return this.deferPendingTaskConflictEvidence(action, actionType, evidence);
+  }
+
+  private deferPendingTaskConflictEvidence(
+    action: QueuedAction,
+    actionType: 'task:create' | 'task:update',
+    evidence: PendingTaskConflictEvidence,
+  ): ActionQueueProcessorResult {
+    try {
+      return this.actionQueue.deferRetry(buildTaskConflictEvidencePendingError(evidence));
+    } catch (error) {
+      this.logger.error('冲突证据恢复压缩失败，转入永久隔离', {
+        actionId: action.id,
+        operationId: action.operationId,
+        error,
+      });
+      return this.actionQueue.failRetry(buildInvalidPendingTaskConflictEvidenceError({
+        actionId: action.id,
+        operationId: action.operationId ?? '',
+        taskId: evidence.conflict.entityId,
+        projectId: evidence.projectId,
+        actionType,
+        validationReason: 'evidence-serialization-failed',
+      }));
+    }
+  }
+
+  private async savePendingTaskConflictEvidence(
+    evidence: PendingTaskConflictEvidence,
+    isCurrent: () => boolean,
+  ): Promise<'saved' | 'stale' | 'failed'> {
+    const attemptedTask = evidence.conflict.localEntity as Task;
+    const conflictDetails = this.asEvidenceDetails(evidence.conflict.details);
+    const currentLocalEntity = conflictDetails['currentLocalEntity'];
+    const localTask = conflictDetails['localSnapshotSource'] === 'current-store'
+      && currentLocalEntity && typeof currentLocalEntity === 'object'
+      ? currentLocalEntity as Task
+      : attemptedTask;
+    const currentProject = this.projectState.getProjectWithCurrentData(evidence.projectId);
+    const localProject = currentProject
+      ? this.buildTaskConflictProject({
+        task: localTask,
+        projectId: evidence.projectId,
+        sourceUserId: evidence.ownerUserId,
+      }, currentProject)
+      : this.buildTaskConflictProject({
+        task: localTask,
+        projectId: evidence.projectId,
+        sourceUserId: evidence.ownerUserId,
+      }, null);
+    if (!currentProject) localProject.version = evidence.localVersion;
+    const record: ConflictRecord = {
+      projectId: evidence.projectId,
+      ownerUserId: evidence.ownerUserId,
+      localProject,
+      conflictedAt: evidence.conflictedAt,
+      localVersion: localProject.version ?? evidence.localVersion,
+      reason: 'version_mismatch',
+      acknowledged: false,
+      operationConflicts: [evidence.conflict],
+    };
+    try {
+      const saved = await saveConflictWithNotification(
+        record,
+        this.conflictStorage,
+        (title, message) => this.toast.warning(title, message),
+        isCurrent,
+        { pendingTaskDeleteIntent: 'preserve' },
+      );
+      return !isCurrent() ? 'stale' : saved ? 'saved' : 'failed';
+    } catch (saveError) {
+      this.logger.error('待恢复的冲突证据再次保存失败，保留原 ActionQueue 项与证据', {
+        error: saveError,
+        actionId: evidence.actionId,
+        operationId: evidence.operationId,
+        taskId: evidence.conflict.entityId,
+        projectId: evidence.projectId,
+      });
+      return isCurrent() ? 'failed' : 'stale';
+    }
+  }
+
+  /** 队列 replay 的结构写入门：只拦精确匹配的 task；unknown 状态 fail closed，保留原 payload/operationId。 */
+  private structuralQueueWriteGateStop(
+    actionType: 'task:create' | 'task:update' | 'task:delete',
+    taskId: string,
+    projectId: string,
+    ownerUserId: string,
+  ): ActionQueueProcessorResult | null {
+    const gate = resolveStructuralQueueWriteGate(this.actionQueue, projectId, ownerUserId);
+    if (!isQueuedEntityWriteFenced(gate, { taskId })) return null;
+    this.logger.info(`${actionType} 延后：结构计划持有该 task 的 preimage`, {
+      taskId,
+      projectId,
+      gate: gate.state,
+    });
+    return this.actionQueue.deferRetry(buildTaskSyncRetryError(actionType, taskId, projectId));
+  }
   private deferTaskReplay(
     actionType: 'task:create' | 'task:update',
     payload: TaskPayload,
@@ -366,54 +586,115 @@ export class ActionQueueTaskFocusProcessorsService {
     actionType: 'task:create' | 'task:update',
     error: unknown,
     isCurrent: () => boolean,
-  ): Promise<boolean> {
+  ): Promise<TaskConflictPersistenceResult> {
     const evidence = resolveRemoteVersionConflictEvidence(error, [
       'TASK_REMOTE_NEWER',
       'TASK_REMOTE_TOMBSTONE_NEWER',
     ]);
     if (!evidence) {
-      return false;
+      return { status: 'unsupported' };
     }
 
     const conflictedAt = new Date().toISOString();
-    const localProject = this.buildTaskConflictProject(payload);
-    const saved = await saveConflictWithNotification({
+    const currentProject = this.projectState.getProjectWithCurrentData(payload.projectId);
+    const currentLocalEntity = currentProject?.tasks?.find(task => task.id === payload.task.id) ?? null;
+    const attemptedPayloadIsNewer = !currentLocalEntity
+      || this.isAttemptedTaskNewer(payload.task, currentLocalEntity);
+    const localProject = this.buildTaskConflictProject(payload, currentProject);
+    const ownerUserId = payload.sourceUserId ?? this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const operationConflict = this.buildTaskOperationConflict({
+      action,
+      payload,
+      actionType,
+      evidence,
+      conflictedAt,
+      currentLocalEntity,
+      attemptedPayloadIsNewer,
+    });
+    const pendingEvidence = createPendingTaskConflictEvidence({
+      ownerUserId,
       projectId: payload.projectId,
-      ownerUserId: payload.sourceUserId ?? this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
-      localProject,
+      actionId: action.id,
+      actionType,
+      operationId: action.operationId ?? '',
       conflictedAt,
       localVersion: localProject.version ?? 0,
-      reason: 'version_mismatch',
-      acknowledged: false,
-      operationConflicts: [{
-        actionId: action.id,
-        actionType: actionType as OperationConflictActionType,
-        entityType: 'task',
-        entityId: payload.task.id,
+      conflict: operationConflict,
+    });
+    try {
+      const saved = await saveConflictWithNotification({
         projectId: payload.projectId,
-        operationId: action.operationId,
-        localEntity: payload.task,
-        remoteEntity: evidence.remoteEntity,
-        code: evidence.code,
-        message: evidence.message,
-        details: evidence.details,
+        ownerUserId,
+        localProject,
         conflictedAt,
-        reason: evidence.reason,
-      }],
-    }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent).catch((saveError) => {
-      this.logger.error(`${actionType} 冲突证据保存失败，保留 ActionQueue 项等待恢复`, {
+        localVersion: localProject.version ?? 0,
+        reason: 'version_mismatch',
+        acknowledged: false,
+        operationConflicts: [operationConflict],
+      }, this.conflictStorage, (title, message) => this.toast.warning(title, message), isCurrent,
+      { pendingTaskDeleteIntent: 'preserve' });
+      if (!isCurrent()) return { status: 'stale' };
+      return saved
+        ? { status: 'saved' }
+        : { status: 'persistence-failed', evidence: pendingEvidence };
+    } catch (saveError) {
+      if (!isCurrent()) return { status: 'stale' };
+      this.logger.error(`${actionType} 冲突证据保存失败，保留原操作与双方快照等待恢复`, {
         error: saveError,
+        actionId: action.id,
+        operationId: action.operationId,
         taskId: payload.task.id,
         projectId: payload.projectId,
       });
-      return false;
-    });
-
-    return saved;
+      return { status: 'persistence-failed', evidence: pendingEvidence };
+    }
   }
 
-  private buildTaskConflictProject(payload: TaskPayload): Project {
-    const currentProject = this.projectState.getProjectWithCurrentData(payload.projectId);
+  private buildTaskOperationConflict(input: {
+    action: QueuedAction;
+    payload: TaskPayload;
+    actionType: 'task:create' | 'task:update';
+    evidence: RemoteVersionConflictEvidence;
+    conflictedAt: string;
+    currentLocalEntity: Task | null;
+    attemptedPayloadIsNewer: boolean;
+  }): OperationConflictRecord {
+    const {
+      action, payload, actionType, evidence, conflictedAt,
+      currentLocalEntity, attemptedPayloadIsNewer,
+    } = input;
+    const currentStoreNewer = !!currentLocalEntity && !attemptedPayloadIsNewer;
+    return {
+      actionId: action.id,
+      actionType: actionType as OperationConflictActionType,
+      entityType: 'task',
+      entityId: payload.task.id,
+      projectId: payload.projectId,
+      operationId: action.operationId,
+      // 精确的尝试写入 payload；即使当前 Store 更新也原样保留。
+      localEntity: payload.task,
+      remoteEntity: evidence.remoteEntity,
+      code: evidence.code,
+      message: evidence.message,
+      details: {
+        ...this.asEvidenceDetails(evidence.details),
+        // 两个版本分开保存：尝试写入 + 更新的当前 Store 版本，供恢复/解释。
+        attemptedEntity: payload.task,
+        ...(currentStoreNewer && currentLocalEntity ? { currentLocalEntity } : {}),
+        currentStoreNewer,
+        localSnapshotSource: currentLocalEntity
+          ? (attemptedPayloadIsNewer ? 'attempted-payload' : 'current-store')
+          : 'attempted-payload',
+      },
+      conflictedAt,
+      reason: evidence.reason,
+    };
+  }
+
+  private buildTaskConflictProject(
+    payload: TaskPayload,
+    currentProject?: Project | null,
+  ): Project {
     if (currentProject) {
       return {
         ...currentProject,
@@ -435,13 +716,38 @@ export class ActionQueueTaskFocusProcessorsService {
     };
   }
 
-  private upsertTaskConflictSnapshot(tasks: Task[], localTask: Task): Task[] {
-    const existingIndex = tasks.findIndex(task => task.id === localTask.id);
+  private upsertTaskConflictSnapshot(tasks: Task[], attemptedTask: Task): Task[] {
+    const existingIndex = tasks.findIndex(task => task.id === attemptedTask.id);
     if (existingIndex < 0) {
-      return [...tasks, localTask];
+      return [...tasks, attemptedTask];
     }
 
-    return tasks.map(task => task.id === localTask.id ? localTask : task);
+    const currentTask = tasks[existingIndex];
+    // 当前 Store 更新（或时间无法证明 attempted 更新）时保留 Store 版本，
+    // 不用陈旧队列 payload 覆盖最新本地投影；attempted 版本仍在 operationConflicts 中。
+    if (!this.isAttemptedTaskNewer(attemptedTask, currentTask)) {
+      return tasks;
+    }
+
+    return tasks.map(task => task.id === attemptedTask.id ? attemptedTask : task);
+  }
+
+  /**
+   * 仅当 attempted.updatedAt 严格晚于当前 Store 版本时，才允许替换 localProject 中的任务。
+   * 时间缺失、相等或无法解析时保留当前 Store，避免证据保存造成本地投影回退。
+   */
+  private isAttemptedTaskNewer(attempted: Task, current: Task): boolean {
+    const attemptedAt = typeof attempted.updatedAt === 'string'
+      ? Date.parse(attempted.updatedAt) : Number.NaN;
+    const currentAt = typeof current.updatedAt === 'string'
+      ? Date.parse(current.updatedAt) : Number.NaN;
+    return Number.isFinite(attemptedAt) && Number.isFinite(currentAt) && attemptedAt > currentAt;
+  }
+
+  private asEvidenceDetails(value: unknown): Record<string, unknown> {
+    return value !== null && typeof value === 'object' && !Array.isArray(value)
+      ? value as Record<string, unknown>
+      : {};
   }
 
   private async processTaskDelete(
@@ -473,6 +779,11 @@ export class ActionQueueTaskFocusProcessorsService {
       return stop;
     }
     if (!isFenceCurrent()) return stale();
+    // keep-children 结算自身豁免；其余 task:delete 命中栅栏时必须延后回放。
+    if (!isStructuralSettlementPayload(payload)) {
+      const gateStop = this.structuralQueueWriteGateStop('task:delete', payload.taskId, payload.projectId, userId);
+      if (gateStop) return gateStop;
+    }
 
     try {
       if (payload.structureKeepChildren) {
@@ -592,6 +903,267 @@ export class ActionQueueTaskFocusProcessorsService {
     throw new Error(`structure keep-children rejected: ${result.status}/${result.reason ?? 'unknown'}`);
   }
 
+  private async flushTaskTaskOnlyRestore(
+    action: QueuedAction,
+    payload: TaskPayload,
+    signal?: AbortSignal,
+    isCurrent: () => boolean = () => true,
+  ): Promise<ActionQueueProcessorResult> {
+    if (!action.operationId) throw new Error('task-only restore requires operationId');
+    const binding = payload.structureTaskOnlyRestore;
+    if (!binding) throw new Error('task-only restore binding missing');
+    const stale = (): ActionQueueProcessorResult => this.actionQueue.deferRetry(
+      buildTaskSyncRetryError('task:update', binding.deletedTaskId, payload.projectId),
+    );
+
+    const operation = await this.taskSyncOps.getTaskStructureOperation(binding.operationId, signal);
+    if (!isCurrent()) return stale();
+    if (operation.status !== 'ok') {
+      throw new Error(`task-only manifest read failed: ${operation.status}/${operation.reason ?? 'unknown'}`);
+    }
+    const manifestBody = this.requireTaskOnlyRecord(operation.raw, 'malformed task-only manifest');
+    if (manifestBody['status'] !== 'ok') throw new Error('unexpected task-only manifest envelope status');
+    const manifestDigest = this.assertTaskOnlyManifestIdentity(manifestBody, payload.projectId, binding);
+    if (manifestBody['manifest_status'] === 'restored') {
+      // A full or task-only restore already settled this root. Do not replay
+      // a task update that could overwrite a newer remote lifecycle.
+      return this.markRemoteActionSuccess(action.id);
+    }
+    if (manifestBody['manifest_status'] !== 'applied') {
+      throw new Error(`unexpected task-only manifest status: ${String(manifestBody['manifest_status'])}`);
+    }
+
+    const result = await this.taskSyncOps.restoreTaskOnly({
+      operation_id: binding.operationId,
+      restore_operation_id: action.operationId,
+      project_id: payload.projectId,
+      deleted_task_id: binding.deletedTaskId,
+      expected_deleted_at: binding.expectedDeletedAt,
+      manifest_digest: manifestDigest,
+    }, signal);
+    if (!isCurrent()) return stale();
+    if (result.status === 'applied' || result.status === 'idempotent-replay') {
+      this.assertTaskOnlyRestoreReceipt(result.raw, payload.projectId, binding, action.operationId, manifestDigest);
+      return this.markRemoteActionSuccess(action.id);
+    }
+    if (result.status === 'reconciliation-pending') {
+      return this.deferTaskStructureReconciliationPending(
+        action, 'task-only restore', binding.deletedTaskId, payload.projectId,
+        binding.operationId, manifestDigest, result,
+      );
+    }
+    if (result.status === 'rejected' && result.reason === 'task_only_already_restored') {
+      const terminal = this.requireTaskOnlyRecord(result.raw, 'malformed task-only terminal receipt');
+      if (terminal['status'] !== 'rejected' || terminal['reason'] !== result.reason) {
+        throw new Error('unexpected task-only terminal receipt status');
+      }
+      const settledBy = this.assertTaskOnlyReceiptIdentity(terminal, payload.projectId, binding, manifestDigest);
+      if (settledBy === action.operationId.toLowerCase()) {
+        throw new Error('task-only terminal receipt must belong to a different restore operation');
+      }
+      return this.markRemoteActionSuccess(action.id);
+    }
+    if (result.status === 'rejected' && result.reason === 'operation_already_restored') {
+      const settled = await this.taskSyncOps.getTaskStructureOperation(binding.operationId, signal);
+      if (!isCurrent()) return stale();
+      const settledBody = this.requireTaskOnlyRecord(settled.raw, 'malformed settled task-only manifest');
+      if (settled.status !== 'ok' || settledBody['status'] !== 'ok' || settledBody['manifest_status'] !== 'restored'
+        || this.assertTaskOnlyManifestIdentity(settledBody, payload.projectId, binding) !== manifestDigest) {
+        throw new Error('task-only operation_already_restored did not resolve to the same restored manifest');
+      }
+      return this.markRemoteActionSuccess(action.id);
+    }
+    throw new Error(`task-only restore rejected: ${result.status}/${result.reason ?? 'unknown'}`);
+  }
+
+  private assertTaskOnlyManifestIdentity(
+    body: Record<string, unknown>,
+    projectId: string,
+    binding: NonNullable<TaskPayload['structureTaskOnlyRestore']>,
+  ): string {
+    if (assertCanonicalUuid(body['operation_id'], 'operationId').toLowerCase()
+      !== binding.operationId.toLowerCase()) {
+      throw new Error('task-only manifest operation mismatch');
+    }
+    if (assertCanonicalUuid(body['project_id'], 'projectId').toLowerCase()
+      !== projectId.toLowerCase()) {
+      throw new Error('task-only manifest project mismatch');
+    }
+    const deletedTaskId = body['deleted_task_id'];
+    if (deletedTaskId !== undefined && (typeof deletedTaskId !== 'string'
+      || assertCanonicalUuid(deletedTaskId, 'deletedTaskId').toLowerCase() !== binding.deletedTaskId.toLowerCase())) {
+      throw new Error('task-only manifest deleted task mismatch');
+    }
+    const members = body['members'];
+    if (!Array.isArray(members) || body['member_count'] !== members.length) {
+      throw new Error('task-only manifest member count mismatch');
+    }
+    const roots = members.map(member => this.requireTaskOnlyRecord(member, 'malformed task-only manifest member'))
+      .filter(member => member['pre_deleted_at'] === null && member['post_deleted_at'] != null);
+    if (roots.length !== 1
+      || assertCanonicalUuid(roots[0]['task_id'], 'rootTaskId').toLowerCase() !== binding.deletedTaskId.toLowerCase()
+      || !matchesTaskOnlyDeletionInstant(roots[0]['post_deleted_at'], binding.expectedDeletedAt)) {
+      throw new Error('task-only manifest root identity mismatch');
+    }
+    const digest = assertSha256Digest(body['manifest_digest']);
+    if (body['manifest_status'] === 'restored') {
+      assertCanonicalUuid(body['restore_operation_id'], 'restoreOperationId');
+    }
+    return digest;
+  }
+
+  private assertTaskOnlyRestoreReceipt(
+    raw: unknown,
+    projectId: string,
+    binding: NonNullable<TaskPayload['structureTaskOnlyRestore']>,
+    restoreOperationId: string,
+    manifestDigest: string,
+  ): void {
+    const body = this.requireTaskOnlyRecord(raw, 'malformed task-only restore receipt');
+    if (body['status'] !== 'applied' && body['status'] !== 'idempotent-replay') {
+      throw new Error('unexpected task-only restore receipt status');
+    }
+    if (this.assertTaskOnlyReceiptIdentity(body, projectId, binding, manifestDigest) !== restoreOperationId.toLowerCase()) {
+      throw new Error('task-only receipt restore operation mismatch');
+    }
+    if (body['restored_count'] !== 1 || body['connection_count'] !== 0
+      || body['restored_connection_count'] !== 0) {
+      throw new Error('task-only receipt changed more than the root');
+    }
+  }
+
+  private assertTaskOnlyReceiptIdentity(
+    body: Record<string, unknown>,
+    projectId: string,
+    binding: NonNullable<TaskPayload['structureTaskOnlyRestore']>,
+    manifestDigest: string,
+  ): string {
+    if (assertCanonicalUuid(body['operation_id'], 'operationId').toLowerCase() !== binding.operationId.toLowerCase()) {
+      throw new Error('task-only receipt operation mismatch');
+    }
+    if (assertCanonicalUuid(body['project_id'], 'projectId').toLowerCase() !== projectId.toLowerCase()) {
+      throw new Error('task-only receipt project mismatch');
+    }
+    if (assertCanonicalUuid(body['deleted_task_id'], 'deletedTaskId').toLowerCase() !== binding.deletedTaskId.toLowerCase()) {
+      throw new Error('task-only receipt deleted task mismatch');
+    }
+    if (!matchesTaskOnlyDeletionInstant(body['expected_deleted_at'], binding.expectedDeletedAt)) {
+      throw new Error('task-only receipt deletion time mismatch');
+    }
+    if (assertSha256Digest(body['manifest_digest']) !== manifestDigest) {
+      throw new Error('task-only receipt manifest digest mismatch');
+    }
+    return assertCanonicalUuid(body['restore_operation_id'], 'restoreOperationId').toLowerCase();
+  }
+
+  private requireTaskOnlyRecord(value: unknown, message: string): Record<string, unknown> {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(message);
+    return value as Record<string, unknown>;
+  }
+
+  private deferTaskStructureReconciliationPending(
+    action: QueuedAction,
+    label: string,
+    taskId: string,
+    projectId: string,
+    sourceOperationId: string,
+    manifestDigest: string,
+    result: { raw: unknown; reason?: string },
+  ): ActionQueueProcessorResult {
+    if (!action.operationId) throw new Error(`${label} requires operationId`);
+    const reconciliationSummary = this.assertTaskStructureReconciliationPending(
+      result.raw, label, projectId, sourceOperationId, action.operationId, manifestDigest, result.reason,
+    );
+    return this.actionQueue.deferRetry(buildTaskStructureReconciliationPendingRetryError({
+      taskId,
+      projectId,
+      sourceOperationId,
+      restoreOperationId: action.operationId,
+      rpcReason: result.reason ?? 'unknown',
+      reconciliationSummary,
+    }));
+  }
+
+  private assertTaskStructureReconciliationPending(
+    raw: unknown,
+    label: string,
+    projectId: string,
+    operationId: string,
+    restoreOperationId: string,
+    manifestDigest: string,
+    rpcReason: string | undefined,
+  ): string {
+    const body = this.requireTaskOnlyRecord(raw, `malformed ${label} reconciliation receipt`);
+    if (body['status'] !== 'reconciliation-pending'
+      || body['reason'] !== 'dedicated_projection_reconciliation_pending'
+      || rpcReason !== body['reason']) {
+      throw new Error(`unexpected ${label} reconciliation status`);
+    }
+    this.assertReconciliationUuid(body['project_id'], projectId, `${label} reconciliation project mismatch`);
+    this.assertReconciliationUuid(body['operation_id'], operationId, `${label} reconciliation operation mismatch`);
+    this.assertReconciliationUuid(
+      body['restore_operation_id'], restoreOperationId, `${label} reconciliation restore operation mismatch`,
+    );
+    const reconciliation = this.requireTaskOnlyRecord(
+      body['reconciliation'], `malformed ${label} reconciliation evidence`,
+    );
+    const blockers = [
+      ...this.taskStructureReconciliationBlockers(
+        reconciliation['tasks'], 'task', label, operationId, restoreOperationId, manifestDigest,
+      ),
+      ...this.taskStructureReconciliationBlockers(
+        reconciliation['connections'], 'connection', label, operationId, restoreOperationId, manifestDigest,
+      ),
+    ];
+    if (blockers.length === 0) throw new Error(`${label} reconciliation evidence has no blocker`);
+    return `${blockers.length} blocker(s) [${blockers.slice(0, 3).join('; ')}${blockers.length > 3 ? '; …' : ''}]`;
+  }
+
+  private taskStructureReconciliationBlockers(
+    items: unknown,
+    entityType: 'task' | 'connection',
+    label: string,
+    operationId: string,
+    restoreOperationId: string,
+    manifestDigest: string,
+  ): string[] {
+    if (!Array.isArray(items)) throw new Error(`malformed ${label} reconciliation ${entityType}s`);
+    return items.map(item => {
+      const blocker = this.requireTaskOnlyRecord(item, `malformed ${label} reconciliation blocker`);
+      if (blocker['required'] !== true || blocker['cleared'] !== false) {
+        throw new Error(`${label} reconciliation evidence contains a non-blocker`);
+      }
+      if (blocker['entity_type'] !== entityType) {
+        throw new Error(`${label} reconciliation entity type mismatch`);
+      }
+      const entityId = assertCanonicalUuid(blocker['entity_id'], `${label} reconciliation entity`).toLowerCase();
+      const reason = blocker['reason'];
+      if (typeof reason !== 'string' || !/^[a-z0-9_]{1,80}$/.test(reason)) {
+        throw new Error(`malformed ${label} reconciliation reason`);
+      }
+      if (blocker['source_operation_id'] !== undefined) {
+        this.assertReconciliationUuid(
+          blocker['source_operation_id'], operationId, `${label} blocker source operation mismatch`,
+        );
+      }
+      if (blocker['restore_operation_id'] !== undefined) {
+        this.assertReconciliationUuid(
+          blocker['restore_operation_id'], restoreOperationId, `${label} blocker restore operation mismatch`,
+        );
+      }
+      if (blocker['manifest_digest'] !== undefined
+        && assertSha256Digest(blocker['manifest_digest']) !== manifestDigest) {
+        throw new Error(`${label} blocker manifest digest mismatch`);
+      }
+      return `${entityType}:${entityId}=${reason}`;
+    });
+  }
+
+  private assertReconciliationUuid(value: unknown, expected: string, message: string): void {
+    if (typeof value !== 'string' || assertCanonicalUuid(value, 'reconciliation binding').toLowerCase()
+      !== expected.toLowerCase()) throw new Error(message);
+  }
+
   private async flushTaskStructureRestore(
     action: QueuedAction,
     plan: NonNullable<TaskPayload['structureRestore']>,
@@ -612,14 +1184,15 @@ export class ActionQueueTaskFocusProcessorsService {
       operation, plan, plan.operationId, 'inverse',
     );
     if (manifest.manifestStatus === 'restored') {
+      // A different device may have completed this manifest first. The parsed
+      // manifest is already bound to this project's full structural receipt.
+      // Pull once before ACK so local state converges instead of retrying forever.
       if (manifest.restoreOperationId?.toLowerCase() !== action.operationId.toLowerCase()) {
-        throw new Error('structure manifest was restored by another operation');
+        await this.taskSyncOps.pullTasks(plan.projectId);
+        if (!isCurrent()) return stale();
       }
-      // Same-operation replay: the full manifest binding above is the ACK,
-      // never the lone status/restore_operation_id pair.
       return this.markRemoteActionSuccess(action.id);
     }
-
     const result = await this.taskSyncOps.restoreTaskStructureOperation({
       operation_id: plan.operationId,
       restore_operation_id: action.operationId,
@@ -636,6 +1209,12 @@ export class ActionQueueTaskFocusProcessorsService {
         applied: manifest.receipt,
       });
       return this.markRemoteActionSuccess(action.id);
+    }
+    if (result.status === 'reconciliation-pending') {
+      return this.deferTaskStructureReconciliationPending(
+        action, 'structure restore', plan.deletedTaskId, plan.projectId,
+        plan.operationId, manifest.manifestDigest, result,
+      );
     }
     throw new Error(`structure restore rejected: ${result.status}/${result.reason ?? 'unknown'}`);
   }

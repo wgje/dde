@@ -2,7 +2,7 @@
 title: Source Map
 status: canonical
 audience: ai-agent, maintainer
-last_verified: 2026-06-11
+last_verified: 2026-12-16
 source_paths:
   - src/
   - supabase/
@@ -24,6 +24,7 @@ This page routes common implementation questions to the canonical documentation 
 | How does Supabase sync work? | [sync-offline.md](sync-offline.md) | `src/app/core/services/sync/`, `src/services/sync-coordinator-project-refresh.service.ts` |
 | How are task rows mapped? | [data-model.md](data-model.md) | `src/app/core/services/sync/task-row.mapper.ts`, `src/models/core-types.ts` |
 | Which fields must task sync include? | [data-model.md](data-model.md), [sync-offline.md](sync-offline.md) | `src/config/sync.config.ts` |
+| How is unknown-owner RetryQueue evidence exported or restored? | [contracts/legacy-retry-device-evidence.md](contracts/legacy-retry-device-evidence.md) | `src/services/legacy-retry-review-backup.helpers.ts`, `src/app/core/services/sync/retry-queue-legacy-review.service.ts`, `supabase/functions/_shared/backup-utils.ts` |
 | How do task operations work? | [architecture.md](architecture.md) | `src/services/task-operation*.ts`, `src/services/task-*.ts` |
 | How does Flow view render? | [feature-workflows.md](feature-workflows.md) | `src/app/features/flow/`, `src/config/layout.config.ts` |
 | How is GoJS lifecycle constrained? | [agent-rules.md](agent-rules.md) | `src/app/features/flow/components/flow-view.component.ts`, `src/app/features/flow/services/` |
@@ -133,6 +134,9 @@ motion, and retain task nodes during reversal. Summary headers share 44px height
 
 ## Workspace chain review additions
 
+- `main.ts`, `src/utils/widget-bootstrap-entry-location.ts` and `src/widget-bootstrap/`: pre-workspace minimal Android bootstrap entry, session bridge, shared protocol client and callback surface. See runtime dependency-isolation and session-race specs; physical repeat-launch/read-back remains separate.
+- `src/services/retry-queue-dual-source-hold-bundle.ts` and `retry-queue-dual-source-hold-store.ts`: owner-private dual-source evidence codec, isolated persistence and validated re-export. Settings transfer supplies explicit preview/confirm; this is held evidence, not live-queue reconciliation or complete working-state recovery.
+
 - `src/utils/demo-workspace-origin.ts` and `src/services/demo-workspace.service.ts`: development-only UUID-origin routing and non-destructive reset; origin source is not a cloud account.
 - `src/utils/demo-fixture-manifest.ts`, `src/services/user-session-layer-5.service.ts`, `src/services/black-box.service.ts`, `src/services/dock-engine.service.ts`: durable seeding receipts, account exclusion and async owner checks.
 - `src/app/dev-preview/demo-workspace-preview.component.ts`: real Demo controls on isolated memory providers, default/result links; full current registry retained.
@@ -144,4 +148,14 @@ motion, and retain task nodes during reversal. Summary headers share 44px height
 
 - `DockFocusSceneComponent.backdropInteractive`: ParkingDock binds it to canMutateDock. Followers retain the visual scrim but pointer events pass through so safety export/navigation remain reachable. Direct memory fixtures focus/follower-recovery and focus/follower-exported cover the boundary.
 
-- Workspace chrome projects shared Focus phase through local follower authority: read-only followers use idle navigation chrome while engine/shared state stays unchanged. Both sidebar blur/pointer guards and workspace takeover derive from this one projection; fixture sidebar/follower-recovery uses real sidebar.
+- `resolveLocalDockFocusChromePhase` projects shared Focus state for both project content and sidebar chrome. A read-only follower keeps those surfaces visible and interactive. `ParkingDockComponent` makes the display console inert and pointer-transparent for followers and during session transitions. The takeover control stays available. The `desktop-dock/follower-overlay-before` and `desktop-dock/follower-overlay` previews exercise pointer hit testing.
+## Sync diagnostics and recovery UI (2026-12-17)
+
+- `focus-conflict-recovery.service.ts` holds an owner/auth/storage-fenced cross-tab writer lease through enqueue/readback/archive. New replacement IDs bind source and exact payload; legacy attempts are preserved as unacknowledged evidence before explicit continuation.
+- `focus-replay-identity-conflict.helpers.ts` retains typed RPC mismatch provenance; `focus-conflict-archive*.helpers.ts` validates identity binding and includes superseded attempts in archive export/restore and replay filtering. Storage integration tests exercise real IndexedDB, duplicate sources, both decisions and competing tabs.
+
+- `DashboardModalComponent.recheckLocalStorage`: owner/auth-fenced local storage recheck without dispatching queued operations; `queue-storage*` real-component previews cover ready, dark, failed and direct result states.
+
+- `src/app/shared/modals/dashboard-modal.component.{ts,html,css}`: `actionableDeadLetterFailureCount` drives the failed-operation heading while `deadLetterCount` remains the evidence-list gate; preserved Focus and task-replay conflicts stay visible for explicit recovery without inflating actionable failures.
+- `src/app/shared/components/sync-status.component.*` and `src/app/core/shell/workspace-sidebar-panel.component.html`: desktop and mobile sidebar sync surfaces use the single-line `sidebarSummary` entry only; recovery instructions, export and archive controls stay in the center panel.
+- `src/app/dev-preview/demo-{dashboard,sidebar}-preview.*`, `demo-preview-registry.ts` and their specs: memory-only previews cover Focus/task-replay recovery decisions, `relogin-result` real LoginModal layering, and `desktop-sync-review*`; sidebar provider mount state must cover both mobile and desktop review states without treating desktop as mobile.

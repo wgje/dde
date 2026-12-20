@@ -24,6 +24,7 @@ type WidgetBindingOutboxMocks = {
   readPending: Mock<WidgetBindingOutboxStore['readPending']>;
   delete: Mock<WidgetBindingOutboxStore['delete']>;
   markAttempt: Mock<WidgetBindingOutboxStore['markAttempt']>;
+  put: Mock<WidgetBindingOutboxStore['put']>;
 };
 
 function setup(options?: {
@@ -47,18 +48,38 @@ function setup(options?: {
         },
       };
   const clientAsync = vi.fn().mockResolvedValue(clientAsyncResult);
+  if (clientAsyncResult && typeof clientAsyncResult === 'object') {
+    const sessionHolder = clientAsyncResult as { auth?: unknown; functions?: unknown };
+    if (!sessionHolder.auth) {
+      sessionHolder.auth = {
+        getSession: async () => ({
+          data: {
+            session: {
+              access_token: 'spec-access-token',
+              user: { id: 'spec-owner-user' },
+            },
+          },
+          error: null,
+        }),
+      };
+    }
+  }
   const defaultOperation: WidgetBindingOutboxOperation = {
     operationId: '00000000-0000-4000-8000-000000000201',
     type: 'revoke-all',
     createdAt: '2026-06-29T00:00:00.000Z',
     updatedAt: '2026-06-29T00:00:00.000Z',
     attemptCount: 0,
+    ownerUserId: 'spec-owner-user',
+    identityFence: '22d1a76fae369d54cc070f8241aa2309c4444d8252a5829ec0d2afcac3d400a7',
+    fenceCapturedAt: '2026-06-29T00:00:00.000Z',
   };
   const outbox: WidgetBindingOutboxMocks = {
     enqueueRevokeAll: vi.fn<WidgetBindingOutboxStore['enqueueRevokeAll']>().mockResolvedValue(defaultOperation),
     readPending: vi.fn<WidgetBindingOutboxStore['readPending']>().mockResolvedValue([defaultOperation]),
     delete: vi.fn<WidgetBindingOutboxStore['delete']>().mockResolvedValue(undefined),
     markAttempt: vi.fn<WidgetBindingOutboxStore['markAttempt']>().mockResolvedValue(undefined),
+    put: vi.fn<WidgetBindingOutboxStore['put']>().mockResolvedValue(undefined),
     ...options?.outbox,
   };
 
@@ -118,6 +139,9 @@ describe('WidgetBindingService', () => {
       createdAt: '2026-06-29T00:00:00.000Z',
       updatedAt: '2026-06-29T00:00:00.000Z',
       attemptCount: 0,
+      ownerUserId: 'spec-owner-user',
+      identityFence: '22d1a76fae369d54cc070f8241aa2309c4444d8252a5829ec0d2afcac3d400a7',
+      fenceCapturedAt: '2026-06-29T00:00:00.000Z',
     };
     const { service, invoke, outbox } = setup({
       outbox: {
@@ -146,6 +170,9 @@ describe('WidgetBindingService', () => {
         action: 'revoke-all',
         operationId: '00000000-0000-4000-8000-000000000202',
       },
+      headers: {
+        Authorization: 'Bearer spec-access-token',
+      },
     });
     expect(events).toEqual(['enqueue', 'invoke', 'delete']);
     expect(outbox.delete).toHaveBeenCalledWith('00000000-0000-4000-8000-000000000202');
@@ -154,6 +181,9 @@ describe('WidgetBindingService', () => {
       value: {
         revokedCount: 3,
         syncStatus: 'synced',
+        remoteRevoked: true,
+        executedCount: 1,
+        reconciledCount: 0,
         operationId: '00000000-0000-4000-8000-000000000202',
       },
     });
@@ -173,6 +203,7 @@ describe('WidgetBindingService', () => {
       value: {
         revokedCount: 0,
         syncStatus: 'queued',
+        remoteRevoked: false,
         operationId: defaultOperation.operationId,
       },
     });
@@ -225,21 +256,26 @@ describe('WidgetBindingService', () => {
     expect(result.ok).toBe(false);
   });
 
-  it('Supabase 客户端未就绪时也应保留 revoke-all outbox 并避免阻塞登出', async () => {
-    const { service, invoke, outbox, defaultOperation } = setup({ clientAsyncResult: null });
+  it('Supabase 客户端未就绪时应隔离 revoke-all 意图并避免阻塞登出', async () => {
+    const { service, invoke, outbox } = setup({ clientAsyncResult: null });
 
     const result = await service.revokeAllBindings();
 
-    expect(outbox.enqueueRevokeAll).toHaveBeenCalled();
+    // No trustworthy owner evidence => durable, non-executing quarantine.
+    expect(outbox.put).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'revoke-all',
+      reconciliation: expect.objectContaining({ reason: 'identity-fence-unavailable' }),
+    }));
+    expect(outbox.enqueueRevokeAll).not.toHaveBeenCalled();
     expect(outbox.delete).not.toHaveBeenCalled();
     expect(invoke).not.toHaveBeenCalled();
-    expect(result).toEqual({
-      ok: true,
-      value: {
-        revokedCount: 0,
-        syncStatus: 'queued',
-        operationId: defaultOperation.operationId,
-      },
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error('unreachable');
+    expect(result.value).toEqual({
+      revokedCount: 0,
+      syncStatus: 'queued',
+      remoteRevoked: false,
+      operationId: outbox.put.mock.calls[0][0].operationId,
     });
   });
 
@@ -304,6 +340,9 @@ describe('WidgetBindingService', () => {
           sizeBucket: '4x2',
         },
       },
+      headers: {
+        Authorization: 'Bearer spec-access-token',
+      },
     });
     expect(result).toEqual({
       ok: true,
@@ -346,7 +385,86 @@ describe('WidgetBindingService', () => {
         action: 'register',
         expectedBindingGeneration: 3,
       }),
+      headers: {
+        Authorization: 'Bearer spec-access-token',
+      },
     });
+  });
+
+  it('rejects malformed widget register response fields before exposing token metadata', async () => {
+    const deviceId = '22222222-2222-4222-8222-222222222222';
+    const validResponse = {
+      deviceId,
+      bindingGeneration: 2,
+      expiresAt: '2026-04-20T00:00:00.000Z',
+      widgetToken: 'secret-widget-token',
+      instance: null,
+    };
+    const { instance: _instance, ...missingInstance } = validResponse;
+    const malformedResponses: unknown[] = [
+      null,
+      [],
+      { ...validResponse, deviceId: '33333333-3333-4333-8333-333333333333' },
+      { ...validResponse, deviceId: undefined },
+      { ...validResponse, bindingGeneration: '2' },
+      { ...validResponse, bindingGeneration: 0 },
+      { ...validResponse, bindingGeneration: 1.5 },
+      { ...validResponse, expiresAt: 'not-a-date' },
+      { ...validResponse, widgetToken: '' },
+      { ...validResponse, widgetToken: '   ' },
+      { ...validResponse, widgetToken: undefined },
+      missingInstance,
+    ];
+
+    for (const data of malformedResponses) {
+      const { service, invoke } = setup();
+      invoke.mockResolvedValueOnce({ data, error: null });
+
+      const result = await service.registerDevice({
+        deviceId,
+        installationId: '11111111-1111-4111-8111-111111111111',
+        deviceSecret: 'super-secret-device-key',
+        platform: 'android-widget',
+      });
+
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('secret-widget-token');
+    }
+  });
+
+  it('rejects widget register response instances outside the requested scope', async () => {
+    const deviceId = '22222222-2222-4222-8222-222222222222';
+    const instanceId = '33333333-3333-4333-8333-333333333333';
+    const params = {
+      deviceId,
+      installationId: '11111111-1111-4111-8111-111111111111',
+      deviceSecret: 'super-secret-device-key',
+      platform: 'android-widget',
+      instance: { id: instanceId, hostInstanceId: '42', sizeBucket: '4x2' },
+    };
+    const validResponse = {
+      deviceId,
+      bindingGeneration: 2,
+      expiresAt: '2026-04-20T00:00:00.000Z',
+      widgetToken: 'secret-widget-token',
+      instance: { id: instanceId },
+    };
+    const cases: Array<{ params: typeof params | Omit<typeof params, 'instance'>; data: unknown }> = [
+      { params, data: { ...validResponse, instance: { id: 'not-a-uuid' } } },
+      { params, data: { ...validResponse, instance: { id: '55555555-5555-4555-8555-555555555555' } } },
+      { params, data: { ...validResponse, instance: {} } },
+      { params: { ...params, instance: undefined } as Omit<typeof params, 'instance'>, data: validResponse },
+    ];
+
+    for (const testCase of cases) {
+      const { service, invoke } = setup();
+      invoke.mockResolvedValueOnce({ data: testCase.data, error: null });
+
+      const result = await service.registerDevice(testCase.params);
+
+      expect(result.ok).toBe(false);
+      expect(JSON.stringify(result)).not.toContain('secret-widget-token');
+    }
   });
 
   it('应构造 Android bootstrap 回调 URL 并保持 native host 所需字段', async () => {

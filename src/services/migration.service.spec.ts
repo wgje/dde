@@ -33,6 +33,12 @@ describe('MigrationService', () => {
   let service: MigrationService;
   let mockIntegrity: Record<string, ReturnType<typeof vi.fn>>;
   let mockToast: { info: ReturnType<typeof vi.fn>; warning: ReturnType<typeof vi.fn>; error: ReturnType<typeof vi.fn>; success: ReturnType<typeof vi.fn> };
+  let mockProjectData: {
+    clearOfflineSnapshot: ReturnType<typeof vi.fn>;
+    loadProjectsFromCloud: ReturnType<typeof vi.fn>;
+  };
+  let mockRetryQueue: { clear: ReturnType<typeof vi.fn> };
+  let mockSyncState: { update: ReturnType<typeof vi.fn> };
 
   beforeEach(() => {
     localStorage.clear();
@@ -57,6 +63,9 @@ describe('MigrationService', () => {
       error: vi.fn(),
       success: vi.fn(),
     };
+    mockProjectData = { clearOfflineSnapshot: vi.fn(), loadProjectsFromCloud: vi.fn() };
+    mockRetryQueue = { clear: vi.fn().mockResolvedValue(undefined) };
+    mockSyncState = { update: vi.fn() };
 
     const injector = Injector.create({
       providers: [
@@ -66,9 +75,9 @@ describe('MigrationService', () => {
         { provide: ToastService, useValue: mockToast },
         { provide: SentryLazyLoaderService, useValue: { captureException: vi.fn() } },
         { provide: ProjectSaveFlightCoordinatorService, useValue: { save: vi.fn().mockResolvedValue({ success: true }) } },
-        { provide: ProjectDataService, useValue: { clearOfflineSnapshot: vi.fn(), loadProjectsFromCloud: vi.fn() } },
-        { provide: RetryQueueService, useValue: { clear: vi.fn() } },
-        { provide: SyncStateService, useValue: { update: vi.fn() } },
+        { provide: ProjectDataService, useValue: mockProjectData },
+        { provide: RetryQueueService, useValue: mockRetryQueue },
+        { provide: SyncStateService, useValue: mockSyncState },
       ],
     });
 
@@ -228,6 +237,67 @@ describe('MigrationService', () => {
       const summary = service.getMigrationSummary();
       expect(summary).toHaveProperty('localCount');
       expect(summary).toHaveProperty('remoteCount');
+    });
+  });
+
+  describe('discard-local migration', () => {
+    it('等待 RetryQueue.clear 完成后才返回迁移结果', async () => {
+      let resolveClear!: () => void;
+      mockRetryQueue.clear.mockReturnValueOnce(new Promise<void>((resolve) => {
+        resolveClear = resolve;
+      }));
+      mockIntegrity['saveMigrationSnapshot'].mockReturnValue(true);
+      service.saveGuestData([createProject({ name: 'Guest' })]);
+      service.localProjects.set([createProject({ name: 'Guest' })]);
+      service.remoteProjects.set([createProject({ name: 'Remote' })]);
+
+      let settled = false;
+      const migrationPromise = service.executeMigration('discard-local', 'user-1').then((result) => {
+        settled = true;
+        return result;
+      });
+
+      await vi.waitFor(() => expect(mockRetryQueue.clear).toHaveBeenCalledTimes(1));
+      expect(settled).toBe(false);
+      expect(mockProjectData.clearOfflineSnapshot).not.toHaveBeenCalled();
+      expect(localStorage.getItem('nanoflow.guest-data')).not.toBeNull();
+      expect(mockSyncState.update).not.toHaveBeenCalledWith({ pendingCount: 0 });
+      expect(mockIntegrity['updateMigrationStatus']).not.toHaveBeenCalledWith('completed');
+
+      resolveClear();
+      await expect(migrationPromise).resolves.toEqual({
+        success: true,
+        migratedProjects: 0,
+        strategy: 'discard-local',
+      });
+      expect(mockProjectData.clearOfflineSnapshot).toHaveBeenCalledTimes(1);
+      expect(localStorage.getItem('nanoflow.guest-data')).toBeNull();
+      expect(mockSyncState.update).toHaveBeenCalledWith({ pendingCount: 0 });
+    });
+
+    it('RetryQueue.clear 持久化失败时返回失败结果且不标记迁移完成', async () => {
+      const failure = Object.assign(new Error('RetryQueue.clear 持久化失败，当前 owner 的队列清理未提交'), {
+        name: 'RetryQueueClearPersistenceError',
+        code: 'RETRY_QUEUE_CLEAR_PERSISTENCE_FAILED',
+      });
+      mockRetryQueue.clear.mockRejectedValueOnce(failure);
+      mockIntegrity['saveMigrationSnapshot'].mockReturnValue(true);
+      service.saveGuestData([createProject({ name: 'Guest' })]);
+      service.localProjects.set([createProject({ name: 'Guest' })]);
+      service.remoteProjects.set([createProject({ name: 'Remote' })]);
+
+      await expect(service.executeMigration('discard-local', 'user-1')).resolves.toEqual({
+        success: false,
+        migratedProjects: 0,
+        strategy: 'discard-local',
+        error: failure.message,
+      });
+
+      expect(mockProjectData.clearOfflineSnapshot).not.toHaveBeenCalled();
+      expect(localStorage.getItem('nanoflow.guest-data')).not.toBeNull();
+      expect(mockSyncState.update).not.toHaveBeenCalledWith({ pendingCount: 0 });
+      expect(mockIntegrity['updateMigrationStatus']).not.toHaveBeenCalledWith('completed');
+      expect(mockIntegrity['updateMigrationStatus']).toHaveBeenCalledWith('failed', { error: failure.message });
     });
   });
 });

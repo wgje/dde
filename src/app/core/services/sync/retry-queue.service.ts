@@ -4,9 +4,11 @@
  * 公开 Angular 服务入口。具体职责按层下切到同目录的 queue item、capacity、legacy review、
  * circuit breaker、runner 和 storage 层，保持单实例状态与原公开 API 不变。
  */
-import { Injectable } from '@angular/core';
+import { Injectable, Injector, inject } from '@angular/core';
 import type { Connection, Task } from '../../../../models';
+import { TIMEOUT_CONFIG } from '../../../../config';
 import { localBackupUiRestoreWriterQuiescence } from '../../../../services/local-backup-ui-restore-writer-quiescence.service';
+import { RetryQueueMemorySnapshotRegistry } from '../../../../services/retry-queue-memory-snapshot-provider';
 import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import type { RetryQueueValidatedRestorePolicy } from './retry-queue-backup-restore.helpers';
 import type {
@@ -15,10 +17,6 @@ import type {
   RetryQueueSupersessionItemIdentity,
   RetryQueueSupersessionReservation,
 } from '../../../../services/action-queue.types';
-import {
-  getRetryQueueItemsForSelection,
-  selectRetryItemIdsByProjectIdForOwner,
-} from './retry-queue-item-selectors.helpers';
 import { RetryQueueStorageLayer } from './retry-queue-storage.service';
 import type {
   PersistedRetryQueueItem,
@@ -29,9 +27,11 @@ import {
   RetryQueueActionQueueSupersessionController,
   type RetryQueueActionQueueSupersessionBridge,
   type RetryQueueActionQueueSupersessionContext,
+  type RetryQueueSupersessionReplayDecision,
 } from './retry-queue-action-queue-supersession.controller';
 import { buildConnectionReplayPayloadSignature } from './connection-sync-operations.helpers';
-import { buildActionQueuePayloadSignature } from '../../../../services/action-queue-identity.helpers';
+import { RetryQueueProjectCleanupController } from './retry-queue-project-cleanup.controller';
+import { buildActionQueuePayloadSignature, canonicalizePersistedValue } from '../../../../services/action-queue-identity.helpers';
 
 interface RetryQueueSupersessionContext {
   storageLoad: RetryQueueStorageLoadToken;
@@ -57,6 +57,15 @@ export type RetryQueueConnectionReplayCommitInput = {
 export type RetryQueueConnectionReplayCommitResult = {
   status: 'current' | 'committed' | 'deferred';
 };
+
+export type RetryQueueTaskReplayCommitBlockReason =
+  | 'invalid-replay-identity'
+  | 'duplicate-retry-candidates'
+  | 'retry-identity-mismatch';
+
+export type RetryQueueTaskReplayCommitResult =
+  | RetryQueueConnectionReplayCommitResult
+  | { status: 'blocked'; reason: RetryQueueTaskReplayCommitBlockReason; retryCandidates?: RetryQueueItem[] };
 
 export type RetryQueueTaskReplayCommitInput = Omit<
   RetryQueueConnectionReplayCommitInput,
@@ -88,6 +97,7 @@ export type {
   RetryableEntityType,
   RetryableOperation,
 } from './retry-queue.types';
+export { RetryQueueClearPersistenceError } from './retry-queue-items.service';
 
 @Injectable({
   providedIn: 'root'
@@ -100,26 +110,71 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     clearOrphanReservations: (item, tokens, signal) =>
       this.clearOrphanActionQueueSupersessions(item, tokens, signal),
   });
+  private readonly projectCleanup: RetryQueueProjectCleanupController;
+  private readonly injector = inject(Injector);
+  private readonly memorySnapshotRegistry = inject(RetryQueueMemorySnapshotRegistry, { optional: true });
 
   constructor() {
     super();
+    this.projectCleanup = new RetryQueueProjectCleanupController({
+      storeName: this.DB_CONFIG.storeName,
+      captureStorageLoadToken: () => this.captureStorageLoadToken(),
+      isStorageLoadTokenCurrent: token => this.isStorageLoadTokenCurrent(token),
+      isOwnerStorageLoadConfirmed: ownerUserId => this.isOwnerStorageLoadConfirmed(ownerUserId),
+      resolveItemOwnerUserId: item => this.resolveItemOwnerUserId(item),
+      initDb: () => this.initDb(),
+      getVisibleQueue: () => this.queue,
+      getHiddenQueue: () => this.hiddenQueueItems,
+      isRetryQueueItemBlocked: item => this.isRetryQueueItemBlocked(item),
+      readPersistedItems: db => this.readPersistedItems(db),
+      persistNow: () => this.persistNow(),
+      removeRetryItemsDurably: (itemIds, persistNow) =>
+        this.removeRetryItemsDurably(itemIds, persistNow),
+      saveToStorage: () => this.saveToStorage(),
+    });
 
-    // 初始化时加载队列
-    void this.initializeStorageLoad();
+    // 初始化时加载队列；共享给 clear() 的屏障，避免空视图抢先成功返回。
+    // 构造器不能留下未处理的异步拒绝。
+    const initialStorageLoad = this.initializeStorageLoad();
+    this.trackInitialStorageLoad(initialStorageLoad);
+    void initialStorageLoad.catch(error => {
+      this.markInitialStorageLoadFailed(error);
+      this.logger.warn('RetryQueue 初始化加载异步任务失败，已跳过本次启动加载', error);
+    });
     
     // 【P2-19 修复】恢复熔断器状态
     this.loadCircuitState();
     this.refreshLegacyReviewCount();
     this.repairQuarantinedBlackBoxEntriesFromStorage();
-    
+
+    let unregisterMemorySnapshotProvider: (() => void) | null = null;
     this.destroyRef.onDestroy(() => {
+      unregisterMemorySnapshotProvider?.();
       this.lifecycleClosed = true;
       this.stopLoop();
       void this.flushStorageOnDestroy();
     });
+    unregisterMemorySnapshotProvider = this.memorySnapshotRegistry?.register(
+      this.injector,
+      this,
+      ownerUserId => this.getOwnerRawEvidenceSnapshot(ownerUserId),
+    ) ?? null;
   }
 
   private async flushStorageOnDestroy(): Promise<void> {
+    const settled = await this.whenQueueMutationsSettled(TIMEOUT_CONFIG.QUICK);
+    if (!settled) {
+      // Destroy drain timed out: keep the already persisted evidence, skip a racy flush,
+      // then close connections. Closing IDB does not abort transactions already in flight.
+      this.logger.warn('RetryQueue 销毁等待队列变更超时，跳过本次持久化并保留已有证据');
+      try {
+        await this.closeStorageConnections();
+      } catch (error) {
+        this.logger.warn('RetryQueue 销毁关闭存储连接失败', error);
+      }
+      return;
+    }
+
     try {
       await this.persistNow();
     } catch (error) {
@@ -146,6 +201,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
 
       await this.loadFromStorage();
     } catch (error) {
+      this.markInitialStorageLoadFailed(error);
       this.logger.warn('RetryQueue 初始化加载失败，已跳过本次启动加载', error);
     }
     });
@@ -196,14 +252,37 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     super.saveToStorage();
   }
 
-  protected override async saveToStorageImmediate(): Promise<boolean> {
-    return await super.saveToStorageImmediate();
+  protected override async saveToStorageImmediate(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
+    return await super.saveToStorageImmediate(pendingRemovalIds);
   }
 
   configureActionQueueSupersessionBridge(
     bridge: RetryQueueActionQueueSupersessionBridge,
   ): void {
     this.actionQueueSupersessionBridge = bridge;
+  }
+
+  async inspectTaskReplayIdentityConflictCandidates(input: {
+    ownerUserId: string;
+    taskId: string;
+    projectId: string;
+  }, signal: AbortSignal = new AbortController().signal): Promise<
+    | { status: 'ready'; candidates: RetryQueueItem[] }
+    | { status: 'unknown' }
+  > {
+    if (!input.ownerUserId || !input.taskId || !input.projectId) return { status: 'unknown' };
+    const authoritative = await this.readAuthoritativeSupersessionItems(input.ownerUserId, signal);
+    if (!authoritative || signal.aborted) return { status: 'unknown' };
+    return {
+      status: 'ready',
+      candidates: authoritative
+        .filter(item => item.type === 'task'
+          && item.data.id === input.taskId
+          && item.sourceUserId === input.ownerUserId
+          && item.projectId === input.projectId)
+        .map(item => structuredClone(item) as RetryQueueItem)
+        .sort((left, right) => left.id.localeCompare(right.id)),
+    };
   }
 
   async inspectActionQueueSupersessionTargets(action: Pick<
@@ -245,6 +324,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
   async reserveActionQueueSupersession(
     reservation: RetryQueueSupersessionReservation,
     signal: AbortSignal,
+    expectedItems?: readonly RetryQueueItem[],
   ): Promise<boolean> {
     if (signal.aborted || !this.isReservationCanonical(reservation)) return false;
     const authoritative = await this.readAuthoritativeSupersessionItems(
@@ -261,6 +341,20 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       || item.operationId === reservation.actionOperationId)) {
       return false;
     }
+    if (expectedItems !== undefined) {
+      if (expectedItems.length !== selected.length) return false;
+      const expectedById = new Map(expectedItems.map(item => [item.id, item]));
+      for (const item of selected) {
+        const expected = expectedById.get(item.id);
+        if (!expected || expected.operationId !== item.operationId
+          || ((item.actionQueueSupersessions?.length ?? 0) > 0
+            && item.actionQueueSupersessions?.some(current => current.token !== reservation.token) !== false)
+          || canonicalizePersistedValue(withoutSupersessions(item))
+            !== canonicalizePersistedValue(withoutSupersessions(expected))) {
+          return false;
+        }
+      }
+    }
     this.mapQueueViews(item => identities.get(item.id) === item.operationId
       ? { ...item, actionQueueSupersessions: this.mergeReservations(item.actionQueueSupersessions, [reservation]) }
       : item);
@@ -271,6 +365,9 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         const item = items.find(current => current.id === identity.id && current.operationId === identity.operationId);
         return item?.actionQueueSupersessions?.some(current => current.token === reservation.token) === true;
       }),
+      // IDs this mutation must confirm in IDB before any localStorage fallback write.
+      // They are affected reservations, not deletion intents.
+      new Set(reservation.retryItems.map(identity => identity.id)),
     );
   }
 
@@ -331,6 +428,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         return tokens ? this.withoutReservations(item, tokens) : item;
       });
     }
+    const settledItemIds = new Set<string>([...exactItemIds, ...carriedTokensByItemId.keys()]);
     const persistSettlement = () => this.persistSupersessionState(
       ownerUserId,
       signal,
@@ -338,6 +436,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         items,
         reservations,
       ),
+      settledItemIds,
     );
     const committed = exactItemIds.size > 0
       ? await this.removeRetryItemsDurably(exactItemIds, persistSettlement)
@@ -393,7 +492,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
   protected async handleActionQueueSupersessionBeforeReplay(
     item: RetryQueueItem,
     lease: LeaseHandle | null,
-  ): Promise<'proceed' | 'proceed-after-clear' | 'defer'> {
+  ): Promise<RetryQueueSupersessionReplayDecision> {
     return await this.actionQueueSupersession.beforeReplay(item, lease);
   }
 
@@ -423,6 +522,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         return persisted !== undefined && reservationTokens.every(token =>
           !persisted.actionQueueSupersessions?.some(current => current.token === token));
       },
+      new Set([item.id]),
     );
     for (const token of removedTokens) this.locallyClearedSupersessionTokens.delete(token);
     if (committed) return true;
@@ -443,11 +543,12 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     ownerUserId: string,
     signal: AbortSignal,
     verify: (items: readonly PersistedRetryQueueItem[]) => boolean,
+    pendingRemovalIds?: ReadonlySet<string>,
   ): Promise<boolean> {
     const token = this.captureSupersessionContext(ownerUserId);
     if (!this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
     try {
-      if (!await this.persistNow() || !this.isSupersessionContextCurrent(token, ownerUserId, signal)) {
+      if (!await this.persistNow(pendingRemovalIds) || !this.isSupersessionContextCurrent(token, ownerUserId, signal)) {
         return false;
       }
       const db = await this.initDb();
@@ -566,32 +667,47 @@ export class RetryQueueService extends RetryQueueStorageLayer {
   async commitConnectionReplay(
     input: RetryQueueConnectionReplayCommitInput,
   ): Promise<RetryQueueConnectionReplayCommitResult> {
-    return this.commitReplay({ ...input, entityType: 'connection', data: input.connection });
+    const result = await this.commitReplay({ ...input, entityType: 'connection', data: input.connection });
+    return result.status === 'blocked' ? { status: 'deferred' } : result;
   }
 
   async commitTaskReplay(
     input: RetryQueueTaskReplayCommitInput,
-  ): Promise<RetryQueueConnectionReplayCommitResult> {
+  ): Promise<RetryQueueTaskReplayCommitResult> {
     return this.commitReplay({ ...input, entityType: 'task', data: input.task });
   }
 
   private async commitReplay(
     input: RetryQueueReplayCommitInput,
-  ): Promise<RetryQueueConnectionReplayCommitResult> {
+  ): Promise<RetryQueueTaskReplayCommitResult> {
     return localBackupUiRestoreWriterQuiescence.runAsync(
       input.sourceUserId,
       'retry-queue',
       async () => {
+        if (!this.hasValidReplayCommitIdentity(input)) {
+          return this.blockedReplayResult(input, 'invalid-replay-identity');
+        }
+        if (!input.isFenceCurrent() || input.leaseSignal.aborted) return { status: 'deferred' };
         const readContext = this.captureSupersessionContext(input.sourceUserId);
-        if (!this.isReplayCommitCurrent(input, readContext)) return { status: 'deferred' };
+        if (!this.isReplayCommitContextCurrent(input, readContext)) return { status: 'deferred' };
         const db = await this.initDb().catch(() => null);
-        if (!db || !this.isReplayCommitCurrent(input, readContext)) return { status: 'deferred' };
+        if (!db || !this.isReplayCommitContextCurrent(input, readContext)) return { status: 'deferred' };
         const persistedBefore = await this.readPersistedItems(db).catch(() => null);
-        if (!persistedBefore || !this.isReplayCommitCurrent(input, readContext)) {
+        if (!persistedBefore || !this.isReplayCommitContextCurrent(input, readContext)) {
           return { status: 'deferred' };
         }
         const beforeStatus = this.classifyReplayItems(persistedBefore, input);
-        if (beforeStatus !== 'absent') return { status: beforeStatus };
+        if (beforeStatus === 'current') return { status: 'current' };
+        if (beforeStatus === 'blocked-duplicate') {
+          return this.blockedReplayResult(
+            input, 'duplicate-retry-candidates', this.selectReplayCandidates(persistedBefore, input),
+          );
+        }
+        if (beforeStatus === 'blocked-mismatch') {
+          return this.blockedReplayResult(
+            input, 'retry-identity-mismatch', this.selectReplayCandidates(persistedBefore, input),
+          );
+        }
         if (!this.addInternal(
           input.entityType, 'upsert', input.data, input.projectId, input.sourceUserId,
           undefined, input.writeIntent, undefined, input.actionOperationId, undefined, 'manual',
@@ -599,33 +715,69 @@ export class RetryQueueService extends RetryQueueStorageLayer {
           return { status: 'deferred' };
         }
         const writeContext = this.captureSupersessionContext(input.sourceUserId);
-        if (!this.isReplayCommitCurrent(input, writeContext)) return { status: 'deferred' };
-        if (!await this.persistNow() || !this.isReplayCommitCurrent(input, writeContext)) {
+        if (!this.isReplayCommitContextCurrent(input, writeContext)) return { status: 'deferred' };
+        if (!await this.persistNow() || !this.isReplayCommitContextCurrent(input, writeContext)) {
           return { status: 'deferred' };
         }
         const readbackDb = await this.initDb().catch(() => null);
-        if (!readbackDb || !this.isReplayCommitCurrent(input, writeContext)) {
+        if (!readbackDb || !this.isReplayCommitContextCurrent(input, writeContext)) {
           return { status: 'deferred' };
         }
         const persistedAfter = await this.readPersistedItems(readbackDb).catch(() => null);
-        return persistedAfter
-          && this.isReplayCommitCurrent(input, writeContext)
-          && this.classifyReplayItems(persistedAfter, input) === 'current'
-          ? { status: 'committed' }
+        if (!persistedAfter || !this.isReplayCommitContextCurrent(input, writeContext)) {
+          return { status: 'deferred' };
+        }
+        const afterStatus = this.classifyReplayItems(persistedAfter, input);
+        if (afterStatus === 'current') return { status: 'committed' };
+        if (afterStatus === 'blocked-duplicate') {
+          return this.blockedReplayResult(
+            input, 'duplicate-retry-candidates', this.selectReplayCandidates(persistedAfter, input),
+          );
+        }
+        return afterStatus === 'blocked-mismatch'
+          ? this.blockedReplayResult(
+            input, 'retry-identity-mismatch', this.selectReplayCandidates(persistedAfter, input),
+          )
           : { status: 'deferred' };
       },
     );
   }
 
+  private blockedReplayResult(
+    input: RetryQueueReplayCommitInput,
+    reason: RetryQueueTaskReplayCommitBlockReason,
+    retryCandidates: RetryQueueItem[] = [],
+  ): RetryQueueTaskReplayCommitResult {
+    return input.entityType === 'task'
+      ? {
+        status: 'blocked',
+        reason,
+        ...(retryCandidates.length > 0 ? { retryCandidates: structuredClone(retryCandidates) } : {}),
+      }
+      : { status: 'deferred' };
+  }
+
+  private selectReplayCandidates(
+    items: readonly PersistedRetryQueueItem[],
+    input: RetryQueueReplayCommitInput,
+  ): RetryQueueItem[] {
+    return items
+      .filter(item => item.type === input.entityType
+        && item.data.id === input.data.id
+        && item.sourceUserId === input.sourceUserId)
+      .map(item => structuredClone(item) as RetryQueueItem)
+      .sort((left, right) => left.id.localeCompare(right.id));
+  }
+
   private classifyReplayItems(
     items: readonly PersistedRetryQueueItem[],
     input: RetryQueueReplayCommitInput,
-  ): 'absent' | 'current' | 'deferred' {
+  ): 'absent' | 'current' | 'blocked-duplicate' | 'blocked-mismatch' | 'deferred' {
     const candidates = items.filter(item => item.type === input.entityType
       && item.data.id === input.data.id
       && item.sourceUserId === input.sourceUserId);
     if (candidates.length === 0) return 'absent';
-    if (candidates.length !== 1) return 'deferred';
+    if (candidates.length !== 1) return 'blocked-duplicate';
     const item = candidates[0];
     return item.operation === 'upsert'
       && item.projectId === input.projectId
@@ -635,7 +787,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         input.projectId, input.sourceUserId, item.writeIntent)
         === input.payloadSignature
       ? 'current'
-      : 'deferred';
+      : 'blocked-mismatch';
   }
 
   private buildReplayPayloadSignature(
@@ -650,10 +802,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     return buildActionQueuePayloadSignature({ task: persistedTask, projectId, sourceUserId, writeIntent });
   }
 
-  private isReplayCommitCurrent(
-    input: RetryQueueReplayCommitInput,
-    context: RetryQueueSupersessionContext | null,
-  ): boolean {
+  private hasValidReplayCommitIdentity(input: RetryQueueReplayCommitInput): boolean {
     return input.actionId.length > 0
       && input.actionOperationId.length > 0
       && input.projectId.length > 0
@@ -661,9 +810,16 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       && input.data.id.length > 0
       && input.payloadSignature === this.buildReplayPayloadSignature(
         input.entityType, input.data, input.projectId, input.sourceUserId, input.writeIntent,
-      )
-      && context?.bridge !== null
+      );
+  }
+
+  private isReplayCommitContextCurrent(
+    input: RetryQueueReplayCommitInput,
+    context: RetryQueueSupersessionContext | null,
+  ): boolean {
+    return context?.bridge !== null
       && context?.actionQueue !== null
+      && !input.leaseSignal.aborted
       && input.isFenceCurrent()
       && this.isSupersessionContextCurrent(context, input.sourceUserId, input.leaseSignal);
   }
@@ -672,75 +828,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     projectId: string,
     ownerUserId: string,
   ): Promise<boolean> {
-    return localBackupUiRestoreWriterQuiescence.runAsync(
-      ownerUserId,
-      'retry-queue',
-      async () => {
-        const readToken = this.captureStorageLoadToken();
-        if (!this.isProjectCleanupContextCurrent(readToken, ownerUserId)) {
-          return false;
-        }
-        const db = await this.initDb();
-        if (!db || !this.isProjectCleanupContextCurrent(readToken, ownerUserId)) {
-          return false;
-        }
-        const persistedItems = await this.readPersistedItems(db);
-        if (!persistedItems || !this.isProjectCleanupContextCurrent(readToken, ownerUserId)) {
-          return false;
-        }
-        const itemIds = selectRetryItemIdsByProjectIdForOwner(
-          getRetryQueueItemsForSelection(this.queue, this.hiddenQueueItems),
-          projectId,
-          ownerUserId,
-        );
-        for (const itemId of this.selectPersistedProjectCleanupItemIds(
-          persistedItems,
-          projectId,
-          ownerUserId,
-        )) {
-          itemIds.add(itemId);
-        }
-        if (itemIds.size === 0) {
-          return true;
-        }
-        const committed = await this.removeRetryItemsDurably(
-          itemIds,
-          () => this.persistProjectCleanup(projectId, ownerUserId),
-        );
-        if (!committed) {
-          this.saveToStorage();
-        }
-        return committed;
-      },
-    );
-  }
-
-  private async persistProjectCleanup(projectId: string, ownerUserId: string): Promise<boolean> {
-    const writeToken = this.captureStorageLoadToken();
-    if (!this.isProjectCleanupContextCurrent(writeToken, ownerUserId)) {
-      return false;
-    }
-    if (!await this.persistNow()) {
-      return false;
-    }
-    if (!this.isProjectCleanupContextCurrent(writeToken, ownerUserId)) {
-      return false;
-    }
-    const db = await this.initDb();
-    if (!db || !this.isProjectCleanupContextCurrent(writeToken, ownerUserId)) {
-      return false;
-    }
-    if (!this.isProjectCleanupContextCurrent(writeToken, ownerUserId)) {
-      return false;
-    }
-    const persistedItems = await this.readPersistedItems(db);
-    return persistedItems !== null
-      && this.isProjectCleanupContextCurrent(writeToken, ownerUserId)
-      && this.selectPersistedProjectCleanupItemIds(
-        persistedItems,
-        projectId,
-        ownerUserId,
-      ).size === 0;
+    return this.projectCleanup.removeByProjectIdDurablyForOwner(projectId, ownerUserId);
   }
 
   private readPersistedItems(db: IDBDatabase): Promise<PersistedRetryQueueItem[] | null> {
@@ -768,26 +856,6 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     });
   }
 
-  private selectPersistedProjectCleanupItemIds(
-    items: readonly PersistedRetryQueueItem[],
-    projectId: string,
-    ownerUserId: string,
-  ): Set<string> {
-    return new Set(items
-      .filter(item => item.sourceUserId === ownerUserId
-        && (item.projectId === projectId || (item.type === 'project' && item.data.id === projectId)))
-      .map(item => item.id));
-  }
-
-  private isProjectCleanupContextCurrent(
-    token: RetryQueueStorageLoadToken,
-    ownerUserId: string,
-  ): boolean {
-    return token.ownerUserId === ownerUserId
-      && this.isStorageLoadTokenCurrent(token)
-      && this.isOwnerStorageLoadConfirmed(ownerUserId);
-  }
-
   override async restoreFromBackupItems(
     items: unknown[],
     ownerUserId: string,
@@ -797,4 +865,11 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       ownerUserId, 'retry-queue', () => super.restoreFromBackupItems(items, ownerUserId, policy),
     );
   }
+}
+
+function withoutSupersessions(item: RetryQueueItem | PersistedRetryQueueItem): unknown {
+  const { actionQueueSupersessions: _reservations, ...rest } = item as RetryQueueItem;
+  if (!rest.data || typeof rest.data !== 'object' || Array.isArray(rest.data)) return rest;
+  const { displayId: _displayId, ...persistedData } = rest.data as Task & { displayId?: string };
+  return { ...rest, data: persistedData };
 }

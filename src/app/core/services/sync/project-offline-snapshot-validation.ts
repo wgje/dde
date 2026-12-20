@@ -10,6 +10,7 @@ export type OfflineSnapshotProjectsValidationResult =
 
 const MAX_VALIDATION_ERRORS = 50;
 const TASK_STATUSES = new Set(['active', 'completed', 'archived']);
+const CONNECTION_RELATION_KINDS = new Set(['dependency', 'reference']);
 const ATTACHMENT_TYPES = new Set(['image', 'document', 'link', 'file']);
 const ATTENTION_LEVELS = new Set(['info', 'warning', 'blocker']);
 const SCAN_STATUSES = new Set([
@@ -272,6 +273,7 @@ function validateTaskOptionalFields(
     errors,
   );
   validateDeletedMeta(value['deletedMeta'], `${prefix}.deletedMeta`, errors);
+  validateLastTaskOnlyRestore(value['lastTaskOnlyRestore'], value['id'], `${prefix}.lastTaskOnlyRestore`, errors);
   validateParkingMeta(value['parkingMeta'], `${prefix}.parkingMeta`, errors);
   validateAttentionMeta(value['attentionMeta'], `${prefix}.attentionMeta`, errors);
   validateOptionalEnum(value, 'priority', prefix, errors, new Set(['low', 'medium', 'high', 'urgent']));
@@ -313,6 +315,7 @@ function validateConnection(
   validateOptionalString(value, 'description', prefix, errors, false);
   validateOptionalString(value, 'updatedAt', prefix, errors, false);
   validateOptionalString(value, 'deletedAt', prefix, errors, true);
+  validateOptionalEnum(value, 'relationKind', prefix, errors, CONNECTION_RELATION_KINDS);
 }
 
 function validateViewState(value: unknown, prefix: string, errors: string[]): void {
@@ -431,6 +434,18 @@ function validateDeletedMeta(value: unknown, prefix: string, errors: string[]): 
   }
   validateStructureRecoveryReceipt(value['structureRecovery'], `${prefix}.structureRecovery`, errors);
   validateParkingMeta(value['parkingMeta'], `${prefix}.parkingMeta`, errors);
+}
+
+function validateLastTaskOnlyRestore(value: unknown, taskId: unknown, prefix: string, errors: string[]): void {
+  if (value === undefined) return;
+  if (!isRecord(value) || typeof value['restoredAt'] !== 'string' || !Number.isFinite(Date.parse(value['restoredAt']))) {
+    addError(errors, `${prefix} must contain a valid restoration time`);
+    return;
+  }
+  const receipt = value['receipt'];
+  if (!isTaskStructureRecoveryReceipt(receipt) || receipt.deletedTaskId !== taskId) {
+    addError(errors, `${prefix}.receipt is malformed or belongs to a different task`);
+  }
 }
 
 function validateStructureRecoveryReceipt(value: unknown, prefix: string, errors: string[]): void {

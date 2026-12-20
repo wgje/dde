@@ -20,6 +20,8 @@ import { ActionQueueOwnerStorageService } from '../../../../services/action-queu
 import { ActionQueueSchedulerService } from '../../../../services/action-queue-scheduler.service';
 import { BackupDataSafetyMetadataRestoreService } from '../../../../services/backup-data-safety-metadata-restore.service';
 import { DisasterBackupService } from '../../../../services/disaster-backup.service';
+import { AttachmentRestoreHoldService } from '../../../../services/attachment-restore-hold.service';
+import { AttachmentRestoreHoldRegistryService } from '../../../../services/attachment-restore-hold-registry.service';
 import { LocalBackupUiRestoreTransactionService } from '../../../../services/local-backup-ui-restore-transaction.service';
 import { LocalBackupUiRestoreStageService } from '../../../../services/local-backup-ui-restore-stage.service';
 import { createActionQueueServiceTestInjector, resetActionQueueServiceMocks } from '../../../../services/action-queue-service-test-harness.spec-helpers';
@@ -63,6 +65,9 @@ describe('existing local file entry restores a queue escape envelope', () => {
       { provide: LocalBackupService, useValue: {} }, { provide: ImportService, useValue: importService },
       { provide: BackupDataSafetyMetadataRestoreService, useValue: { preview: vi.fn(), restore: vi.fn() } },
       { provide: DisasterBackupService, useValue: { buildLocalBlob: vi.fn() } },
+      { provide: AttachmentRestoreHoldService, useValue: { acquireBatchedRun: vi.fn(async () => ({ kind: 'not-required' as const })) } },
+      { provide: AttachmentRestoreHoldRegistryService, useValue: { begin: vi.fn(), recordAcquire: vi.fn(),
+        markRestoreRunning: vi.fn(), recordRestoreOutcome: vi.fn() } },
       { provide: LocalBackupUiRestoreTransactionService, useValue: { prepare: vi.fn() } },
       { provide: LocalBackupUiRestoreStageService, useValue: { createOperations: vi.fn() } },
     ] });

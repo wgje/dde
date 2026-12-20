@@ -84,6 +84,25 @@ export interface TaskStructureKeepChildrenRestoreRpcPayload {
   manifest_digest: string;
 }
 
+
+export interface TaskStructureProjectionReconciliation {
+  required: boolean;
+  cleared: boolean;
+  reason: string;
+  entity_type: 'task' | 'connection';
+  entity_id: string;
+  source_operation_id: string;
+  restore_operation_id: string;
+  manifest_digest: string;
+  projection_operation_id?: string | null;
+  restore_version?: Record<string, unknown> | null;
+  evidence_digest?: string;
+}
+
+export interface TaskStructureReconciliation {
+  tasks: TaskStructureProjectionReconciliation[];
+  connections: TaskStructureProjectionReconciliation[];
+}
 export interface TaskStructureKeepChildrenMemberReceipt {
   taskId: string;
   preRevision: string;
@@ -104,6 +123,7 @@ export interface TaskStructureKeepChildrenAppliedReceipt {
 
 export interface TaskStructureKeepChildrenRestoreReceipt {
   status: 'applied' | 'idempotent-replay';
+  reconciliation?: TaskStructureReconciliation;
   operationId: string;
   restoreOperationId: string;
   projectId: string;

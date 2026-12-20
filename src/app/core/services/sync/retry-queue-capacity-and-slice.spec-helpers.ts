@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 
 import type { Connection, Task } from '../../../../models';
+import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import type { RetryOperationHandler, RetryQueueItem, RetryQueueService } from './retry-queue.service';
 import { registerRetryQueueCapacitySpecs } from './retry-queue-capacity.spec-helpers';
 import { registerRetryQueueSliceSpecs } from './retry-queue-slice.spec-helpers';
@@ -112,6 +113,50 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     expect(handler.onProcessingStateChange).toHaveBeenCalledWith(false, 0);
   });
 
+  it('离线 processQueue 返回阻塞原因和剩余队列而不是空洞成功', async () => {
+    const { service, handler, setOnline, createTask } = getContext();
+    service.add('task', 'upsert', createTask('offline-blocked-result'), 'p-offline-blocked');
+    setOnline(false);
+
+    const result = await service.processQueue();
+
+    expect(result).toMatchObject({
+      processed: 0,
+      remaining: 1,
+      completed: true,
+      earlyReturnReason: 'offline-or-circuit-open',
+    });
+    expect(result.blocked?.total).toBe(1);
+    expect(result.blocked?.byReason['offline-or-circuit-open']).toBe(1);
+    expect(result.blocked?.items[0]).toMatchObject({
+      entityType: 'task',
+      operation: 'upsert',
+      retryCount: 0,
+    });
+    expect(handler.pushTask).not.toHaveBeenCalled();
+  });
+
+  it('processQueue 把远端确认数与已检查项分开报告', async () => {
+    const { service, setOnline, createTask } = getContext();
+    service.add(
+      'task',
+      'upsert',
+      createTask('confirmed-result'),
+      'p-confirmed',
+      undefined,
+      undefined,
+      'task_full_upsert',
+    );
+    setOnline(true);
+
+    const result = await service.processQueue();
+
+    expect(result.processed).toBe(1);
+    expect(result.remoteSuccessCount).toBe(1);
+    expect(result.remaining).toBe(0);
+    expect(result.earlyReturnReason).toBeUndefined();
+  });
+
   it('processQueue 过期清扫应把非黑匣子项隔离保留而不是静默删除', async () => {
     // §5.6：24h 过期项停止自动回放（业务边界不变），但必须落 legacy-review
     // 终态证据；此前仅 blackbox 有 conflict 证据，task/project/connection 直接蒸发
@@ -174,7 +219,7 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     const { service, loggerCategory, setOnline, createTask } = getContext();
     service.add('task', 'upsert', createTask('emergency-process-info-failure'), 'p-emergency');
     setOnline(true);
-    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue(undefined);
+    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue({ processed: 0, remaining: 0, durationMs: 0, completed: true });
     loggerCategory.info.mockImplementationOnce(() => {
       throw new Error('info failed');
     });
@@ -293,8 +338,71 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     expect(handler.pushTask).toHaveBeenCalledOnce();
     expect(result.completed).toBe(false);
     expect(result.remaining).toBe(1);
+    expect(result.remoteSuccessCount).toBe(0);
     expect(service.getItems().map(item => item.id)).toEqual([expect.any(String)]);
     expect(service.getItems()[0]?.data.id).toBe(task.id);
+  });
+
+  it('混合正常、隔离与永久失败时只把已持久删除的远端成功计入 remoteSuccessCount', async () => {
+    const { service, handler, setOnline, createTask, stableUUID } = getContext();
+    const normalTask = createTask('mixed-normal-success');
+    const permanentTask = createTask('mixed-permanent-failure');
+    const quarantineTaskA = createTask('mixed-quarantine-a');
+    const quarantineTaskB = createTask('mixed-quarantine-b');
+    const addOptions = ['p-mixed-settlement', undefined, undefined, 'task_full_upsert'] as const;
+
+    expect(service.add('task', 'upsert', normalTask, ...addOptions)).toBe(true);
+    expect(service.add('task', 'upsert', permanentTask, ...addOptions)).toBe(true);
+    expect(service.add('task', 'upsert', quarantineTaskA, ...addOptions)).toBe(true);
+    expect(service.add('task', 'upsert', quarantineTaskB, ...addOptions)).toBe(true);
+
+    const internals = service as unknown as { queue: RetryQueueItem[] };
+    const itemForTask = (taskId: string): RetryQueueItem => {
+      const found = internals.queue.find(item => item.data.id === taskId);
+      if (!found) throw new Error(`missing queued item for ${taskId}`);
+      return found;
+    };
+    const quarantineA = itemForTask(quarantineTaskA.id);
+    const quarantineB = itemForTask(quarantineTaskB.id);
+    const sharedQueueId = stableUUID('mixed-quarantine-queue');
+    const sharedOperationId = stableUUID('mixed-quarantine-operation');
+    quarantineA.id = sharedQueueId;
+    quarantineA.operationId = sharedOperationId;
+    quarantineB.id = sharedQueueId;
+    quarantineB.operationId = sharedOperationId;
+
+    setOnline(true);
+    (handler.pushTask as MockFn).mockImplementation(async (task: Task) => {
+      if (task.id === permanentTask.id) throw new PermanentFailureError('mixed permanent failure');
+      return true;
+    });
+
+    const result = await service.processQueueSlice({ maxItems: 4, maxDurationMs: 1000 });
+    const pushedTaskIds = (handler.pushTask as MockFn).mock.calls.map(call => (call[0] as Task).id);
+
+    expect(pushedTaskIds).toHaveLength(2);
+    expect(pushedTaskIds).toEqual(expect.arrayContaining([normalTask.id, permanentTask.id]));
+    expect(pushedTaskIds).not.toContain(quarantineTaskA.id);
+    expect(pushedTaskIds).not.toContain(quarantineTaskB.id);
+    expect(result.remoteSuccessCount).toBe(1);
+    expect(result.remaining).toBe(0);
+    expect(service.getItems()).toEqual([]);
+
+    const reviewRecords = JSON.parse(
+      localStorage.getItem('nanoflow.retry-queue.legacy-review.test-user') ?? '[]',
+    ) as Array<{ reason: string; item: RetryQueueItem }>;
+    expect(reviewRecords).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        reason: 'identity-unprovable-on-replay',
+        item: expect.objectContaining({ id: sharedQueueId }),
+      }),
+      expect.objectContaining({
+        reason: 'permanent-failure',
+        item: expect.objectContaining({
+          data: expect.objectContaining({ id: permanentTask.id }),
+        }),
+      }),
+    ]));
   });
 
   it('成功重放项已有 completion marker 后应只清理本地残留而不再次远端重放', async () => {
@@ -318,6 +426,75 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     expect(service.getItems()).toEqual([]);
   });
 
+  it('remoteSuccessCount 只计远端成功且本地真正持久结算的精确条目', async () => {
+    const { service, handler, setOnline, createTask } = getContext();
+    const completionMarkerTask = createTask('remote-success-count-marker');
+    const refreshedTask = createTask('remote-success-count-refreshed');
+    const settledTask = createTask('remote-success-count-settled');
+
+    service.add(
+      'task',
+      'upsert',
+      completionMarkerTask,
+      'p-remote-success-count',
+      undefined,
+      undefined,
+      'task_full_upsert',
+    );
+    setOnline(true);
+    const persistSpy = vi.spyOn(service, 'persistNow').mockResolvedValueOnce(false);
+    await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+    persistSpy.mockRestore();
+
+    service.add(
+      'task',
+      'upsert',
+      refreshedTask,
+      'p-remote-success-count',
+      undefined,
+      undefined,
+      'task_full_upsert',
+    );
+    service.add(
+      'task',
+      'upsert',
+      settledTask,
+      'p-remote-success-count',
+      undefined,
+      undefined,
+      'task_full_upsert',
+    );
+    (handler.pushTask as MockFn).mockClear();
+    (handler.pushTask as MockFn).mockImplementation(async (task: Task) => {
+      if (task.id === settledTask.id) {
+        service.add(
+          'task',
+          'upsert',
+          { ...refreshedTask, title: `${refreshedTask.title} refreshed` },
+          'p-remote-success-count',
+          undefined,
+          undefined,
+          'task_full_upsert',
+        );
+      }
+      return true;
+    });
+
+    const result = await service.processQueueSlice({ maxItems: 3, maxDurationMs: 1000 });
+
+    expect(handler.pushTask).toHaveBeenCalledTimes(2);
+    expect(result.processed).toBe(3);
+    expect(result.remaining).toBe(1);
+    expect(result.remoteSuccessCount).toBe(1);
+    expect(service.getItems()).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({
+          id: refreshedTask.id,
+          title: `${refreshedTask.title} refreshed`,
+        }),
+      }),
+    ]);
+  });
   it('成功重放项的持久化异常应回滚移除并保留在队列中等待后续回放', async () => {
     const { service, handler, setOnline, createTask } = getContext();
     const task = createTask('retry-success-persist-throw');
@@ -338,7 +515,7 @@ export function registerRetryQueueCapacityAndSliceSpecs(
     ]);
   });
 
-  it('removeByProjectId 应同时清理 hidden bucket 中的同项目重试项', () => {
+  it('removeByProjectId 只清理当前 owner，并保留 hidden 中其它账号的同项目重试项', () => {
     const { service, createTask } = getContext();
     const visibleTask = createTask('t-visible-remove-by-project');
     const hiddenTask = createTask('t-hidden-remove-by-project');
@@ -347,12 +524,13 @@ export function registerRetryQueueCapacityAndSliceSpecs(
 
     const removed = service.removeByProjectId('p-drop');
 
-    expect(removed).toBe(2);
+    expect(removed).toBe(1);
     expect(service.getItems()).toEqual([]);
-    expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems).toEqual([]);
+    expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems
+      .map(item => item.data.id)).toEqual([hiddenTask.id]);
   });
 
-  it('removeByEntities 应同时清理 visible 与 hidden bucket 中的同实体重试项', () => {
+  it('removeByEntities 只清理当前 owner，并保留其它账号的 hidden 证据', () => {
     const { service, createTask } = getContext();
     const visibleTask = createTask('task-visible-remove-by-entities');
     const hiddenTask = createTask('task-hidden-remove-by-entities');
@@ -363,18 +541,19 @@ export function registerRetryQueueCapacityAndSliceSpecs(
 
     const removedTaskIds = service.removeByEntities('task', [visibleTask.id, hiddenTask.id]);
 
-    expect(removedTaskIds).toEqual(expect.arrayContaining([visibleTask.id, hiddenTask.id]));
+    expect(removedTaskIds).toEqual([visibleTask.id]);
     expect(removedTaskIds).not.toContain(unrelatedTask.id);
     expect(service.getItems().map(item => item.data.id)).toEqual([unrelatedTask.id]);
-    expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems).toEqual([]);
+    expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems
+      .map(item => item.data.id)).toEqual([hiddenTask.id]);
   });
 
-  it('removeByEntityId 应同时清理 hidden bucket 中的同实体重试项', () => {
+  it('removeByEntityId 只清理当前 owner，并保留其它账号的 hidden 证据', () => {
     const { service, createTask } = getContext();
     const visibleTask = createTask('task-remove-by-entity-id');
     const hiddenTask = {
       ...visibleTask,
-      title: 'hidden copy should be removed',
+      title: 'hidden copy should be kept',
     };
     const unrelatedHiddenTask = createTask('task-keep-hidden-remove-by-entity-id');
     service.add('task', 'upsert', visibleTask, 'p-entity-id');
@@ -385,10 +564,10 @@ export function registerRetryQueueCapacityAndSliceSpecs(
 
     expect(service.getItems()).toEqual([]);
     expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems.map(item => item.data.id))
-      .toEqual([unrelatedHiddenTask.id]);
+      .toEqual([hiddenTask.id, unrelatedHiddenTask.id]);
   });
 
-  it('removeConnectionsReferencingTasks 应同时清理 visible 与 hidden 的悬挂连接重试项', () => {
+  it('removeConnectionsReferencingTasks 只清理当前 owner，并保留其它账号的 hidden 证据', () => {
     const { service, createConnection, stableUUID } = getContext();
     const visibleConnection = createConnection('visible-orphan', 'task-deleted', 'task-keep');
     const hiddenConnection = createConnection('hidden-orphan', 'task-keep', 'task-deleted');
@@ -399,10 +578,11 @@ export function registerRetryQueueCapacityAndSliceSpecs(
 
     const removedConnectionIds = service.removeConnectionsReferencingTasks('p-drop', [stableUUID('task-deleted')]);
 
-    expect(removedConnectionIds).toEqual(expect.arrayContaining([visibleConnection.id, hiddenConnection.id]));
+    expect(removedConnectionIds).toEqual([visibleConnection.id]);
     expect(removedConnectionIds).not.toContain(unrelatedConnection.id);
     expect(service.getItems().map(item => item.data.id)).toEqual([unrelatedConnection.id]);
-    expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems).toEqual([]);
+    expect((service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems
+      .map(item => item.data.id)).toEqual([hiddenConnection.id]);
   });
 
   it('切账号期间已成功的 in-flight 重试项应从 hidden 持久化队列移除', async () => {

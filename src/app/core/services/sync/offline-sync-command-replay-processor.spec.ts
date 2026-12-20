@@ -43,6 +43,7 @@ describe('offline-sync-command-replay-processor', () => {
     const coordinator = new OfflineSyncCommandCoordinator({ store });
     const candidate = command('op-domain-error', 'task.update');
     await coordinator.commitEnvelope(candidate, { id: 'entity-op-domain-error', content: 'offline' });
+    const updateReplayResult = vi.spyOn(store, 'updateReplayResult');
     const processor = new OfflineSyncCommandReplayProcessor({
       store,
       ownerUserId: 'owner-replay',
@@ -65,6 +66,122 @@ describe('offline-sync-command-replay-processor', () => {
       reason: 'remote-replay-not-applied:domain-apply-error',
       raw: expect.objectContaining({ command: candidate }),
     }));
+    expect(updateReplayResult).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'rejected',
+      expectedStatus: 'sent',
+      quarantineEvidence: expect.objectContaining({
+        reason: 'remote-replay-not-applied:domain-apply-error',
+        key: 'owner-replay:quarantine:replay:op-domain-error',
+      }),
+    }));
+  });
+
+  it('keeps a remotely rejected command sent when its quarantine evidence cannot be committed', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-processor-atomic-reject-failure' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = command('op-domain-error-atomic', 'task.update');
+    await coordinator.commitEnvelope(candidate, { id: 'entity-op-domain-error-atomic', content: 'offline' });
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    const dispatch = vi.fn().mockResolvedValue({
+      success: false,
+      decision: 'domain-rejected',
+      rawResponse: { applied: false },
+    });
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
+      if (update.quarantineEvidence) throw new Error('quarantine write failed');
+      return updateReplayResult(update);
+    });
+    const separateQuarantine = vi.spyOn(store, 'quarantine');
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: 'owner-replay',
+      handler: handler(),
+      replayOptions: { commands: { 'task.update': dispatch } },
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(dispatch).toHaveBeenCalledOnce();
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-replay');
+    expect(exported.commands[0]).toMatchObject({ status: 'sent' });
+    expect(exported.quarantine).toEqual([]);
+    expect(separateQuarantine).not.toHaveBeenCalled();
+  });
+
+  it('performs zero dispatch when the durable sent claim cannot be stored', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-processor-claim-failure' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = command('op-claim-failure', 'task.update');
+    await coordinator.commitEnvelope(candidate, { id: candidate.entityId, content: 'offline' });
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
+      if (update.status === 'sent') throw new Error('claim storage unavailable');
+      return updateReplayResult(update);
+    });
+    const dispatch = vi.fn().mockResolvedValue({ success: true });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: candidate.ownerUserId,
+      handler: handler(),
+      replayOptions: { commands: { 'task.update': dispatch } },
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>(candidate.ownerUserId);
+    expect(exported.commands[0]).toMatchObject({ status: 'pending', operationId: candidate.operationId });
+    expect(exported.commands[0].command).toEqual(candidate);
+  });
+
+  it('stops before dispatch when the claimed command identity no longer matches the candidate', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-processor-claim-identity-mismatch' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    await coordinator.commitEnvelope(dependencyCommand('parent', []), { id: 'entity-parent', content: 'parent' });
+    await coordinator.commitEnvelope(dependencyCommand('child', ['parent'], 2_000), { id: 'entity-child', content: 'child' });
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
+      const updated = await updateReplayResult<OfflineSyncCommandEnvelope>(update);
+      if (!updated || update.status !== 'sent') return updated;
+      return {
+        ...updated,
+        command: { ...updated.command, idempotencyKey: 'replacement-idempotency-key' },
+      };
+    });
+    const dispatch = vi.fn().mockResolvedValue({ success: true });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: 'owner-dependency',
+      handler: handler(),
+      replayOptions: { commands: { 'task.update': dispatch } },
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(Object.fromEntries((await store.listCommands<OfflineSyncCommandEnvelope>('owner-dependency'))
+      .map(item => [item.operationId, item.status]))).toEqual({ parent: 'sent', child: 'pending' });
+  });
+
+  it('keeps an unsupported command pending and does not write quarantine separately when atomic persistence fails', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-processor-atomic-unsupported-failure' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = command('op-pref-atomic', 'preference.delete');
+    await coordinator.commitEnvelope(candidate, { id: 'entity-op-pref-atomic' });
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
+      if (update.quarantineEvidence) throw new Error('quarantine write failed');
+      return updateReplayResult(update);
+    });
+    const separateQuarantine = vi.spyOn(store, 'quarantine');
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: 'owner-replay',
+      handler: handler(),
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(separateQuarantine).not.toHaveBeenCalled();
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-replay');
+    expect(exported.commands[0]).toMatchObject({ status: 'pending' });
+    expect(exported.quarantine).toEqual([]);
   });
 
   it.each(['pending', 'unknown'] as const)('exports and restores a %s stale no-op without acknowledging or changing command identity', async status => {
@@ -202,7 +319,7 @@ describe('offline-sync-command-replay-processor', () => {
     expect(exported.quarantine.some(item => item.reason === 'intentionally-quarantined-command')).toBe(true);
   });
 
-  it('persists an ACK before releasing a dependent, and aborts its chain when receipt storage fails', async () => {
+  it('persists a sent claim before dispatch and aborts its chain when ACK storage fails', async () => {
     const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-dependency-store-failure-test' });
     const coordinator = new OfflineSyncCommandCoordinator({ store });
     for (const [operationId, dependencies] of [['parent', []], ['child', ['parent']], ['grandchild', ['child']]] as const) {
@@ -214,7 +331,9 @@ describe('offline-sync-command-replay-processor', () => {
     const dispatched: string[] = [];
     const updateReplayResult = store.updateReplayResult.bind(store);
     vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
-      if (update.operationId === 'parent') throw new Error('receipt storage unavailable');
+      if (update.operationId === 'parent' && update.status !== 'sent') {
+        throw new Error('receipt storage unavailable');
+      }
       return updateReplayResult(update);
     });
     const processor = new OfflineSyncCommandReplayProcessor({
@@ -229,7 +348,7 @@ describe('offline-sync-command-replay-processor', () => {
     expect(dispatched).toEqual(['parent']);
     const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-dependency');
     expect(Object.fromEntries(exported.commands.map(item => [item.operationId, item.status]))).toEqual({
-      parent: 'pending', child: 'pending', grandchild: 'pending',
+      parent: 'sent', child: 'pending', grandchild: 'pending',
     });
   });
 
@@ -258,7 +377,14 @@ describe('offline-sync-command-replay-processor', () => {
     const coordinator = new OfflineSyncCommandCoordinator({ store });
     await coordinator.commitEnvelope(dependencyCommand('parent', []), { id: 'entity-parent', content: 'parent' });
     await coordinator.commitEnvelope(dependencyCommand('child', ['parent'], 2_000), { id: 'entity-child', content: 'child' });
-    await store.updateReplayResult({ ownerUserId: 'owner-dependency', operationId: 'parent', status: 'unknown', updatedAt: '2026-12-06T00:00:01Z' });
+    await store.updateReplayResult({
+      ownerUserId: 'owner-dependency',
+      operationId: 'parent',
+      status: 'unknown',
+      decision: 'receipt-pending',
+      rawResponse: { row: { operation_id: 'parent', domain: 'uncertain' } },
+      updatedAt: '2026-12-06T00:00:01Z',
+    });
     const dispatch = vi.fn().mockResolvedValue({ success: true });
     const reconcileUnknownOutcome = vi.fn().mockResolvedValue('settled');
     const processor = new OfflineSyncCommandReplayProcessor({
@@ -270,22 +396,44 @@ describe('offline-sync-command-replay-processor', () => {
     expect(reconcileUnknownOutcome).toHaveBeenCalledOnce();
     expect(dispatch.mock.calls.map(call => (call as unknown as [OfflineSyncCommandEnvelope])[0].operationId))
       .toEqual(['child']);
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-dependency');
+    expect(exported.commands.find(item => item.operationId === 'parent')).toMatchObject({
+      status: 'acked',
+      command: {
+        status: 'acked',
+        decision: 'receipt-pending',
+        rawResponse: { row: { operation_id: 'parent', domain: 'uncertain' } },
+      },
+    });
+    expect(exported.audits.find(item => item.operationId === 'parent')).toMatchObject({
+      queueResult: 'acked',
+      remoteDecision: 'receipt-pending',
+      remoteResponse: { row: { operation_id: 'parent', domain: 'uncertain' } },
+    });
   });
 
-  it('keeps an eligibility-passed child pending when transport failure cannot be durably recorded', async () => {
+  it('keeps a claimed parent sent and its child pending when transport failure cannot be durably recorded', async () => {
     const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-dependency-transport-abort-test' });
     const coordinator = new OfflineSyncCommandCoordinator({ store });
     await coordinator.commitEnvelope(dependencyCommand('parent', []), { id: 'entity-parent', content: 'parent' });
     await coordinator.commitEnvelope(dependencyCommand('child', ['parent'], 2_000), { id: 'entity-child', content: 'child' });
-    vi.spyOn(store, 'updateReplayResult').mockRejectedValue(new Error('receipt write failed'));
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
+      if (update.operationId === 'parent' && update.status !== 'sent') {
+        throw new Error('receipt write failed');
+      }
+      return updateReplayResult(update);
+    });
+    const dispatch = vi.fn().mockRejectedValue(new Error('transport down'));
     const processor = new OfflineSyncCommandReplayProcessor({
       store, ownerUserId: 'owner-dependency', handler: handler(),
-      replayOptions: { commands: { 'task.update': vi.fn().mockRejectedValue(new Error('transport down')) } },
+      replayOptions: { commands: { 'task.update': dispatch } },
     });
 
     await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(dispatch).toHaveBeenCalledOnce();
     expect(Object.fromEntries((await store.listCommands<OfflineSyncCommandEnvelope>('owner-dependency')).map(item => [item.operationId, item.status])))
-      .toEqual({ parent: 'pending', child: 'pending' });
+      .toEqual({ parent: 'sent', child: 'pending' });
   });
 
   it('never treats an inconsistent terminal envelope as an eligible ACK', async () => {
@@ -315,7 +463,17 @@ describe('offline-sync-command-replay-processor', () => {
     const coordinator = new OfflineSyncCommandCoordinator({ store });
     await coordinator.commitEnvelope(dependencyCommand('parent', []), { id: 'entity-parent', content: 'parent' });
     await coordinator.commitEnvelope(dependencyCommand('child', ['parent'], 2_000), { id: 'entity-child', content: 'child' });
-    await store.updateReplayResult({ ownerUserId: 'owner-dependency', operationId: 'parent', status: 'unknown', updatedAt: '2026-12-06T00:00:01Z' });
+    const priorEvidence = {
+      decision: 'receipt-unavailable',
+      rawResponse: { row: { operation_id: 'parent', readable: false } },
+    };
+    await store.updateReplayResult({
+      ownerUserId: 'owner-dependency',
+      operationId: 'parent',
+      status: 'unknown',
+      ...priorEvidence,
+      updatedAt: '2026-12-06T00:00:01Z',
+    });
     const before = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-dependency');
     const dispatch = vi.fn().mockResolvedValue({ success: true });
     const processor = new OfflineSyncCommandReplayProcessor({
@@ -330,7 +488,71 @@ describe('offline-sync-command-replay-processor', () => {
       parent: 'unknown', child: 'pending',
     });
     expect(after.commands).toHaveLength(before.commands.length);
+    expect(after.commands.find(item => item.operationId === 'parent')?.command).toMatchObject({
+      status: 'unknown',
+      ...priorEvidence,
+    });
+    expect(after.audits.find(item => item.operationId === 'parent')).toMatchObject({
+      queueResult: 'unknown',
+      remoteDecision: priorEvidence.decision,
+      remoteResponse: priorEvidence.rawResponse,
+    });
   });
+
+  it.each(['unknown', 'sent'] as const)(
+    'preserves prior evidence and leaves a %s parent untouched when reconciliation rejects before dispatch',
+    async (status) => {
+      const store = new IndexedDbOfflineCommandStore({
+        indexedDb: new IDBFactory(),
+        dbName: `replay-reconcile-reject-${status}`,
+      });
+      const coordinator = new OfflineSyncCommandCoordinator({ store });
+      await coordinator.commitEnvelope(dependencyCommand('parent', []), { id: 'entity-parent', content: 'parent' });
+      await coordinator.commitEnvelope(dependencyCommand('child', ['parent'], 2_000), { id: 'entity-child', content: 'child' });
+      const priorEvidence = {
+        decision: 'receipt-unavailable',
+        rawResponse: { row: { operation_id: 'parent', remoteOutcome: 'uncertain' } },
+      };
+      await store.updateReplayResult({
+        ownerUserId: 'owner-dependency',
+        operationId: 'parent',
+        status,
+        expectedStatus: 'pending',
+        ...priorEvidence,
+        updatedAt: '2026-12-06T00:00:01Z',
+      });
+      const dispatch = vi.fn().mockResolvedValue({ success: true });
+      const processor = new OfflineSyncCommandReplayProcessor({
+        store,
+        ownerUserId: 'owner-dependency',
+        handler: handler(),
+        replayOptions: {
+          commands: { 'task.update': dispatch },
+          reconcileUnknownOutcome: vi.fn().mockRejectedValue(new Error('receipt read failed')),
+        },
+      });
+
+      await expect(processor.drain()).resolves.toEqual({
+        attempted: 1,
+        acked: 0,
+        rejected: 0,
+        unknown: 0,
+        unsupported: 0,
+      });
+      expect(dispatch).not.toHaveBeenCalled();
+      const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-dependency');
+      expect(exported.commands.find(item => item.operationId === 'parent')).toMatchObject({
+        status,
+        command: { status, ...priorEvidence },
+      });
+      expect(exported.audits.find(item => item.operationId === 'parent')).toMatchObject({
+        queueResult: status,
+        remoteDecision: priorEvidence.decision,
+        remoteResponse: priorEvidence.rawResponse,
+      });
+      expect(exported.commands.find(item => item.operationId === 'child')?.status).toBe('pending');
+    },
+  );
 
   it('does not let a same-drain ACK release a foreign or malformed envelope', async () => {
     const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-dependency-foreign-test' });
@@ -379,7 +601,7 @@ describe('offline-sync-command-replay-processor', () => {
     await coordinator.commitEnvelope(dependencyCommand('child', ['parent'], 2_000), { id: 'entity-child', content: 'child' });
     const updateReplayResult = store.updateReplayResult.bind(store);
     vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
-      if (update.operationId !== 'parent') return updateReplayResult(update);
+      if (update.operationId !== 'parent' || update.status === 'sent') return updateReplayResult(update);
       await updateReplayResult(update);
       const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-dependency');
       const original = exported.commands.find(item => item.operationId === 'parent') as OfflineCommandRecord<OfflineSyncCommandEnvelope>;
@@ -396,6 +618,177 @@ describe('offline-sync-command-replay-processor', () => {
     expect(dispatch.mock.calls.map(call => (call as unknown as [OfflineSyncCommandEnvelope])[0].operationId)).toEqual(['parent']);
     expect((await store.listCommands<OfflineSyncCommandEnvelope>('owner-dependency', 'pending')).map(item => item.operationId))
       .toEqual(['child']);
+  });
+  it('settles a recovered sent command without resending and preserves prior receipt evidence', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-sent-reconcile-settled-test' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = command('op-sent-settled', 'task.update');
+    await coordinator.commitEnvelope(candidate, { id: candidate.entityId, content: 'offline' });
+    await store.updateReplayResult({
+      ownerUserId: candidate.ownerUserId,
+      operationId: candidate.operationId,
+      status: 'sent',
+      expectedStatus: 'pending',
+      decision: 'receipt-unknown',
+      rawResponse: { row: { operation_id: candidate.operationId, applied: true } },
+      updatedAt: '2026-12-06T00:00:01Z',
+    });
+    const dispatch = vi.fn().mockResolvedValue({ success: true });
+    const reconcileUnknownOutcome = vi.fn().mockResolvedValue('settled');
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: candidate.ownerUserId,
+      handler: handler(),
+      replayOptions: { commands: { 'task.update': dispatch }, reconcileUnknownOutcome },
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 1, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(reconcileUnknownOutcome).toHaveBeenCalledOnce();
+    expect(dispatch).not.toHaveBeenCalled();
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>(candidate.ownerUserId);
+    expect(exported.commands[0]).toMatchObject({
+      status: 'acked',
+      command: {
+        status: 'acked',
+        decision: 'receipt-unknown',
+        rawResponse: { row: { operation_id: candidate.operationId, applied: true } },
+      },
+    });
+    expect(exported.audits[0]).toMatchObject({
+      queueResult: 'acked',
+      remoteDecision: 'receipt-unknown',
+      remoteResponse: { row: { operation_id: candidate.operationId, applied: true } },
+    });
+  });
+  it('keeps a recovered sent command sent without resend when receipt reconciliation is unknown', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-sent-reconcile-unknown-test' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = command('op-sent-unknown', 'task.update');
+    await coordinator.commitEnvelope(candidate, { id: candidate.entityId, content: 'offline' });
+    await store.updateReplayResult({
+      ownerUserId: candidate.ownerUserId,
+      operationId: candidate.operationId,
+      status: 'sent',
+      expectedStatus: 'pending',
+      decision: 'receipt-unknown',
+      rawResponse: { row: { operation_id: candidate.operationId, readable: false } },
+      updatedAt: '2026-12-06T00:00:01Z',
+    });
+    const dispatch = vi.fn().mockResolvedValue({ success: true });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: candidate.ownerUserId,
+      handler: handler(),
+      replayOptions: {
+        commands: { 'task.update': dispatch },
+        reconcileUnknownOutcome: vi.fn().mockResolvedValue('unknown'),
+      },
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 1, unsupported: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>(candidate.ownerUserId);
+    expect(exported.commands[0]).toMatchObject({ status: 'sent' });
+    expect(exported.audits[0]).toMatchObject({
+      remoteDecision: 'receipt-unknown',
+      remoteResponse: { row: { operation_id: candidate.operationId, readable: false } },
+    });
+  });
+  it('resubmits a recovered sent command under the same identity only after reconciliation proves absence', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-sent-reconcile-absent-test' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const candidate = command('op-sent-absent', 'task.update');
+    await coordinator.commitEnvelope(candidate, { id: candidate.entityId, content: 'offline' });
+    await store.updateReplayResult({
+      ownerUserId: candidate.ownerUserId,
+      operationId: candidate.operationId,
+      status: 'sent',
+      expectedStatus: 'pending',
+      updatedAt: '2026-12-06T00:00:01Z',
+    });
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    const updateSpy = vi.spyOn(store, 'updateReplayResult').mockImplementation(update => updateReplayResult(update));
+    const dispatch = vi.fn().mockResolvedValue({ success: true, decision: 'idempotent-replay' });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: candidate.ownerUserId,
+      handler: handler(),
+      replayOptions: {
+        commands: { 'task.update': dispatch },
+        reconcileUnknownOutcome: vi.fn().mockResolvedValue('replay'),
+      },
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 1, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(dispatch).toHaveBeenCalledWith(expect.objectContaining({
+      operationId: candidate.operationId,
+      idempotencyKey: candidate.idempotencyKey,
+      createdAtIso: candidate.createdAtIso,
+    }));
+    expect(updateSpy).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      operationId: candidate.operationId,
+      status: 'sent',
+      expectedStatus: 'sent',
+    }));
+    expect(updateSpy).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      operationId: candidate.operationId,
+      status: 'acked',
+      expectedStatus: 'sent',
+    }));
+    expect((await store.listCommands<OfflineSyncCommandEnvelope>(candidate.ownerUserId))).toHaveLength(1);
+    expect((await store.listCommands<OfflineSyncCommandEnvelope>(candidate.ownerUserId))[0]).toMatchObject({
+      operationId: candidate.operationId,
+      status: 'acked',
+    });
+  });
+  it('stops before dispatch when runtime ownership turns invalid after the sent claim', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-owner-fence-before-dispatch-test' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    await coordinator.commitEnvelope(dependencyCommand('parent', []), { id: 'entity-parent', content: 'parent' });
+    await coordinator.commitEnvelope(dependencyCommand('child', ['parent'], 2_000), { id: 'entity-child', content: 'child' });
+    let current = true;
+    const updateReplayResult = store.updateReplayResult.bind(store);
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async update => {
+      const updated = await updateReplayResult(update);
+      if (update.status === 'sent') current = false;
+      return updated;
+    });
+    const dispatch = vi.fn().mockResolvedValue({ success: true });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: 'owner-dependency',
+      handler: handler(),
+      replayOptions: { commands: { 'task.update': dispatch } },
+      isCurrent: () => current,
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(Object.fromEntries((await store.listCommands<OfflineSyncCommandEnvelope>('owner-dependency'))
+      .map(item => [item.operationId, item.status]))).toEqual({ parent: 'sent', child: 'pending' });
+  });
+  it('stops settlement and the next eligible command when runtime ownership changes after dispatch', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-owner-fence-after-dispatch-test' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    await coordinator.commitEnvelope(dependencyCommand('parent', []), { id: 'entity-parent', content: 'parent' });
+    await coordinator.commitEnvelope(dependencyCommand('child', ['parent'], 2_000), { id: 'entity-child', content: 'child' });
+    let current = true;
+    const dispatch = vi.fn(async () => {
+      current = false;
+      return { success: true };
+    });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: 'owner-dependency',
+      handler: handler(),
+      replayOptions: { commands: { 'task.update': dispatch } },
+      isCurrent: () => current,
+    });
+
+    await expect(processor.drain()).resolves.toEqual({ attempted: 1, acked: 0, rejected: 0, unknown: 0, unsupported: 0 });
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(Object.fromEntries((await store.listCommands<OfflineSyncCommandEnvelope>('owner-dependency'))
+      .map(item => [item.operationId, item.status]))).toEqual({ parent: 'sent', child: 'pending' });
   });
   it('retains cycle members pending and exportable', async () => {
     const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-dependency-cycle-test' });

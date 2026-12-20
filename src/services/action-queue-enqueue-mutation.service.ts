@@ -4,12 +4,14 @@ import { ToastService } from './toast.service';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
 import {
   EnqueueParams,
+  isStructuralTaskPayload,
   OperationPriority,
   PreferencePayload,
   ProjectPayload,
   QueuedAction,
 } from './action-queue.types';
 import { createSyncOperationId } from '../utils/sync-operation-id';
+import { extractTaskConflictEvidenceMarkerSuffix } from './action-queue-task-conflict-evidence.helpers';
 import {
   persistBulkDurableEnqueueMutation,
   runBulkDurableEnqueue,
@@ -19,6 +21,7 @@ import {
   type PersistQueueMutationWithRetrySupersession,
 } from './action-queue-owner-view.helpers';
 import { getOfflineSyncActionCaptureHooks } from './sync/offline-sync-action-capture-registry';
+import type { SyncWriterLeaseCapability } from './sync-writer-lease.service';
 
 export interface EnqueueMutationResult {
   nextQueue: QueuedAction[];
@@ -27,9 +30,19 @@ export interface EnqueueMutationResult {
   wasMergeShrunk: boolean;
 }
 
+export interface ActionQueueEnqueueOptions {
+  deferProcessing?: boolean;
+  writerLeaseCapability?: SyncWriterLeaseCapability;
+}
+
 export interface ActionQueueDurableEnqueueRuntime {
   getCurrentOwnerUserId: () => string;
-  enqueueCurrent: (action: EnqueueParams, autoProcess: boolean) => Promise<string>;
+  enqueueCurrent: (
+    action: EnqueueParams,
+    removeRetrySourceOnSuccess: boolean,
+    deferProcessing?: boolean,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
+  ) => Promise<string>;
   enqueueManyCurrent: (actions: EnqueueParams[]) => Promise<string[]>;
   enqueueForOwner: (ownerUserId: string, action: EnqueueParams) => Promise<string>;
   warnIfQueueFrozen: (action: EnqueueParams) => void;
@@ -108,9 +121,17 @@ export class ActionQueueEnqueueMutationService {
     ownerUserId: string,
     action: EnqueueParams,
     runtime: ActionQueueDurableEnqueueRuntime,
+    options: ActionQueueEnqueueOptions = {},
   ): Promise<string> {
     const resolvedActionId = ownerUserId === runtime.getCurrentOwnerUserId()
-      ? await runtime.enqueueCurrent(action, false)
+      ? options.writerLeaseCapability
+        ? await runtime.enqueueCurrent(
+          action,
+          false,
+          options.deferProcessing === true,
+          options.writerLeaseCapability,
+        )
+        : await runtime.enqueueCurrent(action, false, options.deferProcessing === true)
       : await enqueueActionQueueForForeignOwner({
         ownerUserId,
         action,
@@ -319,7 +340,8 @@ export class ActionQueueEnqueueMutationService {
       existing.entityId === action.entityId &&
       existing.retryCount === 0 &&
       existing.syncState !== 'syncing' &&
-      existing.syncState !== 'held'
+      existing.syncState !== 'held' &&
+      extractTaskConflictEvidenceMarkerSuffix(existing.lastError) === undefined
     );
   }
 
@@ -516,10 +538,4 @@ export class ActionQueueEnqueueMutationService {
     const syncState = action.syncState ?? 'pending_sync';
     return syncState !== 'local_committed' && syncState !== 'pending_sync';
   }
-}
-
-function isStructuralTaskPayload(payload: unknown): boolean {
-  if (!payload || typeof payload !== 'object') return false;
-  const value = payload as Record<string, unknown>;
-  return value['structureKeepChildren'] !== undefined || value['structureRestore'] !== undefined;
 }

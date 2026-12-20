@@ -12,6 +12,7 @@ import {
   isBrowserSuspensionError as isBrowserSuspensionErrorPure,
   isPartialRetryHandoffError as isPartialRetryHandoffErrorPure,
   isRateLimitRetryError as isRateLimitRetryErrorPure,
+  isDatabaseTransactionRetryError as isDatabaseTransactionRetryErrorPure,
   isServerPressureRetryError as isServerPressureRetryErrorPure,
   isSyncRpcCapabilityRetryError as isSyncRpcCapabilityRetryErrorPure,
   normalizeRetryError as normalizeRetryErrorPure,
@@ -171,6 +172,27 @@ export function classifyQueueRetryError(error: string | QueueRetryError): QueueR
   if (isStructuredTerminalBusinessError(normalizedError)) {
     return 'business';
   }
+  if (normalizedError.code === 'SYNC_TASK_WRITE_FAILED'
+    && normalizedError.details?.['reason'] === 'task-sync-failed'
+    && ['task:create', 'task:update'].includes(String(normalizedError.details?.['actionType']))
+    && typeof normalizedError.details?.['taskId'] === 'string'
+    && normalizedError.details['taskId'].length > 0
+    && typeof normalizedError.details?.['projectId'] === 'string'
+    && normalizedError.details['projectId'].length > 0
+    && normalizedError.details?.['deferred'] === true
+    && normalizedError.details?.['retryable'] === true) {
+    return 'deferred';
+  }
+
+  if (normalizedError.code === 'SYNC_PROJECT_WRITE_FAILED'
+    && normalizedError.details?.['reason'] === 'project-sync-failed'
+    && ['project:create', 'project:update'].includes(String(normalizedError.details?.['actionType']))
+    && typeof normalizedError.details?.['projectId'] === 'string'
+    && normalizedError.details['projectId'].length > 0
+    && normalizedError.details?.['deferred'] === true
+    && normalizedError.details?.['retryable'] === true) {
+    return 'deferred';
+  }
 
   if (
     isBrowserSuspensionErrorPure(normalizedError)
@@ -178,6 +200,7 @@ export function classifyQueueRetryError(error: string | QueueRetryError): QueueR
     || isAuthPendingRetryErrorPure(normalizedError)
     || isRateLimitRetryErrorPure(normalizedError)
     || isServerPressureRetryErrorPure(normalizedError)
+    || isDatabaseTransactionRetryErrorPure(normalizedError)
     || isSyncRpcCapabilityRetryErrorPure(normalizedError)
     || isFocusSnapshotReconciliationRetryErrorPure(normalizedError)
     || isSyncReplayReconciliationError(normalizedError)

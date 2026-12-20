@@ -227,7 +227,7 @@ export function collectTrashRestoreMissingMetadataTaskIds(
 }
 
 export function hasCompleteTrashDeletedTaskMeta(meta: Task['deletedMeta']): meta is TrashDeletedTaskMeta {
-  if (!meta || typeof meta !== 'object') return false;
+  if (!meta || typeof meta !== 'object' || meta.unverifiedStructureRecovery !== undefined) return false;
 
   return Object.prototype.hasOwnProperty.call(meta, 'parentId')
     && (meta.parentId === null || typeof meta.parentId === 'string')

@@ -29,6 +29,8 @@ import type {
 
 export * from './import-backup-data-safety-metadata.helpers';
 import { decodePendingOfflineSnapshotWrites } from './offline-snapshot-pending-restore.helpers';
+import { decodeRetryQueueRemovalFenceJournalForRestore } from './retry-queue-raw-evidence';
+import { validateRetryQueueRestoreCoverage } from './retry-queue-restore-coverage.helpers';
 
 export interface BackupRestoreCheckpointOptions {
   checkpoint?: () => Promise<void>;
@@ -37,6 +39,7 @@ export interface BackupRestoreCheckpointOptions {
 
 export function convertBackupDataToExportData(backup: BackupData): ExportData | null {
   try {
+    validateRetryQueueRestoreCoverage(backup);
     decodePendingOfflineSnapshotWrites(backup);
     preflightAttachmentUploadOutboxFromBackup(backup);
     decodeConflictsFromBackup(backup);
@@ -63,6 +66,7 @@ export async function restoreAttachmentUploadOutboxFromBackup(
   },
   options: BackupRestoreCheckpointOptions = {},
 ): Promise<number> {
+  validateRetryQueueRestoreCoverage(backup);
   const pendingUploads = decodeAttachmentUploadOutboxFromBackup(backup);
   return savePreparedAttachmentUploads(pendingUploads, uploadOutbox, options);
 }
@@ -204,6 +208,7 @@ export async function restoreActionQueueFromBackup(
   },
   options: BackupRestoreCheckpointOptions = {},
 ): Promise<number> {
+  validateRetryQueueRestoreCoverage(backup, ownerUserId);
   const restoredQueue = extractBackupActionQueueActions(backup.localState?.actionQueue);
   if (restoredQueue.length === 0) {
     return 0;
@@ -220,18 +225,108 @@ export async function restoreActionQueueFromBackup(
   return restoredCount;
 }
 
+export type RetryQueueRestoreRemovalVerdict = 'matched' | 'unmatched' | 'unknown';
+
+export interface RetryQueueRestoreRemovalClassifier {
+  classifyRetryQueueRestoreCandidate?: (
+    item: unknown,
+    ownerUserId: string,
+  ) => RetryQueueRestoreRemovalVerdict | Promise<RetryQueueRestoreRemovalVerdict>;
+  getOwnerRetryQueueRemovalFenceSnapshot?: (ownerUserId: string) => {
+    records: readonly unknown[];
+    capacity: { malformedEntries: number };
+  };
+}
+
+export class RetryQueueRestoreRemovalFenceBlockedError extends Error {
+  constructor(readonly verdict: 'matched' | 'unknown') {
+    super(verdict === 'matched'
+      ? '待重试队列中有项目已被本地移除围栏锁定，已停止整批恢复。'
+      : '无法确认移除围栏状态，已停止整批恢复待重试队列。');
+    this.name = 'RetryQueueRestoreRemovalFenceBlockedError';
+  }
+}
+
+/**
+ * Allows only candidates proven unmatched against removal fences. A matched or unknown
+ * candidate blocks the whole restore; never silently filters individual rows.
+ */
+export async function assertRetryQueueRestoreRemovalSafe(
+  items: readonly unknown[],
+  ownerUserId: string,
+  retryQueue: RetryQueueRestoreRemovalClassifier,
+): Promise<void> {
+  if (items.length === 0) return;
+  let snapshot: ReturnType<NonNullable<RetryQueueRestoreRemovalClassifier['getOwnerRetryQueueRemovalFenceSnapshot']>> | null = null;
+  if (typeof retryQueue.getOwnerRetryQueueRemovalFenceSnapshot === 'function') {
+    try {
+      snapshot = retryQueue.getOwnerRetryQueueRemovalFenceSnapshot(ownerUserId);
+    } catch {
+      throw new RetryQueueRestoreRemovalFenceBlockedError('unknown');
+    }
+    if (snapshot.capacity.malformedEntries > 0) {
+      throw new RetryQueueRestoreRemovalFenceBlockedError('unknown');
+    }
+  }
+  const classify = retryQueue.classifyRetryQueueRestoreCandidate;
+  if (typeof classify !== 'function') {
+    if (snapshot && snapshot.records.length === 0) return;
+    throw new RetryQueueRestoreRemovalFenceBlockedError('unknown');
+  }
+  for (const item of items) {
+    let verdict: unknown;
+    try {
+      verdict = await classify.call(retryQueue, item, ownerUserId);
+    } catch {
+      throw new RetryQueueRestoreRemovalFenceBlockedError('unknown');
+    }
+    if (verdict === 'matched') {
+      throw new RetryQueueRestoreRemovalFenceBlockedError('matched');
+    }
+    if (verdict !== 'unmatched') {
+      throw new RetryQueueRestoreRemovalFenceBlockedError('unknown');
+    }
+  }
+}
+
 export async function restoreRetryQueueFromBackup(
   backup: BackupData,
   ownerUserId: string,
-  retryQueue: {
+  retryQueue: RetryQueueRestoreRemovalClassifier & {
     restoreFromBackupItems(items: unknown[], ownerUserId: string): Promise<number>;
+    restorePersistedRetryQueueRemovalFenceJournal?: (
+      entries: readonly { storageKey: string; raw: string }[],
+      expectedOwnerUserId: string,
+    ) => { restored: number; alreadyPresent: number };
   },
   options: BackupRestoreCheckpointOptions = {},
 ): Promise<number> {
+  validateRetryQueueRestoreCoverage(backup, ownerUserId);
   const pendingRetryItems = backup.localState?.retryQueue;
+  const removalFenceJournal = decodeRetryQueueRemovalFenceJournalForRestore(
+    backup.localState?.retryQueueRemovalFenceJournal,
+    ownerUserId,
+  );
+  if (removalFenceJournal !== null) {
+    const restoreJournal = retryQueue.restorePersistedRetryQueueRemovalFenceJournal;
+    if (typeof restoreJournal !== 'function') {
+      throw new Error('检测到移除围栏，当前恢复入口无法保留围栏，已停止恢复待重试队列。');
+    }
+    await options.checkpoint?.();
+    const restoredJournal = restoreJournal.call(
+      retryQueue,
+      removalFenceJournal.map(entry => ({ storageKey: entry.storageKey, raw: entry.raw })),
+      ownerUserId,
+    );
+    if (restoredJournal.restored + restoredJournal.alreadyPresent !== removalFenceJournal.length) {
+      throw new Error('移除围栏证据未能完整保留，已停止恢复待重试队列。');
+    }
+    await options.checkpoint?.();
+  }
   if (!Array.isArray(pendingRetryItems) || pendingRetryItems.length === 0) {
     return 0;
   }
+  await assertRetryQueueRestoreRemovalSafe(pendingRetryItems, ownerUserId, retryQueue);
 
   await options.checkpoint?.();
   const restoredCount = await retryQueue.restoreFromBackupItems(pendingRetryItems, ownerUserId);
@@ -246,6 +341,7 @@ export function restoreDeadLettersFromBackup(
     restoreDeadLettersFromBackupItems(items: unknown[], ownerUserId: string): number;
   },
 ): number {
+  validateRetryQueueRestoreCoverage(backup, ownerUserId);
   const deadLetters = backup.localState?.deadLetters;
   if (!Array.isArray(deadLetters) || deadLetters.length === 0) {
     return 0;
@@ -798,6 +894,8 @@ function toExportConnection(connection: BackupConnection): ExportConnection {
     description: connection.description,
     updatedAt: connection.updatedAt,
     deletedAt: connection.deletedAt,
+    ...(connection.relationKind === undefined ? {} : { relationKind: connection.relationKind }),
+    ...(connection.identityVersion === undefined ? {} : { identityVersion: connection.identityVersion }),
   };
 }
 

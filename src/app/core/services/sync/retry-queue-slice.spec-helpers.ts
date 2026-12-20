@@ -108,6 +108,19 @@ export function registerRetryQueueSliceSpecs(
     ]);
   });
 
+  it('manual processQueue supplies finite item and duration budgets without changing automatic calls', async () => {
+    const { service } = getContext();
+    const slice = vi.spyOn(service, 'processQueueSlice').mockResolvedValue({ processed: 0, remaining: 0, durationMs: 0, completed: true });
+    try {
+      await service.processQueue(undefined, true);
+      expect(slice).toHaveBeenLastCalledWith({ maxItems: 10, maxDurationMs: 15_000 });
+      await service.processQueue(2, true);
+      expect(slice).toHaveBeenLastCalledWith({ maxItems: 2, maxDurationMs: 15_000 });
+      await service.processQueue();
+      expect(slice).toHaveBeenLastCalledWith({ maxItems: undefined });
+    } finally { slice.mockRestore(); }
+  });
+
   it('manual processQueue 应等待恢复保护期结束后再重放', async () => {
     const { service, handler, setOnline, setVisibilityState, createTask } = getContext();
     vi.useFakeTimers();

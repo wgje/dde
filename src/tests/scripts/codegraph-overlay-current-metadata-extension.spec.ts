@@ -23,6 +23,7 @@ const helpers = vm.runInNewContext(ts.transpileModule(functions + '\n({emptyOver
 { contract: () => contract, GENERATED_AT: '2026-08-03T00:00:00.000Z' });
 const paths: string[] = [];
 afterEach(() => { for (const p of paths.splice(0)) fs.rmSync(p, { recursive: true, force: true }); });
+const priorCurrentDigest = '10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58';
 const cases = [
   { relation: 'migration-index', table: 'public.tasks', columns: ['id'], method: 'btree',
     unique: true, concurrently: true, predicate: 'deleted_at is null' },
@@ -161,6 +162,25 @@ describe('registered current metadata extension and frozen predecessor', () => {
       }
     }
   });
+  it('validates unresolved local variable type references as type-reference nodes', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-local-variable-type-')); paths.push(dir);
+    fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src/local.ts'),
+      'export function build() { const options: ts.CompilerOptions = {}; return options; }\n');
+    const generated = spawnSync(process.execPath, [path.join(root, 'scripts/generate-codegraph-nanoflow-overlay.mjs'),
+      '--root', dir, '--stdout', '--android-import-source', 'local', '--android-function-source', 'local'],
+    { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    expect(generated.status, generated.stderr).toBe(0);
+    const value = JSON.parse(generated.stdout);
+    const reference = value.graph.nodes.find((node: { kind: string; name: string }) =>
+      node.kind === 'variable' && node.name === 'ts.CompilerOptions');
+    expect(reference?.metadata).toEqual({ relation: 'type-reference' });
+    const validator = current.createCurrentOverlayValidator({
+      expectedProjectRoot: dir.replaceAll('\\', '/'), expectedSourcePolicyDigest: contract.sourcePolicyDigest,
+    });
+    validator.write(Buffer.from(JSON.stringify(value, null, 2) + '\n'));
+    expect(validator.finish().schemaDigest).toBe(current.CURRENT_SCHEMA_DIGEST);
+  });
   it('uses one registered current capacity for publication and strict receipt at the exact byte limit', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-capacity-roundtrip-')); paths.push(dir);
     const bootstrap = require('../../../scripts/codegraph-worktree-bootstrap.cjs');
@@ -177,10 +197,10 @@ describe('registered current metadata extension and frozen predecessor', () => {
     const legacyPath = path.join(dir, 'scripts/contracts/codegraph-overlay-generation-v1.json');
     const legacy = JSON.parse(fs.readFileSync(legacyPath, 'utf8')); legacy.limits.generationBytes = 1;
     fs.writeFileSync(legacyPath, JSON.stringify(legacy, null, 2) + '\n');
-    const currentPath = path.join(dir, 'scripts/contracts/codegraph-overlay-current-generation.json');
-    const currentGeneration = JSON.parse(fs.readFileSync(currentPath, 'utf8'));
-    currentGeneration.limits.generationBytes = measured;
-    fs.writeFileSync(currentPath, JSON.stringify(currentGeneration, null, 2) + '\n');
+    const capacityPath = path.join(dir, 'scripts/contracts/codegraph-overlay-current-capacity.json');
+    const capacity = JSON.parse(fs.readFileSync(capacityPath, 'utf8'));
+    capacity.generationBytes = measured;
+    fs.writeFileSync(capacityPath, JSON.stringify(capacity, null, 2) + '\n');
     const localPublisher = require(path.join(dir, 'scripts/lib/codegraph-overlay-generation-publisher.cjs'));
     const localReader = require(path.join(dir, 'scripts/lib/codegraph-overlay-current-receipt.cjs'));
     const digest = crypto.createHash('sha256').update('fixture').digest('hex');
@@ -197,6 +217,38 @@ describe('registered current metadata extension and frozen predecessor', () => {
     expect(read.overlay).toEqual(value);
     expect(read.manifest.totalBytes).toBe(measured);
   });
+  it('publishes and reads the historical current digest from only REQUIRED_RUNTIME_CLOSURE', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-legacy-closure-')); paths.push(dir);
+    const bootstrap = require('../../../scripts/codegraph-worktree-bootstrap.cjs');
+    const required = [
+      'scripts/contracts/codegraph-overlay-current-legacy-schema.json',
+      'scripts/contracts/codegraph-overlay-current-legacy-generation.json',
+      'scripts/lib/codegraph-nanoflow-overlay-current-legacy-graph.cjs',
+      'scripts/lib/codegraph-nanoflow-overlay-current-legacy-supabase-android.cjs',
+      'scripts/lib/codegraph-nanoflow-overlay-current-legacy-typescript.cjs',
+    ];
+    expect(bootstrap.REQUIRED_RUNTIME_CLOSURE).toEqual(expect.arrayContaining(required));
+    const closure = bootstrap.REQUIRED_RUNTIME_CLOSURE.filter((file: string) =>
+      file.startsWith('scripts/lib/') || file.startsWith('scripts/contracts/'));
+    for (const file of closure) {
+      const target = path.join(dir, file); fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(path.join(root, file), target);
+    }
+    const localPublisher = require(path.join(dir, 'scripts/lib/codegraph-overlay-generation-publisher.cjs'));
+    const localReader = require(path.join(dir, 'scripts/lib/codegraph-overlay-current-receipt.cjs'));
+    const digest = crypto.createHash('sha256').update('fixture').digest('hex');
+    const lease = { barrier: { state: 'HELD', owner: 'test', fence: 1, heldEpoch: 0 },
+      resource: { state: 'ACTIVE', kind: 'build', resourceId: 'codegraph-overlay-generation', owner: 'test', fence: 1, heldEpoch: 0 } };
+    const result = localPublisher.createOverlayGenerationPublisher({ readLeaseEvidence: () => lease,
+      transactionId: () => 'tx-' + 'c'.repeat(32) }).publish({ projectRoot: dir, overlay: overlay(cases[0], dir),
+      publishedAt: '2026-08-03T00:00:00.000Z', configDigest: digest, setupDigest: digest,
+      sourceManifestDigest: digest, toolchainDigest: digest, overlaySchemaDigest: priorCurrentDigest });
+    expect(result.current.overlaySchemaDigest).toBe(priorCurrentDigest);
+    const read = localReader.readOverlayCurrentReceipt(dir);
+    expect(read, JSON.stringify(read)).toMatchObject({ ok: true });
+    expect(read.current.overlaySchemaDigest).toBe(priorCurrentDigest);
+    expect(read.overlay.graph.nodes[0].metadata).toEqual(cases[0]);
+  });
   it('keeps prior metadata-v1 generations registered at their immutable digest', () => {
     const prior = current.selectOverlaySchemaProfile('3d75354f72feb599c53bb3a0b01ba3684d0556028e811f5f4746b60ded15aeb6');
     expect(prior.schema.OVERLAY_V1_SCHEMA_DIGEST).toBe('3d75354f72feb599c53bb3a0b01ba3684d0556028e811f5f4746b60ded15aeb6');
@@ -206,7 +258,11 @@ describe('registered current metadata extension and frozen predecessor', () => {
     expect(() => current.selectOverlaySchemaProfile('f'.repeat(64))).toThrow('unregistered');
     expect(predecessor.OVERLAY_V1_SCHEMA_DIGEST).toBe('0cf35177cabc7261e0d8aa7040d083acc4c5c5c03a3c966a19982d35192a9e22');
   });
-  it.each(cases)('publishes and strictly reads back $relation using the same registered current digest', metadata => {
+  const roundTrips = [
+    ...cases.map(metadata => ({ metadata, schemaDigest: current.CURRENT_SCHEMA_DIGEST })),
+    { metadata: cases[0], schemaDigest: priorCurrentDigest },
+  ];
+  it.each(roundTrips)('publishes and strictly reads back $metadata.relation for schema $schemaDigest', ({ metadata, schemaDigest }) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'current-metadata-extension-')); paths.push(dir);
     const digest = crypto.createHash('sha256').update('fixture').digest('hex');
     const lease = { barrier: { state: 'HELD', owner: 'test', fence: 1, heldEpoch: 0 },
@@ -214,8 +270,8 @@ describe('registered current metadata extension and frozen predecessor', () => {
     const result = publisher.createOverlayGenerationPublisher({ readLeaseEvidence: () => lease,
       transactionId: () => 'tx-' + 'a'.repeat(32) }).publish({ projectRoot: dir, overlay: overlay(metadata, dir),
       publishedAt: '2026-08-03T00:00:00.000Z', configDigest: digest, setupDigest: digest,
-      sourceManifestDigest: digest, toolchainDigest: digest, overlaySchemaDigest: current.CURRENT_SCHEMA_DIGEST });
-    expect(result.current.overlaySchemaDigest).toBe(current.CURRENT_SCHEMA_DIGEST);
+      sourceManifestDigest: digest, toolchainDigest: digest, overlaySchemaDigest: schemaDigest });
+    expect(result.current.overlaySchemaDigest).toBe(schemaDigest);
     const read = reader.readOverlayCurrentReceipt(dir);
     expect(read, JSON.stringify(read)).toMatchObject({ ok: true });
     expect(read.overlay.graph.nodes[0].metadata).toEqual(metadata);

@@ -73,7 +73,7 @@ function createFreshDeviceFixture(): FreshDeviceFixture {
   const relation: Connection = {
     id: connectionId, source: parentId, target: childId,
     title: 'keep relation', description: 'keep description',
-    deletedAt, updatedAt: deletedAt,
+    deletedAt, updatedAt: deletedAt, identityVersion: 1,
   };
   const project = createProject([anchor, parent, child]);
   project.id = projectId;
@@ -88,7 +88,15 @@ function createFreshDeviceFixture(): FreshDeviceFixture {
     project_id: projectId,
     member_count: 2,
     connection_count: 1,
-    connection_manifest: [{ connection_id: connectionId, pre_deleted_at: deletedAt }],
+    connection_manifest: [{
+      connection_id: connectionId,
+      pre_project_id: projectId, pre_source_id: parentId, pre_target_id: childId,
+      pre_title: 'keep relation', pre_description: 'keep description',
+      pre_updated_at: '2026-12-07T09:00:00.000Z', pre_deleted_at: null, pre_identity_version: 1,
+      post_project_id: projectId, post_source_id: parentId, post_target_id: childId,
+      post_title: 'keep relation', post_description: 'keep description',
+      post_updated_at: deletedAt, post_deleted_at: deletedAt, post_identity_version: 1,
+    }],
     request_digest: requestDigest,
     manifest_digest: manifestDigest,
     restore_operation_id: null,

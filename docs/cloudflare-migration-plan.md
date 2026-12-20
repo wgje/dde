@@ -2164,8 +2164,8 @@ NG_APP_SYNC_LEASE_ENABLED                default true
 ```text
 NG_APP_SENTRY_ENVIRONMENT                default production/development
 NG_APP_CANONICAL_ORIGIN                  default empty
-NG_APP_ORIGIN_GATE_MODE                  default off
-NG_APP_READ_ONLY_PREVIEW                 default false
+NG_APP_ORIGIN_GATE_MODE                  default off; preview/preview-* default read-only
+NG_APP_READ_ONLY_PREVIEW                 default false; preview/preview-* default true
 NG_APP_DEPLOYMENT_TARGET                 default local
 NG_APP_SUPABASE_PROJECT_ALIAS            default local/configured project ref
 NG_APP_SENTRY_RELEASE                    default empty / CI git SHA
@@ -2174,6 +2174,8 @@ NG_APP_DEPLOYMENT_EPOCH                  default 0
 ```
 
 含义：GitHub Actions 环境如果不显式注入这些变量，会落到代码中的默认值——和 Vercel 当前的默认值是否一致**取决于 Vercel Dashboard 是否覆盖过任何 flag**。
+
+`preview` / `preview-*` 的非法 `NG_APP_ORIGIN_GATE_MODE` 或 `NG_APP_READ_ONLY_PREVIEW` 会直接失败；effective preview 必须满足 `NG_APP_READ_ONLY_PREVIEW=true` 或 `NG_APP_ORIGIN_GATE_MODE=read-only`/`export-only`。显式 `NG_APP_ORIGIN_GATE_MODE=off` 仅允许与显式 `NG_APP_READ_ONLY_PREVIEW=true` 同用（现有 `preview-dryrun` 受控配置）；local/production 的既有默认与回退语义保持不变。
 
 阶段 0 必做：
 

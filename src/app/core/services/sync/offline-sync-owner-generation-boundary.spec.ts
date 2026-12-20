@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
+import { IndexedDbOfflineCommandStore } from '../../../../services/sync/offline-command-store';
+import { pullAndApplyOfflineSyncProjections } from '../../../../services/sync/offline-sync-projection-rpc-adapter';
 import { OfflineSyncOwnerCaptureCoordinator } from './offline-sync-owner-capture-coordinator';
 
 function deferred<T>() {
@@ -57,6 +59,41 @@ describe('owner capture generation boundaries', () => {
       expect(coordinator.requiresConnectivityRetry(currentOwner)).toBe(false);
     },
   );
+
+  it.each(['owner-b', 'owner-a'])('discards an unbound legacy response after committing %s', async nextOwner => {
+    const entered = deferred<void>();
+    const response = deferred<unknown>();
+    const storeOptions = { indexedDb: new IDBFactory(), dbName: 'retired-projection-pull' };
+    let first = true;
+    coordinator = new OfflineSyncOwnerCaptureCoordinator({
+      identityStorage: identityStorage(), storeOptions, featureEnabled: true,
+      requiredCapabilities: ['command-envelope-v1', 'field-lww-v1'],
+      protocolProbe: async () => protocol,
+      pullProjections: (ownerUserId, store, isCurrentOwner) => pullAndApplyOfflineSyncProjections({
+        ownerUserId, store, isCurrentOwner,
+        transport: { fetchProjections: async () => {
+          if (!first) return [];
+          first = false;
+          entered.resolve();
+          return response.promise;
+        } },
+      }).then(() => undefined),
+    });
+
+    const retired = coordinator.onOwnerCommitted('owner-a');
+    await entered.promise;
+    if (nextOwner === 'owner-a') coordinator.onOwnerInvalidated();
+    await coordinator.onOwnerCommitted(nextOwner);
+    response.resolve([{
+      entity_type: 'task', entity_id: 'retired-task', fields: { content: 'late' },
+      field_versions: {}, updated_at: '2026-12-10T00:00:00.000Z',
+    }]);
+    await retired;
+
+    const observer = new IndexedDbOfflineCommandStore(storeOptions);
+    expect(await observer.listProjections('owner-a')).toEqual([]);
+    expect(await observer.listProjections(nextOwner)).toEqual([]);
+  });
 
   it.each(['success', 'failure'])(
     'does not let a retired final projection pull overwrite current retry state: %s',

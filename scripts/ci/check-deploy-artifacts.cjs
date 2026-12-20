@@ -38,6 +38,7 @@ const {
   readBrowserFiles, canonicalDigest,
 } = require('../lib/artifact-stats-evidence.cjs');
 const { readCandidateCensus, sharedIdentityBytes } = require('../generate-artifact-manifest.cjs');
+const { validateRecoveryEvidenceArtifacts } = require('../lib/recovery-evidence-artifacts.cjs');
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const DIST = path.resolve(process.env.ARTIFACT_DIST_DIR || path.join(REPO_ROOT, 'dist', 'browser'));
@@ -262,6 +263,17 @@ if (!diskFiles.has('/_headers')) {
     fail('_headers wildcard rule must contain `! Link`; this suppresses automatic Link/modulepreload headers');
   } else {
     ok('_headers wildcard rule removes Link header');
+  }
+
+  const recoveryValidation = validateRecoveryEvidenceArtifacts({
+    headersText,
+    recoveryHtml: artifactText('/recovery-evidence.html'),
+    files: new Map([...diskFiles].map(([requestPath, snapshot]) => [requestPath, snapshot.content])),
+  });
+  if (!recoveryValidation.ok) {
+    for (const error of recoveryValidation.errors) fail(`recovery-evidence-artifact:${error}`);
+  } else {
+    ok('recovery assets are fingerprinted, HTML-referenced, hash-verified, and uniquely headed');
   }
 }
 

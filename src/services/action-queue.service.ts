@@ -22,8 +22,9 @@ import { AUTH_CONFIG } from '../config/auth.config';
 import {
   ActionQueueEnqueueMutationService,
   type ActionQueueDurableEnqueueRuntime,
+  type ActionQueueEnqueueOptions,
 } from './action-queue-enqueue-mutation.service';
-import { ActionQueueSyncWriterLeaseService } from './action-queue-sync-writer-lease.service';
+import { ActionQueueSyncWriterLeaseService, type ActionQueueSyncWriterLeaseHandle } from './action-queue-sync-writer-lease.service';
 import { QueueBackupService } from './queue-backup.service';
 import { ActionQueueViewStateService, type QueueStalePolicy } from './action-queue-view-state.service';
 import {
@@ -82,6 +83,15 @@ export type { OperationPriority, ActionPayload, ProjectPayload, ProjectDeletePay
 
 export type ActionQueueProjectPendingWriteState = 'pending' | 'clear' | 'unknown';
 
+export interface ActionQueueRecoveryWriterScope {
+  readonly ownerUserId: string;
+  isCurrent(): boolean;
+}
+
+export type ActionQueueRecoveryWriterRunResult<T> =
+  | { status: 'completed'; value: T }
+  | { status: 'lease-unavailable' | 'owner-stale' };
+
 /**
  * 离线操作队列服务
  * 负责存储失败的变更操作，网络恢复后自动重试
@@ -107,6 +117,11 @@ export class ActionQueueService {
 
   /** 项目冲突交接恢复入口由处理器注册；队列服务不复制恢复状态机。 */
   private projectConflictHandoffRecoveryRequester: (() => void | Promise<void>) | null = null;
+  private activeRecoveryWriterLease: {
+    ownerUserId: string;
+    handle: ActionQueueSyncWriterLeaseHandle;
+  } | null = null;
+  private recoveryWriterLeaseAcquisitionInFlight = false;
 
   private readonly enqueueMutations = inject(ActionQueueEnqueueMutationService);
   private readonly syncWriterLeaseGate = inject(ActionQueueSyncWriterLeaseService);
@@ -238,9 +253,19 @@ export class ActionQueueService {
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
     persistQueueMutationForOwner: (ownerUserId, mutateQueue) =>
       this.storage.persistQueueMutationForOwner(ownerUserId, mutateQueue),
-    persistQueueMutationWithRetrySupersession: (ownerUserId, mutateQueue, getIds, persist) =>
+    persistQueueMutationWithRetrySupersession: (
+      ownerUserId,
+      mutateQueue,
+      getIds,
+      persist,
+      writerLeaseCapability,
+    ) =>
       this.retrySupersession.persistMutation({
-        ownerUserId, mutateQueue, getCandidateActionIds: getIds, persistWithoutSupersession: persist,
+        ownerUserId,
+        mutateQueue,
+        getCandidateActionIds: getIds,
+        persistWithoutSupersession: persist,
+        ...(writerLeaseCapability ? { writerLeaseCapability } : {}),
       }),
     buildCurrentOwnerEnqueueMutation: (queue, action, queuedAction) =>
       this.enqueueMutations.buildCurrentOwnerEnqueueMutation(queue, action, queuedAction),
@@ -264,8 +289,11 @@ export class ActionQueueService {
     isSessionContextCurrent: (generation, ownerUserId) =>
       this.resolveUserSession()?.isSessionContextCurrent(generation, ownerUserId) === true,
     isOwnerStorageLoaded: ownerUserId => this.isOwnerStorageLoaded(ownerUserId),
-    acquireWriterLease: ownerUserId => this.syncWriterLeaseGate.acquire(ownerUserId),
-    borrowActiveWriterLease: ownerUserId => this.processingController.borrowActiveWriterLease(ownerUserId),
+    acquireWriterLease: (ownerUserId, writerLeaseCapability) =>
+      writerLeaseCapability
+        ? this.syncWriterLeaseGate.acquire(ownerUserId, writerLeaseCapability)
+        : this.syncWriterLeaseGate.acquire(ownerUserId),
+    borrowActiveWriterLease: ownerUserId => this.borrowWriterLeaseForNestedMutation(ownerUserId),
     restoreQueueSnapshot: ownerUserId => this.queueBackup.restoreQueueSnapshot?.(ownerUserId)
       ?? this.queueBackup.restoreQueue(ownerUserId).then(actions => ({
         recordFound: actions !== null,
@@ -302,15 +330,31 @@ export class ActionQueueService {
   });
   private readonly durableEnqueueRuntime: ActionQueueDurableEnqueueRuntime = {
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
-    enqueueCurrent: (action, autoProcess) => this.durableEnqueue.enqueueDurably(action, autoProcess),
+    enqueueCurrent: (action, removeRetrySourceOnSuccess, deferProcessing, writerLeaseCapability) =>
+      this.durableEnqueue.enqueueDurably(
+        action,
+        removeRetrySourceOnSuccess,
+        deferProcessing,
+        writerLeaseCapability,
+      ),
     enqueueManyCurrent: actions => this.enqueueManyDurably(actions),
     enqueueForOwner: (ownerUserId, action) => this.enqueueDurablyForOwner(ownerUserId, action),
     warnIfQueueFrozen: action => this.warnIfQueueFrozen(action),
     persistQueueMutationForOwner: (ownerUserId, updater) =>
       this.storage.persistQueueMutationForOwner(ownerUserId, updater),
-    persistQueueMutationWithRetrySupersession: (ownerUserId, mutateQueue, getIds, persist) =>
+    persistQueueMutationWithRetrySupersession: (
+      ownerUserId,
+      mutateQueue,
+      getIds,
+      persist,
+      writerLeaseCapability,
+    ) =>
       this.retrySupersession.persistMutation({
-        ownerUserId, mutateQueue, getCandidateActionIds: getIds, persistWithoutSupersession: persist,
+        ownerUserId,
+        mutateQueue,
+        getCandidateActionIds: getIds,
+        persistWithoutSupersession: persist,
+        ...(writerLeaseCapability ? { writerLeaseCapability } : {}),
       }),
     applyPersistedCurrentOwnerQueue: queue => this.applyPersistedCurrentOwnerQueue(queue),
     completeDurableEnqueueSideEffects: (action, queuedAction, resolvedActionId, removeRetrySourceOnSuccess) =>
@@ -358,6 +402,82 @@ export class ActionQueueService {
   private runOwnerMutationSync<T>(owner: string, operation: () => T): T { this.requireOwnerStorageLoaded(owner); return localBackupUiRestoreWriterQuiescence.runSync(owner, 'action-queue', () => { this.requireOwnerStorageLoaded(owner); return operation(); }); }
   private async runOwnerMutationAsync<T>(owner: string, operation: () => T | Promise<T>): Promise<T> { this.requireOwnerStorageLoaded(owner); return localBackupUiRestoreWriterQuiescence.runAsync(owner, 'action-queue', async () => { this.requireOwnerStorageLoaded(owner); return operation(); }); }
   private runOwnerMutationContinuationSync<T>(owner: string, operation: () => T): T { this.requireOwnerStorageLoaded(owner); return localBackupUiRestoreWriterQuiescence.runContinuationSync(owner, 'action-queue', () => { this.requireOwnerStorageLoaded(owner); return operation(); }); }
+
+  /**
+   * Hold the cross-tab writer lease for one owner-fenced recovery transaction.
+   * The same lease is borrowed by nested durable enqueue persistence so the
+   * recovery can enqueue, read back and archive without releasing exclusivity.
+   */
+  async runWithRecoveryWriterLease<T>(
+    ownerUserId: string,
+    operation: (scope: ActionQueueRecoveryWriterScope) => Promise<T>,
+  ): Promise<ActionQueueRecoveryWriterRunResult<T>> {
+    if (this.activeRecoveryWriterLease !== null || this.recoveryWriterLeaseAcquisitionInFlight) {
+      return { status: 'lease-unavailable' };
+    }
+    const authFence = this.authService.captureAuthIdentityFence();
+    const queueGeneration = this.getCurrentQueueViewGeneration();
+    const session = this.resolveUserSession();
+    const sessionGeneration = session?.getCurrentSessionGeneration() ?? -1;
+    const storageFence = this.ownerStorageLoad.captureLoadedFence(ownerUserId);
+    const ownerContextCurrent = (): boolean => !!ownerUserId
+      && ownerUserId === this.getCurrentOwnerUserId()
+      && this.authService.captureAuthIdentityFence() === authFence
+      && this.isQueueViewCurrent(queueGeneration, ownerUserId)
+      && this.isOwnerStorageLoaded(ownerUserId)
+      && storageFence?.() === true
+      && (session === null || session.isSessionContextCurrent(sessionGeneration, ownerUserId));
+    if (!ownerContextCurrent()) return { status: 'owner-stale' };
+
+    this.recoveryWriterLeaseAcquisitionInFlight = true;
+    let handle: ActionQueueSyncWriterLeaseHandle | null;
+    try {
+      handle = await this.syncWriterLeaseGate.acquire(ownerUserId);
+    } finally {
+      this.recoveryWriterLeaseAcquisitionInFlight = false;
+    }
+    if (!handle) return { status: 'lease-unavailable' };
+    // Conflict recovery never treats memory-only as a cross-tab guarantee, even if the
+    // feature flag was disabled for non-recovery debugging.
+    const leaseCurrent = (): boolean => handle!.signal !== undefined
+      && !handle!.signal.aborted
+      && handle!.mode !== 'memory-only';
+    if (!leaseCurrent()) {
+      await handle.release().catch(error => this.warnSafely('恢复租约释放失败', { error }));
+      return { status: 'lease-unavailable' };
+    }
+    if (!ownerContextCurrent()) {
+      await handle.release().catch(error => this.warnSafely('恢复租约释放失败', { error }));
+      return { status: 'owner-stale' };
+    }
+
+    const scope: ActionQueueRecoveryWriterScope = {
+      ownerUserId,
+      isCurrent: () => leaseCurrent() && ownerContextCurrent(),
+    };
+    this.activeRecoveryWriterLease = { ownerUserId, handle };
+    try {
+      const value = await operation(scope);
+      if (!scope.isCurrent()) return { status: 'owner-stale' };
+      return { status: 'completed', value };
+    } finally {
+      if (this.activeRecoveryWriterLease?.handle === handle) {
+        this.activeRecoveryWriterLease = null;
+      }
+      await handle.release().catch(error => this.warnSafely('恢复租约释放失败', { error }));
+    }
+  }
+
+  private borrowWriterLeaseForNestedMutation(
+    ownerUserId: string,
+  ): ActionQueueSyncWriterLeaseHandle | 'unavailable' | null {
+    const active = this.activeRecoveryWriterLease;
+    if (!active) return this.processingController.borrowActiveWriterLease(ownerUserId);
+    if (active.ownerUserId !== ownerUserId) return 'unavailable';
+    const handle = active.handle;
+    if (!handle.signal || handle.signal.aborted || handle.mode === 'memory-only') return 'unavailable';
+    return handle;
+  }
 
   // ========== 公共方法 ==========
   
@@ -532,8 +652,12 @@ export class ActionQueueService {
     this.runtimeSideEffects.syncSentryContext();
   }
 
-  async enqueueDurablyForOwner(ownerUserId: string, action: EnqueueParams): Promise<string> { return this.runOwnerMutationAsync(ownerUserId, () =>
-    this.enqueueMutations.enqueueDurablyForOwner(ownerUserId, action, this.durableEnqueueRuntime)); }
+  async enqueueDurablyForOwner(
+    ownerUserId: string,
+    action: EnqueueParams,
+    options: ActionQueueEnqueueOptions = {},
+  ): Promise<string> { return this.runOwnerMutationAsync(ownerUserId, () =>
+    this.enqueueMutations.enqueueDurablyForOwner(ownerUserId, action, this.durableEnqueueRuntime, options)); }
 
   enqueueHeldDurablyForOwner(
     ownerUserId: string,
@@ -784,8 +908,11 @@ export class ActionQueueService {
    * 【依赖顺序控制】
    * Create 操作必须在对应实体的 Update/Delete 操作之前成功
    */
-  async processQueue(): Promise<ActionQueueProcessResult> {
-    return this.runOwnerMutationAsync(this.getCurrentOwnerUserId(), () => this.processingController.processQueue());
+  async processQueue(options: { trigger?: 'automatic' | 'manual' } = {}): Promise<ActionQueueProcessResult> {
+    return this.runOwnerMutationAsync(
+      this.getCurrentOwnerUserId(),
+      () => this.processingController.processQueue(options),
+    );
   }
 
   /** 清空队列 */
@@ -802,6 +929,7 @@ export class ActionQueueService {
     this.invalidateQueueView(reason, 'discard', ownerUserId);
     this.releaseAllQueueProcessLifecycles(reason);
     this.clearPendingQueueView();
+    this.storage.clearRetryTimer();
     this.storage.saveQueueToStorage();
     this.runtimeSideEffects.syncSentryContext();
   }

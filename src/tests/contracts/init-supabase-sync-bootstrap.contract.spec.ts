@@ -6,9 +6,9 @@ const initScriptPath = 'scripts/init-supabase.sql';
 const dropEntityUuidDefaultsMigrationPath =
   'supabase/migrations/20260609020000_drop_entity_uuid_defaults.sql';
 const payloadDigestIndexRetirementMigrationPath =
-  'supabase/migrations/20260728000700_sync_operation_log_payload_digest_unused_index_retirement.sql';
+  'supabase/migrations/archive/20261213-retired-index-provenance/20260728000700_sync_operation_log_payload_digest_unused_index_retirement.sql';
 const entityCreatedIndexRetirementMigrationPath =
-  'supabase/migrations/20260728000800_sync_operation_log_entity_created_unused_index_retirement.sql';
+  'supabase/migrations/archive/20261213-retired-index-provenance/20260728000800_sync_operation_log_entity_created_unused_index_retirement.sql';
 const taskChangeAuditArchiveIndexRetirements = [
   { version: '20260728000900', label: 'project', column: 'project_id' },
   { version: '20260728001000', label: 'task', column: 'task_id' },
@@ -554,7 +554,7 @@ describe('init-supabase sync bootstrap final-state contract', () => {
   it.each(taskChangeAuditArchiveIndexRetirements)(
     'retires only the exact task audit archive $label index after fail-closed identity verification',
     (retirement) => {
-      const migrationPath = `supabase/migrations/${retirement.version}_task_change_audit_archive_${retirement.label}_unused_index_retirement.sql`;
+      const migrationPath = `supabase/migrations/archive/20261213-retired-index-provenance/${retirement.version}_task_change_audit_archive_${retirement.label}_unused_index_retirement.sql`;
       const migrationAbsolutePath = path.join(process.cwd(), migrationPath);
       expect(
         fs.existsSync(migrationAbsolutePath),

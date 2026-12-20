@@ -8,6 +8,20 @@ import android.widget.RemoteViewsService
 import app.nanoflow.host.R
 import kotlinx.coroutines.runBlocking
 
+internal fun nanoflowWidgetStableItemId(
+  identity: String?,
+  discriminator: String,
+  fallbackKey: String,
+): Long {
+  val key = if (!identity.isNullOrBlank()) "$identity:$discriminator" else fallbackKey
+  var hash = -0x340d631b7bdddcdbL
+  for (byte in key.encodeToByteArray()) {
+    hash = hash xor (byte.toLong() and 0xFF)
+    hash *= 0x100000001b3L
+  }
+  return hash
+}
+
 /**
  * 集合视图 Factory：把当前 widget 的中心内容区 / Refresh 翻译成一组 item。
  *
@@ -20,7 +34,7 @@ class NanoflowWidgetActionFactory(
   private val listKind: String = LIST_KIND_TABS,
 ) : RemoteViewsService.RemoteViewsFactory {
 
-  private data class ActionItem(
+  internal data class ActionItem(
     val label: String,
     val selected: Boolean,
     val kind: Kind,
@@ -49,15 +63,15 @@ class NanoflowWidgetActionFactory(
     /** 大门空状态（E 图）：Factory 渲染 GATE_CARD 时切换图标为 🚪 并隐藏 meta 行。 */
     val isGateEmptyState: Boolean = false,
   ) {
-    enum class Kind { TAB, OVERFLOW, REFRESH, GATE_PREV, GATE_NEXT, GATE_LABEL, PRIMARY, GATE_ACTION, GATE_CARD, FOCUS_ACTION }
+    enum class Kind { TAB, OVERFLOW, REFRESH, GATE_PREV, GATE_NEXT, GATE_LABEL, PRIMARY, GATE_ACTION, GATE_CARD, FOCUS_ACTION, EVIDENCE_SHARE }
     enum class ChipTone { ACCENT, SURFACE, ACCENT_GATE, SURFACE_GATE, TAB_SURFACE, TAB_SURFACE_GATE }
   }
 
   private var items: List<ActionItem> = emptyList()
 
   override fun onCreate() {
-    // 初次加载：预热数据集。
-    refreshItems()
+    // RemoteViewsService.onBind 在主线程调用 onCreate，不能在这里读取数据集：
+    // runBlocking + DataStore 会阻塞主线程触发 ANR；首次数据由 onDataSetChanged 提供。
   }
 
   override fun onDataSetChanged() {
@@ -235,10 +249,18 @@ class NanoflowWidgetActionFactory(
     views.setTextViewText(R.id.nano_widget_action_chip, item.label)
     applyChipStyle(views, item.styleTone)
     if (item.clickable) {
-      views.setOnClickFillInIntent(
-        R.id.nano_widget_action_chip,
-        buildFillInIntent(item),
-      )
+      if (item.kind == ActionItem.Kind.EVIDENCE_SHARE) {
+        // 低频诊断动作直接启动非导出的分享页面，避免广播中转。
+        views.setOnClickPendingIntent(
+          R.id.nano_widget_action_chip,
+          NanoflowWidgetEvidenceShareActivity.pendingIntent(context, appWidgetId),
+        )
+      } else {
+        views.setOnClickFillInIntent(
+          R.id.nano_widget_action_chip,
+          buildFillInIntent(item),
+        )
+      }
     }
     return views
   }
@@ -249,7 +271,17 @@ class NanoflowWidgetActionFactory(
     LIST_KIND_CONTENT -> 2
     else -> 1
   }
-  override fun getItemId(position: Int): Long = position.toLong()
+  override fun getItemId(position: Int): Long {
+    val item = items.getOrNull(position) ?: return position.toLong()
+    val identity = item.taskId?.takeIf { it.isNotBlank() }
+      ?: item.gateEntryId?.takeIf { it.isNotBlank() }
+    val discriminator = when {
+      !item.focusAction.isNullOrBlank() -> "${item.focusAction}:${item.waitMinutes ?: 0}"
+      !item.gateAction.isNullOrBlank() -> item.gateAction
+      else -> item.kind.name
+    }
+    return nanoflowWidgetStableItemId(identity, discriminator, "${item.kind}:$position")
+  }
   override fun hasStableIds(): Boolean = true
 
   private fun emptyItemView(): RemoteViews =
@@ -269,11 +301,21 @@ class NanoflowWidgetActionFactory(
   private fun refreshItems() {
     items = runBlocking {
       val model = NanoflowWidgetRepository(context).buildRenderModel(appWidgetId)
-      computeItems(model)
+      val replayDiagnostics = if (listKind == LIST_KIND_REFRESH && !model.isGateMode) {
+        runCatching {
+          NanoflowWidgetReplayEvidenceVisibilityIndex.read(
+            context,
+            NanoflowWidgetStore(context).readBinding(),
+          )
+        }.getOrDefault(false)
+      } else {
+        false
+      }
+      computeItems(model, replayDiagnostics)
     }
   }
 
-  private fun computeItems(model: WidgetRenderModel): List<ActionItem> {
+  private fun computeItems(model: WidgetRenderModel, replayDiagnostics: Boolean): List<ActionItem> {
     val isGateTone = model.tone == WidgetVisualTone.GATE
 
     if (listKind == LIST_KIND_CONTENT) {
@@ -317,6 +359,7 @@ class NanoflowWidgetActionFactory(
         )
       }
       return contentCards.mapIndexed { index, card ->
+        val task = model.tasks.getOrNull(index)
         ActionItem(
           label = card.title,
           selected = false,
@@ -326,7 +369,8 @@ class NanoflowWidgetActionFactory(
           metaStart = card.metaStart,
           metaEnd = card.metaEnd,
           interactionHint = card.interactionHint,
-          taskIndex = if (model.tasks.isNotEmpty() && index <= model.tasks.lastIndex) index else -1,
+          taskIndex = if (task != null) index else -1,
+          taskId = task?.taskId?.takeIf { it.isNotBlank() },
           clickable = true,
           primaryAction = model.primaryAction,
         )
@@ -334,8 +378,7 @@ class NanoflowWidgetActionFactory(
     }
 
     if (listKind == LIST_KIND_REFRESH) {
-      // 独立 refresh 列表：只包含一个 refresh chip。
-      return listOf(
+      val refreshItems = mutableListOf(
         ActionItem(
           label = context.getString(R.string.nanoflow_widget_refresh),
           selected = false,
@@ -343,6 +386,16 @@ class NanoflowWidgetActionFactory(
           styleTone = if (isGateTone) ActionItem.ChipTone.SURFACE_GATE else ActionItem.ChipTone.SURFACE,
         )
       )
+      if (replayDiagnostics) {
+        refreshItems += ActionItem(
+          label = context.getString(R.string.nanoflow_widget_evidence_share_action),
+          selected = false,
+          kind = ActionItem.Kind.EVIDENCE_SHARE,
+          clickable = true,
+          styleTone = if (isGateTone) ActionItem.ChipTone.SURFACE_GATE else ActionItem.ChipTone.SURFACE,
+        )
+      }
+      return refreshItems
     }
 
     if (listKind == LIST_KIND_GATE_ACTIONS) {
@@ -476,7 +529,7 @@ class NanoflowWidgetActionFactory(
     return result
   }
 
-  private fun buildFillInIntent(item: ActionItem): Intent {
+  internal fun buildFillInIntent(item: ActionItem): Intent {
     val fill = Intent()
     fill.putExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, appWidgetId)
     val itemType = when (item.kind) {
@@ -490,6 +543,8 @@ class NanoflowWidgetActionFactory(
       ActionItem.Kind.GATE_LABEL -> ITEM_TYPE_NONE
       ActionItem.Kind.GATE_ACTION -> ITEM_TYPE_GATE_ACTION
       ActionItem.Kind.FOCUS_ACTION -> ITEM_TYPE_FOCUS_ACTION
+      // EVIDENCE_SHARE never travels through fill-in intents; it has its own activity PendingIntent.
+      ActionItem.Kind.EVIDENCE_SHARE -> ITEM_TYPE_NONE
     }
     fill.putExtra(NanoflowWidgetReceiver.EXTRA_ITEM_TYPE, itemType)
     if (item.taskIndex >= 0) fill.putExtra(NanoflowWidgetReceiver.EXTRA_TASK_INDEX, item.taskIndex)

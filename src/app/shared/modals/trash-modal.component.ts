@@ -2,8 +2,8 @@ import { Component, Injector, inject, signal, Output, EventEmitter, Input, compu
 import { CommonModule } from '@angular/common';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { TaskOperationAdapterService } from '../../../services/task-operation-adapter.service';
-import type { ProjectUiOwner } from '../../../services/task-operation-trash-adapter.controller';
-import { hasCompleteTrashDeletedTaskMeta } from '../../../services/task-trash-helpers';
+import type { ProjectUiOwner, TaskRestoreOutcome } from '../../../services/task-operation-trash-adapter.controller';
+import type { TrashRestorePreview, TrashRestoreRefusal } from '../../../services/task-trash.service';
 import { ToastService } from '../../../services/toast.service';
 import { Task } from '../../../models';
 import { FLOATING_TREE_CONFIG, TRASH_CONFIG } from '../../../config';
@@ -132,6 +132,43 @@ interface TrashChildCountIndex {
                           </button>
                         </div>
                       </div>
+                      @if (restorePlanFor(task.id); as plan) {
+                        @if (plan.kind === 'structure') {
+                        <div class="mt-3 border-t border-stone-200 pt-3 dark:border-stone-700" data-testid="trash-structure-plan">
+                          <p class="text-sm font-medium text-stone-800 dark:text-stone-100">恢复原结构</p>
+                          <p class="mt-1 text-xs text-stone-600 dark:text-stone-300">
+                            {{ plan.taskTitles.length }} 个任务 · {{ plan.connectionCount }} 条关联
+                          </p>
+                          <ul class="mt-1 max-h-24 overflow-y-auto text-xs text-stone-600 dark:text-stone-300">
+                            @for (title of plan.taskTitles; track $index) {
+                              <li class="truncate">{{ title }}</li>
+                            }
+                          </ul>
+                          <div class="mt-2 flex flex-wrap gap-2">
+                            <button type="button" class="min-h-11 rounded px-3 text-sm text-emerald-700 dark:text-emerald-300"
+                              (click)="confirmStructureRestore(task, plan.operationId)">确认恢复</button>
+                            @if (plan.canRestoreTaskOnly) {
+                              <button type="button" class="min-h-11 rounded px-3 text-sm text-stone-700 dark:text-stone-200"
+                                (click)="confirmStandaloneRestore(task)">仅恢复任务</button>
+                            }
+                            <button type="button" class="min-h-11 rounded px-3 text-sm text-stone-600 dark:text-stone-300"
+                              (click)="restorePlan.set(null)">取消</button>
+                          </div>
+                        </div>
+                        } @else {
+                          <div class="mt-3 border-t border-stone-200 pt-3 dark:border-stone-700" data-testid="trash-standalone-plan">
+                            <p class="text-xs text-stone-600 dark:text-stone-300">
+                              {{ plan.operationId ? '原结构已变更。任务将回到待分配，子任务保留当前位置。' : '原结构信息缺失，任务可恢复到待分配。' }}
+                            </p>
+                            <div class="mt-2 flex flex-wrap gap-2">
+                              <button type="button" class="min-h-11 rounded px-3 text-sm text-emerald-700 dark:text-emerald-300"
+                                (click)="confirmStandaloneRestore(task)">仅恢复任务</button>
+                              <button type="button" class="min-h-11 rounded px-3 text-sm text-stone-600 dark:text-stone-300"
+                                (click)="restorePlan.set(null)">取消</button>
+                            </div>
+                          </div>
+                        }
+                      }
                     </li>
                   }
                 </ul>
@@ -197,7 +234,7 @@ interface TrashChildCountIndex {
           <div class="px-5 py-3 border-t border-stone-100 dark:border-stone-700 flex justify-between items-center flex-shrink-0 bg-stone-50/50 dark:bg-stone-800/50">
             @if (activeTab() === 'deleted') {
               <p class="text-[10px] text-stone-400 dark:text-stone-500">
-                任务…128 tokens truncated…删除
+                清空回收站
               </p>
             }
           </div>
@@ -548,31 +585,116 @@ export class TrashModalComponent {
   /**
    * 恢复任务
    */
+  readonly restorePlan = signal<{
+    taskId: string;
+    owner: ProjectUiOwner;
+    canPublishUi: () => boolean;
+    preview: Extract<TrashRestorePreview, { kind: 'structure' | 'standalone' }>;
+  } | null>(null);
+
+  restorePlanFor(taskId: string) {
+    const plan = this.restorePlan();
+    return plan?.taskId === taskId && this.isOwnerCurrent(plan.owner, plan.canPublishUi)
+      ? plan.preview : null;
+  }
+
   async restoreTask(task: Task): Promise<void> {
     const captured = this.captureOwner(task.id);
     if (!captured || this.isProjectBarrierPending(captured.owner)) return;
-    if (!hasCompleteTrashDeletedTaskMeta(task.deletedMeta)
-      && this.projectState.activeProject()?.syncSource === 'local-only') {
-      this.toast.warning(
-        '无法恢复任务',
-        '原始结构信息缺失，任务仍保留在回收站中。',
-      );
-      return;
-    }
+    this.restorePlan.set(null);
+    const decision: { plan?: Extract<TrashRestorePreview, { kind: 'structure' | 'standalone' }> } = {};
     await this.runResourceAction(captured.owner, `task:${task.id}`, captured.canPublishUi, async () => {
       try {
-        const restored = await this.taskOpsAdapter.restoreTask(task.id);
+        const preview = await this.taskOpsAdapter.previewRestoreTask(task.id);
         if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
-        if (restored) {
-          this.toast.success('已恢复', `任务 "${task.title}" 已恢复`);
-          return;
+        if (preview.kind === 'structure' || preview.kind === 'standalone') {
+          decision.plan = preview;
+        } else if (preview.kind === 'legacy') {
+          await this.applyReviewedRestore(task, captured, null);
+        } else if (preview.reason === 'missing-deleted-meta') {
+          this.toast.warning('无法恢复任务', '原始结构信息缺失，任务仍保留在回收站中。');
+        } else {
+          this.toast.warning('无法恢复原结构', '结构已变更或暂时无法读取恢复凭证。');
         }
-        this.toast.warning('恢复失败', '任务恢复本地保存失败，请释放浏览器存储空间后重试');
       } catch {
-        if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
-        this.toast.warning('恢复失败', '任务恢复本地保存失败，请释放浏览器存储空间后重试');
+        if (this.isOwnerCurrent(captured.owner, captured.canPublishUi)) {
+          this.toast.warning('恢复失败', '暂时无法读取恢复计划，请重试。');
+        }
       }
     });
+    if (decision.plan && this.isOwnerCurrent(captured.owner, captured.canPublishUi)) {
+      this.restorePlan.set({ taskId: task.id, ...captured, preview: decision.plan });
+    }
+  }
+
+  async confirmStructureRestore(task: Task, operationId: string): Promise<void> {
+    const captured = this.captureOwner(task.id);
+    const plan = this.restorePlanFor(task.id);
+    if (!captured || this.isProjectBarrierPending(captured.owner)
+      || plan?.kind !== 'structure' || plan.operationId !== operationId) return;
+    await this.runResourceAction(captured.owner, `task:${task.id}`, captured.canPublishUi, async () => {
+      this.restorePlan.set(null);
+      await this.applyReviewedRestore(task, captured, operationId);
+    });
+  }
+
+  async confirmStandaloneRestore(task: Task): Promise<void> {
+    const captured = this.captureOwner(task.id);
+    const plan = this.restorePlanFor(task.id);
+    if (!captured || this.isProjectBarrierPending(captured.owner) || !plan
+      || (plan.kind === 'structure' && !plan.canRestoreTaskOnly)) return;
+    await this.runResourceAction(captured.owner, `task:${task.id}`, captured.canPublishUi, async () => {
+      this.restorePlan.set(null);
+      const restore = plan.operationId === undefined
+        ? this.taskOpsAdapter.restoreStandaloneTask(task.id)
+        : this.taskOpsAdapter.restoreStandaloneTask(task.id, plan.operationId);
+      const restored = await restore.catch(() => false);
+      if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
+      if (restored) this.toast.success('已恢复', `任务 "${task.title}" 已恢复到待分配`);
+      else this.toast.warning('恢复失败', '状态已变更或保存失败，请重新核对恢复计划。');
+    });
+  }
+
+  private async applyReviewedRestore(
+    task: Task,
+    captured: { owner: ProjectUiOwner; canPublishUi: () => boolean },
+    operationId: string | null,
+  ): Promise<void> {
+    const outcome = await this.taskOpsAdapter.restoreTaskWithOutcome(task.id, operationId)
+      .catch((): TaskRestoreOutcome => ({ status: 'operation-failure' }));
+    if (!this.isOwnerCurrent(captured.owner, captured.canPublishUi)) return;
+    if (outcome.status === 'success') {
+      this.toast.success('已恢复', `任务 "${task.title}" 已恢复`);
+    } else if (outcome.status === 'structure-recovery-rejected') {
+      this.toast.warning('恢复失败', this.restoreRefusalMessage(outcome.reason));
+    } else if (outcome.status === 'missing-deleted-meta') {
+      this.toast.warning('无法恢复任务', '原始结构信息缺失，任务仍保留在回收站中。');
+    } else if (outcome.status === 'operation-failure') {
+      this.toast.warning('恢复失败', '任务恢复未保存，请重试。');
+    }
+  }
+
+  private restoreRefusalMessage(reason?: TrashRestoreRefusal): string {
+    switch (reason) {
+      case 'connection-postimage-mismatch':
+      case 'ambiguous-connection-tombstone':
+      case 'connection-identity-mismatch':
+      case 'missing-plan-connection':
+      case 'missing-connection-endpoint':
+      case 'connection-endpoint-missing':
+      case 'connection-id-collision':
+      case 'external-connection-on-deleted-root':
+        return '任务连线已变化，请重新打开恢复计划核对。';
+      case 'external-child-under-deleted-root':
+      case 'stale-structural-change':
+      case 'parent-not-visible':
+      case 'parent-not-restored':
+      case 'cycle':
+      case 'max-depth':
+        return '任务层级已变化，请重新打开恢复计划核对。';
+      default:
+        return '恢复凭证或任务状态已变化，请重新打开恢复计划核对。';
+    }
   }
 
   /**

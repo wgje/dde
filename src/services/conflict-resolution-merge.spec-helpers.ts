@@ -187,17 +187,60 @@ export function registerConflictResolutionMergeSpecs(context: ConflictResolution
         expect(result.project.connections).toHaveLength(1);
       });
 
-      it('不同 id 的连接即使 source→target 相同也应该保留', () => {
-        const localProject = createTestProject({
-          connections: [createTestConnection({ id: 'conn-1', source: 'task-1', target: 'task-2' })],
+      it('v2 不同 id 的连接即使 source→target 相同也应该原样保留', () => {
+        const localConnection = createTestConnection({
+          id: 'conn-1',
+          source: 'task-1',
+          target: 'task-2',
+          title: '并行关系 A',
+          description: '保留本地字段',
+          identityVersion: 2,
         });
-        const remoteProject = createTestProject({
-          connections: [createTestConnection({ id: 'conn-2', source: 'task-1', target: 'task-2' })],
+        const remoteConnection = createTestConnection({
+          id: 'conn-2',
+          source: 'task-1',
+          target: 'task-2',
+          title: '并行关系 B',
+          description: '保留远端字段',
+          identityVersion: 2,
         });
+        const localProject = createTestProject({ connections: [localConnection] });
+        const remoteProject = createTestProject({ connections: [remoteConnection] });
 
         const result = service.smartMerge(localProject, remoteProject, new Set());
 
         expect(result.project.connections).toHaveLength(2);
+        expect(result.project.connections).toEqual(
+          expect.arrayContaining([localConnection, remoteConnection]),
+        );
+      });
+
+      it('v1 不同 id 的连接共享 source→target 时 merge 策略应返回结构化失败且不修改输入', async () => {
+        const localProject = createTestProject({
+          connections: [createTestConnection({ id: 'conn-1', source: 'task-1', target: 'task-2', identityVersion: 1 })],
+        });
+        const remoteProject = createTestProject({
+          connections: [createTestConnection({ id: 'conn-2', source: 'task-1', target: 'task-2', identityVersion: 1 })],
+        });
+        const localSnapshot = structuredClone(localProject);
+        const remoteSnapshot = structuredClone(remoteProject);
+
+        const result = await service.resolveConflict(localProject.id, 'merge', localProject, remoteProject);
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.code).toBe('SYNC_CONFLICT');
+          expect(result.error.details).toMatchObject({
+            failureKind: 'strict-connection-merge-blocked',
+            projectId: localProject.id,
+            originalEvidenceRetained: true,
+          });
+          expect(result.error.details?.issues).toEqual([
+            expect.objectContaining({ code: 'connection-endpoint-identity-conflict', candidateIds: ['conn-1', 'conn-2'] }),
+          ]);
+        }
+        expect(localProject).toEqual(localSnapshot);
+        expect(remoteProject).toEqual(remoteSnapshot);
       });
 
       it('软删除的连接应该正确处理 - 删除优先策略', () => {

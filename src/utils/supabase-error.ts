@@ -192,6 +192,15 @@ function applyUnknownRemoteOutcomeFromErrorType(enhanced: EnhancedError): void {
   }
 }
 
+const DATABASE_TRANSACTION_RETRY_SQLSTATES = new Set(['40001', '40P01', '55P03']);
+
+/** PostgreSQL aborts the transaction for these SQLSTATEs; replaying the same operation is safe. */
+export function isDatabaseTransactionRetrySqlState(value: unknown): boolean {
+  const normalized = typeof value === 'number' ? String(value) : value;
+  return typeof normalized === 'string'
+    && DATABASE_TRANSACTION_RETRY_SQLSTATES.has(normalized.trim().toUpperCase());
+}
+
 function classifyStatusCode(code: string | number | undefined, message: string | undefined): SupabaseErrorClassification | null {
   switch (String(code ?? '')) {
     case '504':
@@ -215,6 +224,7 @@ function classifyStatusCode(code: string | number | undefined, message: string |
       return { message: '关联数据尚未同步 (Foreign Key Violation)', errorType: 'ForeignKeyError' };
     case '40P01':
     case '40001':
+    case '55P03':
       return {
         message: '数据库事务因并发冲突已回滚，可安全重放原操作',
         errorType: 'DatabaseTransactionRetryableError',

@@ -49,6 +49,7 @@ import {
   type LocalBackupUiRestoreQueueBackupPort,
   type LocalBackupUiRestoreTerminalState,
 } from './local-backup-ui-restore-writer-quiescence-tracker';
+import { AttachmentRestoreHoldTerminalService } from './attachment-restore-hold-terminal.service';
 import { QueueBackupService } from './queue-backup.service';
 import { createQueueBackupPersonalRestoreIdentity } from './queue-backup-personal-restore-transition.helpers';
 import {
@@ -56,6 +57,7 @@ import {
   type PrepareLocalBackupUiBlackBoxRestoreInput,
 } from './local-backup-ui-black-box-restore.service';
 import type { LocalBackupUiBlackBoxRestoreSnapshot } from './local-backup-ui-black-box-restore.types';
+import { validateLocalMutationRecoveryForFullBackupRestore } from './local-mutation-recovery-full-backup.helpers';
 
 export interface PrepareLocalBackupUiRestoreTransactionInput {
   ownerUserId: string;
@@ -94,6 +96,7 @@ export interface LocalBackupUiRestoreTransactionDependencies {
     input: Parameters<typeof createQueueBackupPersonalRestoreIdentity>[0],
   ): Promise<QueueBackupPersonalRestoreIdentityV2>;
   queueBackup: LocalBackupUiRestoreQueueBackupPort;
+  persistAttachmentHoldOutcome?(marker: LocalBackupUiRestoreMarker, outcome: LocalBackupUiRestoreFinalOutcome): Promise<void>;
 }
 
 export interface TakeoverExpiredLocalBackupUiRestoreTransactionDependencies {
@@ -107,6 +110,7 @@ export interface TakeoverExpiredLocalBackupUiRestoreTransactionDependencies {
     marker: LocalBackupUiRestoreMarker,
   ): LocalBackupUiRestoreMarkerHeartbeat;
   queueBackup: LocalBackupUiRestoreQueueBackupPort;
+  persistAttachmentHoldOutcome?(marker: LocalBackupUiRestoreMarker, outcome: LocalBackupUiRestoreFinalOutcome): Promise<void>;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -114,6 +118,7 @@ export class LocalBackupUiRestoreTransactionService {
   private readonly preImage = inject(LocalBackupUiRestorePreImageService);
   private readonly blackBoxRestore = inject(LocalBackupUiBlackBoxRestoreService);
   private readonly queueBackup = inject(QueueBackupService);
+  private readonly holdTerminal = inject(AttachmentRestoreHoldTerminalService);
 
   prepare(
     input: PrepareLocalBackupUiRestoreTransactionInput,
@@ -130,6 +135,7 @@ export class LocalBackupUiRestoreTransactionService {
       createRestoreToken: createRestoreIdentityValue,
       createQueueBackupIdentity: createQueueBackupPersonalRestoreIdentity,
       queueBackup: this.queueBackup,
+      persistAttachmentHoldOutcome: (marker, outcome) => this.holdTerminal.record(marker, outcome),
     });
   }
 
@@ -144,6 +150,7 @@ export class LocalBackupUiRestoreTransactionService {
       ),
       startMarkerHeartbeat: startLocalBackupUiRestoreMarkerHeartbeat,
       queueBackup: this.queueBackup,
+      persistAttachmentHoldOutcome: (marker, outcome) => this.holdTerminal.record(marker, outcome),
     });
   }
 }
@@ -154,6 +161,10 @@ export async function prepareLocalBackupUiRestoreTransaction(
 ): Promise<PreparedLocalBackupUiRestoreTransaction> {
   input = { ...input, blackBoxBackup: structuredClone(input.blackBoxBackup),
     restoredActionQueueItems: structuredClone([...input.restoredActionQueueItems]) };
+  const localMutationRecovery = await validateLocalMutationRecoveryForFullBackupRestore(
+    input.blackBoxBackup.localState,
+    input.ownerUserId,
+  );
   const archives = await preflightFocusArchiveActionQueue(input.ownerUserId,
     input.blackBoxBackup?.localState?.focusConflictArchives, input.restoredActionQueueItems);
   input = { ...input, restoredActionQueueItems: filterArchivedFocusActions(input.restoredActionQueueItems, archives) };
@@ -168,6 +179,7 @@ export async function prepareLocalBackupUiRestoreTransaction(
       touchedProjectIds,
       retryQueueRestoreItems: input.retryQueueRestoreItems,
       ...(input.captureOfflineCommandStore ? { captureOfflineCommandStore: true } : {}),
+      ...(localMutationRecovery === undefined ? {} : { localMutationRecovery }),
     });
     const blackBox = await dependencies.prepareBlackBox({
       ownerUserId: input.ownerUserId,
@@ -207,6 +219,7 @@ export async function prepareLocalBackupUiRestoreTransaction(
       dependencies.startMarkerHeartbeat,
       dependencies.queueBackup,
       input.restoredActionQueueItems.length,
+      dependencies.persistAttachmentHoldOutcome,
     );
     await quiescence.runMutation('action-queue', () => (
       prepareActionQueueRestore(input, preImage, queueIdentity, dependencies)
@@ -264,6 +277,7 @@ export async function takeoverExpiredLocalBackupUiRestoreTransaction(
     dependencies.startMarkerHeartbeat,
     dependencies.queueBackup,
     0,
+    dependencies.persistAttachmentHoldOutcome,
   );
 }
 
@@ -357,6 +371,7 @@ function createPreparedHandle(
   startMarkerHeartbeat: LocalBackupUiRestoreTransactionDependencies['startMarkerHeartbeat'],
   queueBackup: LocalBackupUiRestoreQueueBackupPort,
   restoredActionCount: number,
+  persistAttachmentHoldOutcome?: LocalBackupUiRestoreTransactionDependencies['persistAttachmentHoldOutcome'],
 ): PreparedLocalBackupUiRestoreTransaction {
   const state: PreparedRestoreHandleState = {
     closed: false,
@@ -364,7 +379,7 @@ function createPreparedHandle(
     markerHeartbeat: initialHeartbeat,
   };
   const verifyOwnership = (): Promise<boolean> => verifyPreparedOwnership(state, quiescence);
-  const terminalContext = { state, quiescence, journal, queueBackup, verifyOwnership };
+  const terminalContext = { state, quiescence, journal, queueBackup, verifyOwnership, persistAttachmentHoldOutcome };
   const abortBeforeMutation = (): Promise<void> => abortLocalBackupUiRestoreTerminal(terminalContext);
   const actionQueueRestore = createActionQueueParticipant(
     state,

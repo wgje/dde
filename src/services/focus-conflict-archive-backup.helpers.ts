@@ -1,4 +1,5 @@
 import { mergeProjectConflictResolutionArchives } from './project-conflict-resolution-settlement.helpers';
+import { mergeTaskReplayIdentityConflictArchives } from './queue-conflict-recovery.helpers';
 import { filterArchivedFocusActions, filterArchivedFocusDeadLetters, filterArchivedFocusQueueSource, focusActionQueueSourceItems } from './focus-conflict-archive-queue.helpers';
 import { getQueuedActionOperationIdentity, normalizeQueuedActionForOutbox } from './action-queue-outbox-normalization.helpers';
 import type { DeadLetterItem } from './action-queue.types';
@@ -7,6 +8,7 @@ import {
   decodeFocusConflictArchiveRecord,
   getFocusConflictArchiveRecordId,
   type FocusConflictArchiveRecord,
+  type FocusConflictSupersededAttempt,
 } from './focus-conflict-archive.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { normalizeDeadLetterBackupRecord } from './data-safety-indexeddb-action-queue-local-state';
@@ -224,7 +226,39 @@ function mergeArchives(current: FocusConflictArchiveRecord | null, incoming: Foc
     entries.push(candidate);
   }
   const projectResolutions = mergeProjectConflictResolutionArchives(current.projectResolutions, incoming.projectResolutions);
-  return { ...current, archives: entries, ...(projectResolutions.length ? { projectResolutions } : {}) };
+  const taskReplayIdentityConflicts = mergeTaskReplayIdentityConflictArchives(
+    current.taskReplayIdentityConflicts,
+    incoming.taskReplayIdentityConflicts,
+  );
+  const supersededAttempts = mergeFocusSupersededAttempts(
+    current.supersededAttempts,
+    incoming.supersededAttempts,
+  );
+  return {
+    ...current,
+    archives: entries,
+    ...(projectResolutions.length ? { projectResolutions } : {}),
+    ...(taskReplayIdentityConflicts.length ? { taskReplayIdentityConflicts } : {}),
+    ...(supersededAttempts.length ? { supersededAttempts } : {}),
+  };
+}
+
+function mergeFocusSupersededAttempts(
+  current: FocusConflictSupersededAttempt[] | undefined,
+  incoming: FocusConflictSupersededAttempt[] | undefined,
+): FocusConflictSupersededAttempt[] {
+  const merged = new Map<string, FocusConflictSupersededAttempt>();
+  for (const attempt of [...(current ?? []), ...(incoming ?? [])]) {
+    const key = `${attempt.sourceActionId}\u0000${attempt.sourceOperationId}\u0000${attempt.item.action.id}\u0000${attempt.item.action.operationId}`;
+    const existing = merged.get(key);
+    if (existing && canonicalizePersistedValue(existing) !== canonicalizePersistedValue(attempt)) {
+      throw new Error('Focus superseded attempt restore identity conflict');
+    }
+    merged.set(key, attempt);
+  }
+  return [...merged.values()].sort((left, right) =>
+    left.sourceOperationId.localeCompare(right.sourceOperationId)
+    || left.item.action.id.localeCompare(right.item.action.id));
 }
 function parseLocalDeadLetters(raw: string | null, owner: string, archive: FocusConflictArchiveRecord | null): DeadLetterItem[] {
   if (raw === null) return [];
@@ -314,7 +348,8 @@ export async function applyFocusConflictArchiveBackup(
       await verifyRecords(db, owner, target, true);
       writeLocalMirror(owner, JSON.stringify(deadLetters));
       await checkpoint();
-      return (incoming?.archives.length ?? 0) + (incoming?.projectResolutions?.length ?? 0) + merged.restoredCount;
+      return (incoming?.archives.length ?? 0) + (incoming?.projectResolutions?.length ?? 0)
+        + (incoming?.taskReplayIdentityConflicts?.length ?? 0) + merged.restoredCount;
     }
     throw new Error('Focus archive restore changed repeatedly');
   } finally { db.close(); }

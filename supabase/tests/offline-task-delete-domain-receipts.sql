@@ -77,7 +77,7 @@ BEGIN
       AND p.proname = 'sync_apply_command_domain_tables'
       AND p.pronargs = 0 AND p.prorettype = 'trigger'::regtype;
   IF v_oid IS NULL THEN RAISE EXCEPTION '040 domain helper missing'; END IF;
-  IF v_hash NOT IN ('d308f517497e753e3240d203a7d27ce3','a302d3c48f38986a18b3a2a9ab9daf79','771ff983a7688722a7503f8ff00a04b2') THEN
+  IF v_hash NOT IN ('d308f517497e753e3240d203a7d27ce3','a302d3c48f38986a18b3a2a9ab9daf79','771ff983a7688722a7503f8ff00a04b2','8cab17cca4e94a7ce18d8d185025e3a9','afa82b345cb6f8331c5af6c17840db9e') THEN
     RAISE EXCEPTION '040 domain helper is not a reviewed final postimage: %', v_hash;
   END IF;
   IF position('task-delete-not-confirmed' IN v_body) = 0 THEN

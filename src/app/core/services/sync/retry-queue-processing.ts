@@ -1,5 +1,5 @@
 import { isValidUUID } from '../../../../utils/validation';
-import { supabaseErrorToError } from '../../../../utils/supabase-error';
+import { isDatabaseTransactionRetrySqlState, supabaseErrorToError } from '../../../../utils/supabase-error';
 import type { RetryQueueItemTerminalReason } from '../../../../services/retry-queue-item-terminal-reason';
 
 export type RetryQueueBlockReason =
@@ -62,7 +62,31 @@ const SERVER_PRESSURE_ERROR_TYPES = new Set([
   'RequestTimeoutError',
   'NetworkError',
   'OfflineError',
+  // PostgreSQL aborts the whole transaction for these SQLSTATEs; replay is safe.
+  'DatabaseTransactionRetryableError',
 ]);
+
+function hasDatabaseTransactionRetryEvidence(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const candidate = error as {
+    retryable?: unknown;
+    isRetryable?: unknown;
+    code?: unknown;
+    errorType?: unknown;
+    error?: { code?: unknown } | null;
+    details?: { sqlState?: unknown; sqlstate?: unknown; errorType?: unknown; retryable?: unknown; isRetryable?: unknown } | null;
+  };
+  if (candidate.retryable === false || candidate.isRetryable === false
+    || candidate.details?.retryable === false || candidate.details?.isRetryable === false) {
+    return false;
+  }
+  return candidate.errorType === 'DatabaseTransactionRetryableError'
+    || isDatabaseTransactionRetrySqlState(candidate.code)
+    || isDatabaseTransactionRetrySqlState(candidate.error?.code)
+    || candidate.details?.errorType === 'DatabaseTransactionRetryableError'
+    || isDatabaseTransactionRetrySqlState(candidate.details?.sqlState)
+    || isDatabaseTransactionRetrySqlState(candidate.details?.sqlstate);
+}
 
 function isUnauthorizedStatus(value: unknown): boolean {
   return value === 401 || value === '401';
@@ -128,10 +152,20 @@ export function isRetryQueueServerPressureError(error: unknown): boolean {
     return false;
   }
 
+  const explicit = error as { retryable?: unknown; isRetryable?: unknown; details?: { retryable?: unknown; isRetryable?: unknown } | null };
+  if (explicit.retryable === false || explicit.isRetryable === false
+    || explicit.details?.retryable === false || explicit.details?.isRetryable === false) {
+    return false;
+  }
+
   // 推送层 rethrow 的已增强错误直接按原始 errorType 判定，
   // 避免 supabaseErrorToError 二次包装丢失分类
   const rawErrorType = (error as { errorType?: unknown }).errorType;
   if (typeof rawErrorType === 'string' && SERVER_PRESSURE_ERROR_TYPES.has(rawErrorType)) {
+    return true;
+  }
+
+  if (hasDatabaseTransactionRetryEvidence(error)) {
     return true;
   }
 
@@ -140,6 +174,10 @@ export function isRetryQueueServerPressureError(error: unknown): boolean {
   }
 
   const enhanced = supabaseErrorToError(error);
+  if (hasDatabaseTransactionRetryEvidence(enhanced)) {
+    return true;
+  }
+
   if (isServerPressureStatus(readStatusCode(enhanced))) {
     return true;
   }

@@ -65,6 +65,9 @@ function cloneJsonCompatible<T>(value: T): T {
  * by the caller instead of being silently rewritten.
  */
 function persistedEvidenceSnapshot<T>(value: T): T {
+  // Reject unprovable live types before JSON.stringify can erase them (Map -> {}).
+  // Otherwise two different evidences could share a signature after the round trip.
+  canonicalizePersistedValue(value);
   const serialized = JSON.stringify(value);
   if (serialized === undefined) {
     throw new Error('legacy evidence cannot be represented as persisted JSON');

@@ -248,6 +248,87 @@ export function registerProjectOperationConflictStaleRemoteSpecs(
     );
   });
 
+  it('superseded stored decision forces a fresh remote baseline despite a stale active fresh snapshot', async () => {
+    const {
+      service,
+      mockConflictStorage,
+      mockProjectState,
+      mockSyncCoordinator,
+      mockUserSession,
+      mockProjectConflictDirectSync,
+    } = getContext();
+    const projectId = 'proj-superseded-active';
+    const local = createProject({ id: projectId, name: 'Local Choice', version: 4 });
+    const oldRemote = createProject({
+      id: projectId, name: 'Old Remote', version: 5,
+      updatedAt: '2026-12-14T00:00:00.000Z',
+    });
+    const freshRemote = createProject({
+      id: projectId, name: 'Fresh Remote', version: 8,
+      updatedAt: '2026-12-14T00:10:00.000Z',
+    });
+    const stored = {
+      projectId, ownerUserId: 'user-1', localProject: local, remoteProject: oldRemote,
+      remoteSnapshotFresh: false, decisionGeneration: 'decision-generation-2',
+      conflictedAt: '2026-12-14T00:00:00.000Z', localVersion: 4, remoteVersion: 5,
+      reason: 'version_mismatch' as const,
+    };
+    mockSyncCoordinator.conflictData.mockReturnValue({
+      projectId, local, remote: oldRemote, remoteSnapshotFresh: true,
+      conflictedAt: stored.conflictedAt,
+    });
+    mockConflictStorage.getConflict
+      .mockResolvedValueOnce(stored)
+      .mockResolvedValueOnce(stored)
+      .mockResolvedValueOnce(null);
+    mockProjectState.getProject.mockReturnValue(local);
+    mockUserSession.currentUserId.mockReturnValue('user-1');
+    mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(freshRemote);
+    mockSyncCoordinator.resolveConflict.mockResolvedValueOnce({ ok: true, value: local });
+    mockProjectConflictDirectSync.executeDurably.mockResolvedValueOnce({ status: 'complete' });
+
+    await expect(service.resolveConflict(projectId, 'local')).resolves.toBe(true);
+
+    expect(mockSyncCoordinator.loadSingleProjectFromCloud).toHaveBeenCalledWith(projectId);
+    expect(mockSyncCoordinator.resolveConflict).toHaveBeenCalledWith(
+      projectId, 'local', local, freshRemote,
+    );
+    expect(mockProjectConflictDirectSync.executeDurably).toHaveBeenCalledWith(
+      expect.objectContaining({ remoteProject: freshRemote }), expect.any(Function),
+    );
+  });
+  it('fails closed when a superseded decision cannot load a fresh remote baseline', async () => {
+    const {
+      service,
+      mockConflictStorage,
+      mockProjectState,
+      mockSyncCoordinator,
+      mockUserSession,
+      mockProjectConflictDirectSync,
+    } = getContext();
+    const projectId = 'proj-superseded-no-baseline';
+    const local = createProject({ id: projectId, name: 'Local Choice', version: 4 });
+    const oldRemote = createProject({ id: projectId, name: 'Old Remote', version: 5 });
+    const stored = {
+      projectId, ownerUserId: 'user-1', localProject: local, remoteProject: oldRemote,
+      remoteSnapshotFresh: false, decisionGeneration: 'decision-generation-2',
+      conflictedAt: '2026-12-14T00:00:00.000Z', localVersion: 4, remoteVersion: 5,
+      reason: 'version_mismatch' as const,
+    };
+    mockSyncCoordinator.conflictData.mockReturnValue({
+      projectId, local, remote: oldRemote, remoteSnapshotFresh: true,
+      conflictedAt: stored.conflictedAt,
+    });
+    mockConflictStorage.getConflict.mockResolvedValue(stored);
+    mockProjectState.getProject.mockReturnValue(local);
+    mockUserSession.currentUserId.mockReturnValue('user-1');
+    mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(null);
+
+    await expect(service.resolveConflict(projectId, 'local')).resolves.toBe(false);
+
+    expect(mockSyncCoordinator.resolveConflict).not.toHaveBeenCalled();
+    expect(mockProjectConflictDirectSync.executeDurably).not.toHaveBeenCalled();
+  });
   it('导入前台不再直接处理 fresh remoteData 冲突，应写入后台队列', async () => {
     const {
       service,

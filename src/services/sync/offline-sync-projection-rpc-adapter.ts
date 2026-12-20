@@ -10,19 +10,20 @@ export interface OfflineSyncProjectionPullTransport {
 }
 
 export interface OfflineSyncProjectionRpcClient {
-  pullOfflineProjections(): Promise<unknown[]>;
+  pullOfflineProjections(ownerUserId: string): Promise<unknown[]>;
 }
 
 export function createOfflineSyncProjectionRpcTransport(
   client: OfflineSyncProjectionRpcClient,
 ): OfflineSyncProjectionPullTransport {
-  return { fetchProjections: async () => client.pullOfflineProjections() };
+  return { fetchProjections: ownerUserId => client.pullOfflineProjections(ownerUserId) };
 }
 
 export interface PullAndApplyOfflineSyncProjectionsInput {
   readonly ownerUserId: string;
   readonly transport: OfflineSyncProjectionPullTransport;
   readonly store: OfflineCommandStore;
+  readonly isCurrentOwner?: () => boolean;
 }
 
 /**
@@ -33,43 +34,88 @@ export interface PullAndApplyOfflineSyncProjectionsInput {
 export async function pullAndApplyOfflineSyncProjections(
   input: PullAndApplyOfflineSyncProjectionsInput,
 ): Promise<ApplyOfflineSyncProjectionPullResult> {
+  if (input.isCurrentOwner?.() === false) return { applied: 0, skipped: 0 };
   const raw = await input.transport.fetchProjections(input.ownerUserId);
-  const rows = normalizeProjectionRows(raw, input.ownerUserId);
-  return applyOfflineSyncProjectionPull({
+  if (input.isCurrentOwner?.() === false) return { applied: 0, skipped: 0 };
+  if (!Array.isArray(raw)) {
+    await quarantineRpcEvidence(input, raw, 'offline-projection-rpc-invalid-response');
+    if (input.isCurrentOwner?.() === false) return { applied: 0, skipped: 0 };
+    throw new Error('offline-projection-rpc-invalid-response');
+  }
+  const normalized = normalizeProjectionRows(raw, input.ownerUserId);
+  for (const rejected of normalized.rejected) {
+    if (input.isCurrentOwner?.() === false) return { applied: 0, skipped: 0 };
+    await quarantineRpcEvidence(input, rejected.raw, rejected.reason);
+  }
+  if (input.isCurrentOwner?.() === false) return { applied: 0, skipped: 0 };
+  const result = await applyOfflineSyncProjectionPull({
     ownerUserId: input.ownerUserId,
-    rows,
+    rows: normalized.rows,
     store: input.store,
+    isCurrentOwner: input.isCurrentOwner,
   });
+  return { ...result, skipped: result.skipped + normalized.rejected.length };
 }
 
 function normalizeProjectionRows(
-  raw: unknown,
+  raw: readonly unknown[],
   ownerUserId: string,
-): OfflineSyncRemoteProjectionRow[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.flatMap(value => {
-    if (!isRecord(value) || !hasCompatibleOwnerBinding(value, ownerUserId)) return [];
+): { rows: OfflineSyncRemoteProjectionRow[]; rejected: Array<{ raw: unknown; reason: string }> } {
+  const rows: OfflineSyncRemoteProjectionRow[] = [];
+  const rejected: Array<{ raw: unknown; reason: string }> = [];
+  for (const value of raw) {
+    if (isRecord(value) && !hasCompatibleOwnerBinding(value, ownerUserId)) continue;
+    if (!isRecord(value)) {
+      rejected.push({ raw: value, reason: 'offline-projection-rpc-invalid-row' });
+      continue;
+    }
     const entityType = value['entity_type'];
     const entityId = value['entity_id'];
     const fields = value['fields'];
     const fieldVersions = value['field_versions'];
     const updatedAt = value['updated_at'];
-    if (typeof entityType !== 'string' || typeof entityId !== 'string'
-      || !isRecord(fields) || !isRecord(fieldVersions) || typeof updatedAt !== 'string') {
-      return [];
+    if (typeof entityType !== 'string' || entityType.length === 0
+      || typeof entityId !== 'string' || entityId.length === 0
+      || !isRecord(fields) || !isRecord(fieldVersions)
+      || typeof updatedAt !== 'string' || !Number.isFinite(Date.parse(updatedAt))) {
+      rejected.push({ raw: value, reason: 'offline-projection-rpc-invalid-row-shape' });
+      continue;
     }
     const tombstone = value['tombstone'];
-    const version = typeof value['version'] === 'number' ? value['version'] : undefined;
-    return [{
+    const restoreVersion = value['restore_version'];
+    const version = value['version'];
+    if (version !== undefined && (typeof version !== 'number' || !Number.isSafeInteger(version) || version < 0)) {
+      rejected.push({ raw: value, reason: 'offline-projection-rpc-invalid-version' });
+      continue;
+    }
+    rows.push({
       ownerUserId,
       entityType,
       entityId,
       fields,
       fieldVersions,
       ...(tombstone === undefined ? {} : { tombstone }),
+      ...(restoreVersion === undefined ? {} : { restoreVersion }),
       updatedAt,
       ...(version === undefined ? {} : { version }),
-    }];
+    });
+  }
+  return { rows, rejected };
+}
+
+async function quarantineRpcEvidence(
+  input: PullAndApplyOfflineSyncProjectionsInput,
+  raw: unknown,
+  reason: string,
+): Promise<void> {
+  const randomUUID = globalThis.crypto?.randomUUID;
+  if (typeof randomUUID !== 'function') throw new Error('crypto.randomUUID is required for quarantine identities');
+  await input.store.quarantine({
+    ownerUserId: input.ownerUserId,
+    reason,
+    raw,
+    quarantinedAt: new Date().toISOString(),
+    key: `${input.ownerUserId}:quarantine:offline-projection-rpc:${randomUUID.call(globalThis.crypto)}`,
   });
 }
 

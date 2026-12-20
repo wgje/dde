@@ -70,7 +70,20 @@ function createController(
 }
 
 describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
-  it('settles bootstrap state and navigates after successful completion', async () => {
+  it('does not reuse a gesture wait after the opaque ticket changes', async () => {
+    const { controller, completeAndroidBootstrap } = createController();
+    const request = { ...BOOTSTRAP_REQUEST, deviceSecret: null,
+      bootstrapTicket: 'v1.abcdefghijklmnop.abcdefghijklmnopqrstuv',
+      bootstrapTicketId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' };
+    completeAndroidBootstrap.mockResolvedValue({ ok: true, value: createCallbackResult() });
+    await controller.complete(request);
+    expect(controller.isAwaitingCallback({ ...request })).toBe(true);
+    expect(controller.isAwaitingCallback({ ...request,
+      bootstrapTicket: 'v1.ponmlkjihgfedcba.abcdefghijklmnopqrstuv' })).toBe(false);
+  });
+
+  it('navigates after successful completion and keeps the request for a possible reload', async () => {
+
     const callback = createCallbackResult();
     const {
       completeAndroidBootstrap,
@@ -85,10 +98,26 @@ describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
     expect(controller.isInFlight()).toBe(true);
     await completion;
     expect(controller.isInFlight()).toBe(false);
-    expect(settleBootstrapState).toHaveBeenCalledTimes(1);
+    expect(settleBootstrapState).not.toHaveBeenCalled();
     expect(navigateToCallback).toHaveBeenCalledWith(callback);
   });
 
+  it('keeps the durable request while the verified callback waits for a user gesture', async () => {
+    const callback = createCallbackResult();
+    const {
+      completeAndroidBootstrap,
+      controller,
+      navigateToCallback,
+      settleBootstrapState,
+    } = createController();
+    completeAndroidBootstrap.mockResolvedValue({ ok: true, value: callback });
+    navigateToCallback.mockReturnValue(false);
+
+    await controller.complete(BOOTSTRAP_REQUEST);
+
+    expect(navigateToCallback).toHaveBeenCalledWith(callback);
+    expect(settleBootstrapState).not.toHaveBeenCalled();
+  });
   it('settles failed completion and contains warning delivery', async () => {
     const {
       completeAndroidBootstrap,

@@ -15,12 +15,24 @@ export interface PendingAttachmentCleanupRecord extends PendingAttachmentCleanup
   updatedAt: string;
   attemptCount: number;
   lastError?: string;
+  /** Retained evidence; never inferred from the current flush option or legacy paths. */
+  bucketName?: string;
+}
+
+export interface AttachmentCleanupSnapshot {
+  schemaVersion: 1;
+  ownerUserId: string;
+  nextSequence: number | null;
+  records: PendingAttachmentCleanupRecord[];
+  legacyRecords: unknown[];
+  readWindow: { startedAt: string; finishedAt: string };
 }
 
 export interface AttachmentCleanupEnqueueOptions {
   ownerUserId: string;
   operationId?: string;
   createdAt?: string;
+  bucketName?: string;
 }
 
 export interface AttachmentCleanupFlushOptions {
@@ -65,6 +77,20 @@ const FALLBACK_KEY_PREFIX = `${LEGACY_FALLBACK_KEY_PREFIX}${STORE_KEY_VERSION}.`
 const DEFAULT_BUCKET_NAME = 'attachments';
 const DEFAULT_BATCH_SIZE = 100;
 const CLEANUP_SEQUENCE_KEY = 'v2:cleanup-sequence';
+const CLEANUP_SEQUENCE_FALLBACK_KEY = `${LEGACY_FALLBACK_KEY_PREFIX}${STORE_KEY_VERSION}.cleanup-sequence`;
+const UNSUPPORTED_ENQUEUE_BUCKET_ERROR = 'Attachment cleanup outbox supports only the attachments bucket';
+const UNSUPPORTED_RECORD_BUCKET_ERROR =
+  'Attachment cleanup outbox cannot replay records with an unsupported bucket; evidence retained';
+
+function isSupportedRecordBucket(value: unknown): boolean {
+  return value === undefined || value === DEFAULT_BUCKET_NAME;
+}
+
+function normalizeEnqueueBucket(value: unknown): typeof DEFAULT_BUCKET_NAME | undefined {
+  if (value === undefined) return undefined;
+  if (value === DEFAULT_BUCKET_NAME) return DEFAULT_BUCKET_NAME;
+  throw new Error(UNSUPPORTED_ENQUEUE_BUCKET_ERROR);
+}
 
 const attachmentCleanupStore = createStore(
   ATTACHMENT_CLEANUP_DB_NAME,
@@ -106,6 +132,8 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
     const now = options.createdAt ?? new Date().toISOString();
     const normalizedPaths = this.normalizePaths(paths);
     this.requireOwnedPaths(normalizedPaths, options.ownerUserId);
+    const bucketName = normalizeEnqueueBucket(options.bucketName);
+    let sequence: number | null = null;
     for (const path of normalizedPaths) {
       const identity: PendingAttachmentCleanupIdentity = {
         ownerUserId: options.ownerUserId,
@@ -114,13 +142,20 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
       };
       const existing = await this.readStoredRecord(identity);
       if (existing) {
+        if (!isSupportedRecordBucket(existing.bucketName)) {
+          throw new Error(UNSUPPORTED_ENQUEUE_BUCKET_ERROR);
+        }
         created.push(existing);
         continue;
       }
 
+      sequence = sequence === null
+        ? await this.nextCleanupSequence()
+        : Math.max(sequence + 1, await this.nextCleanupSequence());
       const record: PendingAttachmentCleanupRecord = {
         ...identity,
-        sequence: await this.nextCleanupSequence(),
+        ...(bucketName === undefined ? {} : { bucketName }),
+        sequence,
         createdAt: now,
         updatedAt: now,
         attemptCount: 0,
@@ -137,6 +172,7 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
 
     const recordsByStorageKey = new Map<string, PendingAttachmentCleanupRecord>();
     for (const [storageKey, candidate] of await this.loadStoredEntries()) {
+      if (storageKey === CLEANUP_SEQUENCE_KEY) continue;
       if (!this.isOwnerScopedRecord(candidate)) {
         await this.removeStorageKeySafely(storageKey);
         continue;
@@ -158,11 +194,59 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
       }
     }
 
-    return Array.from(recordsByStorageKey.values()).sort((left, right) =>
-      (left.sequence ?? Number.MAX_SAFE_INTEGER) - (right.sequence ?? Number.MAX_SAFE_INTEGER)
-      || left.createdAt.localeCompare(right.createdAt)
-      || left.path.localeCompare(right.path)
-      || left.operationId.localeCompare(right.operationId));
+    return this.sortRecords(recordsByStorageKey.values());
+  }
+
+  /**
+   * Non-destructive, owner-scoped export read. Legacy/unverified entries are returned
+   * verbatim for inspection; this method never deletes or rewrites them.
+   */
+  async snapshotPendingCleanups(ownerUserId: string): Promise<AttachmentCleanupSnapshot> {
+    const startedAt = new Date().toISOString();
+    if (!this.isNonEmptyString(ownerUserId)) {
+      return { schemaVersion: 1, ownerUserId, nextSequence: null, records: [], legacyRecords: [],
+        readWindow: { startedAt, finishedAt: new Date().toISOString() } };
+    }
+    const records = new Map<string, PendingAttachmentCleanupRecord>();
+    const legacyRecords: unknown[] = [];
+    let nextSequence: number | null = this.readFallbackCleanupSequence() || null;
+    for (const [storageKey, candidate] of await this.loadStoredEntries()) {
+      if (storageKey === CLEANUP_SEQUENCE_KEY) {
+        if (typeof candidate === 'number' && Number.isSafeInteger(candidate) && candidate >= 0) {
+          nextSequence = Math.max(nextSequence ?? 0, candidate);
+        }
+        continue;
+      }
+      if (!this.isOwnerScopedRecord(candidate) || storageKey !== this.getStorageKey(candidate)) {
+        legacyRecords.push({ storageKey: String(storageKey), raw: candidate });
+        continue;
+      }
+      if (candidate.ownerUserId === ownerUserId) records.set(storageKey, candidate);
+    }
+    for (const storageKey of this.listFallbackKeys()) {
+      if (storageKey === CLEANUP_SEQUENCE_FALLBACK_KEY) continue;
+      if (!storageKey.startsWith(FALLBACK_KEY_PREFIX)) {
+        legacyRecords.push({ storageKey, raw: this.readRawFallbackValue(storageKey) });
+        continue;
+      }
+      const candidate = this.parseFallbackRecordAtKey(storageKey);
+      if (!this.isOwnerScopedRecord(candidate) || storageKey !== this.getFallbackKey(candidate)) {
+        legacyRecords.push({ storageKey, raw: this.readRawFallbackValue(storageKey) });
+        continue;
+      }
+      if (candidate.ownerUserId === ownerUserId) {
+        const key = this.getStorageKey(candidate);
+        if (!records.has(key)) records.set(key, candidate);
+      }
+    }
+    return {
+      schemaVersion: 1,
+      ownerUserId,
+      nextSequence,
+      records: this.sortRecords(records.values()),
+      legacyRecords,
+      readWindow: { startedAt, finishedAt: new Date().toISOString() },
+    };
   }
 
   async removePendingCleanups(
@@ -214,7 +298,7 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
   async clearPendingCleanupsForTests(): Promise<void> {
     this.invalidateRuntime();
     try {
-      await clear(attachmentCleanupStore);
+      await clear(attachmentCleanupStore).catch(() => undefined);
     } finally {
       this.clearFallbackRecords();
     }
@@ -229,31 +313,39 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
     if (!this.isFlushCurrent(context)) return this.buildCancelledResult(pending.length);
     if (pending.length === 0) return this.buildSuccessResult(0, 0);
 
+    const supportedRecords = pending.filter(record => isSupportedRecordBucket(record.bucketName));
+    const hasUnsupportedRecords = supportedRecords.length !== pending.length;
+
     if (!client) {
       const message = 'Supabase client unavailable';
-      await this.markRecordsFailed(pending, message, context);
+      await this.markRecordsFailed(supportedRecords, message, context);
       return {
         ok: false,
         deletedCount: 0,
         remainingCount: (await this.listPendingCleanups(context.ownerUserId)).length,
-        errors: [message],
+        errors: [
+          message,
+          ...(hasUnsupportedRecords ? [UNSUPPORTED_RECORD_BUCKET_ERROR] : []),
+        ],
       };
     }
 
     const batchSize = Math.max(1, options.batchSize ?? DEFAULT_BATCH_SIZE);
-    const bucket = client.storage.from(options.bucketName ?? DEFAULT_BUCKET_NAME);
-    const errors: string[] = [];
+    const errors: string[] = hasUnsupportedRecords ? [UNSUPPORTED_RECORD_BUCKET_ERROR] : [];
     let deletedCount = 0;
-    for (let index = 0; index < pending.length; index += batchSize) {
-      if (!this.isFlushCurrent(context)) break;
-      const result = await this.flushCleanupBatch(
-        client,
-        bucket,
-        pending.slice(index, index + batchSize),
-        context,
-      );
-      deletedCount += result.deletedCount;
-      if (result.error) errors.push(result.error);
+    if (supportedRecords.length > 0) {
+      const bucket = client.storage.from(DEFAULT_BUCKET_NAME);
+      for (let index = 0; index < supportedRecords.length; index += batchSize) {
+        if (!this.isFlushCurrent(context)) break;
+        const result = await this.flushCleanupBatch(
+          client,
+          bucket,
+          supportedRecords.slice(index, index + batchSize),
+          context,
+        );
+        deletedCount += result.deletedCount;
+        if (result.error) errors.push(result.error);
+      }
     }
 
     return {
@@ -328,20 +420,43 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
   }
 
   private async nextCleanupSequence(): Promise<number> {
-    let current = 0;
-    try {
-      const stored = await get<unknown>(CLEANUP_SEQUENCE_KEY, attachmentCleanupStore);
-      if (typeof stored === 'number' && Number.isSafeInteger(stored) && stored >= 0) current = stored;
-    } catch {
-      current = 0;
-    }
+    const current = Math.max(await this.readIndexedDbCleanupSequence(), this.readFallbackCleanupSequence());
     const next = current + 1;
     try {
       await set(CLEANUP_SEQUENCE_KEY, next, attachmentCleanupStore);
     } catch {
-      // Sequence persistence failure still leaves a monotonic in-memory fallback for this flush.
+      // The localStorage copy below remains the fallback sequence authority.
     }
+    this.writeFallbackCleanupSequence(next);
     return next;
+  }
+
+  private async readIndexedDbCleanupSequence(): Promise<number> {
+    try {
+      const stored = await get<unknown>(CLEANUP_SEQUENCE_KEY, attachmentCleanupStore);
+      return typeof stored === 'number' && Number.isSafeInteger(stored) && stored >= 0 ? stored : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private readFallbackCleanupSequence(): number {
+    if (typeof localStorage === 'undefined') return 0;
+    try {
+      const stored = Number(localStorage.getItem(CLEANUP_SEQUENCE_FALLBACK_KEY));
+      return Number.isSafeInteger(stored) && stored >= 0 ? stored : 0;
+    } catch {
+      return 0;
+    }
+  }
+
+  private writeFallbackCleanupSequence(sequence: number): void {
+    if (typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(CLEANUP_SEQUENCE_FALLBACK_KEY, String(sequence));
+    } catch {
+      // The durable record itself still carries its assigned sequence.
+    }
   }
 
   private async writeRecord(record: PendingAttachmentCleanupRecord): Promise<void> {
@@ -370,6 +485,43 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
     }
     if (candidate !== undefined) await this.removeStorageKeySafely(storageKey);
     return this.loadFallbackRecord(identity);
+  }
+
+  private sortRecords(records: Iterable<PendingAttachmentCleanupRecord>): PendingAttachmentCleanupRecord[] {
+    return Array.from(records).sort((left, right) =>
+      (left.sequence ?? Number.MAX_SAFE_INTEGER) - (right.sequence ?? Number.MAX_SAFE_INTEGER)
+      || left.createdAt.localeCompare(right.createdAt)
+      || left.path.localeCompare(right.path)
+      || left.operationId.localeCompare(right.operationId));
+  }
+
+  private parseFallbackRecordAtKey(storageKey: string): unknown {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(storageKey);
+    if (raw === null) return null;
+    try { return JSON.parse(raw) as unknown; }
+    catch { return undefined; }
+  }
+
+  private readRawFallbackValue(storageKey: string): unknown {
+    if (typeof localStorage === 'undefined') return null;
+    try {
+      const raw = localStorage.getItem(storageKey);
+      if (raw === null) return null;
+      try { return JSON.parse(raw) as unknown; } catch { return raw; }
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async writeIndexedDbRecordOrFallback(record: PendingAttachmentCleanupRecord): Promise<void> {
+    const storageKey = this.getStorageKey(record);
+    try {
+      await set(storageKey, record, attachmentCleanupStore);
+      this.removeFallbackRecord(record);
+    } catch {
+      this.saveFallbackRecord(record);
+    }
   }
 
   private async loadStoredEntries(): Promise<Array<[IDBValidKey, unknown]>> {
@@ -421,6 +573,7 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
     if (typeof localStorage === 'undefined') return [];
     const records: PendingAttachmentCleanupRecord[] = [];
     for (const storageKey of this.listFallbackKeys()) {
+      if (storageKey === CLEANUP_SEQUENCE_FALLBACK_KEY) continue;
       if (!storageKey.startsWith(FALLBACK_KEY_PREFIX)) {
         this.removeFallbackKey(storageKey);
         continue;
@@ -446,6 +599,7 @@ export class AttachmentCleanupOutboxService implements OnDestroy {
 
   private clearFallbackRecords(): void {
     for (const storageKey of this.listFallbackKeys()) {
+      if (storageKey === CLEANUP_SEQUENCE_FALLBACK_KEY) continue;
       this.removeFallbackKey(storageKey);
     }
   }

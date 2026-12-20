@@ -105,6 +105,15 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
       )
     })
     nanoflowWidgetAttemptSafely({
+      NanoflowWidgetTwaSessionRefresh.markDirty(applicationContext)
+    }, { error ->
+      NanoflowWidgetTelemetry.warn(
+        "widget_push_dirty_epoch_failed",
+        mapOf("errorType" to error.javaClass.simpleName),
+        error,
+      )
+    })
+    nanoflowWidgetAttemptSafely({
       NanoflowWidgetRefreshWorker.enqueue(applicationContext, reason = "widget-dirty-push")
     }, { error ->
       NanoflowWidgetTelemetry.warn(

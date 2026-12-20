@@ -51,7 +51,7 @@ type AliasFixture = {
   ledgerSnapshotPath: string;
   aliases: AliasEntry[];
   productionOnly?: unknown[];
-  pendingLocalMigrations?: unknown[];
+  pendingLocalMigrations?: Array<LedgerRow & { reason: string }>;
   selectedDecember7ForwardDeployment?: Record<string, unknown>;
   policyInitplanForwardDeployment?: Record<string, unknown>;
 };
@@ -267,12 +267,53 @@ describe('selected December 7 production migration provenance', () => {
     expect(policyLedger.rows.slice(0, afterLedger.rowCount)).toEqual(afterLedger.rows);
     expect(policyLedger.statementDigests.slice(0, afterLedger.rowCount)).toEqual(afterLedger.statementDigests);
 
-    expect(currentLedger.rowCount).toBe(225);
-    expect(currentLedger.rows).toEqual(policyLedger.rows);
-    expect(currentLedger.statementDigests).toEqual(policyLedger.statementDigests);
-    expect(currentLedger.canonicalRowsSha256).toBe(policyLedger.canonicalRowsSha256);
-    expect(currentLedger.sourceEvidence.ledgerContentMd5).toBe(policyLedger.sourceEvidence.ledgerContentMd5);
+    expect(currentLedger.rows).toHaveLength(currentLedger.rowCount);
+    expect(currentLedger.statementDigests).toHaveLength(currentLedger.rowCount);
+    expect(currentLedger.rows.slice(0, policyLedger.rowCount)).toEqual(policyLedger.rows);
+    expect(currentLedger.statementDigests.slice(0, policyLedger.rowCount)).toEqual(policyLedger.statementDigests);
+    expect(guard.canonicalRowsSha256(currentLedger.rows)).toBe(currentLedger.canonicalRowsSha256);
     for (const entry of beforeAliases.aliases) expect(currentAliases.aliases).toContainEqual(entry);
+  });
+
+  it('binds each recovered December 10 alias to its local source bytes and production digest', () => {
+    const expectedVersions = [
+      '20261209174344', '20261209180414', '20261209180644',
+      '20261209181547', '20261209183649', '20261210014438',
+    ];
+    const policyTargets = new Set(
+      policyAliases.aliases.flatMap(entry => entry.appliedAliases.map(alias => alias.version)),
+    );
+    // Select the historical cohort by its exact applied target versions. Slicing the manifest
+    // tail would let later aliases whose versions sort before 20261210014438 pollute this set.
+    const recovered = expectedVersions.map(version => {
+      const entries = currentAliases.aliases.filter(entry =>
+        entry.appliedAliases.some(alias => alias.version === version),
+      );
+      expect(entries).toHaveLength(1);
+      expect(policyTargets.has(version)).toBe(false);
+      return entries[0];
+    });
+    const laterTargets = currentAliases.aliases
+      .slice(policyAliases.aliases.length)
+      .flatMap(entry => entry.appliedAliases.map(alias => alias.version))
+      .filter(version => !expectedVersions.includes(version));
+    expect(laterTargets.length).toBeGreaterThan(0);
+    expect(recovered.flatMap(entry => entry.appliedAliases.map(row => row.version))).toEqual(expectedVersions);
+
+    const digests = new Map(currentLedger.statementDigests.map(digest => [digest.version, digest]));
+    for (const entry of recovered) {
+      expect(entry.sourceApplied).toBe(false);
+      expect(entry.appliedAliases).toHaveLength(1);
+      const original = readFileSync(path.join(root, entry.sourcePath));
+      expect(sha256(original).toUpperCase()).toBe(entry.sourceSha256);
+      const [alias] = entry.appliedAliases;
+      const omitsFinalLf = ['20261209174344', '20261209180414'].includes(alias.version);
+      if (omitsFinalLf) expect(original.at(-1)).toBe(10);
+      expect(digests.get(alias.version)).toMatchObject({
+        name: alias.name,
+        joined_lf_sha256: sha256(omitsFinalLf ? original.subarray(0, -1) : original).toLowerCase(),
+      });
+    }
   });
 
   it('registers exactly the real selected remote identities as aliases without claiming sourceApplied', () => {
@@ -290,11 +331,26 @@ describe('selected December 7 production migration provenance', () => {
       afterRows: 225,
       ledgerContentMd5: '06af86065aee8b3abafae01a236ede9c',
     });
-    expect(currentAliases.aliases).toHaveLength(61);
-    expect(currentAliases.aliases).toEqual(policyAliases.aliases);
-    expect(currentAliases.expectedGitSha).toBe(policyAliases.expectedGitSha);
-    expect(currentAliases.productionOnly ?? []).toEqual([]);
-    expect(currentAliases.pendingLocalMigrations ?? []).toEqual([]);
+    expect(currentAliases.aliases.slice(0, policyAliases.aliases.length)).toEqual(policyAliases.aliases);
+    expect(currentAliases.expectedGitSha).toBe(currentLedger.expectedGitSha);
+    expect(currentAliases.productionOnly).toEqual([
+      expect.objectContaining({
+        version: '20261209175430',
+        name: '20261207211500_attachment_thumbnail_object_evidence',
+        reason: expect.stringContaining('exact repair is separately recorded at 20261209181547'),
+      }),
+    ]);
+    expect(currentAliases.aliases.flatMap(entry => entry.appliedAliases).some(row => row.version === '20261209175430')).toBe(false);
+    const selectedIds = new Set(selected.map(migration => `${migration.sourceVersion}:${migration.sourceName}`));
+    const hostedRows = new Set(currentLedger.rows.map(row => `${row.version}:${row.name}`));
+    const pending = currentAliases.pendingLocalMigrations ?? [];
+    expect(pending.filter(row => selectedIds.has(`${row.version}:${row.name}`))).toEqual([]);
+    for (const row of pending) {
+      expect(row.reason.trim()).not.toBe('');
+      expect(hostedRows.has(`${row.version}:${row.name}`)).toBe(false);
+      expect(sha256(readFileSync(path.join(root, `supabase/migrations/${row.version}_${row.name}.sql`))))
+        .toMatch(/^[a-f0-9]{64}$/);
+    }
     expect(currentAliases.selectedDecember7ForwardDeployment).toMatchObject({
       sourceGitSha,
       evidence: 'docs/audits/2026-12-07-selected-production-receipt.json',

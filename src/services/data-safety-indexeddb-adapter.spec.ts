@@ -22,6 +22,7 @@ import {
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
 import { createOfflineCommandStore } from './sync/offline-command-store';
+import { OfflineSyncCommandCoordinator } from './sync/offline-sync-command-coordinator';
 import { registerDataSafetyMalformedRestoreSpecs } from './data-safety-indexeddb-adapter-malformed-restore.spec-helpers';
 import { registerDataSafetyRestoreRollbackSpecs } from './data-safety-indexeddb-adapter-restore-rollback.spec-helpers';
 import { registerDataSafetyRestoreMarkerRaceSpecs } from './data-safety-indexeddb-adapter-marker-race.spec-helpers';
@@ -155,6 +156,157 @@ describe('data-safety IndexedDB adapter', () => {
     });
   });
 
+  it('reads all primary stores in one readonly transaction and waits for it', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    await putStoreValue(db, DB_CONFIG.stores.connections, connection);
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, cursor);
+    await putStoreValue(db, DB_CONFIG.stores.meta, meta);
+    const transactionCalls: Array<{ storeNames: string[]; mode: IDBTransactionMode | undefined }> = [];
+    const originalTransaction = db.transaction.bind(db);
+    const trackedDb = new Proxy(db, {
+      get(target, property) {
+        if (property === 'transaction') {
+          return (storeNames: string | Iterable<string>, mode?: IDBTransactionMode) => {
+            const normalized = typeof storeNames === 'string'
+              ? [storeNames]
+              : Array.from(storeNames);
+            transactionCalls.push({ storeNames: normalized, mode });
+            return originalTransaction(normalized, mode);
+          };
+        }
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as IDBDatabase;
+
+    await exportDataSafetyPackageFromIndexedDb(trackedDb, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+      retryQueue: [],
+      actionQueue: [],
+      deadLetters: [],
+      conflicts: [],
+    });
+
+    expect(transactionCalls).toHaveLength(1);
+    expect(transactionCalls[0].mode).toBe('readonly');
+    expect([...transactionCalls[0].storeNames].sort()).toEqual([...Object.values(DB_CONFIG.stores)].sort());
+  });
+
+  it('rejects export when all primary requests succeed but their transaction aborts', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    await putStoreValue(db, DB_CONFIG.stores.connections, connection);
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, cursor);
+    await putStoreValue(db, DB_CONFIG.stores.meta, meta);
+    const originalGetAll = IDBObjectStore.prototype.getAll;
+    const originalGet = IDBObjectStore.prototype.get;
+    const successfulStores: string[] = [];
+    const track = (store: IDBObjectStore, request: IDBRequest) => {
+      if (store.transaction.db !== db) return;
+      request.addEventListener('success', () => {
+        successfulStores.push(store.name);
+        if (successfulStores.length === 5) store.transaction.abort();
+      });
+    };
+    vi.spyOn(IDBObjectStore.prototype, 'getAll').mockImplementation(function (this: IDBObjectStore) {
+      const request = originalGetAll.call(this);
+      track(this, request);
+      return request;
+    });
+    vi.spyOn(IDBObjectStore.prototype, 'get').mockImplementation(function (this: IDBObjectStore, key) {
+      const request = originalGet.call(this, key);
+      track(this, request);
+      return request;
+    });
+
+    await expect(exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+      retryQueue: [],
+      actionQueue: [],
+      deadLetters: [],
+      conflicts: [],
+    })).rejects.toThrow(/data-safety primary snapshot transaction/);
+    expect(successfulStores.sort()).toEqual(Object.values(DB_CONFIG.stores).sort());
+  });
+
+  it('exports one primary generation while a concurrent writer changes project, task and cursor', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, task);
+    await putStoreValue(db, DB_CONFIG.stores.syncCursors, cursor);
+    const originalTransaction = db.transaction.bind(db);
+    let writer: Promise<void> | undefined;
+    const trackedDb = new Proxy(db, {
+      get(target, property) {
+        if (property === 'transaction') return (stores: string | Iterable<string>, mode?: IDBTransactionMode) => {
+          const reader = originalTransaction(stores, mode);
+          if (!writer) {
+            const update = originalTransaction([DB_CONFIG.stores.projects, DB_CONFIG.stores.tasks, DB_CONFIG.stores.syncCursors], 'readwrite');
+            writer = new Promise<void>((resolve, reject) => {
+              update.oncomplete = () => resolve();
+              update.onabort = () => reject(update.error);
+              update.onerror = () => reject(update.error);
+            });
+            update.objectStore(DB_CONFIG.stores.projects).put({ ...project, name: 'next generation' });
+            update.objectStore(DB_CONFIG.stores.tasks).put({ ...task, content: 'next generation' });
+            update.objectStore(DB_CONFIG.stores.syncCursors).put({ ...cursor, cursor: 'next generation' });
+          }
+          return reader;
+        };
+        const value = Reflect.get(target, property, target);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as IDBDatabase;
+
+    const pkg = await exportDataSafetyPackageFromIndexedDb(trackedDb, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    });
+    await writer;
+    expect(pkg.localData.projects).toEqual([project]);
+    expect(pkg.localData.tasks).toEqual([task]);
+    expect(pkg.localData.syncCursors).toEqual([cursor]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.projects)).toEqual([{ ...project, name: 'next generation' }]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.tasks)).toEqual([{ ...task, content: 'next generation' }]);
+    expect(await getAllStoreValues(db, DB_CONFIG.stores.syncCursors)).toEqual([{ ...cursor, cursor: 'next generation' }]);
+  });
+
+  it('fails closed when a required primary store is missing', async () => {
+    const missingDbName = 'data-safety-indexeddb-adapter-missing-store-test';
+    await deleteRawIndexedDbDatabase(missingDbName).catch(() => undefined);
+    const missingDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(missingDbName, 1);
+      request.onupgradeneeded = () => {
+        const database = request.result;
+        database.createObjectStore(DB_CONFIG.stores.projects, { keyPath: 'id' });
+        database.createObjectStore(DB_CONFIG.stores.tasks, { keyPath: 'id' });
+        database.createObjectStore(DB_CONFIG.stores.connections, { keyPath: 'id' });
+        database.createObjectStore(DB_CONFIG.stores.meta, { keyPath: 'key' });
+      };
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result);
+    });
+
+    try {
+      await expect(exportDataSafetyPackageFromIndexedDb(missingDb, {
+        exportedAt: '2026-06-16T00:00:00.000Z',
+        ownerUserId: 'user-1',
+        app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+        retryQueue: [],
+        actionQueue: [],
+        deadLetters: [],
+        conflicts: [],
+      })).rejects.toThrow(/objectStore named|missing required/i);
+    } finally {
+      missingDb.close();
+      await deleteRawIndexedDbDatabase(missingDbName).catch(() => undefined);
+    }
+  });
   it('auto-captures owner review/archive bytes after async reads and validates an explicit envelope', async () => {
     const reviewKey = 'nanoflow.action-queue.legacy-review.user-1';
     const archiveKey = 'nanoflow.action-queue.legacy-review-archive.user-1';
@@ -326,41 +478,27 @@ describe('data-safety IndexedDB adapter', () => {
       operationId: 'offline-op-user-2',
       nowMs: Date.parse('2026-06-16T00:01:00.000Z'),
     });
-    const writeCommand = async (ownerUserId: string, envelope: typeof command): Promise<void> => {
-      await store.commitLocalChange({
-        ownerUserId,
-        projection: {
-          ownerUserId,
-          entityType: 'task',
-          entityId: envelope.entityId,
-          value: envelope.normalizedResultPatch,
-          version: 1,
-          updatedAt: envelope.createdAtIso,
-        },
-        command: {
-          ownerUserId,
-          operationId: envelope.operationId,
-          entityType: 'task',
-          entityId: envelope.entityId,
-          command: envelope,
-          status: 'pending',
-          createdAt: envelope.createdAtIso,
-          updatedAt: envelope.createdAtIso,
-        },
-        audit: {
-          ownerUserId,
-          operationId: envelope.operationId,
-          entityType: 'task',
-          entityId: envelope.entityId,
-          operation: envelope.command,
-          localTimestamp: envelope.createdAtIso,
-          queueResult: 'pending',
-        },
-      });
-    };
-    await writeCommand('user-1', command);
-    await writeCommand('user-2', foreignCommand);
     await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    await putStoreValue(db, DB_CONFIG.stores.tasks, {
+      ...task,
+      id: 'task-offline',
+      title: 'Authoritative task title',
+      content: 'authoritative baseline',
+      updatedAt: '2026-06-15T00:00:00.000Z',
+    });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const writeCommand = async (envelope: typeof command): Promise<void> => {
+      const result = await coordinator.commitEnvelope(
+        envelope,
+        envelope.normalizedResultPatch,
+        undefined,
+        envelope.createdAtIso,
+      );
+      expect(result.reconcile.applied).toBe(true);
+      expect(result.command).toEqual(envelope);
+    };
+    await writeCommand(command);
+    await writeCommand(foreignCommand);
 
     const pkg = await exportDataSafetyPackageFromIndexedDb(db, {
       exportedAt: '2026-06-16T00:02:00.000Z',
@@ -370,18 +508,36 @@ describe('data-safety IndexedDB adapter', () => {
     const exportedStore = (pkg.localData.meta as Record<string, unknown> | null)?.['offlineCommandStore'] as {
       ownerUserId: string;
       commands: Array<{ operationId: string; ownerUserId: string }>;
-      projections: Array<{ entityId: string; ownerUserId: string }>;
+      projections: Array<{ entityId: string; ownerUserId: string; value?: unknown }>;
       audits: Array<{ operationId: string; ownerUserId: string }>;
     };
     expect(exportedStore).toMatchObject({
       ownerUserId: 'user-1',
       commands: [{ operationId: 'offline-op-user-1', ownerUserId: 'user-1' }],
-      projections: [{ entityId: 'task-offline', ownerUserId: 'user-1' }],
+      projections: [{
+        entityId: 'task-offline',
+        ownerUserId: 'user-1',
+        value: {
+          fields: expect.objectContaining({ content: 'offline edit' }),
+          fieldVersions: expect.objectContaining({ content: expect.any(Object) }),
+        },
+      }],
       audits: [{ operationId: 'offline-op-user-1', ownerUserId: 'user-1' }],
     });
-    expect(pkg.localData.tasks).toEqual([expect.objectContaining({ id: 'task-offline', content: 'offline edit' })]);
-    expect(pkg.localState.retryQueue).toEqual([expect.objectContaining({ operationId: 'offline-op-user-1', sourceUserId: 'user-1' })]);
-    expect(pkg.replayPlan.summary.retryQueue).toBe(1);
+    expect(pkg.localData.tasks).toEqual([
+      expect.objectContaining({
+        id: 'task-offline',
+        projectId: 'project-1',
+        title: 'Authoritative task title',
+        content: 'offline edit',
+        updatedAt: command.createdAtIso,
+      }),
+    ]);
+    expect(pkg.localState.retryQueue).toEqual([]);
+    expect(pkg.syncSnapshot.syncState.pendingCount).toBe(1);
+    expect(pkg.syncSnapshot.queueCounts.retryQueue).toBe(pkg.localState.retryQueue.length);
+    expect(pkg.syncSnapshot.queueCounts.retryQueue).toBe(0);
+    expect(pkg.replayPlan.summary.retryQueue).toBe(0);
 
     const restore = await restoreDataSafetyPackageToIndexedDb(db, pkg);
     expect(restore.success).toBe(true);
@@ -450,6 +606,128 @@ describe('data-safety IndexedDB adapter', () => {
     await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
   });
 
+  it('rejects malformed nested command-store records before any marker or business write', async () => {
+    await putStoreValue(db, DB_CONFIG.stores.projects, project);
+    const commandStore = createOfflineCommandStore();
+    await commandStore.quarantine({
+      ownerUserId: 'user-1',
+      reason: 'preflight-sentinel',
+      raw: { sentinel: true },
+      quarantinedAt: '2026-06-16T00:00:00.000Z',
+      key: 'user-1:quarantine:preflight-sentinel',
+    });
+    let pkg = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    });
+    const meta = pkg.localData.meta as Record<string, unknown>;
+    const embedded = meta.offlineCommandStore as {
+      projections: Array<Record<string, unknown>>;
+    };
+    embedded.projections.push({
+      key: 'user-1:projection:task:malformed',
+      ownerUserId: 'user-1',
+      entityType: 'task',
+      entityId: 'malformed',
+      value: { fields: {}, fieldVersions: {} },
+      version: 1,
+      updatedAt: 'not-a-timestamp',
+      schemaVersion: 1,
+    });
+    pkg = buildDataSafetyExportPackage({
+      exportedAt: pkg.exportedAt,
+      ownerUserId: pkg.ownerUserId,
+      app: pkg.app,
+      localData: pkg.localData,
+      localState: pkg.localState,
+      syncSnapshot: pkg.syncSnapshot,
+      replayLog: pkg.replayLog,
+      lastWriteExplain: pkg.lastWriteExplain,
+    });
+    const commandBefore = await commandStore.exportOwner('user-1');
+    const writes = [
+      vi.spyOn(IDBObjectStore.prototype, 'put'),
+      vi.spyOn(IDBObjectStore.prototype, 'delete'),
+      vi.spyOn(IDBObjectStore.prototype, 'add'),
+      vi.spyOn(IDBObjectStore.prototype, 'clear'),
+    ];
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/offline command store|offlineCommandStore/i);
+    expect(writes.every(spy => spy.mock.calls.length === 0)).toBe(true);
+    expect(setItem).not.toHaveBeenCalled();
+    expect(localStorage.getItem(
+      `${DATA_SAFETY_RESTORE_MARKER_STORAGE_KEY_PREFIX}.user-1`,
+    )).toBeNull();
+    await expect(getAllStoreValues<Project>(db, DB_CONFIG.stores.projects)).resolves.toEqual([project]);
+    await expect(commandStore.exportOwner('user-1')).resolves.toEqual(commandBefore);
+  });
+  it('rejects stored command-store key conflicts before any marker or business write', async () => {
+    const commandStore = createOfflineCommandStore();
+    await commandStore.restoreOwner({
+      schemaVersion: 1,
+      ownerUserId: 'user-2',
+      projections: [],
+      commands: [],
+      audits: [],
+      quarantine: [{
+        key: 'shared-quarantine-key',
+        ownerUserId: 'user-2',
+        reason: 'foreign-sentinel',
+        raw: { owner: 'user-2' },
+        quarantinedAt: '2026-06-16T00:00:00.000Z',
+        schemaVersion: 1,
+      }],
+      conflictEvidence: [],
+    });
+    let pkg = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-06-16T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    });
+    const meta = pkg.localData.meta as Record<string, unknown>;
+    const embedded = meta.offlineCommandStore as {
+      quarantine: Array<Record<string, unknown>>;
+    };
+    embedded.quarantine = [{
+      key: 'shared-quarantine-key',
+      ownerUserId: null,
+      reason: 'incoming',
+      raw: { owner: null },
+      quarantinedAt: '2026-06-16T00:00:20.000Z',
+      schemaVersion: 1,
+    }];
+    pkg = buildDataSafetyExportPackage({
+      exportedAt: pkg.exportedAt,
+      ownerUserId: pkg.ownerUserId,
+      app: pkg.app,
+      localData: pkg.localData,
+      localState: pkg.localState,
+      syncSnapshot: pkg.syncSnapshot,
+      replayLog: pkg.replayLog,
+      lastWriteExplain: pkg.lastWriteExplain,
+    });
+    const foreignBefore = await commandStore.exportOwner('user-2');
+    const writes = [
+      vi.spyOn(IDBObjectStore.prototype, 'put'),
+      vi.spyOn(IDBObjectStore.prototype, 'delete'),
+      vi.spyOn(IDBObjectStore.prototype, 'add'),
+      vi.spyOn(IDBObjectStore.prototype, 'clear'),
+    ];
+    const setItem = vi.spyOn(localStorage, 'setItem');
+
+    const result = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+
+    expect(result.success).toBe(false);
+    expect(result.errors.join(' ')).toMatch(/restore key conflict/i);
+    expect(writes.every(spy => spy.mock.calls.length === 0)).toBe(true);
+    expect(setItem).not.toHaveBeenCalled();
+    await expect(commandStore.exportOwner('user-2')).resolves.toEqual(foreignBefore);
+  });
   it('restores a valid package into IndexedDB without ID remapping', async () => {
     await putStoreValue(db, DB_CONFIG.stores.projects, { ...project, name: 'stale local project' });
     const retryQueueItem = {
@@ -523,6 +801,29 @@ describe('data-safety IndexedDB adapter', () => {
       quarantinedAt: '2026-06-16T00:00:00.000Z',
       ownerUserId: 'user-2',
     };
+    const archiveMarkBase = {
+      operationId: 'operation-review-existing',
+      id: 'retry-review-existing',
+      reason: 'existing terminal outcome',
+      quarantinedAt: '2026-06-15T23:58:00.000Z',
+      archivedAt: '2026-06-16T00:30:00.000Z',
+      exportToken: 'export-token-existing',
+      exportedAt: '2026-06-16T00:20:00.000Z',
+    };
+    const existingArchiveMark = { ...archiveMarkBase, evidenceDigest: `sha256:${'1'.repeat(64)}` };
+    const incomingArchiveMark = {
+      ...archiveMarkBase,
+      evidenceDigest: `sha256:${'2'.repeat(64)}`,
+      exportToken: 'export-token-backup',
+      id: 'retry-review-backup',
+      operationId: 'operation-review-backup',
+    };
+    const foreignArchiveMark = {
+      ...archiveMarkBase,
+      evidenceDigest: `sha256:${'3'.repeat(64)}`,
+      exportToken: 'export-token-foreign',
+      id: 'retry-review-foreign',
+    };
     localStorage.setItem(
       'nanoflow.retry-queue.legacy-review.user-1',
       JSON.stringify([existingReviewItem]),
@@ -531,6 +832,12 @@ describe('data-safety IndexedDB adapter', () => {
       'nanoflow.retry-queue.legacy-review.user-2',
       JSON.stringify([foreignReviewItem]),
     );
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-1', JSON.stringify({
+      schemaVersion: 1, marks: [existingArchiveMark],
+    }));
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-2', JSON.stringify({
+      schemaVersion: 1, marks: [foreignArchiveMark],
+    }));
     const replayEntry: DataSafetyReplayEntry = {
       operationId: 'op-retry-1',
       entityType: 'task',
@@ -572,6 +879,7 @@ describe('data-safety IndexedDB adapter', () => {
       localState: {
         retryQueue: [retryQueueItem],
         legacyRetryReview: [incomingReviewItem],
+        legacyRetryReviewArchive: [incomingArchiveMark],
         actionQueue: [actionQueueItem],
         deadLetters: [deadLetterItem],
         conflicts: [],
@@ -606,6 +914,10 @@ describe('data-safety IndexedDB adapter', () => {
       .toEqual([existingReviewItem, incomingReviewItem]);
     expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review.user-2') ?? '[]'))
       .toEqual([foreignReviewItem]);
+    expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review-archive.user-1') ?? '{}'))
+      .toMatchObject({ schemaVersion: 1, marks: [existingArchiveMark, incomingArchiveMark] });
+    expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review-archive.user-2') ?? '{}'))
+      .toMatchObject({ schemaVersion: 1, marks: [foreignArchiveMark] });
     expect(JSON.parse(localStorage.getItem('nanoflow.action-queue.user-1') ?? '[]')).toEqual([actionQueueItem]);
     queueBackupDb = await openQueueBackupDatabase();
     await expect(getStoreValue(queueBackupDb, 'queue-backup', 'queue-backup:user-1')).resolves.toMatchObject({

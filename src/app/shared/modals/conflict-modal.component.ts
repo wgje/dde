@@ -1,9 +1,9 @@
 import { Component, signal, Output, EventEmitter, computed, ChangeDetectionStrategy, inject, Input } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import type { Connection, Project, Task } from '../../../models';
-import { ConflictTaskDiffComponent, TaskResolutionMap } from '../components/conflict-task-diff.component';
+import { ConflictTaskDiffComponent, getSelectableConflictTaskIds, TaskResolutionMap } from '../components/conflict-task-diff.component';
 import { ConflictAutoResolverService } from '../../../services/conflict-auto-resolver.service';
-import { type ConflictResolutionPlan, type TaskResolutionChoice } from '../../../services/conflict-resolution.types';
+import { type ConflictResolutionPlan, type ConnectionResolutionChoice, type TaskResolutionChoice } from '../../../services/conflict-resolution.types';
 import type { OperationConflictRecord } from '../../../services/conflict-storage.helpers';
 
 type ConflictAction = 'local' | 'remote' | 'merge' | 'plan';
@@ -17,6 +17,46 @@ type ConflictModalData = {
   operationConflicts?: OperationConflictRecord[];
 };
 
+/** Stable UI identity from fields the modal actually receives; never invents a conflictedAt. */
+function buildConflictModalIdentity(value: ConflictModalData | null): string {
+  if (!value) return '';
+  const projectPart = (project: Project | null | undefined): string => {
+    if (!project) return '';
+    const tasks = [...project.tasks]
+      .map(task => `${task.id}@${task.updatedAt ?? ''}`)
+      .sort()
+      .join(',');
+    const connections = [...project.connections]
+      .map(connection => `${connection.id}@${connection.updatedAt ?? ''}`)
+      .sort()
+      .join(',');
+    return [project.id, project.version ?? '', project.updatedAt ?? '', tasks, connections].join('|');
+  };
+  const operations = [...(value.operationConflicts ?? [])]
+    .map(conflict => [
+      conflict.entityType,
+      conflict.entityId,
+      conflict.operationId ?? '',
+      conflict.actionType,
+      conflict.conflictedAt ?? '',
+    ].join('@'))
+    .sort()
+    .join(',');
+  const source = [
+    value.projectId,
+    projectPart(value.localProject),
+    projectPart(value.remoteProject),
+    operations,
+    value.remoteSnapshotFresh === true ? 'fresh' : 'stale',
+  ].join('#');
+  let hash = 2166136261;
+  for (let index = 0; index < source.length; index += 1) {
+    hash ^= source.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${value.projectId}:${(hash >>> 0).toString(16)}`;
+}
+
 interface OperationConflictSummary {
   id: string;
   actionLabel: string;
@@ -29,6 +69,165 @@ interface OperationConflictSummary {
   message: string;
 }
 
+interface ConnectionConflictCandidate {
+  side: 'local' | 'remote';
+  id: string;
+  source: string;
+  target: string;
+  relationKind: string;
+  identityVersion: string;
+}
+
+interface ConnectionConflictGroup {
+  key: string;
+  label: string;
+  reason: string;
+  candidates: ConnectionConflictCandidate[];
+}
+
+function connectionIdentityVersion(connection: Connection): 1 | 2 | 'unknown' {
+  if (connection.identityVersion === 1 || connection.identityVersion === 2) return connection.identityVersion;
+  if (connection.identityVersion === undefined || connection.identityVersion === null) return 1;
+  return 'unknown';
+}
+
+function connectionRelationKind(connection: Connection): string {
+  const version = connectionIdentityVersion(connection);
+  return version === 2 ? '独立关系' : version === 1 ? '端点唯一' : '未知关系';
+}
+
+function connectionEvidenceLabel(connection: Connection): string {
+  const endpoints = `${connection.source || '?'} -> ${connection.target || '?'}`;
+  const version = connectionIdentityVersion(connection);
+  return `#${connection.id} · ${connectionRelationKind(connection)} · v${version} · ${endpoints}`
+    + (connection.title ? ` · ${connection.title}` : '');
+}
+
+function connectionCandidate(connection: Connection, side: 'local' | 'remote'): ConnectionConflictCandidate {
+  return {
+    side,
+    id: connection.id,
+    source: connection.source,
+    target: connection.target,
+    relationKind: connectionRelationKind(connection),
+    identityVersion: String(connectionIdentityVersion(connection)),
+  };
+}
+
+function addConnectionConflictGroup(
+  groups: Map<string, ConnectionConflictGroup>,
+  group: ConnectionConflictGroup,
+): void {
+  const existing = groups.get(group.key);
+  if (!existing) {
+    groups.set(group.key, group);
+    return;
+  }
+  const seen = new Set(existing.candidates.map(candidate => `${candidate.side}:${candidate.id}:${candidate.source}:${candidate.target}`));
+  for (const candidate of group.candidates) {
+    const key = `${candidate.side}:${candidate.id}:${candidate.source}:${candidate.target}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    existing.candidates.push(candidate);
+  }
+}
+
+function collectIdConflictGroups(
+  local: Project['connections'],
+  remote: Project['connections'],
+): Map<string, ConnectionConflictGroup> {
+  const groups = new Map<string, ConnectionConflictGroup>();
+  const localById = new Map<string, Connection[]>();
+  const remoteById = new Map<string, Connection[]>();
+  for (const connection of local) localById.set(connection.id, [...(localById.get(connection.id) ?? []), connection]);
+  for (const connection of remote) remoteById.set(connection.id, [...(remoteById.get(connection.id) ?? []), connection]);
+
+  for (const [id, localCopies] of localById) {
+    const remoteCopies = remoteById.get(id);
+    if (!remoteCopies) continue;
+    for (const localCopy of localCopies) {
+      for (const remoteCopy of remoteCopies) {
+        const payloadDiffers = localCopy.source !== remoteCopy.source || localCopy.target !== remoteCopy.target;
+        const versionDiffers = connectionIdentityVersion(localCopy) !== connectionIdentityVersion(remoteCopy);
+        if (!payloadDiffers && !versionDiffers) continue;
+        // Tombstone wins over active identity edits; do not offer a side that would resurrect it.
+        if (localCopy.deletedAt || remoteCopy.deletedAt) continue;
+        addConnectionConflictGroup(groups, {
+          key: `id:${id}`,
+          label: `关系 ID ${id}`,
+          reason: payloadDiffers ? '端点不同' : '身份版本不同',
+          candidates: [connectionCandidate(localCopy, 'local'), connectionCandidate(remoteCopy, 'remote')],
+        });
+      }
+    }
+  }
+  return groups;
+}
+
+function collectEndpointConflictGroups(
+  local: Project['connections'],
+  remote: Project['connections'],
+): Map<string, ConnectionConflictGroup> {
+  const groups = new Map<string, ConnectionConflictGroup>();
+  const buckets = new Map<string, { source: string; target: string; candidates: ConnectionConflictCandidate[] }>();
+  for (const [side, connections] of [['local', local], ['remote', remote]] as const) {
+    for (const connection of connections) {
+      if (connection.deletedAt || connectionIdentityVersion(connection) !== 1) continue;
+      const key = JSON.stringify([connection.source, connection.target]);
+      const bucket = buckets.get(key) ?? { source: connection.source, target: connection.target, candidates: [] };
+      bucket.candidates.push(connectionCandidate(connection, side));
+      buckets.set(key, bucket);
+    }
+  }
+  for (const [key, bucket] of buckets) {
+    if (new Set(bucket.candidates.map(candidate => candidate.id)).size < 2) continue;
+    addConnectionConflictGroup(groups, {
+      key: `endpoint:${key}`,
+      label: `${bucket.source} → ${bucket.target}`,
+      reason: '旧版端点身份冲突',
+      candidates: bucket.candidates,
+    });
+  }
+  return groups;
+}
+
+function buildConnectionConflictGroups(
+  local: Project['connections'],
+  remote: Project['connections'],
+): ConnectionConflictGroup[] {
+  const groups = new Map<string, ConnectionConflictGroup>();
+  for (const group of [
+    ...collectIdConflictGroups(local, remote).values(),
+    ...collectEndpointConflictGroups(local, remote).values(),
+  ]) addConnectionConflictGroup(groups, group);
+  return [...groups.values()].sort((left, right) => left.label.localeCompare(right.label));
+}
+
+function buildConnectionChoices(
+  groups: readonly ConnectionConflictGroup[],
+  selections: ReadonlyMap<string, ConnectionResolutionChoice>,
+): Record<string, ConnectionResolutionChoice> {
+  const choices: Record<string, ConnectionResolutionChoice> = {};
+  for (const group of groups) {
+    const side = selections.get(group.key);
+    if (!side) continue;
+    const candidates = group.candidates.filter(candidate => candidate.side === side);
+    if (candidates.length !== 1) continue;
+    choices[candidates[0].id] = side;
+  }
+  return choices;
+}
+
+function pendingConnectionGroups(
+  groups: readonly ConnectionConflictGroup[],
+  selections: ReadonlyMap<string, ConnectionResolutionChoice>,
+): number {
+  return groups.filter(group => {
+    const side = selections.get(group.key);
+    return !side || group.candidates.filter(candidate => candidate.side === side).length !== 1;
+  }).length;
+}
+
 /**
  * 冲突解决模态框组件
  * 提供本地/远程版本选择及智能合并功能
@@ -39,6 +238,23 @@ interface OperationConflictSummary {
   standalone: true,
   imports: [CommonModule, ConflictTaskDiffComponent],
   changeDetection: ChangeDetectionStrategy.OnPush,
+  styles: [`
+    :host {
+      --paper: var(--theme-bg, #F9F8F6);
+      --surface: var(--theme-card-bg, #FFFFFF);
+      --ink: var(--theme-text-dark, #292524);
+      --muted: var(--theme-text, #57534e);
+      --line: var(--theme-border, #e7e5e4);
+      --accent: var(--theme-primary, #4f46e5);
+      color: var(--ink);
+      font-family: inherit;
+    }
+    .conflict-modal-shell { width: min(calc(100vw - 2rem), 420px); border: 1px solid var(--line); background: var(--surface); color: var(--ink); }
+    .conflict-modal-head { border-color: var(--line); background: var(--surface); padding: 16px 18px 12px; }
+    .conflict-modal-title { font-size: 20px; font-weight: 650; line-height: 1.3; }
+    .conflict-modal-body { background: var(--paper); }
+    .conflict-modal-accent { background: color-mix(in srgb, var(--accent) 55%, #000); color: #fff; }
+  `],
   template: `
     <div
       data-testid="conflict-modal"
@@ -46,293 +262,176 @@ interface OperationConflictSummary {
       aria-modal="true"
       aria-labelledby="conflict-modal-title"
       aria-describedby="conflict-modal-description"
-      class="bg-white dark:bg-stone-900 rounded-xl shadow-2xl w-[min(100vw-2rem,48rem)] p-6 animate-scale-in max-h-[90vh] overflow-y-auto"
+      class="conflict-modal-shell flex max-h-[90vh] flex-col overflow-hidden rounded-2xl shadow-2xl"
       (keydown.escape)="onEscape($event)"
       (click)="$event.stopPropagation()">
-        <div class="flex items-center gap-3 mb-4">
-          <div class="w-10 h-10 rounded-full bg-amber-100 dark:bg-amber-900/50 flex items-center justify-center flex-shrink-0">
-            <svg class="w-5 h-5 text-amber-600 dark:text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
-            </svg>
-          </div>
-          <div>
-            <h3 id="conflict-modal-title" class="text-lg font-semibold text-stone-800 dark:text-stone-100">数据冲突</h3>
-            <p id="conflict-modal-description" class="sr-only">请明确选择由哪一边作为最终结果，或让系统按逐任务方案处理</p>
-          </div>
+      <div class="conflict-modal-head flex shrink-0 items-center gap-3 border-b">
+        <div class="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-amber-100 dark:bg-amber-900/50">
+          <svg class="h-5 w-5 text-amber-700 dark:text-amber-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+            <path d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
+          </svg>
         </div>
+        <div class="min-w-0 flex-1">
+          <h3 id="conflict-modal-title" class="conflict-modal-title text-stone-800 dark:text-stone-100">解决冲突</h3>
+          <p class="mt-0.5 break-words text-sm text-stone-500 dark:text-stone-400">{{ conflictData()?.localProject?.name || conflictData()?.remoteProject?.name || '当前项目' }}</p>
+          <p id="conflict-modal-description" class="sr-only">逐项确认要保留的任务版本，然后应用选择</p>
+        </div>
+        <button
+          type="button"
+          data-testid="conflict-cancel"
+          (click)="cancel.emit()"
+          [disabled]="isResolving()"
+          aria-label="稍后解决"
+          class="flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full text-stone-500 transition-colors hover:bg-stone-100 hover:text-stone-800 disabled:cursor-not-allowed disabled:opacity-60 dark:text-stone-400 dark:hover:bg-stone-800 dark:hover:text-stone-100">
+          <svg class="h-5 w-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path stroke-linecap="round" d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
 
+      <div class="conflict-modal-body min-h-0 flex-1 overflow-y-auto px-4 py-3">
         @if (isResolving()) {
-          <div
-            class="mb-4 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-700 dark:border-amber-700 dark:bg-amber-900/30 dark:text-amber-200"
-            aria-live="polite"
-            aria-busy="true">
-            <svg class="mt-0.5 h-4 w-4 animate-spin flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="9" class="opacity-30" />
-              <path d="M21 12a9 9 0 00-9-9" />
+          <div class="mb-3 flex items-center gap-2 rounded-xl bg-amber-50 px-3 py-2.5 text-sm text-amber-800 dark:bg-amber-900/30 dark:text-amber-200"
+               aria-live="polite" aria-busy="true">
+            <svg class="h-4 w-4 shrink-0 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" class="opacity-30"/><path d="M21 12a9 9 0 00-9-9"/>
             </svg>
-            <div>
-              <div class="font-medium">{{ activeResolutionLabel() }}</div>
-            </div>
+            <span class="font-medium">{{ activeResolutionLabel() }}</span>
           </div>
         }
 
-        <!-- 差异概览 -->
-        <div class="mb-4 p-3 bg-stone-50 dark:bg-stone-800 rounded-lg border border-stone-200 dark:border-stone-700">
-          <div class="text-xs font-medium text-stone-600 dark:text-stone-300 mb-2 flex items-center gap-1.5">
-            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"/>
-            </svg>
-            差异概览
-          </div>
-          <div class="grid grid-cols-3 gap-2 text-[10px]">
-            <div class="p-2 bg-white dark:bg-stone-700 rounded border border-stone-100 dark:border-stone-600">
-              <div class="text-stone-400 dark:text-stone-400 mb-0.5">项目名称</div>
-              <div class="font-medium text-stone-700 dark:text-stone-200">{{ conflictData()?.localProject?.name || conflictData()?.remoteProject?.name }}</div>
-            </div>
-            <div class="p-2 bg-white dark:bg-stone-700 rounded border border-stone-100 dark:border-stone-600">
-              <div class="text-stone-400 dark:text-stone-400 mb-0.5">本地任务数</div>
-              <div class="font-medium text-indigo-600 dark:text-indigo-400">{{ localTasks().length }}</div>
-            </div>
-            <div class="p-2 bg-white dark:bg-stone-700 rounded border border-stone-100 dark:border-stone-600">
-              <div class="text-stone-400 dark:text-stone-400 mb-0.5">云端任务数</div>
-              <div class="font-medium text-teal-600 dark:text-teal-400">{{ remoteSnapshotFresh() ? remoteTasks().length : '未确认' }}</div>
-            </div>
-          </div>
+        <div class="mb-3 flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-stone-600 dark:text-stone-300">
+          <span>本地 <strong class="text-stone-800 dark:text-stone-100">{{ localTasks().length }}</strong> 项</span>
+          <span>云端 <strong class="text-stone-800 dark:text-stone-100">{{ remoteSnapshotFresh() ? remoteTasks().length : '未确认' }}</strong> 项</span>
         </div>
 
-        @if (operationConflictSummaries().length > 0) {
-          <div class="mb-4 border border-amber-200 bg-amber-50/70 px-3 py-2.5 text-xs dark:border-amber-800/50 dark:bg-amber-900/20">
-            <div class="mb-2 flex items-center justify-between gap-2">
-              <span class="font-semibold text-amber-800 dark:text-amber-200">操作级冲突证据</span>
-              <span class="text-[10px] text-amber-600 dark:text-amber-300">{{ operationConflictSummaries().length }} 项</span>
-            </div>
-            <div class="space-y-2">
-              @for (summary of operationConflictSummaries(); track summary.id) {
-                <div class="border-l-2 border-amber-300 pl-2 text-[11px] text-stone-600 dark:border-amber-600 dark:text-stone-300">
-                  <div class="mb-1 flex flex-wrap items-center gap-1.5">
-                    <span class="font-medium text-stone-800 dark:text-stone-100">{{ summary.actionLabel }}</span>
-                    <span class="rounded bg-amber-100 px-1 py-0.5 text-[10px] text-amber-700 dark:bg-amber-800/50 dark:text-amber-200">{{ summary.reasonLabel }}</span>
-                  </div>
-                  <div class="grid gap-1 sm:grid-cols-2">
-                    <div class="min-w-0">
-                      <span class="text-stone-400 dark:text-stone-500">本地：</span>
-                      <span class="break-words">{{ summary.localSummary }}</span>
-                    </div>
-                    @if (summary.remoteSummary) {
-                      <div class="min-w-0">
-                        <span class="text-stone-400 dark:text-stone-500">当前云端：</span>
-                        <span class="break-words">{{ summary.remoteSummary }}</span>
-                      </div>
-                    }
-                  </div>
-                  @if (summary.historicalRemoteSummary) {
-                    <div class="mt-1 min-w-0 text-[10px] text-stone-500 dark:text-stone-400">
-                      <span>历史操作时记录：</span>
-                      <span class="break-words">{{ summary.historicalRemoteSummary }}</span>
-                    </div>
+        @if (!remoteSnapshotFresh()) {
+          <div role="status" class="mb-3 rounded-xl bg-amber-50 px-3 py-2.5 text-sm text-amber-800 dark:bg-amber-900/30 dark:text-amber-200">
+            本轮云端快照尚未确认。重新同步后才能逐项选择。
+          </div>
+        }
+
+        @if (connectionConflictGroups().length > 0) {
+          <section data-testid="conflict-connection-choices" class="mb-3 space-y-2 rounded-xl border border-stone-200 p-3 dark:border-stone-700">
+            <h4 class="text-sm font-semibold text-stone-800 dark:text-stone-100">连接冲突 · {{ connectionConflictGroups().length }} 项</h4>
+            @for (group of connectionConflictGroups(); track group.key) {
+              <div class="space-y-2 border-t border-stone-100 pt-2 first:border-0 first:pt-0 dark:border-stone-700">
+                <p class="text-sm text-stone-600 dark:text-stone-300">{{ group.label }} · {{ group.reason }}</p>
+                <div class="grid gap-2 sm:grid-cols-2">
+                  @for (candidate of group.candidates; track candidate.side + ':' + candidate.id + ':' + $index) {
+                    <button
+                      type="button"
+                      (click)="selectConnectionCandidate(group.key, candidate.side)"
+                      [disabled]="isResolving()"
+                      [attr.aria-pressed]="connectionSelection(group.key) === candidate.side"
+                      [ngClass]="{
+                        'border-indigo-500 bg-indigo-50 text-indigo-800 dark:border-indigo-500 dark:bg-indigo-900/40 dark:text-indigo-200': connectionSelection(group.key) === candidate.side && candidate.side === 'local',
+                        'border-teal-500 bg-teal-50 text-teal-800 dark:border-teal-500 dark:bg-teal-900/40 dark:text-teal-200': connectionSelection(group.key) === candidate.side && candidate.side === 'remote',
+                        'border-stone-200 bg-white text-stone-600 dark:border-stone-600 dark:bg-stone-800 dark:text-stone-300': connectionSelection(group.key) !== candidate.side
+                      }"
+                      class="min-h-14 rounded-lg border px-3 py-2 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60">
+                      <span class="block text-sm font-semibold">{{ candidate.side === 'local' ? '保留本地' : '保留云端' }}</span>
+                      <span class="mt-1 block break-all font-mono text-[13px] opacity-80">#{{ candidate.id }} · {{ candidate.relationKind }} · v{{ candidate.identityVersion }}</span>
+                      <span class="mt-0.5 block break-all text-[13px] opacity-70">{{ candidate.source }} -> {{ candidate.target }}</span>
+                    </button>
                   }
-                  <p class="mt-1 break-words text-stone-500 dark:text-stone-400">{{ summary.message }}</p>
+                </div>
+              </div>
+            }
+          </section>
+        }
+
+        @if (remoteSnapshotFresh() && selectiveMode()) {
+          <div class="mb-3">
+            <app-conflict-task-diff
+              [showFilters]="false"
+              [localTasks]="localTasks()"
+              [remoteTasks]="remoteTasks()"
+              [conflictKey]="conflictModalIdentity()"
+              [selectable]="!isResolving()"
+              [recommendations]="recommendations()"
+              [applyEnabled]="canApplySuggestedResolution()"
+              [pendingSelectionCount]="getPendingSelectionCount()"
+              [additionalChoiceCount]="connectionConflictGroups().length"
+              [additionalSelectedCount]="getSelectedConnectionCount()"
+              (selectionChange)="onSelectionChange($event)"
+              (applySelection)="applySuggestedResolution()" />
+          </div>
+        }
+
+        @if (operationConflictSummaries().length > 0) {
+          <details class="mb-3 rounded-xl border border-amber-200 bg-amber-50/60 dark:border-amber-800/60 dark:bg-amber-900/20">
+            <summary class="flex min-h-12 cursor-pointer items-center px-3 text-sm font-semibold text-amber-800 dark:text-amber-200">
+              查看处理依据 · {{ operationConflictSummaries().length }} 项
+            </summary>
+            <div class="space-y-2 border-t border-amber-200 px-3 py-3 dark:border-amber-800/60">
+              @for (summary of operationConflictSummaries(); track summary.id) {
+                <div class="border-l-2 border-amber-400 pl-2">
+                  <p class="text-sm font-semibold text-stone-800 dark:text-stone-100">{{ summary.actionLabel }} · {{ summary.reasonLabel }}</p>
+                  <p class="mt-1 break-words text-sm text-stone-600 dark:text-stone-300"><span class="text-stone-500 dark:text-stone-400">本地：</span>{{ summary.localSummary }}</p>
+                  @if (summary.remoteSummary) {
+                    <p class="mt-0.5 break-words text-sm text-stone-600 dark:text-stone-300"><span class="text-stone-500 dark:text-stone-400">当前云端：</span>{{ summary.remoteSummary }}</p>
+                  }
+                  @if (summary.historicalRemoteSummary) {
+                    <p class="mt-0.5 break-words text-[13px] text-stone-500 dark:text-stone-400">历史操作时记录：{{ summary.historicalRemoteSummary }}</p>
+                  }
+                  <p class="mt-1 break-words text-sm text-stone-600 dark:text-stone-300">{{ summary.message }}</p>
                 </div>
               }
             </div>
-          </div>
+          </details>
         }
 
-        <!-- 差异详情开关 + 逐任务选择 -->
-        <div class="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <button
-            type="button"
-            data-testid="conflict-toggle-details"
-            (click)="detailsOpen.set(!detailsOpen())"
-            [disabled]="isResolving()"
-            class="text-[10px] font-medium px-2.5 py-1 rounded-md border transition-colors disabled:cursor-not-allowed disabled:opacity-60"
-            [ngClass]="{
-              'bg-white/80 dark:bg-stone-800/80 border-stone-200 dark:border-stone-600 text-stone-600 dark:text-stone-300 hover:bg-stone-100 dark:hover:bg-stone-700': !detailsOpen(),
-              'bg-stone-100 dark:bg-stone-800 border-stone-300 dark:border-stone-500 text-stone-700 dark:text-stone-200': detailsOpen()
-            }">
-            {{ detailsOpen() ? '隐藏差异详情' : '查看差异详情' }}
-          </button>
-          <div class="flex items-center gap-2">
+        <details class="rounded-xl border border-stone-200 dark:border-stone-700">
+          <summary class="flex min-h-12 cursor-pointer items-center px-3 text-sm font-semibold text-stone-700 dark:text-stone-200">其他处理方式</summary>
+          <div class="space-y-2 border-t border-stone-200 p-3 dark:border-stone-700">
             <button
               type="button"
               data-testid="conflict-selective-toggle"
               (click)="toggleSelectiveMode()"
               [disabled]="isResolving()"
-              class="text-[10px] font-medium px-2.5 py-1 rounded-md transition-colors disabled:cursor-not-allowed disabled:opacity-60 border"
-              [ngClass]="{
-                'bg-violet-100 dark:bg-violet-900/40 text-violet-700 dark:text-violet-300 border-violet-300 dark:border-violet-600': selectiveMode(),
-                'bg-white/80 dark:bg-stone-800/80 text-stone-600 dark:text-stone-300 border-stone-200 dark:border-stone-600 hover:bg-stone-100 dark:hover:bg-stone-700': !selectiveMode()
-              }">
-              {{ selectiveMode() ? '✓ 逐任务选择模式' : '逐任务选择模式' }}
+              class="min-h-11 w-full rounded-lg border border-stone-200 px-3 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-60 dark:border-stone-600 dark:text-stone-200 dark:hover:bg-stone-800">
+              {{ selectiveMode() ? '改为整项目处理' : '改为逐项选择' }}
             </button>
+
+            <button
+              type="button"
+              data-testid="conflict-resolve-local"
+              (click)="resolveLocal.emit()"
+              [disabled]="isResolving()"
+              [attr.aria-busy]="isResolving() && activeResolution() === 'local'"
+              class="min-h-14 w-full rounded-lg border border-stone-200 px-3 py-2 text-left text-sm font-semibold text-stone-800 transition-colors hover:border-indigo-400 disabled:cursor-not-allowed disabled:opacity-60 dark:border-stone-600 dark:text-stone-100">
+              保留本地修改
+              <span class="mt-0.5 block font-normal text-stone-500 dark:text-stone-400">覆盖云端对应修改</span>
+            </button>
+            <button
+              type="button"
+              data-testid="conflict-resolve-remote"
+              (click)="resolveRemote.emit()"
+              [disabled]="isResolving()"
+              [attr.aria-busy]="isResolving() && activeResolution() === 'remote'"
+              class="min-h-14 w-full rounded-lg border border-stone-200 px-3 py-2 text-left text-sm font-semibold text-stone-800 transition-colors hover:border-teal-400 disabled:cursor-not-allowed disabled:opacity-60 dark:border-stone-600 dark:text-stone-100">
+              采用云端版本
+              <span class="mt-0.5 block font-normal text-stone-500 dark:text-stone-400">放弃本地未同步修改</span>
+            </button>
+            <button
+              data-testid="conflict-merge"
+              (click)="resolveMerge.emit()"
+              [disabled]="isResolving() || connectionConflictGroups().length > 0"
+              class="min-h-11 w-full rounded-lg border border-stone-200 px-3 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-50 disabled:cursor-not-allowed disabled:opacity-50 dark:border-stone-600 dark:text-stone-200 dark:hover:bg-stone-800">
+              合并并保留两边修改
+            </button>
+
+            @if (canApplySuggestedResolution()) {
+              <button
+                data-testid="conflict-apply-suggested"
+                (click)="applySuggestedResolution()"
+                [disabled]="isResolving()"
+                class="conflict-modal-accent min-h-12 w-full rounded-lg px-3 text-sm font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60">
+                {{ isResolving() && activeResolution() === 'plan' ? '正在应用系统建议' : suggestedResolutionLabel() }}
+              </button>
+            }
           </div>
-        </div>
-
-        @if (detailsOpen() || selectiveMode()) {
-          <!-- 字段级差异对比（支持逐任务展开和选择性保留） -->
-          <div class="mb-4">
-            <app-conflict-task-diff
-              [localTasks]="localTasks()"
-              [remoteTasks]="remoteTasks()"
-              [selectable]="selectiveMode()"
-              [recommendations]="recommendations()"
-              (selectionChange)="onSelectionChange($event)" />
-          </div>
-        }
-
-        <!-- 解决方案选项 -->
-        <div class="grid grid-cols-1 gap-3 mb-4 md:grid-cols-2">
-          <!-- 本地版本 -->
-          <button
-            type="button"
-            data-testid="conflict-resolve-local"
-            (click)="resolveLocal.emit()"
-            [disabled]="isResolving()"
-            [attr.aria-busy]="isResolving() && activeResolution() === 'local'"
-            class="group rounded-lg border-2 border-stone-200 p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 dark:border-stone-600 hover:border-indigo-400 dark:hover:border-indigo-500">
-            <div class="flex items-center gap-2 mb-2">
-              <svg class="w-4 h-4 text-indigo-500 dark:text-indigo-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 8h10M7 12h6"/>
-              </svg>
-              <span class="text-sm font-medium text-stone-700 dark:text-stone-200 group-hover:text-indigo-700 dark:group-hover:text-indigo-400">保留本地修改</span>
-              @if (isResolving() && activeResolution() === 'local') {
-                <span class="inline-flex items-center gap-1 rounded-full bg-indigo-100 px-2 py-0.5 text-[9px] font-medium text-indigo-700 dark:bg-indigo-900/40 dark:text-indigo-300">
-                  <svg class="h-3 w-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="12" cy="12" r="9" class="opacity-30" />
-                    <path d="M21 12a9 9 0 00-9-9" />
-                  </svg>
-                  处理中
-                </span>
-              }
-            </div>
-            <p class="mb-2 text-[11px] text-stone-500 dark:text-stone-400">覆盖云端对应修改。</p>
-            <div class="text-xs text-stone-500 dark:text-stone-400 space-y-1">
-              <p class="flex items-center gap-1.5">
-                <span class="w-1.5 h-1.5 rounded-full bg-indigo-400"></span>
-                任务数：<span class="font-medium text-indigo-600 dark:text-indigo-400">{{ localTasks().length }}</span>
-              </p>
-              <p class="flex items-center gap-1.5">
-                <span class="w-1.5 h-1.5 rounded-full bg-stone-300 dark:bg-stone-500"></span>
-                修改：{{ conflictData()?.localProject?.updatedAt | date:'yyyy-MM-dd HH:mm' }}
-              </p>
-            </div>
-          </button>
-
-          <!-- 云端版本 -->
-          <button
-            type="button"
-            data-testid="conflict-resolve-remote"
-            (click)="resolveRemote.emit()"
-            [disabled]="isResolving()"
-            [attr.aria-busy]="isResolving() && activeResolution() === 'remote'"
-            class="group rounded-lg border-2 border-stone-200 p-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 dark:border-stone-600 hover:border-teal-400 dark:hover:border-teal-500">
-            <div class="flex items-center gap-2 mb-2">
-              <svg class="w-4 h-4 text-teal-500 dark:text-teal-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <path d="M18 10h-1.26A8 8 0 109 20h9a5 5 0 000-10z"/>
-              </svg>
-              <span class="text-sm font-medium text-stone-700 dark:text-stone-200 group-hover:text-teal-700 dark:group-hover:text-teal-400">采用云端版本</span>
-              @if (isResolving() && activeResolution() === 'remote') {
-                <span class="inline-flex items-center gap-1 rounded-full bg-teal-100 px-2 py-0.5 text-[9px] font-medium text-teal-700 dark:bg-teal-900/40 dark:text-teal-300">
-                  <svg class="h-3 w-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                    <circle cx="12" cy="12" r="9" class="opacity-30" />
-                    <path d="M21 12a9 9 0 00-9-9" />
-                  </svg>
-                  处理中
-                </span>
-              }
-            </div>
-            <p class="mb-2 text-[11px] text-stone-500 dark:text-stone-400">放弃本地未同步修改。</p>
-            <div class="text-xs text-stone-500 dark:text-stone-400 space-y-1">
-              <p class="flex items-center gap-1.5">
-                <span class="w-1.5 h-1.5 rounded-full bg-teal-400"></span>
-                任务数：<span class="font-medium text-teal-600 dark:text-teal-400">{{ remoteSnapshotFresh() ? remoteTasks().length : '未确认' }}</span>
-              </p>
-              <p class="flex items-center gap-1.5">
-                <span class="w-1.5 h-1.5 rounded-full bg-stone-300 dark:bg-stone-500"></span>
-                修改：{{ remoteSnapshotFresh() ? (conflictData()?.remoteProject?.updatedAt | date:'yyyy-MM-dd HH:mm') : '未确认' }}
-              </p>
-            </div>
-          </button>
-        </div>
-
-        <!-- 系统建议 -->
-        <div class="mb-4 p-3 bg-gradient-to-r from-violet-50 to-indigo-50 dark:from-violet-900/30 dark:to-indigo-900/30 rounded-lg border border-violet-200 dark:border-violet-700">
-          <div class="flex items-start gap-2">
-            <svg class="w-4 h-4 text-violet-500 dark:text-violet-400 mt-0.5 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <path d="M13 10V3L4 14h7v7l9-11h-7z"/>
-            </svg>
-            <div class="flex-1">
-              <div class="text-xs font-medium text-violet-700 dark:text-violet-300 mb-1">系统建议（推荐）</div>
-              @if (!remoteSnapshotFresh()) {
-                <p class="mb-2 rounded bg-amber-50 px-2 py-1 text-[10px] text-amber-700 dark:bg-amber-900/30 dark:text-amber-200">
-                  本轮云端快照尚未确认，系统不会根据历史操作证据自动判断。请重新打开冲突以刷新云端版本。
-                </p>
-              }
-              @if (remoteSnapshotFresh()) {
-                <p class="text-xs text-violet-600 dark:text-violet-400 mb-1">{{ overallSuggestion() }}</p>
-              }
-              <div class="flex flex-wrap items-center gap-2 mb-2 text-[9px]">
-                @if (autoReport()?.autoCount) {
-                  <span class="px-1.5 py-0.5 bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400 rounded">{{ autoReport()?.autoCount }} 自动</span>
-                }
-                @if (autoReport()?.suggestCount) {
-                  <span class="px-1.5 py-0.5 bg-sky-100 dark:bg-sky-900/40 text-sky-600 dark:text-sky-400 rounded">{{ autoReport()?.suggestCount }} 建议</span>
-                }
-                @if (autoReport()?.manualCount) {
-                  <span class="px-1.5 py-0.5 bg-orange-100 dark:bg-orange-900/40 text-orange-600 dark:text-orange-400 rounded">{{ autoReport()?.manualCount }} 需确认</span>
-                }
-              </div>
-              <div class="flex flex-wrap gap-2">
-                @if (canApplySuggestedResolution()) {
-                  <button
-                    data-testid="conflict-apply-suggested"
-                    (click)="applySuggestedResolution()"
-                    [disabled]="isResolving()"
-                    class="px-3 py-1.5 bg-violet-500 text-white text-xs font-medium rounded-lg hover:bg-violet-600 transition-colors flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-60">
-                    @if (isResolving() && activeResolution() === 'plan') {
-                      <svg class="h-3 w-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <circle cx="12" cy="12" r="9" class="opacity-30" />
-                        <path d="M21 12a9 9 0 00-9-9" />
-                      </svg>
-                    } @else {
-                      <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                        <path d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/>
-                      </svg>
-                    }
-                    {{ isResolving() && activeResolution() === 'plan' ? '正在应用系统建议' : suggestedResolutionLabel() }}
-                  </button>
-                }
-                <button
-                  data-testid="conflict-merge"
-                  (click)="resolveMerge.emit()"
-                  [disabled]="isResolving()"
-                  class="px-3 py-1.5 bg-white/70 dark:bg-stone-800/80 text-violet-700 dark:text-violet-300 text-xs font-medium rounded-lg border border-violet-200 dark:border-violet-700 hover:bg-violet-100/60 dark:hover:bg-violet-900/40 transition-colors flex items-center gap-1.5 disabled:cursor-not-allowed disabled:opacity-60">
-                  @if (isResolving() && activeResolution() === 'merge') {
-                    <svg class="h-3 w-3 animate-spin" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <circle cx="12" cy="12" r="9" class="opacity-30" />
-                      <path d="M21 12a9 9 0 00-9-9" />
-                    </svg>
-                  } @else {
-                    <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                      <path d="M8 3v3a2 2 0 01-2 2H3m18 0h-3a2 2 0 01-2-2V3m0 18v-3a2 2 0 012-2h3M3 16h3a2 2 0 012 2v3"/>
-                    </svg>
-                  }
-                  {{ isResolving() && activeResolution() === 'merge' ? '正在合并两边修改' : '合并并保留两边修改' }}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div class="flex items-center justify-between gap-3">
-          <button
-            data-testid="conflict-cancel"
-            (click)="cancel.emit()"
-            [disabled]="isResolving()"
-            class="px-3 py-1.5 text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 text-xs transition-colors disabled:cursor-not-allowed disabled:opacity-60">
-            稍后解决
-          </button>
-        </div>
+        </details>
+      </div>
     </div>
   `
 })
@@ -342,14 +441,24 @@ export class ConflictModalComponent {
   private readonly conflictDataSignal = signal<ConflictModalData | null>(null);
   private readonly isResolvingSignal = signal(false);
   private readonly activeResolutionSignal = signal<ConflictAction | null>(null);
+  private lastConflictIdentity = '';
 
   /** 冲突数据（本地和远程项目信息） */
   readonly conflictData = computed(() => this.conflictDataSignal());
+  readonly conflictModalIdentity = computed(() => buildConflictModalIdentity(this.conflictDataSignal()));
   readonly isResolving = computed(() => this.isResolvingSignal());
   readonly activeResolution = computed(() => this.activeResolutionSignal());
 
   @Input({ alias: 'conflictData' })
   set conflictDataInput(value: ConflictModalData | null) {
+    const identity = buildConflictModalIdentity(value);
+    if (this.lastConflictIdentity && identity !== this.lastConflictIdentity) {
+      this.taskResolutions.set(new Map());
+      this.connectionResolutions.set(new Map());
+      this.selectiveMode.set(true);
+      this.detailsOpen.set(false);
+    }
+    this.lastConflictIdentity = identity;
     this.conflictDataSignal.set(value);
   }
 
@@ -370,11 +479,13 @@ export class ConflictModalComponent {
   @Output() cancel = new EventEmitter<void>();
 
   /** 是否启用逐任务选择模式 */
-  selectiveMode = signal(false);
+  selectiveMode = signal(true);
   /** 是否展开差异详情（默认收起，减少噪音） */
   detailsOpen = signal(false);
   /** 用户逐任务选择结果 */
   taskResolutions = signal<TaskResolutionMap>(new Map());
+  /** 用户按连接冲突组选择保留侧。 */
+  connectionResolutions = signal<Map<string, ConnectionResolutionChoice>>(new Map());
 
   /** 当前本地任务快照；历史 operation 证据只用于审计，不覆盖当前实体。 */
   localTasks = computed<Task[]>(() => this.conflictData()?.localProject?.tasks || []);
@@ -405,6 +516,14 @@ export class ConflictModalComponent {
   operationConflictSummaries = computed(() => this.mapOperationConflictSummaries(
     this.conflictData()?.operationConflicts,
   ));
+  connectionConflictGroups = computed(() => {
+    const data = this.conflictData();
+    if (!data || !this.remoteSnapshotFresh()) return [];
+    return buildConnectionConflictGroups(
+      data.localProject?.connections ?? [],
+      data.remoteProject?.connections ?? [],
+    );
+  });
   overallSuggestion = computed(() => (
     this.remoteSnapshotFresh()
       ? this.autoReport()?.overallSuggestion || '系统已完成冲突诊断'
@@ -429,38 +548,65 @@ export class ConflictModalComponent {
     this.taskResolutions.set(selections);
   }
 
+  selectConnectionCandidate(groupKey: string, side: ConnectionResolutionChoice): void {
+    this.connectionResolutions.update(current => {
+      const next = new Map(current);
+      if (next.get(groupKey) === side) next.delete(groupKey);
+      else next.set(groupKey, side);
+      return next;
+    });
+  }
+
+  connectionSelection(groupKey: string): ConnectionResolutionChoice | undefined {
+    return this.connectionResolutions().get(groupKey);
+  }
+
   toggleSelectiveMode(): void {
     this.detailsOpen.set(true);
     this.selectiveMode.set(!this.selectiveMode());
   }
 
   canApplySuggestedResolution(): boolean {
-    const report = this.autoReport();
-    return !!report && report.recommendations.length > 0 && this.getPendingManualSelections() === 0;
+
+    const selectableTaskIds = getSelectableConflictTaskIds(this.localTasks(), this.remoteTasks());
+
+    const hasTaskChoices = selectableTaskIds.length > 0;
+
+    const hasConnectionChoices = this.connectionConflictGroups().length > 0;
+
+    return this.remoteSnapshotFresh()
+
+      && (hasTaskChoices || hasConnectionChoices)
+
+      && this.getPendingTaskSelections() === 0
+      && this.getPendingConnectionSelections() === 0;
   }
 
   suggestedResolutionLabel(): string {
-    const selectedCount = this.taskResolutions().size;
+    const selectedCount = this.taskResolutions().size + this.connectionResolutions().size;
     return selectedCount > 0 ? `应用系统建议与 ${selectedCount} 项选择` : '应用系统建议';
   }
 
   suggestedResolutionSummary(): string {
     const report = this.autoReport();
-    if (!report) {
+    const manualPending = this.getPendingTaskSelections();
+    const connectionPending = this.getPendingConnectionSelections();
+    const selectedCount = this.taskResolutions().size + this.connectionResolutions().size;
+    if (!report && this.connectionConflictGroups().length === 0) {
       return '系统建议不可用';
     }
-
-    const manualPending = this.getPendingManualSelections();
-    const selectedCount = this.taskResolutions().size;
-    if (manualPending > 0) {
-      return `系统已完成 ${report.autoCount + report.suggestCount} 项判断，仍有 ${manualPending} 项需要您确认。`;
+    if (manualPending > 0 || connectionPending > 0) {
+      const pending = manualPending + connectionPending;
+      return `仍有 ${pending} 项高风险冲突需要您确认。`;
     }
 
     if (selectedCount > 0) {
-      return `将优先采用您的 ${selectedCount} 项明确选择，其余 ${Math.max(report.recommendations.length - selectedCount, 0)} 项按系统建议处理。`;
+      return `将优先采用您的 ${selectedCount} 项明确选择，其余项目按现有方案处理。`;
     }
 
-    return '系统已完成逐任务判断，应用后会按任务分别保留本地或云端版本。';
+    return report?.recommendations.length
+      ? '系统已完成逐任务判断，应用后会按任务分别保留本地或云端版本。'
+      : '连接冲突需要明确选择本地或云端后应用。';
   }
 
   applySuggestedResolution(): void {
@@ -550,22 +696,31 @@ export class ConflictModalComponent {
     }
 
     if (entityType === 'connection') {
-      const connection = entity as Connection;
-      const endpoints = `${connection.source || '?'} -> ${connection.target || '?'}`;
-      return connection.title ? `${endpoints} · ${connection.title}` : endpoints;
+      return connectionEvidenceLabel(entity as Connection);
     }
 
     const task = entity as Task;
     return task.title || task.displayId || task.id;
   }
 
-  private getPendingManualSelections(): number {
-    const report = this.autoReport();
-    if (!report) {
-      return 0;
-    }
+  private getPendingTaskSelections(): number {
 
-    return report.recommendations.filter(rec => rec.confidence === 'manual' && !this.taskResolutions().has(rec.taskId)).length;
+    return getSelectableConflictTaskIds(this.localTasks(), this.remoteTasks())
+
+      .filter(taskId => !this.taskResolutions().has(taskId)).length;
+
+  }
+
+  private getPendingConnectionSelections(): number {
+    return pendingConnectionGroups(this.connectionConflictGroups(), this.connectionResolutions());
+  }
+
+  getSelectedConnectionCount(): number {
+    return Math.max(0, this.connectionConflictGroups().length - this.getPendingConnectionSelections());
+  }
+
+  getPendingSelectionCount(): number {
+    return this.getPendingTaskSelections() + this.getPendingConnectionSelections();
   }
 
   private buildResolutionPlan(): ConflictResolutionPlan {
@@ -582,9 +737,18 @@ export class ConflictModalComponent {
       taskChoices[recommendation.taskId] = recommendation.recommendation === 'remote' ? 'remote' : 'local';
     }
 
+    for (const [taskId, choice] of selections) {
+      taskChoices[taskId] = choice;
+    }
+
+    const connectionChoices = buildConnectionChoices(
+      this.connectionConflictGroups(),
+      this.connectionResolutions(),
+    );
     return {
       taskChoices,
-      appliedBy: selections.size === 0 ? 'system' : 'mixed',
+      connectionChoices,
+      appliedBy: selections.size === 0 && this.connectionResolutions().size === 0 ? 'system' : 'mixed',
     };
   }
 }

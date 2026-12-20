@@ -1,6 +1,6 @@
 import type { WritableSignal } from '@angular/core';
 
-import type { Task } from '../../../../models';
+import type { Connection, Task } from '../../../../models';
 import type {
   ConnectionEditorData,
   ConnectionEditorMode,
@@ -24,6 +24,7 @@ interface OpenConnectionEditorOptions {
   isCrossTree: boolean;
   mode: ConnectionEditorMode;
   connectionId?: string;
+  relationKind?: Connection['relationKind'];
 }
 
 interface FlowLinkConnectionEditorDragPort {
@@ -57,6 +58,7 @@ interface FlowLinkConnectionEditorControllerOptions {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: Connection['relationKind'],
   ) => void | boolean | Promise<boolean>;
   removeConnection: (sourceId: string, targetId: string, connectionId?: string) => void | boolean | Promise<boolean>;
   detachTask: (taskId: string) => void | boolean | Promise<boolean>;
@@ -122,6 +124,7 @@ export class FlowLinkConnectionEditorController {
         requestedMode,
         editorMode,
         isMobile: this.options.isMobile(),
+        relationKind: openOptions.relationKind,
       }));
       return;
     }
@@ -136,6 +139,7 @@ export class FlowLinkConnectionEditorController {
       editorMode,
       position,
       openOptions.connectionId,
+      openOptions.relationKind,
     );
   }
 
@@ -165,7 +169,7 @@ export class FlowLinkConnectionEditorController {
     return Date.now() < this.connectionEditorIgnoreCloseUntil;
   }
 
-  async saveContent(sourceId: string, targetId: string, title: string, description: string): Promise<boolean> {
+  async saveContent(sourceId: string, targetId: string, title: string, description: string, relationKind?: Connection['relationKind']): Promise<boolean> {
     if (this.options.guardMutation('编辑关联')) {
       return false;
     }
@@ -181,6 +185,7 @@ export class FlowLinkConnectionEditorController {
         title,
         description,
         connectionId,
+        relationKind,
       );
       if (saved === false) {
         return false;
@@ -195,12 +200,13 @@ export class FlowLinkConnectionEditorController {
           ...data,
           title,
           description,
+          ...(relationKind ? { relationKind } : {}),
         });
       }
 
       return true;
     };
-    const saveKey = JSON.stringify([generation, owner?.generation, owner?.projectId, sourceId, targetId, connectionId]);
+    const saveKey = JSON.stringify([generation, owner?.generation, owner?.projectId, sourceId, targetId, connectionId, relationKind]);
     const previousTail = this.saveTails.get(saveKey);
     const result = previousTail ? previousTail.then(save, save) : save();
     const tail = result.then(() => undefined, () => undefined);
@@ -356,11 +362,13 @@ export class FlowLinkConnectionEditorController {
     mode: ConnectionEditorMode,
     position: PanelPosition,
     connectionId?: string,
+    relationKind?: Connection['relationKind'],
   ): void {
     const editorData = createConnectionEditorData({
       sourceId,
       targetId,
       connectionId,
+      relationKind,
       title,
       description,
       isCrossTree,

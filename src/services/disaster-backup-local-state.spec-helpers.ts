@@ -33,6 +33,13 @@ interface DisasterBackupLocalStateSpecContext {
   ) => Promise<void>;
 }
 
+function emptyStrictAttachmentOutbox() {
+  return {
+    snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] }),
+    listPendingUploads: vi.fn().mockResolvedValue([]),
+  };
+}
+
 function createLocalOnlyInjector(ownerUserId: string | null = 'user-1'): Injector {
   return Injector.create({
     providers: [
@@ -48,7 +55,7 @@ function createLocalOnlyInjector(ownerUserId: string | null = 'user-1'): Injecto
       { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn() } },
       { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
       { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
-      { provide: AttachmentUploadOutboxService, useValue: { listPendingUploads: vi.fn().mockResolvedValue([]) } },
+      { provide: AttachmentUploadOutboxService, useValue: emptyStrictAttachmentOutbox() },
     ],
   });
 }
@@ -74,19 +81,20 @@ export function registerDisasterBackupLocalStateSpecs(context: DisasterBackupLoc
           { provide: SupabaseClientService, useValue: { isConfigured: true, client: vi.fn(() => client) } },
           { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
           { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
-          { provide: AttachmentUploadOutboxService, useValue: { listPendingUploads: vi.fn().mockResolvedValue([]) } },
+          { provide: AttachmentUploadOutboxService, useValue: emptyStrictAttachmentOutbox() },
         ],
       });
 
       const service = injector.get(DisasterBackupService);
 
-      await expect(service.buildLocalPayload([context.createProject()], {
+      const payload = await service.buildLocalPayload([context.createProject()], {
         autoBackupEnabled: true,
         autoBackupIntervalMs: 900000,
-      })).rejects.toThrow(/Backup table user_preferences query failed/i);
-      expect(logger.error).toHaveBeenCalledWith(
-        'Failed to fetch backup table',
-        expect.objectContaining({ table: 'user_preferences', error: queryError }),
+      });
+      expect(payload.coverage.includesCloudUserState).toBe(false);
+      expect(logger.warn).toHaveBeenCalledWith(
+        'Failed to fetch backup table; exporting local evidence with cloud coverage deferred',
+        expect.objectContaining({ table: 'user_preferences', errorType: 'ServiceUnavailableError' }),
       );
     });
 
@@ -172,7 +180,7 @@ export function registerDisasterBackupLocalStateSpecs(context: DisasterBackupLoc
 
     it('buildLocalPayload should include pending attachment upload outbox bytes in local data safety package', async () => {
       const pendingBlob = new Blob([new Uint8Array([78, 70])], { type: 'text/plain' });
-      const listPendingUploads = vi.fn().mockResolvedValue([{
+      const snapshotPendingUploadsForExport = vi.fn().mockResolvedValue({ records: [{
         ownerUserId: 'user-1',
         operationId: 'attachment:create:attachment-1',
         attachmentId: 'attachment-1',
@@ -182,7 +190,7 @@ export function registerDisasterBackupLocalStateSpecs(context: DisasterBackupLoc
         size: 2,
         createdAt: '2026-06-18T00:00:00.000Z',
         blob: pendingBlob,
-      }]);
+      }], legacyEvidence: [] });
       const injector = Injector.create({
         providers: [
           { provide: DisasterBackupService, useClass: DisasterBackupService },
@@ -197,7 +205,7 @@ export function registerDisasterBackupLocalStateSpecs(context: DisasterBackupLoc
           { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn() } },
           { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
           { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
-          { provide: AttachmentUploadOutboxService, useValue: { listPendingUploads } },
+          { provide: AttachmentUploadOutboxService, useValue: { snapshotPendingUploadsForExport } },
         ],
       });
 
@@ -206,7 +214,7 @@ export function registerDisasterBackupLocalStateSpecs(context: DisasterBackupLoc
         autoBackupIntervalMs: 900000,
       });
 
-      expect(listPendingUploads).toHaveBeenCalledWith('user-1');
+      expect(snapshotPendingUploadsForExport).toHaveBeenCalledWith('user-1');
       expect(payload.localState?.attachmentUploadOutbox).toEqual([{
         ownerUserId: 'user-1',
         operationId: 'attachment:create:attachment-1',

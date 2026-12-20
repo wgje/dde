@@ -15,10 +15,12 @@ import { projectArchiveJsonValue, projectArchiveUndefinedPaths, restoreProjectAr
 import { projectConflictResolutionEvidence, type ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
 import { mergeResolvedProjectState } from './project-operation-conflict-project-state';
 
-const PREFIX = 'remote-project-selection:v1:';
+const V1_PREFIX = 'remote-project-selection:v1:';
+const V2_PREFIX = 'remote-project-selection:v2:';
 interface RemoteSelection extends ProjectConflictResolutionSettlementInput {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   choice: 'remote-project-selection';
+  archiveGuard?: 'aligned-confirmation';
   selectedProject: Project;
   localProjectAtSelection: Project;
   conflictRecord: ConflictRecord;
@@ -27,6 +29,7 @@ interface RemoteSelection extends ProjectConflictResolutionSettlementInput {
 }
 export interface RemoteProjectSelection extends ProjectConflictLocalHandoffIdentity {
   selection: RemoteSelection;
+  requiresAlignedArchiveQueueProof?: boolean;
 }
 const signature = (value: unknown): string => canonicalizePersistedValue(projectArchiveJsonValue(value));
 
@@ -34,30 +37,46 @@ const signature = (value: unknown): string => canonicalizePersistedValue(project
 export function createRemoteProjectSelection(
   ownerUserId: string, conflictRecord: ConflictRecord, selectedProject: Project, localProject: Project,
   originalConflict: ConflictRecord = conflictRecord,
+  options: { requiresAlignedArchiveQueueProof?: boolean } = {},
 ): RemoteProjectSelection {
   const reservationConflict = { ...conflictRecord, ownerUserId };
   const original = { ...originalConflict, ownerUserId };
   delete original.localHandoff;
+  const requiresAlignedArchiveQueueProof = options.requiresAlignedArchiveQueueProof === true;
+  const prefix = requiresAlignedArchiveQueueProof ? V2_PREFIX : V1_PREFIX;
   const selection: RemoteSelection = {
-    schemaVersion: 1, choice: 'remote-project-selection', ownerUserId, projectId: conflictRecord.projectId,
-    actionId: crypto.randomUUID(), operationId: crypto.randomUUID(), payloadDigest: PREFIX,
+    schemaVersion: requiresAlignedArchiveQueueProof ? 2 : 1,
+    choice: 'remote-project-selection', ownerUserId, projectId: conflictRecord.projectId,
+    ...(requiresAlignedArchiveQueueProof ? { archiveGuard: 'aligned-confirmation' as const } : {}),
+    actionId: crypto.randomUUID(), operationId: crypto.randomUUID(), payloadDigest: prefix,
     conflictFingerprint: createProjectConflictRecordFingerprint(original),
     conflictRecord: projectArchiveJsonValue(original), conflictRecordUndefinedPaths: projectArchiveUndefinedPaths(original),
     reservationConflictRecord: projectArchiveJsonValue(reservationConflict),
     reservationConflictUndefinedPaths: projectArchiveUndefinedPaths(reservationConflict),
     selectedProject: projectArchiveJsonValue(selectedProject), localProjectAtSelection: projectArchiveJsonValue(localProject),
   };
-  const payloadDigest = PREFIX + JSON.stringify(selection);
+  const payloadDigest = prefix + JSON.stringify(selection);
   return { ownerUserId, projectId: selection.projectId, actionId: selection.actionId,
-    operationId: selection.operationId, conflictFingerprint: createProjectConflictRecordFingerprint(reservationConflict), payloadDigest, selection };
+    operationId: selection.operationId, conflictFingerprint: createProjectConflictRecordFingerprint(reservationConflict),
+    requiresAlignedArchiveQueueProof, payloadDigest, selection };
+}
+
+function hasValidRemoteSelectionHeader(selection: RemoteSelection, version: 1 | 2): boolean {
+  if (selection.schemaVersion !== version || selection.choice !== 'remote-project-selection') return false;
+  return version === 1
+    ? selection.archiveGuard === undefined
+    : selection.archiveGuard === 'aligned-confirmation';
 }
 
 export function readRemoteProjectSelection(record: ConflictRecord): RemoteProjectSelection | null {
   const handoff = record.localHandoff;
-  if (!handoff?.payloadDigest.startsWith(PREFIX)) return null;
+  const version = handoff?.payloadDigest.startsWith(V2_PREFIX) ? 2
+    : handoff?.payloadDigest.startsWith(V1_PREFIX) ? 1 : null;
+  if (!handoff || version === null) return null;
+  const prefix = version === 2 ? V2_PREFIX : V1_PREFIX;
   try {
-    const selection = JSON.parse(handoff.payloadDigest.slice(PREFIX.length)) as RemoteSelection;
-    if (selection.schemaVersion !== 1 || selection.choice !== 'remote-project-selection'
+    const selection = JSON.parse(handoff.payloadDigest.slice(prefix.length)) as RemoteSelection;
+    if (!hasValidRemoteSelectionHeader(selection, version)
       || selection.ownerUserId !== record.ownerUserId || selection.projectId !== record.projectId
       || selection.ownerUserId !== handoff.ownerUserId || selection.projectId !== handoff.projectId
       || selection.actionId !== handoff.actionId || selection.operationId !== handoff.operationId
@@ -70,17 +89,24 @@ export function readRemoteProjectSelection(record: ConflictRecord): RemoteProjec
         !== createProjectConflictRecordFingerprint(selection.reservationConflictRecord)) return null;
     return { ownerUserId: handoff.ownerUserId, projectId: handoff.projectId, actionId: handoff.actionId,
       operationId: handoff.operationId, payloadDigest: handoff.payloadDigest,
-      conflictFingerprint: handoff.conflictFingerprint, selection };
+      conflictFingerprint: handoff.conflictFingerprint,
+      requiresAlignedArchiveQueueProof: version === 2, selection };
   } catch {
     // eslint-disable-next-line no-restricted-syntax -- Invalid durable decisions stay inspectable; never replace their evidence.
     return null;
   }
 }
 
+export type RemoteSettlementQueueState = 'clear' | 'pending' | 'unknown';
+
 export interface RemoteProjectSettlementDeps {
   isCurrent: () => boolean;
   getCurrentProjects: () => Project[];
   hasPendingProjectActions: () => boolean;
+  /** Confirmed owner-store knowledge for every remote settlement, including legacy selections. */
+  getRemoteSettlementQueueState?: () => RemoteSettlementQueueState;
+  /** Supersede project mutations after the remote choice is durably reserved. */
+  supersedePendingProjectActions: () => boolean;
   getConflict: () => Promise<ConflictRecord | null>;
   persistRequirement: (input: PersistProjectConflictLocalHandoffRequirementInput) => Promise<ProjectConflictLocalHandoffMutationResult>;
   reserve: (input: ReserveProjectConflictLocalHandoffInput) => Promise<ProjectConflictLocalHandoffReservationResult>;
@@ -93,10 +119,44 @@ export interface RemoteProjectSettlementDeps {
 }
 
 /** Await snapshot and archive commits before clearing this exact local decision. */
+function requiresAlignedArchiveProof(
+  input: RemoteProjectSelection,
+  selection: RemoteSelection,
+): boolean {
+  return input.requiresAlignedArchiveQueueProof === true
+    || selection.archiveGuard === 'aligned-confirmation';
+}
+
+function readRemoteSettlementQueueState(
+  deps: RemoteProjectSettlementDeps,
+): RemoteSettlementQueueState {
+  try {
+    const state = deps.getRemoteSettlementQueueState?.();
+    return state === 'clear' || state === 'pending' ? state : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
+
+function queueKnowledgeAllowsSettlement(
+  state: RemoteSettlementQueueState,
+  requiresAlignedProof: boolean,
+): boolean {
+  return state !== 'unknown' && (!requiresAlignedProof || state === 'clear');
+}
+
+function canSupersedePendingActions(
+  requiresProof: boolean,
+  deps: RemoteProjectSettlementDeps,
+): boolean {
+  return !requiresProof && deps.supersedePendingProjectActions();
+}
+
 export async function settleRemoteProjectSelection(
   input: RemoteProjectSelection, deps: RemoteProjectSettlementDeps,
 ): Promise<boolean> {
-  const { selection, ...identity } = input;
+  const { selection, requiresAlignedArchiveQueueProof: _suppliedProof, ...identity } = input;
+  const requiresAlignedQueueProof = requiresAlignedArchiveProof(input, selection);
   const chosen = mergeResolvedProjectState(selection.selectedProject, selection.selectedProject, { pendingSync: false });
   const currentProjectMatches = (): boolean => {
     const current = deps.getCurrentProjects().find(project => project.id === input.projectId);
@@ -104,8 +164,17 @@ export async function settleRemoteProjectSelection(
       || signature(current) === signature(chosen);
   };
   let allowedProjectViews: Set<string> | null = null;
-  const isCurrent = (): boolean => deps.isCurrent() && currentProjectMatches() && !deps.hasPendingProjectActions()
-    && (!allowedProjectViews || allowedProjectViews.has(signature(deps.getCurrentProjects())));
+  // A pending project mutation is allowed until the remote choice has been
+  // durably reserved. Only then may that explicit choice supersede it.
+  let requirePendingActionsClear = false;
+  const isCurrent = (): boolean => {
+    if (!deps.isCurrent()) return false;
+    const queueState = readRemoteSettlementQueueState(deps);
+    return queueKnowledgeAllowsSettlement(queueState, requiresAlignedQueueProof)
+      && currentProjectMatches()
+      && (!requirePendingActionsClear || queueState === 'clear')
+      && (!allowedProjectViews || allowedProjectViews.has(signature(deps.getCurrentProjects())));
+  };
   try {
     if (!isCurrent()) return false;
     let stored = await deps.getConflict();
@@ -123,6 +192,11 @@ export async function settleRemoteProjectSelection(
     if (!isCurrent() || !stored || !sameSelection(stored, identity)) return false;
     if (stored.localHandoff?.state !== 'complete'
       && ((await deps.verify(bound)).status !== 'committed' || !isCurrent())) return false;
+    if (deps.hasPendingProjectActions()) {
+      if (!canSupersedePendingActions(requiresAlignedQueueProof, deps)) return false;
+      requirePendingActionsClear = true;
+      if (!isCurrent()) return false;
+    }
     const projects = deps.getCurrentProjects();
     const nextProjects = projects.some(project => project.id === input.projectId)
       ? projects.map(project => project.id === input.projectId ? chosen : project)

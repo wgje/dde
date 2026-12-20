@@ -33,7 +33,7 @@ import { getWaitRemainingSeconds } from '../../../../services/dock-engine.utils'
       --nf-field-surface: #131724;
       --nf-field-text: #e4e7f1;
       --nf-field-muted: #a7afc2;
-      --nf-field-border: #586177;
+      --nf-field-border: #6e7892;
       --nf-field-hover: #8791ad;
       --nf-field-focus: #8190ff;
       --nf-field-error: #f2b8b5;

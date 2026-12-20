@@ -25,12 +25,12 @@ const outgoingTask = task('target-1', '目标任务', 'T1');
 const incomingTask = task('source-1', '', 'S1');
 const connections: TaskConnectionInfo = {
   outgoing: [
-    { targetId: outgoingTask.id, targetTask: outgoingTask, description: '下一步' },
-    { targetId: 'missing-target', targetTask: undefined },
+    { connectionId: 'out-1', targetId: outgoingTask.id, targetTask: outgoingTask, description: '下一步' },
+    { connectionId: 'out-2', targetId: 'missing-target', targetTask: undefined },
   ],
   incoming: [
-    { sourceId: incomingTask.id, sourceTask: incomingTask, description: '前置' },
-    { sourceId: 'missing-source', sourceTask: undefined },
+    { connectionId: 'in-1', sourceId: incomingTask.id, sourceTask: incomingTask, description: '前置' },
+    { connectionId: 'in-2', sourceId: 'missing-source', sourceTask: undefined },
   ],
 };
 

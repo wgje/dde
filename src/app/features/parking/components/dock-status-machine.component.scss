@@ -9,9 +9,9 @@
   align-items: center;
   justify-content: center;
   border-radius: 12px;
-  border: 1px solid rgba(148, 163, 184, 0.1);
-  background: rgba(15, 23, 42, 0.18);
-  color: rgba(148, 163, 184, 0.72);
+  border: 1px solid #354238;
+  background: transparent;
+  color: #a8b5a9;
   transition:
     background 0.15s ease,
     color 0.15s ease,
@@ -22,22 +22,22 @@
 }
 
 .hud-action-btn:hover {
-  background: rgba(30, 41, 59, 0.3);
-  color: rgba(226, 232, 240, 0.92);
-  border-color: rgba(148, 163, 184, 0.16);
+  background: #293a2f;
+  color: #eef2e9;
+  border-color: #58695b;
   box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.02) inset;
 }
 
 .hud-action-btn:focus-visible {
-  outline: 2px solid rgba(99, 102, 241, 0.42);
+  outline: 2px solid color-mix(in srgb, #c3d4b2 58%, transparent);
   outline-offset: 2px;
 }
 
 .glass-card {
-  background: linear-gradient(168deg, rgba(20, 26, 34, 0.9), rgba(15, 23, 42, 0.84));
+  background: #1b2620;
   backdrop-filter: blur(14px);
   -webkit-backdrop-filter: blur(14px);
-  border: 1px solid rgba(148, 163, 184, 0.07);
+  border: 1px solid #354238;
   box-shadow:
     0 10px 30px rgba(0, 0, 0, 0.22),
     inset 0 1px 0 rgba(255, 255, 255, 0.02);
@@ -86,7 +86,7 @@
   font-weight: 600;
   letter-spacing: 0.16em;
   text-transform: uppercase;
-  color: rgba(148, 163, 184, 0.68);
+  color: #a8b5a9;
 }
 
 .status-count-badge {
@@ -97,9 +97,9 @@
   min-height: 18px;
   padding: 0 6px;
   border-radius: 9999px;
-  border: 1px solid rgba(148, 163, 184, 0.12);
-  background: rgba(15, 23, 42, 0.22);
-  color: rgba(226, 232, 240, 0.68);
+  border: 1px solid #354238;
+  background: #202e26;
+  color: #c7d0c5;
   font-size: 10px;
   line-height: 1;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace;
@@ -124,53 +124,53 @@
   height: 6px;
   border-radius: 9999px;
   flex-shrink: 0;
-  background: rgba(148, 163, 184, 0.7);
+  background: #a8b5a9;
 }
 
 .status-summary-dot[data-tone='focus'] {
-  background: rgba(99, 102, 241, 0.92);
+  background: #c3d4b2;
 }
 
 .status-summary-dot[data-tone='wait'] {
-  background: rgba(245, 158, 11, 0.92);
+  background: #d0ae76;
 }
 
 .status-summary-dot[data-tone='stalled'] {
-  background: rgba(148, 163, 184, 0.82);
+  background: #d18e7d;
 }
 
 .status-summary-dot[data-tone='idle'] {
-  background: rgba(100, 116, 139, 0.85);
+  background: #58695b;
 }
 
 .status-summary-label {
   font-size: 10px;
   line-height: 1;
-  color: rgba(148, 163, 184, 0.68);
+  color: #a8b5a9;
 }
 
 .status-summary-count {
   font-size: 12px;
   line-height: 1;
   font-weight: 600;
-  color: rgba(241, 245, 249, 0.92);
+  color: #eef2e9;
   font-variant-numeric: tabular-nums;
 }
 
 .status-summary-item[data-tone='focus'] .status-summary-count {
-  color: rgba(165, 180, 252, 0.95);
+  color: #c3d4b2;
 }
 
 .status-summary-item[data-tone='wait'] .status-summary-count {
-  color: rgba(253, 186, 116, 0.95);
+  color: #d0ae76;
 }
 
 .status-summary-item[data-tone='stalled'] .status-summary-count {
-  color: rgba(226, 232, 240, 0.86);
+  color: #d18e7d;
 }
 
 .status-summary-item[data-tone='idle'] .status-summary-count {
-  color: rgba(148, 163, 184, 0.78);
+  color: #a8b5a9;
 }
 
 .status-badges {
@@ -185,31 +185,31 @@
   gap: 4px;
   min-height: 22px;
   border-radius: 9999px;
-  border: 1px solid rgba(71, 85, 105, 0.14);
-  background: rgba(15, 23, 42, 0.18);
+  border: 1px solid #354238;
+  background: #202e26;
   padding: 0 7px;
   font-size: 9px;
   font-weight: 600;
   line-height: 1;
-  color: rgba(226, 232, 240, 0.78);
+  color: #c7d0c5;
 }
 
 .status-badge[data-tone='blank'] {
-  background: rgba(245, 158, 11, 0.08);
-  border-color: rgba(245, 158, 11, 0.14);
-  color: rgba(252, 211, 77, 0.88);
+  background: color-mix(in srgb, #d0ae76 9%, transparent);
+  border-color: color-mix(in srgb, #d0ae76 28%, transparent);
+  color: #d0ae76;
 }
 
 .status-badge[data-tone='burnout'] {
-  background: rgba(249, 115, 22, 0.08);
-  border-color: rgba(249, 115, 22, 0.14);
-  color: rgba(251, 146, 60, 0.88);
+  background: color-mix(in srgb, #d18e7d 9%, transparent);
+  border-color: color-mix(in srgb, #d18e7d 28%, transparent);
+  color: #d18e7d;
 }
 
 .status-badge[data-tone='rest'] {
-  background: rgba(16, 185, 129, 0.08);
-  border-color: rgba(16, 185, 129, 0.14);
-  color: rgba(110, 231, 183, 0.88);
+  background: color-mix(in srgb, #c3d4b2 9%, transparent);
+  border-color: color-mix(in srgb, #c3d4b2 28%, transparent);
+  color: #c3d4b2;
 }
 
 .status-badge-action {
@@ -220,8 +220,8 @@
 }
 
 .status-badge-action:hover {
-  background: rgba(16, 185, 129, 0.12);
-  border-color: rgba(16, 185, 129, 0.2);
+  background: color-mix(in srgb, #c3d4b2 16%, transparent);
+  border-color: color-mix(in srgb, #c3d4b2 34%, transparent);
 }
 
 .status-actions {
@@ -232,9 +232,9 @@
 }
 
 .status-icon-btn-muted {
-  color: rgba(252, 211, 77, 0.86);
-  border-color: rgba(245, 158, 11, 0.14);
-  background: rgba(120, 53, 15, 0.12);
+  color: #d0ae76;
+  border-color: color-mix(in srgb, #d0ae76 28%, transparent);
+  background: color-mix(in srgb, #d0ae76 10%, transparent);
 }
 
 .status-icon-btn svg {
@@ -243,10 +243,10 @@
 }
 
 .status-icon-btn-active {
-  border-color: rgba(99, 102, 241, 0.24);
-  background: rgba(79, 70, 229, 0.14);
-  color: rgba(224, 231, 255, 0.94);
-  box-shadow: 0 0 0 1px rgba(99, 102, 241, 0.08) inset;
+  border-color: color-mix(in srgb, #c3d4b2 34%, transparent);
+  background: color-mix(in srgb, #c3d4b2 16%, transparent);
+  color: #eef2e9;
+  box-shadow: 0 0 0 1px color-mix(in srgb, #c3d4b2 10%, transparent) inset;
 }
 
 .status-minimal-action {
@@ -255,12 +255,12 @@
   justify-content: center;
   min-height: 22px;
   border-radius: 9999px;
-  border: 1px solid rgba(148, 163, 184, 0.14);
-  background: rgba(15, 23, 42, 0.18);
+  border: 1px solid #354238;
+  background: #202e26;
   padding: 0 8px;
   font-size: 9px;
   line-height: 1;
-  color: rgba(226, 232, 240, 0.82);
+  color: #c7d0c5;
   transition:
     border-color 0.15s ease,
     background 0.15s ease,
@@ -268,15 +268,15 @@
 }
 
 .status-minimal-action:hover {
-  border-color: rgba(148, 163, 184, 0.2);
-  background: rgba(30, 41, 59, 0.28);
-  color: rgba(241, 245, 249, 0.96);
+  border-color: #58695b;
+  background: #293a2f;
+  color: #eef2e9;
 }
 
 .status-minimal-action[data-active='true'] {
-  border-color: rgba(99, 102, 241, 0.18);
-  background: rgba(79, 70, 229, 0.12);
-  color: rgba(224, 231, 255, 0.92);
+  border-color: color-mix(in srgb, #c3d4b2 32%, transparent);
+  background: color-mix(in srgb, #c3d4b2 14%, transparent);
+  color: #eef2e9;
 }
 
 .status-list {
@@ -289,32 +289,32 @@
   border-radius: 14px;
   padding: 8px 10px;
   border: 1px solid transparent;
-  background: rgba(255, 255, 255, 0.015);
+  background: color-mix(in srgb, #202e26 58%, transparent);
   transition:
     background var(--pk-micro-hover) var(--pk-ease-standard),
     border-color var(--pk-micro-hover) var(--pk-ease-standard);
 }
 
 .status-row[data-state='focus'] {
-  background: rgba(79, 70, 229, 0.1);
-  border-color: rgba(99, 102, 241, 0.14);
+  background: color-mix(in srgb, #c3d4b2 10%, #202e26);
+  border-color: color-mix(in srgb, #c3d4b2 24%, #354238);
 }
 
 .status-row[data-state='wait'] {
-  background: rgba(255, 255, 255, 0.02);
+  background: #202e26;
 }
 
 .status-row[data-state='stalled'] {
-  background: rgba(148, 163, 184, 0.04);
+  background: color-mix(in srgb, #d18e7d 7%, #202e26);
 }
 
 .status-row-alert {
-  border-color: rgba(245, 158, 11, 0.16);
-  background: rgba(120, 53, 15, 0.12);
+  border-color: color-mix(in srgb, #d0ae76 30%, transparent);
+  background: color-mix(in srgb, #d0ae76 10%, #202e26);
 }
 
 .status-row.clickable:hover {
-  background: rgba(255, 255, 255, 0.045);
+  background: #293a2f;
   cursor: pointer;
 }
 
@@ -356,34 +356,34 @@
   font-size: 9px;
   font-weight: 500;
   line-height: 1;
-  color: rgba(148, 163, 184, 0.8);
+  color: #a8b5a9;
 }
 
 .status-pill[data-tone='focus'] {
-  color: rgba(165, 180, 252, 0.9);
+  color: #c3d4b2;
 }
 
 .status-pill[data-tone='wait'] {
-  color: rgba(253, 186, 116, 0.9);
+  color: #d0ae76;
 }
 
 .status-pill[data-tone='expired'] {
-  color: rgba(253, 224, 71, 0.95);
+  color: #d0ae76;
   font-weight: 600;
 }
 
 .status-pill[data-tone='stalled'] {
-  color: rgba(203, 213, 225, 0.85);
+  color: #d18e7d;
 }
 
 .status-pill[data-tone='switch'] {
-  color: rgba(191, 219, 254, 0.9);
+  color: #c3d4b2;
 }
 
 .status-note {
   font-size: 9px;
   line-height: 1;
-  color: rgba(148, 163, 184, 0.62);
+  color: #a8b5a9;
   font-variant-numeric: tabular-nums;
 }
 
@@ -393,7 +393,7 @@
   align-items: center;
   gap: 6px;
   padding: 16px 0 10px;
-  color: rgba(148, 163, 184, 0.6);
+  color: #a8b5a9;
   text-align: center;
   font-size: 12px;
 }
@@ -402,7 +402,7 @@
   width: 20px;
   height: 20px;
   border-radius: 9999px;
-  border: 2px dashed rgba(71, 85, 105, 0.82);
+  border: 2px dashed #58695b;
 }
 
 .sr-only {
@@ -419,7 +419,7 @@
 
 .ring-track {
   fill: none;
-  stroke: rgba(255, 255, 255, 0.08);
+  stroke: #354238;
   stroke-width: 2;
 }
 
@@ -436,29 +436,39 @@
 
 .focus-dot-pulse {
   animation: statusDotPulse var(--pk-micro-pulse) var(--pk-ease-standard) infinite alternate;
-  box-shadow: 0 0 0 0 rgba(139, 153, 121, 0.16);
+  box-shadow: 0 0 0 0 color-mix(in srgb, #c3d4b2 18%, transparent);
 }
 
 .expired-border-glow {
-  box-shadow: 0 0 0 1px rgba(193, 161, 95, 0.22) inset, 0 6px 18px rgba(0, 0, 0, 0.22);
+  box-shadow: 0 0 0 1px color-mix(in srgb, #d0ae76 30%, transparent) inset, 0 6px 18px rgba(0, 0, 0, 0.22);
 }
 
 .expired-border-glow-degraded {
-  box-shadow: 0 0 0 1px rgba(193, 161, 95, 0.12) inset, 0 5px 16px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 0 0 1px color-mix(in srgb, #d0ae76 18%, transparent) inset, 0 5px 16px rgba(0, 0, 0, 0.18);
 }
 
 @keyframes statusDotPulse {
-  0% { box-shadow: 0 0 0 0 rgba(139, 153, 121, 0.16); opacity: 0.9; }
-  100% { box-shadow: 0 0 0 3px rgba(139, 153, 121, 0); opacity: 1; }
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, #c3d4b2 18%, transparent); opacity: 0.9; }
+  100% { box-shadow: 0 0 0 3px color-mix(in srgb, #c3d4b2 0%, transparent); opacity: 1; }
 }
 
 .ring-expired-glow {
-  filter: drop-shadow(0 0 2px rgba(193, 161, 95, 0.25));
+  filter: drop-shadow(0 0 2px color-mix(in srgb, #d0ae76 28%, transparent));
 }
 
 .rest-reminder-glow {
-  box-shadow: 0 0 0 1px rgba(139, 153, 121, 0.16) inset, 0 6px 18px rgba(0, 0, 0, 0.18);
+  box-shadow: 0 0 0 1px color-mix(in srgb, #c3d4b2 18%, transparent) inset, 0 6px 18px rgba(0, 0, 0, 0.18);
 }
+
+/* Utility-class bridge keeps state-machine markup on the night-pine palette. */
+:is(.text-slate-50, .text-slate-100, .text-slate-200) { color: #eef2e9 !important; }
+:is(.text-slate-300, .text-slate-400, .text-slate-500, .text-slate-600) { color: #a8b5a9 !important; }
+:is([class*="text-indigo-"], [class*="text-emerald-"]) { color: #c3d4b2 !important; }
+[class*="text-amber-"] { color: #d0ae76 !important; }
+:is([class*="border-slate-"], [class*="border-indigo-"]) { border-color: #354238 !important; }
+:is([class*="bg-slate-"], [class*="bg-indigo-"]) { background-color: #202e26 !important; }
+[class*="bg-emerald-"] { background-color: color-mix(in srgb, #c3d4b2 12%, transparent) !important; }
+[class*="bg-amber-"] { background-color: color-mix(in srgb, #d0ae76 12%, transparent) !important; }
 
 @media (prefers-reduced-motion: reduce) {
   .focus-dot-pulse {

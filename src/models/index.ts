@@ -97,6 +97,10 @@ export interface TaskStructureRecoveryReceipt {
   witness: {
     /** Audit baseline only; never a structural revision. */
     auditUpdatedAt: Record<string, string | null>;
+    /** Counts recorded when the mutation is captured; older receipts may omit this evidence. */
+    changeCounts?: { tasks: number; connections: number };
+    /** Retained evidence from another project or task identity. */
+    importDisposition?: 'identity-remapped';
     /** Local recorder-issued structureToken per witnessed task at the receipt postimage. */
     postStructureTokens?: Record<string, string>;
     /** Remote bigint revision, JSON-safe decimal string. Never a local structureToken. */
@@ -134,6 +138,7 @@ export interface Task {
   deletedAt?: string | null;
 
   // Client-only restore metadata (not persisted as task columns).
+  lastTaskOnlyRestore?: { restoredAt: string; receipt: TaskStructureRecoveryReceipt };
   deletedConnections?: Connection[];
   deletedMeta?: {
     parentId: string | null;
@@ -144,6 +149,8 @@ export interface Task {
     y: number;
     parkingMeta?: import('./parking').TaskParkingMeta | null;
     structureRecovery?: TaskStructureRecoveryReceipt | null;
+    /** Preserved for export when the original receipt cannot authorize a restore. */
+    unverifiedStructureRecovery?: unknown;
   };
 
   attachments?: Attachment[];
@@ -181,6 +188,8 @@ export interface Connection {
   updatedAt?: string;
   /** 1/省略=旧端点唯一；2=显式独立关系，仅新建关系使用。 */
   identityVersion?: 1 | 2;
+  /** 显式业务关系语义；缺省表示历史关系，不能按端点猜测。 */
+  relationKind?: 'dependency' | 'reference';
 }
 
 /**

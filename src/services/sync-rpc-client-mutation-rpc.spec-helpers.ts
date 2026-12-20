@@ -886,11 +886,11 @@ export function registerSyncRpcClientMutationRpcSpecs(): void {
     const env = syncRpcEnv();
     env.syncRpcEnabled = true;
     const rpc = vi.fn(async name => {
-      expect(name).toBe('sync_pull_offline_projections');
+      expect(name).toBe('sync_pull_offline_projections_v2');
       return { data: [{ entity_type: 'task', entity_id: 'task-1' }], error: null };
     });
     const service = buildServiceWithClientAsync(async () => ({ rpc }));
-    await expect(service.pullOfflineProjections()).resolves.toEqual([
+    await expect(service.pullOfflineProjections('owner-a')).resolves.toEqual([
       { entity_type: 'task', entity_id: 'task-1' },
     ]);
   });

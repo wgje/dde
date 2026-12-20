@@ -6,6 +6,7 @@ import type { BlackBoxEntry } from '../../../models/focus';
 import type { Project, Task, Connection } from '../../../models';
 import { nowISO } from '../../../utils/date';
 import type { ActionQueueService } from '../../../services/action-queue.service';
+import type { SyncWriterLeaseCapability } from '../../../services/sync-writer-lease.service';
 import type { BlackBoxSyncService } from '../../../services/black-box-sync.service';
 import type { EventBusService } from '../../../services/event-bus.service';
 import type { CategoryLogger } from '../../../services/logger.service';
@@ -14,6 +15,8 @@ import type { TaskWriteIntent } from '../../../services/sync-rpc-client.service'
 import type {
   ConnectivityRecoveryService,
   RealtimePollingService,
+  LegacyTaskUpsertReviewReconcileInput,
+  LegacyTaskUpsertReviewReconcileResult,
   RetryOperationHandler,
   RetryQueueItem,
   RetryQueueService,
@@ -22,6 +25,7 @@ import type {
   TaskDeleteBaseUpdatedAtMap,
 } from './sync';
 import type { RetryableEntityType, RetryableOperation } from './sync/retry-queue.types';
+import { createRetryDeferredError } from '../../../utils/retry-deferred-error';
 
 export interface SimpleSyncRuntimeControllerDeps {
   logger: CategoryLogger;
@@ -162,10 +166,24 @@ export class SimpleSyncRuntimeController {
       pushTask: (task, pid, sourceUserId, writeIntent, operationId) =>
         this.deps.pushTask(task, pid, false, true, sourceUserId, false, writeIntent, operationId),
       reconcileUnknownOutcome: (item) => this.reconcileUnknownOutcomeRetryItem(item),
+      reconcileLegacyTaskUpsertReview: input => this.reconcileLegacyTaskUpsertReview(input),
       deleteTask: (tid, pid, sourceUserId, fromRetryQueue, baseUpdatedAt, operationId) =>
         this.deps.deleteTask(tid, pid, sourceUserId, fromRetryQueue ?? true, baseUpdatedAt, operationId),
-      pushProject: (project, sourceUserId, taskIdsToDelete, taskDeleteBaseUpdatedAtMap, operationId) =>
-        this.handleProjectRetry(project, sourceUserId, taskIdsToDelete, taskDeleteBaseUpdatedAtMap, operationId),
+      pushProject: (
+        project,
+        sourceUserId,
+        taskIdsToDelete,
+        taskDeleteBaseUpdatedAtMap,
+        operationId,
+        writerLeaseCapability,
+      ) => this.handleProjectRetry(
+        project,
+        sourceUserId,
+        taskIdsToDelete,
+        taskDeleteBaseUpdatedAtMap,
+        operationId,
+        writerLeaseCapability,
+      ),
       pushConnection: (conn, pid, sourceUserId, operationId) =>
         this.deps.pushConnection(conn, pid, false, false, true, sourceUserId, operationId, true),
       pushBlackBoxEntry: (entry: BlackBoxEntry, sourceUserId?: string, operationId?: string) =>
@@ -288,12 +306,39 @@ export class SimpleSyncRuntimeController {
     return await this.deps.reconcileTaskPushUnknownOutcome(item.data as Task, item.projectId);
   }
 
+  /**
+   * Explicit capability for legacy-review recovery. Do not route this through
+   * reconcileUnknownOutcome: a missing task capability must stay unknown instead
+   * of inheriting its optimistic replay fallback.
+   */
+  private async reconcileLegacyTaskUpsertReview(
+    input: LegacyTaskUpsertReviewReconcileInput,
+  ): Promise<LegacyTaskUpsertReviewReconcileResult> {
+    const item = input.item;
+    if (item.type !== 'task' || item.operation !== 'upsert' || !item.projectId
+      || input.operationId !== item.operationId || input.ownerUserId !== item.sourceUserId) {
+      return { status: 'unknown', reason: 'unsupported-identity' };
+    }
+    if (this.deps.syncState().sessionExpired) {
+      return { status: 'unknown', reason: 'session-expired' };
+    }
+    if (!this.deps.state().isOnline || this.deps.supabase.isOfflineMode()) {
+      return { status: 'unknown', reason: 'offline' };
+    }
+    const status = await this.deps.reconcileTaskPushUnknownOutcome(
+      item.data as Task,
+      item.projectId,
+    );
+    return { status };
+  }
+
   private async handleProjectRetry(
     project: Project,
     sourceUserId?: string,
     taskIdsToDelete?: string[],
     taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     operationId?: string,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
   ): Promise<boolean> {
     const actionQueue = this.deps.getActionQueue();
     if (!actionQueue) {
@@ -302,7 +347,7 @@ export class SimpleSyncRuntimeController {
         sourceUserId,
         pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
       });
-      return false;
+      throw createRetryDeferredError('ActionQueueService unavailable; project retry retained');
     }
 
     if (!sourceUserId) {
@@ -310,7 +355,33 @@ export class SimpleSyncRuntimeController {
         projectId: project.id,
         pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
       });
-      return false;
+      throw createRetryDeferredError('Project retry missing sourceUserId; retained in RetryQueue');
+    }
+
+    let ownerStorageState = actionQueue.getCurrentOwnerStorageLoadState?.();
+    if (ownerStorageState === 'unknown'
+      && typeof actionQueue.reloadFromStorageForCurrentOwner === 'function') {
+      try {
+        await actionQueue.reloadFromStorageForCurrentOwner();
+      } catch (error) {
+        this.deps.logger.warn('ActionQueue owner storage 懒加载失败，项目重试保持在 RetryQueue 中等待后续回放', {
+          projectId: project.id,
+          sourceUserId,
+          error,
+          pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
+        });
+        throw createRetryDeferredError('ActionQueue owner storage load deferred; project retry retained');
+      }
+      ownerStorageState = actionQueue.getCurrentOwnerStorageLoadState?.();
+    }
+    if (ownerStorageState !== undefined && ownerStorageState !== 'loaded') {
+      this.deps.logger.warn('ActionQueue owner storage 尚未就绪，项目重试保持在 RetryQueue 中等待后续回放', {
+        projectId: project.id,
+        sourceUserId,
+        ownerStorageState,
+        pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
+      });
+      throw createRetryDeferredError('ActionQueue owner storage is not ready; project retry retained');
     }
 
     const actionId = await actionQueue.enqueueDurablyForOwner(sourceUserId, {
@@ -324,7 +395,9 @@ export class SimpleSyncRuntimeController {
         taskIdsToDelete,
         taskDeleteBaseUpdatedAtMap,
       },
-    });
+    }, writerLeaseCapability
+      ? { deferProcessing: true, writerLeaseCapability }
+      : { deferProcessing: true });
 
     if (!actionId) {
       this.deps.logger.warn('项目重试转交 ActionQueue 失败，保留在 RetryQueue 中等待后续回放', {
@@ -332,7 +405,7 @@ export class SimpleSyncRuntimeController {
         sourceUserId,
         pendingTaskDeleteCount: taskIdsToDelete?.length ?? 0,
       });
-      return false;
+      throw createRetryDeferredError('ActionQueue did not durably accept project retry; retained');
     }
 
     return true;

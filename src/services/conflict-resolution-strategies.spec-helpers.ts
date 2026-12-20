@@ -9,6 +9,7 @@ export interface ConflictResolutionStrategiesSpecContext {
   createTestTask(overrides?: Partial<Task>): Task;
   mockSyncService: {
     update: Mock;
+    getTombstoneIdsWithStatus: Mock;
   };
   mockLayoutService: {
     validateAndFixTree: Mock;
@@ -52,6 +53,37 @@ export function registerConflictResolutionStrategySpecs(
         expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
       });
 
+      it('远端永久 tombstone 阻止 local 原 ID 覆盖并返回结构化失败', async () => {
+        const taskId = 'task-tombstone-local';
+        const localProject = createTestProject({
+          id: 'proj-1',
+          tasks: [createTestTask({ id: taskId, title: 'Local deleted task' })],
+        });
+        const remoteProject = createTestProject({ id: 'proj-1' });
+        mockSyncService.getTombstoneIdsWithStatus.mockResolvedValueOnce({
+          ids: new Set([taskId]),
+          deletedAtByTaskId: new Map([[taskId, Date.now()]]),
+          fromRemote: true,
+          localCacheOnly: false,
+          timestamp: Date.now(),
+        });
+
+        const result = await service.resolveConflict('proj-1', 'local', localProject, remoteProject);
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.code).toBe('SYNC_CONFLICT');
+          expect(result.error.details).toMatchObject({
+            failureKind: 'remote-tombstone-blocked',
+            uiCode: 'TASK_REMOTE_TOMBSTONE_BLOCKED',
+            action: 'local',
+            taskIds: [taskId],
+            requiredDecision: 'choose-cloud-deletion-or-export-local',
+          });
+        }
+        expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+      });
+
       it('版本为 undefined 时应该使用 1', async () => {
         const localProject = createTestProject({ id: 'proj-1', version: undefined });
 
@@ -80,6 +112,30 @@ export function registerConflictResolutionStrategySpecs(
           expect(result.value.name).toBe('Remote Name');
         }
         expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
+      });
+
+      it('remote 选择应完成并采用新鲜远端项目，不复活 tombstoned 本地任务', async () => {
+        const taskId = 'task-tombstone-remote-choice';
+        const localProject = createTestProject({
+          id: 'proj-1',
+          tasks: [createTestTask({ id: taskId, title: 'Local deleted task' })],
+        });
+        const remoteProject = createTestProject({ id: 'proj-1', tasks: [createTestTask({ id: 'remote-live' })] });
+        mockSyncService.getTombstoneIdsWithStatus.mockResolvedValueOnce({
+          ids: new Set([taskId]),
+          deletedAtByTaskId: new Map([[taskId, Date.now()]]),
+          fromRemote: true,
+          localCacheOnly: false,
+          timestamp: Date.now(),
+        });
+
+        const result = await service.resolveConflict('proj-1', 'remote', localProject, remoteProject);
+
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.value.tasks.map(task => task.id)).toEqual(['remote-live']);
+          expect(result.value.tasks.some(task => task.id === taskId)).toBe(false);
+        }
       });
 
       it('远程项目为空时应该返回错误', async () => {
@@ -144,6 +200,61 @@ export function registerConflictResolutionStrategySpecs(
         expect(mockSyncService.update).not.toHaveBeenCalledWith({ hasConflict: false, conflictData: null });
         expect(mockToastService.success).not.toHaveBeenCalled();
       });
+      it('保留两者遇到永久 tombstone 时明确失败，不静默删除本地任务', async () => {
+        const taskId = 'task-tombstone-keep-both';
+        const localProject = createTestProject({
+          id: 'proj-1',
+          tasks: [createTestTask({ id: taskId, title: 'Local deleted task' })],
+        });
+        const remoteProject = createTestProject({ id: 'proj-1' });
+        mockSyncService.getTombstoneIdsWithStatus.mockResolvedValueOnce({
+          ids: new Set([taskId]),
+          deletedAtByTaskId: new Map([[taskId, Date.now()]]),
+          fromRemote: true,
+          localCacheOnly: false,
+          timestamp: Date.now(),
+        });
+
+        const result = await service.resolveKeepBoth('proj-1', localProject, remoteProject);
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.details).toMatchObject({
+            failureKind: 'remote-tombstone-blocked',
+            action: 'merge',
+            taskIds: [taskId],
+          });
+        }
+      });
+
+      it('保留两者遇到连接身份冲突时返回结构化失败并保全两端', async () => {
+        const tasks = ['task-a', 'task-b', 'task-c'].map(id => createTestTask({ id }));
+        const localProject = createTestProject({
+          id: 'proj-1', tasks,
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-b', identityVersion: 2 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1', tasks,
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-c', identityVersion: 2 }],
+        });
+        const before = structuredClone({ localProject, remoteProject });
+
+        await expect(service.resolveKeepBoth('proj-1', localProject, remoteProject)).resolves.toMatchObject({
+          ok: false,
+          error: {
+            code: 'SYNC_CONFLICT',
+            details: {
+              failureKind: 'strict-connection-merge-blocked',
+              projectId: 'proj-1', action: 'merge', originalEvidenceRetained: true,
+              requiredDecision: 'local-remote-or-export',
+            },
+          },
+        });
+        expect({ localProject, remoteProject }).toEqual(before);
+        expect(mockSyncService.update).not.toHaveBeenCalled();
+        expect(mockToastService.success).not.toHaveBeenCalled();
+      });
+
       it('durable 尚未完成时逐任务方案不得提前清除冲突', async () => {
         const localProject = createTestProject({ id: 'proj-1', version: 5 });
         const remoteProject = createTestProject({ id: 'proj-1', version: 7 });
@@ -240,6 +351,64 @@ export function registerConflictResolutionStrategySpecs(
     });
 
     describe('逐任务计划策略', () => {
+      it('逐任务 local 选择遇到永久 tombstone 时明确失败', async () => {
+        const taskId = 'task-tombstone-plan-local';
+        const localProject = createTestProject({
+          id: 'proj-1',
+          tasks: [createTestTask({ id: taskId, title: 'Local deleted task' })],
+        });
+        const remoteProject = createTestProject({ id: 'proj-1' });
+        mockSyncService.getTombstoneIdsWithStatus.mockResolvedValueOnce({
+          ids: new Set([taskId]),
+          deletedAtByTaskId: new Map([[taskId, Date.now()]]),
+          fromRemote: true,
+          localCacheOnly: false,
+          timestamp: Date.now(),
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          { taskChoices: { [taskId]: 'local' }, appliedBy: 'user' },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.details).toMatchObject({
+            failureKind: 'remote-tombstone-blocked',
+            action: 'plan',
+            taskIds: [taskId],
+          });
+        }
+      });
+
+      it('逐任务 remote 选择仍可通过 tombstone 删除原任务', async () => {
+        const taskId = 'task-tombstone-plan-remote';
+        const localProject = createTestProject({
+          id: 'proj-1',
+          tasks: [createTestTask({ id: taskId, title: 'Local deleted task' })],
+        });
+        const remoteProject = createTestProject({ id: 'proj-1' });
+        mockSyncService.getTombstoneIdsWithStatus.mockResolvedValueOnce({
+          ids: new Set([taskId]),
+          deletedAtByTaskId: new Map([[taskId, Date.now()]]),
+          fromRemote: true,
+          localCacheOnly: false,
+          timestamp: Date.now(),
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          { taskChoices: { [taskId]: 'remote' }, appliedBy: 'user' },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(true);
+        if (result.ok) expect(result.value.tasks.some(task => task.id === taskId)).toBe(false);
+      });
+
       it('应该按任务分别采用本地或云端版本', async () => {
         const localProject = createTestProject({
           id: 'proj-1',
@@ -356,6 +525,169 @@ export function registerConflictResolutionStrategySpecs(
         if (result.ok) {
           expect(result.value.tasks.some(task => task.id === 'task-local-only')).toBe(false);
           expect(result.value.tasks.some(task => task.id === 'task-remote-only')).toBe(false);
+        }
+      });
+    });
+
+    describe('连接身份计划', () => {
+      it('v1 端点冲突可按计划保留本地记录并丢弃未选候选', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{
+            id: 'conn-local', source: 'task-a', target: 'task-b',
+            title: '本地连接', identityVersion: 1,
+            localOnlyEvidence: { keep: true },
+          } as never],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{
+            id: 'conn-remote', source: 'task-a', target: 'task-b',
+            title: '云端连接', identityVersion: 1,
+          }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          {
+            taskChoices: {},
+            connectionChoices: { 'conn-local': 'local' },
+            appliedBy: 'user',
+          },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.value.connections).toEqual([
+            expect.objectContaining({
+              id: 'conn-local', title: '本地连接', identityVersion: 1,
+              localOnlyEvidence: { keep: true },
+            }),
+          ]);
+          expect(result.value.connections.some(connection => connection.id === 'conn-remote')).toBe(false);
+        }
+      });
+
+      it('缺少连接侧选择时保持 strict fail-closed，并保留双边原件', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-local', source: 'task-a', target: 'task-b', identityVersion: 1 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-remote', source: 'task-a', target: 'task-b', identityVersion: 1 }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          { taskChoices: {}, appliedBy: 'system' },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error).toMatchObject({
+            code: 'SYNC_CONFLICT',
+            details: {
+              failureKind: 'strict-connection-merge-blocked',
+              originalEvidenceRetained: true,
+            },
+          });
+        }
+      });
+
+      it('选择不存在的连接侧时返回 invalid plan，而不是静默删除记录', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-local', source: 'task-a', target: 'task-b', identityVersion: 1 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-remote', source: 'task-a', target: 'task-b', identityVersion: 1 }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          {
+            taskChoices: {},
+            connectionChoices: { 'conn-remote': 'local' },
+            appliedBy: 'user',
+          },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.details).toMatchObject({
+            failureKind: 'invalid-connection-resolution-plan',
+            originalEvidenceRetained: true,
+          });
+        }
+      });
+
+      it('活跃侧不能按计划覆盖另一侧同 ID tombstone', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-b', title: '本地活跃', identityVersion: 2 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{
+            id: 'conn-1', source: 'task-a', target: 'task-b', title: '云端删除',
+            identityVersion: 2, deletedAt: '2026-03-30T00:10:00.000Z',
+          }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          {
+            taskChoices: {},
+            connectionChoices: { 'conn-1': 'local' },
+            appliedBy: 'user',
+          },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(false);
+        if (!result.ok) {
+          expect(result.error.details).toMatchObject({
+            failureKind: 'invalid-connection-resolution-plan',
+            originalEvidenceRetained: true,
+          });
+        }
+      });
+
+      it('同 ID 的端点冲突可按计划保留云端记录', async () => {
+        const localProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-b', title: '本地', identityVersion: 2 }],
+        });
+        const remoteProject = createTestProject({
+          id: 'proj-1',
+          connections: [{ id: 'conn-1', source: 'task-a', target: 'task-c', title: '云端', identityVersion: 2 }],
+        });
+
+        const result = await service.resolveConflictWithPlan(
+          'proj-1',
+          {
+            taskChoices: {},
+            connectionChoices: { 'conn-1': 'remote' },
+            appliedBy: 'user',
+          },
+          localProject,
+          remoteProject,
+        );
+
+        expect(result.ok).toBe(true);
+        if (result.ok) {
+          expect(result.value.connections).toEqual([
+            expect.objectContaining({ id: 'conn-1', source: 'task-a', target: 'task-c', title: '云端', identityVersion: 2 }),
+          ]);
         }
       });
     });

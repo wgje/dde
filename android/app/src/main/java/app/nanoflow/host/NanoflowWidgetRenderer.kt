@@ -5,6 +5,7 @@ import android.os.Build
 import android.view.View
 import android.widget.RemoteViews
 import app.nanoflow.host.R
+import kotlin.math.roundToInt
 
 /**
  * 使用原生 [RemoteViews] 渲染 widget。
@@ -18,16 +19,21 @@ import app.nanoflow.host.R
  */
 object NanoflowWidgetRenderer {
 
-  fun render(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
+  fun render(
+    context: Context,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean = false,
+  ): RemoteViews {
     if (shouldUseStaticStatusLayout(model)) {
-      return renderCompact(context, appWidgetId, model)
+      return renderCompact(context, appWidgetId, model, showReplayDiagnostics)
     }
 
     // 2026-04-22 蓝图 UI：LARGE / MEDIUM 共用 large layout（focus 或 gate 二选一），
     // 仅 SMALL 继续使用 compact 单行样式。这保证 2×4 倒下长方体与海报 1:1 还原。
     return when (model.sizeTier) {
-      WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> renderLarge(context, appWidgetId, model)
-      else -> renderCompact(context, appWidgetId, model)
+      WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> renderLarge(context, appWidgetId, model, showReplayDiagnostics)
+      else -> renderCompact(context, appWidgetId, model, showReplayDiagnostics)
     }
   }
 
@@ -47,22 +53,31 @@ object NanoflowWidgetRenderer {
    * 解决：layout 签名变化时强制 full update，让 launcher 用新 @xml/layout 重新 inflate
    * hostView，彻底清掉旧结构。
    */
-  fun resolveLayoutSignature(model: WidgetRenderModel): String {
+  fun resolveLayoutSignature(
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean = false,
+  ): String {
+    val diagnosticsTag = if (showReplayDiagnostics) "|diag" else ""
     if (shouldUseStaticStatusLayout(model)) {
-      return "compact-status"
+      return "compact-status$diagnosticsTag"
     }
 
     val tierTag = when (model.sizeTier) {
       WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> "large"
       else -> "compact"
     }
-    if (tierTag == "compact") return "compact"
+    if (tierTag == "compact") return "compact$diagnosticsTag"
     val useGateLayout = model.isGateMode || model.showSetup || model.showAuthRequired || model.showUntrusted
-    return if (useGateLayout) "large-gate" else "large-focus"
+    return if (useGateLayout) "large-gate$diagnosticsTag" else "large-focus$diagnosticsTag"
   }
 
   // --- 紧凑布局：SMALL / MEDIUM 共用，单一 click -> 打开 App ---
-  private fun renderCompact(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
+  private fun renderCompact(
+    context: Context,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean,
+  ): RemoteViews {
     val views = RemoteViews(context.packageName, R.layout.nano_widget_compact)
     views.setInt(R.id.nano_widget_root, "setBackgroundResource", rootBackgroundFor(model))
     views.setTextViewText(R.id.nano_widget_mode_label, model.modeLabel)
@@ -79,6 +94,13 @@ object NanoflowWidgetRenderer {
       R.id.nano_widget_root,
       NanoflowWidgetReceiver.primaryActionPendingIntent(context, appWidgetId, model.primaryAction),
     )
+    renderReplayDiagnosticAction(
+      context,
+      views,
+      appWidgetId,
+      showReplayDiagnostics,
+      headerId = null,
+    )
     return views
   }
 
@@ -86,7 +108,7 @@ object NanoflowWidgetRenderer {
   @Suppress("unused")
   private fun renderMedium(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
     // 保留函数签名以兼容旧路径；当前所有 MEDIUM/LARGE 都走 renderLarge。
-    return renderLarge(context, appWidgetId, model)
+    return renderLarge(context, appWidgetId, model, showReplayDiagnostics = false)
   }
 
   private fun shouldUseStaticStatusLayout(model: WidgetRenderModel): Boolean {
@@ -95,7 +117,12 @@ object NanoflowWidgetRenderer {
     return model.showSetup || model.showAuthRequired || model.showUntrusted
   }
 
-  private fun renderLarge(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
+  private fun renderLarge(
+    context: Context,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean,
+  ): RemoteViews {
     val useGateLayout = model.isGateMode || model.showSetup || model.showAuthRequired || model.showUntrusted
     val layoutRes = if (useGateLayout) R.layout.nano_widget_large_gate else R.layout.nano_widget_large
     val views = RemoteViews(context.packageName, layoutRes)
@@ -110,6 +137,12 @@ object NanoflowWidgetRenderer {
     renderModeHeader(views, model)
 
     if (useGateLayout) {
+      // Bind unused body explicitly: some launchers do not bubble clicks from
+      // non-interactive collection containers to the RemoteViews root.
+      views.setOnClickPendingIntent(
+        R.id.nano_widget_gate_content_frame,
+        NanoflowWidgetReceiver.primaryActionPendingIntent(context, appWidgetId, model.primaryAction),
+      )
       renderGateCountRing(views, model)
       renderContentList(context, views, appWidgetId, model)
       if (model.isGateMode) {
@@ -127,6 +160,13 @@ object NanoflowWidgetRenderer {
       renderFocusWaitPresetList(context, views, appWidgetId, model)
     }
 
+    renderReplayDiagnosticAction(
+      context,
+      views,
+      appWidgetId,
+      showReplayDiagnostics,
+      headerId = R.id.nano_widget_header,
+    )
     return views
   }
 
@@ -350,6 +390,31 @@ object NanoflowWidgetRenderer {
       R.id.nano_widget_focus_wait_presets_list,
       if (model.focusWaitMenuOpen) View.VISIBLE else View.GONE,
     )
+  }
+
+  /**
+   * 低频诊断入口：只在当前 owner/generation 仍有 needs-review / retired-owner 证据时显示。
+   * 入口放在头部溢出位（focus 与 gate 同一位置），不新增常驻文案。
+   */
+  private fun renderReplayDiagnosticAction(
+    context: Context,
+    views: RemoteViews,
+    appWidgetId: Int,
+    show: Boolean,
+    headerId: Int?,
+  ) {
+    val id = R.id.nano_widget_replay_diagnostic
+    if (headerId != null) {
+      val endPadding = if (show) (44 * context.resources.displayMetrics.density).roundToInt() else 0
+      views.setViewPadding(headerId, 0, 0, endPadding, 0)
+    }
+    if (!show) {
+      views.setViewVisibility(id, View.GONE)
+      return
+    }
+    views.setViewVisibility(id, View.VISIBLE)
+    views.setContentDescription(id, context.getString(R.string.nanoflow_widget_evidence_share_action))
+    views.setOnClickPendingIntent(id, NanoflowWidgetEvidenceShareActivity.pendingIntent(context, appWidgetId))
   }
 
   // --- 专注模式底栏：「备选区：N 个任务  ›」 ---

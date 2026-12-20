@@ -82,6 +82,42 @@ const PARKED_TASK_ENTRY = {
 };
 
 describe('captureLocalBackupUiRestorePreImage', () => {
+  it('captures the local mutation recovery store cut into the action queue pre-image', async () => {
+    const readers = makeReaders();
+    const base = await readers.readLocalStateSnapshot(OWNER_USER_ID);
+    const localMutationRecoveryStoreSnapshot = {
+      schemaVersion: 1 as const,
+      ownerUserId: OWNER_USER_ID,
+      rows: [{ id: `__local-mutation-inspect:${encodeURIComponent(OWNER_USER_ID)}:original` }],
+      expectedWrites: [{ id: `__local-mutation-inspect:${encodeURIComponent(OWNER_USER_ID)}:imported` }],
+    };
+    vi.mocked(readers.readLocalStateSnapshot).mockResolvedValue({
+      ...base,
+      localMutationRecoveryStoreSnapshot,
+    });
+    const localMutationRecovery = {
+      schemaVersion: 1 as const,
+      ownerUserId: OWNER_USER_ID,
+      evidence: [],
+    };
+
+    const preImage = await captureLocalBackupUiRestorePreImage({
+      ownerUserId: OWNER_USER_ID,
+      touchedProjectIds: [],
+      retryQueueRestoreItems: [],
+      localMutationRecovery,
+    }, readers, RETRY_QUEUE_POLICY);
+
+    expect(readers.readLocalStateSnapshot).toHaveBeenLastCalledWith(
+      OWNER_USER_ID,
+      [],
+      { localMutationRecovery },
+    );
+    expect(preImage.actionQueue).toEqual(expect.objectContaining({
+      localMutationRecoveryStoreSnapshot,
+    }));
+  });
+
   it('captures all seven rollback slots after preserving IDs, task content, and absent projects', async () => {
     const project = {
       id: 'project-1',
@@ -167,10 +203,12 @@ describe('captureLocalBackupUiRestorePreImage', () => {
       localStorage: '[{"id":"action-1"}]',
     });
     expect(preImage.retryQueue).toEqual({
-      schemaVersion: 3,
+      schemaVersion: 4,
       indexedDb: [{ id: 'retry-1' }],
       localStorage: '{"version":1,"items":[]}',
       legacyReviewLocalStorageValue: null,
+      legacyReviewArchiveLocalStorageValue: null,
+      legacyReviewDeviceArchiveLocalStorageValue: null,
       restoredItems: [RETRY_QUEUE_RESTORE_ITEM],
     });
     expect(preImage.deadLetters).toEqual({

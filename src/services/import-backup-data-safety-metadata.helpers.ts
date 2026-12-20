@@ -3,13 +3,18 @@ import type {
   BackupDataSafetyLastWriteExplain,
   BackupDataSafetyReplayEntry,
 } from '../../supabase/functions/_shared/backup-utils';
-import type { OfflineCommandStoreExport } from './sync/offline-command-store';
+import {
+  validateOfflineCommandStoreRestorePayload,
+  type OfflineCommandStoreExport,
+} from './sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import {
   compareProjectSyncCursor,
   isProjectSyncCursor,
   type ProjectSyncCursor,
 } from '../app/core/state/persistence';
+import { buildActionQueuePayloadSignature } from './action-queue-identity.helpers';
+import { isStrictReplayEntry } from './data-safety-audit-persistence';
 
 export interface DataSafetyProjectCursorSnapshot {
   projectId: string;
@@ -133,7 +138,11 @@ export async function restoreDataSafetyMetadataFromBackup(
       .filter(project => project.userId === ownerUserId)
       .map(project => project.id),
   );
-  const captureOfflineCommandStore = backup.localState?.dataSafety?.offlineCommandStore !== undefined;
+  const incomingOfflineCommandStore = backup.localState?.dataSafety?.offlineCommandStore;
+  const captureOfflineCommandStore = incomingOfflineCommandStore !== undefined;
+  if (captureOfflineCommandStore) {
+    readOfflineCommandStoreExport(incomingOfflineCommandStore, ownerUserId);
+  }
   const current = captureOfflineCommandStore
     ? await adapter.readCurrent(ownerUserId, visibleProjectIds, undefined, { captureOfflineCommandStore: true })
     : await adapter.readCurrent(ownerUserId, visibleProjectIds);
@@ -194,30 +203,22 @@ function readOfflineCommandStoreExport(
   value: unknown,
   ownerUserId: string,
 ): OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) {
-    throw new DataSafetyMetadataValidationError('localState.dataSafety.offlineCommandStore is invalid');
+  try {
+    return validateOfflineCommandStoreRestorePayload<OfflineSyncCommandEnvelope, unknown>(
+      value,
+      ownerUserId,
+    );
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : 'validation failed';
+    if (/owner mismatch/i.test(detail)) {
+      throw new DataSafetyMetadataValidationError(
+        'localState.dataSafety.offlineCommandStore owner mismatch',
+      );
+    }
+    throw new DataSafetyMetadataValidationError(
+      `localState.dataSafety.offlineCommandStore is invalid: ${detail}`,
+    );
   }
-  const record = value as Record<string, unknown>;
-  if (record['schemaVersion'] !== 1 || record['ownerUserId'] !== ownerUserId
-    || !Array.isArray(record['projections']) || !Array.isArray(record['commands'])
-    || !Array.isArray(record['audits']) || !Array.isArray(record['quarantine'])
-    || (record['conflictEvidence'] !== undefined && !Array.isArray(record['conflictEvidence']))) {
-    throw new DataSafetyMetadataValidationError('localState.dataSafety.offlineCommandStore is invalid');
-  }
-  const businessRecords = [
-    ...record['projections'], ...record['commands'], ...record['audits'],
-    ...(Array.isArray(record['conflictEvidence']) ? record['conflictEvidence'] : []),
-  ];
-  if (businessRecords.some(item => !item || typeof item !== 'object' || Array.isArray(item)
-    || (item as Record<string, unknown>)['ownerUserId'] !== ownerUserId)) {
-    throw new DataSafetyMetadataValidationError('localState.dataSafety.offlineCommandStore owner mismatch');
-  }
-  if (record['quarantine'].some((item: unknown) => !item || typeof item !== 'object' || Array.isArray(item)
-    || ((item as Record<string, unknown>)['ownerUserId'] !== null
-      && (item as Record<string, unknown>)['ownerUserId'] !== ownerUserId))) {
-    throw new DataSafetyMetadataValidationError('localState.dataSafety.offlineCommandStore quarantine owner mismatch');
-  }
-  return value as OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
 }
 function readProjectCursorSnapshots(
   value: unknown,
@@ -256,10 +257,10 @@ function readProjectCursorSnapshots(
 }
 
 function readReplayLog(value: unknown): BackupDataSafetyReplayEntry[] {
-  if (!Array.isArray(value) || !value.every(isBackupReplayEntry)) {
+  if (!Array.isArray(value)) {
     throw new DataSafetyMetadataValidationError('localState.dataSafety.replayLog is invalid');
   }
-  return value;
+  return value as BackupDataSafetyReplayEntry[];
 }
 
 function readLastWriteExplain(value: unknown): BackupDataSafetyLastWriteExplain | null {
@@ -356,24 +357,125 @@ function mergeProjectCursorSnapshots(
   };
 }
 
+const RESTORED_REPLAY_ATTEMPT_LIMIT = 100;
+const VALID_REPLAY_LWW_DECISIONS = new Set([
+  'local-applied',
+  'remote-kept',
+  'idempotent-replay',
+  'blocked',
+  'unknown',
+]);
+
+type ReplayEntrySource = 'incoming' | 'current';
+
+interface IndexedReplayEntry {
+  identity: string;
+  entry: BackupDataSafetyReplayEntry;
+}
+
 function mergeReplayLog(
   current: BackupDataSafetyReplayEntry[],
   incoming: BackupDataSafetyReplayEntry[],
 ): MergeResult<BackupDataSafetyReplayEntry[]> {
-  const merged = new Map(incoming.map(entry => [entry.operationId, entry]));
-  for (const entry of current) {
-    merged.set(entry.operationId, entry);
+  // The live audit store is intentionally bounded to its latest 100 entries.
+  // Within that window, keep every distinct attempt: retries can share an
+  // operationId while carrying different timestamps or RPC/LWW evidence.
+  // Only exact immutable duplicates (after the writer's legacy LWW mapping) are
+  // collapsed; overflow evidence remains in the original raw recovery export.
+  const incomingEntries = indexReplayEntries(incoming, 'incoming');
+  const currentEntries = indexReplayEntries(current, 'current');
+  const merged = new Map<string, BackupDataSafetyReplayEntry>();
+  for (const { identity, entry } of incomingEntries) {
+    if (!merged.has(identity)) merged.set(identity, entry);
   }
-  const currentOperationIds = new Set(current.map(entry => entry.operationId));
-  const value = Array.from(merged.values())
+  for (const { identity, entry } of currentEntries) {
+    merged.set(identity, entry);
+  }
+  const currentIdentities = new Set(currentEntries.map(({ identity }) => identity));
+  const selected = Array.from(merged.entries())
+    .map(([identity, entry]) => ({ identity, entry }))
     .sort((left, right) =>
-      left.localCommittedAt - right.localCommittedAt
-        || left.operationId.localeCompare(right.operationId))
-    .slice(-100);
+      left.entry.localCommittedAt - right.entry.localCommittedAt
+        || left.entry.operationId.localeCompare(right.entry.operationId)
+        || left.identity.localeCompare(right.identity))
+    .slice(-RESTORED_REPLAY_ATTEMPT_LIMIT);
   return {
-    value,
-    changed: value.filter(entry => !currentOperationIds.has(entry.operationId)).length,
+    value: selected.map(({ entry }) => entry),
+    changed: selected.filter(({ identity }) => !currentIdentities.has(identity)).length,
   };
+}
+
+function indexReplayEntries(
+  entries: BackupDataSafetyReplayEntry[],
+  source: ReplayEntrySource,
+): IndexedReplayEntry[] {
+  const indexed: IndexedReplayEntry[] = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index] as BackupDataSafetyReplayEntry;
+    indexed.push({ identity: replayEntryIdentity(entry, source), entry });
+  }
+  return indexed;
+}
+
+function replayEntryIdentity(
+  entry: BackupDataSafetyReplayEntry,
+  source: ReplayEntrySource,
+): string {
+  const canonical = canonicalizeReplayEntry(entry, source);
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw replayEntrySchemaError(source);
+  }
+  const lww = entry.lww;
+  if (!lww || typeof lww !== 'object' || Array.isArray(lww)) {
+    throw replayEntrySchemaError(source);
+  }
+  const decision = lww.decision;
+  if (typeof decision !== 'string') {
+    throw replayEntrySchemaError(source);
+  }
+
+  // Only string legacy decision labels receive the writer's unknown mapping.
+  // Malformed queue/RPC/LWW structure is rejected instead of being normalized.
+  const normalizedDecision = VALID_REPLAY_LWW_DECISIONS.has(decision)
+    ? decision
+    : 'unknown';
+  const candidate = normalizedDecision === decision
+    ? entry
+    : {
+        ...entry,
+        lww: { ...lww, decision: normalizedDecision },
+      };
+  if (!isStrictReplayEntry(candidate)) {
+    throw replayEntrySchemaError(source);
+  }
+  return normalizedDecision === decision
+    ? canonical
+    : canonicalizeReplayEntry(candidate, source);
+}
+
+function canonicalizeReplayEntry(
+  entry: BackupDataSafetyReplayEntry,
+  source: ReplayEntrySource,
+): string {
+  try {
+    return buildActionQueuePayloadSignature(entry);
+  } catch {
+    throw new DataSafetyMetadataValidationError(
+      `${replayLogSource(source)} contains unsupported or unbounded attempt evidence`,
+    );
+  }
+}
+
+function replayEntrySchemaError(source: ReplayEntrySource): DataSafetyMetadataValidationError {
+  return new DataSafetyMetadataValidationError(
+    `${replayLogSource(source)} contains an attempt that does not match the persisted audit schema`,
+  );
+}
+
+function replayLogSource(source: ReplayEntrySource): string {
+  return source === 'incoming'
+    ? 'localState.dataSafety.replayLog'
+    : 'current data-safety audit replayLog';
 }
 
 function validateReplayPlan(value: unknown, ownerUserId: string): void {
@@ -485,20 +587,6 @@ function isValidIsoTimestamp(value: string): boolean {
 
 function isValidTombstoneTimestamp(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
-}
-
-function isBackupReplayEntry(value: unknown): value is BackupDataSafetyReplayEntry {
-  if (!value || typeof value !== 'object') return false;
-  const record = value as Record<string, unknown>;
-  return typeof record['operationId'] === 'string'
-    && typeof record['entityType'] === 'string'
-    && typeof record['entityId'] === 'string'
-    && typeof record['operation'] === 'string'
-    && typeof record['localCommittedAt'] === 'number'
-    && !!record['queue']
-    && !!record['rpc']
-    && !!record['lww']
-    && !!record['lastSyncTime'];
 }
 
 function isBackupLastWriteExplain(value: unknown): value is BackupDataSafetyLastWriteExplain {

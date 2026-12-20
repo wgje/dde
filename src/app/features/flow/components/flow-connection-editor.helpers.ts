@@ -1,12 +1,12 @@
 import type { ConnectionEditorData } from '../../../../models/flow-view-state';
-import type { Task } from '../../../../models';
+import type { Connection, Task } from '../../../../models';
 import {
   clearActiveTextSelection,
   hasActiveTextSelection,
   isInteractiveSelectionTarget,
 } from '../../../../utils/text-selection';
 
-export type ConnectionEditorSaveContext = Pick<ConnectionEditorData, 'sourceId' | 'targetId' | 'title' | 'description'> & Pick<Partial<ConnectionEditorData>, 'connectionId'>;
+export type ConnectionEditorSaveContext = Pick<ConnectionEditorData, 'sourceId' | 'targetId' | 'title' | 'description'> & Pick<Partial<ConnectionEditorData>, 'connectionId' | 'relationKind'>;
 
 export interface ConnectionEditorSessionIdentity {
   readonly key: string;
@@ -24,6 +24,7 @@ export interface ConnectionEditorSavePayload {
   title: string;
   description: string;
   connectionId?: string;
+  relationKind?: NonNullable<Connection['relationKind']>;
 }
 
 export interface ConnectionEditorSessionState {
@@ -92,7 +93,7 @@ export interface ResolveConnectionEditorSaveContextInput {
 
 export interface ResolveConnectionEditorSavePayloadInput {
   context: ConnectionEditorSaveContext;
-  draft: Pick<ConnectionEditorData, 'title' | 'description'>;
+  draft: Pick<ConnectionEditorData, 'title' | 'description'> & Pick<Partial<ConnectionEditorData>, 'relationKind'>;
   lastEmittedPayloadKey: string | null;
 }
 
@@ -158,8 +159,10 @@ export function buildConnectionEditorPayloadKey(
   targetId: string,
   title: string,
   description: string,
+  relationKind?: NonNullable<Connection['relationKind']>,
 ): string {
-  return `${sourceId}->${targetId}|${title}|${description}`;
+  const base = `${sourceId}->${targetId}|${title}|${description}`;
+  return relationKind ? `${base}|${relationKind}` : base;
 }
 
 export function createConnectionEditorSaveContext(data: ConnectionEditorData): ConnectionEditorSaveContext {
@@ -169,6 +172,7 @@ export function createConnectionEditorSaveContext(data: ConnectionEditorData): C
     title: data.title || '',
     description: data.description || '',
     ...(data.connectionId ? { connectionId: data.connectionId } : {}),
+    ...(data.relationKind ? { relationKind: data.relationKind } : {}),
   };
 }
 
@@ -176,7 +180,9 @@ export function resolveConnectionEditorSavePayload(
   input: ResolveConnectionEditorSavePayloadInput,
 ): ResolvedConnectionEditorSavePayload | null {
   const { context, draft } = input;
-  if (draft.title === context.title && draft.description === context.description) {
+  const contentUnchanged = draft.title === context.title && draft.description === context.description;
+  const relationUnchanged = draft.relationKind === undefined || draft.relationKind === context.relationKind;
+  if (contentUnchanged && relationUnchanged) {
     return null;
   }
 
@@ -185,6 +191,7 @@ export function resolveConnectionEditorSavePayload(
     context.targetId,
     draft.title,
     draft.description,
+    draft.relationKind,
   );
   if (payloadKey === input.lastEmittedPayloadKey) {
     return null;
@@ -196,6 +203,7 @@ export function resolveConnectionEditorSavePayload(
     title: draft.title,
     description: draft.description,
     ...(context.connectionId ? { connectionId: context.connectionId } : {}),
+    ...(draft.relationKind ? { relationKind: draft.relationKind } : {}),
     payloadKey,
   };
 }

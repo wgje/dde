@@ -43,9 +43,26 @@ interface DockFocusScenePreset {
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [NgStyle],
+  styleUrls: ['./dock-desktop-layout.scss'],
+  host: { '[class.quiet-presentation]': 'quietPresentation' },
   styles: [`
     :host {
       display: block;
+    }
+
+    :host(.quiet-presentation) .focus-scene-layer,
+    :host(.quiet-presentation) .console-stage-shell::before,
+    :host(.quiet-presentation) .console-stage-shell[data-scrim='off']::after {
+      display: none;
+    }
+    :host(.quiet-presentation) .console-stage-shell::after {
+      width: calc(var(--dock-desktop-main-width) + 2 * var(--dock-desktop-gap) + 2 * var(--dock-desktop-rail-width));
+      height: min(48vh, 410px);
+      border-color: rgb(166 184 164 / .09);
+      transform: translate(-50%, -50%);
+    }
+    @media (max-width: 979px) {
+      :host(.quiet-presentation) .console-stage-shell::after { display: none; }
     }
 
     .focus-scene {
@@ -79,7 +96,7 @@ interface DockFocusScenePreset {
 
     .focus-scene-aurora {
       background:
-        radial-gradient(circle at 50% 34%, rgba(var(--scene-primary-rgb, 99 102 241), calc(var(--scene-aurora-opacity, 0.04) * 0.45)) 0%, transparent 64%);
+        radial-gradient(circle at 50% 34%, rgba(var(--scene-primary-rgb, 195 212 178), calc(var(--scene-aurora-opacity, 0.04) * 0.45)) 0%, transparent 64%);
       opacity: 0.7;
       transform: scale(var(--scene-bloom-scale, 1.01));
       animation: none;
@@ -88,8 +105,8 @@ interface DockFocusScenePreset {
     .focus-scene-vignette {
       background: linear-gradient(
         180deg,
-        rgba(14, 16, 14, 0.02) 0%,
-        rgba(14, 16, 14, var(--scene-vignette-opacity, 0.18)) 100%
+        rgba(17, 24, 20, 0.02) 0%,
+        rgba(17, 24, 20, var(--scene-vignette-opacity, 0.18)) 100%
       );
     }
 
@@ -161,7 +178,7 @@ interface DockFocusScenePreset {
       background:
         radial-gradient(
           ellipse 84% 66% at center,
-          rgba(156, 166, 145, var(--stage-halo-opacity)) 0%,
+          rgba(195, 212, 178, var(--stage-halo-opacity)) 0%,
           transparent 72%
         );
       border-radius: 50%;
@@ -178,7 +195,7 @@ interface DockFocusScenePreset {
       width: calc(var(--stage-halo-width) * 0.75);
       height: calc(var(--stage-halo-height) * 0.76);
       transform: translate(-50%, calc(-50% - 20px));
-      border: 1px solid rgba(182, 188, 170, var(--stage-ring-opacity));
+      border: 1px solid rgba(88, 105, 91, var(--stage-ring-opacity));
       border-radius: 50%;
       pointer-events: none;
       z-index: -1;
@@ -395,6 +412,12 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
 
   private readonly activeState = signal(false);
   private readonly scrimOnState = signal(false);
+  private readonly keepStageState = signal(false);
+  private readonly quietState = signal(false);
+  @Input() set keepStageWithScrimOff(value: boolean) { this.keepStageState.set(value); }
+  get keepStageWithScrimOff(): boolean { return this.keepStageState(); }
+  @Input() set quietPresentation(value: boolean) { this.quietState.set(value); }
+  get quietPresentation(): boolean { return this.quietState(); }
   private readonly sceneModeState = signal<DockFocusSceneMode>('steady');
   private readonly performanceTierState = signal<FocusPerformanceTier>('T0');
   private readonly reducedMotionState = signal(false);
@@ -495,9 +518,9 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
 
   private readonly presets: Record<DockFocusSceneMode, DockFocusScenePreset> = {
     steady: {
-      primaryRgb: '99 102 241',
-      secondaryRgb: '52 211 153',
-      tertiaryRgb: '245 158 11',
+      primaryRgb: '195 212 178',
+      secondaryRgb: '168 181 169',
+      tertiaryRgb: '208 174 118',
       backdropAlpha: 0.82,
       baseOpacity: 0.68,
       auroraOpacity: 0.045,
@@ -514,9 +537,9 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
       stageSecondaryOpacity: 0.012,
     },
     decision: {
-      primaryRgb: '99 102 241',
-      secondaryRgb: '245 158 11',
-      tertiaryRgb: '248 113 113',
+      primaryRgb: '195 212 178',
+      secondaryRgb: '208 174 118',
+      tertiaryRgb: '209 142 125',
       backdropAlpha: 0.84,
       baseOpacity: 0.7,
       auroraOpacity: 0.05,
@@ -533,9 +556,9 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
       stageSecondaryOpacity: 0.015,
     },
     fragment: {
-      primaryRgb: '56 189 248',
-      secondaryRgb: '251 191 36',
-      tertiaryRgb: '52 211 153',
+      primaryRgb: '88 105 91',
+      secondaryRgb: '208 174 118',
+      tertiaryRgb: '195 212 178',
       backdropAlpha: 0.82,
       baseOpacity: 0.66,
       auroraOpacity: 0.04,
@@ -552,9 +575,9 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
       stageSecondaryOpacity: 0.012,
     },
     burnout: {
-      primaryRgb: '245 158 11',
-      secondaryRgb: '248 113 113',
-      tertiaryRgb: '99 102 241',
+      primaryRgb: '209 142 125',
+      secondaryRgb: '208 174 118',
+      tertiaryRgb: '195 212 178',
       backdropAlpha: 0.86,
       baseOpacity: 0.7,
       auroraOpacity: 0.05,
@@ -571,9 +594,9 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
       stageSecondaryOpacity: 0.018,
     },
     zen: {
-      primaryRgb: PARKING_CONFIG.ZEN_MODE_PRIMARY_RGB,
-      secondaryRgb: PARKING_CONFIG.ZEN_MODE_SECONDARY_RGB,
-      tertiaryRgb: '14 165 233',
+      primaryRgb: '195 212 178',
+      secondaryRgb: '168 181 169',
+      tertiaryRgb: '88 105 91',
       backdropAlpha: 0.88,
       baseOpacity: 0.64,
       auroraOpacity: 0.03,
@@ -612,7 +635,7 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
 
   readonly stageVisible = computed(() =>
     // 舞台在虚化开启或过渡动画期间可见；虚化关闭时隐藏舞台避免遮挡主内容
-    this.sceneMounted() && (this.scrimOn$() || this.transitionPhase$() !== null),
+    this.sceneMounted() && (this.scrimOn$() || this.keepStageState() || this.transitionPhase$() !== null),
   );
 
   readonly focusSceneStyle = computed<Record<string, string>>(() => {
@@ -672,7 +695,7 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
       '--stage-halo-width': tier === 'T2' ? '560px' : '640px',
       '--stage-halo-height': tier === 'T2' ? '380px' : '420px',
       '--stage-pulse-duration': '0s',
-      '--stage-shell-opacity': scrimFactor.toFixed(3),
+      '--stage-shell-opacity': this.quietState() ? '1' : scrimFactor.toFixed(3),
       '--stage-enter-from-y': `${enterShiftPx}px`,
       '--stage-enter-mid-y': `${enterMidShiftPx}px`,
       '--stage-exit-mid-y': `${exitMidShiftPx}px`,
@@ -687,12 +710,13 @@ export class DockFocusSceneComponent implements OnInit, OnDestroy {
   });
 
   readonly focusBackdropColor = computed(() => {
+    if (this.quietState()) return 'rgba(17,24,20,0.96)';
     const preset = this.presets[this.sceneMode$()];
     const tier = this.performanceTier$();
     const alphaBoost = tier === 'T2' ? 0.16 : tier === 'T1' ? 0.08 : 0;
     const alpha = Math.min(0.96, preset.backdropAlpha + alphaBoost);
-    // A muted pine-charcoal tint keeps the scrim calm without collapsing into neutral gray.
-    return `rgba(24,36,31,${alpha.toFixed(2)})`;
+    // Night-pine scrim: green-black temperature without a neutral gray wash.
+    return `rgba(17,24,20,${alpha.toFixed(2)})`;
   });
 
   onStageAnimationEnd(event: AnimationEvent): void {

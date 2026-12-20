@@ -12,7 +12,7 @@ const cleanupMigrationPath =
 const boundedFanoutMigrationPath =
   'supabase/migrations/20260716001000_widget_notify_bounded_fanout_rpc.sql';
 const expiresAtRetirementMigrationPath =
-  'supabase/migrations/20260728000600_widget_devices_expires_at_unused_index_retirement.sql';
+  'supabase/migrations/archive/20261213-retired-index-provenance/20260728000600_widget_devices_expires_at_unused_index_retirement.sql';
 const registerFunctionPath = 'supabase/functions/widget-register/index.ts';
 const summaryFunctionPath = 'supabase/functions/widget-summary/index.ts';
 const focusActionFunctionPath = 'supabase/functions/widget-focus-action/index.ts';

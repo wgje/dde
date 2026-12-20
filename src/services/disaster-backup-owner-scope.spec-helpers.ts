@@ -3,6 +3,7 @@ import { expect, it, vi } from 'vitest';
 
 import type { Project } from '../models';
 import { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
+import { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
 import { ExternalSourceLinkService } from '../app/core/external-sources/external-source-link.service';
 import { AuthService } from './auth.service';
 import { BlackBoxService } from './black-box.service';
@@ -79,6 +80,7 @@ export function registerDisasterBackupOwnerScopeSpecs(
         { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn() } },
         { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
         { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+        { provide: AttachmentUploadOutboxService, useValue: { snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] }), listPendingUploads: vi.fn().mockResolvedValue([]) } },
       ],
     });
 

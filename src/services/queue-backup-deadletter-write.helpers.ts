@@ -66,6 +66,40 @@ function mergeRemovalDigests(removed: Iterable<string>): string[] {
   return [...new Set(removed)];
 }
 
+interface DeadLetterAppendIndex {
+  byId: Map<string, DeadLetterItem[]>;
+  byOperation: Map<string, DeadLetterItem[]>;
+}
+
+function indexDeadLetterIdentity(index: DeadLetterAppendIndex, item: DeadLetterItem): void {
+  for (const [matchesByKey, key] of [
+    [index.byId, item.action.id],
+    [index.byOperation, item.action.operationId],
+  ] as const) {
+    const matches = matchesByKey.get(key) ?? [];
+    matches.push(item);
+    matchesByKey.set(key, matches);
+  }
+}
+
+function haveExactDeadLetterSettlementIdentity(existing: DeadLetterItem, incoming: DeadLetterItem): boolean {
+  return hasExactActionIdentity(existing.action, incoming.action)
+    && existing.action.timestamp === incoming.action.timestamp
+    && existing.action.localCommittedAt === incoming.action.localCommittedAt
+    && canonicalizePersistedValue(existing.action.localHandoff)
+      === canonicalizePersistedValue(incoming.action.localHandoff);
+}
+
+function classifyDeadLetterAppend(index: DeadLetterAppendIndex, incoming: DeadLetterItem): 'append' | 'replay' | 'conflict' {
+  const idMatches = index.byId.get(incoming.action.id) ?? [];
+  const operationMatches = index.byOperation.get(incoming.action.operationId) ?? [];
+  if (idMatches.length === 0 && operationMatches.length === 0) return 'append';
+  const matches = new Set([...idMatches, ...operationMatches]);
+  if (matches.size !== 1) return 'conflict';
+  const existing = matches.values().next().value as DeadLetterItem;
+  return haveExactDeadLetterSettlementIdentity(existing, incoming) ? 'replay' : 'conflict';
+}
+
 /** No cap eviction and no winner selection for identity collisions: keep both pending and raw recovery evidence. */
 export function planDeadLetterRecoveryAppend(value: unknown, recordId: string, owner: string, incoming: readonly DeadLetterItem[], seed: readonly DeadLetterItem[] = []): DeadLetterItem[] | null {
   const record = value as Partial<DeadLetterBackupRecord> | undefined;
@@ -73,21 +107,19 @@ export function planDeadLetterRecoveryAppend(value: unknown, recordId: string, o
     || !Array.isArray(record.deadLetters))) return null;
   const existing = record?.deadLetters ?? seed;
   if (![...existing, ...incoming].every(item => validItem(item, owner))) return null;
-  const next: DeadLetterItem[] = [];
-  const byId = new Map<string, DeadLetterItem>();
-  const byOperation = new Map<string, DeadLetterItem>();
-  for (const [index, item] of [...existing, ...incoming].entries()) {
-    const idMatch = byId.get(item.action.id);
-    const operationMatch = byOperation.get(item.action.operationId);
-    const match = idMatch ?? operationMatch;
-    if (match) {
-      // Existing duplicates are raw ambiguity, not authority to compact recovery evidence.
-      if (index < existing.length || idMatch !== operationMatch || !hasExactActionIdentity(match.action, item.action)
-        || match.action.timestamp !== item.action.timestamp
-        || match.action.localCommittedAt !== item.action.localCommittedAt
-        || canonicalizePersistedValue(match.action.localHandoff) !== canonicalizePersistedValue(item.action.localHandoff)) return null;
-    } else {
-      next.push(item); byId.set(item.action.id, item); byOperation.set(item.action.operationId, item);
+  const next = [...existing];
+  const identityIndex: DeadLetterAppendIndex = { byId: new Map(), byOperation: new Map() };
+  // Existing duplicates are raw ambiguity and remain verbatim in place. They must not prevent
+  // an unrelated recovery item from being appended to the owner record.
+  for (const item of existing) indexDeadLetterIdentity(identityIndex, item);
+  for (const item of incoming) {
+    const decision = classifyDeadLetterAppend(identityIndex, item);
+    // A unique exact match is an idempotent replay. Any cross-collision, changed payload,
+    // or ambiguous match against existing duplicate evidence fails closed.
+    if (decision === 'conflict') return null;
+    if (decision === 'append') {
+      next.push(item);
+      indexDeadLetterIdentity(identityIndex, item);
     }
   }
   return next.length <= LOCAL_QUEUE_CONFIG.MAX_DEAD_LETTER_SIZE ? next : null;

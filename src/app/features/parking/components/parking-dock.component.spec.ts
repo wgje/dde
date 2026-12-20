@@ -56,12 +56,12 @@ type MockPendingDecisionEntry = Partial<DockPendingDecisionEntry>
   & Pick<DockPendingDecisionEntry, 'taskId' | 'title' | 'lane' | 'load' | 'expectedMinutes' | 'recommendedScore'>;
 
 describe('ParkingDockComponent v4', () => {
-  it('uses dark theme surfaces for the ordinary dock shell and cards', () => {
+  it('uses night-pine surfaces for the ordinary dark dock shell and cards', () => {
     expect(parkingDockStyles).toContain(':host-context([data-color-mode="dark"]) .dock-bar:not(.focus-session-active) {');
-    expect(parkingDockStyles).toContain('--dock-surface: var(--theme-card-bg)');
-    expect(parkingDockStyles).toContain('--dock-text: var(--theme-text-dark)');
-    expect(parkingDockStyles).toContain('--dock-main-surface: color-mix(');
-    expect(parkingDockStyles).toContain('--dock-secondary-surface: color-mix(');
+    expect(parkingDockStyles).toContain('--dock-surface: var(--dock-palette-drawer)');
+    expect(parkingDockStyles).toContain('--dock-text: var(--dock-palette-ink)');
+    expect(parkingDockStyles).toContain('--dock-main-surface: var(--dock-palette-rail)');
+    expect(parkingDockStyles).toContain('--dock-secondary-surface: var(--dock-palette-rail)');
   });
 
   let fixture: ComponentFixture<ParkingDockComponent>;
@@ -183,7 +183,7 @@ describe('ParkingDockComponent v4', () => {
     createInDock: vi.fn((): Promise<string | null> => Promise.resolve('dock-created')),
     completeTask: vi.fn(),
     suspendTask: vi.fn(),
-    switchToTask: vi.fn(),
+    switchToTask: vi.fn().mockResolvedValue(true),
     insertToConsoleFromRadar: vi.fn(),
     dockTaskFromExternalDrag: vi.fn(() => true),
     dockTask: vi.fn(() => true),
@@ -653,7 +653,30 @@ describe('ParkingDockComponent v4', () => {
 
     fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-preview-promote"]')?.click();
     fixture.detectChanges();
-    expect(mockEngine.setMainTask).toHaveBeenCalledWith('candidate');
+    expect(mockEngine.switchToTask).toHaveBeenCalledWith('candidate');
+    expect(component.mobileDockPreviewTaskId()).toBeNull();
+  });
+
+  it('mobile dock continuing the current task enters Focus without reassigning it', () => {
+    uiState.isMobile.set(true);
+    uiState.activeView.set('text');
+    dockExpanded.set(false);
+    dockedEntries.set([
+      { taskId: 'current', title: '当前任务', status: 'focusing', load: 'low', lane: 'combo-select', isMain: true },
+      { taskId: 'candidate', title: '候选任务', status: 'pending_start', load: 'low', lane: 'combo-select', isMain: false },
+    ]);
+    fixture.detectChanges();
+    const focusRequest = vi.spyOn(component, 'onFocusSessionToggle');
+
+    fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-drawer-trigger"]')?.click();
+    fixture.detectChanges();
+    fixture.nativeElement.querySelector('[data-task-id="current"]')?.click();
+    fixture.detectChanges();
+    fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-preview-promote"]')?.click();
+    fixture.detectChanges();
+
+    expect(focusRequest).toHaveBeenCalledTimes(1);
+    expect(mockEngine.switchToTask).not.toHaveBeenCalledWith('current');
     expect(component.mobileDockPreviewTaskId()).toBeNull();
   });
 
@@ -850,12 +873,33 @@ describe('ParkingDockComponent v4', () => {
     expect(scrim.classList.contains('active')).toBe(true);
     expect(scrim.style.pointerEvents).toBe('none');
     expect(component.canMutateDock()).toBe(false);
+    const consoleStack = fixture.nativeElement.querySelector('app-dock-console-stack') as HTMLElement | null;
+    expect(consoleStack).toBeTruthy();
+    expect(consoleStack?.classList.contains('pointer-events-none')).toBe(true);
+    expect(consoleStack?.classList.contains('pointer-events-auto')).toBe(false);
+    expect(consoleStack?.hasAttribute('inert')).toBe(true);
     const banner = fixture.nativeElement.querySelector('[data-testid="dock-v3-follower-banner"]');
-    const takeover = banner?.querySelector('[data-testid="dock-v3-takeover-button"]') as HTMLButtonElement | null;
+    const takeover = banner?.closest('header')?.querySelector('[data-testid="dock-v3-takeover-button"]') as HTMLButtonElement | null;
     expect(banner?.textContent).toContain('正在跟随另一端的 Focus');
     expect(takeover).toBeTruthy();
     takeover?.click();
     expect(mockFocusLeader.tryTakeover).toHaveBeenCalled();
+  });
+
+  it('keeps the mobile Focus heading and dock entry available while the status panel is closed', () => {
+    uiState.isMobile.set(true);
+    uiState.activeView.set('text');
+    focusMode.set(true);
+    focusScrimOn.set(true);
+    fixture.detectChanges();
+
+    const host = fixture.nativeElement as HTMLElement;
+    expect(host.querySelector('[data-testid="dock-focus-heading"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="dock-v3-mobile-drawer-trigger"]')).toBeTruthy();
+    expect(host.querySelector('[data-testid="dock-v3-status-machine-container"]')?.classList).toContain('focus-status-closed');
+    host.querySelector<HTMLButtonElement>('[data-testid="dock-focus-exit-trigger"]')?.click();
+    fixture.detectChanges();
+    expect(host.querySelector('[data-testid="dock-focus-save-and-exit"]')?.textContent).toContain('保存并退出');
   });
 
   it('mobile Text to Flow transition collapses the dock without leaving Focus', async () => {

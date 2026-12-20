@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  PR #133 offline synthetic share fixture. Debug source set only; release builds never see
+  this component. Install the APK with an isolated applicationId (app.nanoflow.twa.synthetic)
+  so acceptance never touches the real test account's widget data.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <activity
+            android:name="app.nanoflow.host.NanoflowWidgetSyntheticShareLauncherActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.NanoFlow.WidgetAction" />
+    </application>
+</manifest>

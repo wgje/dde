@@ -5,7 +5,14 @@ import type {
   LocalBackupUiRestoreJsonValue,
   LocalBackupUiRestoreMarker,
 } from './local-backup-ui-restore-types';
-import { decodeLocalBackupUiRestoreStageSnapshots } from './local-backup-ui-restore-stage-snapshots';
+import {
+  decodeLocalBackupUiRestoreStageSnapshots,
+  serializeLocalBackupUiRestoreStageSnapshot,
+} from './local-backup-ui-restore-stage-snapshots';
+import {
+  serializeLegacyRetryReviewArchiveMarks,
+  type LegacyRetryReviewArchiveMark,
+} from './legacy-retry-review-backup.helpers';
 import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
 import {
   buildLocalBackupUiRestoreMarker,
@@ -206,6 +213,22 @@ describe('planned forward candidate admission contract', () => {
   });
 });
 
+describe('serializeLocalBackupUiRestoreStageSnapshot', () => {
+  it('keeps v4 legacy review archive raw bytes in retryQueue stage equality', () => {
+    const archive = serializeLegacyRetryReviewArchiveMarks([makeLegacyReviewArchiveMark('a')]);
+    const sameMarksDifferentBytes = JSON.stringify(JSON.parse(archive) as unknown, null, 2);
+    const compact = makeV4RetryQueuePreImage(archive);
+    const pretty = makeV4RetryQueuePreImage(sameMarksDifferentBytes);
+
+    expect(sameMarksDifferentBytes).not.toBe(archive);
+    expect(JSON.parse(serializeLocalBackupUiRestoreStageSnapshot('retry-queue', compact))).toMatchObject({
+      legacyReviewArchiveLocalStorageValue: archive,
+    });
+    expect(serializeLocalBackupUiRestoreStageSnapshot('retry-queue', pretty))
+      .not.toBe(serializeLocalBackupUiRestoreStageSnapshot('retry-queue', compact));
+  });
+});
+
 describe('decodeLocalBackupUiRestoreStageSnapshots', () => {
   it('decodes every rollback slot before mutation without remapping project IDs', () => {
     const marker = makeMarker();
@@ -378,6 +401,44 @@ describe('decodeLocalBackupUiRestoreStageSnapshots', () => {
       restoredItems: [{ ...makeRetryQueueRestoreItem(), operationId: 'not-durable' }],
     };
     expect(() => decodeLocalBackupUiRestoreStageSnapshots(malformed)).toThrow(/retryQueue/i);
+  });
+
+  it('accepts canonical v4 legacy review archive bytes in the RetryQueue pre-image', () => {
+    const archive = serializeLegacyRetryReviewArchiveMarks([makeLegacyReviewArchiveMark('a')]);
+    const marker = makeMarker();
+    marker.preImage.retryQueue = makeV4RetryQueuePreImage(archive);
+
+    expect(decodeLocalBackupUiRestoreStageSnapshots(marker).retryQueue.legacyReviewArchiveLocalStorageValue)
+      .toBe(archive);
+  });
+
+  it('fails closed on malformed v4 legacy review archive bytes', () => {
+    for (const archive of [
+      '{bad',
+      JSON.stringify({ schemaVersion: 1, marks: [{ evidenceDigest: 'sha256:xyz' }] }),
+    ]) {
+      const marker = makeMarker();
+      marker.preImage.retryQueue = makeV4RetryQueuePreImage(archive);
+      expect(() => decodeLocalBackupUiRestoreStageSnapshots(marker)).toThrow(/retryQueue/i);
+    }
+  });
+
+  it('fails closed on foreign-owner claims in a v4 legacy review archive', () => {
+    const archive = JSON.parse(
+      serializeLegacyRetryReviewArchiveMarks([makeLegacyReviewArchiveMark('a')]),
+    ) as { schemaVersion: number; marks: LegacyRetryReviewArchiveMark[] };
+    const variants = [
+      JSON.stringify({ ...archive, ownerUserId: 'foreign-owner' }),
+      JSON.stringify({
+        ...archive,
+        marks: archive.marks.map(mark => ({ ...mark, ownerUserId: 'foreign-owner' })),
+      }),
+    ];
+    for (const raw of variants) {
+      const marker = makeMarker();
+      marker.preImage.retryQueue = makeV4RetryQueuePreImage(raw);
+      expect(() => decodeLocalBackupUiRestoreStageSnapshots(marker)).toThrow(/retryQueue/i);
+    }
   });
 
   it('validates the Legacy Retry Review owner in the RetryQueue pre-image', () => {
@@ -579,6 +640,31 @@ function makeProjectState(overrides: {
         'parking_last_sync_time:restore-owner': '2026-07-27T00:05:00.000Z',
       },
     },
+  };
+}
+
+function makeLegacyReviewArchiveMark(char: string): LegacyRetryReviewArchiveMark {
+  return {
+    evidenceDigest: `sha256:${char.repeat(64)}`,
+    operationId: `operation-review-${char}`,
+    id: `retry-review-${char}`,
+    reason: 'terminal outcome requires review',
+    quarantinedAt: '2026-06-16T00:00:00.000Z',
+    archivedAt: '2026-06-17T00:00:00.000Z',
+    exportToken: `export-token-${char}`,
+    exportedAt: '2026-06-17T00:00:00.000Z',
+  };
+}
+
+function makeV4RetryQueuePreImage(archive: string | null): LocalBackupUiRestoreJsonValue {
+  return {
+    schemaVersion: 4,
+    indexedDb: [],
+    localStorage: null,
+    legacyReviewLocalStorageValue: null,
+    legacyReviewArchiveLocalStorageValue: archive,
+    legacyReviewDeviceArchiveLocalStorageValue: null,
+    restoredItems: [makeRetryQueueRestoreItem()],
   };
 }
 

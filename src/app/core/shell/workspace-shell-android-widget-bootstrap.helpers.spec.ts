@@ -220,3 +220,54 @@ describe('workspace-shell-android-widget-bootstrap.helpers', () => {
     }
   });
 });
+
+
+describe('Android widget bootstrap ticket capture identity', () => {
+  it('separates ticket attempts by ticket id in the capture key', () => {
+    const ticketId = '66666666-6666-4666-8666-666666666666';
+    const first: AndroidWidgetBootstrapRequest = {
+      ...bootstrapRequest(),
+      deviceSecret: null,
+      bootstrapPhase: 'register',
+      originOwnerUserId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      bootstrapTicket: `v1.${'a'.repeat(16)}.${'b'.repeat(48)}`,
+      bootstrapTicketId: ticketId,
+    };
+    const second = {
+      ...first,
+      bootstrapTicket: `v1.${'c'.repeat(16)}.${'d'.repeat(48)}`,
+    };
+
+    expect(buildAndroidWidgetBootstrapCaptureKey(first, VALID_ROUTE)).toContain(`:ticket:${ticketId}`);
+    expect(buildAndroidWidgetBootstrapCaptureKey(first, VALID_ROUTE)).not.toContain(first.bootstrapTicket);
+    expect(buildAndroidWidgetBootstrapCaptureKey(first, VALID_ROUTE)).toBe(
+      buildAndroidWidgetBootstrapCaptureKey(second, VALID_ROUTE),
+    );
+    expect(buildAndroidWidgetBootstrapCaptureKey(first, VALID_ROUTE)).not.toBe(
+      buildAndroidWidgetBootstrapCaptureKey({ ...first, bootstrapTicketId: '77777777-7777-4777-8777-777777777777' }, VALID_ROUTE),
+    );
+  });
+
+
+  it('classifies duplicate ticket parameters as corrupt rather than silently ignoring them', () => {
+    const ticket = `v1.${'a'.repeat(16)}.${'b'.repeat(48)}`;
+    const route = '/projects?entry=twa&intent=open-workspace&widgetBootstrap=1'
+      + '&widgetBootstrapReturnUri=nanoflow-widget%3A%2F%2Fbootstrap'
+      + '&widgetInstallationId=11111111-1111-4111-8111-111111111111'
+      + '&widgetDeviceId=22222222-2222-4222-8222-222222222222'
+      + '&widgetClientVersion=android-widget%2F0.1.3'
+      + '&widgetInstanceId=33333333-3333-4333-8333-333333333333'
+      + '&widgetHostInstanceId=42&widgetSizeBucket=4x2'
+      + '&widgetBootstrapNonce=44444444-4444-4444-8444-444444444444'
+      + '&widgetBootstrapPhase=register'
+      + '&widgetOriginOwnerUserId=aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+      + `&widgetBootstrapTicket=${encodeURIComponent(ticket)}`
+      + '&widgetBootstrapTicketId=66666666-6666-4666-8666-666666666666'
+      + `&widgetBootstrapTicket=${encodeURIComponent(ticket)}`;
+    expect(resolveAndroidWidgetBootstrapCaptureDecision({
+      routeUrl: route,
+      currentCaptureKey: null,
+      isTrustedBootstrapRequest: () => true,
+    })).toEqual(expect.objectContaining({ kind: 'corrupt', captureKey: route }));
+  });
+});

@@ -3,7 +3,6 @@ import type { Connection, Project } from '../models';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { TaskRecordTrackingService } from './task-record-tracking.service';
-import { isParentChildDuplicateConnection } from '../utils/parent-child-connection-integrity';
 import { ConnectionIdentityCapabilityService } from './connection-identity-rollout.service';
 
 export const CONNECTION_RELATION_AMBIGUOUS = 'CONNECTION_RELATION_AMBIGUOUS';
@@ -96,11 +95,6 @@ export class TaskConnectionService {
       return false;
     }
 
-    if (isParentChildDuplicateConnection(project.tasks, sourceId, targetId)) {
-      this.logger.warn('拦截与 parentId 重复的非法跨树连接', { sourceId, targetId });
-      return false;
-    }
-
     return true;
   }
 
@@ -126,11 +120,19 @@ export class TaskConnectionService {
    * 添加跨树连接。
    * 端点相同不代表关系相同：已有 active/tombstone 关系全部保留，新关系使用新的 UUID。
    */
-  addCrossTreeConnection(sourceId: string, targetId: string): Promise<boolean> {
-    return this.addCrossTreeConnectionDurably(sourceId, targetId);
+  addCrossTreeConnection(
+    sourceId: string,
+    targetId: string,
+    relationKind: NonNullable<Connection['relationKind']> = 'reference',
+  ): Promise<boolean> {
+    return this.addCrossTreeConnectionDurably(sourceId, targetId, relationKind);
   }
 
-  async addCrossTreeConnectionDurably(sourceId: string, targetId: string): Promise<boolean> {
+  async addCrossTreeConnectionDurably(
+    sourceId: string,
+    targetId: string,
+    relationKind: NonNullable<Connection['relationKind']> = 'reference',
+  ): Promise<boolean> {
     const activeP = this.getActiveProject();
     if (!activeP) return false;
     if (!this.hasValidConnectionEndpoints(activeP, sourceId, targetId)) return false;
@@ -153,6 +155,7 @@ export class TaskConnectionService {
           target: targetId,
           updatedAt: now,
           identityVersion,
+          relationKind,
         }],
       };
     });
@@ -259,8 +262,9 @@ export class TaskConnectionService {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: NonNullable<Connection['relationKind']>,
   ): Promise<boolean> {
-    return this.updateConnectionContentDurably(sourceId, targetId, title, description, connectionId);
+    return this.updateConnectionContentDurably(sourceId, targetId, title, description, connectionId, relationKind);
   }
 
   async updateConnectionContentDurably(
@@ -269,7 +273,9 @@ export class TaskConnectionService {
     title: string,
     description: string,
     connectionId?: string,
+    relationKind?: NonNullable<Connection['relationKind']>,
   ): Promise<boolean> {
+    if (relationKind !== undefined && !connectionId) return false;
     const activeP = this.getActiveProject();
     if (!activeP) return false;
     if (!this.resolveActiveConnectionForLegacyMutation(activeP, sourceId, targetId, connectionId)) {
@@ -287,7 +293,7 @@ export class TaskConnectionService {
       return {
         ...p,
         connections: p.connections.map(connection => connection.id === current.id
-          ? { ...connection, title, description, updatedAt: now }
+          ? { ...connection, title, description, ...(relationKind ? { relationKind } : {}), updatedAt: now }
           : connection),
       };
     });

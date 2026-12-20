@@ -51,7 +51,12 @@ describe('real Flow detail memory preview', () => {
     const handle = drawer.querySelector('.touch-none') as HTMLElement;
     expect(handle, 'real bottom resize handle').not.toBeNull();
     const viewport = vi.spyOn(detail as unknown as {getViewportHeight(): number}, 'getViewportHeight').mockReturnValue(1000);
+    const containingBlock = document.createElement('div');
+    Object.defineProperty(containingBlock, 'clientHeight', {value: 1000});
+    Object.defineProperty(drawer, 'offsetParent', {configurable: true, value: containingBlock});
     vi.spyOn(drawer, 'getBoundingClientRect').mockReturnValue({height: 240} as DOMRect);
+    const contentBody = drawer.querySelector('.mobile-drawer-content')!.firstElementChild as HTMLElement;
+    vi.spyOn(contentBody, 'getBoundingClientRect').mockReturnValue({top: 0, bottom: 236, height: 236} as DOMRect);
     let id = 0; const frames = new Map<number, FrameRequestCallback>();
     vi.spyOn(globalThis, 'requestAnimationFrame').mockImplementation(callback => {frames.set(++id, callback); return id;});
     vi.spyOn(globalThis, 'cancelAnimationFrame').mockImplementation(value => {frames.delete(value);});
@@ -64,7 +69,7 @@ describe('real Flow detail memory preview', () => {
     window.dispatchEvent(new MouseEvent('mousemove', {buttons: 1, clientY: 210, cancelable: true}));
     window.dispatchEvent(new MouseEvent('mousemove', {buttons: 1, clientY: 180, cancelable: true}));
     tick(0); fixture.detectChanges();
-    expect(parseFloat(drawer.style.height)).toBeCloseTo(180);
+    expect(parseFloat(drawer.style.height)).toBeCloseTo(180, 0);
     window.dispatchEvent(new MouseEvent('mousemove', {buttons: 1, clientY: 800, cancelable: true}));
     tick(16); fixture.detectChanges();
     const overpull = parseFloat(drawer.style.height);
@@ -140,15 +145,18 @@ describe('real Flow detail memory preview', () => {
     else window.dispatchEvent(new Event(eventType));
     fixture.detectChanges();expect(detail.mobileResizeActive()).toBe(false);expect(detail.mobileResizeHeight()).toBeNull();expect(frames.size).toBe(0);
   });
-  it('shows only common actions with original outlines until More is opened', async () => {
+  it('mounts the reference action row and expands the planner and colored actions on demand', async () => {
     fixture = await render('detail-actions-mobile');
     const host = fixture.nativeElement as HTMLElement;
     const actions = host.querySelector('[data-mobile-action-section]')!;
     const buttons = Array.from(actions.querySelectorAll('button'));
-    expect(buttons.map(button => button.textContent?.trim())).toEqual(['完成', '+下级', '更多']);
-    expect(buttons[0].classList.contains('border-emerald-200')).toBe(true);
-    expect(buttons[1].classList.contains('text-retro-rust')).toBe(true);
-    expect(buttons[0].parentElement?.classList.contains('grid-cols-3')).toBe(true);
+    expect(buttons.map(button => button.textContent?.trim())).toEqual(['完成', '下级', '更多']);
+    expect(host.querySelector('[data-testid="demo-flow-detail"]')?.hasAttribute('data-color-mode')).toBe(false);
+    expect(buttons.map(button => button.getAttribute('data-tone'))).toEqual(['complete', 'child', 'neutral']);
+    expect(buttons[0].querySelector('path')?.getAttribute('d')).toBe('m4 12 5 5L20 6');
+    expect(buttons[1].querySelector('path')?.getAttribute('d')).toBe('M12 5v14M5 12h14');
+    expect(buttons[2].querySelectorAll('circle')).toHaveLength(3);
+    expect(buttons[0].parentElement?.classList.contains('mobile-action-row')).toBe(true);
     expect(host.querySelector('[data-testid="flow-task-parking-planner-mobile"]')).toBeNull();
     expect(host.querySelector('[data-mobile-delete-button]')).toBeNull();
     expect(buttons[2].getAttribute('aria-expanded')).toBe('false');
@@ -158,14 +166,38 @@ describe('real Flow detail memory preview', () => {
     expect(panel.id).toBe(buttons[2].getAttribute('aria-controls'));
     expect(panel.textContent).toContain('停泊');
     expect(panel.textContent).toContain('提醒');
-    expect(panel.textContent).toContain('+同级');
+    expect(panel.textContent).toContain('同级');
     expect(panel.textContent).toContain('归档');
     expect(panel.querySelector('[data-mobile-delete-button]')).not.toBeNull();
-    const planner = panel.querySelector('fieldset')!;
-    expect(planner.querySelector('legend')?.textContent?.trim()).toBe('停泊规划');
-    expect(planner.querySelector('[data-testid="flow-task-planning-summary-mobile"]')).toBeNull();
+    const planner = panel.querySelector('[data-testid="flow-task-parking-planner-mobile"]')!;
+    expect(planner.querySelector('h4')?.textContent?.trim()).toBe('停泊规划');
+    expect(planner.getAttribute('aria-labelledby')).toBe(planner.querySelector('h4')?.id);
+    expect(planner.querySelector('.mobile-planner-heading .mobile-planner-load')?.textContent?.trim()).toBe('低负荷');
+    const expandedButtons = Array.from(panel.querySelectorAll('button'));
+    expect(expandedButtons.map(button => button.getAttribute('data-tone'))).toEqual(['park', 'reminder', 'sibling', 'archive', 'delete']);
+    for (const button of [...buttons, ...expandedButtons]) {
+      expect(button.querySelector('svg')?.getAttribute('aria-hidden')).toBe('true');
+    }
     buttons[2].click(); fixture.detectChanges();
     expect(host.querySelector('[data-testid="flow-mobile-more-actions"]')).toBeNull();
+  });
+  it('fits More on click after a manual resize, then restores the previous cap on close', async () => {
+    fixture = await render('detail-drag-released-mobile');
+    const host = fixture.nativeElement as HTMLElement;
+    const detail = fixture.debugElement.query(By.directive(FlowTaskDetailComponent)).componentInstance as FlowTaskDetailComponent;
+    const more = host.querySelector<HTMLButtonElement>('[aria-label="更多任务操作"]')!;
+    const manualCap = detail.mobileDrawerMaxHeight();
+    expect(manualCap).toContain('16vh');
+
+    more.click();
+    fixture.detectChanges();
+    expect(detail.mobileDrawerMaxHeight()).toBe('min(70dvh, calc(100% - 3.5rem - env(safe-area-inset-bottom, 0px)))');
+    expect(host.querySelector('[data-mobile-delete-button]')).not.toBeNull();
+
+    more.click();
+    fixture.detectChanges();
+    expect(detail.mobileDrawerMaxHeight()).toBe(manualCap);
+    expect(host.querySelector('[data-mobile-delete-button]')).toBeNull();
   });
   it('mounts the expanded More preview without performing a business action', async () => {
     fixture = await render('detail-actions-more-mobile');
@@ -199,6 +231,7 @@ describe('real Flow detail memory preview', () => {
   });
   it('keeps secondary actions wired to the selected task and does not delete before confirmation', async () => {
     fixture = await render('detail-actions-more-mobile');
+    expect(fixture.nativeElement.querySelector('.mobile-planner-heading .mobile-planner-load')?.textContent?.trim()).toBe('低负荷');
     const detail = fixture.debugElement.query(By.directive(FlowTaskDetailComponent)).componentInstance as FlowTaskDetailComponent;
     const task = fixture.componentInstance.memory.task();
     const sibling = vi.spyOn(detail.addSibling, 'emit');
@@ -209,7 +242,7 @@ describe('real Flow detail memory preview', () => {
     const buttons = Array.from(panel.querySelectorAll('button'));
     buttons.find(button => button.textContent?.trim() === '停泊')!.click();
     await fixture.whenStable();
-    buttons.find(button => button.textContent?.trim() === '+同级')!.click();
+    buttons.find(button => button.textContent?.trim() === '同级')!.click();
     buttons.find(button => button.textContent?.trim() === '归档')!.click();
     expect(sibling).toHaveBeenCalledExactlyOnceWith(task);
     expect(archive).toHaveBeenCalledExactlyOnceWith(task);

@@ -1,0 +1,2 @@
+REVOKE ALL ON FUNCTION public.enforce_connection_identity_request() FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.enforce_connection_identity_request() TO authenticator;

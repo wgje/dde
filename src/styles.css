@@ -85,7 +85,7 @@ app-project-shell {
   --nf-field-surface: #ffffff;
   --nf-field-text: #252b3b;
   --nf-field-muted: #677086;
-  --nf-field-border: #a2aabd;
+  --nf-field-border: #7c8599;
   --nf-field-hover: #737e99;
   --nf-field-focus: #5265d9;
   --nf-field-error: #b3261e;
@@ -97,7 +97,7 @@ app-project-shell {
   --nf-field-surface: #131724;
   --nf-field-text: #e4e7f1;
   --nf-field-muted: #a7afc2;
-  --nf-field-border: #586177;
+  --nf-field-border: #6e7892;
   --nf-field-hover: #8791ad;
   --nf-field-focus: #8190ff;
   --nf-field-error: #f2b8b5;
@@ -109,7 +109,7 @@ app-project-shell {
   --nf-field-surface: #fffdfa;
   --nf-field-text: #332f2d;
   --nf-field-muted: #746e69;
-  --nf-field-border: #aaa39d;
+  --nf-field-border: #8b827b;
   --nf-field-hover: #7e7772;
   --nf-field-focus: #5d65c8;
   --nf-field-disabled: #f1eeeb;
@@ -119,7 +119,7 @@ app-project-shell {
   --nf-field-surface: #211f24;
   --nf-field-text: #e9e4e2;
   --nf-field-muted: #b5acb2;
-  --nf-field-border: #6a626e;
+  --nf-field-border: #89818d;
   --nf-field-hover: #968a9b;
   --nf-field-focus: #a3a8f5;
   --nf-field-disabled: #2b272e;
@@ -131,7 +131,7 @@ app-workspace-sidebar-panel {
   --nf-field-surface: #fffdf9;
   --nf-field-text: #3f3832;
   --nf-field-muted: #7d7064;
-  --nf-field-border: #b5a89b;
+  --nf-field-border: #8e8073;
   --nf-field-hover: #8c7d6f;
   --nf-field-focus: #9d633e;
 }

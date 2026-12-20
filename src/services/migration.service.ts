@@ -209,7 +209,7 @@ export class MigrationService {
       case 'merge':
         return await this.mergeLocalAndRemote(localData, remoteData, userId);
       case 'discard-local':
-        return this.discardLocalMigrationResult(strategy);
+        return await this.discardLocalMigrationResult(strategy);
       default:
         this.integrity.updateMigrationStatus('failed', { error: '未知的迁移策略' });
         return { success: false, migratedProjects: 0, strategy, error: '未知的迁移策略' };
@@ -223,12 +223,12 @@ export class MigrationService {
     return { success: true, migratedProjects: 0, strategy };
   }
 
-  private discardLocalMigrationResult(strategy: MigrationStrategy): MigrationResult {
+  private async discardLocalMigrationResult(strategy: MigrationStrategy): Promise<MigrationResult> {
     this.integrity.updateMigrationStatus('cleaning');
+    // 先确认重试队列已持久化清理，再删除访客数据与离线快照；失败时保留原始证据。
+    await this.retryQueue.clear();
     this.clearLocalGuestData();
-    // 清除离线缓存（原 SimpleSyncService.clearOfflineCache 的本地化组合：清快照+清重试队列+归零 pendingCount，避免依赖门面）
     this.projectData.clearOfflineSnapshot();
-    this.retryQueue.clear();
     this.syncState.update({ pendingCount: 0 });
     this.logger.info('离线缓存已清除');
     this.integrity.updateMigrationStatus('completed');

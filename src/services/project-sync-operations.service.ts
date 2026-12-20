@@ -20,27 +20,37 @@ import { LayoutService } from './layout.service';
 import { ToastService } from './toast.service';
 import { LoggerService } from './logger.service';
 import { DeltaSyncCoordinatorService } from './delta-sync-coordinator.service';
+import { buildConflictFieldEvidence } from './conflict-field-evidence.helpers';
 import { Project } from '../models';
+import { AUTH_CONFIG } from '../config/auth.config';
 import { Result, success, failure, isFailure, ErrorCodes, OperationError } from '../utils/result';
 import { validateProject, sanitizeProject } from '../utils/validation';
 import type { TaskTombstones } from './conflict-resolution-merge.helpers';
+import type { MergeResult } from './conflict-resolution.types';
+import { ConnectionMergeBlockedError } from '../utils/connection-merge-blocked-error';
 
-type ProjectResyncResult = {
-  success: boolean;
-  message: string;
-  conflictDetected?: boolean;
-};
+export type ProjectResyncResult =
+  | { queued: true; message: string; success?: never; conflictDetected?: never }
+  | { queued?: false; success: boolean; message: string; conflictDetected?: boolean };
 
 type OfflineMergeResult = {
   project?: Project;
   conflictProject?: Project;
   synced: boolean;
+  queued?: boolean;
+  conflictEvidenceFailed?: boolean;
 };
+
+type OfflineConflictCallback = (
+  local: Project,
+  remote: Project,
+) => void | boolean | Promise<void | boolean>;
 
 type OfflineProjectToSync = {
   project: Project;
   reason: string;
   conflictEvidenceFailed?: boolean;
+  conflictRequiresResolution?: boolean;
 };
 
 const CONFLICT_EVIDENCE_SAVE_FAILED_MESSAGE = '发现冲突，但冲突证据保存失败，本地数据已保留';
@@ -70,6 +80,7 @@ export class ProjectSyncOperationsService {
   ): Promise<ProjectResyncResult> {
     const projectId = this.projectState.activeProjectId();
     const userId = this.authService.currentUserId();
+    const authFence = this.authService.captureAuthIdentityFence?.() ?? null;
     
     if (!projectId || !userId) {
       return { success: false, message: '无活动项目或未登录' };
@@ -96,14 +107,14 @@ export class ProjectSyncOperationsService {
       const remoteVersion = remoteProject.version ?? 0;
 
       if (localVersion === remoteVersion) {
-        return await this.applySameVersionResync(projectId, localProject, remoteProject, tombstoneIds);
+        return await this.applySameVersionResync(projectId, localProject, remoteProject, tombstoneIds, userId, authFence);
       }
 
       if (remoteVersion > localVersion) {
-        return await this.applyRemoteNewerResync(projectId, localProject, remoteProject, tombstoneIds);
+        return await this.applyRemoteNewerResync(projectId, localProject, remoteProject, tombstoneIds, userId, authFence);
       }
       
-      return await this.pushLocalNewerProject(projectId, userId, localProject);
+      return await this.pushLocalNewerProject(projectId, userId, localProject, authFence);
 
     } catch (error) {
       this.logger.error('重新同步失败', error);
@@ -116,23 +127,34 @@ export class ProjectSyncOperationsService {
     localProject: Project,
     remoteProject: Project,
     tombstoneIds: TaskTombstones,
+    ownerUserId: string,
+    authFence: string | null,
   ): Promise<ProjectResyncResult> {
-    const mergeResult = this.conflictService.smartMerge(localProject, remoteProject, tombstoneIds);
+    const mergeAttempt = await this.mergeResyncProject(
+      projectId, localProject, remoteProject, tombstoneIds, ownerUserId, authFence,
+    );
+    if (!mergeAttempt.ok) return mergeAttempt.result;
+    const mergeResult = mergeAttempt.result;
     if (mergeResult.conflictCount > 0) {
-      const conflictPersisted = await this.saveConflictSilently(localProject, remoteProject, mergeResult.issues);
+      const conflictPersisted = await this.saveConflictSilently(
+        localProject, remoteProject, mergeResult.issues, ownerUserId, authFence,
+      );
       if (!conflictPersisted) {
         return this.createConflictEvidenceSaveFailedResult(projectId, mergeResult.conflictCount);
       }
+      // Do not publish a merged project before the user resolves the captured conflict.
+      return {
+        success: true,
+        message: `检测到 ${mergeResult.conflictCount} 处冲突，已保存双方原始证据，等待你在冲突中心处理`,
+        conflictDetected: true,
+      };
     }
 
-    this.updateProjectInState(projectId, mergeResult.project);
-    return {
-      success: true,
-      message: mergeResult.conflictCount > 0
-        ? `已合并，${mergeResult.conflictCount} 处冲突已保存供稍后处理`
-        : '数据已是最新',
-      conflictDetected: mergeResult.conflictCount > 0,
-    };
+    if (!this.isAuthOwnerCurrent(ownerUserId, authFence)) {
+      return { success: false, message: '账号已切换，未写入本地项目' };
+    }
+    this.updateProjectInState(projectId, mergeResult.project, ownerUserId);
+    return { success: true, message: '数据已是最新', conflictDetected: false };
   }
 
   private async applyRemoteNewerResync(
@@ -140,10 +162,18 @@ export class ProjectSyncOperationsService {
     localProject: Project,
     remoteProject: Project,
     tombstoneIds: TaskTombstones,
+    ownerUserId: string,
+    authFence: string | null,
   ): Promise<ProjectResyncResult> {
-    const mergeResult = this.conflictService.smartMerge(localProject, remoteProject, tombstoneIds);
+    const mergeAttempt = await this.mergeResyncProject(
+      projectId, localProject, remoteProject, tombstoneIds, ownerUserId, authFence,
+    );
+    if (!mergeAttempt.ok) return mergeAttempt.result;
+    const mergeResult = mergeAttempt.result;
     if (mergeResult.conflictCount > 0) {
-      const conflictPersisted = await this.saveConflictSilently(localProject, remoteProject, mergeResult.issues);
+      const conflictPersisted = await this.saveConflictSilently(
+        localProject, remoteProject, mergeResult.issues, ownerUserId, authFence,
+      );
       if (!conflictPersisted) {
         return this.createConflictEvidenceSaveFailedResult(projectId, mergeResult.conflictCount);
       }
@@ -151,26 +181,78 @@ export class ProjectSyncOperationsService {
         projectId,
         conflictCount: mergeResult.conflictCount
       });
+      return {
+        success: true,
+        message: `检测到 ${mergeResult.conflictCount} 处冲突，已保存双方原始证据，等待你在冲突中心处理`,
+        conflictDetected: true,
+      };
     }
 
-    this.updateProjectInState(projectId, mergeResult.project);
+    if (!this.isAuthOwnerCurrent(ownerUserId, authFence)) {
+      return { success: false, message: '账号已切换，未写入本地项目' };
+    }
+    this.updateProjectInState(projectId, mergeResult.project, ownerUserId);
     this.changeTracker.clearProjectFieldLocks(projectId);
-    return {
-      success: true,
-      message: mergeResult.conflictCount > 0
-        ? `已合并，${mergeResult.conflictCount} 处冲突已保存供稍后处理`
-        : '已与云端同步',
-      conflictDetected: mergeResult.conflictCount > 0
-    };
+    return { success: true, message: '已与云端同步', conflictDetected: false };
+  }
+
+  /**
+   * Resync must preserve both sides when strict connection identity merging
+   * refuses to auto-merge. The storage write happens before surfacing conflict.
+   */
+  private async mergeResyncProject(
+    projectId: string,
+    localProject: Project,
+    remoteProject: Project,
+    tombstoneIds: TaskTombstones,
+    ownerUserId: string,
+    authFence: string | null,
+  ): Promise<{ ok: true; result: MergeResult } | { ok: false; result: ProjectResyncResult }> {
+    try {
+      return {
+        ok: true,
+        result: this.conflictService.smartMerge(localProject, remoteProject, tombstoneIds),
+      };
+    } catch (error) {
+      if (!(error instanceof ConnectionMergeBlockedError)) throw error;
+      const issues = error.issues.map(issue => issue.message);
+      const conflictPersisted = await this.saveConflictSilently(
+        localProject, remoteProject, issues, ownerUserId, authFence,
+      );
+      if (!conflictPersisted) {
+        return {
+          ok: false,
+          result: this.createConflictEvidenceSaveFailedResult(
+            projectId,
+            Math.max(1, error.issues.length),
+          ),
+        };
+      }
+      return {
+        ok: false,
+        result: {
+          success: true,
+          message: `检测到 ${Math.max(1, error.issues.length)} 处连接身份冲突，已保存双方原始证据，等待你在冲突中心处理`,
+          conflictDetected: true,
+        },
+      };
+    }
   }
 
   private async pushLocalNewerProject(
     projectId: string,
     userId: string,
     localProject: Project,
+    authFence: string | null,
   ): Promise<ProjectResyncResult> {
     const saveResult = await this.projectSaveCoordinator.save(localProject, userId);
+    if (isQueuedSaveResult(saveResult)) {
+      return { queued: true, message: '本地更改已排队，等待云端同步' };
+    }
     if (saveResult.success) {
+      if (!this.isAuthOwnerCurrent(userId, authFence)) {
+        return { success: false, message: '账号已切换，未确认本地写入' };
+      }
       this.changeTracker.clearProjectFieldLocks(projectId);
       return { success: true, message: '本地更改已推送到云端' };
     }
@@ -179,12 +261,13 @@ export class ProjectSyncOperationsService {
       return { success: false, message: '同步失败' };
     }
 
-    if (saveResult.remoteData) {
-      const conflictPersisted = await this.saveConflictSilently(localProject, saveResult.remoteData, []);
-      if (!conflictPersisted) {
-        return this.createConflictEvidenceSaveFailedResult(projectId, 1);
-      }
-    } else {
+    if (!saveResult.remoteData) {
+      return this.createConflictEvidenceSaveFailedResult(projectId, 1);
+    }
+    const conflictPersisted = await this.saveConflictSilently(
+      localProject, saveResult.remoteData, [], userId, authFence,
+    );
+    if (!conflictPersisted) {
       return this.createConflictEvidenceSaveFailedResult(projectId, 1);
     }
     return {
@@ -194,10 +277,11 @@ export class ProjectSyncOperationsService {
     };
   }
 
-  private updateProjectInState(projectId: string, project: Project): void {
+  private updateProjectInState(projectId: string, project: Project, ownerUserId: string): void {
     const validated = this.validateAndRebalance(project);
     this.projectState.updateProjects(ps =>
-      ps.map(p => p.id === projectId ? validated : p)
+      ps.map(p => p.id === projectId ? validated : p),
+      ownerUserId,
     );
   }
 
@@ -209,20 +293,32 @@ export class ProjectSyncOperationsService {
     offlineProjects: Project[],
     userId: string,
     getTombstoneIds: (projectId: string) => Promise<TaskTombstones>,
-    onConflict: (local: Project, remote: Project) => void
-  ): Promise<{ projects: Project[]; syncedCount: number; conflictProjects: Project[] }> {
+    onConflict: OfflineConflictCallback,
+  ): Promise<{
+    projects: Project[];
+    syncedCount: number;
+    conflictProjects: Project[];
+    queuedCount?: number;
+    conflictEvidenceFailedCount?: number;
+  }> {
+    const authFence = this.authService.captureAuthIdentityFence?.() ?? null;
     const cloudMap = new Map(cloudProjects.map(p => [p.id, p]));
     const mergedProjects: Project[] = [...cloudProjects];
     const conflictProjects: Project[] = [];
     let syncedCount = 0;
+    let queuedCount = 0;
+    let conflictEvidenceFailedCount = 0;
     
     for (const offlineProject of offlineProjects) {
+      if (!this.isAuthOwnerCurrent(userId, authFence)) break;
       const cloudProject = cloudMap.get(offlineProject.id);
 
       if (!cloudProject) {
-        const mergeResult = await this.syncNewOfflineProject(offlineProject, userId);
+        const mergeResult = await this.syncNewOfflineProject(offlineProject, userId, authFence);
         if (mergeResult.project) mergedProjects.push(mergeResult.project);
         if (mergeResult.synced) syncedCount++;
+        if (mergeResult.queued) queuedCount++;
+        if (mergeResult.conflictEvidenceFailed) conflictEvidenceFailedCount++;
         continue;
       }
 
@@ -230,27 +326,44 @@ export class ProjectSyncOperationsService {
         offlineProject,
         cloudProject,
         userId,
+        authFence,
         getTombstoneIds,
         onConflict,
       );
       if (mergeResult.project) {
         this.replaceMergedProject(mergedProjects, offlineProject.id, mergeResult.project);
       }
-      if (mergeResult.conflictProject) conflictProjects.push(mergeResult.conflictProject);
+      if (mergeResult.conflictProject) {
+        conflictProjects.push(mergeResult.conflictProject);
+        // Keep the user's local draft visible until the conflict is resolved.
+        this.replaceMergedProject(mergedProjects, offlineProject.id, mergeResult.conflictProject);
+      }
       if (mergeResult.synced) syncedCount++;
+      if (mergeResult.queued) queuedCount++;
+      if (mergeResult.conflictEvidenceFailed) conflictEvidenceFailedCount++;
     }
-    
-    return { projects: mergedProjects, syncedCount, conflictProjects };
+
+    return {
+      projects: mergedProjects,
+      syncedCount,
+      conflictProjects,
+      ...(queuedCount > 0 ? { queuedCount } : {}),
+      ...(conflictEvidenceFailedCount > 0 ? { conflictEvidenceFailedCount } : {}),
+    };
   }
 
   private async syncNewOfflineProject(
     offlineProject: Project,
     userId: string,
+    authFence: string | null,
   ): Promise<OfflineMergeResult> {
+    if (!this.isAuthOwnerCurrent(userId, authFence)) return { synced: false };
     const result = await this.projectSaveCoordinator.save(offlineProject, userId);
-    if (!result.success) {
-      return { synced: false };
+    if (!this.isAuthOwnerCurrent(userId, authFence)) return { synced: false };
+    if (isQueuedSaveResult(result)) {
+      return { project: offlineProject, queued: true, synced: false };
     }
+    if (!result.success) return { synced: false };
 
     this.logger.info('离线新建项目已同步:', offlineProject.name);
     return {
@@ -263,40 +376,55 @@ export class ProjectSyncOperationsService {
     offlineProject: Project,
     cloudProject: Project,
     userId: string,
+    authFence: string | null,
     getTombstoneIds: (projectId: string) => Promise<TaskTombstones>,
-    onConflict: (local: Project, remote: Project) => void,
+    onConflict: OfflineConflictCallback,
   ): Promise<OfflineMergeResult> {
-    const offlineVersion = offlineProject.version ?? 0;
-    const cloudVersion = cloudProject.version ?? 0;
     const projectToSync = await this.selectOfflineProjectToSync(
       offlineProject,
       cloudProject,
+      userId,
+      authFence,
       getTombstoneIds,
     );
-    if (!projectToSync) {
+    if (!projectToSync || !this.isAuthOwnerCurrent(userId, authFence)) {
       return { synced: false };
     }
-
-    if (projectToSync.conflictEvidenceFailed) {
-      this.logger.warn('离线同版本合并冲突证据保存失败，跳过云端推送', {
-        projectId: offlineProject.id,
-      });
-      onConflict(offlineProject, cloudProject);
-      return { conflictProject: offlineProject, synced: false };
+    if (projectToSync.conflictEvidenceFailed || projectToSync.conflictRequiresResolution) {
+      return this.returnOfflineConflict(
+        offlineProject,
+        cloudProject,
+        projectToSync.conflictEvidenceFailed === true,
+        onConflict,
+      );
     }
+    return this.pushOfflineProject(
+      projectToSync.project,
+      offlineProject,
+      cloudProject,
+      userId,
+      authFence,
+      onConflict,
+    );
+  }
 
+  private async pushOfflineProject(
+    projectToSync: Project,
+    offlineProject: Project,
+    cloudProject: Project,
+    userId: string,
+    authFence: string | null,
+    onConflict: OfflineConflictCallback,
+  ): Promise<OfflineMergeResult> {
     const projectWithVersion = {
-      ...projectToSync.project,
-      version: Math.max(offlineVersion, cloudVersion) + 1
+      ...projectToSync,
+      version: Math.max(offlineProject.version ?? 0, cloudProject.version ?? 0) + 1,
     };
-    this.logger.info('同步离线修改', {
-      projectId: offlineProject.id,
-      reason: projectToSync.reason,
-      offlineVersion,
-      cloudVersion
-    });
-
     const result = await this.projectSaveCoordinator.save(projectWithVersion, userId);
+    if (!this.isAuthOwnerCurrent(userId, authFence)) return { synced: false };
+    if (isQueuedSaveResult(result)) {
+      return { project: offlineProject, queued: true, synced: false };
+    }
     if (result.success) {
       this.logger.info('离线修改已同步:', offlineProject.name);
       return {
@@ -304,19 +432,54 @@ export class ProjectSyncOperationsService {
         synced: true,
       };
     }
-
-    if (result.conflict) {
+    if (result.conflict && result.remoteData) {
       this.logger.warn('离线数据存在冲突', { projectName: offlineProject.name });
-      onConflict(offlineProject, result.remoteData!);
-      return { conflictProject: offlineProject, synced: false };
+      const published = await this.publishOfflineConflict(offlineProject, result.remoteData, onConflict);
+      return {
+        conflictProject: offlineProject,
+        synced: false,
+        ...(published === false ? { conflictEvidenceFailed: true } : {}),
+      };
     }
-
     return { synced: false };
+  }
+
+  private async returnOfflineConflict(
+    offlineProject: Project,
+    cloudProject: Project,
+    evidenceFailed: boolean,
+    onConflict: OfflineConflictCallback,
+  ): Promise<OfflineMergeResult> {
+    this.logger.warn('离线合并存在未解决冲突，跳过云端推送', {
+      projectId: offlineProject.id,
+      evidenceFailed,
+    });
+    const published = await this.publishOfflineConflict(offlineProject, cloudProject, onConflict);
+    const conflictEvidenceFailed = published === false || (evidenceFailed && published !== true);
+    return {
+      conflictProject: offlineProject,
+      synced: false,
+      ...(conflictEvidenceFailed ? { conflictEvidenceFailed: true } : {}),
+    };
+  }
+
+  private async publishOfflineConflict(
+    offlineProject: Project,
+    cloudProject: Project,
+    onConflict: OfflineConflictCallback,
+  ): Promise<boolean | void> {
+    try {
+      return await onConflict(offlineProject, cloudProject);
+    } catch {
+      return false;
+    }
   }
 
   private async selectOfflineProjectToSync(
     offlineProject: Project,
     cloudProject: Project,
+    userId: string,
+    authFence: string | null,
     getTombstoneIds: (projectId: string) => Promise<TaskTombstones>,
   ): Promise<OfflineProjectToSync | null> {
     const offlineVersion = offlineProject.version ?? 0;
@@ -329,12 +492,16 @@ export class ProjectSyncOperationsService {
       return null;
     }
 
-    return await this.selectSameVersionOfflineProjectToSync(offlineProject, cloudProject, getTombstoneIds);
+    return await this.selectSameVersionOfflineProjectToSync(
+      offlineProject, cloudProject, userId, authFence, getTombstoneIds,
+    );
   }
 
   private async selectSameVersionOfflineProjectToSync(
     offlineProject: Project,
     cloudProject: Project,
+    userId: string,
+    authFence: string | null,
     getTombstoneIds: (projectId: string) => Promise<TaskTombstones>,
   ): Promise<OfflineProjectToSync | null> {
     const hasContentDiff = this.deltaSyncCoordinator.hasProjectContentDifference(offlineProject, cloudProject);
@@ -354,12 +521,17 @@ export class ProjectSyncOperationsService {
       cloudTime: new Date(cloudTime).toISOString()
     });
     const tombstoneIds = await getTombstoneIds(offlineProject.id);
-    const mergeResult = this.conflictService.smartMerge(offlineProject, cloudProject, tombstoneIds);
-    if (mergeResult.conflictCount > 0) {
+    let mergeResult: MergeResult;
+    try {
+      mergeResult = this.conflictService.smartMerge(offlineProject, cloudProject, tombstoneIds);
+    } catch (error) {
+      if (!(error instanceof ConnectionMergeBlockedError)) throw error;
       const conflictPersisted = await this.saveConflictSilently(
         offlineProject,
         cloudProject,
-        mergeResult.issues,
+        error.issues.map(issue => issue.message),
+        userId,
+        authFence,
       );
       if (!conflictPersisted) {
         return {
@@ -368,6 +540,32 @@ export class ProjectSyncOperationsService {
           conflictEvidenceFailed: true,
         };
       }
+      return {
+        project: offlineProject,
+        reason: '冲突待用户处理',
+        conflictRequiresResolution: true,
+      };
+    }
+    if (mergeResult.conflictCount > 0) {
+      const conflictPersisted = await this.saveConflictSilently(
+        offlineProject,
+        cloudProject,
+        mergeResult.issues,
+        userId,
+        authFence,
+      );
+      if (!conflictPersisted) {
+        return {
+          project: offlineProject,
+          reason: '冲突证据保存失败',
+          conflictEvidenceFailed: true,
+        };
+      }
+      return {
+        project: offlineProject,
+        reason: '冲突待用户处理',
+        conflictRequiresResolution: true,
+      };
     }
     return { project: mergeResult.project, reason: '智能合并本地和云端修改' };
   }
@@ -446,17 +644,33 @@ export class ProjectSyncOperationsService {
     return result.value;
   }
 
+  private isAuthOwnerCurrent(ownerUserId: string, authFence: string | null): boolean {
+    const currentOwner = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    if (currentOwner !== ownerUserId) return false;
+    if (authFence === null) return true;
+    return this.authService.captureAuthIdentityFence?.() === authFence;
+  }
+
   /**
-   * 静默保存冲突到仓库
+   * Capture one conflict under the owner/fence that started the sync operation.
+   * The durable record is written before the caller may surface or apply a merge.
    */
   private async saveConflictSilently(
-    localProject: Project, 
+    localProject: Project,
     remoteProject: Project,
-    conflictedFields: string[]
+    fallbackFields: string[],
+    ownerUserId: string,
+    authFence: string | null,
   ): Promise<boolean> {
+    if (!this.isAuthOwnerCurrent(ownerUserId, authFence)) return false;
     try {
-      return await this.conflictStorage.saveConflict({
+      const fieldConflicts = buildConflictFieldEvidence(localProject, remoteProject);
+      const conflictedFields = fieldConflicts.length > 0
+        ? [...new Set(fieldConflicts.map(field => field.field))]
+        : fallbackFields;
+      const saved = await this.conflictStorage.saveConflict({
         projectId: localProject.id,
+        ownerUserId,
         localProject,
         remoteProject,
         remoteSnapshotFresh: true,
@@ -465,10 +679,12 @@ export class ProjectSyncOperationsService {
         remoteVersion: remoteProject.version ?? 0,
         reason: 'version_mismatch',
         conflictedFields,
+        fieldConflicts,
         acknowledged: false
       });
+      return saved && this.isAuthOwnerCurrent(ownerUserId, authFence);
     } catch (error) {
-      this.logger.error('保存冲突证据失败', { projectId: localProject.id, error });
+      this.logger.error('保存冲突证据失败', { projectId: localProject.id, ownerUserId, error });
       return false;
     }
   }
@@ -484,4 +700,8 @@ export class ProjectSyncOperationsService {
       conflictDetected: true,
     };
   }
+}
+
+function isQueuedSaveResult(result: { success: boolean; retryEnqueued?: string[] }): boolean {
+  return result.success === false && Array.isArray(result.retryEnqueued) && result.retryEnqueued.length > 0;
 }

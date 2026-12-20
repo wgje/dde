@@ -1,11 +1,8 @@
-import { Injectable, inject } from '@angular/core';
+import { Injectable, Injector, inject } from '@angular/core';
 import type { Project, Task, Connection } from '../models';
 import { LoggerService } from './logger.service';
 import { AuthService } from './auth.service';
-import { ThemeService } from './theme.service';
 import { UiStateService } from './ui-state.service';
-import { PreferenceService } from './preference.service';
-import { FocusPreferenceService } from './focus-preference.service';
 import { BlackBoxService } from './black-box.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { SupabaseClientService } from './supabase-client.service';
@@ -13,6 +10,7 @@ import { AUTH_CONFIG } from '../config/auth.config';
 import {
   calculateChecksum,
   type BackupData,
+  type BackupPreferenceEvidenceCoverage,
   type BackupBlackBoxEntry,
   type BackupConnection,
   type BackupFocusSession,
@@ -32,6 +30,7 @@ import {
 import { ExternalSourceLinkService } from '../app/core/external-sources/external-source-link.service';
 import { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
 import type { ExternalSourceLink } from '../app/core/external-sources/external-source.model';
+import { isConnectionIdentityVersion } from '../utils/connection-identity-version';
 import { supabaseErrorToError } from '../utils/supabase-error';
 import {
   isBrowserNetworkSuspendedError,
@@ -43,11 +42,42 @@ import {
 } from '../utils/supabase-pagination';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
+import { AttachmentCleanupOutboxService } from './attachment-cleanup-outbox.service';
+import { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-registry.service';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
+import { RetryQueueMemorySnapshotRegistry } from './retry-queue-memory-snapshot-provider';
+import {
+  createRetryQueueRawInspectError,
+  normalizeRetryQueueMemoryProviderEvidence,
+  readRetryQueueRawEvidence,
+  RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+  sameRetryQueueMemoryProviderIdentity,
+  type RetryQueueMemoryProviderEvidence,
+  type RetryQueueMemorySnapshot,
+  type RetryQueueMemorySnapshotReadResult,
+  type RetryQueueRawEvidencePackage,
+  type RetryQueueRawInspectReason,
+} from './retry-queue-raw-evidence';
+import {
+  createBackupPreferenceEvidenceIncompleteError,
+  readDisasterBackupLocalPreferenceEvidence,
+  readDisasterBackupPreferenceRawEvidence,
+  resolveDisasterBackupPreferenceEvidence,
+} from './disaster-backup-preference-evidence';
+import { LocalStorageOfflineCommandStore } from './sync/offline-command-store';
 import { canonicalDurableSnapshotProjects, canonicalize, durableSnapshotCursorFingerprints, retryFingerprints, type DurableBackupWitness } from './local-reload-checkpoint.helpers';
 import { SyncStateService, type RetryQueueItem } from '../core-bridge';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { isValidBlackBoxId, isValidBlackBoxProjectId } from './black-box-sync-push-uuid-guard';
+import { offlineSnapshotWriteOrder } from './offline-snapshot-write-order.controller';
+import {
+  buildRawEvidenceRead,
+  buildRawLocalStorageOriginalEvidence,
+  readStrictOwnerEvidence,
+  type RawEvidenceCleanupEntry,
+  type RawEvidenceCleanupMetadata,
+  type RawEvidenceRead,
+} from './data-safety-export-evidence';
 
 /**
  * 允许被动态查询的备份表白名单
@@ -73,10 +103,15 @@ interface BackupTableKeysetQuery extends SupabaseLimitQuery {
 export interface LocalDisasterBackupOptions {
   autoBackupEnabled: boolean;
   autoBackupIntervalMs: number;
+  requireRestorableMemoryCoverage?: boolean;
 }
 
 interface SupabaseUserPreferenceRow {
   id: string;
+  theme?: unknown;
+  color_mode?: unknown;
+  auto_resolve_conflicts?: unknown;
+  focus_preferences?: unknown;
   created_at?: string;
   updated_at?: string;
 }
@@ -124,32 +159,70 @@ interface BackupRemoteUserState {
   routineCompletions: BackupRoutineCompletion[];
 }
 
+export class ExportConnectionIdentityVersionError extends Error {
+  readonly name = 'ExportConnectionIdentityVersionError';
+
+  constructor(
+    readonly projectId: string,
+    readonly connectionId: string,
+    readonly invalidValue: unknown,
+  ) {
+    super(`Connection ${connectionId} in project ${projectId} has invalid identityVersion: ${String(invalidValue)}`);
+  }
+}
+
 interface RemoteBackupReadState {
   deferred: boolean;
 }
 
+function readRetryQueueMemoryProviderForFinalCheck(
+  localState: BackupData['localState'],
+): RetryQueueMemoryProviderEvidence | undefined {
+  if (!isRecord(localState)) return undefined;
+  const coverage = localState['retryQueueCoverage'];
+  if (!isRecord(coverage)) return undefined;
+  const memory = coverage['memory'];
+  if (!isRecord(memory)) return undefined;
+  return normalizeRetryQueueMemoryProviderEvidence(memory['provider']) ?? undefined;
+}
+
+const REMOTE_BACKUP_READ_FAIL_CLOSED_TYPES = new Set([
+  'AuthError',
+  'PermissionError',
+  'UpgradeRequiredError',
+  'ValidationError',
+  'BusinessRuleError',
+  'ForeignKeyError',
+]);
+
+function isSafeRemoteBackupReadDefer(error: { errorType?: string; isRetryable?: boolean }): boolean {
+  return error.isRetryable === true && !REMOTE_BACKUP_READ_FAIL_CLOSED_TYPES.has(error.errorType ?? '');
+}
 @Injectable({
   providedIn: 'root',
 })
 export class DisasterBackupService {
   private readonly logger = inject(LoggerService).category('DisasterBackup');
   private readonly auth = inject(AuthService);
-  private readonly theme = inject(ThemeService);
   private readonly uiState = inject(UiStateService);
-  private readonly preferenceService = inject(PreferenceService);
-  private readonly focusPreferenceService = inject(FocusPreferenceService);
+  private readonly injector = inject(Injector);
+  private readonly memorySnapshotRegistry = inject(RetryQueueMemorySnapshotRegistry, { optional: true });
   private readonly blackBoxService = inject(BlackBoxService);
   private readonly conflictStorage = inject(ConflictStorageService);
   private readonly supabase = inject(SupabaseClientService);
   private readonly externalSourceLinks = inject(ExternalSourceLinkService);
   private readonly externalSourceCache = inject(ExternalSourceCacheService);
   private readonly attachmentUploadOutbox = inject(AttachmentUploadOutboxService, { optional: true });
+  private readonly attachmentCleanupOutbox = inject(AttachmentCleanupOutboxService, { optional: true });
+  private readonly attachmentRestoreHoldRegistry = inject(AttachmentRestoreHoldRegistryService, { optional: true });
   private readonly syncStateService = inject(SyncStateService, { optional: true });
   private readonly dataSafetyAuditPersistence = new DataSafetyAuditPersistence();
   private readonly localStateReader = new DisasterBackupLocalStateReader({
     conflictStorage: this.conflictStorage,
     externalSourceCache: this.externalSourceCache,
     attachmentUploadOutbox: this.attachmentUploadOutbox,
+    attachmentCleanupOutbox: this.attachmentCleanupOutbox,
+    attachmentRestoreHoldRegistry: this.attachmentRestoreHoldRegistry,
     dataSafetyAuditPersistence: this.dataSafetyAuditPersistence,
     readSyncState: this.syncStateService
       ? () => {
@@ -160,6 +233,7 @@ export class DisasterBackupService {
           };
         }
       : undefined,
+    retryQueueMemorySnapshot: ownerUserId => this.readRetryQueueMemorySnapshotForOwner(ownerUserId),
   });
 
   async buildLocalPayload(
@@ -176,26 +250,34 @@ export class DisasterBackupService {
       throw new Error('Backup owner changed while external source links were loading');
     }
     const payloadBase = this.buildProjectPayload(projects, userId);
-    const userPreferences = await this.collectUserPreferences(
+    const preferenceEvidence = await this.collectUserPreferences(
       userId,
       options,
       remoteReadState,
     );
+    if (options.requireRestorableMemoryCoverage === true
+      && preferenceEvidence.coverage.status !== 'complete') {
+      throw createBackupPreferenceEvidenceIncompleteError();
+    }
+    const userPreferences = preferenceEvidence.userPreferences;
     const blackBoxEntries = await this.collectBlackBoxEntries(backupOwnerUserId);
     const remoteState = await this.collectRemoteUserState(userId, remoteReadState);
     const localState = await this.localStateReader.readLocalState(
       backupOwnerUserId,
       visibleProjectIds,
       userId,
+      { requireRestorableMemoryCoverage: options.requireRestorableMemoryCoverage === true },
     );
+    const exportedMemoryProvider = readRetryQueueMemoryProviderForFinalCheck(localState);
 
     const coverage: BackupCoverage = {
       includesProjectData: true,
       includesCloudUserState: !!userId && this.supabase.isConfigured && !remoteReadState.deferred,
       includesLocalState: true,
+      userPreferences: preferenceEvidence.coverage,
     };
 
-    return createLocalDisasterBackupPayload({
+    const payload = await createLocalDisasterBackupPayload({
       payloadBase,
       userPreferences,
       blackBoxEntries,
@@ -204,6 +286,149 @@ export class DisasterBackupService {
       coverage,
       calculateChecksum: json => calculateChecksum(json),
     });
+    if (exportedMemoryProvider?.status === 'active') {
+      const finalProvider = this.memorySnapshotRegistry?.inspect(this.injector);
+      if (!finalProvider
+        || finalProvider.status !== 'active'
+        || !sameRetryQueueMemoryProviderIdentity(exportedMemoryProvider, finalProvider)) {
+        throw createRetryQueueRawInspectError(RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE);
+      }
+    }
+    return payload;
+  }
+
+  /**
+   * Explicit device-local original export for a corrupt/future offline-command-store envelope.
+   * Known key only; never scans, falls back automatically, restores, or attributes an owner.
+   * Returns null when the key is absent or already a valid strict envelope.
+   */
+  async buildDeviceLocalOriginalBlob(expected: {
+    authFence: string | null;
+  }): Promise<{ blob: Blob; filename: string } | null> {
+    this.assertDeviceLocalOriginalFence(expected.authFence);
+    const inspection = new LocalStorageOfflineCommandStore({
+      storage: typeof localStorage === 'undefined' ? undefined : localStorage,
+    }).inspectLocalStorageEnvelope();
+    if (!inspection.present || inspection.state === 'valid') {
+      this.assertDeviceLocalOriginalFence(expected.authFence);
+      return null;
+    }
+    if (inspection.raw === null) {
+      this.assertDeviceLocalOriginalFence(expected.authFence);
+      return null;
+    }
+    if (inspection.state === 'absent') {
+      this.assertDeviceLocalOriginalFence(expected.authFence);
+      return null;
+    }
+    const evidence = await buildRawLocalStorageOriginalEvidence({
+      storageKey: inspection.storageKey,
+      raw: inspection.raw,
+      valueType: inspection.state,
+    });
+    this.assertDeviceLocalOriginalFence(expected.authFence);
+    return {
+      blob: new Blob([JSON.stringify(evidence, null, 2)], { type: 'application/json' }),
+      filename: `nanoflow-device-local-original-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+    };
+  }
+
+  private assertDeviceLocalOriginalFence(expectedAuthFence: string | null): void {
+    const fence = this.auth.captureAuthIdentityFence?.() ?? null;
+    if (fence !== expectedAuthFence) {
+      throw new Error('Export auth fence changed during device-local original read');
+    }
+  }
+
+  /**
+   * Raw-evidence fallback: exact local bytes for owner-scoped manual export.
+   * Only called after a typed connection identityVersion export failure; never restorable.
+   */
+  async readRawExportEvidence(
+    projects: () => Project[],
+    expected: { ownerUserId: string; authFence: string | null },
+  ): Promise<RawEvidenceRead> {
+    this.assertRawExportOwner(expected);
+    const currentProjects = structuredClone(projects());
+    this.assertRawExportOwner(expected);
+    const projectIds = currentProjects.map(project => project.id);
+    const pendingWrites = offlineSnapshotWriteOrder.exportOwner(expected.ownerUserId);
+    const cleanupSnapshot = this.attachmentCleanupOutbox
+      ? await this.attachmentCleanupOutbox.snapshotPendingCleanups(expected.ownerUserId)
+      : null;
+    this.assertRawExportOwner(expected);
+    const cleanupEntries: RawEvidenceCleanupEntry[] = cleanupSnapshot
+      ? [
+          ...cleanupSnapshot.records.map(record => ({
+            ...record,
+            source: 'cleanup-outbox' as const,
+          })),
+          ...cleanupSnapshot.legacyRecords.map(entry => ({
+            ...(entry as { storageKey?: unknown; raw?: unknown }),
+            source: 'unverified-legacy' as const,
+            queryOwnerUserId: expected.ownerUserId,
+            ownerUserId: null,
+            storageKey: (entry as { storageKey?: unknown }).storageKey,
+            raw: (entry as { raw?: unknown }).raw,
+          })),
+        ]
+      : [];
+    const cleanupMetadata: RawEvidenceCleanupMetadata | undefined = cleanupSnapshot
+      ? {
+          schemaVersion: cleanupSnapshot.schemaVersion,
+          ownerUserId: cleanupSnapshot.ownerUserId,
+          nextSequence: cleanupSnapshot.nextSequence,
+          recordCount: cleanupSnapshot.records.length,
+          legacyEvidenceCount: cleanupSnapshot.legacyRecords.length,
+          readWindow: cleanupSnapshot.readWindow,
+        }
+      : undefined;
+    const localState = await readStrictOwnerEvidence({
+      ownerUserId: expected.ownerUserId,
+      projectIds,
+      pendingWrites,
+      cleanupEntries,
+      cleanupMetadata,
+    });
+    const userPreferences = readDisasterBackupPreferenceRawEvidence(expected.ownerUserId);
+    this.assertRawExportOwner(expected);
+    return buildRawEvidenceRead(currentProjects, expected.ownerUserId, {
+      ...localState,
+      userPreferences,
+    });
+  }
+
+  /** Owner-fenced, inspect-only RetryQueue raw evidence shared by every full-recovery entry. */
+  async readRetryQueueRawEvidenceForFailure(
+    expected: { ownerUserId: string; authFence: string | null },
+    reason: RetryQueueRawInspectReason,
+  ): Promise<RetryQueueRawEvidencePackage> {
+    this.assertRawExportOwner(expected);
+    const evidence = await readRetryQueueRawEvidence({
+      ownerUserId: expected.ownerUserId,
+      reason,
+      readMemorySnapshot: () => this.readRetryQueueMemorySnapshotForOwner(expected.ownerUserId),
+    });
+    this.assertRawExportOwner(expected);
+    return evidence;
+  }
+
+  private readRetryQueueMemorySnapshotForOwner(
+    ownerUserId: string,
+  ): RetryQueueMemorySnapshot | RetryQueueMemorySnapshotReadResult {
+    return this.memorySnapshotRegistry
+      ? this.memorySnapshotRegistry.readForOwner(this.injector, ownerUserId)
+      : { status: 'unavailable' };
+  }
+
+  private assertRawExportOwner(expected: { ownerUserId: string; authFence: string | null }): void {
+    if (this.resolveEffectiveUserId() !== expected.ownerUserId) {
+      throw new Error('Export owner changed during raw evidence read');
+    }
+    const fence = this.auth.captureAuthIdentityFence?.() ?? null;
+    if (fence !== expected.authFence) {
+      throw new Error('Export auth fence changed during raw evidence read');
+    }
   }
 
   /**
@@ -329,6 +554,12 @@ export class DisasterBackupService {
       updatedAt: task.updatedAt,
       completedAt: task.completedAt ?? null,
       deletedAt: task.deletedAt,
+      // Client-only restore evidence: deep-clone verbatim, never coerce or drop.
+      ...(task.deletedMeta !== undefined ? { deletedMeta: structuredClone(task.deletedMeta) } : {}),
+      ...(task.deletedConnections !== undefined
+        ? { deletedConnections: structuredClone(task.deletedConnections) }
+        : {}),
+      ...(task.structureToken !== undefined ? { structureToken: task.structureToken } : {}),
       externalSourceLinks: this.mapExternalSourceLinks(task.id),
     };
   }
@@ -356,6 +587,11 @@ export class DisasterBackupService {
   }
 
   private mapConnection(projectId: string, connection: Connection): BackupConnection {
+    const identityVersion = (connection as { identityVersion?: unknown }).identityVersion;
+    if (identityVersion !== undefined && !isConnectionIdentityVersion(identityVersion)) {
+      throw new ExportConnectionIdentityVersionError(projectId, connection.id, identityVersion);
+    }
+
     return {
       id: connection.id,
       projectId,
@@ -366,6 +602,8 @@ export class DisasterBackupService {
       createdAt: undefined,
       updatedAt: connection.updatedAt,
       deletedAt: connection.deletedAt,
+      ...(identityVersion === undefined ? {} : { identityVersion }),
+      ...(connection.relationKind === undefined ? {} : { relationKind: connection.relationKind }),
     };
   }
 
@@ -373,22 +611,43 @@ export class DisasterBackupService {
     userId: string | null,
     options: LocalDisasterBackupOptions,
     remoteReadState: RemoteBackupReadState,
-  ): Promise<BackupUserPreferences[]> {
-    const focusPreferences = this.readValue<unknown>(this.focusPreferenceService.getPreferences?.bind(this.focusPreferenceService))
-      ?? this.readValue<unknown>(this.focusPreferenceService.preferences);
-
-    const base: BackupUserPreferences = {
-      id: userId ? `local-pref-${userId}` : 'local-pref-anonymous',
-      userId: userId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
-      theme: this.readValue<string>(this.theme.theme) ?? 'default',
-      layoutDirection: this.readValue<'ltr' | 'rtl'>(this.uiState.layoutDirection) ?? 'ltr',
-      floatingWindowPref: this.readValue<'auto' | 'fixed'>(this.uiState.floatingWindowPref) ?? 'auto',
-      colorMode: this.readValue<string>(this.theme.colorMode) ?? 'system',
-      autoResolveConflicts: this.readValue<boolean>(this.preferenceService.autoResolveConflicts) ?? true,
-      localBackupEnabled: options.autoBackupEnabled,
-      localBackupIntervalMs: options.autoBackupIntervalMs,
-      focusPreferences,
+  ): Promise<{
+    userPreferences: BackupUserPreferences[];
+    coverage: BackupPreferenceEvidenceCoverage;
+  }> {
+    const localEvidence = readDisasterBackupLocalPreferenceEvidence(userId);
+    const readPreferences = (remote: SupabaseUserPreferenceRow | null): {
+      preferences: BackupUserPreferences;
+      coverage: BackupPreferenceEvidenceCoverage;
+    } => {
+      const resolved = resolveDisasterBackupPreferenceEvidence(
+        localEvidence,
+        remote
+          ? {
+              theme: remote.theme,
+              colorMode: remote.color_mode,
+              autoResolveConflicts: remote.auto_resolve_conflicts,
+              focusPreferences: remote.focus_preferences,
+            }
+          : {},
+      );
+      return {
+        preferences: {
+          id: remote?.id ?? (userId ? `local-pref-${userId}` : 'local-pref-anonymous'),
+          userId: userId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
+          theme: resolved.values.theme,
+          layoutDirection: this.readValue<'ltr' | 'rtl'>(this.uiState.layoutDirection) ?? 'ltr',
+          floatingWindowPref: this.readValue<'auto' | 'fixed'>(this.uiState.floatingWindowPref) ?? 'auto',
+          colorMode: resolved.values.colorMode,
+          autoResolveConflicts: resolved.values.autoResolveConflicts,
+          localBackupEnabled: options.autoBackupEnabled,
+          localBackupIntervalMs: options.autoBackupIntervalMs,
+          focusPreferences: resolved.values.focusPreferences,
+        },
+        coverage: resolved.coverage,
+      };
     };
+    const base = readPreferences(null);
 
     const rows = await this.fetchUserScopedRows<SupabaseUserPreferenceRow>(
       'user_preferences',
@@ -396,15 +655,26 @@ export class DisasterBackupService {
       remoteReadState,
     );
     if (rows.length === 0) {
-      return [base];
+      return { userPreferences: [base.preferences], coverage: base.coverage };
     }
 
-    return rows.map((row) => ({
-      ...base,
-      id: row.id,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
+    const resolvedRows = rows.map(row => ({ row, ...readPreferences(row) }));
+    const remoteFallbackFields = new Set([
+      ...base.coverage.remoteFallbackFields,
+      ...resolvedRows.flatMap(entry => entry.coverage.remoteFallbackFields),
+    ]);
+    return {
+      userPreferences: resolvedRows.map(({ row, preferences }) => ({
+        ...preferences,
+        id: row.id,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+      })),
+      coverage: {
+        ...base.coverage,
+        remoteFallbackFields: [...remoteFallbackFields],
+      },
+    };
   }
 
   private async collectBlackBoxEntries(ownerUserId: string): Promise<BackupBlackBoxEntry[]> {
@@ -487,6 +757,7 @@ export class DisasterBackupService {
     };
   }
 
+  // eslint-disable-next-line max-lines-per-function -- remote read classification and local fallback stay ordered around each await
   private async fetchUserScopedRows<T>(
     table: BackupTable,
     userId: string | null,
@@ -525,6 +796,14 @@ export class DisasterBackupService {
           this.markRemoteBackupReadDeferred(remoteReadState, table, enhanced.errorType);
           return [];
         }
+        if (isSafeRemoteBackupReadDefer(enhanced)) {
+          this.markRemoteBackupReadDeferred(remoteReadState, table, enhanced.errorType);
+          this.logger.warn('Failed to fetch backup table; exporting local evidence with cloud coverage deferred', {
+            table,
+            errorType: enhanced.errorType,
+          });
+          return [];
+        }
 
         this.logger.error('Failed to fetch backup table', { table, error: result.error });
         throw new Error(`Backup table ${table} query failed: ${enhanced.message}`);
@@ -537,6 +816,14 @@ export class DisasterBackupService {
       const enhanced = supabaseErrorToError(error);
       if (isBrowserNetworkSuspendedError(enhanced)) {
         this.markRemoteBackupReadDeferred(remoteReadState, table, enhanced.errorType);
+        return [];
+      }
+      if (isSafeRemoteBackupReadDefer(enhanced)) {
+        this.markRemoteBackupReadDeferred(remoteReadState, table, enhanced.errorType);
+        this.logger.warn('Backup table read threw; exporting local evidence with cloud coverage deferred', {
+          table,
+          errorType: enhanced.errorType,
+        });
         return [];
       }
 

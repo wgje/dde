@@ -363,17 +363,30 @@ export class AppProjectCoordinatorService {
 
   async confirmCreateProject(name: string, desc: string): Promise<void> {
     if (!name) return;
+    const projectId = crypto.randomUUID();
+    const previousActiveProjectId = this.projectState.activeProjectId();
     const result = await this.projectOps.addProject({
-      id: crypto.randomUUID(),
+      id: projectId,
       name,
       description: desc,
       createdDate: new Date().toISOString(),
       tasks: [],
       connections: []
     });
-    if (result.success) {
-      this.modal.closeByType('newProject', { name, description: desc });
+    if (!result.success) return;
+    this.modal.closeByType('newProject', { name, description: desc });
+    const requestId = ++this.projectSelectionRequestId;
+    const navigated = await this.navigateToProject(
+      projectId, this.uiState.activeView() || 'text', requestId,
+    );
+    if (!navigated || !this.isProjectSelectionCurrent(requestId)) {
+      if (this.projectState.activeProjectId() === projectId) {
+        this.userSession.switchActiveProject(previousActiveProjectId);
+      }
+      return;
     }
+    this.userSession.switchActiveProject(projectId);
+    this.applyProjectSelection(projectId);
   }
 
   async confirmDeleteProject(

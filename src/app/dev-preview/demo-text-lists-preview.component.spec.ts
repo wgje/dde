@@ -55,14 +55,25 @@ describe('real text list preview widgets',()=>{
 
  it.each(['unfinished','unfinished-mobile','unassigned','unassigned-mobile'])('mounts the original section surface with a shared summary row in %s',async state=>{const view=await render(state);try{expect(view.nativeElement.querySelector('.text-list-heading')).not.toBeNull();expect(view.nativeElement.querySelector('.text-pane-create')?.getAttribute('class')||'').not.toContain('gradient');}finally{view.destroy();}});
 
- it('bounds native and custom press feedback to the shared inset contour',()=>{
+ it('paints press feedback on the outer card contour and isolates nested actions',()=>{
   const css=readFileSync('src/app/features/text/components/text-pane-controls.css','utf8');
-  expect(css).toContain('border-radius: max(0px, calc(var(--text-list-radius) - var(--text-list-inset)))');
   expect(css).toContain('-webkit-tap-highlight-color: transparent');
+  expect(css).toContain('isolation: isolate');
+  expect(css).toContain('inset: -1px');
   expect(css).toContain('border-radius: inherit');
   expect(css).toContain('pointer-events: none');
   expect(css).toContain('.text-list-section .text-list-heading:active { transform: none; }');
-  expect(css).toContain(':not(:has(button:active))::before');
+  expect(css).toContain('.unfinished-section:has(> .text-list-heading:active):not(:has(.text-pane-create:active))::after');
+  expect(css).toContain('.unassigned-section > .text-list-surface:has(> .text-list-heading:active):not(:has(.text-pane-create:active))::after');
+  expect(css).not.toContain('.text-list-heading::before');
+ });
+ it.each([
+  ['unassigned','app-text-unassigned .unassigned-section > .text-list-surface > .text-list-heading'],
+  ['unfinished','app-text-unfinished .unfinished-section > .text-list-heading'],
+ ])('feedback contour selector matches the real %s DOM shape',async(state,selector)=>{
+  const view=await render(state);
+  try{expect(view.nativeElement.querySelector(selector)).not.toBeNull();}
+  finally{view.destroy();}
  });
  it.each(['unfinished','unfinished-mobile','unassigned','unassigned-mobile'])('preserves independent disclosure and child actions in %s',async state=>{
   const view=await render(state);try{

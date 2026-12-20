@@ -27,7 +27,10 @@ import type { TaskStructureKeepChildrenRpcPayload, TaskStructureKeepChildrenRest
 import { Injectable, inject, computed, signal } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { SupabaseClientService } from './supabase-client.service';
+import type { SupabaseClient } from '@supabase/supabase-js';
+import type { Database } from '../types/supabase';
 import { environment } from '../environments/environment';
+import { TIMEOUT_CONFIG } from '../config/timeout.config';
 import type { Task, Connection, BlackBoxEntry, Project, UserPreferences } from '../models';
 import type { FocusSessionRecord, RoutineCompletionMutation, RoutineTask } from '../models/parking-dock';
 import { assertSyncOperationId } from '../utils/sync-operation-id';
@@ -46,6 +49,15 @@ export type SyncRpcStatus =
   | 'rejected'
   | 'unauthorized'
   | 'reconciliation-pending';
+
+export interface TaskStructureTaskOnlyRestoreRpcPayload {
+  operation_id: string;
+  restore_operation_id: string;
+  project_id: string;
+  deleted_task_id: string;
+  expected_deleted_at: string;
+  manifest_digest?: string;
+}
 
 export interface SyncRpcResult {
   status: SyncRpcStatus;
@@ -80,6 +92,8 @@ export interface SyncRpcResult {
   projectionApplied?: boolean;
   domainApplyStatus?: string;
   domainApplyResult?: unknown;
+  /** Dedicated structure-restore projection reconciliation evidence. */
+  reconciliation?: unknown;
   appliedToDomainTables?: boolean;
   /** 服务端判定 payload 陈旧并保留了远端权威状态。 */
   stalePayload?: boolean;
@@ -128,7 +142,8 @@ export type SyncRpcName =
   | 'sync_apply_task_structure_keep_children_v1'
   | 'sync_get_task_structure_operation_v1'
   | 'sync_get_task_structure_operation_for_task_v1'
-  | 'sync_restore_task_structure_operation_v1';
+  | 'sync_restore_task_structure_operation_v1'
+  | 'sync_restore_task_only_v1';
 
 const SYNC_RPC_NAMES: ReadonlySet<string> = new Set<SyncRpcName>([
   'sync_upsert_task',
@@ -150,6 +165,7 @@ const SYNC_RPC_NAMES: ReadonlySet<string> = new Set<SyncRpcName>([
   'sync_get_task_structure_operation_v1',
   'sync_get_task_structure_operation_for_task_v1',
   'sync_restore_task_structure_operation_v1',
+  'sync_restore_task_only_v1',
 ]);
 
 function isSyncRpcName(name: string): name is SyncRpcName {
@@ -165,6 +181,25 @@ interface SyncRpcEnvironmentSlice {
   canonicalOrigin?: string;
 }
 
+/** Minimal identity + payload contract for the owner-pinned attachment-restore hold RPCs. */
+export interface PinnedAttachmentRestoreHoldParams {
+  ownerUserId: string;
+  runId: string;
+  pageSize: number;
+  cursor: string | null;
+  tasks: readonly unknown[];
+  isCurrent: () => boolean;
+}
+
+/** Explicit release request for one durable attachment-restore hold run. */
+export interface PinnedAttachmentRestoreHoldReleaseParams {
+  ownerUserId: string;
+  runId: string;
+  expectedDigest: string;
+  mode: 'published' | 'abandoned' | 'settled';
+  isCurrent: () => boolean;
+}
+
 export type ConnectionIdentityRolloutMode = 'legacy' | 'dual' | 'hard';
 
 export interface ConnectionIdentityCapabilitySnapshot {
@@ -172,6 +207,46 @@ export interface ConnectionIdentityCapabilitySnapshot {
   floor: 1 | 2;
   v2WriteAllowed: boolean;
 }
+
+/** Protocol probes are read-only: bound the wait and abort the transport on the same deadline. */
+async function runAbortableProtocolProbe<T>(
+  timeoutMs: number,
+  execute: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  return await new Promise<T>((resolve, reject) => {
+    const controller = new AbortController();
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      const error = new Error(`sync_check_protocol timed out after ${timeoutMs}ms`);
+      error.name = 'TimeoutError';
+      controller.abort(error);
+      reject(error);
+    }, timeoutMs);
+    const settle = (complete: () => void) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      complete();
+    };
+    try {
+      Promise.resolve(execute(controller.signal)).then(
+        value => settle(() => resolve(value)),
+        error => settle(() => reject(error)),
+      );
+    } catch (error) {
+      settle(() => reject(error));
+    }
+  });
+}
+
+function throwIfProtocolProbeAborted(signal: AbortSignal): void {
+  if (!signal.aborted) return;
+  const reason: unknown = signal.reason;
+  throw reason instanceof Error ? reason : new Error('sync_check_protocol aborted', { cause: reason });
+}
+
 @Injectable({ providedIn: 'root' })
 export class SyncRpcClientService {
   private readonly logger = inject(LoggerService).category('SyncRpc');
@@ -188,6 +263,7 @@ export class SyncRpcClientService {
 
   /** protocol 探测结果缓存；undefined 表示尚未探测（或上次为瞬时失败，可再探）。 */
   private protocolProbeResult: SyncProtocolInfo | null | undefined;
+  private nextProjectionV2ProbeAt = 0;
 
   /** in-flight protocol 探测去重。 */
   private protocolProbePromise: Promise<SyncProtocolInfo | null> | null = null;
@@ -201,6 +277,8 @@ export class SyncRpcClientService {
 
   /** 瞬时探测失败后的再探测冷却窗口（避免每次写入都探测一次）。 */
   private static readonly PROTOCOL_PROBE_RETRY_COOLDOWN_MS = 60_000;
+  /** 协议探测本地截止时间；早于全局 fetch 的最后防线。 */
+  private static readonly PROTOCOL_PROBE_TIMEOUT_MS = TIMEOUT_CONFIG.STANDARD;
 
   /** 上次拉到的服务端 protocol 信息（启动时探测一次）。 */
   private readonly serverProtocol = signal<SyncProtocolInfo | null>(null);
@@ -252,20 +330,37 @@ export class SyncRpcClientService {
   }
 
   /** 服务端确定性"没有该 RPC"的错误码：PGRST202（schema cache 未找到函数）/ 42883（undefined_function）。 */
-  private isDeterministicProtocolProbeError(error: { code?: unknown }): boolean {
+  private isMissingRpcError(error: { code?: unknown }): boolean {
     return error.code === 'PGRST202' || error.code === '42883';
+  }
+
+  private async attemptProtocolProbe(signal: AbortSignal) {
+    const client = await this.supabase.clientAsync();
+    throwIfProtocolProbeAborted(signal);
+    if (client == null) return { kind: 'unavailable' as const };
+    const builder = client.rpc('sync_check_protocol' as never);
+    const abortable = builder as unknown as { abortSignal?: (attemptSignal: AbortSignal) => typeof builder };
+    if (typeof abortable.abortSignal !== 'function') {
+      throw new Error('sync_check_protocol RPC builder does not support abortSignal');
+    }
+    const response = await abortable.abortSignal(signal);
+    throwIfProtocolProbeAborted(signal);
+    return { kind: 'response' as const, response };
   }
 
   private async checkProtocolInternal(): Promise<SyncProtocolInfo | null> {
     try {
-      const client = await this.supabase.clientAsync();
-      if (client == null) {
+      const attempt = await runAbortableProtocolProbe(
+        SyncRpcClientService.PROTOCOL_PROBE_TIMEOUT_MS,
+        signal => this.attemptProtocolProbe(signal),
+      );
+      if (attempt.kind === 'unavailable') {
         this.recordTransientProtocolProbeFailure('supabase client unavailable');
         return null;
       }
-      const { data, error } = await client.rpc('sync_check_protocol' as never);
+      const { data, error } = attempt.response;
       if (error) {
-        if (this.isDeterministicProtocolProbeError(error)) {
+        if (this.isMissingRpcError(error)) {
           this.logger.warn(`sync_check_protocol_failed: ${error.message}`);
           this.protocolProbeResult = null;
           return null;
@@ -294,7 +389,7 @@ export class SyncRpcClientService {
       this.protocolProbeTransientFailureAtMs = null;
       return parsed;
     } catch (err) {
-      // 抛异常 = 网络/超时类瞬时失败，不缓存整个会话；冷却后允许重探。
+      // 抛异常 = 网络/超时/取消类瞬时失败，不缓存整个会话；冷却后允许重探。
       // 启动探测失败不应阻塞应用启动；返回 null 让调用方按未探测处理。
       this.recordTransientProtocolProbeFailure((err as Error)?.message ?? String(err));
       // eslint-disable-next-line no-restricted-syntax
@@ -581,6 +676,18 @@ export class SyncRpcClientService {
     }, params.abortSignal);
   }
 
+  /** Root-only recovery for a stale keep-children inverse; children and connections stay put. */
+  async restoreTaskOnly(params: {
+    payload: TaskStructureTaskOnlyRestoreRpcPayload;
+    abortSignal?: AbortSignal;
+  }): Promise<SyncRpcResult> {
+    return this.invokeRpc('sync_restore_task_only_v1', {
+      ...params.payload,
+      protocol_version: this.clientProtocolVersion(),
+      ...this.buildAuditFields(),
+    }, params.abortSignal);
+  }
+
   /** Exact structural inverse; content and later non-structural edits are preserved. */
   async restoreTaskStructureOperation(params: {
     payload: TaskStructureKeepChildrenRestoreRpcPayload;
@@ -596,10 +703,24 @@ export class SyncRpcClientService {
   // ---------------- internals ----------------
 
   /** Owner-scoped field-LWW projection pull; callers must gate this by field-lww capability. */
-  async pullOfflineProjections(): Promise<unknown[]> {
+  async pullOfflineProjections(ownerUserId: string): Promise<unknown[]> {
     const client = await this.supabase.clientAsync();
     if (client == null) return [];
-    const { data, error } = await client.rpc('sync_pull_offline_projections' as never);
+    if (Date.now() >= this.nextProjectionV2ProbeAt) {
+      const current = await client.rpc('sync_pull_offline_projections_v2');
+      if (!current.error) return Array.isArray(current.data) ? current.data : [];
+      if (!this.isMissingRpcError(current.error)) throw current.error;
+      this.nextProjectionV2ProbeAt = Date.now() + SyncRpcClientService.PROTOCOL_PROBE_RETRY_COOLDOWN_MS;
+    }
+    // Legacy rows omit owner identity, so pin this request to the verified session.
+    const sessionResult = await client.auth.getSession();
+    if (sessionResult.error) throw sessionResult.error;
+    const session = sessionResult.data.session;
+    if (!session?.access_token || session.user.id !== ownerUserId) {
+      throw new Error('Offline projection request owner changed');
+    }
+    const { data, error } = await client.rpc('sync_pull_offline_projections' as never)
+      .setHeader('Authorization', `Bearer ${session.access_token}`);
     if (error) throw error;
     return Array.isArray(data) ? data : [];
   }
@@ -625,6 +746,119 @@ export class SyncRpcClientService {
       protocol_version: this.clientProtocolVersion(),
       ...this.buildAuditFields(),
     });
+  }
+
+  /**
+   * Owner-pinned acquire for the attachment-restore durable hold.
+   *
+   * Authorization is resolved once from the shared client, cross-checked against the
+   * caller's owner, and pinned onto this single PostgREST request. isCurrent is
+   * evaluated before any dispatch, after client resolution, and after the session
+   * read; a failed check dispatches nothing.
+   */
+  async acquireAttachmentRestoreHoldPinned(params: PinnedAttachmentRestoreHoldParams): Promise<unknown> {
+    return await this.invokePinnedHoldRpc('acquire', params);
+  }
+
+  /** Owner-pinned bounded page read for the attachment-restore durable hold. */
+  async readAttachmentRestoreHoldPinned(params: PinnedAttachmentRestoreHoldParams): Promise<unknown> {
+    return await this.invokePinnedHoldRpc('read', params);
+  }
+
+  /**
+   * Owner-pinned digest-CAS release for the attachment-restore durable hold.
+   * The server verifies the exact cumulative hold-set digest; the client never
+   * re-derives or relaxes it. A failed fence check dispatches nothing.
+   */
+  async releaseAttachmentRestoreHoldPinned(params: PinnedAttachmentRestoreHoldReleaseParams): Promise<unknown> {
+    const dispatch = () => {
+      if (!params.isCurrent()) throw new Error('attachment restore hold identity changed');
+    };
+    dispatch();
+    const client = await this.supabase.clientAsync();
+    dispatch();
+    if (!client) throw new Error('supabase unavailable');
+    const session = await this.readPinnedHoldSession(client, params.ownerUserId);
+    dispatch();
+    const builder = client.rpc('release_attachment_restore_hold', {
+      p_owner_id: params.ownerUserId,
+      p_restore_run_id: params.runId,
+      p_expected_digest: params.expectedDigest,
+      p_mode: params.mode,
+    });
+    const { data, error } = await builder.setHeader('Authorization', 'Bearer ' + session.access_token);
+    dispatch();
+    if (error) throw error;
+    return data;
+  }
+
+  private async invokePinnedHoldRpc(
+    kind: 'acquire' | 'read',
+    params: PinnedAttachmentRestoreHoldParams,
+  ): Promise<unknown> {
+    const dispatch = () => {
+      if (!params.isCurrent()) throw new Error('attachment restore hold identity changed');
+    };
+    dispatch();
+    if (kind === 'acquire') return await this.callPinnedHoldAcquire(params, dispatch);
+    return await this.callPinnedHoldRead(params, dispatch);
+  }
+
+  private async readPinnedHoldSession(
+    client: SupabaseClient<Database>,
+    ownerUserId: string,
+  ): Promise<{ access_token: string; user: { id: string } }> {
+    const { data, error } = await client.auth.getSession();
+    if (error) throw error;
+    const session = data.session;
+    if (!session?.access_token || !session.user?.id) {
+      throw new Error('attachment restore hold session unavailable');
+    }
+    if (session.user.id !== ownerUserId) {
+      throw new Error('attachment restore hold owner mismatch');
+    }
+    return { access_token: session.access_token, user: { id: session.user.id } };
+  }
+
+  private async callPinnedHoldAcquire(
+    params: PinnedAttachmentRestoreHoldParams,
+    dispatch: () => void,
+  ): Promise<unknown> {
+    const client = await this.supabase.clientAsync();
+    dispatch();
+    if (!client) throw new Error('supabase unavailable');
+    const session = await this.readPinnedHoldSession(client, params.ownerUserId);
+    dispatch();
+    const builder = client.rpc('acquire_attachment_restore_hold', {
+      p_owner_id: params.ownerUserId,
+      p_restore_run_id: params.runId,
+      p_tasks: params.tasks as never,
+    });
+    const { data, error } = await builder.setHeader('Authorization', 'Bearer ' + session.access_token);
+    dispatch();
+    if (error) throw error;
+    return data;
+  }
+
+  private async callPinnedHoldRead(
+    params: PinnedAttachmentRestoreHoldParams,
+    dispatch: () => void,
+  ): Promise<unknown> {
+    const client = await this.supabase.clientAsync();
+    dispatch();
+    if (!client) throw new Error('supabase unavailable');
+    const session = await this.readPinnedHoldSession(client, params.ownerUserId);
+    dispatch();
+    const builder = client.rpc('read_attachment_restore_hold', {
+      p_owner_id: params.ownerUserId,
+      p_restore_run_id: params.runId,
+      p_page_size: params.pageSize,
+      p_cursor: params.cursor,
+    });
+    const { data, error } = await builder.setHeader('Authorization', 'Bearer ' + session.access_token);
+    dispatch();
+    if (error) throw error;
+    return data;
   }
 
   /** Owner-scoped connection identity capability; read-only and side-effect free. */
@@ -921,6 +1155,7 @@ export class SyncRpcClientService {
       updated_at: aliased.updatedAt ?? null,
       deleted_at: conn.deletedAt ?? null,
       ...(conn.identityVersion === undefined ? {} : { identity_version: conn.identityVersion }),
+      ...(conn.relationKind === undefined ? {} : { relation_kind: conn.relationKind }),
     };
   }
 

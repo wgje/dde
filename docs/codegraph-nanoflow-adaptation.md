@@ -235,8 +235,8 @@ CodeGraph AST index does not fully model:
   `metadata.relation = "android-kotlin-annotation"`, and strict native
   JSON/Markdown keep the relation evidence through closed edges and focused
   source blocks while stripping NanoFlow metadata.
-- Android Kotlin member graph summary: 182 androidKotlinClasses, 73 androidKotlinDataClasses, 7 androidKotlinSealedClasses, 7 androidKotlinInterfaces, 0 androidKotlinInterfaceEdges, 9 androidKotlinExtendsEdges, 20 androidKotlinImplementsEdges, 22 androidKotlinObjects, 22 androidKotlinObjectEdges, 9 androidKotlinCompanionObjects, 9 androidKotlinCompanionObjectEdges, 19 androidKotlinEnums, 79 androidKotlinEnumMembers, 79 androidKotlinEnumMemberEdges, 539 androidKotlinImports, 539 androidKotlinImportEdges, 89 androidKotlinConstructors, 89 androidKotlinConstructorEdges, 1913 androidKotlinProperties, 1913 androidKotlinPropertyEdges, 648 androidKotlinMethods, 648 androidKotlinMethodEdges, 32 androidKotlinFunctions, 32 androidKotlinFunctionEdges, 74 androidKotlinOverrideEdges, 779 androidKotlinTypeReferenceEdges, 1171 androidKotlinCalls, 1171 androidKotlinCallEdges, 39 androidKotlinAnnotations, and 39 androidKotlinAnnotationEdges.
-- Android packaging/resource graph summary: 7 androidManifestComponents, 3 androidManifestPermissions, 3 androidManifestUsesPermissionEdges, 3 androidManifestQueries, 3 androidManifestQueryEdges, 1 androidManifestComponentPermissions, 1 androidManifestComponentPermissionEdges, 6 androidManifestIntentFilters, 6 androidManifestIntentFilterActions, 6 androidManifestIntentFilterActionEdges, 3 androidManifestIntentFilterCategories, 3 androidManifestIntentFilterCategoryEdges, 1 androidManifestIntentFilterData, 1 androidManifestIntentFilterDataEdges, 1 androidWidgetProviders, 46 androidResourceReferences, 277 androidKotlinResourceReferences, and 277 androidKotlinResourceReferenceEdges.
+- Android Kotlin member graph summary: 289 androidKotlinClasses, 114 androidKotlinDataClasses, 12 androidKotlinSealedClasses, 13 androidKotlinInterfaces, 0 androidKotlinInterfaceEdges, 18 androidKotlinExtendsEdges, 42 androidKotlinImplementsEdges, 41 androidKotlinObjects, 41 androidKotlinObjectEdges, 17 androidKotlinCompanionObjects, 17 androidKotlinCompanionObjectEdges, 22 androidKotlinEnums, 89 androidKotlinEnumMembers, 89 androidKotlinEnumMemberEdges, 1012 androidKotlinImports, 1012 androidKotlinImportEdges, 135 androidKotlinConstructors, 135 androidKotlinConstructorEdges, 2952 androidKotlinProperties, 2952 androidKotlinPropertyEdges, 887 androidKotlinMethods, 887 androidKotlinMethodEdges, 65 androidKotlinFunctions, 65 androidKotlinFunctionEdges, 122 androidKotlinOverrideEdges, 1123 androidKotlinTypeReferenceEdges, 1316 androidKotlinCalls, 1316 androidKotlinCallEdges, 125 androidKotlinAnnotations, and 125 androidKotlinAnnotationEdges.
+- Android packaging/resource graph summary: 7 androidManifestComponents, 3 androidManifestPermissions, 3 androidManifestUsesPermissionEdges, 3 androidManifestQueries, 3 androidManifestQueryEdges, 2 androidManifestComponentPermissions, 2 androidManifestComponentPermissionEdges, 6 androidManifestIntentFilters, 6 androidManifestIntentFilterActions, 6 androidManifestIntentFilterActionEdges, 3 androidManifestIntentFilterCategories, 3 androidManifestIntentFilterCategoryEdges, 1 androidManifestIntentFilterData, 1 androidManifestIntentFilterDataEdges, 1 androidWidgetProviders, 46 androidResourceReferences, 293 androidKotlinResourceReferences, and 293 androidKotlinResourceReferenceEdges.
 - Android App Widget provider metadata is emitted as native `references` edges
   from the resolved receiver class to the `res/xml/*.xml` provider file with
   `metadata.relation = "android-widget-provider"`. Querying this relation is
@@ -1478,21 +1478,21 @@ relationship counts below.
   edges, initializer-reference edges, and TSX JSX component render edges use
   only native CodeGraph edge kinds; the specific reason is stored in
   `metadata.relation`.
-- Angular declaration and dependency-injection graph summary: `angularComponents=89`,
-  `angularDirectives=3`, `angularPipes=1`, `angularInjectables=277`,
-  `angularInjectorFiles=616`, `angularInjectorDependencyReferences=1977`, and
-  `angularApplicationProviders=1`.
-- Angular imports and reactive API graph summary: `standaloneImportEdges=172`,
-  `angularInputEdges=205`, `angularOutputEdges=224`, `angularModelEdges=0`,
-  `angularQueryEdges=23`, and `angularSignalEdges=527`. The real tree currently
+- Angular declaration and dependency-injection graph summary: `angularComponents=131`,
+  `angularDirectives=3`, `angularPipes=1`, `angularInjectables=305`,
+  `angularInjectorFiles=660`, `angularInjectorDependencyReferences=2100`, and
+  `angularApplicationProviders=2`.
+- Angular imports and reactive API graph summary: `standaloneImportEdges=308`,
+  `angularInputEdges=323`, `angularOutputEdges=259`, `angularModelEdges=0`,
+  `angularQueryEdges=24`, and `angularSignalEdges=746`. The real tree currently
   has no projected Angular model relation; fixture/spec coverage preserves that
   supported zero-count contract.
-- Context7 retrieval and source-map graph summary: `context7Documents=73`,
-  `context7Categories=17`, `context7CategoryDocEdges=73`,
+- Context7 retrieval and source-map graph summary: `context7Documents=74`,
+  `context7Categories=17`, `context7CategoryDocEdges=74`,
   `context7RetrievalRoutes=15`, `context7RetrievalPrimaryEdges=15`,
-  `context7RetrievalSecondaryEdges=43`, `context7SourceMapRoutes=16`,
-  `context7SourceMapDocEdges=21`, and `context7SourceMapSourceEdges=37`.
-- 122 dynamic import entries, 119 dynamic import graph edges, and 28 Angular route
+  `context7RetrievalSecondaryEdges=43`, `context7SourceMapRoutes=17`,
+  `context7SourceMapDocEdges=23`, and `context7SourceMapSourceEdges=40`.
+- 127 dynamic import entries, 124 dynamic import graph edges, and 29 Angular route
   anchors. The current real tree has 3 `angular-route-guard` edges
   (`canActivate` and `canDeactivate`) and 0 `angular-route-resolver` edges;
   resolver parsing is covered by fixtures and excludes ordinary object
@@ -1502,9 +1502,9 @@ relationship counts below.
   queries; the current real tree has 0 `angular-route-provider` edges.
 - Route, template binding, template declaration usage, signal, input/output/model, provider/import,
   host-directive, host attribute, host binding/listener, Edge Function env, migration table, and migration policy edges are included
-  when present. Current Angular template extraction records 3,456 template bindings: 1,405 property, 1,096 event, 372 interpolation, 25 model, 552 control-flow, and 6 structural directive bindings, with 0 template-local
+  when present. Current Angular template extraction records 4,447 template bindings: 1,822 property, 1,434 event, 464 interpolation, 23 model, 685 control-flow, and 19 structural directive bindings, with 0 template-local
   alias/contextual-variable bindings, 0 pipe-name-as-binding entries, and 0
-  `@defer on` trigger-word bindings. The template declaration usage layer adds 77 `template-component` edges, 3 `template-directive` edges in the current
+  `@defer on` trigger-word bindings. The template declaration usage layer adds 241 `template-component` edges, 3 `template-directive` edges in the current
   real tree (the workspace shell slot `@Directive` declarations `app-workspace-overlays`, `app-workspace-sidebar`, and `app-workspace-shell-core` used as elements in `src/workspace-shell.component.html`), and 6 `template-pipe` edges; fixtures cover directive selector lists, `:not(...)` exclusions,
   quoted attribute values containing `.` or `,`, Angular `bind-` attribute
   prefixes, inline-template source line offsets, directive selector parsing, and
@@ -1513,16 +1513,16 @@ relationship counts below.
   `inputs` / `outputs` alias metadata; the current real tree has 0 host-directive edges because it does not use this Angular metadata yet.
   `host` metadata object entries are parsed into `host-attribute`,
   `host-binding`, and `host-listener` relationships with the static value or
-  expression preserved in edge metadata. The current real tree has 6 host-attribute edges, 6 host-binding edges, and 25 host-listener edges.
-- 8 Supabase Edge Functions with 37 env-var references after following relative
-  helper imports under `supabase/functions`, 24 followed source/helper files
-  counted per Edge Function (`14` unique files), 17 recorded source import
-  relations, 17 native `edge-function-source` import edges, 8 generated
-  `/functions/v1/<name>` route nodes/edges, 31 explicit `req.method` method
+  expression preserved in edge metadata. The current real tree has 6 host-attribute edges, 11 host-binding edges, and 34 host-listener edges.
+- 14 Supabase Edge Functions with 37 env-var references after following relative
+  helper imports under `supabase/functions`, 44 followed source/helper files
+  counted per Edge Function (`14` unique files), 32 recorded source import
+  relations, 32 native `edge-function-source` import edges, 14 generated
+  `/functions/v1/<name>` route nodes/edges, 51 explicit `req.method` method
   and CORS allowed-method references currently found in the real tree
   (`method-equality=7`, `method-inequality-guard=8`,
-  `cors-allowed-methods=16`; covering `OPTIONS` and `POST`), 10
-  implementation-side `edge-function-invoke` edges, and 44
+  `cors-allowed-methods=16`; covering `OPTIONS` and `POST`), 12
+  implementation-side `edge-function-invoke` edges, and 63
   native test-reference edges from Edge Function entry nodes to 18 spec/contract
   file references.
   `env-var` nodes/edges are stable project-semantic counters and preserve
@@ -1564,23 +1564,23 @@ relationship counts below.
   migration-constraint-validation edges, `280` privilege-grant edges, `378` privilege-revoke edges, `472`
   privilege-object edges, `650` privilege-role edges, `65` migration test
   edges, `0` migration variable-sourced edges). The
-  structured `policyDetails` array currently contains 112 parsed policy detail
-  records, `functionDetails` contains 170 parsed SQL function definitions,
-  `triggerDetails` contains 44 parsed SQL trigger definitions, and
-  `indexDetails` contains 94 parsed SQL index definitions, and
-  `constraintDetails` contains 66 parsed SQL constraints.
-  `constraintValidationDetails` contains 8 parsed SQL constraint validation
+  structured `policyDetails` array currently contains 136 parsed policy detail
+  records, `functionDetails` contains 306 parsed SQL function definitions,
+  `triggerDetails` contains 73 parsed SQL trigger definitions, and
+  `indexDetails` contains 165 parsed SQL index definitions, and
+  `constraintDetails` contains 84 parsed SQL constraints.
+  `constraintValidationDetails` contains 14 parsed SQL constraint validation
   statements and reuses the corresponding constraint nodes instead of creating
   validation-only graph nodes. The structured
-  `privilegeDetails` array contains 712 parsed PostgreSQL `GRANT` / `REVOKE`
+  `privilegeDetails` array contains 1140 parsed PostgreSQL `GRANT` / `REVOKE`
   statements, backed by 480 privilege nodes, 472 privilege-object nodes, and
   650 privilege-role nodes.
-  Supabase structured detail summary: 44 edgeFunctionTests, 170 migrationFunctionDetails, 44 migrationTriggers, 117 migrationRlsDetails, 178 migrationTests, and 112 policyDetails.
-  The Supabase migration node summary is 170 SQL function nodes, 170 SQL function edges, 44 trigger edges, 44 trigger-function edges, 94 migration-index nodes, 94 migration-index edges, 66 migration-constraint nodes, 66 migration-constraint edges, 0 migration-constraint-validation nodes, 8 migration-constraint-validation edges, and 117 migration-rls edges.
-  The Supabase policy/privilege node summary is 182 policy nodes, 111 policy-command edges, 111 policy-type edges, 111 policy-role edges, 89 policy-using edges, 47 policy-with-check edges, 756 privilege nodes, 734 privilege-object nodes, 449 privilege-grant edges, 795 privilege-revoke edges, 734 privilege-object edges, 1154 privilege-role nodes, and 1154 privilege-role edges.
-  The Supabase migration test summary is 178 migration tests and 178 migration test edges.
-  The migration graph summary is 170 SQL function edges, 44 trigger-function edges, 94 migration-index edges, 66 migration-constraint edges, 8 migration-constraint-validation edges, and 117 migration-rls edges. The policy and privilege graph summary
-  is 111 policy-command edges, 111 policy-type edges, 111 policy-role edges, 89 policy-using edges, 47 policy-with-check edges, 449 privilege-grant edges, 795 privilege-revoke edges, 734 privilege-object edges, and 1154 privilege-role edges.
+  Supabase structured detail summary: 58 edgeFunctionTests, 306 migrationFunctionDetails, 73 migrationTriggers, 172 migrationRlsDetails, 306 migrationTests, and 136 policyDetails.
+  The Supabase migration node summary is 306 SQL function nodes, 306 SQL function edges, 73 trigger edges, 73 trigger-function edges, 165 migration-index nodes, 165 migration-index edges, 84 migration-constraint nodes, 84 migration-constraint edges, 0 migration-constraint-validation nodes, 14 migration-constraint-validation edges, and 172 migration-rls edges.
+  The Supabase policy/privilege node summary is 212 policy nodes, 135 policy-command edges, 135 policy-type edges, 135 policy-role edges, 111 policy-using edges, 63 policy-with-check edges, 1207 privilege nodes, 1178 privilege-object nodes, 686 privilege-grant edges, 1691 privilege-revoke edges, 1178 privilege-object edges, 2213 privilege-role nodes, and 2213 privilege-role edges.
+  The Supabase migration test summary is 306 migration tests and 306 migration test edges.
+  The migration graph summary is 306 SQL function edges, 73 trigger-function edges, 165 migration-index edges, 84 migration-constraint edges, 14 migration-constraint-validation edges, and 172 migration-rls edges. The policy and privilege graph summary
+  is 135 policy-command edges, 135 policy-type edges, 135 policy-role edges, 111 policy-using edges, 63 policy-with-check edges, 686 privilege-grant edges, 1691 privilege-revoke edges, 1178 privilege-object edges, and 2213 privilege-role edges.
   Statement-level `ALTER PUBLICATION <name> ADD|DROP|SET TABLE` entries are
   split on top-level commas into per-table `migration-realtime-publication`
   facts that link the Realtime publication to the same tables the TypeScript
@@ -1588,18 +1588,18 @@ relationship counts below.
   `CREATE [OR REPLACE] [MATERIALIZED] VIEW` headers become `migration-view`
   facts with materialized/orReplace markers; dollar-quoted function bodies are
   never parsed as publication or view statements.
-  The migration publication/view summary is 4 migration-realtime-publication edges backed by 4 publication nodes from 4 parsed publication details, and 4 migration-view edges backed by 4 view nodes from 4 parsed view details.
+  The migration publication/view summary is 4 migration-realtime-publication edges backed by 4 publication nodes from 4 parsed publication details, and 6 migration-view edges backed by 6 view nodes from 6 parsed view details.
 - 6 AGENTS hard-rule anchors, all with body text stored on hard-rule metadata
   for body-only terms such as `断网可写`; 19 scoped hard-rule keyword nodes and
   19 hard-rule keyword reference edges expose high-signal constraints such as
   `crypto.randomUUID()`, `@defer`, `visibility:hidden`, `StoreService`, and
   `content`. All 19 hard-rule keyword edges carry
   `keywordMapping: hard-rule-keyword` and `matchedNeedle`. The implementation
-  evidence layer adds 78 `hard-rule-implementation` native `references` edges
-  from the `crypto.randomUUID()` AGENTS keyword to 65 callable symbols that
+  evidence layer adds 191 `hard-rule-implementation` native `references` edges
+  from the `crypto.randomUUID()` AGENTS keyword to 136 callable symbols that
   contain AST-proven calls.
-  The AGENTS hard-rule node/provenance summary is 19 hard-rule keyword nodes, 19 hard-rule keyword edges, 19 hard-rule keyword mapping edges, 78 hard-rule implementation edges, and 65 hard-rule implementation targets.
-  The AGENTS hard-rule graph summary is 19 hard-rule keyword edges and 78 hard-rule implementation edges. The AGENTS sync-rule graph summary is 19 sync-rule anchors, 20 sync-body keyword edges, 5 sync-config keyword edges, and 14 config-source edges.
+  The AGENTS hard-rule node/provenance summary is 19 hard-rule keyword nodes, 19 hard-rule keyword edges, 19 hard-rule keyword mapping edges, 191 hard-rule implementation edges, and 136 hard-rule implementation targets.
+  The AGENTS hard-rule graph summary is 19 hard-rule keyword edges and 191 hard-rule implementation edges. The AGENTS sync-rule graph summary is 19 sync-rule anchors, 20 sync-body keyword edges, 5 sync-config keyword edges, and 14 config-source edges.
 - 19 AGENTS-derived sync-rule anchors, including 14 `*_CONFIG.*` baseline rows
   from the §9 key configuration table, with 25 explicit AGENTS keyword nodes and
   25 keyword reference edges for synchronization/config terms such as
@@ -1617,23 +1617,23 @@ relationship counts below.
   `SYNC_CONFIG` constant while exact `sync-config-source` queries bring back the
   corresponding property provenance for strict native codeBlocks.
   The AGENTS sync-rule node/provenance summary is 19 sync-rule anchors, 14 config-rule anchors, 19 sync-rule nodes, 25 sync-rule keyword nodes, 25 sync-rule keyword edges, 20 sync-body keyword edges, 5 sync-config keyword edges, 88 config-property nodes, 88 config-property edges, 37 config-property parent edges, 14 config-source edges, 14 config-source property edges, and 5 sync-config-source edges.
-- The Supabase select-field layer adds 217 native `supabase-select-field` property nodes, 398 `supabase-select-field` edges, 290 method/function `references` edges from `.select(...)` call sites to selected fields, 109 inline select field nodes, 110 inline select provenance edges, and 6 `sync-required-field` edges from the AGENTS `content` hard-rule keyword to tasks field nodes. The incremental-predicate layer adds 1 `supabase-incremental-predicate` nodes, 1 method/function predicate `references` edges, and 2 `sync-required-predicate` edges from AGENTS keywords to query predicates. The Storage bucket layer adds 10 `supabase-storage-bucket` nodes and 10 native `references` edges
+- The Supabase select-field layer adds 239 native `supabase-select-field` property nodes, 431 `supabase-select-field` edges, 316 method/function `references` edges from `.select(...)` call sites to selected fields, 124 inline select field nodes, 125 inline select provenance edges, and 6 `sync-required-field` edges from the AGENTS `content` hard-rule keyword to tasks field nodes. The incremental-predicate layer adds 1 `supabase-incremental-predicate` nodes, 1 method/function predicate `references` edges, and 2 `sync-required-predicate` edges from AGENTS keywords to query predicates. The Storage bucket layer adds 10 `supabase-storage-bucket` nodes and 10 native `references` edges
   for the real `attachments` bucket across client calls and `storage.objects`
   policies.
-  Select and storage node summary: 217 supabase-select-field nodes, 109 inline select field nodes, 1 supabase-incremental-predicate nodes, and 10 supabase-storage-bucket nodes.
-  Select and storage graph summary: 398 supabase-select-field edges, 290 supabase-select-field reference edges, 110 inline select provenance edges, 6 sync-required-field edges, 1 supabase-incremental-predicate edges, 2 sync-required-predicate edges, and 10 supabase-storage-bucket edges.
-- The Supabase RPC/table-write layer adds 24 `supabase-rpc` nodes and 39 native
-  `references` edges for static `rpc(...)` calls, plus 21
-  `supabase-table-write` nodes and 37 native `references` edges for static
+  Select and storage node summary: 239 supabase-select-field nodes, 124 inline select field nodes, 1 supabase-incremental-predicate nodes, and 10 supabase-storage-bucket nodes.
+  Select and storage graph summary: 431 supabase-select-field edges, 316 supabase-select-field reference edges, 125 inline select provenance edges, 6 sync-required-field edges, 1 supabase-incremental-predicate edges, 2 sync-required-predicate edges, and 10 supabase-storage-bucket edges.
+- The Supabase RPC/table-write layer adds 35 `supabase-rpc` nodes and 56 native
+  `references` edges for static `rpc(...)` calls, plus 19
+  `supabase-table-write` nodes and 33 native `references` edges for static
   `.from(...).insert/update/upsert/delete` write chains. The real tree currently
   contains table-write operations for `insert`, `update`, and `upsert`; fixture
   coverage locks `delete` parsing and query output.
-  The operation node summary is 24 Supabase RPC nodes and 39 Supabase RPC edges; 21 Supabase table-write nodes and 37 Supabase table-write edges.
-  The operation graph summary is 39 Supabase RPC edges and 37 Supabase table-write edges.
-- The Supabase Edge Function header layer adds 46 `edge-function-header`
-  native-shaped `variable` nodes and 46 native `references` edges across
+  The operation node summary is 35 Supabase RPC nodes and 56 Supabase RPC edges; 19 Supabase table-write nodes and 33 Supabase table-write edges.
+  The operation graph summary is 56 Supabase RPC edges and 33 Supabase table-write edges.
+- The Supabase Edge Function header layer adds 59 `edge-function-header`
+  native-shaped `variable` nodes and 59 native `references` edges across
   request auth, CORS, content-length, webhook-signature, and proxy-IP headers.
-- A synced diagnostic run reported 150,727 graph nodes and 286,591 graph edges in the native-shaped projection. `codegraph:overlay:sync` refreshes this
+- A synced diagnostic run reported 177,475 graph nodes and 336,966 graph edges in the native-shaped projection. `codegraph:overlay:sync` refreshes this
   top-level diagnostic summary, while the validator only requires the summary to
   be present because this document and `AGENTS.md` both participate in the graph
   and exact totals would otherwise oscillate as self-referential helper rows.
@@ -1648,15 +1648,15 @@ relationship counts below.
 - 148 CommonJS require edges, 74 CommonJS export edges, 81 `implements` edges,
   1,056 `decorates` edges, 125 `decorator-argument` edges, and 8 `overrides`
   edges; all emitted edge kinds are from CodeGraph's native edge-kind set.
-- 842 total test-reference edges; all 842 carry provenance in
-  `metadata.testMapping`. Angular contributes 71 `same-basename` edges and
-  549 `class-reference` edges. Supabase contributes 42 `path-reference` edges,
-  2 `route-reference` edge, 0 `invoke-reference` edges, and 178
+- 1188 total test-reference edges; all 1188 carry provenance in
+  `metadata.testMapping`. Angular contributes 106 `same-basename` edges and
+  713 `class-reference` edges. Supabase contributes 52 `path-reference` edges,
+  11 `route-reference` edge, 0 `invoke-reference` edges, and 306
   `filename-reference` edges. Default JSON `relationshipGroups` and Markdown
-  render `testMapping`; 5,770 template/path/route/filename-derived edges also render
+  render `testMapping`; 7,744 template/path/route/filename-derived edges also render
   `matchedNeedle`, while strict native JSON strips it with the rest of NanoFlow
   metadata.
-- Angular external resource graph summary: 20 template-url edges and 11 style-url edges.
+- Angular external resource graph summary: 26 template-url edges and 26 style-url edges.
 - Latest overlay audit: 0 bad nodes, 0 bad edges, 0 unresolved call placeholder
   nodes, 0 migration variable-sourced semantic edges, and 0 noisy migration
   table anchors from `IF`, `ONLY`, `SCHEMA`, `CONFLICT`, `FUNCTION`, `SET`, or
@@ -1954,13 +1954,79 @@ turn, the fallback is adapter-first: run
 NanoFlow wrapper process and call `nanoflow_context_pack` plus
 `nanoflow_overlay_query`; for focused relations run
 `npm run codegraph:overlay:query -- --query "<symbol-or-relation>" --skip-refresh`.
-`codegraph:adapter:context` gives the fresh wrapper a smaller internal
-`NANOFLOW_CODEGRAPH_CONTEXT_PACK_TIMEOUT_MS` /
-`NANOFLOW_CODEGRAPH_OVERLAY_QUERY_TIMEOUT_MS` budget than the outer CLI request
-timeout. This guarantees base `codegraph_explore` hangs are surfaced as
-wrapper-owned `base-codegraph-timeout` diagnostics and `nanoflow.context.timeout`
-log entries before the adapter CLI itself times out. JSON output includes both
-`timeoutMs` and `wrapperRequestTimeoutMs` so operators can verify that separation.
+`codegraph:adapter:context` computes one entry-anchored monotonic caller
+deadline and derives a smaller wrapper budget
+(`NANOFLOW_CODEGRAPH_CONTEXT_PACK_TIMEOUT_MS` /
+`NANOFLOW_CODEGRAPH_OVERLAY_QUERY_TIMEOUT_MS`) before reserving response and
+shutdown headroom. This guarantees base `codegraph_explore` hangs are surfaced
+as wrapper-owned `base-codegraph-timeout` diagnostics and
+`nanoflow.context.timeout` log entries before the adapter CLI itself times out.
+JSON output includes `timeoutMs`, `timeoutMsExplicit`, `totalBudgetMs`, and
+`wrapperRequestTimeoutMs` so operators can verify the layers.
+
+#### Caller-owned timeout budget
+
+An explicit `--timeout-ms <n>` is the total adapter budget from process entry;
+worker-aware warm defaults must never enlarge it. Without an explicit budget,
+the indexed/shared-daemon path keeps its 180s cold/warm total budget (175s
+wrapper budget plus headroom), while a direct-session path keeps the 60s default.
+The explicit budget is passed through `NANOFLOW_CODEGRAPH_ADAPTER_TIMEOUT_EXPLICIT=1`
+and one absolute monotonic
+`NANOFLOW_CODEGRAPH_ADAPTER_DEADLINE_MONOTONIC_MS`; the wrapper uses that same
+remaining budget for context pack, overlay worker, timeout recovery grace, and
+each serialized MCP request. Startup worker prewarm is suppressed only for an
+explicit caller budget to avoid double-spending the deadline; on-demand worker
+execution remains enabled where supported.
+
+Every adapter MCP request (`initialize`, `tools/list`, each context retry, and
+standalone overlay provenance) computes its timer from the same absolute
+deadline instead of resetting a per-request budget. Controllable preflight
+`spawnSync` calls and the post-run MCP log analyzer are capped by the remaining
+budget; an exhausted analyzer budget degrades diagnostics instead of dropping
+already-usable base context. When the analyzer is skipped, the adapter derives
+the same typed transport fields from this run's wrapper log: once a wrapper
+`nanoflow.context.response` or `nanoflow.context.timeout` proves transport was
+healthy, later shutdown artifacts caused by the adapter's own total-deadline
+cleanup do not retroactively turn that degraded partial delivery into a
+transport failure. Shutdown targets only the adapter-owned wrapper process tree
+and never a shared daemon, other host wrappers, `.codegraph` database, or
+CURRENT receipt.
+
+If base context is usable and only standalone overlay provenance exhausts the
+remaining budget, the JSON result preserves `contextText` with partial/degraded
+outcome evidence (`ok=false`, `partial=true`, `contextUsable=true`, base
+available, overlay unavailable) instead of converting the whole response into
+an unrelated success or discarding base evidence.
+
+The budget is cooperatively enforced with bounded process cleanup and remains
+subject to OS scheduling and synchronous filesystem jitter; it is not a hard
+real-time guarantee. `codegraph:adapter:doctor --timeout-ms` remains a
+compatibility-accepted argument and is not part of this execution deadline
+contract.
+
+Exact-root worktree readiness in the context adapter is a bounded control-metadata
+check. It validates the setup marker, CURRENT/manifest/receipt relationships and
+digests, generation bounds, file sizes/counts, and the small skeleton hash. It
+reports `verification="metadata-only"` and `payloadValidated=false`; `READY` here
+means setup is prepared, not that large overlay payloads have been revalidated.
+Doctor/gate keep full payload/schema validation. This avoids synchronously
+validating a large generation before the adapter can enforce its caller deadline.
+Real probes on the 2026-12-16 integration tree return usable base source at 15s/30s
+but still time out in a cold overlay read; partial base delivery is not complete
+MCP/overlay recovery.
+
+The process-local overlay worker now retains the deep-frozen, fully validated
+generation after prewarm or a cold query. Each reuse compares exact CURRENT,
+manifest and receipt bytes, rehashes all payload files with bounded buffers,
+then reads back the controls. Drift clears the cache before full validation;
+an invalid new generation never falls back to stale cached results. Responses
+include actual `cacheHit`, `cacheMetrics` and structured `profileEvents`. This
+cache belongs to one worker process; it is not a cross-wrapper cache or a new
+shared daemon. On the 644 MB integration fixture, cold query took 43.3s while
+the same worker warm query took 8.3s; both produced the same output SHA-256.
+Fresh-process cold validation still costs about 36–43s and can exceed an
+explicit 27s overlay budget.
+
 The adapter CLI also forwards `--max-files <n>` into `nanoflow_context_pack`
 so broad source-heavy queries can use the same native CodeGraph source-budget
 control instead of relying on terminal or agent output truncation. If the first
@@ -1981,7 +2047,7 @@ return `isError=true`, exact marker content, and
 that exact declared class, preserves it in direct and context diagnostics, and
 forces `summary.ok=false` if either path observes it. This does not change
 malformed, oversized, timeout, transport, or partial-native recovery precedence.
-When the adapter resolves a worker-enabled shared-daemon path, it extends its client/wrapper request budget to 180s (175s wrapper headroom) so a cold authenticated generation cannot be mislabeled `overlay-timeout` at the 60s CLI default. Explicit worker=0/direct-session fixtures retain their caller timeout and legacy behavior.
+When the adapter resolves a worker-enabled shared-daemon path without an explicit `--timeout-ms`, it keeps the 180s total budget (175s wrapper headroom) so a cold authenticated generation cannot be mislabeled `overlay-timeout` at the 60s CLI default. An explicit `--timeout-ms` remains authoritative across both adapter and wrapper budgets; explicit worker=0/direct-session fixtures retain their caller timeout and legacy behavior.
 For screenshot-level truncation or very wide queries, first
 retry `npm run codegraph:adapter:context -- --query "<same search>" --max-files 1 --json`;
 only then fall through to `codegraph:overlay:query --skip-refresh` or native

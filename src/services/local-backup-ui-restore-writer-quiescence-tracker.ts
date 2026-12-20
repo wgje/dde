@@ -1,3 +1,4 @@
+import type { LocalBackupUiRestoreMarker } from './local-backup-ui-restore-types';
 import { createSyncOperationId } from '../utils/sync-operation-id';
 import type {
   QueueBackupPersonalRestoreIdentityV2,
@@ -75,6 +76,7 @@ export interface LocalBackupUiRestoreTerminalContext {
   journal: LocalBackupUiRestoreJournal;
   queueBackup: LocalBackupUiRestoreQueueBackupPort;
   verifyOwnership(): Promise<boolean>;
+  persistAttachmentHoldOutcome?(marker: LocalBackupUiRestoreMarker, outcome: LocalBackupUiRestoreFinalOutcome): Promise<void>;
 }
 
 interface LocalBackupUiRestoreWriterTrackerOptions {
@@ -583,6 +585,8 @@ export async function finalizeLocalBackupUiRestoreTerminal(
     context.queueBackup,
     terminal,
   );
+  await context.persistAttachmentHoldOutcome?.(marker, outcome);
+  if (!await context.verifyOwnership()) throw new LocalBackupUiRestoreOwnershipLostError();
   await context.state.markerHeartbeat.stop();
   if (!await context.journal.clear(marker)) {
     throw new LocalBackupUiRestoreOwnershipLostError('restore marker final clear failed');
@@ -607,6 +611,8 @@ export async function abortLocalBackupUiRestoreTerminal(
     context.queueBackup,
     'rolled-back',
   );
+  await context.persistAttachmentHoldOutcome?.(marker, 'rolled-back');
+  if (!await context.verifyOwnership()) throw new LocalBackupUiRestoreOwnershipLostError();
   await context.state.markerHeartbeat.stop();
   if (!await context.journal.clear(marker)) {
     throw new Error('local backup UI restore prepared marker clear failed');

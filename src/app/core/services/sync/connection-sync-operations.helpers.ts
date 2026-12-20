@@ -430,7 +430,7 @@ export async function persistConnectionRpcReplayConflict(
       conflictedAt,
       reason: conflictReason,
     }],
-  }).catch((saveError: unknown) => {
+  }, { pendingTaskDeleteIntent: 'preserve' }).catch((saveError: unknown) => {
     options.logger.error('connection RPC 冲突证据保存异常', {
       error: saveError,
       connectionId: input.connection.id,

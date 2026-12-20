@@ -2,6 +2,7 @@
 'use strict';
 
 const { spawn, spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -33,8 +34,27 @@ const WRAPPER_TIMEOUT_HEADROOM_MAX_MS = 5_000;
 const TOOLING_TRIAGE_WRAPPER_TIMEOUT_RATIO = 0.75;
 const WARM_OVERLAY_ADAPTER_TIMEOUT_MS = 180_000;
 const WARM_OVERLAY_WRAPPER_TIMEOUT_MS = 175_000;
+const PREFLIGHT_PROCESS_START_TIMEOUT_MS = 5_000;
+const ANALYZE_LOG_TIMEOUT_MS = 10_000;
+const ADAPTER_TIMEOUT_EXPLICIT_ENV = 'NANOFLOW_CODEGRAPH_ADAPTER_TIMEOUT_EXPLICIT';
+const ADAPTER_DEADLINE_MONOTONIC_ENV = 'NANOFLOW_CODEGRAPH_ADAPTER_DEADLINE_MONOTONIC_MS';
 const TOOLING_QUALITY_FOCUSED_QUERY = 'codegraph adapter context wrapper log guard sourceOrdering sourceSelection';
 const TOOLING_ISSUE_REGISTRY_FOCUSED_QUERY = 'docs/codegraph-nanoflow-adaptation-issues.md codegraph nanoflow adaptation issues';
+
+function monotonicNowMs() {
+  const timeOrigin = Number(globalThis.performance?.timeOrigin);
+  const monotonicNow = Number(globalThis.performance?.now?.());
+  if (Number.isFinite(timeOrigin) && Number.isFinite(monotonicNow)) {
+    return timeOrigin + monotonicNow;
+  }
+  return Date.now();
+}
+
+function remainingBudgetMs(deadlineAtMonotonicMs, nowMs = monotonicNowMs()) {
+  const deadline = Number(deadlineAtMonotonicMs);
+  if (!Number.isFinite(deadline)) return null;
+  return Math.max(0, Math.floor(deadline - nowMs));
+}
 const TOOLING_TRIAGE_ANCHOR_SEGMENTS = new Set(['codegraph', 'nanoflow', 'mcp']);
 const KNOWN_OVERLAY_MCP_FAILURE_CLASSES = new Set([
   OVERLAY_STALE_SKIP_REFRESH_FAILURE_CLASS,
@@ -138,14 +158,29 @@ function readDaemonIdentity(root, environment = process.env) {
 function readProcessStartIdentity(pid, dependencies = {}) {
   const platform = dependencies.platform || process.platform;
   const spawnProcess = dependencies.spawnSync || spawnSync;
+  const nowMs = typeof dependencies.nowMs === 'function' ? dependencies.nowMs : monotonicNowMs;
   if (platform === 'win32') {
+    const remainingMs = remainingBudgetMs(dependencies.deadlineAtMonotonicMs, nowMs());
+    if (remainingMs !== null && remainingMs <= 0) {
+      return { ok: false, reason: 'process-start-budget-exhausted', timedOut: true };
+    }
+    const timeoutMs = remainingMs === null
+      ? PREFLIGHT_PROCESS_START_TIMEOUT_MS
+      : Math.max(1, Math.min(PREFLIGHT_PROCESS_START_TIMEOUT_MS, remainingMs));
     try {
       const result = spawnProcess(
         'powershell.exe',
         ['-NoProfile', '-NonInteractive', '-Command', `(Get-Process -Id ${Number(pid)} -ErrorAction Stop).StartTime.ToUniversalTime().Ticks`],
-        { encoding: 'utf8', windowsHide: true, timeout: 5_000 },
+        { encoding: 'utf8', windowsHide: true, timeout: timeoutMs },
       );
-      if (result.status !== 0) return { ok: false, reason: 'process-start-unavailable' };
+      if (result.error?.code === 'ETIMEDOUT' || result.status !== 0) {
+        const timedOut = result.error?.code === 'ETIMEDOUT';
+        return {
+          ok: false,
+          reason: timedOut ? 'process-start-timeout' : 'process-start-unavailable',
+          ...(timedOut ? { timedOut: true } : {}),
+        };
+      }
       const ticks = BigInt(String(result.stdout || '').trim());
       if (ticks <= 0n) return { ok: false, reason: 'process-start-invalid' };
       const epochOffsetTicks = 621355968000000000n;
@@ -154,8 +189,13 @@ function readProcessStartIdentity(pid, dependencies = {}) {
         return { ok: false, reason: 'process-start-invalid' };
       }
       return { ok: true, startedAtMs: Number(millisecondsFromEpoch), source: 'Get-Process.StartTime' };
-    } catch {
-      return { ok: false, reason: 'process-start-unavailable' };
+    } catch (error) {
+      const timedOut = error?.code === 'ETIMEDOUT';
+      return {
+        ok: false,
+        reason: timedOut ? 'process-start-timeout' : 'process-start-unavailable',
+        ...(timedOut ? { timedOut: true } : {}),
+      };
     }
   }
   if (platform === 'linux') {
@@ -209,7 +249,7 @@ function readActiveCodegraphWriterLock(root, dependencies = {}) {
   if (daemon.pid !== pid || !daemonStartMatches) {
     return { active: false, path: lockPath, pid, mode, reason: 'daemon-identity-mismatch', daemon, daemonStartDeltaMs };
   }
-  const processIdentity = readProcessStart(pid);
+  const processIdentity = readProcessStart(pid, dependencies);
   const processStartMatches = processIdentity.ok
     && Math.abs(processIdentity.startedAtMs - daemon.startedAt) <= 10_000;
   if (!processStartMatches) {
@@ -405,6 +445,7 @@ function parseArgs(argv) {
     printOverlay: false,
     requireOverlayMatch: false,
     timeoutMs: DEFAULT_TIMEOUT_MS,
+    timeoutMsExplicit: false,
   };
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -431,7 +472,10 @@ function parseArgs(argv) {
     else if (arg === '--include-overlay-json') parsed.includeOverlayJson = true;
     else if (arg === '--print-overlay') parsed.printOverlay = true;
     else if (arg === '--require-overlay-match') parsed.requireOverlayMatch = true;
-    else if (arg === '--timeout-ms') parsed.timeoutMs = parsePositiveInteger(next(), arg);
+    else if (arg === '--timeout-ms') {
+      parsed.timeoutMs = parsePositiveInteger(next(), arg);
+      parsed.timeoutMsExplicit = true;
+    }
     else if (arg === '--help' || arg === '-h') {
       printHelp();
       process.exit(0);
@@ -484,15 +528,19 @@ function printHelp() {
 
 function deriveWrapperRequestTimeoutMs(timeoutMs, options = {}) {
   const warmWorkerEnabled = options.workerEnabled === true;
-  const callerTimeoutMs = warmWorkerEnabled
+  const explicit = options.timeoutMsExplicit === true;
+  const callerTimeoutMs = warmWorkerEnabled && !explicit
     ? Math.max(timeoutMs, WARM_OVERLAY_ADAPTER_TIMEOUT_MS)
     : timeoutMs;
-  const headroomMs = Math.min(
+  const baseHeadroomMs = Math.min(
     WRAPPER_TIMEOUT_HEADROOM_MAX_MS,
     Math.max(WRAPPER_TIMEOUT_HEADROOM_MIN_MS, Math.floor(callerTimeoutMs * 0.1)),
   );
+  const headroomMs = explicit
+    ? Math.min(baseHeadroomMs, Math.max(1, Math.floor(callerTimeoutMs * 0.25)))
+    : baseHeadroomMs;
   const derived = Math.max(1, callerTimeoutMs - headroomMs);
-  if (warmWorkerEnabled) {
+  if (warmWorkerEnabled && !explicit) {
     return Math.max(derived, WARM_OVERLAY_WRAPPER_TIMEOUT_MS);
   }
   return shouldUseFastToolingTriageTimeout(options)
@@ -913,6 +961,10 @@ function createMcpClient(child, timeoutMs, options = {}) {
   let stderr = '';
   let terminalState = null;
   let observedExit = null;
+  const nowMs = typeof options.nowMs === 'function' ? options.nowMs : monotonicNowMs;
+  const deadlineAtMonotonicMs = Number.isFinite(options.deadlineAtMonotonicMs)
+    ? Number(options.deadlineAtMonotonicMs)
+    : null;
 
   child.stdout.on('data', chunk => {
     buffer += chunk.toString('utf8');
@@ -1001,6 +1053,16 @@ function createMcpClient(child, timeoutMs, options = {}) {
         reject(buildWrapperTerminalError(label, terminalState));
         return;
       }
+      const remainingMs = remainingBudgetMs(deadlineAtMonotonicMs, nowMs());
+      if (remainingMs !== null && remainingMs <= 0) {
+        reject(new Error(
+          `Timed out waiting for ${label}. Total budget deadline reached. logPath=${options.logPath ?? 'n/a'} stderrTail=${stderr}`,
+        ));
+        return;
+      }
+      const requestTimeoutMs = remainingMs === null
+        ? timeoutMs
+        : Math.max(1, Math.min(timeoutMs, remainingMs));
       let waiter;
       const cleanup = () => {
         clearTimeout(timer);
@@ -1011,8 +1073,11 @@ function createMcpClient(child, timeoutMs, options = {}) {
       };
       const timer = setTimeout(() => {
         cleanup();
-        reject(new Error(`Timed out waiting for ${label}. logPath=${options.logPath ?? 'n/a'} stderrTail=${stderr}`));
-      }, timeoutMs);
+        const budgetSuffix = remainingMs === null ? '' : ' Total budget deadline reached.';
+        reject(new Error(
+          `Timed out waiting for ${label}.${budgetSuffix} logPath=${options.logPath ?? 'n/a'} stderrTail=${stderr}`,
+        ));
+      }, requestTimeoutMs);
 
       waiter = {
         label,
@@ -1761,6 +1826,135 @@ async function requestContextPackWithRetries(client, nextId, options) {
   throw new Error('nanoflow_context_pack returned no response');
 }
 
+function logEventActiveWorkCount(event) {
+  const queueLength = Number(event.childInputQueueLength ?? event.runtime?.childInputQueueLength ?? 0);
+  const reasons = event.childInputQueueReasons ?? event.runtime?.childInputQueueReasons;
+  const queueWork = queueLength <= 0
+    ? 0
+    : (!Array.isArray(reasons) || reasons.length < queueLength
+      ? queueLength
+      : reasons.slice(0, queueLength).filter(reason => !String(reason ?? '').startsWith('replay-')).length);
+  return Number(event.activeRequestCount ?? event.runtime?.activeRequestCount ?? 0)
+    + Number(event.pendingContextPackCount ?? event.runtime?.pendingContextPackCount ?? 0)
+    + Number(event.pendingToolsListCount ?? event.runtime?.pendingToolsListCount ?? 0)
+    + queueWork;
+}
+
+function isExpectedHostStdioExitEvent(event) {
+  return (event.failureClass === 'host-stdin-closed'
+      && event.expectedExit === true
+      && event.transportClosedBy === 'client-stdin')
+    || (event.failureClass === 'host-stdout-closed'
+      && event.expectedExit === true
+      && event.transportClosedBy === 'client-stdout')
+    || (event.failureClass === 'host-stderr-closed'
+      && event.expectedExit === true
+      && event.transportClosedBy === 'client-stderr');
+}
+
+function isCriticalTransportFailureEvent(event) {
+  if (event.event === 'child.exit') {
+    return event.currentChild !== false && logEventActiveWorkCount(event) > 0;
+  }
+  if (event.event === 'wrapper.exit' || String(event.event ?? '').startsWith('wrapper.shutdown.')) {
+    if (isExpectedHostStdioExitEvent(event)) return false;
+    if (event.failureClass === 'client-invalid-header') return true;
+    return logEventActiveWorkCount(event) > 0 || Number(event.activeRequestsAtShutdown ?? 0) > 0;
+  }
+  if (event.event === 'wrapper.fatal') return true;
+  return event.event === 'wrapper.runtime.diagnostic' && event.fatal === true;
+}
+
+function createEmptyActiveWrappersSummary() {
+  return {
+    total: 0,
+    matchingDisk: 0,
+    staleAgainstDisk: 0,
+    unknownDiskHash: 0,
+    distinctScriptSha256: 0,
+    distinctCodegraphTargets: 0,
+    codegraphTargets: {},
+    contextPackTimeoutMs: {},
+    staleWrapperAutoRecycle: {},
+    runtimeTopologyModes: {},
+    watcherOwnership: {},
+    directWatcherContentionRisk: 0,
+    sharedDaemonProxyCount: 0,
+    inProcessFallbackCount: 0,
+    inProcessFallbackWatcherCount: 0,
+    inProcessFallbackRuns: [],
+    inProcessFallbackWatcherRuns: [],
+    activeWindowMs: 30 * 60 * 1000,
+    detailLimit: 8,
+    latest: [],
+  };
+}
+
+function summarizeSkippedLogTransportHealth(logPath) {
+  let events;
+  try {
+    events = readWrapperLogEvents(logPath);
+  } catch {
+    return {
+      transportHealthy: null,
+      criticalTransportFailures: null,
+      overlayTimeouts: { count: 0, byDate: {} },
+      activeWrappers: createEmptyActiveWrappersSummary(),
+    };
+  }
+  const overlayTimeoutsByDate = {};
+  let overlayTimeoutsCount = 0;
+  let lastContextEvidenceIndex = -1;
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index];
+    if (event.event === 'nanoflow.context.response' || event.event === 'nanoflow.context.timeout') {
+      lastContextEvidenceIndex = index;
+    }
+    if (event.event === 'overlay.query.timeout') {
+      overlayTimeoutsCount += 1;
+      const dateKey = typeof event.ts === 'string' ? event.ts.slice(0, 10) : '(unknown)';
+      overlayTimeoutsByDate[dateKey] = (overlayTimeoutsByDate[dateKey] ?? 0) + 1;
+    }
+  }
+  let criticalTransportFailures = 0;
+  for (let index = 0; index < events.length; index += 1) {
+    // A wrapper-reported context result/timeout proves the MCP transport was healthy at
+    // that point. Later shutdown artifacts caused by the adapter's own total-deadline
+    // cleanup must not retroactively turn that degraded delivery into a transport failure.
+    if (lastContextEvidenceIndex >= 0 && index > lastContextEvidenceIndex) continue;
+    if (isCriticalTransportFailureEvent(events[index])) criticalTransportFailures += 1;
+  }
+  const hasWrapperStart = events.some(event => event.event === 'wrapper.start');
+  const hasTransportActivity = events.some(event =>
+    event.event === 'nanoflow.context.response'
+    || event.event === 'nanoflow.context.timeout'
+    || event.event === 'wrapper.exit'
+    || event.event === 'wrapper.fatal'
+    || event.event === 'wrapper.runtime.diagnostic');
+  const evidenceKnown = hasWrapperStart && (hasTransportActivity || criticalTransportFailures > 0);
+  return {
+    transportHealthy: evidenceKnown ? criticalTransportFailures === 0 : null,
+    criticalTransportFailures: evidenceKnown ? criticalTransportFailures : null,
+    overlayTimeouts: { count: overlayTimeoutsCount, byDate: overlayTimeoutsByDate },
+    activeWrappers: createEmptyActiveWrappersSummary(),
+  };
+}
+
+function createSkippedLogAnalysis(logPath, reason) {
+  const health = summarizeSkippedLogTransportHealth(logPath);
+  return {
+    ...health,
+    currentWrapper: null,
+    currentContextWrapper: null,
+    currentContextSourceOrdering: null,
+    currentDiskContextWrapper: null,
+    currentDiskContextSourceOrdering: null,
+    logGuardSkipped: true,
+    logGuardSkippedReason: reason,
+    logPath,
+  };
+}
+
 function analyzeLog(root, logPath, options = {}) {
   const analyzerPath = path.join(root, 'scripts', 'analyze-codegraph-mcp-log.cjs');
   const analyzerArgs = [
@@ -1774,6 +1968,17 @@ function analyzeLog(root, logPath, options = {}) {
   if (!options.allowCriticalTransportFailure) {
     analyzerArgs.push('--fail-on-critical');
   }
+  const nowMs = typeof options.nowMs === 'function' ? options.nowMs : monotonicNowMs;
+  const remainingMs = remainingBudgetMs(options.deadlineAtMonotonicMs, nowMs());
+  if (remainingMs !== null && remainingMs <= 0) {
+    return createSkippedLogAnalysis(logPath, 'total-budget-exhausted');
+  }
+  const configuredTimeoutMs = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+    ? Math.floor(options.timeoutMs)
+    : ANALYZE_LOG_TIMEOUT_MS;
+  const timeoutMs = remainingMs === null
+    ? configuredTimeoutMs
+    : Math.max(1, Math.min(configuredTimeoutMs, remainingMs));
   const result = spawnSync(
     process.execPath,
     analyzerArgs,
@@ -1781,9 +1986,14 @@ function analyzeLog(root, logPath, options = {}) {
       cwd: root,
       encoding: 'utf8',
       maxBuffer: 16 * 1024 * 1024,
+      timeout: timeoutMs,
     },
   );
 
+  if (remainingMs !== null
+    && (result.error?.code === 'ETIMEDOUT' || (result.status !== 0 && remainingBudgetMs(options.deadlineAtMonotonicMs, nowMs()) <= 0))) {
+    return createSkippedLogAnalysis(logPath, 'log-guard-budget-timeout');
+  }
   if (result.status !== 0) {
     throw new Error([
       `MCP log guard failed with status ${result.status}`,
@@ -1897,46 +2107,345 @@ async function shutdownProcessTree(child, closeTracker, options = {}) {
   return closeTracker.wait(forcedTimeoutMs);
 }
 
-function inspectExactRootWorktree(options = {}) {
-    const root = path.resolve(options.root || process.cwd());
-    const gitPath = path.join(root, '.git');
-    if (!fs.existsSync(gitPath) || !fs.statSync(gitPath).isFile()) return { status: 'not-applicable', root };
-    const markerPath = path.join(root, '.codegraph', 'worktree-runtime.json');
-    const currentPath = path.join(root, '.codegraph', 'nanoflow-generations', 'CURRENT.json');
+const {
+  CONTRACT: WORKTREE_GENERATION_CONTRACT,
+  canonicalControlBytes: canonicalWorktreeControlBytes,
+} = require('./lib/codegraph-overlay-generation-format.cjs');
+const WORKTREE_METADATA_MAX_BYTES = WORKTREE_GENERATION_CONTRACT.limits.controlFileBytes;
+const WORKTREE_SHA256_PATTERN = new RegExp(WORKTREE_GENERATION_CONTRACT.patterns.sha256);
+const WORKTREE_GENERATION_ID_PATTERN = new RegExp(WORKTREE_GENERATION_CONTRACT.patterns.generationId);
+const WORKTREE_SEQUENCE_PATTERN = new RegExp(WORKTREE_GENERATION_CONTRACT.patterns.sequence);
+
+function sha256Hex(bytes) {
+  return crypto.createHash('sha256').update(bytes).digest('hex');
+}
+
+function isWorktreeRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function exactWorktreeKeys(value, expectedKeys) {
+  return isWorktreeRecord(value)
+    && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...expectedKeys].sort());
+}
+
+function isCanonicalWorktreeTimestamp(value) {
+  if (typeof value !== 'string') return false;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString() === value;
+}
+
+function isWorktreeDigest(value) {
+  return typeof value === 'string' && WORKTREE_SHA256_PATTERN.test(value);
+}
+
+function readWorktreeControlJson(filePath, expectedKeys = null) {
+  const stat = fs.lstatSync(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size < 1 || stat.size > WORKTREE_METADATA_MAX_BYTES) {
+    throw new Error('invalid-control-file');
+  }
+  const bytes = fs.readFileSync(filePath);
+  const value = JSON.parse(bytes.toString('utf8'));
+  if (expectedKeys && !exactWorktreeKeys(value, expectedKeys)) throw new Error('invalid-control-keys');
+  if (expectedKeys && !canonicalWorktreeControlBytes(value).equals(bytes)) throw new Error('non-canonical-control');
+  return { bytes, value };
+}
+
+function resolveWorktreeRelativePath(baseDirectory, relativePath) {
+  if (typeof relativePath !== 'string'
+    || relativePath.length < 1
+    || relativePath.length > WORKTREE_GENERATION_CONTRACT.limits.pathCharacters
+    || path.isAbsolute(relativePath)
+    || relativePath.includes('\\')) return null;
+  const parts = relativePath.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) return null;
+  const resolvedBase = path.resolve(baseDirectory);
+  const resolved = path.resolve(resolvedBase, ...parts);
+  return resolved.startsWith(`${resolvedBase}${path.sep}`) ? resolved : null;
+}
+
+function assertWorktreeFileSize(filePath, expectedBytes, maxBytes) {
+  if (!Number.isSafeInteger(expectedBytes) || expectedBytes < 1 || expectedBytes > maxBytes) {
+    throw new Error('invalid-file-size');
+  }
+  const stat = fs.lstatSync(filePath);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== expectedBytes) {
+    throw new Error('worktree-file-mismatch');
+  }
+}
+
+function isWorktreeFileDescriptor(descriptor, expectedPath) {
+  return exactWorktreeKeys(descriptor, WORKTREE_GENERATION_CONTRACT.fileDescriptorKeys)
+    && descriptor.path === expectedPath
+    && Number.isSafeInteger(descriptor.bytes)
+    && descriptor.bytes >= 1
+    && isWorktreeDigest(descriptor.sha256);
+}
+
+function inspectWorktreeReceiptMetadata(root) {
+  const markerPath = path.join(root, '.codegraph', 'worktree-runtime.json');
+  const generationRoot = path.join(root, '.codegraph', 'nanoflow-generations');
+  const currentPath = path.join(generationRoot, WORKTREE_GENERATION_CONTRACT.paths.current);
+  const marker = readWorktreeControlJson(markerPath).value;
+  const currentFile = readWorktreeControlJson(currentPath, WORKTREE_GENERATION_CONTRACT.currentKeys);
+  const current = currentFile.value;
+
+  let profile;
+  try {
+    profile = require('./lib/codegraph-overlay-current-schema.cjs')
+      .selectOverlaySchemaProfile(current.overlaySchemaDigest);
+  } catch {
+    return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+  }
+  const contract = WORKTREE_GENERATION_CONTRACT;
+  const currentMatches = marker.schemaVersion === contract.schemaVersion
+    && typeof marker.root === 'string'
+    && path.resolve(marker.root).toLowerCase() === root.toLowerCase()
+    && isWorktreeDigest(marker.currentSha256)
+    && marker.currentSha256 === sha256Hex(currentFile.bytes)
+    && marker.generationId === current.generationId
+    && current.schemaVersion === contract.schemaVersion
+    && current.protocol === contract.protocol
+    && current.contractDigest === profile.contractDigest
+    && current.overlaySchemaDigest === profile.contract.overlaySchemaDigest
+    && current.sourcePolicyDigest === contract.sourcePolicyDigest
+    && typeof current.generationId === 'string'
+    && WORKTREE_GENERATION_ID_PATTERN.test(current.generationId)
+    && typeof current.sequence === 'string'
+    && WORKTREE_SEQUENCE_PATTERN.test(current.sequence)
+    && isCanonicalWorktreeTimestamp(current.publishedAt)
+    && ['compatibilityDigest', 'manifestDigest', 'receiptDigest'].every(key => isWorktreeDigest(current[key]));
+  if (!currentMatches) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+
+  const generationDirectory = resolveWorktreeRelativePath(generationRoot, current.generationId);
+  if (!generationDirectory) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+  const generationStat = fs.lstatSync(generationDirectory);
+  if (!generationStat.isDirectory() || generationStat.isSymbolicLink()) {
+    return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+  }
+
+  const manifestFile = readWorktreeControlJson(
+    path.join(generationDirectory, contract.paths.manifest),
+    contract.manifestKeys,
+  );
+  const manifest = manifestFile.value;
+  const manifestMatches = manifest.schemaVersion === contract.schemaVersion
+    && manifest.protocol === contract.protocol
+    && manifest.contractDigest === profile.contractDigest
+    && manifest.overlaySchemaDigest === profile.contract.overlaySchemaDigest
+    && manifest.sourcePolicyDigest === contract.sourcePolicyDigest
+    && manifest.generationId === current.generationId
+    && manifest.sequence === current.sequence
+    && isWorktreeDigest(manifest.sourceManifestDigest)
+    && manifestFile.bytes.length > 0
+    && sha256Hex(manifestFile.bytes) === current.manifestDigest
+    && Number.isSafeInteger(manifest.totalBytes)
+    && manifest.totalBytes >= 1
+    && manifest.totalBytes <= profile.contract.limits.generationBytes
+    && isWorktreeFileDescriptor(manifest.compatibility, contract.paths.compatibility)
+    && manifest.compatibility.sha256 === current.compatibilityDigest
+    && isWorktreeFileDescriptor(manifest.skeleton, contract.paths.skeleton)
+    && manifest.skeleton.bytes <= WORKTREE_METADATA_MAX_BYTES
+    && Array.isArray(manifest.arrays)
+    && manifest.arrays.length <= contract.limits.arrayCount;
+  if (!manifestMatches) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+
+  const receipt = readWorktreeControlJson(
+    path.join(generationDirectory, contract.paths.receipt),
+    contract.receiptKeys,
+  ).value;
+  const receiptProjection = Object.fromEntries(
+    Object.entries(receipt).filter(([key]) => key !== 'receiptDigest'),
+  );
+  const receiptDigestMatches = (() => {
     try {
-      const marker = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
-      const currentBytes = fs.readFileSync(currentPath);
-      const current = require('./lib/codegraph-overlay-current-receipt.cjs').readOverlayCurrentReceipt(root);
-      const databasePath = path.join(root, '.codegraph', 'codegraph.db');
-      const receiptMatches = marker.schemaVersion === 1
-        && path.resolve(marker.root).toLowerCase() === root.toLowerCase()
-        && marker.currentSha256 === require('node:crypto').createHash('sha256').update(currentBytes).digest('hex')
-        && fs.existsSync(databasePath);
-      return current.ok && receiptMatches
-        ? { status: 'READY', root, generationId: current.current.generationId, error: null }
-        : { status: 'pending', root, error: current.errorCode || 'worktree-setup-receipt-mismatch' };
+      return sha256Hex(canonicalWorktreeControlBytes(receiptProjection)) === receipt.receiptDigest;
     } catch {
-      return { status: 'pending', root, error: fs.existsSync(currentPath) ? 'worktree-setup-receipt-invalid' : 'worktree-setup-required' };
+      return false;
     }
+  })();
+  const receiptMatches = receipt.schemaVersion === contract.schemaVersion
+    && receipt.protocol === contract.protocol
+    && receipt.contractDigest === profile.contractDigest
+    && receipt.overlaySchemaDigest === profile.contract.overlaySchemaDigest
+    && receipt.sourcePolicyDigest === contract.sourcePolicyDigest
+    && receipt.generationId === current.generationId
+    && receipt.sequence === current.sequence
+    && receipt.publishedAt === current.publishedAt
+    && receipt.manifestDigest === current.manifestDigest
+    && receipt.receiptDigest === current.receiptDigest
+    && receipt.compatibilityDigest === current.compatibilityDigest
+    && receipt.sourceManifestDigest === manifest.sourceManifestDigest
+    && receiptDigestMatches
+    && exactWorktreeKeys(receipt.barrier, contract.barrierKeys)
+    && typeof receipt.barrier.owner === 'string'
+    && receipt.barrier.owner.length > 0
+    && Number.isSafeInteger(receipt.barrier.fence)
+    && receipt.barrier.fence >= 1
+    && Number.isSafeInteger(receipt.barrier.heldEpoch)
+    && receipt.barrier.heldEpoch >= 0
+    && ['configDigest', 'setupDigest', 'sourceManifestDigest', 'toolchainDigest']
+      .every(key => isWorktreeDigest(receipt[key]));
+  if (!receiptMatches) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+
+  const compatibilityPath = resolveWorktreeRelativePath(generationDirectory, manifest.compatibility.path);
+  const skeletonPath = resolveWorktreeRelativePath(generationDirectory, manifest.skeleton.path);
+  if (!compatibilityPath || !skeletonPath) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+  assertWorktreeFileSize(compatibilityPath, manifest.compatibility.bytes, profile.contract.limits.generationBytes);
+  assertWorktreeFileSize(skeletonPath, manifest.skeleton.bytes, WORKTREE_METADATA_MAX_BYTES);
+  if (sha256Hex(fs.readFileSync(skeletonPath)) !== manifest.skeleton.sha256) {
+    return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+  }
+
+  let payloadBytes = manifest.skeleton.bytes;
+  let shardCount = 0;
+  const arrayPaths = new Set();
+  for (const array of manifest.arrays) {
+    if (!exactWorktreeKeys(array, contract.arrayDescriptorKeys)
+      || !Number.isSafeInteger(array.count)
+      || array.count < 0
+      || !Array.isArray(array.jsonPath)
+      || array.jsonPath.length < 1
+      || array.jsonPath.some(key => typeof key !== 'string' || key.length < 1)
+      || !Array.isArray(array.shards)) {
+      return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+    }
+    const pathKey = JSON.stringify(array.jsonPath);
+    if (arrayPaths.has(pathKey)) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+    arrayPaths.add(pathKey);
+    let shardRecords = 0;
+    for (const shard of array.shards) {
+      shardCount += 1;
+      if (shardCount > contract.limits.shardCount
+        || !exactWorktreeKeys(shard, contract.shardDescriptorKeys)
+        || !Number.isSafeInteger(shard.count)
+        || shard.count < 1
+        || !Number.isSafeInteger(shard.bytes)
+        || shard.bytes < 1
+        || shard.bytes > contract.limits.shardBytes
+        || !isWorktreeDigest(shard.sha256)) {
+        return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+      }
+      const shardPath = resolveWorktreeRelativePath(generationDirectory, shard.path);
+      if (!shardPath) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+      assertWorktreeFileSize(shardPath, shard.bytes, contract.limits.shardBytes);
+      shardRecords += shard.count;
+      payloadBytes += shard.bytes;
+    }
+    if (shardRecords !== array.count) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+  }
+  if (manifest.compatibility.bytes + payloadBytes !== manifest.totalBytes) {
+    return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+  }
+
+  const databasePath = path.join(root, '.codegraph', 'codegraph.db');
+  if (!fs.existsSync(databasePath)) return { ok: false, error: 'worktree-setup-receipt-mismatch' };
+  return {
+    ok: true,
+    generationId: current.generationId,
+    verification: 'metadata-only',
+    payloadValidated: false,
+  };
+}
+
+function inspectExactRootWorktree(options = {}) {
+  const root = path.resolve(options.root || process.cwd());
+  const gitPath = path.join(root, '.git');
+  if (!fs.existsSync(gitPath) || !fs.statSync(gitPath).isFile()) return { status: 'not-applicable', root };
+  const currentPath = path.join(
+    root,
+    '.codegraph',
+    'nanoflow-generations',
+    WORKTREE_GENERATION_CONTRACT.paths.current,
+  );
+  try {
+    // Metadata-only readiness probe: full payload/schema validation stays with
+    // doctor/gate. Validating the ~644 MB generation here blocks the request in
+    // synchronous preflight before the explicit caller deadline can take effect.
+    const metadata = inspectWorktreeReceiptMetadata(root);
+    if (metadata.ok) {
+      return {
+        status: 'READY',
+        root,
+        generationId: metadata.generationId,
+        error: null,
+        verification: metadata.verification,
+        payloadValidated: metadata.payloadValidated,
+      };
+    }
+    return {
+      status: 'pending',
+      root,
+      error: metadata.error || 'worktree-setup-receipt-mismatch',
+      verification: 'metadata-only',
+      payloadValidated: false,
+    };
+  } catch {
+    return {
+      status: 'pending',
+      root,
+      error: fs.existsSync(currentPath) ? 'worktree-setup-receipt-invalid' : 'worktree-setup-required',
+      verification: 'metadata-only',
+      payloadValidated: false,
+    };
+  }
 }
 
 async function main() {
+  const entryMonotonicMs = monotonicNowMs();
   const options = parseArgs(process.argv.slice(2));
+  const preflightBudgetMs = options.timeoutMsExplicit
+    ? options.timeoutMs
+    : Math.max(options.timeoutMs, WARM_OVERLAY_ADAPTER_TIMEOUT_MS);
+  const preflightDeadlineAtMonotonicMs = entryMonotonicMs + preflightBudgetMs;
   const invocation = resolveWrapperInvocation(options);
   // Never block a context request on dependency installation or graph building.
   // Provision a new root explicitly with codex:worktree:setup.
   const worktreeSetup = invocation.codegraphTarget === DEFAULT_CODEGRAPH_TARGET
     ? inspectExactRootWorktree({ root: options.root })
     : { status: 'not-applicable', error: null };
-  const adapterRuntime = resolveAdapterFallbackRuntime(options.root);
+  const adapterRuntime = resolveAdapterFallbackRuntime(options.root, {
+    deadlineAtMonotonicMs: preflightDeadlineAtMonotonicMs,
+  });
   const workerEnv = invocation.configEnv?.NANOFLOW_CODEGRAPH_OVERLAY_WORKER_ENABLED;
   const workerEnabled = workerEnv === '0'
     ? false
     : workerEnv === '1' || adapterRuntime.mode === 'shared-daemon-proxy';
-  const clientTimeoutMs = workerEnabled
-    ? Math.max(options.timeoutMs, WARM_OVERLAY_ADAPTER_TIMEOUT_MS)
-    : options.timeoutMs;
-  const wrapperRequestTimeoutMs = deriveWrapperRequestTimeoutMs(clientTimeoutMs, { ...options, workerEnabled });
+  const totalBudgetMs = options.timeoutMsExplicit
+    ? options.timeoutMs
+    : workerEnabled
+      ? Math.max(options.timeoutMs, WARM_OVERLAY_ADAPTER_TIMEOUT_MS)
+      : options.timeoutMs;
+  const totalDeadlineAtMonotonicMs = entryMonotonicMs + totalBudgetMs;
+  const remainingAfterPreflightMs = remainingBudgetMs(totalDeadlineAtMonotonicMs);
+  if (remainingAfterPreflightMs === null || remainingAfterPreflightMs <= 0) {
+    throw new Error(
+      `CodeGraph adapter total timeout budget ${totalBudgetMs}ms exhausted during preflight before wrapper start.`,
+    );
+  }
+  const wrapperRequestTimeoutMs = deriveWrapperRequestTimeoutMs(totalBudgetMs, {
+    ...options,
+    workerEnabled,
+  });
+  const wrapperResponseReserveMs = options.timeoutMsExplicit
+    ? Math.min(750, Math.max(250, Math.floor(totalBudgetMs * 0.2)))
+    : 0;
+  const wrapperDeadlineAtMonotonicMs = options.timeoutMsExplicit
+    ? totalDeadlineAtMonotonicMs - wrapperResponseReserveMs
+    : Math.min(totalDeadlineAtMonotonicMs, entryMonotonicMs + wrapperRequestTimeoutMs);
+  if (remainingBudgetMs(wrapperDeadlineAtMonotonicMs) <= 0) {
+    throw new Error(
+      `CodeGraph adapter total timeout budget ${totalBudgetMs}ms left no wrapper budget after preflight.`,
+    );
+  }
+  const shutdownOptionsForBudget = () => {
+    if (!options.timeoutMsExplicit) return {};
+    const remainingMs = remainingBudgetMs(totalDeadlineAtMonotonicMs) ?? 0;
+    return {
+      gracefulTimeoutMs: Math.min(1_500, Math.max(0, Math.floor(remainingMs * 0.6))),
+      forcedTimeoutMs: Math.min(500, Math.max(25, Math.floor(remainingMs * 0.2))),
+    };
+  };
   const explicitLogPath = process.env.NANOFLOW_CODEGRAPH_MCP_LOG
     ? path.resolve(process.env.NANOFLOW_CODEGRAPH_MCP_LOG)
     : null;
@@ -1968,12 +2477,19 @@ async function main() {
         NANOFLOW_CODEGRAPH_CONFIG_ALIGNMENT_MODE: 'adapter-fallback',
         NANOFLOW_CODEGRAPH_CONTEXT_PACK_TIMEOUT_MS: String(wrapperRequestTimeoutMs),
         NANOFLOW_CODEGRAPH_OVERLAY_QUERY_TIMEOUT_MS: String(wrapperRequestTimeoutMs),
+        ...(options.timeoutMsExplicit ? {
+          [ADAPTER_TIMEOUT_EXPLICIT_ENV]: '1',
+          [ADAPTER_DEADLINE_MONOTONIC_ENV]: String(wrapperDeadlineAtMonotonicMs),
+        } : {}),
       },
       windowsHide: true,
     },
   );
   const childCloseTracker = createChildCloseTracker(child);
-  const client = createMcpClient(child, clientTimeoutMs, { logPath });
+  const client = createMcpClient(child, totalBudgetMs, {
+    logPath,
+    deadlineAtMonotonicMs: totalDeadlineAtMonotonicMs,
+  });
   let nextRequestId = 1;
   const nextId = () => nextRequestId++;
 
@@ -2005,9 +2521,10 @@ async function main() {
     });
     const exactRootEvidence = verifyExactRootOverlayEvidence(logPath, options.root, wrapperEvidence);
 
-    await shutdownProcessTree(child, childCloseTracker);
+    await shutdownProcessTree(child, childCloseTracker, shutdownOptionsForBudget());
     const logAnalysis = analyzeLog(options.root, logPath, {
       allowCriticalTransportFailure: shouldPreserveContextAcrossCriticalLogFailure(overlayResult),
+      deadlineAtMonotonicMs: totalDeadlineAtMonotonicMs,
     });
     if (options.requireOverlayMatch && (!overlayResult.ok || overlayResult.resultCount < 1)) {
       const failureClass = overlayResult.failureClass ?? 'overlay-empty-result';
@@ -2076,6 +2593,8 @@ async function main() {
       configContractOverride: invocation.configContractOverride,
       configContractMismatches: invocation.configContractMismatches,
       timeoutMs: options.timeoutMs,
+      timeoutMsExplicit: options.timeoutMsExplicit,
+      totalBudgetMs,
       wrapperRequestTimeoutMs,
       toolingTriageFastTimeout: shouldUseFastToolingTriageTimeout(options),
       maxFiles: options.maxFiles,
@@ -2122,7 +2641,7 @@ async function main() {
       process.stdout.write(`${JSON.stringify(overlayOutput, null, 2)}\n`);
     }
   } finally {
-    await shutdownProcessTree(child, childCloseTracker);
+    await shutdownProcessTree(child, childCloseTracker, shutdownOptionsForBudget());
   }
 }
 
@@ -2136,6 +2655,8 @@ if (require.main === module) {
 module.exports = {
   createChildCloseTracker,
   requestOverlayProvenance,
+  deriveWrapperRequestTimeoutMs,
+  monotonicNowMs,
   resolveExactRootWrapperScript,
   resolveCodegraphArgs,
   verifyExactRootWrapperEvidence,

@@ -70,6 +70,8 @@ export interface DockTaskFlowContext {
   clearFirstMainSelectionWindow: () => void;
   startFirstMainSelectionWindow: (taskId: string) => void;
   persistDockSnapshotNow: (entries: DockEntry[]) => Promise<boolean>;
+  insertToConsoleFromRadar?: (taskId: string) => string | null;
+  cancelRadarMutation?: () => void;
 }
 
 interface DockTaskFlowFocusModeSnapshot {
@@ -273,6 +275,16 @@ export class DockTaskFlowService {
    */
   private exitFocusMode(): void {
     this.taskSync.syncCompletedInlineEntries(this.ctx.entries());
+    const entries = this.ctx.entries();
+    if (entries.some(entry => entry.status === 'focusing')) {
+      this.ctx.entries.set(entries.map(entry =>
+        entry.status === 'focusing'
+          ? { ...entry, status: 'pending_start' as const }
+          : entry,
+      ));
+    }
+    this.ctx.focusScrimOn.set(false);
+    this.ctx.focusSessionContext.set(null);
     this.ctx.clearFirstMainSelectionWindow();
     this.ctx.suspendRecommendationLocked.set(false);
     this.ctx.suspendChainRootTaskId.set(null);
@@ -344,6 +356,7 @@ export class DockTaskFlowService {
     const entry = this.ctx.entries().find(item => item.taskId === taskId);
     if (!entry || entry.status === 'completed') return;
     const wasMaster = entry.isMain;
+    const wasFocused = entry.status === 'focusing';
     const expectedUserId = this.authService.currentUserId();
     const expectedAuthFence = this.authService.captureAuthIdentityFence();
 
@@ -360,6 +373,14 @@ export class DockTaskFlowService {
       return;
     }
 
+    // Resolve the successor only after async completion work and identity
+    // checks, so a late resumption cannot promote a card the user has since
+    // replaced.
+    const preVisible = this.ctx.consoleVisibleEntries();
+    const successor = wasFocused && this.ctx.focusingEntry()?.taskId === taskId
+      ? this.nextConsoleTaskAfter(taskId, preVisible)
+      : null;
+
     this.trackBurnoutIfHighLoad(entry);
     this.ctx.entries.update(prev =>
       patchEntryByTaskId(prev, taskId, {
@@ -370,7 +391,13 @@ export class DockTaskFlowService {
       }),
     );
 
-    this.completionFlow.resolveAfterCompletion(taskId);
+    if (successor) {
+      this.ctx.pendingDecision.set(null);
+      this.ctx.highlightedIds.set(new Set());
+      this.promotionService.promoteCandidate(successor.taskId, false);
+    } else {
+      this.completionFlow.resolveAfterCompletion(taskId);
+    }
     if (wasMaster && !this.ctx.pendingDecision()) {
       this.promotionService.promoteFocusedTaskToMaster();
     }
@@ -426,6 +453,8 @@ export class DockTaskFlowService {
   suspendTask(taskId: string, waitMinutes: number): Promise<boolean> {
     const normalizedWait = Math.max(1, Math.floor(waitMinutes));
     const firstSuspendInChain = !this.ctx.suspendRecommendationLocked();
+    const preVisible = this.ctx.consoleVisibleEntries();
+    const successor = this.nextConsoleTaskAfter(taskId, preVisible);
 
     this.ctx.entries.update(prev =>
       prev.map(entry => {
@@ -453,6 +482,22 @@ export class DockTaskFlowService {
       return this.persistCurrentSnapshot();
     }
 
+    if (successor) {
+      if (firstSuspendInChain) {
+        this.ctx.suspendChainRootTaskId.set(taskId);
+        this.ctx.suspendRecommendationLocked.set(true);
+      }
+      this.ctx.pendingDecision.set(null);
+      this.ctx.highlightedIds.set(new Set());
+      this.promotionService.promoteCandidate(successor.taskId, false);
+      this.ctx.lastRuleDecision.set(createRuleDecision({
+        type: 'idle_promote',
+        reason: '当前任务进入等待，主控台下一张接续',
+        recommendedTaskIds: [successor.taskId],
+      }));
+      return this.persistCurrentSnapshot();
+    }
+
     if (firstSuspendInChain) {
       this.ctx.suspendChainRootTaskId.set(taskId);
       this.ctx.suspendRecommendationLocked.set(true);
@@ -464,11 +509,12 @@ export class DockTaskFlowService {
     return this.persistCurrentSnapshot();
   }
 
-  switchToTask(taskId: string): Promise<boolean> {
+  async switchToTask(taskId: string): Promise<boolean> {
     this.fragmentRest.stopFragmentEntryCountdown();
     this.fragmentRest.setFragmentDismissed(false);
     const target = this.ctx.entries().find(entry => entry.taskId === taskId && entry.status !== 'completed');
     if (!target) return Promise.resolve(false);
+    const checkpoint = this.captureSwitchCheckpoint();
 
     const preVisible = this.ctx.consoleVisibleEntries();
     const currentFocusId = this.ctx.focusingEntry()?.taskId ?? null;
@@ -478,6 +524,14 @@ export class DockTaskFlowService {
     const pending = this.ctx.pendingDecision();
     const shouldClearPending = !!pending && this.completionFlow.pendingCandidateIds(pending).includes(taskId);
 
+    if (!preVisible.some(entry => entry.taskId === taskId) && this.ctx.insertToConsoleFromRadar) {
+      this.ctx.insertToConsoleFromRadar(taskId);
+      const committedEntries = this.ctx.entries();
+      const persisted = await this.persistSwitchOrRollback(checkpoint, committedEntries);
+      this.lifecycle.scheduleSwitchMaintenance();
+      return persisted;
+    }
+
     const result = this.applySwitchEntries(taskId, currentFocusId, currentFocus, target, shouldClearPending);
     if (!result.committed) return Promise.resolve(false);
 
@@ -485,6 +539,7 @@ export class DockTaskFlowService {
       this.ctx.lastConsoleDemotedTaskId.set(currentFocusId);
     }
     this.ctx.consoleVisibleOrderHint.set(buildConsoleVisibleOrderHint(preVisible, taskId));
+    const committedEntries = this.ctx.entries();
     this.lifecycle.scheduleSwitchMaintenance();
 
     if (result.unlockSuspendChain) {
@@ -492,18 +547,140 @@ export class DockTaskFlowService {
       this.ctx.suspendChainRootTaskId.set(null);
       this.ctx.pendingDecision.set(null);
       this.ctx.highlightedIds.set(new Set());
-      return this.persistCurrentSnapshot();
+      const persisted = await this.persistSwitchOrRollback(checkpoint, committedEntries);
+      return persisted;
     }
 
     if (shouldClearPending) {
       this.ctx.pendingDecision.set(null);
       this.ctx.highlightedIds.set(new Set());
     }
+    return this.persistSwitchOrRollback(checkpoint, committedEntries);
+  }
+
+  private captureSwitchCheckpoint(): {
+    entries: DockEntry[];
+    orderHint: string[];
+    demotedTaskId: string | null;
+    pendingDecision: DockPendingDecision | null;
+    highlighted: Set<string>;
+    suspendLocked: boolean;
+    suspendRoot: string | null;
+  } {
+    return {
+      entries: this.ctx.entries(),
+      orderHint: [...this.ctx.consoleVisibleOrderHint()],
+      demotedTaskId: this.ctx.lastConsoleDemotedTaskId(),
+      pendingDecision: this.ctx.pendingDecision(),
+      highlighted: new Set(this.ctx.highlightedIds()),
+      suspendLocked: this.ctx.suspendRecommendationLocked(),
+      suspendRoot: this.ctx.suspendChainRootTaskId(),
+    };
+  }
+
+  private rollbackSwitchCheckpoint(
+    checkpoint: ReturnType<DockTaskFlowService['captureSwitchCheckpoint']>,
+    committedEntries: DockEntry[],
+  ): boolean {
+    // A newer action already changed entries; never clobber it with an older rollback.
+    if (this.ctx.entries() !== committedEntries) return false;
+    this.ctx.entries.set(checkpoint.entries);
+    this.ctx.consoleVisibleOrderHint.set(checkpoint.orderHint);
+    this.ctx.lastConsoleDemotedTaskId.set(checkpoint.demotedTaskId);
+    this.ctx.pendingDecision.set(checkpoint.pendingDecision);
+    this.ctx.highlightedIds.set(checkpoint.highlighted);
+    this.ctx.suspendRecommendationLocked.set(checkpoint.suspendLocked);
+    this.ctx.suspendChainRootTaskId.set(checkpoint.suspendRoot);
+    this.ctx.cancelRadarMutation?.();
+    return true;
+  }
+
+  private async persistSwitchOrRollback(
+    checkpoint: ReturnType<DockTaskFlowService['captureSwitchCheckpoint']>,
+    committedEntries: DockEntry[],
+  ): Promise<boolean> {
+    try {
+      const persisted = await this.persistCurrentSnapshot();
+      if (!persisted) this.rollbackSwitchCheckpoint(checkpoint, committedEntries);
+      return persisted;
+    } catch (error) {
+      this.logger.error('停泊坞切换本地持久化异常，回滚到切换前状态', { error });
+      this.rollbackSwitchCheckpoint(checkpoint, committedEntries);
+      return false;
+    }
+  }
+
+  /** Undo a just-committed early wait-start while the target is still current. */
+  restoreRadarWait(
+    taskId: string,
+    previousWait: { waitMinutes: number; waitStartedAt: string; status: 'suspended_waiting' | 'wait_finished' },
+    previousFocusId: string | null,
+  ): Promise<boolean> {
+    const target = this.ctx.entries().find(entry => entry.taskId === taskId);
+    const currentFocusId = this.ctx.focusingEntry()?.taskId ?? null;
+    if (!target || target.status !== 'focusing' || currentFocusId !== taskId) return Promise.resolve(false);
+    if (target.waitMinutes !== null || target.waitStartedAt !== null) return Promise.resolve(false);
+    const waitMinutes = Math.floor(previousWait.waitMinutes);
+    const waitStartMs = Date.parse(previousWait.waitStartedAt);
+    if (!Number.isFinite(waitMinutes) || waitMinutes <= 0 || !Number.isFinite(waitStartMs)) {
+      return Promise.resolve(false);
+    }
+    const deadline = waitStartMs + waitMinutes * 60_000;
+    if (!Number.isFinite(deadline)) return Promise.resolve(false);
+    if (previousFocusId !== null && previousFocusId !== taskId) {
+      const previousFocus = this.ctx.entries().find(entry => entry.taskId === previousFocusId);
+      if (!previousFocus || previousFocus.status === 'completed'
+        || isWaitingLike(previousFocus.status) || !isAutoPromotableStatus(previousFocus.status)) {
+        return Promise.resolve(false);
+      }
+    }
+    const restoredStatus = Date.now() >= deadline ? 'wait_finished' : 'suspended_waiting';
+
+    const preVisible = this.ctx.consoleVisibleEntries();
+    this.ctx.entries.update(prev => prev.map(entry => {
+      if (entry.taskId === taskId) {
+        return {
+          ...entry,
+          status: restoredStatus,
+          waitMinutes,
+          waitStartedAt: previousWait.waitStartedAt,
+          systemSelected: false,
+          recommendationLocked: false,
+        };
+      }
+      if (previousFocusId && previousFocusId !== taskId && entry.taskId === previousFocusId) {
+        return {
+          ...entry,
+          status: 'focusing',
+          systemSelected: false,
+          recommendationLocked: false,
+        };
+      }
+      return entry;
+    }));
+    if (previousFocusId) {
+      this.ctx.consoleVisibleOrderHint.set(buildConsoleVisibleOrderHint(preVisible, previousFocusId));
+      this.ctx.lastConsoleDemotedTaskId.set(previousFocusId);
+    }
+    this.ctx.pendingDecision.set(null);
+    this.ctx.highlightedIds.set(new Set());
     return this.persistCurrentSnapshot();
   }
 
   private persistCurrentSnapshot(): Promise<boolean> {
     return this.ctx.persistDockSnapshotNow(this.ctx.entries());
+  }
+
+  /** The card immediately after the active one, skipping waits and completed work. */
+  private nextConsoleTaskAfter(taskId: string, visible: readonly DockEntry[]): DockEntry | null {
+    const index = visible.findIndex(entry => entry.taskId === taskId);
+    const candidates = index >= 0 ? visible.slice(index + 1) : visible;
+    return candidates.find(entry =>
+      entry.taskId !== taskId
+      && entry.status !== 'completed'
+      && !isWaitingLike(entry.status)
+      && isAutoPromotableStatus(entry.status),
+    ) ?? null;
   }
 
   /** 切换任务 entries 更新逻辑（从 switchToTask 提取，降低方法体积） */

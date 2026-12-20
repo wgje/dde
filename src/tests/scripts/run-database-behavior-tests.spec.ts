@@ -19,6 +19,7 @@ const runner = createRequire(import.meta.url)(scriptPath) as {
   isContained: (root: string, candidate: string) => boolean;
   psqlArgs: (destination: string | null, extra?: string[]) => string[];
   dockerRunArgs: (containerId: string, destination: string, statementTimeoutMs: number) => string[];
+  BEHAVIOR_TEST_FILES: readonly string[];
   DEFAULT_EXPECT_COUNT: number;
   DATABASE: string;
   SCRATCH_ROOT: string;
@@ -28,33 +29,7 @@ const CONTAINER_ID = 'a'.repeat(64);
 const SANDBOX_ID = '0f0f0f0f-1111-4222-8333-444455556666';
 const CONTAINER_NAME = 'codex-pg-sql-behavior';
 const tempRoots: string[] = [];
-const FILE_NAMES = [
-  'active-project-connection-guard.sql',
-  'attachment-cleanup-recovery.sql',
-  'blackbox-owner-lifecycle-policy.sql',
-  'bounded-maintenance.sql',
-  'cleanup-dispatch-correlation.sql',
-  'connection-tombstone-insert-guard.sql',
-  'database-chain-access-matrix.sql',
-  'fresh-optional-rls-event-hook.sql',
-  'graph-integrity-delete-baseline.sql',
-  'internal-rpc-acl-retirement.sql',
-  'offline-command-retry.sql',
-  'owner-deleted-project-tombstone-read.sql',
-  'read-surface-acl-convergence-preconditions.sql',
-  'read-surface-acl-convergence.sql',
-  'replay-identity.sql',
-  'routine-completion-identity-regression.sql',
-  'storage-policy-access-matrix.sql',
-  'task-active-project-guard.sql',
-  'task-content-type-guard.sql',
-  'task-delete-connection-cascade.sql',
-  'task-delete-input-bound.sql',
-  'task-mutation-semantic.sql',
-  'trigger-helper-acl.sql',
-  'vault-helper-owner-only.sql',
-  'widget-notify-bounded-devices.sql',
-];
+const FILE_NAMES = [...runner.BEHAVIOR_TEST_FILES].sort();
 
 function sha256(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
@@ -156,9 +131,9 @@ function fakeExec(fixture: Fixture, scenario: Scenario = {}) {
   return { exec, calls };
 }
 
-function baseArgs(fixture: Fixture, extra: string[] = []): string[] {
+function baseArgs(fixture: Fixture, extra: string[] = [], repoRoot = fixture.root): string[] {
   return [
-    '--repo-root', fixture.root,
+    '--repo-root', repoRoot,
     '--container-id', CONTAINER_ID,
     '--expect-sandbox-id', SANDBOX_ID,
     '--expect-container-name', CONTAINER_NAME,
@@ -196,6 +171,71 @@ describe('run-database-behavior-tests argument + refusal gate', () => {
     const names = result.report.results.map((entry: any) => entry.name);
     expect(names).toEqual([...FILE_NAMES].sort());
     expect(result.report.results[0].sha256).toBe(fixture.fileHashes[names[0]]);
+  });
+
+  it('binds the explicit behaviour manifest to the real repository set', () => {
+    const realNames = readdirSync(path.join(projectRoot, 'supabase', 'tests', 'database'))
+      .filter(name => name.endsWith('.sql'))
+      .sort();
+    const manifest = [...runner.BEHAVIOR_TEST_FILES].sort();
+
+    // Strict set equality: a missing, extra, renamed or duplicated SQL test is a
+    // failure, never an implicit re-baseline of the runner.
+    expect(manifest).toEqual(realNames);
+    expect(runner.DEFAULT_EXPECT_COUNT).toBe(manifest.length);
+    expect(new Set(manifest).size).toBe(manifest.length);
+    expect(manifest).toContain('connection-identity-pre-request-private-hook.sql');
+    expect(manifest).toContain('task-structure-claim-retention.sql');
+    expect(manifest).toContain('widget-register-atomic-generation.sql');
+    expect(manifest).toContain('widget-summary-completed-dock.sql');
+    expect(manifest).toContain('widget-rotate-receipts.sql');
+    expect(manifest).toContain('widget-bootstrap-tickets.test.sql');
+    expect(manifest).toContain('widget-rollout-compatibility.test.sql');
+    expect(manifest).toContain('widget-uninstall-settlement.sql');
+    expect(manifest).toContain('offline-command-tombstone-receipt.sql');
+  });
+
+  it('plans the real repository from the manifest without spawning Docker', () => {
+    const fixture = createFixture();
+    const { exec, calls } = fakeExec(fixture);
+    const result = runner.runCli(baseArgs(fixture, ['--plan'], projectRoot), { exec });
+    const realNames = readdirSync(path.join(projectRoot, 'supabase', 'tests', 'database'))
+      .filter(name => name.endsWith('.sql'))
+      .sort();
+    expect(calls).toHaveLength(0);
+    expect(result.exitCode).toBe(0);
+    expect(result.report.status).toBe('PLAN');
+    expect(result.report.enumeratedCount).toBe(realNames.length);
+    expect(result.report.results.map((entry: any) => entry.name)).toEqual(realNames);
+  });
+
+  it('refuses an enumeration that drifts from the manifest', () => {
+    const fixture = createFixture(3);
+    const { exec } = fakeExec(fixture);
+    const result = runner.runCli(baseArgs(fixture), { exec });
+    expect(result.exitCode).toBe(1);
+    expect(result.report.status).toBe('REFUSED');
+    expect(result.report.refusals.map((item: any) => item.code)).toContain('ENUMERATION_MISMATCH');
+  });
+
+  it('refuses real-repository plans whose expect-count is above or below the enumeration', () => {
+    const fixture = createFixture();
+    const realNames = readdirSync(path.join(projectRoot, 'supabase', 'tests', 'database'))
+      .filter(name => name.endsWith('.sql'))
+      .sort();
+    const cases: Array<[string, string]> = [
+      [String(realNames.length - 1), `expected ${realNames.length - 1} SQL tests, found ${realNames.length}`],
+      [String(realNames.length + 1), `expected ${realNames.length + 1} SQL tests, found ${realNames.length}`],
+    ];
+    for (const [count, message] of cases) {
+      const { exec, calls } = fakeExec(fixture);
+      const result = runner.runCli(baseArgs(fixture, ['--plan', '--expect-count', count], projectRoot), { exec });
+      expect(calls).toHaveLength(0);
+      expect(result.exitCode).toBe(1);
+      expect(result.report.status).toBe('REFUSED');
+      expect(result.report.refusals.map((item: any) => item.code)).toContain('ENUMERATION_MISMATCH');
+      expect(result.report.refusals.map((item: any) => item.message)).toContain(message);
+    }
   });
 
   it('refuses a missing, short or uppercase container id without spawning', () => {
@@ -314,7 +354,7 @@ describe('run-database-behavior-tests execution contract', () => {
 
     expect(result.exitCode).toBe(0);
     expect(result.report.status).toBe('GREEN');
-    expect(result.report.summary).toMatchObject({ total: 25, passed: 25, failed: 0, timedOut: 0, aborted: 0 });
+    expect(result.report.summary).toMatchObject({ total: runner.DEFAULT_EXPECT_COUNT, passed: runner.DEFAULT_EXPECT_COUNT, failed: 0, timedOut: 0, aborted: 0 });
 
     const inspect = calls.find(call => call.args[0] === 'inspect')!;
     const format = inspect.args[inspect.args.length - 1];
@@ -322,7 +362,7 @@ describe('run-database-behavior-tests execution contract', () => {
     expect(inspect.args).toContain('--format');
 
     const runs = calls.filter(call => call.args[0] === 'exec' && call.args.includes('psql') && call.args.includes('-f'));
-    expect(runs).toHaveLength(25);
+    expect(runs).toHaveLength(runner.DEFAULT_EXPECT_COUNT);
     for (const run of runs) {
       const argv = run.args;
       const psqlIndex = argv.indexOf('psql');
@@ -336,7 +376,7 @@ describe('run-database-behavior-tests execution contract', () => {
     }
 
     const copies = calls.filter(call => call.args[0] === 'cp');
-    expect(copies).toHaveLength(25);
+    expect(copies).toHaveLength(runner.DEFAULT_EXPECT_COUNT);
     for (const copy of copies) {
       expect(copy.args[1].startsWith(fixture.root)).toBe(true);
       expect(copy.args[2]).toMatch(new RegExp(`^${CONTAINER_ID}:${runner.SCRATCH_ROOT}/`));
@@ -349,7 +389,7 @@ describe('run-database-behavior-tests execution contract', () => {
     expect(existsSync(reportPath)).toBe(true);
     expect(runner.isContained(fixture.root, reportPath)).toBe(false);
     const written = JSON.parse(readFileSync(reportPath, 'utf8'));
-    expect(written.results).toHaveLength(25);
+    expect(written.results).toHaveLength(runner.DEFAULT_EXPECT_COUNT);
     expect(written.sourceHead).toBe('f'.repeat(40));
     expect(written.results.every((entry: any) => /^[a-f0-9]{64}$/.test(entry.sha256))).toBe(true);
   });
@@ -364,7 +404,7 @@ describe('run-database-behavior-tests execution contract', () => {
     const result = runner.runCli(baseArgs(fixture), { exec });
     expect(result.exitCode).toBe(1);
     expect(result.report.status).toBe('RED');
-    expect(result.report.summary).toMatchObject({ total: 25, passed: 24, failed: 1 });
+    expect(result.report.summary).toMatchObject({ total: runner.DEFAULT_EXPECT_COUNT, passed: runner.DEFAULT_EXPECT_COUNT - 1, failed: 1 });
     const failed = result.report.results.find((entry: any) => entry.name === 'read-surface-acl-convergence-preconditions.sql');
     expect(failed.status).toBe('FAIL');
     expect(failed.exitCode).toBe(1);
@@ -385,7 +425,9 @@ describe('run-database-behavior-tests execution contract', () => {
     expect(mismatchResult.exitCode).toBe(1);
     expect(mismatchResult.report.status).toBe('ABORTED');
     expect(mismatchResult.report.results.at(-1).stage).toBe('verify');
-    expect(mismatchResult.report.summary.passed).toBe(23);
+    expect(mismatchResult.report.summary.passed).toBe(
+      [...runner.BEHAVIOR_TEST_FILES].sort().indexOf('vault-helper-owner-only.sql')
+    );
   });
 
   it('aborts and reports rather than continuing when a fixture copy fails', () => {

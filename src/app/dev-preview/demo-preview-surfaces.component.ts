@@ -19,10 +19,15 @@ import { SettingsModalRoutinesComponent } from '../shared/modals/settings-modal-
 import { SettingsModalTransferComponent, SettingsTransferAction } from '../shared/modals/settings-modal-transfer.component';
 import { SettingsModalBackupComponent, SettingsBackupAction } from '../shared/modals/settings-modal-backup.component';
 import { SettingsModalSiyuanComponent, SettingsSiyuanAction } from '../shared/modals/settings-modal-siyuan.component';
-import type { LocalBackupRestorePreview } from '../shared/modals/settings-modal/local-backup-ui.service';
+import type { LocalBackupRestorePreview, RetryQueueHoldSavedListState } from '../shared/modals/settings-modal/local-backup-ui.service';
+import type { RetryQueueDualSourceHoldSummary } from '../../services/retry-queue-dual-source-hold-bundle';
 import { DEFAULT_FOCUS_PREFERENCES, FocusPreferences } from '../../models/focus';
 import { isDevelopmentDemoWorkspace } from '../../utils/demo-workspace-origin';
 import { DemoPreviewMemoryService } from './demo-preview-memory.service';
+
+function emptyRetryHoldSavedState(): RetryQueueHoldSavedListState {
+  return { open: false, items: [], nextCursor: null, loading: false, exportingContentDigest: null, error: '', notice: '' };
+}
 
 @Component({
   selector: 'app-demo-preview-surfaces',
@@ -81,8 +86,11 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
           @if (state() !== 'focus' && state() !== 'focus-off' && state() !== 'routines' && state() !== 'routines-completed') {
             <app-settings-modal-appearance [theme]="theme()" [colorMode]="colorMode()" (themeChange)="theme.set($event)" (colorModeChange)="colorMode.set($event)" />
           }
-          @if (state().startsWith('data') || state().startsWith('safety') || state().startsWith('attachment') || state() === 'all' || state() === 'layout' || state() === 'layout-mobile') {
-            <app-settings-modal-transfer [autoResolve]="autoResolve()" [attachmentStatus]="transferMessage()" [restoreStep]="restoreStep()" [restorePreview]="virtualPreview" [restoreResult]="restoreResult()" (action)="transferAction($event)" />
+          @if (state().startsWith('data') || state().startsWith('safety') || state().startsWith('attachment') || state().startsWith('retry-hold') || state() === 'all' || state() === 'layout' || state() === 'layout-mobile') {
+            <app-settings-modal-transfer [autoResolve]="autoResolve()" [attachmentStatus]="transferMessage()" [restoreStep]="restoreStep()" [restorePreview]="virtualPreview" [restoreResult]="restoreResult()"
+              [retryHoldExporting]="retryHoldExporting()" [retryHoldBusy]="retryHoldBusy()" [retryHoldStep]="retryHoldStep()" [retryHoldPreview]="retryHoldPreview()"
+              [retryHoldResult]="retryHoldResult()" [retryHoldError]="retryHoldError()" [retryHoldNotice]="retryHoldNotice()"
+              [retryHoldSaved]="retryHoldSaved()" (retryHoldSavedExport)="retryHoldSavedExport($event)" (action)="transferAction($event)" />
           }
           @if (state().startsWith('siyuan') || state() === 'all' || state() === 'layout' || state() === 'layout-mobile') {
             <app-settings-modal-siyuan [runtimeMode]="siyuanMode()" [baseUrl]="siyuanUrl()" [tokenMask]="siyuanToken()" [tokenLabel]="'虚拟令牌（不保存授权）'" [extensionSupported]="true" [extensionStatusMessage]="'演示扩展状态：可用'" [connectionStatus]="siyuanMessage()" (runtimeModeChange)="siyuanMode.set(eventValue($event))" (baseUrlChange)="siyuanUrl.set(eventValue($event))" (tokenChange)="siyuanToken.set(eventValue($event))" (submit)="$event.preventDefault()" (action)="siyuanAction($event)" />
@@ -123,7 +131,7 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
                 <button type="button" data-testid="follower-recovery-export" (click)="followerRecoveryExported.set(true)">导出安全包</button>
                 @if (followerRecoveryExported() || state() === 'follower-exported') { <output data-testid="follower-recovery-result">已保留待核对记录</output> }
               }
-              <app-dock-focus-scene [active]="true" [scrimOn]="sceneScrimOn()" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" />
+              <app-dock-focus-scene [active]="true" [scrimOn]="sceneScrimOn()" [backdropInteractive]="state() !== 'follower-recovery' && state() !== 'follower-exported'" [sceneMode]="sceneMode()" [reducedMotion]="true" [quietPresentation]="true" [keepStageWithScrimOff]="true" />
             </div>
           }
         }
@@ -277,6 +285,39 @@ export class DemoPreviewSurfacesComponent {
   readonly selectedBackup = signal(-1);
   readonly virtualFiles = [{ name: 'demo-backup.json', timestamp: Date.UTC(2026, 0, 1, 12), size: 2048 }];
   readonly virtualPreview: LocalBackupRestorePreview = { projects: 1, tasks: 3, connections: 2, attachmentUploads: 1, actionQueue: 1, retryQueue: 0, deadLetters: 0, conflicts: 0, projectCursors: 1, lastSyncTime: 1, replayLog: 1, lastWriteExplain: 1, taskTombstones: 1, connectionTombstones: 0 };
+  readonly retryHoldStep = signal<'idle' | 'loading' | 'preview' | 'restoring' | 'done' | 'error'>('idle');
+  readonly retryHoldPreview = signal<RetryQueueDualSourceHoldSummary | null>(null);
+  readonly retryHoldResult = signal('');
+  readonly retryHoldError = signal('');
+  readonly retryHoldNotice = signal('');
+  readonly retryHoldBusy = signal(false);
+  readonly retryHoldExporting = signal(false);
+  readonly retryHoldSaved = signal<RetryQueueHoldSavedListState>(emptyRetryHoldSavedState());
+  readonly virtualRetryHoldDigests = [
+    `sha256:${'1'.repeat(64)}`,
+    `sha256:${'2'.repeat(64)}`,
+    `sha256:${'3'.repeat(64)}`,
+    `sha256:${'4'.repeat(64)}`,
+  ];
+  readonly virtualRetryHoldPreview: RetryQueueDualSourceHoldSummary = {
+    ownerUserId: 'demo-owner',
+    contentDigest: 'sha256:' + 'b'.repeat(64),
+    bundleDigest: 'sha256:' + 'a'.repeat(64),
+    restorableTo: 'hold-only',
+    state: 'held',
+    complete: true,
+    bothSourcesCaptured: true,
+    indexedDbItemCount: 2,
+    localStorageItemCount: 1,
+    sharedQueueIdCount: 1,
+    sharedSameOperationIdCount: 1,
+    sharedDifferentOperationIdCount: 0,
+    sharedChangedTopLevelKeys: ['actionQueueSupersessions'],
+    indexedDbOnlyQueueIdCount: 1,
+    localStorageOnlyQueueIdCount: 0,
+    quarantinedForeignItemCount: 0,
+    quarantinedUnknownOwnerItemCount: 0,
+  };
   readonly siyuanMode = signal('extension-relay');
   readonly siyuanUrl = signal('http://127.0.0.1:6806');
   readonly siyuanToken = signal('');
@@ -284,11 +325,68 @@ export class DemoPreviewSurfacesComponent {
   eventValue(event: Event): string { return (event.target as HTMLInputElement).value; }
   transferAction(action: SettingsTransferAction): void {
     if (action === 'auto-resolve') this.autoResolve.update(value => !value);
+    else if (action === 'retry-hold-export') this.retryHoldNotice.set('证据包已导出（虚拟）。');
+    else if (action === 'retry-hold-import') {
+      this.retryHoldStep.set('preview');
+      this.retryHoldPreview.set(this.virtualRetryHoldPreview);
+      this.retryHoldResult.set(''); this.retryHoldError.set(''); this.retryHoldNotice.set('');
+    }
+    else if (action === 'retry-hold-confirm') {
+      this.retryHoldStep.set('done');
+      this.retryHoldResult.set('虚拟结果：已保留到隔离待核对区，未写回待同步队列。');
+    }
+    else if (action === 'retry-hold-cancel') {
+      this.retryHoldStep.set('idle'); this.retryHoldPreview.set(null);
+      this.retryHoldResult.set(''); this.retryHoldError.set(''); this.retryHoldNotice.set('');
+    }
+    else if (action === 'retry-hold-reexport') {
+      this.retryHoldResult.set('原件已重新导出（虚拟），未访问真实文件。');
+    }
+    else if (action === 'retry-hold-saved-toggle') {
+      const saved = this.retryHoldSaved();
+      this.retryHoldSaved.set(saved.open
+        ? emptyRetryHoldSavedState()
+        : {
+            open: true,
+            items: this.virtualRetryHoldDigests.slice(0, 2),
+            nextCursor: this.virtualRetryHoldDigests[1],
+            loading: false,
+            exportingContentDigest: null,
+            error: '',
+            notice: '',
+          });
+    }
+    else if (action === 'retry-hold-saved-load-more') {
+      const saved = this.retryHoldSaved();
+      if (!saved.open || !saved.nextCursor) return;
+      this.retryHoldSaved.set({
+        ...saved,
+        items: [...this.virtualRetryHoldDigests],
+        nextCursor: null,
+        loading: false,
+        error: '',
+        notice: '',
+      });
+    }
+    else if (action === 'retry-hold-saved-close') {
+      this.retryHoldSaved.set(emptyRetryHoldSavedState());
+    }
     else if (action === 'safety-restore' || action === 'import') this.restoreStep.set('preview');
     else if (action === 'confirm-restore') this.restoreStep.set('done');
     else if (action === 'cancel-restore') this.restoreStep.set('idle');
     else this.transferMessage.set(action.includes('import') ? '虚拟附件已导入：2 个文件' : '虚拟导出完成（没有下载文件）');
   }
+  retryHoldSavedExport(contentDigest: string): void {
+    const saved = this.retryHoldSaved();
+    if (!saved.items.includes(contentDigest)) return;
+    this.retryHoldSaved.set({
+      ...saved,
+      exportingContentDigest: null,
+      error: '',
+      notice: '已核对并导出原包（虚拟），未写回待同步队列。',
+    });
+  }
+
   backupAction(action: SettingsBackupAction): void {
     switch (action) {
       case 'setup': case 'resume': this.backupAuthorized.set(true); this.backupHasHandle.set(true); this.backupNeedsResume.set(false); break;
@@ -305,7 +403,25 @@ export class DemoPreviewSurfacesComponent {
     this.siyuanMessage.set({ save: '虚拟保存完成（没有写入扩展）', test: '虚拟连接测试通过（没有网络请求）', clear: '虚拟缓存已清除', forget: '虚拟授权已移除' }[action]);
   }
   private resetTransferState(state: string): void {
-    this.restoreStep.set(state.endsWith('-preview') ? 'preview' : state.endsWith('-done') ? 'done' : state === 'backup-list' ? 'list' : 'idle');
+    const retryHoldPreview = state === 'retry-hold-preview';
+    const retryHoldDone = state === 'retry-hold-done';
+    this.retryHoldStep.set(retryHoldPreview ? 'preview' : retryHoldDone ? 'done' : 'idle');
+    this.retryHoldPreview.set(retryHoldPreview || retryHoldDone ? this.virtualRetryHoldPreview : null);
+    this.retryHoldResult.set(retryHoldDone ? '虚拟结果：已保留到隔离待核对区，未写回待同步队列。' : '');
+    this.retryHoldError.set(''); this.retryHoldNotice.set('');
+    this.retryHoldBusy.set(false); this.retryHoldExporting.set(false);
+    this.retryHoldSaved.set(state === 'retry-hold-saved-result'
+      ? {
+          open: true,
+          items: this.virtualRetryHoldDigests.slice(0, 2),
+          nextCursor: this.virtualRetryHoldDigests[1],
+          loading: false,
+          exportingContentDigest: null,
+          error: '',
+          notice: '',
+        }
+      : emptyRetryHoldSavedState());
+    this.restoreStep.set(retryHoldPreview || retryHoldDone ? 'idle' : state.endsWith('-preview') ? 'preview' : state.endsWith('-done') ? 'done' : state === 'backup-list' ? 'list' : 'idle');
     this.backupHasHandle.set(state.startsWith('backup') && state !== 'backup-setup');
     this.backupAuthorized.set(state.startsWith('backup') && state !== 'backup-setup' && state !== 'backup-resume');
     this.backupNeedsResume.set(state === 'backup-resume');

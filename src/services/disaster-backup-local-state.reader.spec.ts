@@ -3,12 +3,41 @@ import { IDBFactory } from 'fake-indexeddb';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
+import {
+  collectLocalMutationRecoveryValidationErrors,
+  type DataSafetyLocalMutationRecovery,
+} from './local-mutation-data-safety-bridge';
+import { seedPreparedLocalMutationJournal } from './local-mutation-recovery-full-backup.spec-helpers';
 import { normalizeParkedTaskCacheRestoreSnapshot } from './data-safety-indexeddb-local-state';
-import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
+import { DisasterBackupLocalStateReader, stableStringify } from './disaster-backup-local-state.reader';
 import { DisasterBackupService } from './disaster-backup.service';
+import {
+  RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE,
+  RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
+  RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+  RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+  RETRY_QUEUE_ITEM_INVALID_CODE,
+  RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+  RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE,
+  RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE,
+  RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE,
+  isRetryQueueRawInspectError,
+  retryQueueRawInspectReasonOf,
+} from './retry-queue-raw-evidence';
+import { decodeRetryQueueStructuredRawRows } from './retry-queue-dual-source-hold-bundle';
+import {
+  RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY,
+  buildRetryQueueRemovalFenceStorageKey,
+  getRetryQueueRemovalFenceStorageKeyPrefix,
+} from '../app/core/services/sync/retry-queue-fingerprint';
 import { seedStore } from './disaster-backup.service.spec-helpers';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
+import { LocalBackupUiRestoreWriterQuiescenceService } from './local-backup-ui-restore-writer-quiescence.service';
+import {
+  LocalBackupUiRestoreWriterPausedError,
+  trackLocalBackupUiRestoreWriterPromise,
+} from './local-backup-ui-restore-writer-quiescence-tracker';
 
 const TEST_DBS = [
   'nanoflow-offline-snapshots',
@@ -29,6 +58,12 @@ async function deleteDb(name: string): Promise<void> {
   });
 }
 
+function emptyAttachmentOutbox() {
+  return {
+    snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] }),
+  };
+}
+
 function createReader(overrides: Partial<ConstructorParameters<typeof DisasterBackupLocalStateReader>[0]> = {}) {
   return new DisasterBackupLocalStateReader({
     conflictStorage: {
@@ -41,7 +76,7 @@ function createReader(overrides: Partial<ConstructorParameters<typeof DisasterBa
         { id: 'pending-link-1', targetId: 'task-1' },
       ]),
     },
-    attachmentUploadOutbox: null,
+    attachmentUploadOutbox: emptyAttachmentOutbox(),
     dataSafetyAuditPersistence: new DataSafetyAuditPersistence(),
     ...overrides,
   });
@@ -76,7 +111,22 @@ function createRetryQueueItem(overrides: Partial<TestRetryQueueItem> = {}): Test
     data: overrides.data ?? { id: `task-${id}`, content: 'must survive export' },
     projectId: overrides.projectId ?? 'project-1',
     retryCount: overrides.retryCount ?? 0,
+    ...(overrides.lastFailure ? { lastFailure: overrides.lastFailure } : {}),
     createdAt: overrides.createdAt ?? 1,
+  };
+}
+
+function activeMemoryProvider(registrationEpoch = 1) {
+  return {
+    schemaVersion: 1 as const,
+    status: 'active' as const,
+    scopeId: 'memory-scope-1',
+    scopeKind: 'environment' as const,
+    scopeGeneration: registrationEpoch,
+    registrationEpoch,
+    registrationCount: registrationEpoch,
+    activeProviderCount: 1,
+    requestedScopeProviderCount: 1,
   };
 }
 
@@ -121,6 +171,24 @@ async function seedRetryQueue(items: TestRetryQueueItem[]): Promise<void> {
   );
 }
 
+async function readSeededRetryQueueRows(): Promise<unknown[]> {
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open('nanoflow-retry-queue', 1);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  try {
+    return await new Promise<unknown[]>((resolve, reject) => {
+      const tx = db.transaction('offline_mutation_queue', 'readonly');
+      const request = tx.objectStore('offline_mutation_queue').getAll();
+      request.onsuccess = () => resolve(request.result ?? []);
+      request.onerror = () => reject(request.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
 type TestProjectCursorRecord = Record<string, unknown> & { key: string };
 
 function createProjectCursorRecord(
@@ -150,6 +218,26 @@ async function seedProjectCursorRows(rows: TestProjectCursorRecord[]): Promise<v
       const tx = db.transaction('sync_cursors', 'readwrite');
       rows.forEach(row => tx.objectStore('sync_cursors').put(row));
       await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    },
+  );
+}
+
+async function seedOfflineSnapshot(ownerUserId: string, data: string): Promise<void> {
+  await seedStore(
+    'nanoflow-offline-snapshots',
+    1,
+    (db) => {
+      if (!db.objectStoreNames.contains('snapshots')) {
+        db.createObjectStore('snapshots', { keyPath: 'id' });
+      }
+    },
+    async (db) => {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('snapshots', 'readwrite');
+        tx.objectStore('snapshots').put({ id: `offline-snapshot:${ownerUserId}`, data });
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
       });
@@ -196,6 +284,29 @@ describe('DisasterBackupLocalStateReader', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('exports raw owner local mutation journal evidence with explicit undefined paths', async () => {
+    const seeded = await seedPreparedLocalMutationJournal('user-1', { withUndefined: true });
+
+    const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+    const recovery = localState.localMutationRecovery as DataSafetyLocalMutationRecovery;
+    const evidence = recovery.evidence[0];
+
+    expect(recovery.ownerUserId).toBe('user-1');
+    expect(recovery.evidence).toHaveLength(1);
+    expect(evidence.journal).toEqual({
+      ...JSON.parse(JSON.stringify(seeded.journal)),
+      journalEntryCount: 1,
+      journalEntryRows: 1,
+    });
+    expect(evidence.sourceJournal?.entryRows).toHaveLength(1);
+    expect(evidence.undefinedPaths?.some(path => path.at(-1) === 'optionalEvidence')).toBe(true);
+    expect(localState.actionQueue).toEqual([]);
+
+    const roundTripped = JSON.parse(JSON.stringify(localState.localMutationRecovery)) as unknown;
+    expect(roundTripped).toEqual(localState.localMutationRecovery);
+    expect(await collectLocalMutationRecoveryValidationErrors(roundTripped, 'user-1')).toEqual([]);
   });
 
   it('exports only the captured owner offline command store including conflict evidence', async () => {
@@ -451,6 +562,38 @@ describe('DisasterBackupLocalStateReader', () => {
     }));
   });
 
+  it('keeps unverified legacy cleanup bytes out of owner backups while retaining their count', async () => {
+    const snapshotPendingCleanups = vi.fn().mockResolvedValue({
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      nextSequence: 2,
+      records: [{
+        ownerUserId: 'user-1',
+        path: 'user-1/project-1/task-1/object.png',
+        operationId: 'cleanup-operation-1',
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:01:00.000Z',
+        sequence: 1,
+        attemptCount: 0,
+        bucketName: 'attachments',
+      }],
+      legacyRecords: [{ storageKey: 'legacy-key', raw: { ownerUserId: 'other-owner', bytes: 'foreign' } }],
+      readWindow: { startedAt: '2026-12-08T00:00:00.000Z', finishedAt: '2026-12-08T00:01:00.000Z' },
+    });
+    const state = await createReader({
+      attachmentCleanupOutbox: { snapshotPendingCleanups } as never,
+    }).readLocalState('user-1', new Set(['project-1']));
+    expect(state.attachmentCleanupOutbox).toEqual([
+      expect.objectContaining({ source: 'cleanup-outbox', ownerUserId: 'user-1' }),
+    ]);
+    expect(JSON.stringify(state.attachmentCleanupOutbox)).not.toContain('other-owner');
+    expect(state.attachmentCleanupMetadata).toMatchObject({
+      ownerUserId: 'user-1',
+      recordCount: 1,
+      legacyEvidenceCount: 1,
+    });
+  });
+
   describe('project cursor export integrity', () => {
     it.each([
       ['scope', createProjectCursorRecord({ scope: 'task' })],
@@ -564,6 +707,125 @@ describe('DisasterBackupLocalStateReader', () => {
   });
 
   describe('RetryQueue export', () => {
+    it('exports owner-proven per-key removal fence bytes while keeping foreign entries coverage-only', async () => {
+      const ownerRecord = {
+        schemaVersion: 1 as const,
+        ownerUserId: 'user-1',
+        queueId: 'queue-owner',
+        digest: 'd'.repeat(64),
+        generation: 2,
+        state: 'pending' as const,
+        recordedAt: 44,
+      };
+      const foreignRecord = {
+        schemaVersion: 1 as const,
+        ownerUserId: 'user-2',
+        queueId: 'queue-foreign',
+        digest: 'e'.repeat(64),
+        generation: 2,
+        state: 'settled' as const,
+        recordedAt: 55,
+      };
+      const ownerRaw = JSON.stringify(ownerRecord, null, 2);
+      const foreignRaw = JSON.stringify(foreignRecord);
+      const ownerKey = buildRetryQueueRemovalFenceStorageKey(ownerRecord);
+      const foreignKey = buildRetryQueueRemovalFenceStorageKey(foreignRecord);
+      localStorage.setItem(ownerKey, ownerRaw);
+      localStorage.setItem(foreignKey, foreignRaw);
+
+      const state = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+      expect(state.retryQueueRemovalFenceJournal).toMatchObject({
+        schemaVersion: 1,
+        source: 'localStorage',
+        ownerUserId: 'user-1',
+        entries: [{ source: 'per-key', storageKey: ownerKey, raw: ownerRaw, record: ownerRecord }],
+        coverage: {
+          scanStatus: 'parsed',
+          ownerScoped: true,
+          complete: true,
+          stable: true,
+          scannedKeyCount: 2,
+          ownerEntryCount: 1,
+          pendingOwnerEntryCount: 1,
+          settledOwnerEntryCount: 0,
+          foreignEntryCount: 1,
+          malformedEntryCount: 0,
+          readErrorCount: 0,
+          legacyGlobalPresent: false,
+        },
+      });
+      expect(state.retryQueueCoverage).toMatchObject({
+        removalFences: {
+          ownerScoped: true,
+          complete: true,
+          ownerEntryCount: 1,
+          foreignEntryCount: 1,
+        },
+      });
+      expect(JSON.stringify(state.retryQueueRemovalFenceJournal)).not.toContain(foreignRaw);
+      expect(JSON.stringify(state.retryQueueRemovalFenceJournal)).not.toContain('queue-foreign');
+      expect(state.retryQueue).toEqual([]);
+    });
+
+    it('fails strict recovery when an owner removal fence entry is malformed', async () => {
+      const item = createRetryQueueItem({ createdAt: 1 });
+      await seedRetryQueue([item]);
+      const malformedKey = `${getRetryQueueRemovalFenceStorageKeyPrefix('settled')}bad-key`;
+      localStorage.setItem(malformedKey, '{broken-fence');
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [item] }),
+      });
+
+      const nonStrict = await reader.readLocalState('user-1', new Set(['project-1']));
+      expect(nonStrict.retryQueueRemovalFenceJournal).toMatchObject({
+        entries: [],
+        coverage: {
+          ownerScoped: false,
+          complete: false,
+          malformedEntryCount: 1,
+        },
+      });
+      expect(localStorage.getItem(malformedKey)).toBe('{broken-fence');
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE,
+        reason: 'retry-queue-removal-fence-unverified',
+      });
+    });
+
+    it('fails strict recovery when a legacy global removal ledger exists instead of silently dropping it', async () => {
+      const item = createRetryQueueItem({ createdAt: 1 });
+      await seedRetryQueue([item]);
+      localStorage.setItem(
+        RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY,
+        JSON.stringify({ version: 1, records: [] }),
+      );
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [item] }),
+      });
+
+      const state = await reader.readLocalState('user-1', new Set(['project-1']));
+      expect(state.retryQueueRemovalFenceJournal).toMatchObject({
+        coverage: {
+          complete: false,
+          legacyGlobalPresent: true,
+        },
+      });
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE,
+      });
+    });
+
     it('reads the production localStorage envelope when IndexedDB is absent', async () => {
       const fallbackItem = createRetryQueueItem({ createdAt: 2 });
       localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
@@ -626,7 +888,10 @@ describe('DisasterBackupLocalStateReader', () => {
       localStorage.setItem(key, malformed);
 
       await expect(createReader().readLocalState('user-1', new Set(['project-1'])))
-        .rejects.toThrow(/pending unknown-outcome localStorage has invalid JSON/i);
+        .rejects.toMatchObject({
+          code: RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+          reason: 'retry-queue-fence-unreadable',
+        });
       expect(localStorage.getItem(key)).toBe(malformed);
     });
 
@@ -639,7 +904,39 @@ describe('DisasterBackupLocalStateReader', () => {
       );
 
       await expect(createReader().readLocalState('user-1', new Set(['project-1'])))
-        .rejects.toThrow(/no matching owner-scoped backup item/i);
+        .rejects.toMatchObject({
+          code: RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+          reason: 'retry-queue-fence-unresolved',
+        });
+    });
+
+    it('classifies fence storage read failures without leaking the raw error message', async () => {
+      const fencePrefix = 'nanoflow.retry-queue.pending-unknown-outcome.';
+      const originalLocalGetItem = localStorage.getItem.bind(localStorage);
+      const originalSessionGetItem = sessionStorage.getItem.bind(sessionStorage);
+      const localSpy = vi.spyOn(localStorage, 'getItem').mockImplementation((key: string) => {
+        if (key.startsWith(fencePrefix)) throw new Error('raw storage detail');
+        return originalLocalGetItem(key);
+      });
+      const sessionSpy = vi.spyOn(sessionStorage, 'getItem').mockImplementation((key: string) => {
+        if (key.startsWith(fencePrefix)) throw new Error('raw storage detail');
+        return originalSessionGetItem(key);
+      });
+
+      try {
+        const error = await createReader()
+          .readLocalState('user-1', new Set(['project-1']))
+          .catch((caught: unknown) => caught);
+
+        expect(error).toMatchObject({
+          code: RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+          reason: 'retry-queue-fence-unreadable',
+        });
+        expect(String((error as Error).message)).not.toContain('raw storage detail');
+      } finally {
+        localSpy.mockRestore();
+        sessionSpy.mockRestore();
+      }
     });
 
     it('exports the deterministic union of IndexedDB and fallback writes without duplicating the same item', async () => {
@@ -715,6 +1012,157 @@ describe('DisasterBackupLocalStateReader', () => {
       ]);
     });
 
+    it.each([
+      ['IndexedDB is newer', 200, 100],
+      ['localStorage is newer', 100, 200],
+    ] as const)(
+      'selects the newer createdAt when owner, operation, payload and retry state match (%s)',
+      async (_label, indexedDbCreatedAt, localStorageCreatedAt) => {
+        const indexedDbItem = createRetryQueueItem({
+          id: 'same-lifecycle-identity',
+          operationId: 'same-lifecycle-operation',
+          createdAt: indexedDbCreatedAt,
+        });
+        const fallbackItem = { ...indexedDbItem, createdAt: localStorageCreatedAt };
+        await seedRetryQueue([indexedDbItem]);
+        const fallbackRaw = JSON.stringify({ version: 1, items: [fallbackItem], savedAt: 2 });
+        localStorage.setItem('nanoflow.retry-queue', fallbackRaw);
+        const indexedDbBefore = await readRetryQueueIndexedDbRows();
+        const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+        expect(localState.retryQueue).toEqual([
+          expect.objectContaining({
+            id: indexedDbItem.id,
+            operationId: indexedDbItem.operationId,
+            createdAt: Math.max(indexedDbCreatedAt, localStorageCreatedAt),
+          }),
+        ]);
+        expect(await readRetryQueueIndexedDbRows()).toEqual(indexedDbBefore);
+        expect(localStorage.getItem('nanoflow.retry-queue')).toBe(fallbackRaw);
+      },
+    );
+
+    it('uses the newer createdAt when retryCount and recorded failure are also identical', async () => {
+      const lastFailure = {
+        errorType: 'network',
+        message: 'same failure',
+        remoteOutcome: 'unknown' as const,
+        recordedAt: 10,
+      };
+      const indexedDbItem = createRetryQueueItem({
+        id: 'same-failure-lifecycle',
+        operationId: 'same-failure-operation',
+        retryCount: 2,
+        lastFailure,
+        createdAt: 100,
+      });
+      const fallbackItem = { ...indexedDbItem, createdAt: 200 };
+      await seedRetryQueue([indexedDbItem]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [fallbackItem],
+        savedAt: 2,
+      }));
+
+      const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+      expect(localState.retryQueue).toEqual([expect.objectContaining({
+        id: indexedDbItem.id,
+        operationId: indexedDbItem.operationId,
+        retryCount: 2,
+        createdAt: 200,
+      })]);
+    });
+
+    it('orders higher retryCount before createdAt for the same operation payload', async () => {
+      const indexedDbItem = createRetryQueueItem({
+        id: 'retry-count-before-created-at',
+        operationId: 'retry-count-before-created-at-operation',
+        retryCount: 2,
+        createdAt: 100,
+      });
+      const fallbackItem = {
+        ...indexedDbItem,
+        retryCount: 1,
+        createdAt: 200,
+      };
+      await seedRetryQueue([indexedDbItem]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [fallbackItem],
+        savedAt: 2,
+      }));
+
+      const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+      expect(localState.retryQueue).toEqual([expect.objectContaining({
+        id: indexedDbItem.id,
+        retryCount: 2,
+        createdAt: 100,
+      })]);
+    });
+
+    it('orders newer lastFailure.recordedAt before createdAt when retryCount ties', async () => {
+      const indexedDbItem = createRetryQueueItem({
+        id: 'failure-before-created-at',
+        operationId: 'failure-before-created-at-operation',
+        retryCount: 1,
+        lastFailure: {
+          errorType: 'network',
+          message: 'older failure',
+          remoteOutcome: 'unknown',
+          recordedAt: 10,
+        },
+        createdAt: 100,
+      });
+      const fallbackItem = {
+        ...indexedDbItem,
+        createdAt: 200,
+        lastFailure: {
+          ...indexedDbItem.lastFailure!,
+          message: 'newer failure',
+          recordedAt: 20,
+        },
+      };
+      await seedRetryQueue([indexedDbItem]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [fallbackItem],
+        savedAt: 2,
+      }));
+
+      const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+      expect(localState.retryQueue).toEqual([expect.objectContaining({
+        id: indexedDbItem.id,
+        retryCount: 1,
+        lastFailure: fallbackItem.lastFailure,
+        createdAt: 200,
+      })]);
+    });
+
+    it('does not relax unknown-owner rejection when the queue and operation identity match', async () => {
+      const ownerItem = createRetryQueueItem({
+        id: 'unknown-owner-same-identity',
+        operationId: 'unknown-owner-same-operation',
+        createdAt: 100,
+      });
+      await seedRetryQueue([ownerItem]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [{ ...ownerItem, sourceUserId: '' }],
+        savedAt: 2,
+      }));
+
+      const error = await createReader()
+        .readLocalState('user-1', new Set(['project-1']))
+        .then(() => null, (rejected: unknown) => rejected);
+
+      expect(isRetryQueueRawInspectError(error)).toBe(true);
+      expect((error as { code?: string }).code).toBe(RETRY_QUEUE_ITEM_INVALID_CODE);
+      expect((error as { field?: string }).field).toBe('sourceUserId');
+    });
+
     it('exports the monotonic newer retry state for the same queue identity', async () => {
       const indexedDbItem = createRetryQueueItem({
         retryCount: 1,
@@ -761,7 +1209,7 @@ describe('DisasterBackupLocalStateReader', () => {
 
       await expect(
         createReader().readLocalState('user-1', new Set(['project-1'])),
-      ).rejects.toThrow(/RetryQueue export divergence/);
+      ).rejects.toMatchObject({ code: RETRY_QUEUE_EXPORT_DIVERGENCE_CODE });
     });
 
     it('fails closed when the same owner entity has different queue and operation identities', async () => {
@@ -779,7 +1227,779 @@ describe('DisasterBackupLocalStateReader', () => {
 
       await expect(
         createReader().readLocalState('user-1', new Set(['project-1'])),
-      ).rejects.toThrow(/RetryQueue export divergence/);
+      ).rejects.toMatchObject({ code: RETRY_QUEUE_EXPORT_DIVERGENCE_CODE });
+    });
+
+    it('keeps filtered owner memory evidence independent and non-restorable without leaking foreign rows', async () => {
+      const blockedMemoryRow = {
+        id: 'memory-hidden-blocked',
+        operationId: '',
+        sourceUserId: 'user-1',
+        type: 'task',
+        operation: 'upsert',
+        data: {
+          id: crypto.randomUUID(),
+          content: 'memory-only blocked evidence',
+          rawMap: new Map([['key', new Set([1, { nested: undefined }])]]),
+        },
+        retryCount: 0,
+        createdAt: 1,
+      };
+      const foreignMemoryRow = createRetryQueueItem({
+        id: 'memory-foreign',
+        sourceUserId: 'other-user',
+        data: { id: 'task-foreign', content: 'foreign-memory-secret' },
+      });
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          status: 'partial',
+          items: [blockedMemoryRow],
+          foreignItemCount: 1,
+          unknownOwnerItemCount: 0,
+        }),
+      });
+
+      const state = await reader.readLocalState('user-1', new Set(['project-1']));
+
+      expect(state.retryQueue).toEqual([]);
+      const memoryEvidence = state.retryQueueMemoryEvidence as {
+        rawJson?: string;
+        [key: string]: unknown;
+      };
+      expect(memoryEvidence).toMatchObject({
+        source: 'memory',
+        readStatus: 'partial',
+        ownerStatus: 'mixed',
+        restorable: false,
+        selection: 'none',
+        independentSource: true,
+        encoding: 'lossless-tagged-json-v1',
+        itemCount: 2,
+        ownerItemCount: 1,
+        foreignItemCount: 1,
+        unknownOwnerItemCount: 0,
+        ownerComplete: false,
+        rawTextIncluded: false,
+      });
+      expect(decodeRetryQueueStructuredRawRows(memoryEvidence.rawJson!)).toEqual([
+        blockedMemoryRow,
+      ]);
+      expect(JSON.stringify(state)).not.toContain('foreign-memory-secret');
+      expect(state.retryQueueCoverage).toMatchObject({
+        memory: {
+          source: 'memory',
+          status: 'partial',
+          ownerScoped: false,
+          complete: false,
+          restorable: false,
+          mergedIntoRestorableQueue: false,
+          itemCount: 2,
+          ownerItemCount: 1,
+          memoryOnlyItemCount: 1,
+          conflictCount: 0,
+          unprovableItemCount: 1,
+          fullRecoveryEligible: false,
+        },
+      });
+    });
+
+    it('fails closed ready memory rows containing a foreign owner and never encodes owner rows', async () => {
+      const owner = createRetryQueueItem({
+        id: 'ready-owner-with-foreign',
+        operationId: 'ready-owner-with-foreign-operation',
+        sourceUserId: 'user-1',
+        data: { id: 'task-ready-owner', content: 'ready-owner-secret' },
+      });
+      const foreign = createRetryQueueItem({
+        id: 'ready-foreign-with-owner',
+        operationId: 'ready-foreign-with-owner-operation',
+        sourceUserId: 'user-2',
+        data: { id: 'task-ready-foreign', content: 'ready-foreign-secret' },
+      });
+      await seedRetryQueue([owner]);
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          provider: activeMemoryProvider(),
+          snapshot: {
+            status: 'ready',
+            items: [owner, foreign],
+          },
+        }),
+      });
+
+      const state = await reader.readLocalState('user-1', new Set(['project-1']));
+
+      expect(state.retryQueue).toEqual([owner]);
+      expect(state.retryQueueMemoryEvidence).toMatchObject({
+        readStatus: 'unknown',
+        ownerStatus: 'unverified',
+        ownerComplete: false,
+        itemCount: null,
+        ownerItemCount: null,
+        foreignItemCount: null,
+        unknownOwnerItemCount: null,
+        rawJson: null,
+        rawDigest: null,
+      });
+      expect(state.retryQueueCoverage).toMatchObject({
+        ownerComplete: false,
+        memory: {
+          status: 'unknown',
+          ownerComplete: false,
+          foreignItemCount: null,
+          fullRecoveryEligible: false,
+        },
+      });
+      expect(JSON.stringify(state.retryQueueMemoryEvidence)).not.toContain('ready-owner-secret');
+      expect(JSON.stringify(state)).not.toContain('ready-foreign-secret');
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+        reason: 'retry-queue-memory-evidence-unavailable',
+      });
+    });
+    it('allows a complete recovery only when ready memory rows match the disk queue', async () => {
+      const diskItem = createRetryQueueItem({ createdAt: 1 });
+      await seedRetryQueue([diskItem]);
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [diskItem] }),
+      });
+
+      const state = await reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      );
+
+      expect(state.retryQueue).toEqual([diskItem]);
+      expect(state.retryQueueCoverage).toMatchObject({
+        memory: {
+          status: 'parsed',
+          ownerScoped: true,
+          complete: true,
+          restorable: false,
+          mergedIntoRestorableQueue: false,
+          itemCount: 1,
+          ownerItemCount: 1,
+          memoryOnlyItemCount: 0,
+          conflictCount: 0,
+          unprovableItemCount: 0,
+          fullRecoveryEligible: true,
+        },
+      });
+    });
+
+    it('allows owner-complete recovery when every source contains only a proven foreign residual', async () => {
+      const foreignDb = createRetryQueueItem({
+        id: 'foreign-only-db',
+        sourceUserId: 'user-2',
+        data: { id: 'task-foreign-only-db', content: 'foreign-db-secret' },
+      });
+      const foreignLocal = createRetryQueueItem({
+        id: 'foreign-only-local',
+        sourceUserId: 'user-2',
+        data: { id: 'task-foreign-only-local', content: 'foreign-local-secret' },
+      });
+      await seedRetryQueue([foreignDb]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [foreignLocal],
+        savedAt: 2,
+      }));
+      const provider = activeMemoryProvider();
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          provider,
+          snapshot: {
+            status: 'partial',
+            items: [],
+            foreignItemCount: 1,
+            unknownOwnerItemCount: 0,
+          },
+        }),
+      });
+
+      const state = await reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      );
+
+      expect(state.retryQueue).toEqual([]);
+      expect(state.retryQueueCoverage).toMatchObject({
+        ownerComplete: true,
+        disk: { indexedDB: 'parsed', localStorage: 'parsed' },
+        memory: {
+          status: 'partial',
+          ownerScoped: false,
+          complete: false,
+          ownerComplete: true,
+          provider,
+          itemCount: 1,
+          ownerItemCount: 0,
+          foreignItemCount: 1,
+          unknownOwnerItemCount: 0,
+          unsupportedItemCount: 0,
+          memoryOnlyItemCount: 0,
+          conflictCount: 0,
+          unprovableItemCount: 0,
+          fullRecoveryEligible: true,
+        },
+        foreign: {
+          status: 'present',
+          memoryItemCount: 1,
+          indexedDBItemCount: 1,
+          localStorageItemCount: 1,
+          consistent: true,
+          excludedFromOwnerProjection: true,
+          payloadIncluded: false,
+        },
+      });
+      expect(JSON.stringify(state)).not.toContain('foreign-db-secret');
+      expect(JSON.stringify(state)).not.toContain('foreign-local-secret');
+      expect(await readSeededRetryQueueRows()).toEqual([foreignDb]);
+      expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue') ?? 'null')).toMatchObject({
+        items: [foreignLocal],
+      });
+    });
+
+    it('allows owner rows to recover while preserving a proven foreign residual independently', async () => {
+      const owner = createRetryQueueItem({
+        id: 'owner-with-foreign',
+        operationId: 'owner-with-foreign-operation',
+        sourceUserId: 'user-1',
+        data: { id: 'task-owner-with-foreign', content: 'owner-secret' },
+      });
+      const foreign = createRetryQueueItem({
+        id: 'foreign-with-owner',
+        operationId: 'foreign-with-owner-operation',
+        sourceUserId: 'user-2',
+        data: { id: 'task-foreign-with-owner', content: 'foreign-secret' },
+      });
+      await seedRetryQueue([owner, foreign]);
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [owner, foreign],
+        savedAt: 2,
+      }));
+      const provider = activeMemoryProvider();
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          provider,
+          snapshot: {
+            status: 'partial',
+            items: [owner],
+            foreignItemCount: 1,
+            unknownOwnerItemCount: 0,
+          },
+        }),
+      });
+
+      const state = await reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      );
+
+      expect(state.retryQueue).toEqual([owner]);
+      expect(state.retryQueueCoverage).toMatchObject({
+        ownerComplete: true,
+        memory: {
+          status: 'partial',
+          ownerScoped: false,
+          complete: false,
+          ownerComplete: true,
+          itemCount: 2,
+          ownerItemCount: 1,
+          foreignItemCount: 1,
+          unknownOwnerItemCount: 0,
+          memoryOnlyItemCount: 0,
+          conflictCount: 0,
+          unprovableItemCount: 0,
+          fullRecoveryEligible: true,
+        },
+        foreign: {
+          status: 'present',
+          memoryItemCount: 1,
+          indexedDBItemCount: 1,
+          localStorageItemCount: 1,
+          consistent: true,
+          excludedFromOwnerProjection: true,
+          payloadIncluded: false,
+        },
+      });
+      expect(JSON.stringify(state)).not.toContain('foreign-secret');
+      expect(await readSeededRetryQueueRows()).toEqual(expect.arrayContaining([owner, foreign]));
+      expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue') ?? 'null')).toMatchObject({
+        items: [owner, foreign],
+      });
+    });
+
+    it('fails closed when an active-provider memory snapshot reports an owner-only row not present on disk', async () => {
+      const diskItem = createRetryQueueItem({ id: 'disk-only-memory-missing', createdAt: 1 });
+      const memoryOnlyItem = createRetryQueueItem({ id: 'memory-only-row', createdAt: 2 });
+      await seedRetryQueue([diskItem]);
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          provider: activeMemoryProvider(),
+          snapshot: { status: 'ready', items: [diskItem, memoryOnlyItem] },
+        }),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE,
+        reason: 'retry-queue-memory-evidence-unproven',
+      });
+    });
+
+    it('fails closed malformed provider evidence instead of trusting an owner-looking snapshot', async () => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          provider: { status: 'active' },
+          snapshot: { status: 'ready', items: [] },
+        } as never),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+        reason: 'retry-queue-memory-evidence-unavailable',
+      });
+    });
+
+    it('fails closed a contradictory active provider result even when its snapshot looks ready', async () => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          provider: {
+            ...activeMemoryProvider(),
+            activeProviderCount: 0,
+          },
+          snapshot: { status: 'ready', items: [] },
+        }),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+        reason: 'retry-queue-memory-evidence-unavailable',
+      });
+    });
+
+    it('fails closed an unexplained partial snapshot instead of treating it as owner-complete', async () => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          provider: activeMemoryProvider(),
+          snapshot: {
+            status: 'partial',
+            items: [],
+            foreignItemCount: 0,
+            unknownOwnerItemCount: 0,
+          },
+        }),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE,
+        reason: 'retry-queue-owner-coverage-incomplete',
+      });
+    });
+
+    it('fails closed when the active provider epoch changes during the memory evidence digest', async () => {
+      const diskItem = createRetryQueueItem({ id: 'epoch-during-digest', createdAt: 1 });
+      await seedRetryQueue([diskItem]);
+      const provider = activeMemoryProvider(1);
+      const currentProvider = activeMemoryProvider(2);
+      let current = true;
+      let memoryReadStarted = false;
+      const cancel = vi.fn();
+      let release!: () => void;
+      let entered!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const started = new Promise<void>(resolve => { entered = resolve; });
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      const hashing = vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (...args) => {
+        if (!memoryReadStarted) return digest(...args);
+        entered();
+        await gate;
+        return digest(...args);
+      });
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => {
+          memoryReadStarted = true;
+          return {
+            provider,
+            snapshot: { status: 'ready', items: [diskItem] },
+            observation: {
+              provider,
+              isCurrent: () => current,
+              currentProvider: () => currentProvider,
+              cancel,
+            },
+          };
+        },
+      });
+      const reading = reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      );
+      try {
+        await started;
+        current = false;
+        release();
+        hashing.mockRestore();
+
+        await expect(reading).rejects.toMatchObject({
+          code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+          reason: 'retry-queue-memory-evidence-unavailable',
+        });
+        expect(cancel).toHaveBeenCalledTimes(1);
+      } finally {
+        release();
+        hashing.mockRestore();
+        await reading.catch(() => undefined);
+      }
+    });
+    it('reports a non-instantiated memory provider conservatively and does not claim empty coverage', async () => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          provider: {
+            schemaVersion: 1,
+            status: 'not-instantiated',
+            scopeId: 'memory-scope-1',
+            scopeKind: 'environment',
+            scopeGeneration: 0,
+            registrationEpoch: null,
+            registrationCount: 0,
+            activeProviderCount: 0,
+            requestedScopeProviderCount: 0,
+          },
+          snapshot: { status: 'unavailable' },
+        }),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: 'RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED',
+        reason: 'retry-queue-memory-provider-not-instantiated',
+      });
+    });
+
+    it('treats an existing IndexedDB without the RetryQueue store as unreadable for full recovery', async () => {
+      const request = indexedDB.open('nanoflow-retry-queue', 1);
+      await new Promise<void>((resolve, reject) => {
+        request.onupgradeneeded = () => request.result.createObjectStore('unrelated', { keyPath: 'id' });
+        request.onsuccess = () => { request.result.close(); resolve(); };
+        request.onerror = () => reject(request.error);
+      });
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [] }),
+      });
+
+      const state = await reader.readLocalState('user-1', new Set(['project-1']));
+
+      expect(state.retryQueueCoverage).toMatchObject({
+        disk: { indexedDB: 'store-missing', localStorage: 'missing' },
+        memory: { fullRecoveryEligible: false },
+      });
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({ code: RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE });
+    });
+
+    it('fails strict recovery when the RetryQueue IndexedDB open is blocked', async () => {
+      const originalOpen = indexedDB.open.bind(indexedDB);
+      vi.spyOn(indexedDB, 'open').mockImplementation((name, version) => {
+        if (name !== 'nanoflow-retry-queue') {
+          return version === undefined ? originalOpen(name) : originalOpen(name, version);
+        }
+        const request = {
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+          result: null,
+          transaction: null,
+          error: null,
+        } as unknown as IDBOpenDBRequest;
+        queueMicrotask(() => request.onblocked?.(new Event('blocked') as IDBVersionChangeEvent));
+        return request;
+      });
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [] }),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({ code: RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE });
+    });
+
+    it.each([
+      ['memory-only blocked evidence', () => ({
+        id: 'memory-only-unproven',
+        operationId: '',
+        sourceUserId: 'user-1',
+        type: 'task',
+        operation: 'upsert',
+        data: { id: crypto.randomUUID(), rawMap: new Map([['k', 1]]) },
+        retryCount: 0,
+        createdAt: 1,
+      }), RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE],
+    ] as const)('fails closed a required recovery for %s', async (_label, makeRow, code) => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [makeRow()] }),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({ code });
+    });
+
+    it('fails closed a required recovery when no queue service snapshot exists', async () => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'unavailable' }),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+        reason: 'retry-queue-memory-evidence-unavailable',
+      });
+    });
+
+    it('keeps an owner-switch unknown snapshot null and out of the restorable retry queue', async () => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'unknown' }),
+      });
+
+      const state = await reader.readLocalState('user-1', new Set(['project-1']));
+
+      expect(state.retryQueue).toEqual([]);
+      expect(state.retryQueueMemoryEvidence).toMatchObject({
+        source: 'memory',
+        readStatus: 'unknown',
+        ownerStatus: 'unverified',
+        restorable: false,
+        selection: 'none',
+        rawJson: null,
+        rawDigest: null,
+        byteLength: null,
+        itemCount: null,
+        ownerItemCount: null,
+        foreignItemCount: null,
+        unknownOwnerItemCount: null,
+        preservationFailure: null,
+      });
+      expect(state.retryQueueCoverage).toMatchObject({
+        schemaVersion: 2,
+        ownerUserId: 'user-1',
+        retryQueueContainsMemoryRows: false,
+        memory: {
+          source: 'memory',
+          status: 'unknown',
+          ownerScoped: false,
+          complete: false,
+          restorable: false,
+          mergedIntoRestorableQueue: false,
+          itemCount: null,
+          ownerItemCount: null,
+          memoryOnlyItemCount: null,
+          conflictCount: null,
+          unprovableItemCount: null,
+          fullRecoveryEligible: false,
+          preservationFailure: null,
+        },
+      });
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({ code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE });
+    });
+
+    it('fails a malformed ready memory snapshot closed instead of treating it as empty complete coverage', async () => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: null }) as never,
+      });
+
+      const state = await reader.readLocalState('user-1', new Set(['project-1']));
+
+      expect(state.retryQueue).toEqual([]);
+      expect(state.retryQueueMemoryEvidence).toMatchObject({
+        source: 'memory',
+        readStatus: 'unknown',
+        ownerStatus: 'unverified',
+        rawJson: null,
+        rawDigest: null,
+        itemCount: null,
+        ownerItemCount: null,
+        foreignItemCount: null,
+        unknownOwnerItemCount: null,
+      });
+      expect(state.retryQueueCoverage).toMatchObject({
+        memory: {
+          status: 'unknown',
+          ownerScoped: false,
+          complete: false,
+          fullRecoveryEligible: false,
+        },
+      });
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({ code: RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE });
+    });
+
+    it('keeps filtered unknown-owner rows partial instead of producing an empty complete snapshot', async () => {
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({
+          status: 'partial',
+          items: [],
+          foreignItemCount: 0,
+          unknownOwnerItemCount: 2,
+        }),
+      });
+
+      const state = await reader.readLocalState('user-1', new Set(['project-1']));
+
+      expect(state.retryQueue).toEqual([]);
+      expect(state.retryQueueMemoryEvidence).toMatchObject({
+        source: 'memory',
+        readStatus: 'partial',
+        ownerStatus: 'mixed',
+        restorable: false,
+        selection: 'none',
+        itemCount: 2,
+        ownerItemCount: 0,
+        foreignItemCount: 0,
+        unknownOwnerItemCount: 2,
+      });
+      expect(state.retryQueueCoverage).toMatchObject({
+        ownerUserId: 'user-1',
+        retryQueueContainsMemoryRows: false,
+        ownerComplete: false,
+        memory: {
+          status: 'partial',
+          ownerScoped: false,
+          complete: false,
+          ownerComplete: false,
+          restorable: false,
+          mergedIntoRestorableQueue: false,
+          itemCount: 2,
+          ownerItemCount: 0,
+          foreignItemCount: 0,
+          unknownOwnerItemCount: 2,
+          memoryOnlyItemCount: 0,
+          conflictCount: 0,
+          unprovableItemCount: 0,
+          fullRecoveryEligible: false,
+        },
+      });
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({
+        code: RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE,
+        reason: 'retry-queue-owner-coverage-incomplete',
+      });
+    });
+
+    it('fails closed a required recovery when memory conflicts with the disk queue', async () => {
+      const diskItem = createRetryQueueItem({ createdAt: 1 });
+      const conflictingMemory = {
+        ...diskItem,
+        data: { ...diskItem.data, content: 'newer memory content' },
+      };
+      await seedRetryQueue([diskItem]);
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [conflictingMemory] }),
+      });
+
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({ code: RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE });
+    });
+
+    it('fails closed a required recovery when a disk queue row is absent from memory', async () => {
+      const diskItemA = createRetryQueueItem({ createdAt: 1 });
+      const diskItemB = createRetryQueueItem({ createdAt: 2 });
+      await seedRetryQueue([diskItemA, diskItemB]);
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [diskItemA] }),
+      });
+
+      const state = await reader.readLocalState('user-1', new Set(['project-1']));
+
+      expect(state.retryQueue).toHaveLength(2);
+      expect(state.retryQueueCoverage).toMatchObject({
+        memory: {
+          status: 'parsed',
+          ownerScoped: true,
+          complete: true,
+          memoryOnlyItemCount: 0,
+          conflictCount: 1,
+          unprovableItemCount: 0,
+          fullRecoveryEligible: false,
+        },
+      });
+      await expect(reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      )).rejects.toMatchObject({ code: RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE });
     });
 
     it.each([
@@ -889,16 +2109,18 @@ describe('DisasterBackupLocalStateReader', () => {
     const recovery = { operationId: 'op-1', payload: { attachment: {
       id: 'attachment-1', storageGeneration: '11111111-1111-4111-8111-111111111111',
     } } };
-    const reader = createReader({ attachmentUploadOutbox: { listPendingUploads: vi.fn().mockResolvedValue([{
-      ownerUserId: 'user-1', operationId: 'op-1', attachmentId: 'attachment-1', blobKey: 'attachment-1',
-      fileName: 'file.txt', mimeType: 'text/plain', size: 2, createdAt: '2026-06-18T00:00:00.000Z',
-      blob: new Blob(['NF']), recovery,
-    }]) } });
+    const reader = createReader({ attachmentUploadOutbox: {
+      snapshotPendingUploadsForExport: vi.fn().mockResolvedValue({ records: [{
+        ownerUserId: 'user-1', operationId: 'op-1', attachmentId: 'attachment-1', blobKey: 'attachment-1',
+        fileName: 'file.txt', mimeType: 'text/plain', size: 2, createdAt: '2026-06-18T00:00:00.000Z',
+        blob: new Blob(['NF']), recovery,
+      }], legacyEvidence: [] }),
+    } });
     expect((await reader.readLocalState('user-1', new Set(['project-1']))).attachmentUploadOutbox?.[0].recovery).toEqual(recovery);
   });
 
   it('serializes pending attachment upload blobs when an outbox is available', async () => {
-    const listPendingUploads = vi.fn().mockResolvedValue([{
+    const snapshotPendingUploadsForExport = vi.fn().mockResolvedValue({ records: [{
       ownerUserId: 'user-1',
       operationId: 'attachment:create:attachment-1',
       attachmentId: 'attachment-1',
@@ -908,16 +2130,16 @@ describe('DisasterBackupLocalStateReader', () => {
       size: 2,
       createdAt: '2026-06-18T00:00:00.000Z',
       blob: new Blob([new Uint8Array([78, 70])], { type: 'text/plain' }),
-    }]);
+    }], legacyEvidence: [] });
     const reader = createReader({
       attachmentUploadOutbox: {
-        listPendingUploads,
+        snapshotPendingUploadsForExport,
       },
     });
 
     const localState = await reader.readLocalState('user-1', new Set(['project-1']));
 
-    expect(listPendingUploads).toHaveBeenCalledWith('user-1');
+    expect(snapshotPendingUploadsForExport).toHaveBeenCalledWith('user-1');
     expect(localState.attachmentUploadOutbox).toEqual([{
       ownerUserId: 'user-1',
       operationId: 'attachment:create:attachment-1',
@@ -932,26 +2154,117 @@ describe('DisasterBackupLocalStateReader', () => {
     }]);
   });
 
-  it('does not export attachment uploads when no owner scope was captured', async () => {
-    const listPendingUploads = vi.fn().mockResolvedValue([{
-      ownerUserId: 'user-1',
-      operationId: 'attachment:create:attachment-1',
-      attachmentId: 'attachment-1',
-      blobKey: 'attachment-1',
-      fileName: 'offline.txt',
-      mimeType: 'text/plain',
-      size: 2,
-      createdAt: '2026-06-18T00:00:00.000Z',
-      blob: new Blob(['NF'], { type: 'text/plain' }),
-    }]);
+  it('fails closed when the attachment upload outbox dependency is missing', async () => {
+    await expect(createReader({ attachmentUploadOutbox: null }).readLocalState('user-1', new Set(['project-1'])))
+      .rejects.toThrow(/attachment upload outbox/i);
+  });
+
+  it('fails closed when the attachment upload outbox owner scope is missing', async () => {
+    await expect(createReader({ attachmentUploadOutbox: null }).readLocalState(null, new Set(['project-1'])))
+      .rejects.toThrow(/attachment upload outbox/i);
+  });
+
+  it('reads required reload checkpoint evidence under a real quiescence fence without calling side-effect exporters', async () => {
+    const ownerUserId = 'user-1';
+    const rawSnapshot = JSON.stringify({ ownerUserId, projects: [] });
+    await seedOfflineSnapshot(ownerUserId, rawSnapshot);
+    await seedProjectCursorRows([createProjectCursorRecord()]);
+    localStorage.setItem('nanoflow.retry-queue', '[]');
+
+    const quiescence = new LocalBackupUiRestoreWriterQuiescenceService({ pollIntervalMs: 1 });
+    const handle = await quiescence.prepare(ownerUserId);
+    try {
+      const snapshotPendingUploadsForExport = vi.fn(() => trackLocalBackupUiRestoreWriterPromise(
+        ownerUserId, 'attachment-outbox', async () => ({ records: [], legacyEvidence: [] }),
+      ));
+      const listPendingUploads = vi.fn(() => trackLocalBackupUiRestoreWriterPromise(
+        ownerUserId, 'attachment-outbox', async () => [],
+      ));
+      const getAllConflicts = vi.fn(async () => {
+        throw new LocalBackupUiRestoreWriterPausedError(ownerUserId);
+      });
+      const loadPendingLinks = vi.fn(async () => {
+        throw new LocalBackupUiRestoreWriterPausedError(ownerUserId);
+      });
+      const snapshotPendingCleanups = vi.fn(async () => {
+        throw new LocalBackupUiRestoreWriterPausedError(ownerUserId);
+      });
+      const exportSnapshot = vi.fn(async () => {
+        throw new LocalBackupUiRestoreWriterPausedError(ownerUserId);
+      });
+
+      const checkpoint = await createReader({
+        conflictStorage: { getAllConflicts } as never,
+        externalSourceCache: { loadPendingLinks } as never,
+        attachmentUploadOutbox: {
+          snapshotPendingUploadsForExport,
+          listPendingUploads,
+        } as never,
+        attachmentCleanupOutbox: { snapshotPendingCleanups } as never,
+        attachmentRestoreHoldRegistry: { exportSnapshot } as never,
+      }).readReloadCheckpointState(ownerUserId, new Set(['project-1']));
+
+      expect(checkpoint.localState.offlineSnapshot?.indexedDb).toBe(rawSnapshot);
+      expect(checkpoint.localState.retryQueue).toEqual([]);
+      expect(checkpoint.localState).not.toHaveProperty('attachmentUploadOutbox');
+      expect(checkpoint.projectCursorRead?.rows).toEqual([{
+        projectId: 'project-1',
+        userId: ownerUserId,
+        cursor: createProjectCursorRecord().cursor,
+      }]);
+      expect(snapshotPendingUploadsForExport).not.toHaveBeenCalled();
+      expect(listPendingUploads).not.toHaveBeenCalled();
+      expect(getAllConflicts).not.toHaveBeenCalled();
+      expect(loadPendingLinks).not.toHaveBeenCalled();
+      expect(snapshotPendingCleanups).not.toHaveBeenCalled();
+      expect(exportSnapshot).not.toHaveBeenCalled();
+    } finally {
+      await handle.abortBeforeMutation();
+    }
+  });
+
+  it('keeps full local-state export on the strict attachment path and propagates a paused writer', async () => {
+    const ownerUserId = 'user-1';
+    const quiescence = new LocalBackupUiRestoreWriterQuiescenceService({ pollIntervalMs: 1 });
+    const handle = await quiescence.prepare(ownerUserId);
+    try {
+      const snapshotPendingUploadsForExport = vi.fn(() => trackLocalBackupUiRestoreWriterPromise(
+        ownerUserId, 'attachment-outbox', async () => ({ records: [], legacyEvidence: [] }),
+      ));
+      const reader = createReader({
+        attachmentUploadOutbox: { snapshotPendingUploadsForExport } as never,
+      });
+
+      await expect(reader.readLocalState(ownerUserId, new Set(['project-1'])))
+        .rejects.toBeInstanceOf(LocalBackupUiRestoreWriterPausedError);
+      expect(snapshotPendingUploadsForExport).toHaveBeenCalledWith(ownerUserId);
+    } finally {
+      await handle.abortBeforeMutation();
+    }
+  });
+
+  it('keeps the reload checkpoint path compatible when the attachment outbox is unavailable', async () => {
+    const checkpoint = await createReader({ attachmentUploadOutbox: null })
+      .readReloadCheckpointState('user-1', new Set(['project-1']));
+
+    expect(checkpoint.localState).not.toHaveProperty('attachmentUploadOutbox');
+  });
+
+  it('uses the strict export snapshot rather than the tolerant list path', async () => {
+    const snapshotPendingUploadsForExport = vi.fn().mockResolvedValue({ records: [], legacyEvidence: [] });
     const reader = createReader({
-      attachmentUploadOutbox: { listPendingUploads },
+      attachmentUploadOutbox: { snapshotPendingUploadsForExport } as never,
     });
 
-    const localState = await reader.readLocalState(null, new Set(['project-1']));
+    const state = await reader.readLocalState('user-1', new Set(['project-1']));
 
-    expect(listPendingUploads).not.toHaveBeenCalled();
-    expect(localState.attachmentUploadOutbox).toEqual([]);
+    expect(snapshotPendingUploadsForExport).toHaveBeenCalledWith('user-1');
+    expect(state.attachmentUploadOutbox).toEqual([]);
+  });
+
+  it('fails closed rather than exporting attachment uploads without an owner scope', async () => {
+    await expect(createReader().readLocalState(null, new Set(['project-1'])))
+      .rejects.toThrow(/attachment upload outbox/i);
   });
 
   it('exports Legacy Retry Review from only the captured owner bucket', async () => {
@@ -985,6 +2298,40 @@ describe('DisasterBackupLocalStateReader', () => {
     expect(localState.legacyRetryReview).toEqual([ownerRecord]);
     expect(localState.dataSafety?.replayPlan.steps.map(step => step.operationId))
       .not.toContain('operation-review-owner');
+  });
+
+  it('exports archived legacy review marks from only the captured owner bucket', async () => {
+    const ownerMark = {
+      evidenceDigest: `sha256:${'a'.repeat(64)}`,
+      operationId: 'operation-review-owner',
+      id: 'retry-review-owner',
+      reason: 'terminal outcome requires review',
+      quarantinedAt: '2026-06-16T00:00:00.000Z',
+      archivedAt: '2026-06-17T00:00:00.000Z',
+      exportToken: 'export-token-owner',
+      exportedAt: '2026-06-17T00:00:00.000Z',
+    };
+    const foreignMark = { ...ownerMark, evidenceDigest: `sha256:${'b'.repeat(64)}`, exportToken: 'export-token-foreign' };
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-1', JSON.stringify({
+      schemaVersion: 1, marks: [ownerMark],
+    }));
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-2', JSON.stringify({
+      schemaVersion: 1, marks: [foreignMark],
+    }));
+
+    const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+    expect(localState.legacyRetryReviewArchive).toEqual([ownerMark]);
+  });
+
+  it('fails the local-state export instead of omitting malformed owner archive marks', async () => {
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-archive.user-1', JSON.stringify({
+      schemaVersion: 1,
+      marks: [{ evidenceDigest: 'not-a-digest' }],
+    }));
+
+    await expect(createReader().readLocalState('user-1', new Set(['project-1'])))
+      .rejects.toThrow(/Legacy Retry Review archive read failed|archive/i);
   });
 
   it('exports only the current owner raw and reports unknown/foreign evidence without payloads', async () => {
@@ -1028,4 +2375,375 @@ describe('DisasterBackupLocalStateReader', () => {
     expect(serialized).not.toContain('foreign raw');
     expect(serialized).not.toContain('user-2');
   });
+
+  it('classifies malformed legacy RetryQueue rows as typed raw-inspect errors without payload detail', async () => {
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify([
+      {
+        id: 'retry-bad-row',
+        operationId: 'operation-retry-bad',
+        sourceUserId: 'user-1',
+        type: 'task',
+        operation: 'upsert',
+        data: { id: 'task-bad-row', content: 'kept out of the message' },
+        projectId: 'project-1',
+        retryCount: 0,
+        createdAt: 'not-a-number',
+      },
+    ]));
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { code?: string }).code).toBe(RETRY_QUEUE_ITEM_INVALID_CODE);
+    expect(retryQueueRawInspectReasonOf(error)).toBe('retry-queue-item-invalid');
+    expect((error as { field?: string }).field).toBe('createdAt');
+    expect((error as Error).message).toBe('RetryQueue item is not restorable: createdAt');
+    expect((error as Error).message).not.toContain('retry-bad-row');
+    expect((error as Error).message).not.toContain('not-a-number');
+  });
+
+
+  it('classifies a non-record IndexedDB RetryQueue row as a typed raw-inspect error', async () => {
+    await seedStore(
+      'nanoflow-retry-queue',
+      2,
+      db => {
+        if (db.objectStoreNames.contains('offline_mutation_queue')) {
+          db.deleteObjectStore('offline_mutation_queue');
+        }
+        db.createObjectStore('offline_mutation_queue');
+      },
+      db => new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('offline_mutation_queue', 'readwrite');
+        tx.objectStore('offline_mutation_queue').put(42, 'non-record-key');
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      }),
+    );
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { code?: string }).code).toBe(RETRY_QUEUE_ITEM_INVALID_CODE);
+    expect((error as { field?: string }).field).toBe('item');
+    expect((error as Error).message).toBe('RetryQueue item is not restorable: item');
+  });
+
+  it('classifies a non-record localStorage RetryQueue row as a typed raw-inspect error', async () => {
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify([42]));
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { field?: string }).field).toBe('item');
+  });
+
+
+  it('skips foreign payloads before scanning and fails unknown owners typed', async () => {
+    const foreign = createRetryQueueItem({ sourceUserId: 'user-2' });
+    (foreign.data as Record<string, unknown>)['z'] = BigInt(1);
+    const owner = createRetryQueueItem({ sourceUserId: 'user-1' });
+    await seedRetryQueue([foreign, owner]);
+
+    const state = await createReader().readLocalState('user-1', new Set(['project-1']));
+    expect(state.retryQueue).toHaveLength(1);
+
+    const blank = createRetryQueueItem({ sourceUserId: '   ' });
+    await seedRetryQueue([blank]);
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { field?: string }).field).toBe('sourceUserId');
+  });
+
+  it('fails owner rows closed on a fatal verdict and leaves the stored row untouched', async () => {
+    const owner = createRetryQueueItem({ sourceUserId: 'user-1' });
+    (owner.data as Record<string, unknown>)['z'] = BigInt(1);
+    await seedRetryQueue([owner]);
+    const before = await new Promise<unknown[]>((resolve, reject) => {
+      const request = indexedDB.open('nanoflow-retry-queue', 1);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('offline_mutation_queue', 'readonly');
+        const get = tx.objectStore('offline_mutation_queue').getAll();
+        get.onsuccess = () => { resolve(get.result as unknown[]); db.close(); };
+        get.onerror = () => { reject(get.error); db.close(); };
+      };
+      request.onerror = () => reject(request.error);
+    });
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { reason?: string }).reason).toBe('retry-queue-row-fatal');
+    expect((error as { fatal?: string }).fatal).toBe('bigint');
+    expect((error as Error).message).not.toContain('entity-');
+  });
+
+
+  it.each([
+    ['depth-limit', () => {
+      const row = createRetryQueueItem();
+      let cursor: Record<string, unknown> = {};
+      const root = cursor;
+      for (let index = 0; index < 300; index += 1) {
+        const next: Record<string, unknown> = {};
+        cursor['n'] = next;
+        cursor = next;
+      }
+      (row.data as unknown as Record<string, unknown>)['chain'] = root;
+      return row;
+    }],
+    ['nodes-limit', () => {
+      const row = createRetryQueueItem();
+      const data = row.data as unknown as Record<string, unknown>;
+      for (let index = 0; index < 6000; index += 1) data['k' + index] = index;
+      return row;
+    }],
+    ['path-length', () => {
+      const row = createRetryQueueItem();
+      const data = row.data as unknown as Record<string, unknown>;
+      data['x'.repeat(1100)] = 1;
+      return row;
+    }],
+  ] as const)('fails owner rows closed on %s', async (fatal, build) => {
+    await seedRetryQueue([build()]);
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect(isRetryQueueRawInspectError(error)).toBe(true);
+    expect((error as { reason?: string }).reason).toBe('retry-queue-row-fatal');
+    expect((error as { fatal?: string }).fatal).toBe(fatal);
+  });
+
+
+  function readRetryQueueIndexedDbRows(): Promise<unknown[]> {
+    return new Promise((resolve, reject) => {
+      const request = indexedDB.open('nanoflow-retry-queue', 1);
+      request.onsuccess = () => {
+        const db = request.result;
+        const tx = db.transaction('offline_mutation_queue', 'readonly');
+        const getAll = tx.objectStore('offline_mutation_queue').getAll();
+        getAll.onsuccess = () => { resolve(getAll.result as unknown[]); db.close(); };
+        getAll.onerror = () => { reject(getAll.error); db.close(); };
+      };
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  function seedRetryQueueLocalStorage(row: unknown): void {
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify([row]));
+  }
+
+  it('treats an IDB Date and the same instant as an ISO string as equal', async () => {
+    const idbRow = createRetryQueueItem({ id: 'date-equal', operationId: 'operation-date-equal' });
+    (idbRow.data as unknown as Record<string, unknown>)['date'] = new Date(0);
+    await seedRetryQueue([idbRow]);
+    seedRetryQueueLocalStorage({ ...idbRow, data: { ...idbRow.data, date: '1970-01-01T00:00:00.000Z' } });
+
+    const state = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+    expect(state.retryQueue).toHaveLength(1);
+  });
+
+  it('keeps Date and an empty object divergent', async () => {
+    const idbRow = createRetryQueueItem({ id: 'date-object', operationId: 'operation-date-object' });
+    (idbRow.data as unknown as Record<string, unknown>)['date'] = new Date(0);
+    await seedRetryQueue([idbRow]);
+    seedRetryQueueLocalStorage({ ...idbRow, data: { ...idbRow.data, date: {} } });
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect((error as { code?: string } | null)?.code).toBe(RETRY_QUEUE_EXPORT_DIVERGENCE_CODE);
+  });
+
+  it('treats an invalid Date and null as equal', async () => {
+    const idbRow = createRetryQueueItem({ id: 'date-invalid', operationId: 'operation-date-invalid' });
+    (idbRow.data as unknown as Record<string, unknown>)['date'] = new Date(Number.NaN);
+    await seedRetryQueue([idbRow]);
+    seedRetryQueueLocalStorage({ ...idbRow, data: { ...idbRow.data, date: null } });
+
+    const state = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+    expect(state.retryQueue).toHaveLength(1);
+  });
+
+  it('expands a small shared DAG within budget and preserves the JSON value', async () => {
+    const idbRow = createRetryQueueItem({ id: 'dag-small', operationId: 'operation-dag-small' });
+    let node: Record<string, unknown> = { leaf: true };
+    for (let index = 0; index < 5; index += 1) node = { a: node, b: node };
+    (idbRow.data as unknown as Record<string, unknown>)['graph'] = node;
+    await seedRetryQueue([idbRow]);
+    const lsRow = JSON.parse(JSON.stringify(idbRow));
+    seedRetryQueueLocalStorage(lsRow);
+
+    const state = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+    expect(state.retryQueue).toHaveLength(1);
+    const [exportedItem] = state.retryQueue ?? [];
+    expect(JSON.stringify(exportedItem)).toBe(JSON.stringify(lsRow));
+  });
+
+  it('fails a large shared DAG closed on the node budget without touching IDB', async () => {
+    const idbRow = createRetryQueueItem({ id: 'dag-large', operationId: 'operation-dag-large' });
+    let node: Record<string, unknown> = { leaf: true };
+    for (let index = 0; index < 13; index += 1) node = { a: node, b: node };
+    (idbRow.data as unknown as Record<string, unknown>)['graph'] = node;
+    await seedRetryQueue([idbRow]);
+    seedRetryQueueLocalStorage({ ...idbRow, data: { ...idbRow.data, graph: { leaf: true } } });
+    const before = await readRetryQueueIndexedDbRows();
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect((error as { reason?: string } | null)?.reason).toBe('retry-queue-row-fatal');
+    expect((error as { fatal?: string } | null)?.fatal).toBe('nodes-limit');
+    expect(await readRetryQueueIndexedDbRows()).toEqual(before);
+  });
+
+  it('fails a recursive self-reference closed on cycle without touching IDB', async () => {
+    const idbRow = createRetryQueueItem({ id: 'dag-cycle', operationId: 'operation-dag-cycle' });
+    const data = idbRow.data as unknown as Record<string, unknown>;
+    data['self'] = data;
+    await seedRetryQueue([idbRow]);
+    const before = await readRetryQueueIndexedDbRows();
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect((error as { reason?: string } | null)?.reason).toBe('retry-queue-row-fatal');
+    expect((error as { fatal?: string } | null)?.fatal).toBe('cycle');
+    expect(await readRetryQueueIndexedDbRows()).toEqual(before);
+  });
+
+
+  it('never invokes own Date toJSON or toISOString overrides in canonical output', () => {
+    const date = new Date(0) as Date & { toJSON?: () => string; toISOString?: () => string };
+    let toJsonCalls = 0;
+    let toIsoCalls = 0;
+    date.toJSON = () => {
+      toJsonCalls += 1;
+      return 'custom-json';
+    };
+    date.toISOString = () => {
+      toIsoCalls += 1;
+      return 'custom-iso';
+    };
+
+    expect(stableStringify({ when: date })).toBe('{"when":"1970-01-01T00:00:00.000Z"}');
+    expect(toJsonCalls).toBe(0);
+    expect(toIsoCalls).toBe(0);
+
+    const invalid = new Date(Number.NaN) as Date & { toJSON?: () => string };
+    let invalidJsonCalls = 0;
+    invalid.toJSON = () => {
+      invalidJsonCalls += 1;
+      return 'custom';
+    };
+    expect(stableStringify({ when: invalid })).toBe('{"when":null}');
+    expect(invalidJsonCalls).toBe(0);
+  });
+
+
+  it('renders array holes and undefined as JSON null without colliding with empty arrays', () => {
+    expect(stableStringify(new Array(1))).toBe('[null]');
+    expect(stableStringify([])).toBe('[]');
+    expect(stableStringify([undefined])).toBe('[null]');
+    expect(stableStringify(new Array(1))).not.toBe(stableStringify([]));
+  });
+
+  it('counts every array slot against the canonical node budget', () => {
+    let thrown: unknown = null;
+    try {
+      stableStringify(new Array(6000));
+    } catch (error) {
+      thrown = error;
+    }
+    expect((thrown as { reason?: string }).reason).toBe('retry-queue-row-fatal');
+    expect((thrown as { fatal?: string }).fatal).toBe('nodes-limit');
+  });
+
+  it.each([
+    ['nan', Number.NaN],
+    ['infinity', Number.POSITIVE_INFINITY],
+    ['map', new Map([['k', 1]])],
+    ['set', new Set([1])],
+    ['typedarray', new Uint8Array([1])],
+  ] as const)('fails owner rows with %s closed and leaves IDB untouched', async (fatal, value) => {
+    const row = createRetryQueueItem({ id: 'fatal-' + fatal, operationId: 'operation-fatal-' + fatal });
+    (row.data as unknown as Record<string, unknown>)['value'] = value;
+    await seedRetryQueue([row]);
+    const before = await readRetryQueueIndexedDbRows();
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect((error as { reason?: string } | null)?.reason).toBe('retry-queue-row-fatal');
+    expect((error as { fatal?: string } | null)?.fatal).toBe(fatal);
+    expect(await readRetryQueueIndexedDbRows()).toEqual(before);
+  });
+
+  it.each([
+    ['sparse-array', (() => { const sparse = [1]; sparse.length = 2; return sparse; })()],
+    ['array-undefined', [undefined]],
+    ['object-undefined', { id: 'entity-undefined-key', unknown: undefined }],
+  ] as const)('fails %s rows closed in the complete reader', async (label, data) => {
+    const row = createRetryQueueItem({ id: 'fatal-' + label, operationId: 'operation-fatal-' + label });
+    row.data = data as unknown as typeof row.data;
+    await seedRetryQueue([row]);
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect((error as { reason?: string } | null)?.reason).toBe('retry-queue-row-fatal');
+  });
+
+
+  it('bounds a single-source shared DAG without a duplicate identity', async () => {
+    const row = createRetryQueueItem({ id: 'dag-single-large', operationId: 'operation-dag-single-large' });
+    let node: Record<string, unknown> = { leaf: true };
+    for (let index = 0; index < 13; index += 1) node = { a: node, b: node };
+    (row.data as unknown as Record<string, unknown>)['graph'] = node;
+    await seedRetryQueue([row]);
+    const before = await readRetryQueueIndexedDbRows();
+
+    const error = await createReader()
+      .readLocalState('user-1', new Set(['project-1']))
+      .then(() => null, (rejected: unknown) => rejected);
+
+    expect((error as { reason?: string } | null)?.reason).toBe('retry-queue-row-fatal');
+    expect((error as { fatal?: string } | null)?.fatal).toBe('nodes-limit');
+    expect(await readRetryQueueIndexedDbRows()).toEqual(before);
+  });
+
+  it('keeps a single-source small shared DAG value intact', async () => {
+    const row = createRetryQueueItem({ id: 'dag-single-small', operationId: 'operation-dag-single-small' });
+    let node: Record<string, unknown> = { leaf: true };
+    for (let index = 0; index < 5; index += 1) node = { a: node, b: node };
+    (row.data as unknown as Record<string, unknown>)['graph'] = node;
+    await seedRetryQueue([row]);
+
+    const state = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+    expect(state.retryQueue).toHaveLength(1);
+    const [exported] = state.retryQueue ?? [];
+    expect(JSON.stringify(exported)).toBe(JSON.stringify(JSON.parse(JSON.stringify(row))));
+  });
+
 });

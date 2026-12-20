@@ -55,7 +55,9 @@ export class BeforeUnloadManagerService {
 
   /** 是否已初始化 */
   private initialized = false;
-  private suppressNextBeforeUnloadConfirmation = false;
+  private suppressNextBeforeUnloadConfirmationUntil: number | null = null;
+  private static readonly SUPPRESS_CONFIRMATION_DEFAULT_MS = 1000;
+  private static readonly SUPPRESS_CONFIRMATION_MAX_MS = 5000;
   private passiveUnloadFlushedThisTask = false;
   private passiveUnloadDedupeResetTimer: ReturnType<typeof setTimeout> | null = null;
   private listenerGeneration = 0;
@@ -82,7 +84,7 @@ export class BeforeUnloadManagerService {
       this.listenerGeneration += 1;
       this.teardownEventListeners();
       this.initialized = false;
-      this.suppressNextBeforeUnloadConfirmation = false;
+      this.suppressNextBeforeUnloadConfirmationUntil = null;
       throw error;
     }
   }
@@ -130,9 +132,22 @@ export class BeforeUnloadManagerService {
    * 跳过下一次 beforeunload 确认弹窗，但仍执行保存回调。
    * 用于用户已明确点击的系统回跳/深链跳转，避免浏览器二次确认拦截业务回调。
    */
-  suppressNextConfirmation(): void {
-    this.suppressNextBeforeUnloadConfirmation = true;
-    this.debugSafely('下一次 BeforeUnload 确认弹窗已跳过');
+  suppressNextConfirmation(ttlMs = BeforeUnloadManagerService.SUPPRESS_CONFIRMATION_DEFAULT_MS): void {
+    const boundedTtl = Number.isFinite(ttlMs)
+      ? Math.min(Math.max(ttlMs, 0), BeforeUnloadManagerService.SUPPRESS_CONFIRMATION_MAX_MS)
+      : BeforeUnloadManagerService.SUPPRESS_CONFIRMATION_DEFAULT_MS;
+    this.suppressNextBeforeUnloadConfirmationUntil = Date.now() + boundedTtl;
+    this.debugSafely('下一次 BeforeUnload 确认弹窗已跳过', { ttlMs: boundedTtl });
+  }
+
+  /**
+   * 取消尚未消费的确认跳过。
+   * 导航派发抛错或被用户放弃时调用，避免后续真实卸载误跳过未保存确认。
+   */
+  clearSuppressedConfirmation(): void {
+    if (this.suppressNextBeforeUnloadConfirmationUntil === null) return;
+    this.suppressNextBeforeUnloadConfirmationUntil = null;
+    this.debugSafely('BeforeUnload 确认跳过已取消');
   }
 
   // ==================== 私有方法 ====================
@@ -148,10 +163,12 @@ export class BeforeUnloadManagerService {
       }
 
       const needConfirm = this.executeCallbacks();
-      const suppressConfirmation = this.suppressNextBeforeUnloadConfirmation;
-      if (e) {
-        this.suppressNextBeforeUnloadConfirmation = false;
-      }
+      // Active unload consumes the one-shot suppression; passive pagehide keeps it
+      // for the beforeunload that may follow. Expiry prevents a silently blocked
+      // external-scheme navigation from suppressing a much later real unload.
+      const suppressConfirmation = e
+        ? this.consumeSuppressedConfirmation()
+        : this.isSuppressedConfirmationActive();
 
       if (needConfirm && e) {
         if (suppressConfirmation) {
@@ -222,11 +239,27 @@ export class BeforeUnloadManagerService {
 
     this.listenerGeneration += 1;
     this.callbacks = [];
-    this.suppressNextBeforeUnloadConfirmation = false;
+    this.suppressNextBeforeUnloadConfirmationUntil = null;
     this.resetPassiveUnloadDedupe();
     this.initialized = false;
     this.teardownEventListeners();
     this.debugSafely('BeforeUnloadManager 已清理');
+  }
+
+  private isSuppressedConfirmationActive(): boolean {
+    const until = this.suppressNextBeforeUnloadConfirmationUntil;
+    if (until === null) return false;
+    if (Date.now() > until) {
+      this.suppressNextBeforeUnloadConfirmationUntil = null;
+      return false;
+    }
+    return true;
+  }
+
+  private consumeSuppressedConfirmation(): boolean {
+    const active = this.isSuppressedConfirmationActive();
+    this.suppressNextBeforeUnloadConfirmationUntil = null;
+    return active;
   }
 
   private schedulePassiveUnloadDedupeReset(): void {

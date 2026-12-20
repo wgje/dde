@@ -11,15 +11,83 @@ import {
   type ConflictRecord,
 } from './conflict-storage.helpers';
 import type { Project, Task } from '../models';
-import type { DeadLetterItem } from './action-queue.types';
+import type { RetryQueueItem } from '../core-bridge';
+import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import { archiveResolvedProjectConflictsInDatabase, decodeFocusConflictArchiveRecord, type FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
-import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
+import { projectArchiveJsonValue, restoreProjectArchiveUndefined } from './project-conflict-archive-json.helpers';
+import {
+  projectConflictResolutionEvidence,
+  type ProjectConflictResolutionSettlementInput,
+} from './project-conflict-resolution-settlement.helpers';
 import { createProjectConflictRecordFingerprint } from './conflict-storage.helpers';
+import {
+  createRemoteProjectSelection,
+  readRemoteProjectSelection,
+} from './project-operation-conflict-remote-settlement.controller';
+import { resumeStoredConflictHandoff } from './project-operation-conflict-handoff-resume.controller';
 
 const owner = 'remote-choice-owner';
 const projectId = 'remote-choice-project';
+const V1_PREFIX = 'remote-project-selection:v1:';
+const V2_PREFIX = 'remote-project-selection:v2:';
 const databases: IDBDatabase[] = [];
 afterEach(() => { for (const db of databases.splice(0)) db.close(); });
+
+type HeadRemoteSelection = ProjectConflictResolutionSettlementInput & {
+  schemaVersion: number;
+  choice: string;
+  conflictRecord: ConflictRecord;
+  conflictRecordUndefinedPaths?: string[][];
+  reservationConflictRecord: ConflictRecord;
+  reservationConflictUndefinedPaths?: string[][];
+  selectedProject: Project;
+  localProjectAtSelection: Project;
+};
+
+/** Exact pre-v2 decoder fixture from HEAD; v2 prefixes must not match it. */
+function readLegacyV1RemoteProjectSelection(record: ConflictRecord): HeadRemoteSelection | null {
+  const handoff = record.localHandoff;
+  if (!handoff?.payloadDigest.startsWith(V1_PREFIX)) return null;
+  try {
+    const selection = JSON.parse(handoff.payloadDigest.slice(V1_PREFIX.length)) as HeadRemoteSelection;
+    if (selection.schemaVersion !== 1 || selection.choice !== 'remote-project-selection'
+      || selection.ownerUserId !== record.ownerUserId || selection.projectId !== record.projectId
+      || selection.ownerUserId !== handoff.ownerUserId || selection.projectId !== handoff.projectId
+      || selection.actionId !== handoff.actionId || selection.operationId !== handoff.operationId
+      || createProjectConflictRecordFingerprint(restoreProjectArchiveUndefined(selection.reservationConflictRecord,
+        selection.reservationConflictUndefinedPaths)) !== handoff.conflictFingerprint
+      || selection.selectedProject?.id !== record.projectId || selection.localProjectAtSelection?.id !== record.projectId
+      || !Array.isArray(selection.selectedProject.tasks) || !Array.isArray(selection.selectedProject.connections)
+      || !projectConflictResolutionEvidence({ ...selection, payloadDigest: handoff.payloadDigest })
+      || createProjectConflictRecordFingerprint(projectArchiveJsonValue(record))
+        !== createProjectConflictRecordFingerprint(selection.reservationConflictRecord)) return null;
+    return { ...selection };
+  } catch {
+    return null;
+  }
+}
+
+function createStoredSelectionRecord(
+  original: ConflictRecord,
+  selection: ReturnType<typeof createRemoteProjectSelection>,
+  state: 'required' | 'reserved',
+  reservationId = 'reservation-v1',
+): ConflictRecord {
+  return {
+    ...original,
+    localHandoff: {
+      kind: 'resolved-project-conflict',
+      state,
+      ownerUserId: owner,
+      projectId,
+      actionId: selection.actionId,
+      operationId: selection.operationId,
+      payloadDigest: selection.payloadDigest,
+      conflictFingerprint: selection.conflictFingerprint,
+      ...(state === 'required' ? {} : { reservationId }),
+    },
+  };
+}
 
 async function harness() {
   const context = createProjectOperationServiceSpecContext();
@@ -98,6 +166,124 @@ async function harness() {
 }
 
 describe('remote project choice durable local settlement', () => {
+  it('round-trips aligned archive provenance and rejects unknown guards without changing explicit choices', () => {
+    const local = createProject({ id: projectId, name: 'Original local', version: 2 });
+    const selected = createProject({ id: projectId, name: 'Selected fresh remote', version: 7 });
+    const original: ConflictRecord = {
+      projectId,
+      ownerUserId: owner,
+      localProject: local,
+      remoteProject: createProject({ id: projectId, name: 'Earlier remote', version: 3 }),
+      remoteSnapshotFresh: true,
+      localVersion: 2,
+      remoteVersion: 3,
+      conflictedAt: '2026-12-01T10:10:00Z',
+      reason: 'version_mismatch',
+    };
+    const aligned = createRemoteProjectSelection(
+      owner, original, selected, local, original, { requiresAlignedArchiveQueueProof: true },
+    );
+    expect(aligned.payloadDigest.startsWith(V2_PREFIX)).toBe(true);
+    expect(aligned.selection.schemaVersion).toBe(2);
+    const record: ConflictRecord = {
+      ...original,
+      localHandoff: {
+        kind: 'resolved-project-conflict',
+        state: 'required',
+        ownerUserId: owner,
+        projectId,
+        actionId: aligned.actionId,
+        operationId: aligned.operationId,
+        payloadDigest: aligned.payloadDigest,
+        conflictFingerprint: aligned.conflictFingerprint,
+      },
+    };
+
+    const parsed = readRemoteProjectSelection(record);
+    expect(parsed?.requiresAlignedArchiveQueueProof).toBe(true);
+    expect(parsed?.selection.archiveGuard).toBe('aligned-confirmation');
+
+    const invalidSelection = JSON.parse(aligned.payloadDigest.slice(V2_PREFIX.length)) as Record<string, unknown>;
+    invalidSelection['archiveGuard'] = 'unknown-guard';
+    expect(readRemoteProjectSelection({
+      ...record,
+      localHandoff: {
+        ...record.localHandoff!,
+        payloadDigest: V2_PREFIX + JSON.stringify(invalidSelection),
+      },
+    })).toBeNull();
+
+    const explicit = createRemoteProjectSelection(owner, original, selected, local, original);
+    const parsedExplicit = readRemoteProjectSelection({
+      ...record,
+      localHandoff: {
+        ...record.localHandoff!,
+        actionId: explicit.actionId,
+        operationId: explicit.operationId,
+        payloadDigest: explicit.payloadDigest,
+        conflictFingerprint: explicit.conflictFingerprint,
+      },
+    });
+    expect(explicit.payloadDigest.startsWith(V1_PREFIX)).toBe(true);
+    expect(parsedExplicit?.requiresAlignedArchiveQueueProof).toBe(false);
+    expect(parsedExplicit?.selection.schemaVersion).toBe(1);
+    expect(parsedExplicit?.selection.archiveGuard).toBeUndefined();
+  });
+
+  it('keeps v2 aligned selections out of the legacy v1 decoder and retains evidence when generic resume has no action', async () => {
+    const local = createProject({ id: projectId, name: 'Original local', version: 2 });
+    const selected = createProject({ id: projectId, name: 'Selected fresh remote', version: 7 });
+    const original: ConflictRecord = {
+      projectId,
+      ownerUserId: owner,
+      localProject: local,
+      remoteProject: createProject({ id: projectId, name: 'Earlier remote', version: 3 }),
+      remoteSnapshotFresh: true,
+      localVersion: 2,
+      remoteVersion: 3,
+      conflictedAt: '2026-12-01T10:10:00Z',
+      reason: 'version_mismatch',
+    };
+    const aligned = createRemoteProjectSelection(
+      owner, original, selected, local, original, { requiresAlignedArchiveQueueProof: true },
+    );
+    const record = createStoredSelectionRecord(original, aligned, 'reserved', 'reservation-v2');
+    const before = structuredClone(record);
+
+    expect(aligned.payloadDigest.startsWith(V2_PREFIX)).toBe(true);
+    expect(readLegacyV1RemoteProjectSelection(record)).toBeNull();
+
+    const explicit = createRemoteProjectSelection(owner, original, selected, local, original);
+    const explicitRecord = createStoredSelectionRecord(original, explicit, 'reserved', 'reservation-v1');
+    expect(explicitRecord.localHandoff?.payloadDigest.startsWith(V1_PREFIX)).toBe(true);
+    expect(readLegacyV1RemoteProjectSelection(explicitRecord)).not.toBeNull();
+
+    const requestRecovery = vi.fn(() => true);
+    const clearCompleted = vi.fn(async () => ({ status: 'committed' as const }));
+    const outcome = await resumeStoredConflictHandoff(
+      {
+        projectId,
+        storedConflict: record,
+        sessionContext: { ownerUserId: owner, sessionGeneration: 1 },
+      },
+      {
+        isSessionCurrent: () => true,
+        getRemainingConflict: async () => record,
+        getQueueStorageLoadState: () => 'loaded',
+        getPendingActionsForProject: () => [],
+        requestRecovery,
+        clearCompleted,
+        getActiveConflict: () => null,
+        clearActiveConflict: vi.fn(),
+      },
+    );
+
+    expect(outcome).toEqual({ status: 'action-missing' });
+    expect(requestRecovery).not.toHaveBeenCalled();
+    expect(clearCompleted).not.toHaveBeenCalled();
+    expect(record).toEqual(before);
+  });
+
   it('settles a stored dashboard conflict with no active popup conflict', async () => {
     const h = await harness();
     h.mockSyncCoordinator.conflictData.mockReturnValue(null);
@@ -106,6 +292,125 @@ describe('remote project choice durable local settlement', () => {
     expect(h.getProjects()[0].name).toBe(h.selected.name);
     expect(await h.read()).toMatchObject({ acknowledged: true });
     expect(h.mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
+  });
+
+  it('supersedes pending project mutations after a durable remote choice is reserved', async () => {
+    const h = await harness();
+    let pending: QueuedAction[] = [{
+      id: 'pending-project-update',
+      operationId: crypto.randomUUID(),
+      entityType: 'project' as const,
+      type: 'update' as const,
+      entityId: projectId,
+      payload: { sourceUserId: owner, project: h.local },
+      timestamp: Date.now(),
+      retryCount: 0,
+      syncState: 'pending_sync' as const,
+    }];
+    h.queue.getPendingActionsForProject.mockImplementation(() => pending);
+    h.queue.getProjectPendingWriteState.mockImplementation(() => pending.length > 0 ? 'pending' : 'clear');
+    h.queue.discardActions.mockImplementation(() => {
+      pending = [];
+      return 1;
+    });
+
+    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(true);
+    expect(h.queue.getProjectPendingWriteState).toHaveBeenCalledWith(projectId, owner);
+    expect(h.queue.discardActions).toHaveBeenCalledOnce();
+    expect(h.getProjects()[0].name).toBe(h.selected.name);
+    expect(await h.read()).toMatchObject({ acknowledged: true });
+  });
+
+
+  it('blocks mixed ActionQueue and RetryQueue pending state before removing either queue', async () => {
+    const h = await harness();
+    let pending: QueuedAction[] = [{
+      id: 'mixed-pending-project-action',
+      operationId: crypto.randomUUID(),
+      entityType: 'project',
+      type: 'update',
+      entityId: projectId,
+      payload: { sourceUserId: owner, project: h.local },
+      timestamp: Date.now(),
+      retryCount: 0,
+      syncState: 'pending_sync',
+    }];
+    const retryItem: RetryQueueItem = {
+      id: 'mixed-pending-project-retry',
+      type: 'project',
+      operation: 'upsert',
+      data: h.local,
+      retryCount: 1,
+      createdAt: Date.now(),
+      operationId: 'operation-mixed-project-retry',
+      sourceUserId: owner,
+    };
+    h.queue.getPendingActionsForProject.mockImplementation(() => pending);
+    h.queue.getProjectPendingWriteState.mockImplementation(() => pending.length > 0 ? 'pending' : 'clear');
+    h.queue.discardActions.mockImplementation(() => {
+      pending = [];
+      return 1;
+    });
+    h.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('pending');
+    h.mockRetryQueue.getOwnerItemsSnapshot.mockReturnValue({ status: 'ready', items: [retryItem] });
+    h.mockRetryQueue.hasProjectRetryForOwner.mockReturnValue(true);
+    h.mockRetryQueue.removeByProjectIdForOwner.mockReturnValue(1);
+    const before = await h.read();
+    if (!before) throw new Error('original conflict must be stored');
+
+    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(false);
+    expect(pending).toHaveLength(1);
+    expect(h.queue.discardActions).not.toHaveBeenCalled();
+    expect(h.mockRetryQueue.removeByProjectIdForOwner).not.toHaveBeenCalled();
+    expect(h.queue.settleResolvedProjectDeadLetters).not.toHaveBeenCalled();
+    expect(h.mockProjectState.updateProjects).not.toHaveBeenCalled();
+    expect(h.getProjects()[0].name).toBe(h.local.name);
+    const stored = await h.read();
+    expect(stored).toMatchObject({ acknowledged: false });
+    expect(stored?.localProject).toEqual(before.localProject);
+    expect(stored?.remoteProject).toEqual(before.remoteProject);
+    expect(stored?.localHandoff).toMatchObject({ state: 'reserved', ownerUserId: owner, projectId });
+  });
+
+  it('allows known pending retry storage for an explicit remote choice without granting it supersession authority', async () => {
+    const h = await harness();
+    const retryItem: RetryQueueItem = {
+      id: 'pending-project-retry',
+      type: 'project',
+      operation: 'upsert',
+      data: h.local,
+      retryCount: 1,
+      createdAt: Date.now(),
+      operationId: 'operation-pending-project-retry',
+      sourceUserId: owner,
+    };
+    h.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('pending');
+    h.mockRetryQueue.getOwnerItemsSnapshot.mockReturnValue({
+      status: 'ready',
+      items: [retryItem],
+    });
+
+    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(true);
+    expect(h.mockRetryQueue.getProjectPendingWriteState).toHaveBeenCalledWith(projectId, owner);
+    expect(h.queue.discardActions).not.toHaveBeenCalled();
+    expect(h.mockRetryQueue.removeByProjectIdForOwner).not.toHaveBeenCalled();
+    expect(h.getProjects()[0].name).toBe(h.selected.name);
+    expect(await h.read()).toMatchObject({ acknowledged: true });
+  });
+
+  it('blocks explicit remote settlement when owner storage load is unknown even if memory reports pending', async () => {
+    const h = await harness();
+    h.queue.getCurrentOwnerStorageLoadState.mockReturnValue('unknown');
+    h.queue.getProjectPendingWriteState.mockReturnValue('pending');
+    h.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('clear');
+    const before = await h.read();
+
+    expect(await h.service.resolveConflict(projectId, 'remote')).toBe(false);
+    expect(h.queue.discardActions).not.toHaveBeenCalled();
+    expect(h.queue.settleResolvedProjectDeadLetters).not.toHaveBeenCalled();
+    expect(h.mockProjectState.updateProjects).not.toHaveBeenCalled();
+    expect(h.getProjects()[0].name).toBe(h.local.name);
+    expect(await h.read()).toEqual(before);
   });
 
   it.each(['local', 'merge'] as const)('keeps the original dashboard evidence and separate fresh baseline for %s', async choice => {
@@ -123,21 +428,49 @@ describe('remote project choice durable local settlement', () => {
     expect(await h.read()).toMatchObject({ conflictedAt: h.original.conflictedAt });
   });
 
-  it('resumes the original stored dashboard choice while the popup remains absent', async () => {
+  it('blocks unknown retry storage on legacy resume and later resumes the same stored dashboard choice', async () => {
     const h = await harness();
     h.mockSyncCoordinator.conflictData.mockReturnValue(null);
     h.mockSyncCoordinator.loadSingleProjectFromCloud.mockResolvedValueOnce(h.selected);
     h.mockSyncCoordinator.core.saveOfflineSnapshotAndWait.mockRejectedValueOnce(new Error('quota'));
     expect(await h.service.resolveConflict(projectId, 'remote')).toBe(false);
-    const handoff = (await h.read())?.localHandoff;
+    const pending = await h.read();
+    const handoff = pending?.localHandoff;
     expect(handoff?.state).toBe('reserved');
+    expect(handoff?.payloadDigest).not.toContain('aligned-confirmation');
+
+    h.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('unknown');
+    expect(await h.service.resumeConflictResolution(projectId)).toBe(false);
+    expect(h.mockRetryQueue.getProjectPendingWriteState).toHaveBeenCalledWith(projectId, owner);
+    expect(h.queue.settleResolvedProjectDeadLetters).not.toHaveBeenCalled();
+    expect(h.mockProjectState.updateProjects).not.toHaveBeenCalled();
+    expect(h.getProjects()[0].name).toBe(h.local.name);
+    expect(await h.read()).toEqual(pending);
+
+    h.mockRetryQueue.getProjectPendingWriteState.mockReturnValue('clear');
     expect(await h.service.resumeConflictResolution(projectId)).toBe(true);
-    expect(h.mockSyncCoordinator.resolveConflict).toHaveBeenCalledOnce();
     expect(h.mockSyncCoordinator.loadSingleProjectFromCloud).toHaveBeenCalledOnce();
+    expect(h.queue.settleResolvedProjectDeadLetters).toHaveBeenCalledOnce();
     expect(h.queue.settleResolvedProjectDeadLetters.mock.calls.at(-1)?.[0]).toMatchObject({
-      actionId: handoff?.actionId, operationId: handoff?.operationId, payloadDigest: handoff?.payloadDigest,
+      actionId: handoff?.actionId,
+      operationId: handoff?.operationId,
+      payloadDigest: handoff?.payloadDigest,
+      conflictFingerprint: handoff?.conflictFingerprint,
     });
-    expect(await h.read()).toMatchObject({ acknowledged: true });
+    const completed = await h.read();
+    expect(completed).toMatchObject({ acknowledged: true });
+    expect(completed?.localHandoff).toBeUndefined();
+    expect(completed?.retiredLocalHandoffs).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        ownerUserId: owner,
+        projectId,
+        actionId: handoff?.actionId,
+        operationId: handoff?.operationId,
+        payloadDigest: handoff?.payloadDigest,
+        conflictFingerprint: handoff?.conflictFingerprint,
+        reservationId: handoff?.reservationId,
+      }),
+    ]));
   });
 
   it('does not retire the dashboard choice if a popup conflict arrives during persistence', async () => {

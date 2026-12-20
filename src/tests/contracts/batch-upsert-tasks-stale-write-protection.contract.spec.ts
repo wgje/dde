@@ -1,3 +1,4 @@
+import { stripReviewedMainAppendices } from './widget-register-atomic-init.spec-helpers';
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -297,7 +298,7 @@ describe('batch_upsert_tasks stale-write protection migration', () => {
   });
 
   it('init script keeps the task attention sidecar final-state overlay', () => {
-    const sql = normalize(readInitScript());
+    const sql = normalize(stripReviewedMainAppendices(readInitScript()));
 
     expect(sql).toContain('Task attention sidecar overlay (2026-06-05)');
     expect(sql).toContain('ADD COLUMN IF NOT EXISTS attention_meta jsonb');
@@ -313,7 +314,7 @@ describe('batch_upsert_tasks stale-write protection migration', () => {
   });
 
   it('init script preserves unset cognitive_load as NULL instead of defaulting to low', () => {
-    const sql = normalize(readInitScript());
+    const sql = normalize(stripReviewedMainAppendices(readInitScript()));
 
     expect(sql).toContain('ALTER TABLE public.tasks ALTER COLUMN cognitive_load DROP DEFAULT');
     expect(sql).not.toContain("cognitive_load TEXT DEFAULT 'low'");
@@ -396,7 +397,7 @@ describe('batch_upsert_tasks stale-write protection migration', () => {
     const migration = normalize(
       fs.existsSync(migrationAbsolutePath) ? fs.readFileSync(migrationAbsolutePath, 'utf8') : '',
     ).toLowerCase();
-    const init = normalize(readInitScript()).toLowerCase();
+    const init = normalize(stripReviewedMainAppendices(readInitScript())).toLowerCase();
     const manifest = JSON.parse(
       fs.readFileSync(path.join(process.cwd(), migrationManifestPath), 'utf8'),
     ) as {

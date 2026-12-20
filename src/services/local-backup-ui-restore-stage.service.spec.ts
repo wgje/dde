@@ -14,10 +14,21 @@ import type { QueuedAction } from './action-queue.types';
 import { ActionQueueStorageService } from './action-queue-storage.service';
 import { ConflictStorageService, type ConflictRecord } from './conflict-storage.service';
 import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-metadata-restore.service';
+import { IndexedDBService } from '../app/core/state/persistence';
+import { SyncStateService } from '../app/core/services/sync/sync-state.service';
+import { TombstoneService } from '../app/core/services/sync/tombstone.service';
+import { createOfflineCommandStore } from './sync/offline-command-store';
+import {
+  quarantineAttachmentCleanupEvidence,
+  readAttachmentCleanupQuarantineEnvelope,
+} from './attachment-cleanup-quarantine.helpers';
+import { captureLocalBackupUiRestorePreImage } from './local-backup-ui-restore-pre-image.service';
+import { readLocalStateRestoreSnapshot } from './data-safety-indexeddb-local-state';
 import type { OfflineCommandStoreExport } from './sync/offline-command-store';
 import { LocalBackupUiBlackBoxRestoreService } from './local-backup-ui-black-box-restore.service';
 import type { LocalBackupUiBlackBoxRestoreSnapshot } from './local-backup-ui-black-box-restore.types';
 import { convertBackupDataToExportData } from './import-backup-conversion.helpers';
+import { buildRetryQueueRemovalFenceStorageKey } from '../app/core/services/sync/retry-queue-fingerprint';
 import {
   LOCAL_BACKUP_UI_RESTORE_STAGES,
   type LocalBackupUiRestoreAuthorityWitness,
@@ -26,9 +37,26 @@ import {
 } from './local-backup-ui-restore-types';
 import type { LocalBackupUiRestoreStageOperationContext } from './local-backup-ui-restore-stage-protocol';
 import type {
+  LocalBackupUiRestoreActionQueuePreImage,
   LocalBackupUiRestoreRetryQueuePreImage,
   LocalBackupUiRestoreStageSnapshots,
 } from './local-backup-ui-restore-stage-snapshots';
+import {
+  captureLocalMutationRecoveryStoreSnapshot,
+  exportLocalMutationRecoveryEvidence,
+} from './local-mutation-data-safety-bridge';
+import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
+import {
+  deleteQueueBackupOwnerRecord,
+  readQueueBackupRows,
+  seedPreparedLocalMutationJournal,
+  writeQueueBackupRows,
+} from './local-mutation-recovery-full-backup.spec-helpers';
+import {
+  ownerScopedLegacyRetryReviewArchiveStorageKey,
+  serializeLegacyRetryReviewArchiveMarks,
+  type LegacyRetryReviewArchiveMark,
+} from './legacy-retry-review-backup.helpers';
 import {
   LocalBackupUiRestoreStageService,
   createLocalBackupUiRestoreStageOperations,
@@ -60,6 +88,243 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
   afterEach(() => {
     TestBed.resetTestingModule();
     vi.unstubAllGlobals();
+  });
+
+  it('accepts cleanup evidence as inspect-only metadata for the strict restore stage', () => {
+    const service = makeStageService();
+    const backup = makeConflictBackup();
+    backup.localState = {
+      ...backup.localState,
+      attachmentCleanupOutbox: [{
+        source: 'cleanup-outbox',
+        ownerUserId: OWNER_USER_ID,
+        path: OWNER_USER_ID + '/project-1/task-1/file.png',
+        operationId: 'cleanup-operation-1',
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:01:00.000Z',
+        sequence: 6,
+        attemptCount: 2,
+        bucketName: 'evidence-bucket',
+      }],
+    };
+
+    expect(() => service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    })).not.toThrow();
+  });
+
+  it('rejects malformed local mutation recovery evidence before project restore writes', async () => {
+    const prepareLocalBackupRestorePlan = vi.fn(async () => ({
+      projects: [],
+      externalSourceLinks: [],
+      importedCount: 0,
+    }));
+    const projectState = {
+      getProjectsWithCurrentData: vi.fn(() => []),
+      updateProjects: vi.fn(),
+    };
+    const service = makeStageService(
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      projectState,
+      { prepareLocalBackupRestorePlan },
+    );
+    const backup = makeConflictBackup();
+    backup.localState = {
+      ...backup.localState,
+      localMutationRecovery: {
+        schemaVersion: 1,
+        ownerUserId: OWNER_USER_ID,
+        evidence: [{ binding: 'sha256:tampered' }],
+      },
+    };
+    const marker = makeStageMarker();
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+
+    await expect(operations.apply('projects', makeContext(marker)))
+      .rejects.toThrow(/local mutation recovery/i);
+    expect(prepareLocalBackupRestorePlan).not.toHaveBeenCalled();
+    expect(projectState.updateProjects).not.toHaveBeenCalled();
+  });
+
+  it('restores local mutation recovery evidence inspect-only and rolls the store back with CAS', async () => {
+    const seeded = await seedPreparedLocalMutationJournal(OWNER_USER_ID, { withUndefined: true });
+    const recovery = await exportLocalMutationRecoveryEvidence(OWNER_USER_ID);
+    expect(recovery).toBeDefined();
+    const authority = new SnapshotDurableAuthority({ indexedDB: indexedDB as IDBFactory });
+    let committedCurrent: { candidateId: string; ordinal: number } | null;
+    try {
+      await authority.commit({ ownerUserId: OWNER_USER_ID, candidateId: seeded.candidateId });
+      committedCurrent = await authority.readCommittedCurrent(OWNER_USER_ID);
+    } finally {
+      authority.close();
+    }
+    expect(committedCurrent).toMatchObject({ candidateId: seeded.candidateId });
+
+    await deleteQueueBackupOwnerRecord(OWNER_USER_ID);
+    const prefix = `__local-mutation-inspect:${encodeURIComponent(OWNER_USER_ID)}:`;
+    const originalRow = {
+      id: `${prefix}original`,
+      kind: 'local-mutation-inspect',
+      schemaVersion: 1,
+      ownerUserId: OWNER_USER_ID,
+      marker: 'original-before-restore',
+    };
+    await writeQueueBackupRows([originalRow]);
+    const originalQueueRowIds = (await readQueueBackupRows())
+      .map(row => (row as { id?: unknown }).id)
+      .filter((id): id is string => typeof id === 'string')
+      .sort();
+    const recoverySnapshot = await captureLocalMutationRecoveryStoreSnapshot(
+      OWNER_USER_ID,
+      recovery,
+    );
+    expect(recoverySnapshot.rows).toEqual([originalRow]);
+    expect(recoverySnapshot.expectedWrites).toHaveLength(1);
+
+    const marker = makeStageMarker();
+    const actionQueuePreImage = marker.preImage.actionQueue as unknown as LocalBackupUiRestoreActionQueuePreImage;
+    actionQueuePreImage.localMutationRecoveryStoreSnapshot = recoverySnapshot;
+    const backup = makeConflictBackup();
+    backup.localState = {
+      ...backup.localState,
+      localMutationRecovery: recovery,
+    };
+    const participant = makeActionQueueRestore();
+    const operations = makeStageService().createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: participant,
+    });
+    operations.decodePreImage(marker);
+    const context = makeContext(marker);
+
+    await operations.apply('action-queue', context);
+    await operations.verifyApplied('action-queue', context);
+    const importedId = recoverySnapshot.expectedWrites?.[0];
+    const afterApply = await readQueueBackupRows();
+    expect(afterApply).toEqual(expect.arrayContaining([originalRow, importedId]));
+    expect(afterApply.some(row => (row as { id?: unknown }).id === `queue-backup:${OWNER_USER_ID}`)).toBe(false);
+    expect(participant.confirmPrepared).toHaveBeenCalledOnce();
+
+    const concurrentRow = {
+      id: `${prefix}concurrent`,
+      kind: 'local-mutation-inspect',
+      schemaVersion: 1,
+      ownerUserId: OWNER_USER_ID,
+      marker: 'written-during-restore',
+    };
+    await writeQueueBackupRows([concurrentRow]);
+    await operations.rollback('action-queue', context);
+
+    const afterRollback = await readQueueBackupRows();
+    expect(afterRollback.map(row => (row as { id?: unknown }).id).sort())
+      .toEqual([...originalQueueRowIds, concurrentRow.id].sort());
+    expect(afterRollback).not.toEqual(expect.arrayContaining([importedId]));
+    expect(participant.rollback).toHaveBeenCalledOnce();
+
+    const verifyAuthority = new SnapshotDurableAuthority({ indexedDB: indexedDB as IDBFactory });
+    try {
+      expect(await verifyAuthority.readCommittedCurrent(OWNER_USER_ID))
+        .toMatchObject({ candidateId: seeded.candidateId, ordinal: committedCurrent?.ordinal });
+    } finally {
+      verifyAuthority.close();
+    }
+  });
+
+  it('rejects new-format incomplete RetryQueue coverage before creating stage operations', () => {
+    const service = makeStageService();
+    const backup = makeConflictBackup();
+    backup.localState = {
+      ...backup.localState,
+      retryQueue: [],
+      retryQueueCoverage: {
+        schemaVersion: 1,
+        ownerUserId: OWNER_USER_ID,
+        retryQueueContainsMemoryRows: false,
+        ownerComplete: false,
+        disk: { indexedDB: 'parsed', localStorage: 'parsed' },
+        memory: {
+          source: 'memory',
+          status: 'partial',
+          ownerScoped: false,
+          complete: false,
+          ownerComplete: false,
+          provider: {
+            schemaVersion: 1,
+            status: 'active',
+            scopeId: 'memory-scope-1',
+            scopeKind: 'environment',
+            scopeGeneration: 1,
+            registrationEpoch: 1,
+            registrationCount: 1,
+            activeProviderCount: 1,
+            requestedScopeProviderCount: 1,
+          },
+          restorable: false,
+          mergedIntoRestorableQueue: false,
+          itemCount: 1,
+          ownerItemCount: 0,
+          foreignItemCount: 1,
+          unknownOwnerItemCount: 0,
+          unsupportedItemCount: 0,
+          memoryOnlyItemCount: 0,
+          conflictCount: 0,
+          unprovableItemCount: 0,
+          fullRecoveryEligible: false,
+          preservationFailure: null,
+        },
+        foreign: {
+          status: 'present',
+          memoryItemCount: 1,
+          indexedDBItemCount: 1,
+          localStorageItemCount: 1,
+          consistent: true,
+          excludedFromOwnerProjection: true,
+          payloadIncluded: false,
+        },
+        removalFences: {
+          source: 'localStorage',
+          storageKeyPrefix: 'nanoflow.retry-queue.removal-fence.',
+          scanStatus: 'missing',
+          ownerScoped: true,
+          complete: true,
+          stable: true,
+          scannedKeyCount: 0,
+          ownerEntryCount: 0,
+          pendingOwnerEntryCount: 0,
+          settledOwnerEntryCount: 0,
+          foreignEntryCount: 0,
+          malformedEntryCount: 0,
+          readErrorCount: 0,
+          legacyGlobalPresent: false,
+        },
+      },
+    };
+
+    expect(() => service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    })).toThrow(/RetryQueue/i);
   });
 
   it('binds all seven stages to durable read-back and their exact rollback slots', async () => {
@@ -406,6 +671,139 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     }
   });
 
+  it('preserves a backup removal fence journal and blocks queue restore instead of bypassing fences', async () => {
+    const item = makeRetryQueueItem(
+      '99999999-9999-4999-8999-999999999999',
+      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+    );
+    const record = {
+      schemaVersion: 1 as const,
+      ownerUserId: OWNER_USER_ID,
+      queueId: 'queue-restore-fence',
+      digest: '2'.repeat(64),
+      generation: 1,
+      state: 'settled' as const,
+      recordedAt: 88,
+    };
+    const storageKey = buildRetryQueueRemovalFenceStorageKey(record);
+    const raw = JSON.stringify(record, null, 2);
+    const journal = {
+      schemaVersion: 1 as const,
+      source: 'localStorage' as const,
+      storageKeyPrefix: 'nanoflow.retry-queue.removal-fences.v1.',
+      ownerUserId: OWNER_USER_ID,
+      capturedAt: '2026-12-16T00:00:00.000Z',
+      entries: [{ source: 'per-key' as const, storageKey, raw, record }],
+      coverage: {
+        source: 'localStorage' as const,
+        storageKeyPrefix: 'nanoflow.retry-queue.removal-fences.v1.',
+        scanStatus: 'parsed' as const,
+        ownerScoped: true,
+        complete: true,
+        stable: true,
+        scannedKeyCount: 1,
+        ownerEntryCount: 1,
+        pendingOwnerEntryCount: 0,
+        settledOwnerEntryCount: 1,
+        foreignEntryCount: 0,
+        malformedEntryCount: 0,
+        readErrorCount: 0,
+        legacyGlobalPresent: false,
+      },
+    };
+    const restoreJournal = vi.fn(() => ({ restored: 1, alreadyPresent: 0 }));
+    const restoreFromBackupItems = vi.fn(async () => 1);
+    const retryQueue = {
+      MAX_RETRIES: Number.MAX_SAFE_INTEGER,
+      restoreFromBackupItems,
+      restorePersistedRetryQueueRemovalFenceJournal: restoreJournal,
+      classifyRetryQueueRestoreCandidate: vi.fn(() => 'matched' as const),
+      getOwnerRetryQueueRemovalFenceSnapshot: () => ({
+        records: [{ storageKey, raw, record }],
+        capacity: { malformedEntries: 0 },
+      }),
+    };
+    const service = makeStageService(retryQueue);
+    const marker = makeStageMarker(item);
+    marker.state = 'restoring';
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup: {
+        localState: {
+          retryQueue: [item],
+          retryQueueRemovalFenceJournal: journal,
+        },
+      } as never,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(item.createdAt + 1);
+    try {
+      await expect(operations.apply('retry-queue', makeContext(marker))).rejects.toThrow(/移除围栏/);
+
+      expect(restoreJournal).toHaveBeenCalledWith([{ storageKey, raw }], OWNER_USER_ID);
+      expect(restoreFromBackupItems).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it('allows an unmatched new retry item despite unrelated lifetime settled removal history', async () => {
+    const item = makeRetryQueueItem(
+      '91919191-9191-4919-8919-919191919191',
+      '92929292-9292-4929-8929-929292929292',
+    );
+    const historicalFence = {
+      storageKey: 'nanoflow.retry-queue.removal-fences.v1.settled.historical',
+      raw: '{"schemaVersion":1,"ownerUserId":"restore-owner","queueId":"old-queue","digest":"3'.concat('3'.repeat(63), '","generation":1,"state":"settled","recordedAt":1}'),
+      record: {
+        schemaVersion: 1 as const,
+        ownerUserId: OWNER_USER_ID,
+        queueId: 'old-queue',
+        digest: '3'.repeat(64),
+        generation: 1,
+        state: 'settled' as const,
+        recordedAt: 1,
+      },
+    };
+    const classifyRetryQueueRestoreCandidate = vi.fn(() => 'unmatched' as const);
+    const restoreFromBackupItems = vi.fn(async () => 1);
+    const retryQueue = {
+      MAX_RETRIES: Number.MAX_SAFE_INTEGER,
+      restoreFromBackupItems,
+      classifyRetryQueueRestoreCandidate,
+      getOwnerRetryQueueRemovalFenceSnapshot: () => ({
+        records: [historicalFence],
+        capacity: { malformedEntries: 0 },
+      }),
+    };
+    const service = makeStageService(retryQueue);
+    const marker = makeStageMarker(item);
+    marker.state = 'restoring';
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup: { localState: { retryQueue: [item] } } as never,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(item.createdAt + 1);
+    try {
+      await expect(operations.apply('retry-queue', makeContext(marker))).resolves.toBe(1);
+      expect(classifyRetryQueueRestoreCandidate).toHaveBeenCalledWith(item, OWNER_USER_ID);
+      expect(restoreFromBackupItems).toHaveBeenCalledWith(
+        [item],
+        OWNER_USER_ID,
+        expect.objectContaining({ validationNow: item.createdAt + 1, terminalEvidence: 'forbid' }),
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it('restores review-only items into the owner bucket and includes them in durable read-back', async () => {
     const ownerReview = makeLegacyReviewItem('retry-review-current', 'operation-review-current');
     const backupReview = makeLegacyReviewItem('retry-review-backup', 'operation-review-backup');
@@ -506,6 +904,69 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     } finally {
       localStorage.removeItem(ownerKey);
       localStorage.removeItem(foreignKey);
+      localStorage.removeItem('nanoflow.retry-queue');
+    }
+  });
+
+  it('detects v4 legacy archive-only drift in applied and rollback durable read-back', async () => {
+    const originalMark = makeLegacyReviewArchiveMark('a');
+    const currentMark = makeLegacyReviewArchiveMark('b');
+    const incomingMark = makeLegacyReviewArchiveMark('c');
+    const originalArchive = serializeLegacyRetryReviewArchiveMarks([originalMark]);
+    const currentArchive = serializeLegacyRetryReviewArchiveMarks([currentMark]);
+    const appliedArchive = serializeLegacyRetryReviewArchiveMarks([currentMark, incomingMark]);
+    const archiveKey = ownerScopedLegacyRetryReviewArchiveStorageKey(OWNER_USER_ID);
+    localStorage.setItem(archiveKey, currentArchive);
+    const service = makeStageService();
+    const marker = makeStageMarker();
+    marker.state = 'restoring';
+    marker.phase = 'retry-queue';
+    marker.preImage.retryQueue = {
+      schemaVersion: 4,
+      indexedDb: [],
+      localStorage: null,
+      legacyReviewLocalStorageValue: null,
+      legacyReviewArchiveLocalStorageValue: originalArchive,
+      legacyReviewDeviceArchiveLocalStorageValue: null,
+      restoredItems: [],
+    };
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup: {
+        localState: {
+          retryQueue: [],
+          legacyRetryReviewArchive: [incomingMark],
+        },
+      } as never,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+    const context = makeContext(marker);
+
+    try {
+      await operations.apply('retry-queue', context);
+      expect(localStorage.getItem(archiveKey)).toBe(appliedArchive);
+      await operations.verifyApplied('retry-queue', context);
+
+      const appliedBytesDrift = JSON.stringify(JSON.parse(appliedArchive) as unknown, null, 2);
+      localStorage.setItem(archiveKey, appliedBytesDrift);
+      await expect(operations.verifyApplied('retry-queue', context))
+        .rejects.toThrow(/durable read-back verification failed/);
+
+      localStorage.setItem(archiveKey, appliedArchive);
+      await operations.verifyApplied('retry-queue', context);
+      await operations.rollback('retry-queue', context);
+      expect(localStorage.getItem(archiveKey)).toBe(originalArchive);
+      await operations.verifyRolledBack('retry-queue', context);
+
+      const rolledBackBytesDrift = JSON.stringify(JSON.parse(originalArchive) as unknown, null, 2);
+      localStorage.setItem(archiveKey, rolledBackBytesDrift);
+      await expect(operations.verifyRolledBack('retry-queue', context))
+        .rejects.toThrow(/rollback read-back verification failed/);
+    } finally {
+      localStorage.removeItem(archiveKey);
       localStorage.removeItem('nanoflow.retry-queue');
     }
   });
@@ -837,9 +1298,168 @@ describe('createLocalBackupUiRestoreStageOperations', () => {
     }
   });
 
+  it('restores the cleanup-only quarantine pre-image after a real metadata-stage failure', async () => {
+    const ownerB = 'restore-owner-b';
+    const markerKey = `nanoflow.backup-metadata-restore-marker.${OWNER_USER_ID}`;
+    const db = await openNanoflowCacheDatabase();
+    TestBed.configureTestingModule({
+      providers: [
+        BackupDataSafetyMetadataRestoreService,
+        { provide: IndexedDBService, useValue: { initDatabase: async () => db } },
+        {
+          provide: SyncStateService,
+          useValue: { syncState: () => ({ lastSyncTime: null }), setLastSyncTime: vi.fn() },
+        },
+        { provide: TombstoneService, useValue: { reloadLocalTombstonesFromStorage: vi.fn() } },
+      ],
+    });
+    const realMetadata = TestBed.inject(BackupDataSafetyMetadataRestoreService);
+    const ownerStore = createOfflineCommandStore();
+    await quarantineAttachmentCleanupEvidence({
+      ownerUserId: ownerB,
+      sourceChecksum: 'sha256:' + 'd'.repeat(64),
+      entries: [],
+    }, ownerStore);
+    const ownerBPreImage = (await ownerStore.exportOwner(ownerB)).quarantine;
+
+    const preImage = await captureLocalBackupUiRestorePreImage({
+      ownerUserId: OWNER_USER_ID,
+      touchedProjectIds: [],
+      retryQueueRestoreItems: [],
+      captureOfflineCommandStore: true,
+    }, {
+      readCurrentProjects: () => [],
+      readLocalStateSnapshot: owner => readLocalStateRestoreSnapshot(owner),
+      readMetadata: (owner, projectIds, checkpoint, options) => (
+        realMetadata.readCurrent(owner, projectIds, checkpoint, options)
+      ),
+      readExternalLinks: async () => [],
+      readExternalPendingLinks: async () => [],
+      readAttachmentUploads: async () => [],
+      encodeBlob: () => Promise.resolve(''),
+    }, {
+      now: Date.now(),
+      maxItemAgeMs: SYNC_CONFIG.MAX_RETRY_ITEM_AGE,
+      maxRetries: Number.MAX_SAFE_INTEGER,
+    });
+
+    const cleanupEvidence = {
+      ownerUserId: OWNER_USER_ID,
+      metadata: {
+        schemaVersion: 1 as const,
+        ownerUserId: OWNER_USER_ID,
+        nextSequence: 6,
+        recordCount: 1,
+        legacyEvidenceCount: 0,
+        readWindow: {
+          startedAt: '2026-12-08T00:00:00.000Z',
+          finishedAt: '2026-12-08T00:01:00.000Z',
+        },
+      },
+      entries: [{
+        source: 'cleanup-outbox' as const,
+        ownerUserId: OWNER_USER_ID,
+        path: `${OWNER_USER_ID}/project-1/task-1/file.png`,
+        operationId: 'cleanup-operation-1',
+        createdAt: '2026-12-08T00:00:00.000Z',
+        updatedAt: '2026-12-08T00:01:00.000Z',
+        sequence: 1,
+        attemptCount: 0,
+        bucketName: 'attachments',
+      }, {
+        source: 'unverified-legacy' as const,
+        queryOwnerUserId: OWNER_USER_ID,
+        ownerUserId: null,
+        storageKey: 'legacy-cleanup-evidence',
+        raw: { path: 'unknown-original-owner/project-1/task-1/object.png' },
+      }],
+    };
+    const metadataRestore = {
+      readCurrent: realMetadata.readCurrent.bind(realMetadata),
+      replaceAtomically: realMetadata.replaceAtomically.bind(realMetadata),
+    } as Pick<BackupDataSafetyMetadataRestoreService, 'readCurrent' | 'replaceAtomically'>;
+    const service = makeStageService(undefined, undefined, undefined, undefined, undefined, undefined, undefined, metadataRestore);
+    const backup = makeConflictBackup();
+    backup.localState = {
+      dataSafety: {
+        schemaVersion: '1.0.0',
+        exportedAt: '2026-12-08T00:01:00.000Z',
+        ownerUserId: OWNER_USER_ID,
+        syncSnapshot: {
+          syncState: { lastSyncTime: null, pendingCount: 0 },
+          projectCursors: [],
+          queueCounts: { retryQueue: 0, actionQueue: 0, deadLetters: 0 },
+        },
+        replayLog: [],
+        replayPlan: {
+          idempotencyKey: 'cleanup-only-preimage',
+          ownerUserId: OWNER_USER_ID,
+          exportedAt: '2026-12-08T00:01:00.000Z',
+          steps: [],
+          summary: { replayable: 0, inspectOnly: 0, retryQueue: 0, actionQueue: 0, auditLog: 0 },
+        },
+        lastWriteExplain: null,
+      },
+      conflicts: backup.localState?.conflicts,
+      attachmentCleanupMetadata: cleanupEvidence.metadata,
+      attachmentCleanupOutbox: cleanupEvidence.entries,
+    };
+    const marker = makeStageMarker();
+    marker.preImage.metadata = preImage.metadata;
+    const operations = service.createOperations({
+      ownerUserId: OWNER_USER_ID,
+      data: {} as never,
+      backup,
+      existingProjects: [],
+      actionQueueRestore: makeActionQueueRestore(),
+    });
+    operations.decodePreImage(marker);
+
+    let faultInjected = false;
+    const baseContext = makeContext(marker);
+    const context = {
+      ...baseContext,
+      checkpoint: async () => {
+        await baseContext.checkpoint();
+        if (!faultInjected && (await ownerStore.exportOwner(OWNER_USER_ID)).quarantine.length > 0) {
+          faultInjected = true;
+          throw new Error('fault after quarantine write');
+        }
+      },
+    };
+
+    await expect(operations.apply('metadata', context)).rejects.toThrow('fault after quarantine write');
+    const quarantined = (await ownerStore.exportOwner(OWNER_USER_ID)).quarantine;
+    expect(quarantined).toHaveLength(1);
+    const envelope = readAttachmentCleanupQuarantineEnvelope(quarantined[0], OWNER_USER_ID);
+    expect(envelope?.entries).toEqual([expect.objectContaining({ source: 'cleanup-outbox' })]);
+    expect(JSON.stringify(envelope)).not.toContain('unknown-original-owner');
+    expect(localStorage.getItem(markerKey)).toBeNull();
+
+    await operations.rollback('metadata', context);
+
+    const ownerAfter = await ownerStore.exportOwner(OWNER_USER_ID);
+    const ownerBAfter = await ownerStore.exportOwner(ownerB);
+    expect(ownerAfter.quarantine).toEqual([]);
+    expect(ownerBAfter.quarantine).toEqual(ownerBPreImage);
+    expect(localStorage.getItem(markerKey)).toBeNull();
+    db.close();
+  });
   registerLocalBackupUiRestoreProjectLocalStateSpecs({ makeContext });
 });
 
+async function openNanoflowCacheDatabase(): Promise<IDBDatabase> {
+  return await new Promise((resolve, reject) => {
+    const request = indexedDB.open('nanoflow-store-cache', 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains('sync_cursors')) {
+        request.result.createObjectStore('sync_cursors', { keyPath: 'key' });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
 function makeEffect(
   stage: LocalBackupUiRestoreStage,
   calls: string[],
@@ -919,6 +1539,18 @@ function makeStageService(
       ownerUserId: string,
       policy?: { validationNow: number; terminalEvidence: 'forbid' },
     ): Promise<number>;
+    classifyRetryQueueRestoreCandidate?: (
+      item: unknown,
+      ownerUserId: string,
+    ) => 'matched' | 'unmatched' | 'unknown' | Promise<'matched' | 'unmatched' | 'unknown'>;
+    restorePersistedRetryQueueRemovalFenceJournal?: (
+      entries: readonly { storageKey: string; raw: string }[],
+      expectedOwnerUserId: string,
+    ) => { restored: number; alreadyPresent: number };
+    getOwnerRetryQueueRemovalFenceSnapshot?: (ownerUserId: string) => {
+      records: readonly unknown[];
+      capacity: { malformedEntries: number };
+    };
   } = {
     MAX_RETRIES: Number.MAX_SAFE_INTEGER,
     restoreFromBackupItems: vi.fn(async () => 0),
@@ -948,6 +1580,14 @@ function makeStageService(
     replaceAtomically: vi.fn(async () => undefined),
   },
 ): LocalBackupUiRestoreStageService {
+  const retryQueueWithDefaults = {
+    getOwnerRetryQueueRemovalFenceSnapshot: vi.fn(() => ({
+      records: [],
+      capacity: { malformedEntries: 0 },
+    })),
+    classifyRetryQueueRestoreCandidate: vi.fn(() => 'unmatched' as const),
+    ...retryQueue,
+  };
   TestBed.resetTestingModule();
   TestBed.configureTestingModule({
     providers: [
@@ -958,7 +1598,7 @@ function makeStageService(
       { provide: ExternalSourceCacheService, useValue: {} },
       { provide: AttachmentUploadOutboxService, useValue: attachmentOutbox },
       { provide: QueueBackupService, useValue: queueBackup },
-      { provide: RetryQueueService, useValue: retryQueue },
+      { provide: RetryQueueService, useValue: retryQueueWithDefaults },
       { provide: ActionQueueStorageService, useValue: {} },
       { provide: ConflictStorageService, useValue: conflictStorage },
       { provide: BackupDataSafetyMetadataRestoreService, useValue: metadataRestore },
@@ -1126,6 +1766,19 @@ function makeLegacyReviewItem(id: string, operationId: string, ownerUserId = OWN
     reason: 'terminal outcome requires review',
     quarantinedAt: '2026-06-16T00:00:00.000Z',
     ownerUserId,
+  };
+}
+
+function makeLegacyReviewArchiveMark(char: string): LegacyRetryReviewArchiveMark {
+  return {
+    evidenceDigest: `sha256:${char.repeat(64)}`,
+    operationId: `operation-review-${char}`,
+    id: `retry-review-${char}`,
+    reason: 'terminal outcome requires review',
+    quarantinedAt: '2026-06-16T00:00:00.000Z',
+    archivedAt: '2026-06-17T00:00:00.000Z',
+    exportToken: `export-token-${char}`,
+    exportedAt: '2026-06-17T00:00:00.000Z',
   };
 }
 

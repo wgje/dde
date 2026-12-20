@@ -51,6 +51,7 @@ export interface ConnectionRow {
   created_at: string;
   updated_at: string;
   identity_version?: 1 | 2;
+  relation_kind?: 'dependency' | 'reference' | null;
 }
 
 /**

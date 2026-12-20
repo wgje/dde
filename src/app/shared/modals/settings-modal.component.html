@@ -64,11 +64,16 @@
       <app-settings-modal-transfer
         [autoResolve]="preferenceService.autoResolveConflicts()" [exporting]="exportService.isExporting()" [importing]="importService.isImporting()"
         [attachmentExporting]="attachmentExportService.isExporting()" [attachmentImporting]="attachmentImportService.isImporting()" [attachmentStatus]="attachmentTransferStatus()"
-        [safetyExporting]="localBackupUI.isExportingDataSafetyPackage()" [restoring]="localBackupUI.isRestoringFromBackup()"
+        [safetyExporting]="localBackupUI.isExportingDataSafetyPackage()" [deviceLocalOriginalExporting]="localBackupUI.isExportingDeviceLocalOriginal()" [restoring]="localBackupUI.isRestoringFromBackup()"
         [restoreStep]="localBackupUI.restoreStep()" [restorePreview]="localBackupUI.restorePreview()" [restoreResult]="localBackupUI.restoreResultMsg()" [restoreError]="localBackupUI.restoreError()"
+        [retryHoldExporting]="localBackupUI.isExportingRetryQueueHold()" [retryHoldBusy]="localBackupUI.isRetryQueueHoldBusy()"
+        [retryHoldStep]="localBackupUI.retryQueueHoldStep()" [retryHoldPreview]="localBackupUI.retryQueueHoldPreview()"
+        [retryHoldResult]="localBackupUI.retryQueueHoldResult()" [retryHoldError]="localBackupUI.retryQueueHoldError()" [retryHoldNotice]="localBackupUI.retryQueueHoldNotice()"
+        [retryHoldSaved]="localBackupUI.retryQueueHoldSaved()" (retryHoldSavedExport)="handleRetryQueueHoldSavedExport($event)"
         [backupAvailable]="localBackupService.isAvailable()" [hasSavedHandle]="localBackupService.hasSavedHandle()" (action)="handleTransferSectionAction($event)" />
       <input #fileInput data-testid="settings-import-input" type="file" accept=".json,application/json" class="hidden" (change)="handleFileSelected($event)" />
       <input #dataSafetyRestoreInput data-testid="settings-data-safety-restore-input" type="file" accept=".json,application/json" class="hidden" (change)="handleDataSafetyRestoreFileSelected($event)" />
+      <input #retryQueueHoldInput data-testid="settings-retry-hold-input" type="file" accept=".json,application/json" class="hidden" (change)="handleRetryQueueHoldFileSelected($event)" />
       <input #attachmentZipInput type="file" accept=".zip,application/zip" class="hidden" (change)="handleAttachmentImportFileSelected($event)" />
       <app-settings-modal-siyuan [runtimeMode]="siyuanRuntimeMode()" [baseUrl]="siyuanBaseUrl()" [tokenMask]="siyuanTokenMask()"
         [tokenLabel]="siyuanTokenLabel()" [tokenPlaceholder]="siyuanTokenPlaceholder()" [defaultSiyuanBaseUrl]="defaultSiyuanBaseUrl"
@@ -101,6 +106,11 @@
         [directoryName]="localBackupService.directoryName()" [needsResume]="localBackupService.needsPermissionResume()" [autoEnabled]="localBackupService.autoBackupEnabled()" [backingUp]="localBackupService.isBackingUp()"
         [intervalLabel]="selectedBackupInterval()" [lastBackupTime]="formattedLastBackupTime()" [restoreStep]="localBackupUI.restoreStep()" [files]="localBackupUI.restoreBackupFiles()" [selectedIndex]="localBackupUI.restoreSelectedIndex()"
         [preview]="localBackupUI.restorePreview()" [result]="localBackupUI.restoreResultMsg()" [error]="localBackupUI.restoreError()" (action)="handleBackupSectionAction($event)" (selectFile)="selectRestoreFile($event)" />
+
+      @if (attachmentHoldUI.visible()) {
+        <app-settings-modal-attachment-hold [entries]="attachmentHoldUI.entries()" [busyRunId]="attachmentHoldUI.busyRunId()"
+          [notice]="attachmentHoldUI.notice()" [error]="attachmentHoldUI.error()" (action)="handleAttachmentHoldAction($event)" />
+      }
 
       @if (localBackupUI.queueEscapePreview(); as queuePreview) {
       <app-settings-modal-queue-restore [preview]="queuePreview" [step]="localBackupUI.restoreStep()"

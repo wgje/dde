@@ -1,6 +1,6 @@
 import { Component, ChangeDetectionStrategy, input, output } from '@angular/core';
 import { CommonModule } from '@angular/common';
-import { Task } from '../../../../models';
+import type { Connection, Task } from '../../../../models';
 
 export interface LinkTypeDialogData {
   show: boolean;
@@ -36,7 +36,7 @@ export interface LinkTypeDialogData {
               </div>
               <div>
                 <h3 class="text-base font-bold text-stone-800 dark:text-stone-100">选择连接类型</h3>
-                <p class="text-xs text-stone-500 dark:text-stone-400">请选择要创建的连接方式</p>
+
               </div>
             </div>
             
@@ -69,8 +69,9 @@ export interface LinkTypeDialogData {
                 </div>
               </button>
               
+              @for (choice of relationChoices; track choice.kind) {
               <button 
-                (click)="crossTreeLink.emit()"
+                (click)="crossTreeLink.emit(choice.kind)"
                 class="w-full p-3 border-2 border-indigo-200 dark:border-indigo-700 bg-indigo-50/50 dark:bg-indigo-900/30 rounded-xl hover:border-indigo-400 dark:hover:border-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-900/50 transition-all text-left group">
                 <div class="flex items-center gap-3">
                   <div class="w-8 h-8 rounded-lg bg-indigo-100 dark:bg-indigo-800/50 flex items-center justify-center group-hover:bg-indigo-200 dark:group-hover:bg-indigo-700/50 transition-colors">
@@ -79,11 +80,12 @@ export interface LinkTypeDialogData {
                     </svg>
                   </div>
                   <div>
-                    <div class="font-semibold text-sm text-indigo-800 dark:text-indigo-200">关联引用</div>
-                    <div class="text-[10px] text-indigo-600 dark:text-indigo-400">创建虚线连接，表示任务间的关联关系</div>
+                    <div class="font-semibold text-sm text-indigo-800 dark:text-indigo-200">{{ choice.label }}</div>
+
                   </div>
                 </div>
               </button>
+              }
             </div>
           </div>
           
@@ -102,7 +104,12 @@ export interface LinkTypeDialogData {
 export class FlowLinkTypeDialogComponent {
   readonly data = input<LinkTypeDialogData | null>(null);
 
+  readonly relationChoices = [
+    { kind: 'reference', label: '关联引用' },
+    { kind: 'dependency', label: '任务依赖' },
+  ] as const;
+
   readonly cancel = output<void>();
   readonly parentChildLink = output<void>();
-  readonly crossTreeLink = output<void>();
+  readonly crossTreeLink = output<NonNullable<Connection['relationKind']>>();
 }

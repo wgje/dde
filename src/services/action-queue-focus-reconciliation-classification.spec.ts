@@ -5,10 +5,38 @@ import { describeDeferredRetryReason, resolveDeferredRetryDelay } from './action
 import { createFailedActionSettlement } from './action-queue-owner-storage-failed-settlement.helpers';
 import type { QueueRetryError } from './action-queue-storage.service';
 import type { QueuedAction } from './action-queue.types';
+import {
+  FOCUS_REPLAY_IDENTITY_CONFLICT_MARKER,
+  buildFocusReplayIdentityConflictErrorMessage,
+  createFocusReplayIdentityConflictEvidence,
+} from './focus-replay-identity-conflict.helpers';
 
 const pending = (details: Record<string, unknown> = {}): QueueRetryError => ({
   code: 'FOCUS_CONSOLE_SAVE_FAILED', message: 'snapshot requires reconciliation',
   details: { reason: 'focus-snapshot-reconciliation-pending', retryable: true, deferred: true, ...details },
+});
+
+describe('database transaction retry deferral', () => {
+  it.each(['40001', '40P01', '55P03'])('defers SQLSTATE %s with the base delay and no budget burn', code => {
+    const error: QueueRetryError = { code, message: 'transaction aborted' };
+    expect(classifyQueueRetryError(error)).toBe('deferred');
+    expect(describeDeferredRetryReason(error)).toBe('server-pressure');
+    expect(resolveDeferredRetryDelay(error)).toBe(QUEUE_CONFIG.RETRY_BASE_DELAY);
+    expect(createFailedActionSettlement({ retryCount: 999 } as QueuedAction, error))
+      .toMatchObject({ errorType: 'deferred', shouldDeadLetter: false, syncState: 'retry_scheduled' });
+  });
+
+  it('respects an explicit non-retryable database transaction error', () => {
+    expect(classifyQueueRetryError({ code: '40001', message: 'aborted', details: { retryable: false } })).toBe('unknown');
+  });
+
+  it('accepts the preserved database transaction error type', () => {
+    const error: QueueRetryError = {
+      message: 'transaction aborted',
+      details: { errorType: 'DatabaseTransactionRetryableError' },
+    };
+    expect(classifyQueueRetryError(error)).toBe('deferred');
+  });
 });
 
 describe('Focus snapshot reconciliation deferral is exact and nonterminal', () => {
@@ -35,6 +63,37 @@ describe('Focus snapshot reconciliation deferral is exact and nonterminal', () =
         .toMatchObject({ errorType: 'business', shouldDeadLetter: true });
     },
   );
+
+  it('classifies Focus replay operation/payload mismatch as terminal business evidence', () => {
+    const evidence = createFocusReplayIdentityConflictEvidence({
+      operationId: '11111111-1111-4111-8111-111111111111',
+      serverOperationId: '11111111-1111-4111-8111-111111111111',
+      entityId: '22222222-2222-4222-8222-222222222222',
+      rpcStatus: 'unauthorized',
+      rpcReason: 'operation_id_payload_mismatch',
+      payloadDigest: '1111111111111111111111111111111111111111111111111111111111111111',
+      existingPayloadDigest: '2222222222222222222222222222222222222222222222222222222222222222',
+      baseUpdatedAt: '2026-02-03T04:05:06.789Z',
+    });
+    const error: QueueRetryError = {
+      code: 'FOCUS_CONSOLE_SAVE_FAILED',
+      message: buildFocusReplayIdentityConflictErrorMessage(evidence),
+      details: {
+        reason: 'operation_id_payload_mismatch',
+        rpcReason: 'operation_id_payload_mismatch',
+        rpcStatus: 'unauthorized',
+        retryable: false,
+        deferred: false,
+      },
+    };
+
+    expect(classifyQueueRetryError(error)).toBe('business');
+    expect(createFailedActionSettlement({ retryCount: 0 } as QueuedAction, error)).toMatchObject({
+      errorType: 'business',
+      shouldDeadLetter: true,
+      errorMessage: expect.stringContaining(FOCUS_REPLAY_IDENTITY_CONFLICT_MARKER),
+    });
+  });
 
   it('does not use up a retry budget even at its cap', () => {
     expect(createFailedActionSettlement({ retryCount: 999 } as QueuedAction, pending()))

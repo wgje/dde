@@ -41,6 +41,8 @@ class NanoflowWidgetBootstrapActivity : Activity() {
       is NanoflowWidgetBootstrapOutcome.Completed -> {
         if (outcome.accepted) {
           handleAcceptedBootstrap()
+        } else if ((outcome.ownerSelected || outcome.ownerRecoveryRequired) && outcome.appWidgetId != null) {
+          relaunchOwnerContinuation(outcome.appWidgetId)
         } else {
           showBootstrapToast(R.string.nanoflow_widget_bootstrap_failed_toast)
           finish()
@@ -61,20 +63,28 @@ class NanoflowWidgetBootstrapActivity : Activity() {
     }
   }
 
+  private fun relaunchOwnerContinuation(appWidgetId: Int) {
+    // Owner selected or conflict recovery required: return to the launcher. The launcher shows
+    // explicit recovery confirmation before replacing the instance identity and continuing.
+    startActivity(
+      NanoflowTwaLauncherActivity.intentForWidget(
+        applicationContext,
+        appWidgetId,
+        NanoFlowLaunchIntent.OPEN_WORKSPACE,
+      ),
+    )
+    finish()
+  }
+
   private fun handleAcceptedBootstrap() {
+    // Refresh scheduling is owned by bootstrap consumption (NanoflowWidgetBootstrapProcessCoordinator)
+    // so a process death after the binding commits cannot drop the first refresh.
     completeAcceptedBootstrap(
       syncPeriodicRefresh = {
         NanoflowWidgetRefreshWorker.syncPeriodicRefresh(
           applicationContext,
           enabled = NanoflowWidgetReceiver.hasInstalledWidgets(applicationContext),
         )
-      },
-      enqueueFollowUp = {
-        NanoflowWidgetRefreshWorker.enqueue(
-          applicationContext,
-          reason = "bootstrap-callback-followup",
-        )
-        NanoflowWidgetTelemetry.info("widget_bootstrap_followup_submitted")
       },
       launchHome = ::returnToWidgetHostSurface,
       finish = ::finish,
@@ -110,7 +120,6 @@ class NanoflowWidgetBootstrapActivity : Activity() {
 
 internal fun completeAcceptedBootstrap(
   syncPeriodicRefresh: () -> Unit,
-  enqueueFollowUp: () -> Unit,
   launchHome: () -> Unit,
   finish: () -> Unit,
   reportFailure: (String, Throwable) -> Unit,
@@ -120,11 +129,6 @@ internal fun completeAcceptedBootstrap(
       step = "periodic-refresh-sync",
       reportFailure = reportFailure,
       action = syncPeriodicRefresh,
-    )
-    attemptBootstrapCompletionStep(
-      step = "follow-up-enqueue",
-      reportFailure = reportFailure,
-      action = enqueueFollowUp,
     )
     attemptBootstrapCompletionStep(
       step = "home-launch",

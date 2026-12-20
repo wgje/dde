@@ -16,6 +16,7 @@ export function toDeferredConflictSnapshot(
     pendingTaskDeleteBaseUpdatedAtMap: incomingRecord.pendingTaskDeleteBaseUpdatedAtMap
       ?? existingRecord.pendingTaskDeleteBaseUpdatedAtMap,
     conflictedFields: incomingRecord.conflictedFields ?? existingRecord.conflictedFields,
+    fieldConflicts: incomingRecord.fieldConflicts ?? existingRecord.fieldConflicts,
   };
 }
 

@@ -28,6 +28,7 @@ const STAMPED_BOOTSTRAP_REQUEST: AndroidWidgetBootstrapRequest = {
 
 function createController(overrides: Partial<WorkspaceShellAndroidWidgetBootstrapProcessingControllerOptions> = {}) {
   const completeAndroidWidgetBootstrap = vi.fn();
+  const onBootstrapDurablyPersisted = vi.fn();
   let pendingBootstrap: AndroidWidgetBootstrapRequest | null = BOOTSTRAP_REQUEST;
   let currentUserId: string | null = 'user-1';
   let sessionInitialized = true;
@@ -43,12 +44,14 @@ function createController(overrides: Partial<WorkspaceShellAndroidWidgetBootstra
       request: STAMPED_BOOTSTRAP_REQUEST,
     })),
     completeAndroidWidgetBootstrap,
+    onBootstrapDurablyPersisted,
     ...overrides,
   });
 
   return {
     completeAndroidWidgetBootstrap,
     controller,
+    onBootstrapDurablyPersisted,
     setCurrentUserId: (userId: string | null) => {
       currentUserId = userId;
     },
@@ -111,10 +114,11 @@ describe('WorkspaceShellAndroidWidgetBootstrapProcessingController', () => {
   });
 
   it('completes the pending bootstrap once all gates are ready', () => {
-    const { completeAndroidWidgetBootstrap, controller } = createController();
+    const { completeAndroidWidgetBootstrap, controller, onBootstrapDurablyPersisted } = createController();
 
     controller.sync();
 
+    expect(onBootstrapDurablyPersisted).toHaveBeenCalledTimes(1);
     expect(completeAndroidWidgetBootstrap).toHaveBeenCalledWith(
       STAMPED_BOOTSTRAP_REQUEST,
       expect.any(Number),
@@ -158,6 +162,99 @@ describe('WorkspaceShellAndroidWidgetBootstrapProcessingController', () => {
     },
   );
 
+  it.each(['retry-unconfirmed', 'rejected-stale'] as const)(
+    'does not request startup query cleanup when preparation is %s',
+    kind => {
+      const { controller, onBootstrapDurablyPersisted } = createController({
+        preparePendingBootstrap: vi.fn(() => ({ kind })),
+      });
+
+      controller.sync();
+
+      expect(onBootstrapDurablyPersisted).not.toHaveBeenCalled();
+    },
+  );
+
+  it('requests startup query cleanup after the durable readback and before completion', () => {
+    const order: string[] = [];
+    const { controller } = createController({
+      preparePendingBootstrap: vi.fn(() => {
+        order.push('prepare');
+        return { kind: 'ready' as const, request: STAMPED_BOOTSTRAP_REQUEST };
+      }),
+      onBootstrapDurablyPersisted: vi.fn(() => { order.push('cleanup'); }),
+      completeAndroidWidgetBootstrap: vi.fn(() => { order.push('complete'); }),
+    });
+
+    controller.sync();
+
+    expect(order).toEqual(['prepare', 'cleanup', 'complete']);
+  });
+
+  it('skips startup query cleanup when the captured route is stale but still completes', () => {
+    const { completeAndroidWidgetBootstrap, controller, onBootstrapDurablyPersisted } = createController({
+      isCapturedRouteCurrent: () => false,
+    });
+
+    controller.sync();
+
+    expect(onBootstrapDurablyPersisted).not.toHaveBeenCalled();
+    expect(completeAndroidWidgetBootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs startup query cleanup when the captured route is still current', () => {
+    const { controller, onBootstrapDurablyPersisted } = createController({
+      isCapturedRouteCurrent: () => true,
+    });
+
+    controller.sync();
+
+    expect(onBootstrapDurablyPersisted).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps completing when startup query cleanup throws', () => {
+    const { completeAndroidWidgetBootstrap, controller } = createController({
+      onBootstrapDurablyPersisted: vi.fn(() => {
+        throw new Error('cleanup unavailable');
+      }),
+    });
+
+    controller.sync();
+
+    expect(completeAndroidWidgetBootstrap).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips cleanup and completion when the owner switches during preparation', () => {
+    let userId: string | null = 'user-1';
+    const onBootstrapDurablyPersisted = vi.fn();
+    const { completeAndroidWidgetBootstrap, controller } = createController({
+      currentUserId: () => userId,
+      onBootstrapDurablyPersisted,
+      preparePendingBootstrap: vi.fn(() => {
+        userId = 'user-2';
+        return { kind: 'ready' as const, request: STAMPED_BOOTSTRAP_REQUEST };
+      }),
+    });
+
+    controller.sync();
+
+    expect(onBootstrapDurablyPersisted).not.toHaveBeenCalled();
+    expect(completeAndroidWidgetBootstrap).not.toHaveBeenCalled();
+  });
+
+  it('does not complete when the durable-persist callback switches the owner', () => {
+    let userId: string | null = 'user-1';
+    const { completeAndroidWidgetBootstrap, controller } = createController({
+      currentUserId: () => userId,
+      onBootstrapDurablyPersisted: vi.fn(() => {
+        userId = 'user-2';
+      }),
+    });
+
+    controller.sync();
+
+    expect(completeAndroidWidgetBootstrap).not.toHaveBeenCalled();
+  });
   it('isolates rejected bootstrap completion and remains retryable', () => {
     const { completeAndroidWidgetBootstrap, controller } = createController();
     const rejectHandlers: Array<(error: unknown) => unknown> = [];

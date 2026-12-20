@@ -39,12 +39,14 @@ function createService(options?: {
   getConflict?: ReturnType<typeof vi.fn>;
 }) {
   const syncStateService = {
-    syncState: vi.fn(() => ({
+    syncState: vi.fn<() => Pick<ReturnType<SyncStateService['syncState']>, 'hasConflict' | 'conflictData'>>(() => ({
       hasConflict: false,
       conflictData: null,
     })),
     setConflict: vi.fn(),
     clearConflict: vi.fn(),
+    clearCapturedConflictSyncError: vi.fn(() => true),
+    markSyncRecoveredIfIdle: vi.fn(() => true),
   };
   const conflictStorage = {
     saveConflict: options?.saveConflict ?? vi.fn().mockResolvedValue(true),
@@ -281,5 +283,95 @@ describe('SyncCoordinatorConflictService', () => {
     await expect(service.restorePersistedConflictState()).resolves.toBe(false);
 
     expect(syncStateService.setConflict).not.toHaveBeenCalled();
+  });
+
+  it('clears an exact captured conflict error only after the persisted conflict is confirmed settled', async () => {
+    const local = createProject();
+    const remote = createProject({ version: 2 });
+    const activeState = {
+      hasConflict: true,
+      conflictData: { local, remote, projectId: local.id, conflictedAt: '2026-12-17T01:00:00.000Z' },
+    };
+    const clearedState = { hasConflict: false, conflictData: null };
+    const getConflict = vi.fn().mockResolvedValue(null);
+    const h = createService({ getConflict });
+    h.syncStateService.syncState.mockReturnValue(activeState);
+    h.syncStateService.clearConflict.mockImplementation(() => {
+      h.syncStateService.syncState.mockReturnValue(clearedState);
+    });
+
+    await h.service.clearActiveConflict();
+
+    expect(h.syncStateService.clearConflict).toHaveBeenCalledOnce();
+    expect(getConflict).toHaveBeenCalledWith(local.id, { requireCompleteRead: true });
+    expect(h.syncStateService.clearCapturedConflictSyncError).toHaveBeenCalledWith({
+      projectId: local.id,
+      conflictedAt: '2026-12-17T01:00:00.000Z',
+    });
+    expect(h.syncStateService.markSyncRecoveredIfIdle).not.toHaveBeenCalled();
+  });
+
+  it('does not clear the captured conflict error while the persisted conflict is still unresolved', async () => {
+    const local = createProject();
+    const remote = createProject({ version: 2 });
+    const activeState = {
+      hasConflict: true,
+      conflictData: { local, remote, projectId: local.id, conflictedAt: '2026-12-17T01:00:00.000Z' },
+    };
+    const getConflict = vi.fn().mockResolvedValue({ projectId: local.id, acknowledged: false });
+    const h = createService({ getConflict });
+    h.syncStateService.syncState.mockReturnValue(activeState);
+    h.syncStateService.clearConflict.mockImplementation(() => {
+      h.syncStateService.syncState.mockReturnValue({ hasConflict: false, conflictData: null });
+    });
+
+    await h.service.clearActiveConflict();
+
+    expect(h.syncStateService.clearCapturedConflictSyncError).not.toHaveBeenCalled();
+    expect(h.syncStateService.markSyncRecoveredIfIdle).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when settled conflict readback is unavailable', async () => {
+    const local = createProject();
+    const remote = createProject({ version: 2 });
+    const h = createService({ getConflict: vi.fn().mockRejectedValue(new Error('conflict read failed')) });
+    h.syncStateService.syncState.mockReturnValue({
+      hasConflict: true,
+      conflictData: { local, remote, projectId: local.id, conflictedAt: '2026-12-17T01:00:00.000Z' },
+    });
+    h.syncStateService.clearConflict.mockImplementation(() => {
+      h.syncStateService.syncState.mockReturnValue({ hasConflict: false, conflictData: null });
+    });
+
+    await h.service.clearActiveConflict();
+
+    expect(h.syncStateService.clearCapturedConflictSyncError).not.toHaveBeenCalled();
+    expect(h.syncStateService.markSyncRecoveredIfIdle).not.toHaveBeenCalled();
+  });
+
+  it('does not clear the old conflict error when a replacement conflict appears during settlement readback', async () => {
+    const local = createProject();
+    const remote = createProject({ version: 2 });
+    const replacement = { ...local, name: 'Replacement conflict', version: 3 };
+    const readback = createDeferred<unknown>();
+    const getConflict = vi.fn(() => readback.promise);
+    const h = createService({ getConflict });
+    h.syncStateService.syncState.mockReturnValue({
+      hasConflict: true,
+      conflictData: { local, remote, projectId: local.id, conflictedAt: '2026-12-17T01:00:00.000Z' },
+    });
+    h.syncStateService.clearConflict.mockImplementation(() => {
+      h.syncStateService.syncState.mockReturnValue({
+        hasConflict: true,
+        conflictData: { local: replacement, remote, projectId: local.id, conflictedAt: '2026-12-17T02:00:00.000Z' },
+      });
+    });
+
+    const clearing = h.service.clearActiveConflict();
+    readback.resolve(null);
+    await clearing;
+
+    expect(h.syncStateService.clearCapturedConflictSyncError).not.toHaveBeenCalled();
+    expect(h.syncStateService.markSyncRecoveredIfIdle).not.toHaveBeenCalled();
   });
 });

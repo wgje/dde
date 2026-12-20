@@ -535,7 +535,8 @@ export function createActionQueueServiceTestInjector(
       },
       { provide: WriteGuardService, useValue: mockWriteGuardService },
       { provide: SyncWriterLeaseService, useValue: mockSyncWriterLeaseService },
-      { provide: AuthService, useValue: { currentUserId: currentUserIdSignal } },
+      { provide: AuthService, useValue: { currentUserId: currentUserIdSignal,
+        captureAuthIdentityFence: () => 'test-incarnation:' + currentUserIdSignal() } },
       { provide: DestroyRef, useValue: destroyRef },
     ],
   });

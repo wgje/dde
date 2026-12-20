@@ -25,28 +25,48 @@
     "settings-queue",
     "sidebar",
     "text-layout",
-    "filters"
+    "filters",
+    "widget-bootstrap"
   ],
   "exceptions": {
+    "recovery-evidence-entry": "Non-Angular early recovery entry. Standalone fixture at recovery-evidence.html?preview=fixture mounts the real DOM entry with synthetic statuses and performs zero auth, storage, reader, or network access.",
     "app-flow-view": "Full GoJS workspace orchestrator remains in the ordinary Demo. This change only wires the real toolbar navigation TemplateRef into the real detail drawer; flow/detail-parked-mobile and flow-controls/toolbar-mobile fixtures cover those actual children, boundary anchoring and callbacks, not full canvas integration.",
     "app-project-shell": "ordinary Demo structural shell",
     "app-parking-dock": "ordinary Demo structural shell",
     "app-error-recovery-modal": "out-of-scope exceptional recovery",
     "app-workspace-login-required-overlay": "out-of-scope authentication",
     "app-workspace-bootstrap-failure": "out-of-scope bootstrap failure",
+    "app-workspace-shell": "Structural workspace shell host (app-workspace-shell) composes routing, auth/session, sidebar, dock, Flow/Text and global overlays. No dev-preview fixture mounts it; a mapped hint fails the reachability gate (\"target selector is not rendered by its mapped preview fixture\"), so this is not a coverage claim. This change only re-layers the android-widget callback fallback overlay. The real leaf overlays stay covered by app-workspace-startup-hint-overlays -> startup-hint/widget-callback-pending and startup-hint/gate-callback-layer-before (demo-startup-hint-overlay-preview.component.spec.ts), browser-verified at Gate 9999 / callback 10010.",
     "app-migration-modal": "out-of-scope migration",
     "app-storage-escape-modal": "out-of-scope storage recovery",
     "app-settings-modal": "Workspace settings orchestrator: its queue-only production section is mounted by settings-queue/preview and settings-queue/restored; owner/file/session integration is exercised by local-backup-ui-queue-escape.integration.spec.ts. The full auth/backup/SiYuan modal shell stays outside isolated normal fixtures.",
     "app-dock-status-machine-pip": "Native document-picture-in-picture host requires user gesture/browser capability; status/* covers in-page HUD, not native PiP."
   },
   "selectorFixtureHints": {
-    "app-login-modal": {
-      "test": "src/app/dev-preview/demo-controls-preview.component.spec.ts",
-      "scenario": { "widget": "controls", "state": "login-ready" }
-    },
     "app-reset-password": {
       "test": "src/app/dev-preview/demo-controls-preview.component.spec.ts",
       "scenario": { "widget": "controls", "state": "reset-password" }
+    },
+    "app-toast-container": {
+      "test": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.spec.ts",
+      "scenario": {
+        "widget": "startup-hint",
+        "state": "gate-toast-update-before"
+      }
+    },
+    "app-workspace-startup-hint-overlays": {
+      "test": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.spec.ts",
+      "scenario": {
+        "widget": "startup-hint",
+        "state": "widget-callback-pending"
+      }
+    },
+    "app-widget-bootstrap-status": {
+      "test": "src/app/dev-preview/demo-widget-bootstrap-preview.component.spec.ts",
+      "scenario": {
+        "widget": "widget-bootstrap",
+        "state": "session-pending"
+      }
     },
     "app-text-view": {
       "test": "src/app/dev-preview/demo-text-view-preview.component.spec.ts",
@@ -94,7 +114,7 @@
       "test": "src/app/dev-preview/demo-desktop-dock-preview.component.spec.ts",
       "scenario": {
         "widget": "desktop-dock",
-        "state": "console"
+        "state": "main"
       }
     },
     "app-dock-radar-zone": {
@@ -164,7 +184,7 @@
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
       "scenario": {
         "widget": "dashboard",
-        "state": "conflicts-stale-snapshot"
+        "state": "queue-completed-result"
       }
     },
     "app-flow-batch-delete-dialog": {
@@ -293,18 +313,12 @@
         "state": "sync"
       }
     },
-    "app-toast-container": {
-      "test": "src/app/dev-preview/demo-feedback-preview.component.spec.ts",
-      "scenario": {
-        "widget": "feedback",
-        "state": "toast-success"
-      }
-    },
+
     "app-trash-modal": {
       "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
       "scenario": {
         "widget": "recovery",
-        "state": "before"
+        "state": "structure-before"
       }
     },
     "app-black-box-panel": {
@@ -343,10 +357,10 @@
       }
     },
     "app-dock-mobile-drawer": {
-      "test": "src/app/dev-preview/demo-dock-entry-preview.component.spec.ts",
+      "test": "src/app/dev-preview/demo-dock-focus-preview.component.spec.ts",
       "scenario": {
         "widget": "dock",
-        "state": "mobile-entry"
+        "state": "mobile-focus-open"
       }
     },
     "app-mobile-black-box-drawer": {
@@ -510,6 +524,14 @@
         "state": "default"
       }
     },
+    "app-login-modal": {
+      "test": "src/app/dev-preview/demo-sidebar-preview.component.spec.ts",
+      "entry": "src/app/dev-preview/demo-sidebar-preview.component.ts",
+      "scenario": {
+        "widget": "sidebar",
+        "state": "relogin-result"
+      }
+    },
     "app-workspace-sidebar-panel": {
       "test": "src/app/dev-preview/demo-sidebar-preview.component.spec.ts",
       "scenario": {
@@ -545,6 +567,21 @@
       "scenario": {
         "widget": "demo-workspace",
         "state": "default"
+      }
+    },
+    "app-settings-modal-attachment-hold": {
+      "test": "src/app/dev-preview/demo-attachment-hold-preview.component.spec.ts",
+      "scenario": {
+        "widget": "attachment-hold",
+        "state": "review"
+      },
+      "entry": "src/app/dev-preview/demo-attachment-hold-preview.component.ts"
+    },
+    "app-conflict-task-diff": {
+      "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
+      "scenario": {
+        "widget": "dashboard",
+        "state": "conflicts-design"
       }
     }
   }

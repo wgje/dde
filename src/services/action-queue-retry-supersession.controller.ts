@@ -5,6 +5,7 @@ import {
   type QueueBackupStrictUpdateResult,
 } from './queue-backup.service';
 import type { ActionQueueSyncWriterLeaseHandle } from './action-queue-sync-writer-lease.service';
+import type { SyncWriterLeaseCapability } from './sync-writer-lease.service';
 import type { OwnerStorageRestoreOutcome } from './action-queue-restore-barrier.controller';
 import { buildActionQueuePayloadSignature } from './action-queue-durable-removal.controller';
 import type {
@@ -46,7 +47,10 @@ export interface ActionQueueRetrySupersessionControllerOptions {
   isQueueContextCurrent: (ownerUserId: string, generation: number) => boolean;
   isSessionContextCurrent: (generation: number, ownerUserId: string) => boolean;
   isOwnerStorageLoaded: (ownerUserId: string) => boolean;
-  acquireWriterLease: (ownerUserId: string) => Promise<ActionQueueSyncWriterLeaseHandle | null>;
+  acquireWriterLease: (
+    ownerUserId: string,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
+  ) => Promise<ActionQueueSyncWriterLeaseHandle | null>;
   borrowActiveWriterLease?: (
     ownerUserId: string,
   ) => ActionQueueSyncWriterLeaseHandle | 'unavailable' | null;
@@ -74,6 +78,8 @@ export interface ActionQueueRetrySupersessionMutation {
   mutateQueue: (queue: QueuedAction[]) => QueuedAction[];
   getCandidateActionIds: () => string[];
   persistWithoutSupersession: () => Promise<QueuedAction[] | null>;
+  /** Explicit capability for a RetryQueue -> ActionQueue nested handoff. */
+  writerLeaseCapability?: SyncWriterLeaseCapability;
 }
 
 interface ActionQueueRetrySupersessionContext {
@@ -356,12 +362,23 @@ export class ActionQueueRetrySupersessionController {
     let lease: ActionQueueSyncWriterLeaseHandle | null = null;
     let releaseLease = false;
     try {
-      const borrowed = this.options.borrowActiveWriterLease?.(input.ownerUserId) ?? null;
-      if (borrowed === 'unavailable') return null;
-      lease = borrowed;
-      if (!lease) {
-        lease = await this.options.acquireWriterLease(input.ownerUserId);
+      if (input.writerLeaseCapability) {
+        // An explicit RetryQueue capability must be validated by the lease
+        // service; never bypass it with the generic active-ActionQueue handle.
+        lease = await this.options.acquireWriterLease(
+          input.ownerUserId,
+          input.writerLeaseCapability,
+        );
         releaseLease = true;
+        if (!lease) return null;
+      } else {
+        const borrowed = this.options.borrowActiveWriterLease?.(input.ownerUserId) ?? null;
+        if (borrowed === 'unavailable') return null;
+        lease = borrowed;
+        if (!lease) {
+          lease = await this.options.acquireWriterLease(input.ownerUserId);
+          releaseLease = true;
+        }
       }
       if (!this.hasDurableLiveLease(lease) || !this.isContextCurrent(context)) return null;
       return await this.persistMutationWithLease(input, context, lease.signal);

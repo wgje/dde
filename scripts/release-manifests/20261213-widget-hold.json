@@ -1,0 +1,277 @@
+{
+  "format": "NANOFLOW_SELECTED_RELEASE_V1",
+  "releaseId": "20261213-widget-hold",
+  "targetProjectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "8579b58ee444417b138c449d7b12371f845e56ac",
+  "sourceGitShaPolicy": "Committed source revision containing the exact migration and application bytes; later receipt-only commits must preserve this source binding.",
+  "productionProof": false,
+  "productionWrites": 0,
+  "baseLedger": {
+    "path": "scripts/migration-ledger-snapshot.json",
+    "rowCount": 248,
+    "maxVersion": "20261212093854",
+    "canonicalRowsSha256": "75DE40B0974439A1C305F5D925B67D4A8D23EF78AA97F2B45A1FFA2D4BABFC19",
+    "capturedAtUtc": "2026-12-12T11:04:42.154755Z"
+  },
+  "execution": {
+    "method": "selected-mcp-apply",
+    "broadDbPushAllowed": false,
+    "migrationRepairAllowed": false,
+    "requireFreshLedgerBeforeEachApply": true,
+    "requireReceiptAfterEachApply": true,
+    "recordReturnedIdentity": true
+  },
+  "migrations": [
+    {
+      "order": 1,
+      "version": "20261213010000",
+      "name": "attachment_restore_hold_release",
+      "path": "supabase/migrations/20261213010000_attachment_restore_hold_release.sql",
+      "sha256": "D4E0119981A2310A490BDF5B9793DDBB526BE5386FFEDCC27A9D44740E9F6EDF",
+      "transaction": "implicit-server-transaction",
+      "category": "attachment-hold-release"
+    },
+    {
+      "order": 2,
+      "version": "20261213020000",
+      "name": "widget_register_owner_history_generation",
+      "path": "supabase/migrations/20261213020000_widget_register_owner_history_generation.sql",
+      "sha256": "35B6179A9C1A4D8D13E5046FECFDBF8CF54F4909608350B256688CEF38902458",
+      "transaction": "explicit",
+      "category": "widget-owner-history"
+    },
+    {
+      "order": 3,
+      "version": "20261213030000",
+      "name": "widget_rotate_receipts",
+      "path": "supabase/migrations/20261213030000_widget_rotate_receipts.sql",
+      "sha256": "3481011F15387F568C9FC67B09CB2C9CFDACD4BEE9C3123457782190C9C637A2",
+      "transaction": "explicit",
+      "category": "widget-rotate-receipts"
+    },
+    {
+      "order": 4,
+      "version": "20261213040000",
+      "name": "widget_summary_dock_completion_filter",
+      "path": "supabase/migrations/20261213040000_widget_summary_dock_completion_filter.sql",
+      "sha256": "5B1F890859971B6893E59526BE9D03B4875B6AA5A442D9721720282688E4E30D",
+      "transaction": "implicit-server-transaction",
+      "category": "widget-summary-projection"
+    },
+    {
+      "order": 5,
+      "version": "20261213050000",
+      "name": "widget_bootstrap_tickets",
+      "path": "supabase/migrations/20261213050000_widget_bootstrap_tickets.sql",
+      "sha256": "2BBAAA01D17C00F8D2018756C8110A920FB6D2974C4F43166D57D9E62561EC68",
+      "transaction": "explicit",
+      "category": "widget-bootstrap-tickets"
+    }
+  ],
+  "preAssertions": [
+    {
+      "id": "attachment-restore-released-absent",
+      "query": "select count(*) from public.attachment_restore_runs where state = 'released'",
+      "expect": 0
+    },
+    {
+      "id": "ledger-baseline",
+      "query": "select count(*) as row_count, max(version) as max_version from supabase_migrations.schema_migrations",
+      "expect": {
+        "rowCount": 248,
+        "maxVersion": "20261212093854"
+      }
+    },
+    {
+      "id": "no-new-ledger-identities",
+      "query": "select count(*) from supabase_migrations.schema_migrations where version >= '20261213010000'",
+      "expect": 0
+    },
+    {
+      "id": "register-preimage",
+      "query": "select md5(prosrc) from pg_proc where oid='public.apply_widget_register_binding(uuid,jsonb,jsonb,jsonb)'::regprocedure",
+      "expect": "edb43840d1db3e7705785097f6649429"
+    },
+    {
+      "id": "summary-preimage",
+      "query": "select encode(extensions.digest(prosrc,'sha256'),'hex') from pg_proc where oid='public.widget_summary_wave1(uuid,date,integer)'::regprocedure",
+      "expect": "d1544a056adccd0fe745573d9d739345b3824e10fdbdd0bda8278191fa962fd8"
+    },
+    {
+      "id": "receipt-tables-absent",
+      "query": "select to_regclass('public.widget_rotate_receipts'), to_regclass('public.widget_bootstrap_receipts')",
+      "expect": {
+        "rotate": null,
+        "bootstrap": null
+      }
+    },
+    {
+      "id": "legacy-unique-constraint-present",
+      "query": "select to_regclass('public.widget_instances_device_id_host_instance_id_key') is not null",
+      "expect": true
+    },
+    {
+      "id": "capture-widget-identities",
+      "query": "select count(*) as rows, md5(coalesce(string_agg(id::text,',' order by id),'')) as id_digest from public.widget_instances",
+      "expect": "capture-and-compare-after"
+    }
+  ],
+  "postAssertions": [
+    {
+      "id": "ledger-added-five",
+      "query": "select count(*) from supabase_migrations.schema_migrations where name = any(array['attachment_restore_hold_release','widget_register_owner_history_generation','widget_rotate_receipts','widget_summary_dock_completion_filter','widget_bootstrap_tickets'])",
+      "expect": 5,
+      "identityPolicy": "record actual returned version/name per apply"
+    },
+    {
+      "id": "release-rpc-present",
+      "query": "select to_regprocedure('public.release_attachment_restore_hold(uuid,uuid,text,text)') is not null",
+      "expect": true
+    },
+    {
+      "id": "register-rpc-present",
+      "query": "select to_regprocedure('public.apply_widget_register_binding(uuid,jsonb,jsonb,jsonb)') is not null",
+      "expect": true
+    },
+    {
+      "id": "rotate-rpc-present",
+      "query": "select to_regprocedure('public.apply_widget_rotate_with_receipt(uuid,uuid,text,integer,jsonb,jsonb,jsonb,timestamp with time zone)') is not null",
+      "expect": true
+    },
+    {
+      "id": "bootstrap-rpcs-present",
+      "query": "select to_regprocedure('public.inspect_widget_bootstrap_ticket(jsonb,uuid)') is not null and to_regprocedure('public.redeem_widget_bootstrap_context(jsonb,uuid)') is not null and to_regprocedure('public.apply_widget_bootstrap_ticket_binding(jsonb,uuid,jsonb,jsonb,jsonb)') is not null",
+      "expect": true
+    },
+    {
+      "id": "receipt-tables-present",
+      "query": "select to_regclass('public.widget_rotate_receipts') is not null and to_regclass('public.widget_bootstrap_receipts') is not null",
+      "expect": true
+    },
+    {
+      "id": "legacy-unique-constraint-absent",
+      "query": "select to_regclass('public.widget_instances_device_id_host_instance_id_key') is null",
+      "expect": true
+    },
+    {
+      "id": "widget-row-identities-preserved",
+      "query": "select count(*) as rows, md5(coalesce(string_agg(id::text,',' order by id),'')) as id_digest from public.widget_instances",
+      "expect": "must-equal-pre-capture"
+    },
+    {
+      "id": "migration-notices-observed",
+      "expect": [
+        "WIDGET_OWNER_SCOPE_PREIMAGE state=pre",
+        "WIDGET_ROTATE_RECEIPTS_PREIMAGE state=absent",
+        "WIDGET_BOOTSTRAP_RECEIPTS_PREIMAGE state=absent"
+      ],
+      "source": "apply-output"
+    }
+  ],
+  "edge": {
+    "deployAfterSql": true,
+    "deployBeforeWeb": true,
+    "functions": [
+      {
+        "slug": "widget-bootstrap-ticket",
+        "verifyJwt": false,
+        "source": "supabase/functions/widget-bootstrap-ticket"
+      },
+      {
+        "slug": "widget-register",
+        "verifyJwt": false,
+        "source": "supabase/functions/widget-register"
+      },
+      {
+        "slug": "widget-summary",
+        "verifyJwt": false,
+        "source": "supabase/functions/widget-summary"
+      },
+      {
+        "slug": "widget-focus-action",
+        "verifyJwt": false,
+        "source": "supabase/functions/widget-focus-action"
+      },
+      {
+        "slug": "widget-black-box-action",
+        "verifyJwt": false,
+        "source": "supabase/functions/widget-black-box-action"
+      }
+    ],
+    "sharedSources": [
+      "supabase/functions/_shared/widget-common.ts",
+      "supabase/functions/_shared/cors-headers.ts",
+      "supabase/functions/_shared/widget-normalization.ts",
+      "supabase/functions/widget-bootstrap-ticket/bootstrap-ticket-codec.ts",
+      "supabase/functions/widget-focus-action/focus-reorder.ts",
+      "supabase/functions/widget-register/widget-owner-context.ts",
+      "supabase/functions/widget-summary/summary-version.ts"
+    ],
+    "rollback": "Redeploy the previously captured Edge version for each function; do not roll SQL back to make an Edge rollback appear successful.",
+    "requiredSecrets": [
+      {
+        "name": "WIDGET_TOKEN_SIGNING_KEY",
+        "pattern": "^[0-9a-f]{64}$",
+        "verification": "After Edge deploy, a read-only invalid-body call to widget-register must return a validation error and never 503 WIDGET_TOKEN_SIGNING_UNAVAILABLE; secret value is never recorded in this manifest."
+      }
+    ],
+    "postDeploySmoke": [
+      "widget-register invalid-body call returns validation error (not 503 WIDGET_TOKEN_SIGNING_UNAVAILABLE)",
+      "widget-bootstrap-ticket invalid-body call returns validation error (not 503)"
+    ]
+  },
+  "android": {
+    "requiredAfterEdge": true,
+    "rebuildFromSourceGitSha": true,
+    "candidateArtifact": "android/app/build/outputs/apk/debug/app-debug.apk",
+    "candidateObservedSha256": "FD3411D6039AFE0F85FB181580F8D50E1DB71C40878ECBA3433B7E4282E954B5",
+    "note": "Rebuilt from the committed release tree (HEAD 7300a297; source binding 8579b58e) with :app:assembleDebug --rerun-tasks; install only after the selected SQL and Edge revisions are live."
+  },
+  "rollback": [
+    {
+      "scope": "sql",
+      "policy": "Any failure before COMMIT rolls back. After COMMIT use reviewed forward corrections; preserve device/instance history and receipt rows. Never delete prior-owner history or remint IDs."
+    },
+    {
+      "scope": "edge",
+      "policy": "Restore each previously deployed function version and verify the endpoint."
+    },
+    {
+      "scope": "web",
+      "policy": "Restore the previous Pages deployment and verify canonical origin/version."
+    },
+    {
+      "scope": "android",
+      "policy": "Keep the previous APK artifact and reinstall it only after checking the selected SQL compatibility boundary."
+    }
+  ],
+  "gates": {
+    "expectedGuardAfterPending": {
+      "unappliedHistorical": 90,
+      "unappliedCurrent": 0
+    },
+    "requiredWebGates": [
+      "typecheck",
+      "test:contracts",
+      "quality:guard:human-docs-coupled",
+      "quality:guard:demo-preview",
+      "quality:guard:supabase-schema-coverage"
+    ],
+    "requiredSqlEvidence": [
+      "fresh-init",
+      "ten-behavior-suites",
+      "one-supplemental-suite",
+      "five-migrations-replayed-twice",
+      "catalog-and-acl-readback",
+      "preserved-sandbox-fingerprint"
+    ],
+    "releaseBlockers": [
+      "sourceGitSha must be committed and filled",
+      "fresh production ledger capture",
+      "per-apply receipt and catalog readback",
+      "Edge deployment readback",
+      "Web canonical deployment readback",
+      "physical-device acceptance for the rebuilt APK"
+    ]
+  }
+}

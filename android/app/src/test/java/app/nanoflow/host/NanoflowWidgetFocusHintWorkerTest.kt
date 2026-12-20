@@ -239,7 +239,7 @@ class NanoflowWidgetFocusHintWorkerTest {
   }
 
   @Test
-  fun `real WorkManager APPEND_OR_REPLACE chain retains rapid exact payloads`() {
+  fun `real WorkManager revision-scoped APPEND_OR_REPLACE chains retain rapid exact payloads`() {
     val workerExecutor = HoldingExecutor()
     val configuration = Configuration.Builder()
       .setExecutor(workerExecutor)
@@ -251,11 +251,22 @@ class NanoflowWidgetFocusHintWorkerTest {
     assertTrue(NanoflowWidgetFocusHintWorker.enqueueIfComplete(context, payload("100", "event-a")))
     assertTrue(NanoflowWidgetFocusHintWorker.enqueueIfComplete(context, payload("101", "event-b")))
 
-    val infos = WorkManager.getInstance(context)
-      .getWorkInfosForUniqueWork("nanoflow-widget-focus-hints")
+    val workManager = WorkManager.getInstance(context)
+    val infos = workManager
+      .getWorkInfosByTag(NanoflowWidgetFocusHintWorker::class.java.name)
       .get(5, TimeUnit.SECONDS)
     assertEquals(2, infos.size)
     assertEquals(2, infos.map { it.id }.distinct().size)
+    assertEquals(
+      1,
+      workManager.getWorkInfosForUniqueWork(NanoflowWidgetFocusHintWorker.uniqueWorkName(100))
+        .get(5, TimeUnit.SECONDS).size,
+    )
+    assertEquals(
+      1,
+      workManager.getWorkInfosForUniqueWork(NanoflowWidgetFocusHintWorker.uniqueWorkName(101))
+        .get(5, TimeUnit.SECONDS).size,
+    )
     assertTrue(workerExecutor.commands.isNotEmpty())
   }
 
@@ -340,7 +351,7 @@ class NanoflowWidgetFocusHintWorkerTest {
     assertTrue(store.contains("bindingMutex.withLock"))
     assertTrue(store.contains("secureTransitionFence.commit"))
     assertTrue(store.contains("NanoflowWidgetBindingMirrorRecovery.resolve"))
-    val bootstrap = blockAfter(store, "suspend fun applyBootstrapPayload")
+    val bootstrap = blockAfter(store, "suspend fun finalizeBootstrapPayload")
     val bootstrapTransition = blockAfter(bootstrap, "bindingMutex.withLock")
     val phaseA = bootstrap.indexOf("writeBindingMirror(prefs, pending)")
     val secureCommit = bootstrap.indexOf("commit(confirmsExactBinding = true)")
@@ -348,7 +359,10 @@ class NanoflowWidgetFocusHintWorkerTest {
     assertTrue(phaseA >= 0 && phaseA < secureCommit && secureCommit < phaseB)
     val bootstrapRetire = bootstrap.indexOf("retireLegacySecureFields(snapshot)")
     assertTrue(secureCommit < bootstrapRetire && bootstrapRetire < phaseB)
-    assertTrue(bootstrapTransition.contains("prefs[instanceIdKey(hostWidgetId)] = hostInstanceId"))
+    assertTrue(bootstrapTransition.contains("check(snapshot[instanceKey] == hostInstanceId"))
+    val activation = blockAfter(bootstrapTransition, "retireLegacySecureFields(snapshot)")
+    assertTrue(activation.indexOf("removePendingBootstrap(prefs, hostWidgetId)") in
+      0 until activation.indexOf("pending.copy(phase = NanoflowWidgetBindingMirrorPhase.ACTIVE)"))
     val clearBinding = blockAfter(store, "suspend fun clearBindingState")
     val clearAll = blockAfter(store, "suspend fun clearAllWidgetState")
     assertTrue(clearBinding.contains("bindingMutex.withLock"))

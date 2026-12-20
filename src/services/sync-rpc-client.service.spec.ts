@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { TIMEOUT_CONFIG } from '../config';
 import type { Task, Connection, BlackBoxEntry, Project } from '../models';
 import {
   buildService,
@@ -11,8 +12,80 @@ import { registerSyncRpcClientMutationRpcSpecs } from './sync-rpc-client-mutatio
 
 const TEST_OPERATION_ID = '00000000-0000-4000-8000-000000000001';
 
+type DeferredRpcResponse = {
+  data: unknown;
+  error: { message: string } | null;
+};
+
+function createAbortableRpcBuilder(response: Promise<DeferredRpcResponse>) {
+  const abortSignals: AbortSignal[] = [];
+  const builder = {
+    abortSignal(signal: AbortSignal) {
+      abortSignals.push(signal);
+      return builder;
+    },
+    then(
+      resolve: (value: DeferredRpcResponse) => unknown,
+      reject: (reason: unknown) => unknown,
+    ) {
+      return response.then(resolve, reject);
+    },
+  };
+  return { builder, abortSignals };
+}
+
 describe('SyncRpcClientService', () => {
   installSyncRpcClientSpecEnv();
+
+  it('checkProtocol 超时后中止共享探测、释放等待，并忽略晚到的成功响应', async () => {
+    vi.useFakeTimers();
+    try {
+      const env = syncRpcEnv();
+      env.syncRpcEnabled = false;
+
+      let resolveLateProbe: ((value: DeferredRpcResponse) => void) | undefined;
+      const lateProbe = new Promise<DeferredRpcResponse>(resolve => {
+        resolveLateProbe = resolve;
+      });
+      const firstAttempt = createAbortableRpcBuilder(lateProbe);
+      const retryAttempt = createAbortableRpcBuilder(Promise.resolve({
+        data: { minProtocolVersion: 1 },
+        error: null,
+      }));
+      const rpc = vi.fn()
+        .mockReturnValueOnce(firstAttempt.builder)
+        .mockReturnValueOnce(retryAttempt.builder);
+      const service = buildService(rpc as never);
+
+      const first = service.checkProtocol();
+      const shared = service.checkProtocol();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rpc).toHaveBeenCalledTimes(1);
+      expect(firstAttempt.abortSignals).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.STANDARD - 1);
+      expect(firstAttempt.abortSignals[0]?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(2);
+      await expect(first).resolves.toBeNull();
+      await expect(shared).resolves.toBeNull();
+      expect(firstAttempt.abortSignals).toHaveLength(1);
+      expect(firstAttempt.abortSignals[0]?.aborted).toBe(true);
+
+      resolveLateProbe?.({ data: { minProtocolVersion: 1 }, error: null });
+      await Promise.resolve();
+      expect(service.isFeatureEnabled()).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(60_001);
+      await expect(service.checkProtocol()).resolves.toEqual({
+        minProtocolVersion: 1,
+        deploymentEpoch: 0,
+      });
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(service.isFeatureEnabled()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it('compares every persisted field rather than the UI task summary before confirming convergence', () => {
     const service = buildService(vi.fn());
@@ -50,6 +123,47 @@ describe('SyncRpcClientService', () => {
     const deleted = structuredClone(remote);
     deleted.tasks.push({ ...deleted.tasks[0], id: 'deleted-task', deletedAt: fresh });
     expect(matches(deleted, ['deleted-task'])).toBe(true);
+  });
+
+  it('reads projection restore versions using the current owner-scoped RPC', async () => {
+    const rows = [{ entity_id: 'task', restore_version: { operationId: 'restore' } }];
+    const rpc = vi.fn(async () => ({ data: rows, error: null }));
+    const service = buildService(rpc);
+    await expect(service.pullOfflineProjections('owner-a')).resolves.toEqual(rows);
+    expect(rpc.mock.calls).toEqual([['sync_pull_offline_projections_v2', undefined]]);
+  });
+
+  it('briefly reuses the legacy projection endpoint only after a missing RPC response', async () => {
+    const legacyRows = [{ entity_id: 'legacy-task' }];
+    const rpc = vi.fn(async (name: string) => name === 'sync_pull_offline_projections_v2'
+      ? { data: null, error: { code: 'PGRST202', message: 'no matching function' } }
+      : { data: legacyRows, error: null });
+    const setHeader = vi.fn();
+    const service = buildService(rpc, undefined, setHeader);
+    await expect(service.pullOfflineProjections('owner-a')).resolves.toEqual(legacyRows);
+    await expect(service.pullOfflineProjections('owner-a')).resolves.toEqual(legacyRows);
+    expect(rpc.mock.calls.map(([name]) => name)).toEqual([
+      'sync_pull_offline_projections_v2', 'sync_pull_offline_projections', 'sync_pull_offline_projections',
+    ]);
+    expect(setHeader.mock.calls).toEqual([
+      ['Authorization', 'Bearer test-token'], ['Authorization', 'Bearer test-token'],
+    ]);
+  });
+
+  it('skips the legacy projection request when the Supabase session already belongs to another owner', async () => {
+    const rpc = vi.fn(async (_name: string) => ({
+      data: null, error: { code: 'PGRST202', message: 'no matching function' },
+    }));
+    await expect(buildService(rpc, { user: { id: 'owner-b' }, access_token: 'test-token' })
+      .pullOfflineProjections('owner-a')).rejects.toThrow('Offline projection request owner changed');
+    expect(rpc.mock.calls).toEqual([['sync_pull_offline_projections_v2', undefined]]);
+  });
+
+  it('propagates a projection RPC permission failure without probing the legacy endpoint', async () => {
+    const failure = { code: '42501', message: 'permission denied' };
+    const rpc = vi.fn(async () => ({ data: null, error: failure }));
+    await expect(buildService(rpc).pullOfflineProjections('owner-a')).rejects.toEqual(failure);
+    expect(rpc.mock.calls).toEqual([['sync_pull_offline_projections_v2', undefined]]);
   });
 
   it('reads owner-scoped domain apply status separately from command ingestion', async () => {
@@ -599,6 +713,7 @@ describe('SyncRpcClientService', () => {
         target: 't-2',
         title: 'Link',
         description: 'Link detail',
+        relationKind: 'dependency',
         updatedAt: '2026-04-30T02:00:00.000Z',
         deletedAt: null,
         projectId: 'p-1',
@@ -611,8 +726,29 @@ describe('SyncRpcClientService', () => {
     expect(cap.connection.target_id).toBe('t-2');
     expect(cap.connection.title).toBe('Link');
     expect(cap.connection.description).toBe('Link detail');
+    expect(cap.connection.relation_kind).toBe('dependency');
     expect(cap.connection.updated_at).toBe('2026-04-30T02:00:00.000Z');
     expect(cap.connection.deleted_at).toBeNull();
+  });
+
+  it('upsertConnection: 旧记录缺少 relation_kind 时不推测语义', async () => {
+    const env = syncRpcEnv();
+    env.syncRpcEnabled = true;
+    let captured: unknown = null;
+    const rpc = vi.fn(async (_name, payload) => {
+      captured = payload;
+      return { data: { status: 'applied', connection_id: 'c-legacy' }, error: null };
+    });
+    const service = buildService(rpc as never);
+    await service.upsertConnection({
+      operationId: TEST_OPERATION_ID,
+      connection: {
+        id: 'c-legacy', source: 't-1', target: 't-2', projectId: 'p-1',
+      } as unknown as Connection,
+      baseUpdatedAt: null,
+    });
+    const cap = captured as { connection: Record<string, unknown> };
+    expect(Object.prototype.hasOwnProperty.call(cap.connection, 'relation_kind')).toBe(false);
   });
 
   it('upsertBlackboxEntry: 序列化完整黑匣子同步字段', async () => {

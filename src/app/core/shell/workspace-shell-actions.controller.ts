@@ -113,6 +113,10 @@ export class WorkspaceShellActionsController extends WorkspaceShellProjectAction
     return this.modalActions.openDashboard();
   }
 
+  openDashboardAtQueue(): Promise<void> {
+    return this.modalActions.openDashboardAtQueue();
+  }
+
   openDashboardAtConflicts(): Promise<void> {
     return this.modalActions.openDashboardAtConflicts();
   }

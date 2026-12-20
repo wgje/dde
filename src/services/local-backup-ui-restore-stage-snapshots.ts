@@ -8,6 +8,10 @@ import type { BackupPendingAttachmentUpload } from '../../supabase/functions/_sh
 import type { DataSafetyConflictRestoreSnapshot } from './data-safety-conflict-restore.helpers';
 import type { DataSafetyOfflineSnapshotRestoreSnapshot } from './data-safety-offline-snapshot-restore.helpers';
 import type { DataSafetyMetadataRestoreState } from './import-backup-data-safety-metadata.helpers';
+import {
+  isLocalMutationRecoveryStoreSnapshotForOwner,
+  type LocalMutationRecoveryStoreSnapshot,
+} from './local-mutation-data-safety-bridge';
 import type { DeadLetterBackupRecord, QueueBackupRecord } from './queue-backup.service';
 import type {
   LocalBackupUiRestoreMarker,
@@ -15,7 +19,11 @@ import type {
 } from './local-backup-ui-restore-types';
 import { createSyncOperationId, isSyncOperationId } from '../utils/sync-operation-id';
 import { isValidUUID } from '../utils/validation';
-import { parseLegacyRetryReviewStorageValue } from './legacy-retry-review-backup.helpers';
+import {
+  parseLegacyRetryReviewArchiveStorageValue,
+  parseLegacyRetryReviewDeviceArchiveStorageValue,
+  parseLegacyRetryReviewStorageValue,
+} from './legacy-retry-review-backup.helpers';
 import {
   assertLegacyActionReviewOwnerEnvelope,
   type LegacyActionReviewOwnerEnvelope,
@@ -51,13 +59,16 @@ export interface LocalBackupUiRestoreProjectPreImage {
 export interface LocalBackupUiRestoreActionQueuePreImage {
   indexedDb: QueueBackupRecord | null;
   localStorage: string | null;
+  localMutationRecoveryStoreSnapshot?: LocalMutationRecoveryStoreSnapshot;
 }
 
 export interface LocalBackupUiRestoreRetryQueuePreImage {
-  schemaVersion: 2 | 3;
+  schemaVersion: 2 | 3 | 4;
   indexedDb: UnknownRecord[] | null;
   localStorage: string | null;
   legacyReviewLocalStorageValue?: string | null;
+  legacyReviewArchiveLocalStorageValue?: string | null;
+  legacyReviewDeviceArchiveLocalStorageValue?: string | null;
   legacyActionReview?: LegacyActionReviewOwnerEnvelope;
   restoredItems: UnknownRecord[];
 }
@@ -184,7 +195,9 @@ export function serializeLocalBackupUiRestoreStageSnapshot(
       ? normalizeRetryQueueStageSnapshot(value)
       : stage === 'projects'
         ? normalizeProjectStageSnapshot(value)
-        : value,
+        : stage === 'action-queue'
+          ? normalizeActionQueueStageSnapshot(value)
+          : value,
   ));
 }
 
@@ -199,6 +212,18 @@ function normalizeProjectStageSnapshot(value: unknown): unknown {
     if (key !== 'authorityBefore') rest[key] = offlineSnapshot[key];
   }
   return { ...value, offlineSnapshot: rest };
+}
+
+// expectedWrites is rollback CAS metadata, not current durable state. Both pre-image
+// and post-apply comparisons still include the exact current rows.
+function normalizeActionQueueStageSnapshot(value: unknown): unknown {
+  if (!isRecord(value)) return value;
+  const recoverySnapshot = value['localMutationRecoveryStoreSnapshot'];
+  if (!isRecord(recoverySnapshot) || recoverySnapshot['expectedWrites'] === undefined) return value;
+  const comparableSnapshot = Object.fromEntries(
+    Object.entries(recoverySnapshot).filter(([key]) => key !== 'expectedWrites'),
+  );
+  return { ...value, localMutationRecoveryStoreSnapshot: comparableSnapshot };
 }
 
 function normalizeProjectSnapshot(
@@ -234,6 +259,12 @@ function normalizeRetryQueueStageSnapshot(value: unknown): unknown {
     ...(snapshot['legacyReviewLocalStorageValue'] === undefined
       ? {}
       : { legacyReviewLocalStorageValue: snapshot['legacyReviewLocalStorageValue'] }),
+    ...(snapshot['legacyReviewArchiveLocalStorageValue'] === undefined
+      ? {}
+      : { legacyReviewArchiveLocalStorageValue: snapshot['legacyReviewArchiveLocalStorageValue'] }),
+    ...(snapshot['legacyReviewDeviceArchiveLocalStorageValue'] === undefined
+      ? {}
+      : { legacyReviewDeviceArchiveLocalStorageValue: snapshot['legacyReviewDeviceArchiveLocalStorageValue'] }),
     ...(snapshot['legacyActionReview'] === undefined
       ? {}
       : { legacyActionReview: snapshot['legacyActionReview'] }),
@@ -351,11 +382,20 @@ function decodeAttachmentOutbox(
 function decodeActionQueue(value: unknown, ownerUserId: string): LocalBackupUiRestoreActionQueuePreImage {
   const record = requireRecord(value, 'actionQueue');
   const indexedDb = record['indexedDb'];
+  const localMutationRecoveryStoreSnapshot = record['localMutationRecoveryStoreSnapshot'];
   if (!isNullableString(record['localStorage'])
-    || (indexedDb !== null && !isQueueBackupRecord(indexedDb, ownerUserId))) {
+    || (indexedDb !== null && !isQueueBackupRecord(indexedDb, ownerUserId))
+    || (localMutationRecoveryStoreSnapshot !== undefined
+      && !isLocalMutationRecoveryStoreSnapshotForOwner(localMutationRecoveryStoreSnapshot, ownerUserId))) {
     throw invalidSlot('actionQueue');
   }
-  return { indexedDb, localStorage: record['localStorage'] };
+  return {
+    indexedDb,
+    localStorage: record['localStorage'],
+    ...(localMutationRecoveryStoreSnapshot === undefined
+      ? {}
+      : { localMutationRecoveryStoreSnapshot }),
+  };
 }
 
 function decodeRetryQueue(
@@ -367,15 +407,20 @@ function decodeRetryQueue(
   const restoredItems = record['restoredItems'];
   const schemaVersion = record['schemaVersion'];
   const legacyReviewLocalStorageValue = record['legacyReviewLocalStorageValue'];
+  const legacyReviewArchiveLocalStorageValue = record['legacyReviewArchiveLocalStorageValue'];
+  const legacyReviewDeviceArchiveLocalStorageValue = record['legacyReviewDeviceArchiveLocalStorageValue'];
   const legacyActionReview = record['legacyActionReview'];
   if (legacyActionReview !== undefined) {
     try { assertLegacyActionReviewOwnerEnvelope(legacyActionReview, ownerUserId); }
     catch { throw invalidSlot('retryQueue'); }
   }
-  if ((schemaVersion !== 2 && schemaVersion !== 3)
+  if ((schemaVersion !== 2 && schemaVersion !== 3 && schemaVersion !== 4)
     || !isNullableString(record['localStorage'])
     || (schemaVersion === 3 && !isNullableString(legacyReviewLocalStorageValue))
+    || (schemaVersion === 4 && !isNullableString(legacyReviewDeviceArchiveLocalStorageValue))
     || (legacyReviewLocalStorageValue !== undefined && !isNullableString(legacyReviewLocalStorageValue))
+    || (legacyReviewArchiveLocalStorageValue !== undefined && !isNullableString(legacyReviewArchiveLocalStorageValue))
+    || (legacyReviewDeviceArchiveLocalStorageValue !== undefined && !isNullableString(legacyReviewDeviceArchiveLocalStorageValue))
     || !Array.isArray(restoredItems)
     || !isValidRetryQueueRestoreItems(restoredItems, ownerUserId)
     || (indexedDb !== null && (!Array.isArray(indexedDb) || !indexedDb.every(isRecord)))) {
@@ -388,11 +433,33 @@ function decodeRetryQueue(
       throw invalidSlot('retryQueue');
     }
   }
+  if (legacyReviewArchiveLocalStorageValue !== undefined) {
+    try {
+      parseLegacyRetryReviewArchiveStorageValue(
+        legacyReviewArchiveLocalStorageValue,
+        ownerUserId,
+      );
+      assertLegacyReviewArchiveOwnerClaims(legacyReviewArchiveLocalStorageValue, ownerUserId);
+    } catch {
+      throw invalidSlot('retryQueue');
+    }
+  }
+  if (legacyReviewDeviceArchiveLocalStorageValue !== undefined) {
+    try {
+      parseLegacyRetryReviewDeviceArchiveStorageValue(legacyReviewDeviceArchiveLocalStorageValue);
+    } catch {
+      throw invalidSlot('retryQueue');
+    }
+  }
   return {
     schemaVersion,
     indexedDb,
     localStorage: record['localStorage'],
     ...(legacyReviewLocalStorageValue === undefined ? {} : { legacyReviewLocalStorageValue }),
+    ...(legacyReviewArchiveLocalStorageValue === undefined ? {} : { legacyReviewArchiveLocalStorageValue }),
+    ...(legacyReviewDeviceArchiveLocalStorageValue === undefined
+      ? {}
+      : { legacyReviewDeviceArchiveLocalStorageValue }),
     ...(legacyActionReview === undefined ? {} : { legacyActionReview }),
     restoredItems: restoredItems.map(item => ({
       ...item,
@@ -732,6 +799,25 @@ function isNullableString(value: unknown): value is string | null {
 
 function sameStrings(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function assertLegacyReviewArchiveOwnerClaims(raw: string | null, ownerUserId: string): void {
+  if (raw === null || raw === '') return;
+  const parsed: unknown = JSON.parse(raw);
+  if (!isRecord(parsed)) return;
+  // Canonical archives are owner-scoped by storage key; reject any explicit foreign owner claim.
+  if (Object.prototype.hasOwnProperty.call(parsed, 'ownerUserId')
+    && parsed['ownerUserId'] !== ownerUserId) {
+    throw new Error('legacy retry review archive owner mismatch');
+  }
+  if (!Array.isArray(parsed['marks'])) return;
+  for (const mark of parsed['marks']) {
+    if (isRecord(mark)
+      && Object.prototype.hasOwnProperty.call(mark, 'ownerUserId')
+      && mark['ownerUserId'] !== ownerUserId) {
+      throw new Error('legacy retry review archive mark owner mismatch');
+    }
+  }
 }
 
 function invalidSlot(slot: string): Error {

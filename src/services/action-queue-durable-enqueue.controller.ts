@@ -5,6 +5,7 @@ import {
 } from './action-queue-owner-view.helpers';
 import type { DurableEnqueueMutationOutcome } from './action-queue-state.helpers';
 import type { EnqueueParams, QueuedAction } from './action-queue.types';
+import type { SyncWriterLeaseCapability } from './sync-writer-lease.service';
 
 export interface ActionQueueDurableEnqueueControllerOptions {
   warnIfQueueFrozen: (action: EnqueueParams) => void;
@@ -43,7 +44,12 @@ export interface ActionQueueDurableEnqueueControllerOptions {
 export class ActionQueueDurableEnqueueController {
   constructor(private readonly options: ActionQueueDurableEnqueueControllerOptions) {}
 
-  async enqueueDurably(action: EnqueueParams, removeRetrySourceOnSuccess: boolean): Promise<string> {
+  async enqueueDurably(
+    action: EnqueueParams,
+    removeRetrySourceOnSuccess: boolean,
+    deferProcessing = false,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
+  ): Promise<string> {
     const ownerUserId = this.options.getCurrentOwnerUserId();
     this.options.warnIfQueueFrozen(action);
 
@@ -52,6 +58,7 @@ export class ActionQueueDurableEnqueueController {
       ownerUserId,
       action,
       queuedAction,
+      writerLeaseCapability,
     );
     if (!mutation) {
       this.options.warn('ActionQueue durable enqueue 未能生成队列 mutation', {
@@ -86,6 +93,7 @@ export class ActionQueueDurableEnqueueController {
       queuedAction,
       mutation,
       removeRetrySourceOnSuccess && !persistedAction?.retryQueueSupersessions?.length,
+      deferProcessing,
     );
 
     return mutation.resolvedActionId;
@@ -95,6 +103,7 @@ export class ActionQueueDurableEnqueueController {
     ownerUserId: string,
     action: EnqueueParams,
     queuedAction: QueuedAction,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
   ): Promise<DurableEnqueueMutationOutcome> {
     return persistActionQueueCurrentOwnerEnqueueMutation({
       ownerUserId,
@@ -104,6 +113,7 @@ export class ActionQueueDurableEnqueueController {
         this.options.persistQueueMutationForOwner(ownerUserId, mutateQueue),
       persistQueueMutationWithRetrySupersession:
         this.options.persistQueueMutationWithRetrySupersession,
+      ...(writerLeaseCapability ? { writerLeaseCapability } : {}),
       buildCurrentOwnerEnqueueMutation: (queue, currentAction, currentQueuedAction) =>
         this.options.buildCurrentOwnerEnqueueMutation(queue, currentAction, currentQueuedAction),
     });
@@ -126,6 +136,7 @@ export class ActionQueueDurableEnqueueController {
     queuedAction: QueuedAction,
     mutation: EnqueueMutationResult,
     removeRetrySourceOnSuccess: boolean,
+    deferProcessing: boolean,
   ): void {
     this.options.runEnqueueSideEffects({
       action,
@@ -134,7 +145,7 @@ export class ActionQueueDurableEnqueueController {
       removeRetrySourceOnSuccess,
     });
 
-    if (this.options.isOnline()) {
+    if (!deferProcessing && this.options.isOnline()) {
       this.options.scheduleProcessQueue();
     }
   }

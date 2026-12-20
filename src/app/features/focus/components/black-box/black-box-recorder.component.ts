@@ -135,8 +135,8 @@ import { LoggerService } from '../../../../../services/logger.service';
     .nf-outlined-warm {
       --nf-field-surface: #fff8e8;
       --nf-field-text: #3e3527;
-      --nf-field-muted: #84735a;
-      --nf-field-border: #c2a06b;
+      --nf-field-muted: #7d6b52;
+      --nf-field-border: #a78147;
       --nf-field-hover: #a78147;
       --nf-field-focus: #b86b16;
       --nf-field-error: #b3261e;

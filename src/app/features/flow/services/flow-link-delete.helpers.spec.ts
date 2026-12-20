@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  isSavedFlowConnectionLink,
   resolveCrossTreeDeleteRequests,
   resolveFlowLinkDeleteRequest,
 } from './flow-link-delete.helpers';
@@ -44,6 +45,20 @@ describe('flow-link-delete.helpers', () => {
       { fromKey: 'parent', toKey: 'child', connectionId: 'legacy-v1', isCrossTree: true },
       { fromKey: 'parent', toKey: 'child', connectionId: 'explicit-v2', isCrossTree: true },
     ]);
+  });
+
+  it('separates hierarchy authority from legacy visual cross-tree flags', () => {
+    expect(isSavedFlowConnectionLink({
+      from: 'parent', to: 'child', isCrossTree: true, linkSource: 'hierarchy',
+    })).toBe(false);
+    expect(isSavedFlowConnectionLink({
+      from: 'parent', to: 'child', isCrossTree: false, linkSource: 'stored-connection',
+    })).toBe(true);
+    expect(isSavedFlowConnectionLink({ from: 'a', to: 'b', connectionId: 'legacy-id' })).toBe(true);
+
+    expect(resolveFlowLinkDeleteRequest({
+      from: 'parent', to: 'child', isCrossTree: true, linkSource: 'hierarchy',
+    })).toEqual({ fromKey: 'parent', toKey: 'child', isCrossTree: false });
   });
 
   it('filters selected links down to cross-tree delete requests', () => {

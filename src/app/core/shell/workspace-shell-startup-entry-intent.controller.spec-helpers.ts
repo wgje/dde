@@ -57,16 +57,6 @@ export function markGateReadIntent(widgetGateEntryId: string): StartupEntryInten
   });
 }
 
-export function expectGateReadApplied(
-  applyWidgetGateMutation: ReturnType<typeof vi.fn>,
-  widgetGateEntryId: string,
-): void {
-  expect(applyWidgetGateMutation).toHaveBeenCalledWith({
-    intent: 'mark-gate-read',
-    widgetGateEntryId,
-  });
-}
-
 export function createStartupEntryIntentController(
   overrides: Partial<WorkspaceShellStartupEntryIntentControllerOptions> = {},
 ) {

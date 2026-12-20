@@ -4,6 +4,7 @@ import { withLifecycleTimeout } from './app-lifecycle-timing.helpers';
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { ToastService } from './toast.service';
+import { BeforeUnloadManagerService } from './before-unload-manager.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
 import { verifyReloadCheckpoint, type ReloadCapturedWitness } from './local-reload-checkpoint.helpers';
 import { ProjectStateService } from './project-state.service';
@@ -23,6 +24,7 @@ export class AppLifecycleReloadCoordinator {
   private readonly logger = inject(LoggerService).category('LifecycleOrchestrator');
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
   private readonly toast = inject(ToastService);
+  private readonly beforeUnloadManager = inject(BeforeUnloadManagerService);
   private readonly syncCoordinator = inject(SyncCoordinatorService, { optional: true });
   private readonly injector = inject(Injector);
 
@@ -37,13 +39,20 @@ export class AppLifecycleReloadCoordinator {
     let barrier: Awaited<ReturnType<SyncCoordinatorService['beginReloadCheckpointBarrier']>> | null = null;
     let witness: ReloadCapturedWitness | null = null;
     let allowReload = false;
+    let deferred = false;
+    const defer = (reason: string, message: string, error?: unknown): void => {
+      if (deferred) return;
+      deferred = true;
+      this.deferManualReload(reason, message, error);
+    };
     try {
       if (!this.isOnlineForReload()) {
+        defer('offline-before-barrier', '当前处于离线状态，本地改动与待同步队列已保留');
         resetVersionPrompt();
         return;
       }
       if (!syncCoordinator) {
-        this.toast.warning('更新已暂缓', '本地同步状态尚未就绪，请稍后重试', { duration: 3000 });
+        defer('sync-unavailable', '本地同步状态尚未就绪，请稍后重试');
         resetVersionPrompt();
         return;
       }
@@ -52,26 +61,29 @@ export class AppLifecycleReloadCoordinator {
       );
       witness = await this.buildReloadWitness(syncCoordinator);
       if (!witness) {
-        this.toast.warning('更新已暂缓', '本地改动尚未保存完成，请稍后重试', { duration: 3000 });
+        defer('witness-missing', '本地改动尚未保存完成，请稍后重试');
         resetVersionPrompt();
         return;
       }
-      if (this.stopForChangedWitness(
-        syncCoordinator, witness, resetVersionPrompt, '检测到新的本地输入，请保存后再更新',
-      )) return;
+      if (!syncCoordinator.isReloadWitnessStillCurrent(witness)) {
+        defer('witness-changed', '检测到新的本地输入，请保存后再更新');
+        resetVersionPrompt();
+        return;
+      }
       if (!this.isOnlineForReload()) {
+        defer('offline-after-witness', '当前处于离线状态，本地改动与待同步队列已保留');
         resetVersionPrompt();
         return;
       }
       allowReload = true;
     } catch (err) {
-      this.warnSafely('triggerVersionReload failed', err);
+      defer('checkpoint-failed', '本地改动尚未完成安全验证，请保存后再更新', err);
       resetVersionPrompt();
     } finally {
       if (barrier) {
         try { await barrier.release(); } catch (releaseError) {
           allowReload = false;
-          this.warnSafely('triggerVersionReload barrier release failed', releaseError);
+          defer('barrier-release-failed', '本地改动尚未完成安全验证，请保存后再更新', releaseError);
           resetVersionPrompt();
         }
       }
@@ -80,15 +92,15 @@ export class AppLifecycleReloadCoordinator {
       if (!allowReload || !syncCoordinator || !witness) return;
       // No await may appear between this post-release fence and navigation.
       if (!syncCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease(witness)) {
-        this.toast.warning('更新已暂缓', '释放更新屏障期间检测到新的本地输入，请保存后再更新', { duration: 3000 });
+        defer('witness-changed-after-release', '释放更新屏障期间检测到新的本地输入，请保存后再更新');
         resetVersionPrompt();
         return;
       }
       // Normal deployment upgrades must preserve NGSW's ready assets, offline
       // caches and the user's durable queues. Cache repair is a separate path.
-      this.reloadVersionPage();
+      this.reloadVerifiedVersionPage();
     } catch (err) {
-      this.warnSafely('triggerVersionReload failed', err);
+      defer('navigation-failed', '页面更新失败，本地数据已保留，请重试', err);
       resetVersionPrompt();
     }
   }
@@ -165,22 +177,22 @@ export class AppLifecycleReloadCoordinator {
     );
   }
 
-  private stopForChangedWitness(
-    syncCoordinator: SyncCoordinatorService,
-    witness: ReloadCapturedWitness,
-    resetVersionPrompt: () => void,
-    message: string,
-    logMessage?: string,
-  ): boolean {
-    if (syncCoordinator.isReloadWitnessStillCurrent(witness)) return false;
-    if (logMessage) this.logger.warn(logMessage);
-    this.toast.warning('更新已暂缓', message, { duration: 3000 });
-    resetVersionPrompt();
-    return true;
-  }
-
   private reloadVersionPage(): void {
     window.location.reload();
+  }
+
+  /**
+   * Verified upgrade navigation: every witness/owner fence has passed, so exactly one unload
+   * confirmation may be skipped. A failed navigation must not leave the skip armed.
+   */
+  private reloadVerifiedVersionPage(): void {
+    this.beforeUnloadManager.suppressNextConfirmation();
+    try {
+      this.reloadVersionPage();
+    } catch (error) {
+      this.beforeUnloadManager.clearSuppressedConfirmation();
+      throw error;
+    }
   }
 
   maybeScheduleAutoReload(
@@ -209,7 +221,7 @@ export class AppLifecycleReloadCoordinator {
         failureKind: 'pipeline-exception',
       },
       extra: {
-        error: error instanceof Error ? error.message : String(error),
+        errorType: error instanceof Error ? 'Error' : 'non-error',
         consecutiveFailures,
       },
     });
@@ -250,7 +262,7 @@ export class AppLifecycleReloadCoordinator {
         return;
       }
       this.autoReloadQuotaReserved = false;
-      this.reloadVersionPage();
+      this.reloadVerifiedVersionPage();
     } catch (error) {
       if (barrier) {
         try { await barrier.release(); } catch (releaseError) {
@@ -328,9 +340,27 @@ export class AppLifecycleReloadCoordinator {
     }
   }
 
-  private warnSafely(message: string, error: unknown): void {
+  /** Manual reload feedback: one user-visible deferral; diagnostics carry stable reason/error category only. */
+  private deferManualReload(reason: string, userMessage: string, error?: unknown): void {
+    this.toast.warning('更新已暂缓', userMessage, { duration: 3000 });
+    this.warnManualReload(`triggerVersionReload ${reason}`, reason, error);
+  }
+
+  private warnManualReload(message: string, reason: string, error?: unknown): void {
+    this.warnSafely(message, null, {
+      reason,
+      errorType: error instanceof Error ? 'Error' : 'non-error',
+    });
+  }
+
+  /** Diagnostics never carry raw error payloads; callers may supply their own stable fields. */
+  private warnSafely(message: string, error: unknown, context?: Record<string, unknown>): void {
     try {
-      this.logger.warn(message, error);
+      const fields: Record<string, unknown> = { ...(context ?? {}) };
+      if (fields.errorType === undefined) {
+        fields.errorType = error instanceof Error ? 'Error' : 'non-error';
+      }
+      this.logger.warn(message, fields);
     } catch {
       // Diagnostic sinks must not prevent a failed auto-reload from becoming retryable.
     }

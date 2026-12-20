@@ -70,6 +70,12 @@ Use Supabase Secrets or deployment platform secrets for:
 
 Frontend code may use only public anon keys intended for browser usage.
 
+Conflict recovery is owner-fenced. A recovery operation captures the current
+user and auth fence, reads remote evidence for that owner, and checks the fence
+again before archiving or enqueueing a replacement. If the owner, session,
+candidate identity, or durable payload changes, the operation stops while
+preserving the original evidence.
+
 ## RLS and Data Isolation
 
 All user data tables must enforce RLS.

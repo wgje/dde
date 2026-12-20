@@ -17,6 +17,7 @@ import { ActionQueueStorageService } from './action-queue-storage.service';
 import { ConflictStorageService } from './conflict-storage.service';
 import { blobToBase64 } from './disaster-backup-blob.helpers';
 import {
+  assertRetryQueueRestoreRemovalSafe,
   restoreAttachmentUploadOutboxFromBackup,
   restoreAttachmentUploadOutboxItems,
   preflightAttachmentUploadOutboxFromBackup,
@@ -40,6 +41,8 @@ import {
 import { readConflictRestoreSnapshot } from './data-safety-conflict-restore.helpers';
 import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-metadata-restore.service';
 import { buildDataSafetyMetadataRestorePlan } from './import-backup-data-safety-metadata.helpers';
+import { decodeRetryQueueRemovalFenceJournalForRestore } from './retry-queue-raw-evidence';
+import { validateRetryQueueRestoreCoverage } from './retry-queue-restore-coverage.helpers';
 import type {
   LocalBackupUiRestoreFinalOutcome,
   LocalBackupUiRestoreStageOperationContext,
@@ -55,16 +58,35 @@ import { LocalBackupUiBlackBoxRestoreService } from './local-backup-ui-black-box
 import { createLocalBackupUiRestoreJournal } from './local-backup-ui-restore-journal';
 import {
   collectLegacyRetryReviewQueueIdentityOverlapErrors,
+  isLegacyRetryReviewArchiveMark,
+  mergeLegacyRetryReviewArchiveMarks,
   mergeLegacyRetryReviewItems,
+  ownerScopedLegacyRetryReviewArchiveStorageKey,
+  parseLegacyRetryReviewArchiveStorageValue,
   parseLegacyRetryReviewItems,
+  restoreLegacyRetryReviewDeviceArchiveStorageValue,
+  restoreLegacyRetryReviewDeviceEvidence,
+  restoreOwnerScopedLegacyRetryReviewArchiveStorageValue,
   restoreOwnerScopedLegacyRetryReviewStorageValue,
+  serializeLegacyRetryReviewArchiveMarks,
   writeOwnerScopedLegacyRetryReviewItems,
 } from './legacy-retry-review-backup.helpers';
 import { restoreExactLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
+import {
+  findAttachmentCleanupQuarantineTimestamp,
+  hasAttachmentCleanupEvidence,
+  quarantineAttachmentCleanupEvidence,
+  stripUnverifiedLegacyCleanupEntries,
+} from './attachment-cleanup-quarantine.helpers';
 import type {
   LocalBackupUiBlackBoxPersistedEntry,
   LocalBackupUiBlackBoxRestoreSnapshot,
 } from './local-backup-ui-black-box-restore.types';
+import {
+  restoreLocalMutationRecoveryEvidence,
+  restoreLocalMutationRecoveryStoreSnapshot,
+} from './local-mutation-data-safety-bridge';
+import { validateLocalMutationRecoveryForFullBackupRestore } from './local-mutation-recovery-full-backup.helpers';
 import {
   decodeLocalBackupUiRestoreStageSnapshots,
   deriveLocalBackupUiRestoreRetryQueueRestoredItems,
@@ -202,9 +224,14 @@ export class LocalBackupUiRestoreStageService {
   private readonly plannedWitnesses = new Map<string, LocalBackupUiRestoreAuthorityWitness>();
 
   createOperations(input: LocalBackupUiRestoreStageInput): LocalBackupUiRestoreStageOperations {
+    validateRetryQueueRestoreCoverage(input.backup, input.ownerUserId);
     input = { ...input, backup: structuredClone(input.backup) };
     preflightAttachmentUploadOutboxFromBackup(input.backup, input.ownerUserId);
     preflightLegacyRetryReviewFromBackup(input.backup, input.ownerUserId);
+    decodeRetryQueueRemovalFenceJournalForRestore(
+      input.backup.localState?.retryQueueRemovalFenceJournal,
+      input.ownerUserId,
+    );
     decodeConflictsFromBackup(input.backup, input.ownerUserId);
     return createLocalBackupUiRestoreStageOperations(input, {
       decodePreImage: marker => this.decodeStageSnapshots(marker),
@@ -297,8 +324,17 @@ export class LocalBackupUiRestoreStageService {
       ),
       'action-queue': createStageEffect<LocalBackupUiRestoreActionQueuePreImage>(
         context => this.applyActionQueue(input, context),
-        context => this.readActionQueue(input.ownerUserId, context),
-        (_snapshot, context) => this.restoreActionQueue(input.actionQueueRestore, context),
+        (context, snapshots) => this.readActionQueue(
+          input.ownerUserId,
+          snapshots.actionQueue,
+          context,
+        ),
+        (snapshot, context) => this.restoreActionQueue(
+          input.ownerUserId,
+          input.actionQueueRestore,
+          snapshot,
+          context,
+        ),
       ),
       'retry-queue': createStageEffect<LocalBackupUiRestoreRetryQueuePreImage>(
         (context, snapshots) => this.applyRetryQueue(
@@ -329,7 +365,11 @@ export class LocalBackupUiRestoreStageService {
         context => this.readMetadata(
           input.ownerUserId,
           context,
-          input.backup.localState?.dataSafety?.offlineCommandStore !== undefined,
+          input.backup.localState?.dataSafety?.offlineCommandStore !== undefined
+            || hasAttachmentCleanupEvidence({
+              metadata: input.backup.localState?.attachmentCleanupMetadata,
+              entries: input.backup.localState?.attachmentCleanupOutbox,
+            }),
         ),
         (snapshot, context) => this.restoreMetadata(input.ownerUserId, snapshot, context),
       ),
@@ -602,6 +642,11 @@ export class LocalBackupUiRestoreStageService {
   ): Promise<number> {
     return context.runWriterMutation('action-queue', async () => {
       await context.checkpoint();
+      await restoreLocalMutationRecoveryEvidence(
+        input.ownerUserId,
+        input.backup.localState?.localMutationRecovery,
+      );
+      await context.checkpoint();
       const restoredCount = await input.actionQueueRestore.confirmPrepared();
       await context.checkpoint();
       return restoredCount;
@@ -610,24 +655,50 @@ export class LocalBackupUiRestoreStageService {
 
   private async readActionQueue(
     ownerUserId: string,
+    preImage: LocalBackupUiRestoreActionQueuePreImage,
     context: LocalBackupUiRestoreStageOperationContext,
   ): Promise<LocalBackupUiRestoreActionQueuePreImage> {
     const snapshot = await readLocalStateRestoreSnapshot(ownerUserId);
     await context.checkpoint();
+    if (preImage.localMutationRecoveryStoreSnapshot !== undefined
+      && snapshot.localMutationRecoveryStoreSnapshot === undefined) {
+      throw new Error('local backup UI restore local mutation recovery snapshot is unavailable');
+    }
     return {
       indexedDb: snapshot.actionQueueBackupRecord,
       localStorage: snapshot.actionQueueLocalStorageValue,
+      ...(preImage.localMutationRecoveryStoreSnapshot === undefined
+        ? {}
+        : { localMutationRecoveryStoreSnapshot: snapshot.localMutationRecoveryStoreSnapshot }),
     };
   }
 
   private restoreActionQueue(
+    ownerUserId: string,
     participant: LocalBackupUiRestoreActionQueueParticipant,
+    snapshot: LocalBackupUiRestoreActionQueuePreImage,
     context: LocalBackupUiRestoreStageOperationContext,
   ): Promise<void> {
     return context.runWriterMutation('action-queue', async () => {
       await context.checkpoint();
-      await participant.rollback();
+      const errors: string[] = [];
+      if (snapshot.localMutationRecoveryStoreSnapshot !== undefined) {
+        try {
+          await restoreLocalMutationRecoveryStoreSnapshot(
+            ownerUserId,
+            snapshot.localMutationRecoveryStoreSnapshot,
+          );
+        } catch (error) {
+          errors.push(error instanceof Error ? error.message : String(error));
+        }
+      }
+      try {
+        await participant.rollback();
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : String(error));
+      }
       await context.checkpoint();
+      if (errors.length > 0) throw new Error(errors.join('; '));
     });
   }
 
@@ -647,6 +718,31 @@ export class LocalBackupUiRestoreStageService {
           maxItemAgeMs: SYNC_CONFIG.MAX_RETRY_ITEM_AGE,
           maxRetries: this.retryQueue.MAX_RETRIES,
         },
+      );
+      const removalFenceJournal = decodeRetryQueueRemovalFenceJournalForRestore(
+        input.backup.localState?.retryQueueRemovalFenceJournal,
+        ownerUserId,
+      );
+      if (removalFenceJournal !== null) {
+        const restoreJournal = this.retryQueue.restorePersistedRetryQueueRemovalFenceJournal;
+        if (typeof restoreJournal !== 'function') {
+          throw new Error('检测到移除围栏，当前恢复入口无法保留围栏，已停止恢复待重试队列。');
+        }
+        await context.checkpoint();
+        const restoredJournal = restoreJournal.call(
+          this.retryQueue,
+          removalFenceJournal.map(entry => ({ storageKey: entry.storageKey, raw: entry.raw })),
+          ownerUserId,
+        );
+        if (restoredJournal.restored + restoredJournal.alreadyPresent !== removalFenceJournal.length) {
+          throw new Error('移除围栏证据未能完整保留，已停止恢复待重试队列。');
+        }
+        await context.checkpoint();
+      }
+      await assertRetryQueueRestoreRemovalSafe(
+        currentlyRestorableItems,
+        ownerUserId,
+        this.retryQueue,
       );
       const restoredCount = await this.retryQueue.restoreFromBackupItems(currentlyRestorableItems, ownerUserId, {
         validationNow,
@@ -671,10 +767,45 @@ export class LocalBackupUiRestoreStageService {
         writeOwnerScopedLegacyRetryReviewItems(ownerUserId, targetLegacyReviewItems);
         await context.checkpoint();
       }
+      await this.mergeLegacyReviewArchiveFromBackup(
+        input.backup.localState?.legacyRetryReviewArchive,
+        ownerUserId,
+        context,
+      );
+      await context.checkpoint();
+      restoreLegacyRetryReviewDeviceEvidence(input.backup.localState?.legacyRetryReviewDevice);
+      await context.checkpoint();
       return restoredCount;
     });
   }
 
+  private async mergeLegacyReviewArchiveFromBackup(
+    incomingArchiveMarks: unknown,
+    ownerUserId: string,
+    context: LocalBackupUiRestoreStageOperationContext,
+  ): Promise<void> {
+    if (incomingArchiveMarks === undefined) return;
+    if (!Array.isArray(incomingArchiveMarks) || !incomingArchiveMarks.every(isLegacyRetryReviewArchiveMark)) {
+      throw new Error('Invalid backup legacy review archive marks');
+    }
+    const archiveKey = ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId);
+    const currentMarks = parseLegacyRetryReviewArchiveStorageValue(
+      readRawLocalStorageValue(archiveKey),
+      ownerUserId,
+    );
+    const mergedMarks = mergeLegacyRetryReviewArchiveMarks(currentMarks, incomingArchiveMarks);
+    if (mergedMarks.overflow) throw new Error('Backup legacy review archive exceeds capacity');
+    localStorage.setItem(archiveKey, serializeLegacyRetryReviewArchiveMarks(mergedMarks.marks));
+    await context.checkpoint();
+    const archivedActual = parseLegacyRetryReviewArchiveStorageValue(
+      readRawLocalStorageValue(archiveKey),
+      ownerUserId,
+    );
+    if (JSON.stringify(archivedActual) !== JSON.stringify(mergedMarks.marks)) {
+      throw new Error('backup legacy retry review archive restore read-back failed');
+    }
+    await context.checkpoint();
+  }
   private async readRetryQueue(
     ownerUserId: string,
     preImage: LocalBackupUiRestoreRetryQueuePreImage,
@@ -695,6 +826,12 @@ export class LocalBackupUiRestoreStageService {
       ...(preImage.legacyReviewLocalStorageValue === undefined
         ? {}
         : { legacyReviewLocalStorageValue: snapshot.legacyRetryReviewLocalStorageValue ?? null }),
+      ...(preImage.legacyReviewArchiveLocalStorageValue === undefined
+        ? {}
+        : { legacyReviewArchiveLocalStorageValue: snapshot.legacyRetryReviewArchiveLocalStorageValue ?? null }),
+      ...(preImage.legacyReviewDeviceArchiveLocalStorageValue === undefined
+        ? {}
+        : { legacyReviewDeviceArchiveLocalStorageValue: snapshot.legacyRetryReviewDeviceArchiveLocalStorageValue ?? null }),
       ...(preImage.legacyActionReview === undefined
         ? {}
         : { legacyActionReview: snapshot.legacyActionReviewLocalStorageValue }),
@@ -723,6 +860,21 @@ export class LocalBackupUiRestoreStageService {
         restoreOwnerScopedLegacyRetryReviewStorageValue(
           ownerUserId,
           snapshot.legacyReviewLocalStorageValue,
+        );
+        await context.checkpoint();
+      }
+      if (snapshot.legacyReviewArchiveLocalStorageValue !== undefined) {
+        await context.checkpoint();
+        restoreOwnerScopedLegacyRetryReviewArchiveStorageValue(
+          ownerUserId,
+          snapshot.legacyReviewArchiveLocalStorageValue,
+        );
+        await context.checkpoint();
+      }
+      if (snapshot.legacyReviewDeviceArchiveLocalStorageValue !== undefined) {
+        await context.checkpoint();
+        restoreLegacyRetryReviewDeviceArchiveStorageValue(
+          snapshot.legacyReviewDeviceArchiveLocalStorageValue,
         );
         await context.checkpoint();
       }
@@ -846,6 +998,26 @@ export class LocalBackupUiRestoreStageService {
       context.checkpoint,
     );
     await context.checkpoint();
+    if (hasAttachmentCleanupEvidence({
+      metadata: input.backup.localState?.attachmentCleanupMetadata,
+      entries: input.backup.localState?.attachmentCleanupOutbox,
+    })) {
+      await quarantineAttachmentCleanupEvidence({
+        sourceChecksum: context.marker().source.checksum,
+        ownerUserId: input.ownerUserId,
+        quarantinedAt: findAttachmentCleanupQuarantineTimestamp(
+          (preImage as { offlineCommandStoreExport?: { quarantine?: Parameters<typeof findAttachmentCleanupQuarantineTimestamp>[0] } })
+            .offlineCommandStoreExport?.quarantine ?? [],
+          input.ownerUserId,
+          context.marker().source.checksum,
+        ),
+        metadata: input.backup.localState?.attachmentCleanupMetadata,
+        entries: stripUnverifiedLegacyCleanupEntries(
+          input.backup.localState?.attachmentCleanupOutbox,
+        ),
+      });
+    }
+    await context.checkpoint();
     return plan.counts;
   }
 
@@ -911,6 +1083,10 @@ export function createLocalBackupUiRestoreStageOperations(
   let archivePreflight: Promise<void> | undefined;
   const validateBeforeWrite = (): Promise<void> => archivePreflight ??= (async () => {
     if (!input.ownerUserId) return;
+    await validateLocalMutationRecoveryForFullBackupRestore(
+      input.backup?.localState,
+      input.ownerUserId,
+    );
     await preflightFocusArchiveActionQueue(input.ownerUserId,
       input.backup?.localState?.focusConflictArchives, input.backup?.localState?.actionQueue);
     await decodeFocusConflictArchiveRecord(snapshots?.deadLetters?.focusConflictArchives, input.ownerUserId);
@@ -1082,4 +1258,8 @@ function disableForwardStageApplies(
     ...effects[stage],
     apply: () => forbidStartupRecoveryForwardApply(stage),
   }])) as unknown as Record<LocalBackupUiRestoreStage, LocalBackupUiRestoreStageEffect>;
+}
+function readRawLocalStorageValue(key: string): string | null {
+  if (typeof localStorage === 'undefined') return null;
+  return localStorage.getItem(key);
 }

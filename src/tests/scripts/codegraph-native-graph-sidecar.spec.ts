@@ -1021,6 +1021,126 @@ describe('CodeGraph native graph sidecar', () => {
     ]);
   });
 
+  it('maps override functions declared inside anonymous objects to their native source line', () => {
+    const kotlinSource = [
+      'package app.nanoflow.host',
+      '',
+      'fun inflateGate(): ViewGroup {',
+      '  val adapter = object : BaseAdapter() {',
+      '    override fun getCount() = 1',
+      '    override fun getItem(position: Int): Any = position',
+      '  }',
+      '  return adapter',
+      '}',
+      '',
+    ].join('\n');
+    const root = makeFunctionFixture('\n', {
+      kotlinSource,
+      nativeFunctions: [
+        { id: 'function:anonymous-get-count', file: functionKotlinRelativePath, startLine: 5, name: 'getCount' },
+        { id: 'function:anonymous-get-item', file: functionKotlinRelativePath, startLine: 6, name: 'getItem' },
+      ],
+      nativeOwners: [],
+    });
+
+    const result = loadSidecar().readNativeAndroidKotlinFunctionEndpoints({ root });
+
+    expect(result.endpoints.map(endpoint => ({
+      nativeNodeId: endpoint.nativeNodeId,
+      startLine: endpoint.startLine,
+      nativeName: endpoint.nativeName,
+    }))).toEqual([
+      { nativeNodeId: 'function:anonymous-get-count', startLine: 5, nativeName: 'getCount' },
+      { nativeNodeId: 'function:anonymous-get-item', startLine: 6, nativeName: 'getItem' },
+    ]);
+
+    const wrongIdentityRoot = makeFunctionFixture('\n', {
+      kotlinSource,
+      nativeFunctions: [
+        { id: 'function:anonymous-wrong-name', file: functionKotlinRelativePath, startLine: 5, name: 'getItem' },
+      ],
+      nativeOwners: [],
+    });
+
+    expect(() => loadSidecar().readNativeAndroidKotlinFunctionEndpoints({ root: wrongIdentityRoot }))
+      .toThrow(expect.objectContaining({ code: 'native-function-identity-mismatch' }));
+  });
+  it('maps backtick-quoted function names to their native source line', () => {
+    const kotlinSource = [
+      'package app.nanoflow.host',
+      '',
+      'fun `remote views layout keeps body outside collection`() {',
+      '  val value = 1',
+      '}',
+      '',
+    ].join('\n');
+    const backtickName = '`remote views layout keeps body outside collection`';
+    const root = makeFunctionFixture('\n', {
+      kotlinSource,
+      nativeFunctions: [
+        { id: 'function:backtick-layout', file: functionKotlinRelativePath, startLine: 3, name: backtickName },
+      ],
+      nativeOwners: [],
+    });
+
+    const result = loadSidecar().readNativeAndroidKotlinFunctionEndpoints({ root });
+
+    expect(result.endpoints.map(endpoint => ({
+      nativeNodeId: endpoint.nativeNodeId,
+      startLine: endpoint.startLine,
+      nativeName: endpoint.nativeName,
+    }))).toEqual([
+      { nativeNodeId: 'function:backtick-layout', startLine: 3, nativeName: backtickName },
+    ]);
+
+    const wrongIdentityRoot = makeFunctionFixture('\n', {
+      kotlinSource,
+      nativeFunctions: [
+        { id: 'function:backtick-wrong-name', file: functionKotlinRelativePath, startLine: 3, name: 'remoteViewsLayout' },
+      ],
+      nativeOwners: [],
+    });
+
+    expect(() => loadSidecar().readNativeAndroidKotlinFunctionEndpoints({ root: wrongIdentityRoot }))
+      .toThrow(expect.objectContaining({ code: 'native-function-identity-mismatch' }));
+  });
+  it('maps annotated top-level functions whose native start line is the annotation', () => {
+    const kotlinSource = [
+      'package app.nanoflow.host',
+      '',
+      '@Test',
+      'fun `annotated behavior`() {',
+      '  val value = 1',
+      '}',
+      '',
+    ].join('\n');
+    const nativeName = '`annotated behavior`';
+    const root = makeFunctionFixture('\n', {
+      kotlinSource,
+      nativeFunctions: [
+        { id: 'function:annotated-top-level', file: functionKotlinRelativePath, startLine: 3, name: nativeName },
+      ],
+      nativeOwners: [],
+    });
+
+    const result = loadSidecar().readNativeAndroidKotlinFunctionEndpoints({ root });
+
+    expect(result.endpoints.map(endpoint => ({
+      startLine: endpoint.startLine,
+      nativeName: endpoint.nativeName,
+    }))).toEqual([{ startLine: 3, nativeName }]);
+
+    const generated = runGenerator(root, undefined, undefined, null);
+
+    expect(generated.status, generated.stderr || generated.stdout).toBe(0);
+    const overlay = JSON.parse(generated.stdout);
+    const functions = overlay.graph.nodes.filter((node: { filePath?: string; startLine?: number }) =>
+      node.filePath === functionKotlinRelativePath && node.startLine === 3);
+    expect(functions.length).toBeGreaterThan(0);
+    expect(overlay.graph.edges.some((edge: { source?: string; kind?: string; metadata?: { relation?: string } }) =>
+      edge.kind === 'decorates' && edge.source === functions[0].id
+      && edge.metadata?.relation === 'android-kotlin-annotation')).toBe(true);
+  });
   it('fails closed for duplicate native function node and source identities', () => {
     const duplicateNodeRoot = makeFunctionFixture('\n', {
       kotlinSource: [

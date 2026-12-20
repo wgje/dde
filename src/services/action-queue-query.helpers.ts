@@ -1,4 +1,5 @@
 import { ConnectionPayload, QueuedAction, TaskDeletePayload, TaskPayload } from './action-queue.types';
+import { readStructuralProjectScopes } from './project-save-structural-fence';
 
 export function getActionsForEntity(
   queue: QueuedAction[],
@@ -14,6 +15,8 @@ export function getPendingActionsForProject(queue: QueuedAction[], projectId: st
       return true;
     }
     if (action.entityType === 'task') {
+      const scopes = readStructuralProjectScopes(action.payload);
+      if (scopes && scopes.scopes.length > 0) return scopes.scopes.includes(projectId);
       const payload = action.payload as TaskPayload | TaskDeletePayload;
       return 'projectId' in payload && payload.projectId === projectId;
     }
@@ -31,6 +34,11 @@ export function hasUnscopedPendingProjectWrite(queue: readonly QueuedAction[]): 
       return !readNonEmptyString(action.entityId);
     }
     if (action.entityType === 'task' || action.entityType === 'connection') {
+      if (action.entityType === 'task') {
+        const scopes = readStructuralProjectScopes(action.payload);
+        // A structural plan with a valid envelope or plan scope is attributable.
+        if (scopes) return scopes.scopes.length === 0;
+      }
       return !readPayloadProjectId(action.payload);
     }
     return false;

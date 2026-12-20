@@ -34,6 +34,27 @@ describe('ProjectOperationConflictRetrySettlementController', () => {
     expect(selected.updatedAt).not.toBe(confirmed.updatedAt);
   });
 
+  it('blocks a remote-tombstone handoff instead of replaying the same local ID', async () => {
+    const settle = vi.fn(async () => 'complete' as const);
+    const complete = vi.fn(() => true);
+    const defer = vi.fn(() => false);
+    const blocked = vi.fn(() => true);
+
+    await expect(runActivatedProjectHandoff({
+      leaseSignal: new AbortController().signal,
+      execute: async () => ({ status: 'review-required', reason: 'remote-tombstone' }),
+      settle,
+      complete,
+      defer,
+      blocked,
+    })).resolves.toBe(true);
+
+    expect(blocked).toHaveBeenCalledOnce();
+    expect(defer).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+  });
+
   it('commits snapshot and publication before completing conflict and removing A', async () => {
     const harness = createHarness();
 

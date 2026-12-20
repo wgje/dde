@@ -102,6 +102,8 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
   // 当前编辑的标题和描述
   editingTitle = '';
   editingDescription = '';
+  editingRelationKind: NonNullable<ConnectionEditorData['relationKind']> | undefined = undefined;
+  relationKindDirty = false;
 
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
   private focusTimer: ReturnType<typeof setTimeout> | null = null;
@@ -241,6 +243,8 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
     this.lastEmittedPayloadKey = null;
     this.saveController.resetCloseRequested();
     this.deleteRequested = false;
+    this.editingRelationKind = undefined;
+    this.relationKindDirty = false;
     this.retainedConnectionData.set(null);
   }
 
@@ -280,6 +284,8 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
     this.activeSessionContext = createConnectionEditorSaveContext(data);
     this.editingTitle = data.title || '';
     this.editingDescription = data.description || '';
+    this.editingRelationKind = data.relationKind;
+    this.relationKindDirty = false;
     this.isEditMode.set(nextIsEditMode);
     this.saveController.resetCloseRequested();
     this.deleteRequested = false;
@@ -307,6 +313,8 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
     if (!this.shouldSkipServiceContentSync(modeChanged, state.currentIsEditMode, state.nextIsEditMode)) {
       this.editingTitle = state.data.title || '';
       this.editingDescription = state.data.description || '';
+      this.editingRelationKind = state.data.relationKind;
+      this.relationKindDirty = false;
     }
 
     return false;
@@ -353,8 +361,12 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
       data.targetId,
       data.title || '',
       data.description || '',
+      data.relationKind,
     )) {
       this.lastEmittedPayloadKey = null;
+    }
+    if (this.editingRelationKind === data.relationKind) {
+      this.relationKindDirty = false;
     }
   }
 
@@ -670,6 +682,22 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
   }
 
   /**
+   * 显式切换关联类型。只有用户点击才标记 dirty，渲染或失焦不会自动分类。
+   */
+  onRelationKindChange(kind: NonNullable<ConnectionEditorData['relationKind']>): void {
+    if (this.readOnly() || this.isParentChildLink() || !this.activeSessionContext?.connectionId) {
+      return;
+    }
+    if (this.editingRelationKind === kind) {
+      return;
+    }
+    this.editingRelationKind = kind;
+    this.relationKindDirty = true;
+    this.lastEmittedPayloadKey = null;
+    this.saveController.scheduleDebouncedSave();
+  }
+
+  /**
    * 保存内容（标题和描述）
    */
   private saveContent(contextOverride?: ConnectionEditorSaveContext): void {
@@ -701,7 +729,11 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
     this.saveController.resumeAfterSaveFailure();
   }
 
-  private syncEditorStateFromDom(): { title: string; description: string } {
+  private syncEditorStateFromDom(): {
+    title: string;
+    description: string;
+    relationKind?: NonNullable<ConnectionEditorData['relationKind']>;
+  } {
     const liveTitle = this.titleInput?.nativeElement?.value ?? this.editingTitle;
     const liveDescription = this.descInput?.nativeElement?.value ?? this.editingDescription;
 
@@ -715,6 +747,7 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
     return {
       title: liveTitle,
       description: liveDescription,
+      relationKind: this.relationKindDirty ? this.editingRelationKind : undefined,
     };
   }
 

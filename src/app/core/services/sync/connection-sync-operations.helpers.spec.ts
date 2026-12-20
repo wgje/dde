@@ -152,7 +152,7 @@ describe('connection-sync-operations.helpers', () => {
         tasks: [taskA, taskB],
         connections: [localConnection, concurrentConnection],
       }),
-    }));
+    }), { pendingTaskDeleteIntent: 'preserve' });
     expect(getProjectWithCurrentData).toHaveBeenCalledWith('project-1');
   });
 });

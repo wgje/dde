@@ -93,6 +93,31 @@ describe('ActionQueueDurableEnqueueController', () => {
     expect(scheduleProcessQueue).not.toHaveBeenCalled();
   });
 
+  it('defers automatic queue processing when the recovery caller seals the conflict first', async () => {
+    const runEnqueueSideEffects = vi.fn();
+    const scheduleProcessQueue = vi.fn();
+    const controller = new ActionQueueDurableEnqueueController({
+      warnIfQueueFrozen: vi.fn(),
+      createQueuedAction,
+      getCurrentOwnerUserId: () => 'owner-a',
+      persistQueueMutationForOwner: async (_ownerUserId, mutateQueue) =>
+        mutateQueue([]),
+      buildCurrentOwnerEnqueueMutation: (queue, _action, queuedAction) =>
+        buildMutation(queue, queuedAction),
+      applyPersistedCurrentOwnerQueue: vi.fn(),
+      runEnqueueSideEffects,
+      isOnline: () => true,
+      scheduleProcessQueue,
+      warn: vi.fn(),
+    });
+
+    await expect(controller.enqueueDurably(createAction('recovery'), false, true))
+      .resolves.toBe('queued-recovery');
+
+    expect(runEnqueueSideEffects).toHaveBeenCalledOnce();
+    expect(scheduleProcessQueue).not.toHaveBeenCalled();
+  });
+
   it('并发 enqueue 失败时不应以调用开始时的旧快照删除另一成功 action', async () => {
     const firstPersist = createDeferred<QueuedAction[] | null>();
     const secondPersist = createDeferred<QueuedAction[] | null>();

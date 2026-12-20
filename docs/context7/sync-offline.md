@@ -2,15 +2,35 @@
 title: Sync and Offline Behavior
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-06-09
+last_verified: 2026-12-17
 source_paths:
   - src/config/sync.config.ts
   - src/app/core/services/sync/
   - src/app/core/state/store-persistence.service.ts
   - src/services/sync-coordinator*.ts
+  - src/services/focus-conflict-*.ts
 ---
-
+Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
+Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 # Sync and Offline Behavior
+
+## Reload durability witness (2026-12-18)
+
+The reload checkpoint reader reads only the owner-scoped durable snapshot, RetryQueue and project cursors. It does not invoke full-export attachment, conflict, external-source or recovery-history readers while writer quiescence is held: even an attachment list operation can claim a writer lease and reject the checkpoint. Omitted evidence is not represented as a verified empty outbox. Full recovery-package export still uses its strict attachment readers and preserves all recovery evidence; snapshot validation, owner/auth fences and exact queue/cursor comparisons remain required for reload.
+
+The actual Dashboard recovery download and Settings safety download use DisasterBackupService. Its full localState now includes owner-scoped localMutationRecovery from the same bridge as the IndexedDB data-safety adapter. Restore preflights the inner owner/digest before mutation, imports evidence without making historical actions runnable, and captures inspect-store expected writes in the action-queue stage pre-image for CAS rollback. Reload checkpoint reads intentionally omit the history export to keep reload scheduling bounded.
+
+Local mutation recovery captures the auth incarnation before its first asynchronous read and passes that same fence through current-marker and historical settlement paths. Settlement rechecks the fence after its final header write and aborts before commit on a changed incarnation. Inspect-only recovery JSON records explicit undefined paths plus Date/negative-zero type paths, preserving the persisted identity digest after download. Invalid imported path metadata is retained in unreadableImports; it cannot become runnable work and does not prevent exporting other evidence.
+
+Recovery export distinguishes shared-source purity from current-owner completeness. Known foreign-owner RetryQueue residuals remain partial/mixed source evidence and are excluded without reading/exporting their payloads. Complete disk reads, safe owner properties, exact owner-row agreement with an active scope/epoch-validated memory provider, and complete removal fences are required for a restorable owner projection. Unknown owners, unsupported rows, unexplained partial reads, memory-only rows and mismatches still block a full package. Provider absence, destruction, scope mismatch and ambiguity have separate inspect reasons; export never instantiates RetryQueueService to manufacture coverage. Foreign counts are recorded independently, and source storage remains untouched.
+
+New `localState.retryQueueCoverage` writes use schema 2 and record actual owner completeness, including false for incomplete reads. Restore rejects incomplete or contradictory schema-2 coverage before preview or mutation. Historical packages without coverage, and historical schema-1 coverage without the owner-completeness marker, retain their existing validated restore path without being upgraded to completeness proof. Newly generated incomplete packages must never omit the marker or masquerade as legacy packages to bypass this check. Provider scope, generation and registration epoch are checked across asynchronous evidence capture and final package construction; registration changes invalidate the proof.
+
+A version reload reads owner-scoped queue, dead-letter and removal records plus the legacy slot in one successful readonly IndexedDB transaction. Explicit verified absence can represent an empty durable queue; restore APIs returning null cannot. Corrupt/unreadable storage, legacy ambiguity and mismatched owners remain unavailable evidence. The coordinator rechecks owner, auth fence and checkpoint barrier after the asynchronous read. Reload still requires exact in-memory/durable fingerprints and the existing local snapshot checkpoint; this change does not activate a service worker early, clear cache or remove pending records.
+
+Clean persistence timers preserve local snapshots without creating a new project timestamp or cloud command. Per-owner project edit generations and captured ChangeTracker evidence distinguish new edits from already durable project handoffs; partial task-only handoffs do not confirm a whole project. Queue presence alone cannot suppress a newly tracked fact after a session reset: coverage requires matching owner, current payload and executable write intent. A save success may clear dirty state, field locks and tracked changes only when the current tracker evidence still matches the request evidence; changed or unreadable evidence remains local and requires another check. Tracking state resets at the session boundary. A retained legacy `pendingSync` flag alone is not an executable write intent; automatic reconstruction without an outbox/journal remains unverified and is not silently counted as synchronized.
+
+A rejected `stale_task_payload` task response with empty `changedFields` is not proof of matching content. Direct/RetryQueue writes and ActionQueue replay perform a fresh complete writable-row comparison, check owner/session/lease identity, deletion fields and exact microsecond timestamps, then reconcile only an authoritative match. The actual stale rejection may omit operation/entity receipt IDs; those omissions are retained verbatim and cannot become a fabricated server acknowledgement. Current-row agreement is separately established and audited, including fallback settlement, conflict and unknown outcomes. Concurrent local edits retain their version. The original rejected RPC response stays in the audit alongside separate reconciliation evidence; current content agreement never rewrites the historical response as applied.
 
 NanoFlow is offline-first. The application should feel saved immediately after local user actions, then synchronize cloud state in the background.
 
@@ -29,6 +49,15 @@ user action -> local stores -> UI update -> IndexedDB save -> debounced cloud pu
 ```
 
 Core rule: user data is never intentionally discarded to make cloud state look clean.
+
+## Retained conflict recovery
+
+The dead-letter dashboard exposes explicit recovery for remote-newer Focus
+snapshots and task replay identity mismatches. Generic retry, dismiss, and
+clear operations cannot remove these records. Recovery archives the original
+operation and both evidence sides before creating a replacement or preserving
+a unique retry candidate. Queue completion and archive completion never imply
+remote confirmation.
 
 ## Local Persistence
 
@@ -60,7 +89,10 @@ Important concepts:
 - direct project upsert with remote freshness checks
 - tombstone loading and retention
 - RetryQueue for failed writes
+- Recognized PostgreSQL transaction aborts (`40001`, `40P01`, `55P03`) defer ActionQueue and RetryQueue with the original operation identity and retry budget.
 - polling instead of default Realtime
+
+Task structure operations compare `parking_meta` in the captured task state and the stored row. The keep-children and restore RPCs treat SQL `NULL` and JSONB `null` as two representations of an unset value. Other values use exact JSONB equality. The comparison leaves stored metadata and existing receipts intact.
 
 Relevant config:
 
@@ -109,6 +141,23 @@ Retry behavior is durability-first.
 - `CURSOR_STRATEGY = 'max-server-updated-at'`
 
 RetryQueue overflow should not silently drop user writes. If storage pressure prevents normal queueing, use the established isolation, notification, or emergency export paths.
+
+### Project retry handoff
+
+Project rows that arrive in RetryQueue are handed to the current owner's
+durable ActionQueue with the original ownerUserId, operationId, project
+identity, task-delete intent, and replay payload. The RetryQueue row is only
+settled after the ActionQueue write has been durably confirmed; an empty action
+ID keeps the original row and records a retry attempt without claiming cloud
+success. Conflict archival must continue to block while either queue contains
+the exact owner/project operation.
+
+RetryQueue mirrors in IndexedDB and localStorage may rewrite lifecycle fields
+such as createdAt, retryCount, and lastFailure. Recovery compares the stable
+owner/operation/entity/payload identity first, then selects the newest retry
+state (retryCount, failure timestamp, createdAt). A payload or identity
+divergence remains inspect-only and fail-closed. Foreign-owner rows remain
+evidence only and never become part of the current owner's restorable queue.
 
 ## Permission Denied Handling
 
@@ -235,7 +284,11 @@ Local-only projects and the local-mode user return before queue resolution. Miss
 
 Offline command replay is bound to the complete business command identity, not to an operation ID alone. The identity includes the owner, operation/entity identity, command, intent, normalized result patch, logical clock, dependency IDs, field versions, and version baseline; transport/deployment metadata is intentionally excluded. `sync_apply_offline_command` returns `rejected` for a same-owner operation-ID collision with a different identity and `reconciliation-pending` for historical receipts whose identity cannot be proven. The client replay adapter and unknown-outcome owner coordinator must require the same identity before acknowledging a receipt.
 
-`IndexedDbOfflineCommandStore.commitLocalChange` checks an existing operation ID and writes the command, projection, audit, and conflict evidence in one readwrite transaction. Concurrent different-content submissions therefore reject without replacing the prior projection or audit; identical submissions remain idempotent. This preserves Exportable, Restorable, Replayable, and Explainable guarantees.
+`IndexedDbOfflineCommandStore.commitLocalChange` checks an existing operation ID and writes the command, projection, audit, and conflict evidence in one readwrite transaction. Concurrent different-content submissions therefore reject without replacing the prior projection or audit; identical submissions remain idempotent. Once a command reaches `acked`, `rejected`, or `superseded`, the same operation identity cannot be recaptured into a replayable status; terminal evidence is preserved. This preserves Exportable, Restorable, Replayable, and Explainable guarantees.
+
+When the projection and domain-apply capabilities are enabled together, deletion and restoration become visible in the command projection only after a matching successful domain receipt. A failed restore retains the tombstone. A successful restore records its operation version separately from the field clocks, so an older pending edit or delete cannot replay across it. Terminal admission results keep the winning version and previous retry evidence. Dedicated task-only and tree-structure restore RPCs still use their own structure revisions. Joint activation requires reconciling their deletion receipts with the projection lifecycle and verifying concurrent restore and command replay. Existing tombstones with unproven origin require reconciliation evidence. A delayed delete older than the recorded restore version is also ignored when only the projection capability is active. Both dedicated restore RPCs have reproduced a live task with a retained projection tombstone in rollback-only PostgreSQL fixtures. The offline ingress, projection trigger and new admission path use the same entity lock key. The dedicated and legacy paths still need a common locking contract.
+
+Existing IndexedDB rows populated by the projection RPC may contain flat clocks. The local command coordinator converts complete clocks to its internal shape before comparing a mutation. If stored clock evidence is malformed, capture stops before replacing the projection or writing a new command or audit. The original projection remains exportable. The additive owner-scoped projection RPC returns the restore version with the shadow projection. The client records this version even when a restore changed no fields. On older servers the prior read RPC remains usable during rollout.
 
 The forward migrations are `20261128100000_offline_command_receipt_identity.sql` and `20261128090000_atomic_focus_routine_owner_upsert.sql`. Both remain capability/deployment gated; local and remote focused tests are not production deployment proof.
 
@@ -281,4 +334,146 @@ PostgreSQL timestamp/timestamptz resolution is one microsecond (fractional preci
 
 The delta task/connection dedupe must compare the original updatedAt strings with the same precise comparator used by the project cursor. Only identical IDs are deduplicated. Equivalent instants retain the later input object; missing/malformed timestamp fallback remains the existing contract. Payloads, IDs, content and original timestamp strings are not rewritten. The algorithm remains one pass with one Map entry per ID; it does not introduce an all-pairs scan.
 
+Independent task and connection delta reads replay the complete timestamp boundary instead of discarding rows by the shared cursor's entity-rank/ID tie-break. A late-visible task at the current connection cursor timestamp must still reach the protected LWW merge. The candidate next cursor is clamped to the existing cursor to preserve monotonic progress. Exact keyset ordering within each table and the durable snapshot-before-cursor commit remain unchanged. This boundary replay does not prove recovery of transactions whose old timestamps become visible only after the bounded lookback has passed.
+
 The selected payload and nextCursor must agree even when a newer microsecond record precedes an older one. Advancing the cursor still requires the existing durable merge boundary; this fix adds no acknowledgement, replay, queue mutation or database migration. Export/restore retains original IDs, queues and cursor representation. Regression evidence and production status are tracked separately in `docs/audits/2026-12-07-full-chain-continuation.md`; a local precision fix is not evidence that every conflict or production data path is closed.
+
+## Recovering a task after keeping its children
+
+The recovery plan checks the delete operation receipt and affected structure revisions. When the original structure can no longer be safely restored, **仅恢复任务** returns the parent task to the unassigned lane and preserves the children's current positions. Existing task content and connection records keep their current state. A local-only historical record without a receipt can support task-only recovery when the local project still owns the deleted task. The full local inverse requires the captured counts and witnesses for every changed task and saved relation. A legacy receipt without that evidence can support task-only recovery when the original deleted task still matches. A project copy with remapped IDs retains the source receipt as evidence. Cross-device recovery needs a matching server receipt. The Sync contract describes the queue and server acknowledgements.
+
+The recovery confirmation checks the same operation again before writing. If a connection or task hierarchy changed after review, the trash keeps the task and tells the user what changed so they can reopen the plan. A persistence failure is reported separately. The boolean restore API is still available to existing callers; the trash uses a typed outcome to preserve the reason.
+
+### Owner-tenured projection pull and local reconciliation
+
+The projection pull captures the authenticated owner and local generation. It checks the generation after the response and again inside the same IndexedDB readwrite transaction that checks and installs the projection. Compatibility requests to the legacy projection RPC use the same owner's session for that request; an expired legacy request cannot retry with a different session. Missing legacy restore metadata retains the stored restore frontier. An offline command whose local projection preimage changed rereads it and recomputes the command before writing the command, projection, audit and conflict evidence together. The LocalStorage fallback uses a single synchronous envelope read/check/write in the current tab. IndexedDB, the primary path, provides transaction isolation across connections.
+
+### Concurrent writes during task structure settlement
+
+Keep-children and restore operations protect the tasks and saved connections in their queued write set until settlement. Project mirrors, ordinary entity replays and conflict handoffs check that set before remote writes. A batch can still send unrelated entities. A whole-project conflict handoff waits while any protected member is pending or the owner queue cannot be verified.
+
+A frozen project update waits for authoritative local hydration before reconciling stale structure. The original queued payload and delete baselines remain available for export and inspection. A changed replay payload gets a stable derived operation ID. A stale upsert cannot create a new delete intent.
+
+### Frozen mirror authority and malformed-plan coverage (2026-12-12)
+
+A structural plan must contain the complete supported version, kind, project/root identity, nonempty members with pre/post values, and connection IDs. A malformed or incomplete plan gives unknown coverage: defer all mirrors for that owner/project, retain the original action, and allow unrelated projects to proceed. Do not infer that an empty footprint means no protected dependencies.
+
+A delete-only write without its frozen entity row keeps its original delete direction and CAS baseline. An active hydrated row alone is not evidence to turn that delete into an upsert. For tasks with equal structural revisions and equal structure, newer timestamps can establish authority for content and Dock fields; equal revisions with conflicting structure remain ambiguous. Rebase comparison and derived operation identity cover every serialized task field, including expected/cognitive/wait values and recovery metadata, so changed payloads cannot reuse an old operation key. The original queued action remains exportable and inspectable.
+
+If an invalid structural action stays pending, its project's mirrors intentionally stay deferred. Export the original action and recovery diagnostics, identify its operation/owner/project, and resolve or retry the structural operation through the recovery flow. Do not clear the queue, replace its operation ID, fabricate a baseline, or silently release the fence to make synchronization look successful.
+
+## Attachment restore hold evidence and manual release (2026-12-13 candidate)
+
+A restore persists owner/run intent before requesting a remote hold. Held, unknown and local transaction outcomes remain durable independently of restored entity arrays. Confirmed backup import preserves owner-matching registry evidence before preparing entity mutation; imported records remain read-only and never trigger release. Persistence failure stops entity restoration. Rollback retains the evidence of the attempt.
+
+Manual release persists its CAS intent before RPC, fences reads and writes by owner/auth generation, and serializes a run's release mode. A thrown release may have committed: it records an unknown outcome and requires review rather than silently retrying. Published/settled require durable local completion; abandoned requires proved rollback or never-started evidence. Digest mismatch, missing server evidence or imported receipts cannot be adopted automatically. Local completion, server release and queue settlement remain separate results. These are candidate client contracts; deployment and physical end-to-end acceptance remain separate.
+
+
+### Attachment protection finalization (2026-12-13 candidate)
+
+Restore transaction finalization persists the attachment hold outcome after verified queue settlement and before deleting the restore journal or reopening writers. Startup takeover uses the stable action-queue restore identity plus the source kind/checksum to locate the original live hold; takeover run IDs are not treated as original hold IDs. Missing legacy records do not create authority. Ambiguous, malformed or mismatched evidence blocks finalization and retains the journal. A completion-evidence storage error preserves completed data for forward finalization rather than rolling the restored project back. Manual release success requires both the server receipt and a matching durable terminal receipt; identity changes redact returned server/record data.
+
+Manual verification reads the server run without resending release. A verified-holding abandoned run may be explicitly retried only after a fresh server read matches the original run, digest and object count; the local registry CAS returns it to `abandon-pending`, and a different mode or uncertain record is never re-armed. Only an original digest/mode/count matched terminal receipt with durable release intent may settle local review through revision CAS. Missing/stale/holding/identity-changed evidence never becomes release success, and a missing original digest is never adopted automatically.
+
+
+## Recovery export and RetryQueue source divergence (2026-12-14 candidate)
+
+Full recovery export reads owner-scoped RetryQueue IndexedDB and localStorage sources. The runtime keeps one current operation per entity; different queue or operation identities across persistence sources are not two actions to replay. Strict export must reject ambiguous identities and payloads rather than choose a timestamp winner. It must preserve both stored sources. This rejection does not mean the browser may clear the queue or bypass pending-write navigation protection.
+
+An explicit inspect-only evidence export is separate from the complete recovery package. It records both owner-scoped source projections, read coverage, `restorable:false`, and `selection:none`; it never merges them back into the live queue. Unattributed and foreign-owner material must not be included as current-owner data. Whole localStorage envelopes are not proven owned merely because their item array is owned. A partial read must be reported as incomplete, and an evidence download must not be described as full recovery. Raw bytes that cannot be safely attributed remain in the original local storage.
+
+Attachment upload export uses `snapshotPendingUploadsForExport` rather than the runtime tolerant list/cleanup path. It does not delete malformed records or turn IndexedDB errors into an empty outbox. Owner-proven malformed records are inspect-only evidence; unowned bytes and divergent valid sources fail closed. Reload checkpoints retain their separate compatibility contract.
+
+`saveToStorageSync()` is a synchronous beforeunload fallback and must attach the existing unresolved-IDB proof. An IDB success is not proof that a historical localStorage source can be discarded. Storage supersession requires evidence of the durable predecessor; equal entity or queue IDs alone do not prove that a different operation is safe to replace. Candidate storage fixes require regression coverage for normal refresh, concurrent writers, delayed commits, fallback recovery, and strict export. See `docs/android-widget-artemis-acceptance.md` for current device evidence; these contracts do not claim the candidate is deployed or the existing device divergence is resolved.
+
+## Conflict decision settlement
+
+### Attachment stale-response fulfillment and queue projections (2026-12-18 candidate)
+
+An attachment-only operation may carry an older unrelated body. A rejected `stale_task_payload` response with known changed fields is not an ACK. Its original operation and rejection remain audit evidence. Only a fresh owner/session/fence-bound complete task row, no tombstone, equal attachment/identity/lifecycle fields and an exact newer server revision can prove the attachment intent already fulfilled. Comparison evidence retains the complete attempted and remote rows plus both relevant and ignored differences. Other intents and replay preflight still compare the full write row. Inconclusive proof defers the original operation; it does not manufacture an empty aligned conflict.
+
+Reconciled proof must be durably recorded before timestamp absorption or operation completion. An audit persistence failure retains the original operation for deferred retry; a catch path cannot turn that failure into success. Unsupported attachment stale-response fields also defer, without fabricating a content-aligned conflict. This candidate does not establish the upstream source of a delayed stale snapshot.
+
+When unrelated fields differ, fulfillment never assigns the newer server timestamp to the old task body. Newer local edits remain intact. Sidebar and Dashboard read the same owner-scoped RetryQueue projection, independently of the cached SyncState count. Unread or malformed owner storage is unknown, never confirmed empty or saved-cloud; it blocks aligned archival. Audit restore deduplicates exact attempts rather than operation IDs, preserving distinct rejected/retried/reconciled attempts within the existing bounded live log. The original recovery package remains the source for overflow evidence. These are local candidate contracts, not production acceptance. No external SDK API changed (`CONTEXT7: N/A`).
+
+Settling an active conflict clears only the error captured for that project and conflict round, after a complete durable read confirms the active record is retired and both queues are idle. Clearing the conflict view does not advance the sync cursor or clear authentication, network, background notice or cloud-pause state. A replacement conflict or failed read keeps the error for inspection. Errors emitted before conflict capture must retain their originating project identity before they can bind to the subsequent captured conflict.
+
+RetryQueue to ActionQueue local persistence may share the outer writer lease only through an explicit capability bound to that exact live lease. Ordinary processing cannot borrow merely because the service instance already holds a matching owner/global lock. Stale, forged, foreign-owner and released capabilities fail closed; only the outer holder releases the cross-tab lock. Deferred handoff retains the original retry operation without consuming the retry budget.
+
+Conflict resolution persists both snapshots before applying a decision. A stale remote acknowledgement retires the old handoff without treating it as success; the next explicit choice loads a fresh remote baseline and uses a new decision identity. Existing structural write fences still defer the whole project write. Endpoint identity conflicts require an explicit local or remote choice. Conflict exports retain source fingerprints, field differences and retired handoff identity. Structured merge failures are session-scoped; retained snapshots survive reload, but the transient failure view does not.
+
+Conflict surfaces inherit the shared theme CSS variables and use the existing `data-color-mode` contract. They do not maintain an independent light/dark palette or font stack. Development previews cover dark content and both light/dark empty states.
+
+Conflict action text uses the shared strong-text token; filled primary actions darken the theme color to preserve text contrast across the supported light and dark themes.
+
+
+## Tombstone conflict decisions and evidence (2026-12-14 candidate)
+
+A permanent remote task tombstone is a deletion decision, not an editable empty task. The original task ID cannot be recreated through ordinary local overwrite, selective merge or project replay. Local choices must fail before submitting an impossible same-ID write and retain their conflict evidence. Accepting a fresh cloud snapshot remains an explicit project-wide decision; exporting evidence does not authorize a cloud write or mark a pending item as synced.
+
+Conflict capture preserves both the attempted queue payload and the current local task when the store has advanced. The recovery projection retains the newer current local task; the attempted payload and remote evidence remain separately inspectable. Mobile sidebars display one compact summary and route detailed review to the Dashboard queue; the tools, account and bottom actions have independent layout space.
+
+Narrow tombstone acceptance requires an exported canonical preimage of current target tasks, incident connections and affected children. The digest is checked again under the local writer and before durable settlement. Current authoritative facts are persisted with the previous conflict snapshot retained before removal. Exact queued target operations must reach durable evidence retirement; unrelated pending operations remain replayable. Missing local targets are explicit idempotent preimages, never guessed remote emptiness.
+
+## Unknown-owner RetryQueue device evidence (2026-12-16)
+
+Legacy review quarantine can hold bytes written by an owner the current account cannot claim. Those bytes stay under the sentinel owner `__legacy_unknown__` and are never attributed to the signed-in user. This change adds a device-only read path next to the existing owner-scoped review evidence.
+
+- `legacyRetryReviewDeviceRecovery` in the escape export and `localState.legacyRetryReviewDevice` in the complete package carry `{ schemaVersion: 1, scope: 'inspect-only-device', capturedAt, coverage, verifiedAbsent, foreignEvidenceCount, snapshots[] }`. Each snapshot keeps the verbatim `rawValue` plus `state: parsed | damaged`.
+- The device archive `nanoflow.retry-queue.legacy-review-device-archive` is append-only and idempotent by snapshot digest. Restore appends to that archive; it never rewrites the active quarantine key, assigns an owner, enqueues a pending action, or triggers sync.
+- A damaged or foreign-schema archive degrades `coverage` to `blocked` but must not suppress export of the bytes still present in the quarantine key.
+- Local restore stage snapshots move to `schemaVersion: 4`, which requires `legacyReviewDeviceArchiveLocalStorageValue` to be a nullable string and validates it with the archive parser. Invalid content maps to `invalidSlot('retryQueue')` instead of silently dropping device evidence. Schema versions 2 and 3 remain readable.
+
+Field-level contract: [contracts/legacy-retry-device-evidence.md](contracts/legacy-retry-device-evidence.md).
+
+## Replay owner-session and v4 archive fences (2026-12-16)
+
+The retry runner captures the owner/session/epoch at the start of each queue slice and carries that immutable fence through the awaited remote operation, success or terminal settlement, and durable finalization. An owner change during replay, including an A to B to A ABA that restores the same item ID and fingerprint, invalidates the slice. The runner reports zero remote successes for that stale slice and does not remove or rewrite the new owner queue row.
+
+When the stale result is a failed remote attempt, the old owner hidden row remains isolated and its retry evidence may be durably incremented; this does not count as a remote success and never mutates a current-owner row.
+
+Restore stage identity for schema v4 includes the raw `legacyReviewArchiveLocalStorageValue` bytes. Decode validates the archive against the pre-image `ownerUserId` before apply; malformed envelopes and explicit foreign-owner claims fail closed. Apply and rollback read-back detect archive-only byte drift and preserve the original bytes.
+
+## Owner-private dual-source hold (2026-12-16 candidate)
+
+Settings exposes a separate evidence flow for RetryQueue source divergence: export the current owner's two source projections, preview an imported bundle, retain it in an isolated held store, and download the validated original bundle again. The tagged codec retains operation identity and supersession evidence without choosing a source. Foreign/unknown rows are counted but their payloads remain only in the original storage. Missing storage, failed reads, and incomplete coverage are distinct outcomes.
+
+Content identity and envelope integrity use separate digests. Import and read-back validate both, while an owner/auth-session/epoch fence prevents stale account work from being accepted as the current owner's result. Held import never mutates or replays the live queue. This evidence round trip therefore does not resolve live-source divergence or make a previously blocked complete recovery package exportable. See [the sync contract](contracts/sync-contract.md#owner-private-dual-source-evidence-hold-2026-12-16-candidate) for the write and integrity boundaries.
+
+## Focus conflict recovery enqueue barrier (2026-12-17)
+
+Apply-local recovery holds an owner-scoped processing barrier while the replacement action is durably enqueued, read back, and the original conflict evidence is sealed. Queue processing resumes only after the archive seal; an online worker cannot consume the replacement before recovery verifies its identity. Failed read-back keeps the original dead letter and evidence exportable.
+恢复队列镜像合并会保留可选字段的省略形态，避免持久化读回把同一 operation 分成两条 canonical action。Focus 恢复在读回唯一替代 operation 后才封存原冲突。
+
+Focus recovery also coalesces memory observations with optional object-undefined omissions only when the complete comparison signature matches one unique durable identity. The strict persisted canonicalizer and payload-bound operation ID remain unchanged. Unsupported values, memory-only actions, changed business facts, identity collisions and reservation differences stop before mutation. Existing duplicate dead letters remain verbatim; an unrelated incoming failure can append without compacting them. A collision with ambiguous existing identity still fails closed. Full disaster export/restore regression includes duplicate originals followed by appended superseded evidence.
+
+New explicit recovery operations use a validated JSON representation before computing their payload-bound identity and enqueueing. Archives keep JSON-safe primary evidence plus lossless source observations (original persisted signature and explicit undefined-property paths), including each durable source representation. Archive validation, JSON export/restore and replay filtering verify these observations before accepting source removal. Different business content or operation identity remains a conflict; old receipts do not acknowledge a changed payload.
+
+After sealing an archive, ActionQueueStorage reads back the digest-validated archive record and applies its observation-aware filter to both memory and the localStorage mirror. This removes every proven archived representation immediately, while retaining unmatched concurrent facts. Missing readback, changed source content or unrecorded evidence fails closed; a durable empty queue alone never authorizes replacing newer memory facts.
+
+Project-save background preflight awaits the deferred Supabase SDK client and rechecks the session generation before authentication or remote writes. Network-awareness deferral and configured-client initialization failure return an explicit deferred result; ActionQueue retains the original operation without consuming a failed attempt. Missing configuration and real write failures do not inherit this marker. Local text durability remains independent: draft protection happens synchronously, while snapshot/journal activation completes asynchronously before the task projection commits.
+
+
+Task conflict diagnostics normalize stored JSONB null and SQL NULL for parking/attention metadata before comparing an explicitly present payload field. Missing keys and snake-case-first alias precedence remain unchanged; non-null metadata changes remain differences. The guarded migration checks the exact helper preimage/postimage, private ACL, owner and search path. It changes no task rows, timestamps, receipts, tombstones or pending operations. The inverse rollback is guarded too; SQL regression uses synthetic fixtures and rolls back. A corrected empty field-difference list alone is not a sync acknowledgement.
+
+Production builds patch the pinned Angular 19.2.25 worker after HTML hash generation and before artifact-manifest generation. The worker validates `/index.html` bytes against its own manifest on cache hits and old-version copies, repairing only with verified network bytes. Upstream SHA-256/anchor drift fails the build; business storage and unrelated caches are untouched. A valid cached entry remains available offline; an invalid entry is not accepted as the selected version. See `scripts/patch-ngsw-index-integrity.cjs` and its actual-worker regression scenarios.
+
+Dashboard manual-pass receipts retain the confirmed remote-success title, while the rendered backlog and review claims derive from current owner-scoped queue readiness, complete conflict reads and current retained evidence. Count/list disagreement or unavailable reads render unconfirmed state. Archive completion therefore removes obsolete review text and navigation without modifying the historical operation, success receipt or conflict evidence. The development-only `dashboard/queue-completed-before` and `dashboard/queue-completed-result` fixtures mount the real Dashboard with memory-only services; direct result navigation performs no synchronization.
+
+## Command replay crash and writer boundary (2026-12-18 candidate)
+
+The capability-gated command replay candidate persists a `sent` claim in the existing owner-scoped command store before dispatch. A failed claim performs no cloud call; the original operation ID, payload and baseline remain unchanged. A failed local ACK after a possible remote apply leaves the command possibly sent. On restart, both `sent` and `unknown` commands require exact-command receipt reconciliation before any resend. Missing or ambiguous proof never releases dependent commands. A durable matching ACK is required before a dependent becomes ready.
+
+The owner coordinator passes its lifecycle-generation closure into the replay callback. The Angular service acquires the existing global ActionQueue writer lease for the complete replay round and rejects unavailable, memory-only, signal-less or aborted handles. Processor checks combine owner generation, auth identity and lease validity around asynchronous work and immediately before dispatch. A stale runtime retains the original evidence and stops before the next command. Only the handle acquired by this round is released.
+
+These changes retain the existing default command-capture flag and do not replace the legacy synchronization path. The candidate requires crash/reopen, storage failure, owner switch and lease-loss regression evidence plus target deployment readback before production completion can be claimed. The independent delete/edit/restore arrival-order convergence failure remains open and is outside the reload-checkpoint acceptance scope.
+
+## Historical local mutation recovery (2026-12-18 candidate)
+
+A committed snapshot may advance before a prepared mutation journal entry activates. Startup recovery inspects the historical candidate, digest, exact marker, receipt and committed journal independently of the current snapshot. A higher current ordinal alone does not acknowledge an operation. Exact durable actions, or a verified committed-and-activated full task upsert carrying the historical changed business values, can prove durable handoff. Partial attachment writes cannot cover task content. This is local handoff evidence, never a cloud ACK.
+
+Covered entries settle atomically under owner/auth and retirement guards. Their original intent remains intact with a retained disposition and explanation; recovery neither restores the old snapshot nor enqueues old payloads. Missing, ambiguous or uncovered evidence stays held. The reload checkpoint requires the settlement to finish and read back before accepting an empty prepared set. Export/restore keeps these original journal and snapshot authority records inspectable. Focused tests and a private evidence replay do not replace deployment and browser acceptance.
+
+Data-safety downloads preserve explicit undefined fields as JSON-safe path metadata bound to the original persisted digest. Import validates paths and digest before reconstructing those fields; omission never silently changes the original identity.
+
+Reload checkpoint snapshot writes must run through the exact prepared barrier's authorized `offline-snapshot` mutation. The snapshot service awaits durable admission before claiming its continuation, so a boolean continuation option alone cannot grant permission under a quiesced barrier. The outer authorized writer remains active until the asynchronous snapshot commit completes; ordinary writers remain paused and owner/auth fences still apply.

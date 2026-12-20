@@ -124,8 +124,8 @@ describe('DockFocusSceneComponent', () => {
 
     expect(scene.getAttribute('data-scene')).toBe('burnout');
     expect(stage.getAttribute('data-scene')).toBe('burnout');
-    expect(component.focusSceneStyle()['--scene-primary-rgb']).toBe('245 158 11');
-    expect(component.focusStageStyle()['--stage-primary-rgb']).toBe('245 158 11');
+    expect(component.focusSceneStyle()['--scene-primary-rgb']).toBe('209 142 125');
+    expect(component.focusStageStyle()['--stage-primary-rgb']).toBe('209 142 125');
   });
 
   it('keeps ambient lighting restrained with a muted pine backdrop in steady focus mode', () => {
@@ -143,7 +143,7 @@ describe('DockFocusSceneComponent', () => {
     expect(sceneStyle['--scene-pulse-duration']).toBe('0s');
     expect(Number(stageStyle['--stage-halo-opacity'])).toBeLessThanOrEqual(0.03);
     expect(stageStyle['--stage-pulse-duration']).toBe('0s');
-    expect(component.focusBackdropColor()).toContain('rgba(24,36,31,');
+    expect(component.focusBackdropColor()).toContain('rgba(17,24,20,');
   });
 
   it('disables loop motion in T2 and reduced-motion profiles', () => {

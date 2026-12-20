@@ -10,9 +10,7 @@ import { LoggerService } from './logger.service';
 import { ActionQueueService } from './action-queue.service';
 import { PendingPreferenceOutboxService } from './pending-preference-outbox.service';
 import { createSyncOperationId } from '../utils/sync-operation-id';
-
-/** 本地颜色模式覆盖的存储键 */
-const LOCAL_COLOR_MODE_KEY = 'nanoflow.colorMode.local';
+import { LOCAL_COLOR_MODE_STORAGE_KEY as LOCAL_COLOR_MODE_KEY } from './preference-storage-keys';
 
 interface ThemeLoadContext {
   userId: string;

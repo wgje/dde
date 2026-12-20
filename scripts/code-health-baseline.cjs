@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const { execSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
 const { existsSync, readdirSync, readFileSync, statSync } = require('node:fs');
 const path = require('node:path');
 const process = require('node:process');
@@ -10,6 +10,7 @@ const SOURCE_ROOTS = ['src'];
 const EXTENSIONS = new Set(['.ts', '.html', '.scss', '.css']);
 const DEFAULT_LIMIT = 25;
 const ESLINT_MAX_BUFFER_BYTES = 64 * 1024 * 1024;
+const ESLINT_ENTRY = path.join(__dirname, '..', 'node_modules', 'eslint', 'bin', 'eslint.js');
 const IGNORED_DIRECTORIES = new Set([
   '.angular',
   'dist',
@@ -115,8 +116,14 @@ function parseLintStdout(stdout) {
 }
 
 function collectLintSummary() {
+  // Run the installed ESLint entry directly instead of npx: no registry/install
+  // resolution in temp fixtures, deterministic startup under parallel test load.
+  if (!existsSync(ESLINT_ENTRY)) {
+    console.error('Installed ESLint entry is missing; run npm ci in the repository');
+    return parseLintStdout('');
+  }
   try {
-    const output = execSync('npx eslint src --format json --no-warn-ignored', {
+    const output = execFileSync(process.execPath, [ESLINT_ENTRY, 'src', '--format', 'json', '--no-warn-ignored'], {
       cwd: ROOT,
       encoding: 'utf8',
       maxBuffer: ESLINT_MAX_BUFFER_BYTES,

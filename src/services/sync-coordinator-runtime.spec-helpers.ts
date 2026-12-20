@@ -628,6 +628,7 @@ export function registerSyncCoordinatorRuntimeSpecs(context: SyncCoordinatorRunt
       mockSyncService.saveOfflineSnapshot.mockClear();
       mockSyncService.saveProjectSmart.mockClear();
 
+      service.markLocalChanges('content');
       // 快速连续调用
       for (let i = 0; i < 10; i++) {
         service.schedulePersist();
