@@ -17,10 +17,16 @@ export function createWorkspaceShellFocusSyncLazyHost(
   mountState: WorkspaceShellMountStateController,
 ): WorkspaceShellFocusSyncLazyHost {
   return new WorkspaceShellFocusSyncLazyHostController({
+    captureStartupOwnerScope: () => mountState.captureStartupOwnerScope(),
     loadDelegate: createWorkspaceShellFocusSyncControllerHostsLoader({
       focusSyncOptions: options,
       mountState,
     }),
+    onStartupLazyLoadFailure: ownerScope =>
+      mountState.reportStartupLazyLoadFailure(
+        'focus-probe-controller-load',
+        ownerScope,
+      ),
     warn: options.warn,
   });
 }

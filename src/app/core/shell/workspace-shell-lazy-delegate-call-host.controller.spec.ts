@@ -30,20 +30,33 @@ function createDeferred<T>() {
 
 function createHost(overrides: {
   createDelegate?: () => Promise<TestDelegate>;
+  onActionFailure?: (error: unknown) => void;
+  onLoadFailure?: (error: unknown) => void;
   teardownFailureMessage?: string;
   warn?: (message: string, error: unknown) => void;
 } = {}) {
   const delegate = createDelegate();
   const createDelegateFactory = overrides.createDelegate ?? vi.fn().mockResolvedValue(delegate);
   const warn = overrides.warn ?? vi.fn();
+  const onActionFailure = overrides.onActionFailure ?? vi.fn();
+  const onLoadFailure = overrides.onLoadFailure ?? vi.fn();
   const host = new WorkspaceShellLazyDelegateCallHostController<TestDelegate>({
     createDelegate: createDelegateFactory,
     loadFailureMessage: 'delegate load failed',
+    onActionFailure,
+    onLoadFailure,
     teardownFailureMessage: overrides.teardownFailureMessage,
     warn,
   });
 
-  return { createDelegate: createDelegateFactory, delegate, host, warn };
+  return {
+    createDelegate: createDelegateFactory,
+    delegate,
+    host,
+    onActionFailure,
+    onLoadFailure,
+    warn,
+  };
 }
 
 async function flushMicrotasks(): Promise<void> {
@@ -122,7 +135,7 @@ describe('WorkspaceShellLazyDelegateCallHostController', () => {
 
   it('warns and returns fallback when a loaded delegate action rejects', async () => {
     const error = new Error('delegate action failed');
-    const { host, warn } = createHost();
+    const { host, onActionFailure, onLoadFailure, warn } = createHost();
 
     await expect(
       host.call(
@@ -135,6 +148,21 @@ describe('WorkspaceShellLazyDelegateCallHostController', () => {
     ).resolves.toBe('fallback');
 
     expect(warn).toHaveBeenCalledWith('delegate action failed', error);
+    expect(onActionFailure).toHaveBeenCalledWith(error);
+    expect(onLoadFailure).not.toHaveBeenCalled();
+  });
+
+  it('reports load failures separately from action failures', async () => {
+    const error = new Error('delegate chunk failed');
+    const { host, onActionFailure, onLoadFailure, warn } = createHost({
+      createDelegate: vi.fn().mockRejectedValue(error),
+    });
+
+    await expect(host.call(current => current.load(), null)).resolves.toBeNull();
+
+    expect(warn).toHaveBeenCalledWith('delegate load failed', error);
+    expect(onLoadFailure).toHaveBeenCalledWith(error);
+    expect(onActionFailure).not.toHaveBeenCalled();
   });
 
   it('runs loaded-only actions without triggering a fresh delegate load', async () => {
@@ -341,6 +369,43 @@ describe('WorkspaceShellLazyDelegateCallHostController', () => {
 
     expect(delegate.teardown).toHaveBeenCalledTimes(1);
     expect(delegate.schedule).not.toHaveBeenCalled();
+  });
+
+  it('does not report a teardown-owned rejection through failure observers', async () => {
+    const error = new Error('delegate cleanup failed');
+    const deferred = createDeferred<TestDelegate>();
+    const { host, onActionFailure, onLoadFailure } = createHost({
+      createDelegate: vi.fn(() => deferred.promise),
+      teardownFailureMessage: 'delegate teardown failed',
+    });
+
+    host.run(current => current.schedule());
+    host.teardown();
+    deferred.reject(error);
+    await flushMicrotasks();
+
+    expect(onLoadFailure).not.toHaveBeenCalled();
+    expect(onActionFailure).not.toHaveBeenCalled();
+  });
+
+  it('still returns the fallback when a failure observer throws', async () => {
+    const actionError = new Error('delegate action failed');
+    const { host, warn } = createHost({
+      onActionFailure: () => {
+        throw new Error('failure observer failed');
+      },
+    });
+
+    await expect(
+      host.call(
+        async () => {
+          throw actionError;
+        },
+        'fallback',
+        'delegate action failed',
+      ),
+    ).resolves.toBe('fallback');
+    expect(warn).toHaveBeenCalledWith('delegate action failed', actionError);
   });
 
   it('does not expose the loaded delegate after teardown', async () => {

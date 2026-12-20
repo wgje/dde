@@ -218,7 +218,7 @@ export class GlobalErrorHandler implements ErrorHandler {
 
     // 特殊处理：Chunk 加载失败（通常是版本更新导致），尝试刷新页面
     if (/ChunkLoadError|Failed to fetch.*chunk|Loading chunk.*failed|Failed to fetch dynamically imported module/i.test(errorMessage)) {
-      this.handleChunkLoadError(errorMessage);
+      this.handleChunkLoadError(errorMessage, true, error);
       return;
     }
 
@@ -414,8 +414,18 @@ export class GlobalErrorHandler implements ErrorHandler {
    * 处理 Chunk 加载失败
    * 尝试强制清除缓存后刷新页面，防止 SW 继续返回旧 chunk
    */
-  private handleChunkLoadError(errorMessage: string): void {
+  private handleChunkLoadError(errorMessage: string, preserveAfterHandoff = false, originalError?: unknown): void {
     if (this.chunkReloadInProgress) {
+      return;
+    }
+
+    // Preserve an interactive workspace while offering explicit chunk recovery.
+    const bootStage = (window as Window & {
+      __NANOFLOW_BOOT_STAGE__?: string;
+    }).__NANOFLOW_BOOT_STAGE__;
+    if (preserveAfterHandoff && (bootStage === 'handoff' || bootStage === 'ready')
+      && document.querySelector('app-workspace-shell')) {
+      this.offerLateChunkRecovery(errorMessage, bootStage, originalError);
       return;
     }
 
@@ -456,6 +466,32 @@ export class GlobalErrorHandler implements ErrorHandler {
 
     // 全局工具不可用时使用回退方案
     void this.forceClearCacheFallback();
+  }
+
+  private offerLateChunkRecovery(errorMessage: string, bootStage: string, originalError: unknown): void {
+    if (this.isDuplicateError(errorMessage)) return;
+    this.logger.warn('Chunk load error after workspace handoff; preserving current document', {
+      message: errorMessage,
+      bootStage,
+    });
+    this.sentryLoader.captureException(originalError ?? new Error(errorMessage), {
+      severity: 'recoverable',
+      component: 'GlobalErrorHandler',
+      mechanism: 'late-lazy-chunk',
+      bootStage,
+    });
+    if (this.recoverableError()) return;
+    void this.showRecoveryDialog({
+      title: '功能加载失败',
+      message: '可以继续当前编辑，或刷新后重试。',
+      options: [
+        { id: 'dismiss', label: '继续编辑', style: 'secondary' },
+        { id: 'reload', label: '刷新重试', style: 'primary' },
+      ],
+      defaultOptionId: 'dismiss',
+    }).then(choice => {
+      if (choice === 'reload') this.handleChunkLoadError(errorMessage);
+    });
   }
 
   /**

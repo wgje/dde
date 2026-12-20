@@ -19,6 +19,8 @@ export interface WorkspaceShellFocusSyncControllersOptions {
   };
   authService: {
     readonly isConfigured: boolean;
+    sessionInitialized?(): boolean;
+    captureAuthIdentityFence?(): string;
   };
   userSession: { currentUserId(): string | null };
   focusStartupProbe: {
@@ -26,6 +28,11 @@ export interface WorkspaceShellFocusSyncControllersOptions {
     checkGateForProjectEntry(): unknown;
     warmProjectEntryGateSnapshot(): void;
     initialize(): void;
+    reportFocusModeLoadFailure?(): void;
+    reportStartupLazyLoadFailure?(
+      source: 'signal-effects-controller-load' | 'focus-probe-controller-load' | 'focus-mode-chunk-load',
+      ownerScope?: { readonly ownerId: string; readonly ownerFence: string } | null,
+    ): void;
   };
   syncCoordinator: {
     pendingActionsCount(): number;

@@ -66,6 +66,11 @@ internal fun resolveTwaLaunchPolicy(launchUri: Uri): TwaLaunchPolicy =
     )
   }
 
+internal fun shouldRelaunchFromNewIntent(intent: Intent): Boolean {
+  val launchUri = intent.data ?: return false
+  return launchUri.scheme == "nanoflow-widget" && launchUri.host == "launch"
+}
+
 internal fun buildTwaLaunchTelemetryFields(
   launchUrl: Uri,
   appWidgetId: Int?,
@@ -181,6 +186,10 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
 
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
+    // Ordinary launcher warm taps must keep the active TWA, cached URL, and in-flight generation.
+    if (!shouldRelaunchFromNewIntent(intent)) {
+      return
+    }
     launchCoordinator?.retireGeneration()
     setIntent(intent)
     resetLaunchCache()

@@ -3,6 +3,7 @@ import { type BlackBoxEntry } from '../models/focus';
 import { blackBoxEntriesMap, setBlackBoxEntries, updateBlackBoxEntry } from '../state/focus-stores';
 import { supabaseErrorToError } from '../utils/supabase-error';
 import { createSyncOperationId } from '../utils/sync-operation-id';
+import { pushStartupTrace } from '../utils/startup-trace';
 import { isValidUUID } from '../utils/validation';
 import { hasEquivalentEntryState as hasEquivalentEntryStatePure } from './black-box-entry-equivalence';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
@@ -656,12 +657,28 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
    * 从本地 IndexedDB 加载
    */
   async loadFromLocal(options: LoadBlackBoxLocalOptions = {}): Promise<BlackBoxEntry[]> {
-    if (!this.db) {
-      await this.initIndexedDB();
-    }
+    const startedAt = this.monotonicNowMs();
+    try {
+      if (!this.db) {
+        await this.initIndexedDB();
+      }
 
-    const entries = await this.readAllLocalEntries();
-    return this.hydrateLocalEntriesForVisibleUser(entries, options);
+      const entries = await this.readAllLocalEntries();
+      const hydratedEntries = await this.hydrateLocalEntriesForVisibleUser(entries, options);
+      pushStartupTrace('blackbox.local_load_complete', {
+        durationMs: this.elapsedMsSince(startedAt),
+        ok: true,
+        entryCount: hydratedEntries.length,
+      });
+      return hydratedEntries;
+    } catch (error) {
+      pushStartupTrace('blackbox.local_load_complete', {
+        durationMs: this.elapsedMsSince(startedAt),
+        ok: false,
+        entryCount: 0,
+      });
+      throw error;
+    }
   }
 
   async withLocalRestoreDatabase<T>(
@@ -673,19 +690,75 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
   }
 
   protected readAllLocalEntries(): Promise<BlackBoxEntry[]> {
-    return new Promise((resolve, reject) => {
-      if (!this.db) {
-        reject(new Error('IndexedDB not initialized'));
-        return;
-      }
+    const startedAt = this.monotonicNowMs();
+    const inFlightRead = this.localReadInFlightPromise;
+    if (inFlightRead) {
+      pushStartupTrace('blackbox.local_read_start', { joinedInFlight: true });
+      return this.traceLocalReadCompletion(inFlightRead, startedAt, true);
+    }
 
-      const tx = this.db.transaction(this.STORE_NAME, 'readonly');
+    pushStartupTrace('blackbox.local_read_start', { joinedInFlight: false });
+    if (!this.db) {
+      return this.traceLocalReadCompletion(
+        Promise.reject(new Error('IndexedDB not initialized')),
+        startedAt,
+        false,
+        'database-unavailable',
+      );
+    }
+
+    const db = this.db;
+    const read = new Promise<BlackBoxEntry[]>((resolve, reject) => {
+      const tx = db.transaction(this.STORE_NAME, 'readonly');
       const store = tx.objectStore(this.STORE_NAME);
       const request = store.getAll();
 
-      request.onsuccess = () => resolve(this.stripLocalEntryVersions(request.result as PersistedBlackBoxEntry[]));
+      request.onsuccess = () => {
+        try {
+          resolve(this.stripLocalEntryVersions(request.result as PersistedBlackBoxEntry[]));
+        } catch (error) {
+          reject(error);
+        }
+      };
       request.onerror = () => reject(request.error);
     });
+
+    const trackedRead = read.finally(() => {
+      if (this.localReadInFlightPromise === trackedRead) {
+        this.localReadInFlightPromise = null;
+      }
+    });
+    this.localReadInFlightPromise = trackedRead;
+    return this.traceLocalReadCompletion(trackedRead, startedAt, false);
+  }
+
+  private traceLocalReadCompletion(
+    read: Promise<BlackBoxEntry[]>,
+    startedAt: number,
+    joinedInFlight: boolean,
+    failureReason = 'read-failed',
+  ): Promise<BlackBoxEntry[]> {
+    return read.then(
+      entries => {
+        pushStartupTrace('blackbox.local_read_complete', {
+          durationMs: this.elapsedMsSince(startedAt),
+          ok: true,
+          entryCount: entries.length,
+          joinedInFlight,
+        });
+        return entries;
+      },
+      error => {
+        pushStartupTrace('blackbox.local_read_complete', {
+          durationMs: this.elapsedMsSince(startedAt),
+          ok: false,
+          entryCount: 0,
+          joinedInFlight,
+          reason: failureReason,
+        });
+        throw error;
+      },
+    );
   }
 
   protected stripLocalEntryVersions(entries: PersistedBlackBoxEntry[]): BlackBoxEntry[] {
@@ -699,6 +772,7 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
     entries: BlackBoxEntry[],
     options: LoadBlackBoxLocalOptions,
   ): Promise<BlackBoxEntry[]> {
+    const startedAt = this.monotonicNowMs();
     const result = resolveBlackBoxLocalHydration({
       entries,
       options,
@@ -716,10 +790,24 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
     this.logLocalHydrationEvents(result.events);
 
     if (!result.commitToStore) {
+      pushStartupTrace('blackbox.local_hydrate_complete', {
+        durationMs: this.elapsedMsSince(startedAt),
+        inputCount: entries.length,
+        visibleCount: result.entries.length,
+        repairCount: result.hydrationRepairs.length,
+        committed: false,
+      });
       return result.entries;
     }
 
     setBlackBoxEntries(result.entries);
+    pushStartupTrace('blackbox.local_hydrate_complete', {
+      durationMs: this.elapsedMsSince(startedAt),
+      inputCount: entries.length,
+      visibleCount: result.entries.length,
+      repairCount: result.hydrationRepairs.length,
+      committed: true,
+    });
     await this.persistLocalHydrationRepairs(result.hydrationRepairs);
     return result.entries;
   }
@@ -742,7 +830,14 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
   }
 
   private async persistLocalHydrationRepairs(entries: BlackBoxEntry[]): Promise<void> {
+    const startedAt = this.monotonicNowMs();
+    let failedCount = 0;
     if (entries.length === 0) {
+      pushStartupTrace('blackbox.local_repair_complete', {
+        durationMs: this.elapsedMsSince(startedAt),
+        repairCount: 0,
+        failedCount: 0,
+      });
       return;
     }
 
@@ -750,12 +845,18 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
       try {
         await this.saveToLocal(entry);
       } catch (error) {
+        failedCount += 1;
         this.logger.debug('黑匣子本地缓存同步状态修复持久化失败，保留内存归一化结果', {
           entryId: entry.id,
           error: error instanceof Error ? error.message : String(error),
         });
       }
     }
+    pushStartupTrace('blackbox.local_repair_complete', {
+      durationMs: this.elapsedMsSince(startedAt),
+      repairCount: entries.length,
+      failedCount,
+    });
   }
 
   private logLocalHydrationEvents(events: BlackBoxLocalHydrationLogEvent[]): void {

@@ -138,16 +138,16 @@
           var previous = null;
           try { previous = localStorage.getItem(key); } catch (_e) { previous = null; }
 
-          if (previous && previous !== hash) {
-            writeGateMarker('export-only');
-            cleanupStaleSwAndCaches('ngswHashMismatch', function() {
-              try { localStorage.setItem(key, hash); } catch (_e) { /* ignore */ }
-              window.location.reload();
-            });
-            return true;
-          }
-
           try { localStorage.setItem(key, hash); } catch (_e) { /* ignore */ }
+          if (previous && previous !== hash) {
+            // A deployment change is expected. SwUpdateLifecycleService owns
+            // update activation after the local-write checkpoint. This probe
+            // can finish after Text is visible, so preserve this document and
+            // its offline assets until the user applies the downloaded update.
+            window.__NANOFLOW_PUSH_STARTUP_TRACE__ && window.__NANOFLOW_PUSH_STARTUP_TRACE__(
+              'origin_gate.ngswHashMismatch_observed', { recoveryMode: 'non-destructive' }
+            );
+          }
           return false;
         }
 
@@ -507,56 +507,12 @@
         return projects[0];
       }
 
-      function splitHashRoute() {
-        var route = window.location.hash || '';
-        if (route.charAt(0) === '#') route = route.slice(1);
-        var queryIndex = route.indexOf('?');
-        return {
-          path: queryIndex >= 0 ? route.slice(0, queryIndex) : route,
-          query: queryIndex >= 0 ? route.slice(queryIndex + 1) : ''
-        };
-      }
-
-      function shouldOpenSnapshotTextRoute() {
-        var route = splitHashRoute();
-        var path = route.path || '/';
-        if (path !== '/' && path !== '/projects' && path !== 'projects') return false;
-
-        // 非 hash query 可能承载 TWA/widget callback 参数，不在静态层改写。
-        if (!route.query && window.location.search) return false;
-
-        var query = route.query;
-        if (!query) return true;
-
-        try {
-          var params = new URLSearchParams(query);
-          var intent = params.get('intent');
-          return !intent || intent === 'open-workspace';
-        } catch (_e) {
-          return false;
-        }
-      }
-
-      function openProjectTextRoute(project) {
-        if (!project || !shouldOpenSnapshotTextRoute()) return;
-        if (!window.history || typeof window.history.replaceState !== 'function') return;
-
-        var route = splitHashRoute();
-        var query = route.query || '';
-        var nextHash = '#/projects/' + encodeURIComponent(project.id) + '/text' + (query ? '?' + query : '');
-        var nextUrl = (window.location.pathname || '/') + nextHash;
-        if (window.location.hash === nextHash) return;
-
-        window.history.replaceState(null, '', nextUrl);
-        window.__NANOFLOW_LAUNCH_ROUTE_APPLIED__ = true;
-      }
-
       var snapshot = readSnapshot();
       var project = snapshot ? chooseProject(snapshot) : null;
       if (!snapshot || !project) return;
 
+      // Angular owns the single startup route decision; the static layer only prehydrates data.
       window.__NANOFLOW_LAUNCH_SNAPSHOT__ = snapshot;
-      openProjectTextRoute(project);
     })();
   </script>
   <!-- LAUNCH_SHARED_SNAPSHOT_RENDERER_END -->
@@ -763,7 +719,7 @@
   <!-- LAUNCH_SHARED_LOADER_DISMISS_START -->
   <script>
     // 加载指示器消除逻辑
-    // WorkspaceShell.ngAfterViewInit() 会直接隐藏 #initial-loader。
+    // 仅由 Angular 明确的 handoff/ready 信号交接启动画面。
     // 此脚本仅作为兜底：Angular 完全无法启动时显示错误。
     (function() {
       var startTime = Date.now();
@@ -786,18 +742,9 @@
         }
       });
 
-      // 兜底轮询 — 仅在 WorkspaceShell 真正渲染后才隐藏 loader
-      // 不能仅靠 app-root.children.length > 0 判断，因为 AppComponent 模板
-      // 只有一个空的 <div><router-outlet></div>，此时 WorkspaceShell 可能还未渲染
+      // 兜底轮询只读取同一就绪信号，DOM 挂载不代表启动目标已可呈现。
       var checkReady = function() {
         if (dismissed) return;
-
-        // WorkspaceShell 已渲染（router-outlet 内有实质内容）
-        var shellRoot = document.querySelector('app-workspace-shell');
-        if (shellRoot && shellRoot.children.length > 0) {
-          dismissLoader();
-          return;
-        }
 
         // 或者 boot-stage 全局标记已就绪
         if (window.__NANOFLOW_BOOT_STAGE__ === 'ready' || window.__NANOFLOW_BOOT_STAGE__ === 'handoff') {

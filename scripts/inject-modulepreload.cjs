@@ -8,6 +8,8 @@
  *   2. 追踪从 main 开始的共享依赖链
  *   3. 仅为小型共享 chunk 注入 modulepreload
  *   4. 路由组件 chunk / 重型功能 chunk 一律不进入首屏 preload
+ *   5. awaited @angular/service-worker facade 优先于 idle Web Vitals 占用 8-link 预算
+ *   6. 首页根路径以非阻塞 inline module prewarm 提前解析 app-routes 与 Text 静态闭包
  */
 
 const fs = require('fs');
@@ -25,15 +27,43 @@ const MAX_EAGER_HOME_ROUTE_CHUNK_BYTES = Number(
     : process.env.STARTUP_MAX_EAGER_HOME_ROUTE_CHUNK_BYTES || 220 * 1024,
 );
 const EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS = [
-  /text-view-component|text-view\.component/i,
-  /flow-view-component|flow-view\.component/i,
-  /parking-dock/i,
+  /src[\\/]app[\\/]features[\\/]text[\\/]components[\\/]text-view\.component\.ts$/i,
+  /src[\\/]app[\\/]core[\\/]shell[\\/]workspace-sidebar-panel\.component\.ts$/i,
+  /src[\\/]app[\\/]features[\\/]flow[\\/]components[\\/]flow-view\.component\.ts$/i,
+  /src[\\/]app[\\/]features[\\/]parking[\\/].*parking-dock/i,
   /focus-mode/i,
   /gojs/i,
   /sentry/i,
   /supabase/i,
   /angular[\\/]compiler/i,
 ];
+const STARTUP_FIRST_SCREEN_LEAF_INPUTS = [
+  'src/app/features/text/components/text-view.component.ts',
+  'src/app/core/shell/workspace-sidebar-panel.component.ts',
+];
+const STARTUP_FIRST_SCREEN_LEAF_FORBIDDEN_INPUT_PATTERNS = [
+  /src[\\/]app[\\/]features[\\/]flow[\\/]components[\\/]flow-view\.component/i,
+  /src[\\/]app[\\/]features[\\/]parking[\\/].*parking-dock/i,
+  /focus-mode/i,
+  /gojs/i,
+  /sentry/i,
+  /supabase/i,
+  /angular[\\/]compiler/i,
+];
+const SERVICE_WORKER_INPUT_MARKER =
+  'node_modules/@angular/service-worker/fesm2022/service-worker.mjs';
+const DEFERRED_WEB_VITALS_INPUT_MARKER =
+  'src/services/web-vitals.service.ts';
+const HOME_MODULE_PREWARM_SCRIPT_MARKER = 'data-nanoflow-home-prewarm';
+const HOME_MODULE_PREWARM_SCRIPT_COMMENT =
+  'home-module-prewarm (auto-generated)';
+const HOME_MODULE_PREWARM_SCRIPT_PATTERN = new RegExp(
+  `(?:\\s*<!--\\s*home-module-prewarm \\(auto-generated\\)\\s*-->)?\\s*` +
+    `<script\\b[^>]*\\b${HOME_MODULE_PREWARM_SCRIPT_MARKER}\\b[^>]*>[\\s\\S]*?<\\/script>`,
+  'gi',
+);
+const CRITICAL_MODULEPRELOAD_COMMENT_PATTERN =
+  /\s*<!--\s*critical-path modulepreload \(auto-generated, shared startup deps only\)\s*-->/gi;
 
 const EXCLUDED_PATTERNS = [
   /sentry/i,
@@ -88,7 +118,9 @@ function removeAllModulePreload(html) {
   const pattern = /<link\b[^>]*rel=["']modulepreload["'][^>]*>\s*/gi;
   const existing = html.match(pattern) || [];
   return {
-    cleanedHtml: html.replace(pattern, ''),
+    cleanedHtml: html
+      .replace(pattern, '')
+      .replace(CRITICAL_MODULEPRELOAD_COMMENT_PATTERN, ''),
     removedCount: existing.length,
   };
 }
@@ -108,6 +140,177 @@ function getChunkImports(filename, distDir = DEFAULT_DIST_DIR) {
   return imports;
 }
 
+function readStatsOutputs(distDir = DEFAULT_DIST_DIR) {
+  const statsPath = path.join(distDir, '..', 'stats.json');
+  if (!fs.existsSync(statsPath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(statsPath, 'utf8')).outputs || null;
+  } catch {
+    return null;
+  }
+}
+
+function isEagerHomeRouteOutput(output) {
+  const inputs = Object.keys(output?.inputs || {});
+  return inputs.some((input) => input.endsWith('src/app.routes.ts'))
+    && inputs.some((input) => input.includes('workspace-shell.component.ts'))
+    && inputs.some((input) => input.includes('project-shell.component.ts'))
+    && !inputs.some(input => EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS.some(pattern => pattern.test(input)));
+}
+
+function getEagerHomeRouteChunkFile(outputs) {
+  if (!outputs) return null;
+  return Object.entries(outputs)
+    .filter(([key, output]) => /^chunk-.*\.js$/.test(key) && isEagerHomeRouteOutput(output))
+    .sort(([, left], [, right]) => Number(right?.bytes || 0) - Number(left?.bytes || 0))[0]?.[0]
+    || null;
+}
+
+function getStartupFirstScreenLeafChunkFiles(distDir = DEFAULT_DIST_DIR, outputsOverride) {
+  const outputs = outputsOverride || readStatsOutputs(distDir);
+  const eagerRouteFile = getEagerHomeRouteChunkFile(outputs);
+  if (!outputs || !eagerRouteFile) return [];
+  const dynamicImports = new Set(
+    (outputs[eagerRouteFile]?.imports || [])
+      .filter((item) => item?.kind === 'dynamic-import' && typeof item.path === 'string')
+      .map((item) => item.path),
+  );
+  const matched = [];
+  for (const marker of STARTUP_FIRST_SCREEN_LEAF_INPUTS) {
+    const chunk = Object.entries(outputs).find(([file, output]) => {
+      if (!dynamicImports.has(file)) return false;
+      const inputs = Object.keys(output?.inputs || {});
+      return inputs.some((input) => input.endsWith(marker))
+        && !inputs.some(input => STARTUP_FIRST_SCREEN_LEAF_FORBIDDEN_INPUT_PATTERNS.some(pattern => pattern.test(input)));
+    });
+    if (chunk && !matched.includes(chunk[0])) matched.push(chunk[0]);
+  }
+  return matched;
+}
+
+function isStartupFirstScreenLeafChunk(file, distDir = DEFAULT_DIST_DIR) {
+  return getStartupFirstScreenLeafChunkFiles(distDir).includes(file);
+}
+
+function isAllowedStartupPreloadChunk(file, distDir = DEFAULT_DIST_DIR) {
+  return isEagerHomeRouteChunk(file, distDir)
+    || isStartupFirstScreenLeafChunk(file, distDir);
+}
+
+function getStatsDynamicImports(file, distDir = DEFAULT_DIST_DIR) {
+  const outputs = readStatsOutputs(distDir);
+  return (outputs?.[file]?.imports || [])
+    .filter((item) => item?.kind === 'dynamic-import' && typeof item.path === 'string')
+    .map((item) => item.path);
+}
+
+function outputContainsInput(output, inputMarker) {
+  return Object.keys(output?.inputs || {}).some(input =>
+    input.replace(/\\/g, '/').endsWith(inputMarker),
+  );
+}
+
+function isDeferredWebVitalsChunk(file, distDir = DEFAULT_DIST_DIR, outputsOverride) {
+  const outputs = outputsOverride || readStatsOutputs(distDir);
+  return outputContainsInput(outputs?.[file], DEFERRED_WEB_VITALS_INPUT_MARKER);
+}
+
+function getServiceWorkerPreloadChunkFile(distDir = DEFAULT_DIST_DIR, outputsOverride) {
+  const outputs = outputsOverride || readStatsOutputs(distDir);
+  if (!outputs) return null;
+
+  const mainFile = Object.keys(outputs).find(file => /^main-.*\.js$/.test(file));
+  if (!mainFile) return null;
+
+  const dynamicRoots = (outputs[mainFile]?.imports || [])
+    .filter(item => item?.kind === 'dynamic-import' && typeof item.path === 'string')
+    .map(item => item.path);
+  const matches = [];
+
+  for (const rootFile of dynamicRoots) {
+    if (!fs.existsSync(path.join(distDir, rootFile))) continue;
+    const queue = [{ file: rootFile, depth: 0 }];
+    const visited = new Set();
+
+    while (queue.length > 0) {
+      const { file, depth } = queue.shift();
+      if (visited.has(file)) continue;
+      visited.add(file);
+
+      if (outputContainsInput(outputs[file], SERVICE_WORKER_INPUT_MARKER)) {
+        matches.push({ file: rootFile, depth });
+        break;
+      }
+
+      for (const imported of outputs[file]?.imports || []) {
+        if (
+          imported?.kind === 'import-statement'
+          && typeof imported.path === 'string'
+          && !visited.has(imported.path)
+        ) {
+          queue.push({ file: imported.path, depth: depth + 1 });
+        }
+      }
+    }
+  }
+
+  matches.sort((left, right) =>
+    left.depth - right.depth || left.file.localeCompare(right.file),
+  );
+  return matches[0]?.file || null;
+}
+
+function isHomeModulePrewarmRoute(pathname, search, hash, directPreview) {
+  if (directPreview) return false;
+  const path = (pathname || '/').replace(/\/+$/, '') || '/';
+  hash = hash || '';
+  const route = hash.indexOf('#/') === 0
+    ? hash.slice(1).split('?')[0].replace(/\/+$/, '') || '/'
+    : path;
+  const blocked = /^\/(?:auth\/callback|dev-preview)(?:\/|$)/;
+  return /^\/(?:$|projects(?:\/|$))/.test(route)
+    && !blocked.test(path)
+    && !blocked.test(route)
+    && !/(?:access_?token|refresh_?token|id_token|token_hash|code|error(?:_code|_description)?)=/i
+      .test((search || '') + hash);
+}
+
+function getHomeModulePrewarmChunkFiles(distDir = DEFAULT_DIST_DIR, outputsOverride) {
+  const outputs = outputsOverride || readStatsOutputs(distDir);
+  const eagerRouteFile = getEagerHomeRouteChunkFile(outputs);
+  if (!outputs || !eagerRouteFile) return [];
+
+  const textChunkFile = getStartupFirstScreenLeafChunkFiles(distDir, outputs)
+    .find(file => outputContainsInput(outputs[file], STARTUP_FIRST_SCREEN_LEAF_INPUTS[0]));
+  return [...new Set([eagerRouteFile, textChunkFile].filter(file =>
+    typeof file === 'string' && fs.existsSync(path.join(distDir, file)),
+  ))];
+}
+
+function buildHomeModulePrewarmScript(modules = []) {
+  const prewarmModules = [...new Set(modules.filter(file =>
+    typeof file === 'string' && /^[A-Za-z0-9._-]+\.js$/.test(file),
+  ))];
+  if (prewarmModules.length === 0) return '';
+
+  const imports = prewarmModules
+    .map(file => `import('/${file}').catch(function(){});`)
+    .join('');
+  return [
+    `<script type="module" async ${HOME_MODULE_PREWARM_SCRIPT_MARKER}>`,
+    isHomeModulePrewarmRoute.toString().replace(/\s+/g, ' '),
+    ';try{var l=location;if(isHomeModulePrewarmRoute(',
+    'l.pathname,l.search,l.hash,window.__NANOFLOW_DIRECT_PREVIEW__===true)){',
+    imports,
+    '}}catch(e){}',
+    '</script>',
+  ].join('');
+}
+
+function removeHomeModulePrewarmScript(html) {
+  return html.replace(HOME_MODULE_PREWARM_SCRIPT_PATTERN, '');
+}
+
 function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
   const {
     excludedPatterns = EXCLUDED_PATTERNS,
@@ -115,20 +318,24 @@ function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
     quiet = false,
   } = options;
 
-  if (excludedPatterns.some((pattern) => pattern.test(file)) && !isEagerHomeRouteChunk(file, distDir)) {
-    return true;
-  }
-
   const filepath = path.join(distDir, file);
   if (!fs.existsSync(filepath)) {
     return true;
   }
 
-  const head = fs.readFileSync(filepath, 'utf8').slice(0, 65536);
-  if (isEagerHomeRouteChunk(file, distDir)) {
+  if (isDeferredWebVitalsChunk(file, distDir)) {
+    return true;
+  }
+
+  if (isAllowedStartupPreloadChunk(file, distDir)) {
     return false;
   }
 
+  if (excludedPatterns.some((pattern) => pattern.test(file))) {
+    return true;
+  }
+
+  const head = fs.readFileSync(filepath, 'utf8').slice(0, 65536);
   const contentExcluded = excludedContentMarkers.some((marker) =>
     head.toLowerCase().includes(marker.toLowerCase()),
   );
@@ -141,24 +348,8 @@ function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
 }
 
 function isEagerHomeRouteChunk(file, distDir = DEFAULT_DIST_DIR) {
-  const statsPath = path.join(distDir, '..', 'stats.json');
-  if (fs.existsSync(statsPath)) {
-    try {
-      const outputs = JSON.parse(fs.readFileSync(statsPath, 'utf8')).outputs || {};
-      const output = outputs[file];
-      if (output) {
-        const inputs = Object.keys(output.inputs || {});
-        return inputs.some((input) => input.endsWith('src/app.routes.ts'))
-          && inputs.some((input) => input.includes('workspace-shell.component.ts'))
-          && inputs.some((input) => input.includes('project-shell.component.ts'))
-          && !inputs.some(input => EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS.some(pattern => pattern.test(input)));
-      }
-    } catch {
-      // Fall back to generated chunk markers below.
-    }
-  }
-
-  return false;
+  const outputs = readStatsOutputs(distDir);
+  return !!outputs?.[file] && isEagerHomeRouteOutput(outputs[file]);
 }
 
 function traceCriticalChunks(mainFile, maxDepth, distDir = DEFAULT_DIST_DIR, options = {}) {
@@ -180,7 +371,10 @@ function traceCriticalChunks(mainFile, maxDepth, distDir = DEFAULT_DIST_DIR, opt
       });
     }
 
-    const imports = getChunkImports(file, distDir);
+    const imports = [...new Set([
+      ...getChunkImports(file, distDir),
+      ...getStatsDynamicImports(file, distDir),
+    ])];
     for (const importedFile of imports) {
       if (!visited.has(importedFile)) {
         queue.push({ file: importedFile, depth: depth + 1 });
@@ -196,7 +390,9 @@ function selectCriticalChunks(
   maxCount,
   maxChunkBytes = MAX_PRELOAD_CHUNK_BYTES,
   isAllowedLargeChunk = () => false,
+  requiredFiles = [],
 ) {
+  const required = new Set(requiredFiles);
   const candidates = chunks.filter((chunk) =>
     chunk.size <= maxChunkBytes || isAllowedLargeChunk(chunk.file),
   );
@@ -205,7 +401,11 @@ function selectCriticalChunks(
     return right.size - left.size;
   });
 
-  return candidates.slice(0, maxCount).map((chunk) => chunk.file);
+  const requiredChunks = candidates.filter((chunk) => required.has(chunk.file));
+  const optionalChunks = candidates.filter((chunk) => !required.has(chunk.file));
+  const remaining = Math.max(0, maxCount - requiredChunks.length);
+  return [...requiredChunks, ...optionalChunks.slice(0, remaining)]
+    .map((chunk) => chunk.file);
 }
 
 function extractEntryModules(html, options = {}) {
@@ -235,15 +435,26 @@ function extractEntryModules(html, options = {}) {
 
 function injectModulePreloads(html, modules, options = {}) {
   const preloadModules = [...new Set([...(options.entryModules || []), ...modules])];
-  if (preloadModules.length === 0) return html;
+  const homeModulePrewarmScript = buildHomeModulePrewarmScript(
+    options.homePrewarmModules || [],
+  );
+  if (preloadModules.length === 0 && !homeModulePrewarmScript) return html;
 
-  const links = preloadModules
-    .map((moduleName) => `<link rel="modulepreload" href="/${moduleName}">`)
-    .join('\n  ');
+  const sections = [];
+  if (preloadModules.length > 0) {
+    const links = preloadModules
+      .map((moduleName) => `<link rel="modulepreload" href="/${moduleName}">`)
+      .join('\n  ');
+    sections.push(`<!-- critical-path modulepreload (auto-generated, shared startup deps only) -->
+  ${links}`);
+  }
+  if (homeModulePrewarmScript) {
+    sections.push(`<!-- ${HOME_MODULE_PREWARM_SCRIPT_COMMENT} -->
+  ${homeModulePrewarmScript}`);
+  }
 
   const snippet = `
-  <!-- critical-path modulepreload (auto-generated, shared startup deps only) -->
-  ${links}
+  ${sections.join('\n  ')}
 `;
 
   return html.replace('</head>', `${snippet}</head>`);
@@ -272,43 +483,88 @@ function processModulePreload(options = {}) {
   const polyfillsFile = findPolyfillsFile(distDir);
   if (!mainFile) {
     const html = readBuiltHtml(indexHtmlPath);
-    const { cleanedHtml, removedCount } = removeAllModulePreload(html);
+    const { cleanedHtml, removedCount } = removeAllModulePreload(
+      removeHomeModulePrewarmScript(html),
+    );
     fs.writeFileSync(indexHtmlPath, cleanedHtml);
-    return { strictMode: parseStrictMode(html), removedCount, selected: [], processedHtmls: [] };
+    return {
+      strictMode: parseStrictMode(html),
+      removedCount,
+      selected: [],
+      homePrewarmModules: [],
+      processedHtmls: [],
+    };
   }
 
   const allChunks = traceCriticalChunks(mainFile, maxTraceDepth, distDir, { quiet });
+  const eagerRouteFile = getEagerHomeRouteChunkFile(readStatsOutputs(distDir));
+  const firstScreenLeafChunks = getStartupFirstScreenLeafChunkFiles(distDir);
+  const serviceWorkerPreloadFile = getServiceWorkerPreloadChunkFile(distDir);
+  const requiredPreloadFiles = [
+    eagerRouteFile,
+    ...firstScreenLeafChunks,
+    serviceWorkerPreloadFile,
+  ].filter(Boolean);
+  const tracedFiles = new Set(allChunks.map((chunk) => chunk.file));
+  for (const file of requiredPreloadFiles) {
+    if (tracedFiles.has(file) || !fs.existsSync(path.join(distDir, file))) continue;
+    allChunks.push({ file, depth: maxTraceDepth, size: fs.statSync(path.join(distDir, file)).size });
+  }
   const selected = selectCriticalChunks(
     allChunks,
     maxCriticalPreloads,
     maxChunkBytes,
-    file => isEagerHomeRouteChunk(file, distDir)
-      && fs.statSync(path.join(distDir, file)).size <= MAX_EAGER_HOME_ROUTE_CHUNK_BYTES,
+    file => (
+      isEagerHomeRouteChunk(file, distDir)
+      && fs.statSync(path.join(distDir, file)).size <= MAX_EAGER_HOME_ROUTE_CHUNK_BYTES
+    ) || isStartupFirstScreenLeafChunk(file, distDir),
+    requiredPreloadFiles,
   );
+  const homePrewarmModules = getHomeModulePrewarmChunkFiles(distDir);
   const processedHtmls = [];
 
   for (const htmlFile of resolveHtmlFiles(distDir, htmlFiles)) {
     const htmlPath = path.join(distDir, htmlFile);
     const html = readBuiltHtml(htmlPath);
     const strictMode = parseStrictMode(html);
-    const { cleanedHtml, removedCount } = removeAllModulePreload(html);
+    const { cleanedHtml, removedCount } = removeAllModulePreload(
+      removeHomeModulePrewarmScript(html),
+    );
     const entryModules = extractEntryModules(cleanedHtml, { mainFile, polyfillsFile });
 
     if (strictMode) {
       fs.writeFileSync(htmlPath, cleanedHtml);
-      processedHtmls.push({ htmlFile, strictMode, removedCount, selected: [], entryModules });
+      processedHtmls.push({
+        htmlFile,
+        strictMode,
+        removedCount,
+        selected: [],
+        entryModules,
+        homePrewarmModules: [],
+      });
       continue;
     }
 
-    const nextHtml = injectModulePreloads(cleanedHtml, selected, { entryModules });
+    const nextHtml = injectModulePreloads(cleanedHtml, selected, {
+      entryModules,
+      homePrewarmModules,
+    });
     fs.writeFileSync(htmlPath, nextHtml);
-    processedHtmls.push({ htmlFile, strictMode, removedCount, selected, entryModules });
+    processedHtmls.push({
+      htmlFile,
+      strictMode,
+      removedCount,
+      selected,
+      entryModules,
+      homePrewarmModules,
+    });
   }
 
   return {
     strictMode: false,
     removedCount: processedHtmls[0]?.removedCount ?? 0,
     selected,
+    homePrewarmModules,
     processedHtmls,
   };
 }
@@ -346,18 +602,28 @@ module.exports = {
   EXCLUDED_PATTERNS,
   EXCLUDED_CONTENT_MARKERS,
   MAX_PRELOAD_CHUNK_BYTES,
+  buildHomeModulePrewarmScript,
   extractEntryModules,
   findMainFile,
   findPolyfillsFile,
   getChunkImports,
+  getEagerHomeRouteChunkFile,
+  getHomeModulePrewarmChunkFiles,
+  getServiceWorkerPreloadChunkFile,
+  getStartupFirstScreenLeafChunkFiles,
   injectModulePreloads,
+  isAllowedStartupPreloadChunk,
+  isDeferredWebVitalsChunk,
   isExcludedChunk,
   isEagerHomeRouteChunk,
+  isHomeModulePrewarmRoute,
+  isStartupFirstScreenLeafChunk,
   main,
   parseStrictMode,
   processModulePreload,
   readBuiltHtml,
   removeAllModulePreload,
+  removeHomeModulePrewarmScript,
   resolveHtmlFiles,
   selectCriticalChunks,
   traceCriticalChunks,

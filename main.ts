@@ -49,6 +49,12 @@ const VERBOSE_LOGS = isDevMode() && !window.__NANOFLOW_DIRECT_PREVIEW__ && local
 
 // 启动期尽早挂上浏览器后台网络挂起跟踪，避免首次恢复事件被错过。
 ensureBrowserNetworkSuspensionTracking();
+const initialRoute = window.location.hash.slice(1).split('?')[0] || window.location.pathname;
+if (initialRoute === '/' || initialRoute.startsWith('/projects')) {
+  void import('./src/utils/indexeddb-prewarm')
+    .then(({ prewarmExistingFocusModeDatabase }) => prewarmExistingFocusModeDatabase())
+    .catch(() => undefined);
+}
 
 // ============= BUILD ID =============
 // 使用入口 chunk URL 作为构建指纹，确保 outputHashing 变化能触发版本偏移恢复。
@@ -468,17 +474,15 @@ function scheduleSupabaseSdkPrewarmAfterShell(): void {
     });
   };
 
-  const handleBootReady = () => kickoff();
   const handleBootStage = (event: Event) => {
     const detail = (event as CustomEvent<{ stage?: string }>).detail;
-    if (detail?.stage === 'launch-shell' || detail?.stage === 'handoff' || detail?.stage === 'ready') {
+    if (detail?.stage === 'handoff' || detail?.stage === 'ready') {
       kickoff();
     }
   };
 
   const cleanup = () => {
     window.removeEventListener('nanoflow:boot-stage', handleBootStage as EventListener);
-    window.removeEventListener('nanoflow:bootstrap-complete', handleBootReady as EventListener);
     if (fallbackTimer !== null) {
       window.clearTimeout(fallbackTimer);
       fallbackTimer = null;
@@ -486,8 +490,10 @@ function scheduleSupabaseSdkPrewarmAfterShell(): void {
   };
 
   window.addEventListener('nanoflow:boot-stage', handleBootStage as EventListener);
-  window.addEventListener('nanoflow:bootstrap-complete', handleBootReady as EventListener, { once: true });
   fallbackTimer = window.setTimeout(() => kickoff(), 4000);
+  if (window.__NANOFLOW_BOOT_STAGE__ === 'handoff' || window.__NANOFLOW_BOOT_STAGE__ === 'ready') {
+    kickoff();
+  }
 }
 
 function readStartupTraceLocationSummary(): Record<string, unknown> {
@@ -569,6 +575,13 @@ async function startApplication() {
       } catch (error) {
         logError('Widget worker bypass initialization failed', error);
       }
+    }
+    // Evaluate the already-preloaded Text leaf while route modules are loading.
+    // Its deferred view retains its own error boundary and mounts normally.
+    const startupRoute = window.location.hash.slice(1).split('?')[0] || '/';
+    if (startupRoute === '/' || startupRoute.startsWith('/projects')) {
+      void import('./src/app/features/text/components/text-view.component')
+        .catch(() => undefined);
     }
     const [
       appComponentModule,

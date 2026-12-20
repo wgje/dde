@@ -78,6 +78,14 @@ describe('createWorkspaceShellSignalEffectsControllerLoader', () => {
     const controller = await loadController();
     controller.setup();
 
-    expect(options.registerEffect).toHaveBeenCalledTimes(19);
+    expect(options.registerEffect).toHaveBeenCalledTimes(6);
+
+    const handoffGate = vi.mocked(options.registerEffect).mock.calls.at(-1)?.[0];
+    expect(handoffGate).toEqual(expect.any(Function));
+    handoffGate?.();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(options.registerEffect).toHaveBeenCalledTimes(18);
   });
 });

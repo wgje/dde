@@ -1,6 +1,4 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 
 import { IDLE_SCHEDULE_CONFIG } from '../../../config/timeout.config';
 import { createWorkspaceShellNgOnInitStartupController } from './workspace-shell-ng-on-init-startup.factory';
@@ -58,38 +56,24 @@ function createController(overrides: {
 }
 
 describe('createWorkspaceShellNgOnInitStartupController', () => {
-  it('keeps the ngOnInit startup lazy-load host behind a dynamic import', () => {
-    const source = readFileSync(
-      join(__dirname, 'workspace-shell-ng-on-init-startup.factory.ts'),
-      'utf8',
-    );
+  it('schedules local session bootstrap in the mounting turn without serial module loads', () => {
+    const { controller, record } = createController();
 
-    expect(source).not.toContain(
-      "from './workspace-shell-ng-on-init-startup-lazy-load-host.controller'",
-    );
-    expect(source).toContain('createWorkspaceShellNgOnInitStartupLazyLoadHostLoader');
-    expect(source).not.toContain(
-      "import('./workspace-shell-ng-on-init-startup-lazy-load-host.controller')",
-    );
-    expect(source).not.toContain('new WorkspaceShellNgOnInitStartupLazyLoadHostController');
-    expect(source).not.toContain('FEATURE_FLAGS');
-    expect(source).not.toContain('IDLE_SCHEDULE_CONFIG');
-    expect(source).not.toContain('createNgOnInitStartupHostOptions');
-    expect(source).not.toContain('scheduleCancellableTimeout');
+    controller.initialize();
+
+    expect(record).toContain('authCoord.scheduleSessionBootstrap');
+    controller.initialize();
+    expect(record.filter(event => event === 'authCoord.scheduleSessionBootstrap')).toHaveLength(1);
+    controller.teardown();
   });
 
-  it('keeps ngOnInit startup lazy delegate state inside its controller', () => {
-    const source = readFileSync(
-      join(__dirname, 'workspace-shell-ng-on-init-startup.factory.ts'),
-      'utf8',
-    );
+  it('does not initialize after the shell has been destroyed', () => {
+    const { controller, record } = createController();
 
-    expect(source).toContain(
-      "from './workspace-shell-ng-on-init-startup-lazy-delegate.controller'",
-    );
-    expect(source).toContain('new WorkspaceShellNgOnInitStartupLazyDelegateController(');
-    expect(source).toContain('createWorkspaceShellNgOnInitStartupLazyLoadHostLoader');
-    expect(source).not.toContain('WorkspaceShellLazyDelegateCallHostController');
+    controller.teardown();
+    controller.initialize();
+
+    expect(record).toEqual([]);
   });
 
   it('wires ngOnInit startup dependencies into the lazy-load host', async () => {

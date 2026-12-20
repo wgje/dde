@@ -70,6 +70,10 @@ describe('real responsive text-area preview', () => {
       expect(headers).toHaveLength(2);
       for (const header of headers) expect(header.getAttribute('aria-expanded')).toBe('false');
       expect(host.querySelector('app-text-stage-card .stage-disclosure')?.getAttribute('aria-expanded')).toBe('false');
+      (headers[0] as HTMLElement).click();
+      view.detectChanges();
+      const unfinishedItems = host.querySelector('app-text-unfinished .overflow-y-auto');
+      expect(unfinishedItems?.classList.contains('overflow-x-hidden')).toBe(true);
     } finally { view.destroy(); }
   });
 

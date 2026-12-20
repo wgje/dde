@@ -56,6 +56,7 @@ describe('real text list preview widgets',()=>{
  it.each(['unfinished','unfinished-mobile','unassigned','unassigned-mobile'])('mounts the original section surface with a shared summary row in %s',async state=>{const view=await render(state);try{expect(view.nativeElement.querySelector('.text-list-heading')).not.toBeNull();expect(view.nativeElement.querySelector('.text-pane-create')?.getAttribute('class')||'').not.toContain('gradient');}finally{view.destroy();}});
 
  it('paints press feedback on the outer card contour and isolates nested actions',()=>{
+  const unfinishedSource=readFileSync('src/app/features/text/components/text-unfinished.component.ts','utf8');
   const css=readFileSync('src/app/features/text/components/text-pane-controls.css','utf8');
   expect(css).toContain('-webkit-tap-highlight-color: transparent');
   expect(css).toContain('isolation: isolate');
@@ -66,6 +67,7 @@ describe('real text list preview widgets',()=>{
   expect(css).toContain('.unfinished-section:has(> .text-list-heading:active):not(:has(.text-pane-create:active))::after');
   expect(css).toContain('.unassigned-section > .text-list-surface:has(> .text-list-heading:active):not(:has(.text-pane-create:active))::after');
   expect(css).not.toContain('.text-list-heading::before');
+  expect(unfinishedSource).toContain('overflow-x-hidden overflow-y-auto grid grid-cols-1');
  });
  it.each([
   ['unassigned','app-text-unassigned .unassigned-section > .text-list-surface > .text-list-heading'],

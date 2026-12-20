@@ -56,7 +56,7 @@ describe('ToastContainerComponent.handleAction', () => {
     vi.useRealTimers();
   });
 
-  it('stacks the toast above the full-screen Gate so its action stays clickable', () => {
+  it('stacks the toast above the full-screen Gate, clips horizontal slide-in overflow, and keeps its action clickable', () => {
     const messages = signal<ToastMessage[]>([makeMessage({ label: '立即刷新', onClick: vi.fn() })]);
     TestBed.resetTestingModule();
     TestBed.configureTestingModule({
@@ -76,6 +76,9 @@ describe('ToastContainerComponent.handleAction', () => {
     // Gate overlay is fixed inset-0 at z-9999 and renders later in the shell DOM; the toast must outrank it.
     expect(stack!.className).toContain('z-[10005]');
     expect(stack!.className).toContain('pointer-events-none');
+    // toast-in starts at translateX(100%); clip it without disabling vertical stack scroll.
+    expect(stack!.className).toContain('overflow-x-hidden');
+    expect(stack!.className).toContain('overflow-y-auto');
     const card = stack!.querySelector('[role="alert"]') as HTMLElement | null;
     expect(card).not.toBeNull();
     expect(card!.className).toContain('pointer-events-auto');

@@ -22,16 +22,23 @@ export class WorkspaceShellFocusSyncSignalEffectsController {
     });
   }
 
-  setupOwnerAndSyncPulse(): void {
+  setupOwnerChange(): void {
     this.options.effectRegistrar.register('focus-entry-owner', () => {
       const ownerId = this.options.currentUserId();
       if (!this.options.destroyed()) {
         this.options.focusEntrySyncPulse.handleOwnerChange(ownerId);
       }
     });
+  }
 
+  setupSyncPulse(): void {
     this.options.effectRegistrar.register('sync-pulse', () => {
       this.options.syncPulseEffect.sync();
     });
+  }
+
+  setupOwnerAndSyncPulse(): void {
+    this.setupOwnerChange();
+    this.setupSyncPulse();
   }
 }

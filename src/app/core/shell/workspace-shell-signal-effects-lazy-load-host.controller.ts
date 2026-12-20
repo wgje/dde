@@ -1,4 +1,7 @@
 import { WorkspaceShellLazyDelegateCallHostController } from './workspace-shell-lazy-delegate-call-host.controller';
+import type {
+  WorkspaceShellStartupLazyLoadOwnerScope,
+} from './workspace-shell-mount-state.controller';
 import {
   createWorkspaceShellSignalEffectsControllerLoader,
   type WorkspaceShellSignalEffectsControllerLoaderOptions,
@@ -17,6 +20,10 @@ export interface WorkspaceShellSignalEffectsHostDelegate {
 
 export interface WorkspaceShellSignalEffectsLazyLoadHostOptions
   extends WorkspaceShellSignalEffectsControllerLoaderOptions {
+  captureStartupOwnerScope?: () => WorkspaceShellStartupLazyLoadOwnerScope | null;
+  onSetupFailure?: (
+    ownerScope?: WorkspaceShellStartupLazyLoadOwnerScope | null,
+  ) => void;
   warn: (message: string, error: unknown) => void;
 }
 
@@ -25,6 +32,10 @@ export class WorkspaceShellSignalEffectsLazyLoadHostController {
     WorkspaceShellSignalEffectsHostDelegate
   >;
   private readonly loadSignalEffectsController: () => Promise<WorkspaceShellSignalEffectsHostDelegate>;
+  private setupFailureOwnerScope:
+    | WorkspaceShellStartupLazyLoadOwnerScope
+    | null
+    | undefined;
   private setupInFlight = false;
   private setupCompleted = false;
   private lifecycleGeneration = 0;
@@ -36,6 +47,8 @@ export class WorkspaceShellSignalEffectsLazyLoadHostController {
     this.host = new WorkspaceShellLazyDelegateCallHostController({
       createDelegate: () => this.loadSignalEffectsController(),
       loadFailureMessage: SIGNAL_EFFECTS_LOAD_FAILURE_MESSAGE,
+      onActionFailure: () => this.reportSetupFailure(),
+      onLoadFailure: () => this.reportSetupFailure(),
       teardownFailureMessage: SIGNAL_EFFECTS_TEARDOWN_FAILURE_MESSAGE,
       warn: options.warn,
     });
@@ -47,6 +60,8 @@ export class WorkspaceShellSignalEffectsLazyLoadHostController {
     }
 
     const lifecycleGeneration = this.lifecycleGeneration;
+    this.setupFailureOwnerScope =
+      this.options.captureStartupOwnerScope?.() ?? undefined;
     this.setupInFlight = true;
     void this.host.call(
       controller => {
@@ -54,13 +69,8 @@ export class WorkspaceShellSignalEffectsLazyLoadHostController {
           return;
         }
 
-        try {
-          controller.setup();
-          this.setupCompleted = true;
-        } catch (error) {
-          this.setupInFlight = false;
-          throw error;
-        }
+        controller.setup();
+        this.setupCompleted = true;
       },
       undefined,
       SIGNAL_EFFECTS_SETUP_FAILURE_MESSAGE,
@@ -86,5 +96,16 @@ export class WorkspaceShellSignalEffectsLazyLoadHostController {
 
   private isLifecycleCurrent(lifecycleGeneration: number): boolean {
     return !this.isTornDown && this.lifecycleGeneration === lifecycleGeneration;
+  }
+
+  private reportSetupFailure(): void {
+    if (this.isTornDown || !this.setupInFlight) {
+      return;
+    }
+
+    const ownerScope = this.setupFailureOwnerScope
+      ?? this.options.captureStartupOwnerScope?.()
+      ?? undefined;
+    this.options.onSetupFailure?.(ownerScope);
   }
 }

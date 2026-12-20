@@ -1,6 +1,8 @@
 export interface WorkspaceShellDeferredControllerOptions {
   actionFailureMessage?: string;
   failureMessage: string;
+  onActionFailure?: (error: unknown) => void;
+  onLoadFailure?: (error: unknown) => void;
   teardownFailureMessage?: string;
   warn: (message: string, error: unknown) => void;
 }
@@ -95,7 +97,10 @@ function callDeferredControllerMember<TController extends object>(
 
   return resolveDeferredController(createController, state)
     .catch(error => {
-      warn(options, options.failureMessage, error);
+      if (!state.isTornDown) {
+        warn(options, options.failureMessage, error);
+        notifyFailure(options.onLoadFailure, error);
+      }
       return null;
     })
     .then(resolvedController => {
@@ -107,7 +112,14 @@ function callDeferredControllerMember<TController extends object>(
       return Reflect.apply(member, resolvedController, args);
     })
     .catch(error => {
-      warn(options, options.actionFailureMessage ?? options.failureMessage, error);
+      if (!state.isTornDown) {
+        warn(
+          options,
+          options.actionFailureMessage ?? options.failureMessage,
+          error,
+        );
+        notifyFailure(options.onActionFailure, error);
+      }
       return undefined;
     });
 }
@@ -153,5 +165,16 @@ function warn(
     options.warn(message, error);
   } catch {
     // Warning sinks are best-effort and must not break deferred fallback paths.
+  }
+}
+
+function notifyFailure(
+  callback: ((error: unknown) => void) | undefined,
+  error: unknown,
+): void {
+  try {
+    callback?.(error);
+  } catch {
+    // Failure observers are best-effort and must not break fallback or retry paths.
   }
 }

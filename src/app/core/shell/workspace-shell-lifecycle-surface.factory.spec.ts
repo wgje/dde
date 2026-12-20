@@ -6,6 +6,9 @@ import type {
   WorkspaceShellLifecycleDelegates,
   WorkspaceShellLifecycleDelegatesOptions,
 } from './workspace-shell-lifecycle-delegates.factory';
+import { AuthService } from '../../../services/auth.service';
+import { FocusStartupProbeService } from '../../../services/focus-startup-probe.service';
+import { AppAuthCoordinatorService } from '../services/app-auth-coordinator.service';
 import {
   readCallOptionsFromSource,
   readWorkspaceShellControllerGraphSource,
@@ -47,7 +50,28 @@ describe('workspace shell lifecycle surface', () => {
 
     let mappedOptions!: WorkspaceShellLifecycleDelegatesOptions<unknown>;
     const lifecycleDelegates = createLifecycleDelegates();
-    const injector = { get: vi.fn() };
+    const authService = {
+      captureAuthIdentityFence: vi.fn(() => 'generation-1:user-1:'),
+      currentUserId: vi.fn((): string | null => 'user-1'),
+      runtimeState: vi.fn(
+        (): 'idle' | 'pending' | 'ready' | 'failed' => 'idle',
+      ),
+      sessionInitialized: vi.fn(() => false),
+    };
+    const authCoord = {
+      isAuthLoading: vi.fn(() => false),
+      isCheckingSession: vi.fn(() => false),
+      scheduleSessionBootstrap: vi.fn(),
+    };
+    const focusStartupProbe = { initialize: vi.fn() };
+    const injector = {
+      get: vi.fn((token: unknown) => {
+        if (token === AuthService) return authService;
+        if (token === AppAuthCoordinatorService) return authCoord;
+        if (token === FocusStartupProbeService) return focusStartupProbe;
+        return undefined;
+      }),
+    };
     const destroyed = vi.fn(() => false);
     const warn = vi.fn();
     const toast = { warning: vi.fn() };
@@ -73,9 +97,19 @@ describe('workspace shell lifecycle surface', () => {
       },
       toolLazyLoad: { teardown: vi.fn() },
     };
+    const handoffEffect = { sync: vi.fn() };
     const handoffControllers = {
-      readiness: { signalWorkspaceHandoffReady: vi.fn() },
+      effect: handoffEffect,
+      readiness: {
+        commitWorkspaceHandoffIfReady: vi.fn(),
+        signalWorkspaceHandoffReady: vi.fn(),
+      },
     };
+    const bootStage = { isWorkspaceHandoffReady: vi.fn(() => true) };
+    const criticalEffects: Array<() => void> = [];
+    const registerEffect = vi.fn((callback: () => void) => {
+      criticalEffects.push(callback);
+    });
     const beforeUnloadController = { cleanup: vi.fn(), setup: vi.fn() };
     const sessionTransition = { cleanup: vi.fn() };
     const uiState = {
@@ -119,9 +153,10 @@ describe('workspace shell lifecycle surface', () => {
       destroyed,
       warn,
       appLifecycle: { initialize: vi.fn() },
-      authCoord: { scheduleSessionBootstrap: vi.fn() },
+      authCoord,
       focusSyncControllers,
       handoffControllers,
+      bootStage,
       interactionSurface,
       routing,
       uiState,
@@ -149,6 +184,7 @@ describe('workspace shell lifecycle surface', () => {
       undoService: { flushPendingAction: vi.fn() },
       userSession: { prehydrateFromSnapshot: vi.fn() },
       createSidebarToggleEventController,
+      registerEffect,
       createLifecycleDelegates: (
         options: WorkspaceShellLifecycleDelegatesOptions<unknown>,
       ) => {
@@ -158,6 +194,35 @@ describe('workspace shell lifecycle surface', () => {
     });
 
     expect(result).toBe(lifecycleDelegates);
+    expect(registerEffect).toHaveBeenCalledTimes(3);
+    expect(mappedOptions.startupBootstrap.signalEffects.setup).not.toHaveBeenCalled();
+    criticalEffects.forEach(run => run());
+    expect(handoffEffect.sync).toHaveBeenCalledTimes(1);
+    expect(
+      handoffControllers.readiness.commitWorkspaceHandoffIfReady,
+    ).toHaveBeenCalledTimes(1);
+    expect(focusStartupProbe.initialize).toHaveBeenCalledTimes(1);
+    expect(authService.currentUserId).toHaveBeenCalled();
+    expect(authService.sessionInitialized).toHaveBeenCalled();
+    expect(authService.runtimeState).toHaveBeenCalled();
+    expect(authService.captureAuthIdentityFence).toHaveBeenCalled();
+    expect(authCoord.isCheckingSession).toHaveBeenCalled();
+    expect(authCoord.isAuthLoading).toHaveBeenCalled();
+
+    authService.sessionInitialized.mockReturnValue(true);
+    authService.runtimeState.mockReturnValue('ready');
+    authCoord.isCheckingSession.mockReturnValue(false);
+    authCoord.isAuthLoading.mockReturnValue(false);
+    authService.captureAuthIdentityFence.mockReturnValue('generation-2:user-1:');
+    criticalEffects[2]();
+
+    expect(focusStartupProbe.initialize).toHaveBeenCalledTimes(2);
+    expect(authService.captureAuthIdentityFence).toHaveBeenCalledTimes(2);
+
+    authService.currentUserId.mockReturnValue(null);
+    criticalEffects[2]();
+
+    expect(focusStartupProbe.initialize).toHaveBeenCalledTimes(2);
     expect(createSidebarToggleEventController).toHaveBeenCalledWith({
       isSidebarOpen: uiState.sidebarOpen,
     });

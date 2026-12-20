@@ -1,3 +1,8 @@
+import { effect } from '@angular/core';
+
+import { AuthService } from '../../../services/auth.service';
+import { FocusStartupProbeService } from '../../../services/focus-startup-probe.service';
+import { AppAuthCoordinatorService } from '../services/app-auth-coordinator.service';
 import {
   createWorkspaceShellLifecycleDelegates,
   type WorkspaceShellLifecycleDelegates,
@@ -31,6 +36,14 @@ import {
   createWorkspaceShellSidebarToggleEventController,
   type WorkspaceShellSidebarToggleEventFactoryOptions,
 } from './workspace-shell-sidebar-toggle-event.factory';
+import type {
+  createWorkspaceShellHandoffControllers,
+} from './workspace-shell-handoff-controllers.factory';
+import { WorkspaceShellHandoffSignalEffectsController } from './workspace-shell-handoff-signal-effects.controller';
+import { WorkspaceShellSignalEffectRegistrarController } from './workspace-shell-signal-effect-registrar.controller';
+
+type WorkspaceShellLifecycleCriticalHandoffControllers =
+  ReturnType<typeof createWorkspaceShellHandoffControllers>;
 
 type WorkspaceShellLifecycleSurfaceToolControllers =
   WorkspaceShellLifecycleDestroyOptionsFactoryOptions['toolControllers'] & {
@@ -92,6 +105,9 @@ export type WorkspaceShellLifecycleSurfaceOptions<TModalCallbacks = unknown> =
     readonly createSidebarToggleEventController?: (
       options: WorkspaceShellSidebarToggleEventFactoryOptions,
     ) => ReturnType<typeof createWorkspaceShellSidebarToggleEventController>;
+    readonly handoffControllers: WorkspaceShellLifecycleCriticalHandoffControllers;
+    readonly bootStage?: { isWorkspaceHandoffReady(): boolean };
+    readonly registerEffect?: (callback: () => void) => void;
     readonly createLifecycleDelegates?: (
       options: WorkspaceShellLifecycleDelegatesOptions<TModalCallbacks>,
     ) => WorkspaceShellLifecycleDelegates<TModalCallbacks>;
@@ -102,6 +118,7 @@ export function createWorkspaceShellLifecycleSurface<TModalCallbacks>(
 ): WorkspaceShellLifecycleDelegates<TModalCallbacks> {
   const createLifecycleDelegates =
     options.createLifecycleDelegates ?? createWorkspaceShellLifecycleDelegates;
+  registerCriticalHandoffEffects(options);
   const createSidebarToggleEventController =
     options.createSidebarToggleEventController
     ?? createWorkspaceShellSidebarToggleEventController;
@@ -140,5 +157,74 @@ export function createWorkspaceShellLifecycleSurface<TModalCallbacks>(
         conflictHandler,
         sidebarToggleEvent,
       }),
+  });
+}
+
+function registerCriticalHandoffEffects<TModalCallbacks>(
+  options: WorkspaceShellLifecycleSurfaceOptions<TModalCallbacks>,
+): void {
+  const handoffEffect = options.handoffControllers.effect;
+  const bootStage = options.bootStage;
+  const injector = options.injector;
+  const registerEffect = options.registerEffect ?? (
+    injector
+      ? callback => {
+        effect(callback, { injector });
+      }
+      : null
+  );
+  if (!handoffEffect || !bootStage || !registerEffect) {
+    return;
+  }
+
+  const effectRegistrar = new WorkspaceShellSignalEffectRegistrarController({
+    registerEffect,
+    onEffectError: (effectName, error) => {
+      options.warn('Workspace shell signal effect 执行失败', {
+        effect: effectName,
+        error,
+      });
+    },
+    onAsyncEffectError: (effectName, error) => {
+      options.warn('Workspace shell signal effect 异步执行失败', {
+        effect: effectName,
+        error,
+      });
+    },
+  });
+  new WorkspaceShellHandoffSignalEffectsController({
+    effectRegistrar,
+    handoffEffect,
+    isWorkspaceHandoffReady: () => bootStage.isWorkspaceHandoffReady(),
+    commitWorkspaceHandoff: () =>
+      options.handoffControllers.readiness.commitWorkspaceHandoffIfReady(),
+  }).setup();
+
+  registerStartupFocusGateEffect(options, effectRegistrar);
+}
+
+function registerStartupFocusGateEffect<TModalCallbacks>(
+  options: WorkspaceShellLifecycleSurfaceOptions<TModalCallbacks>,
+  effectRegistrar: WorkspaceShellSignalEffectRegistrarController,
+): void {
+  const authService = options.injector?.get(AuthService);
+  const appAuthCoordinator = options.injector?.get(AppAuthCoordinatorService);
+  const focusStartupProbe = options.injector?.get(FocusStartupProbeService);
+  if (!authService || !appAuthCoordinator || !focusStartupProbe) {
+    return;
+  }
+
+  effectRegistrar.register('startup-focus-gate', () => {
+    const userId = authService.currentUserId();
+    authService.sessionInitialized();
+    authService.runtimeState();
+    authService.captureAuthIdentityFence();
+    appAuthCoordinator.isCheckingSession();
+    appAuthCoordinator.isAuthLoading();
+    if (!userId) {
+      return;
+    }
+
+    focusStartupProbe.initialize();
   });
 }

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { GateService } from '../../../../../services/gate.service';
 import { AuthService } from '../../../../../services/auth.service';
+import { StartupGateHandoffReadinessService } from '../../../../../services/startup-gate-handoff-readiness.service';
 import { DynamicModalService } from '../../../../../services/dynamic-modal.service';
 import { ModalService } from '../../../../../services/modal.service';
 import { FullRecoveryDownloadService } from '../../../../../services/full-recovery-download.service';
@@ -57,8 +58,35 @@ describe('GateOverlayComponent', () => {
   };
 
   const sessionExpired = signal(false);
+  const sessionInitialized = signal(false);
   const currentUserId = signal<string | null>('user-1');
-  const mockAuthService = { sessionExpired, currentUserId };
+  let authIdentityFence = 'generation-1';
+  let presentationTokenAvailable = true;
+  const readinessRevision = signal(0);
+  const mockAuthService = {
+    sessionExpired,
+    sessionInitialized,
+    currentUserId,
+    captureAuthIdentityFence: () => authIdentityFence,
+  };
+  const presentationToken = {
+    ownerId: 'user-1',
+    ownerFence: 'user-1:generation-1',
+    generation: 4,
+  };
+  const mockStartupGateReadiness = {
+    revision: () => readinessRevision(),
+    capturePresentationToken: vi.fn(
+      (ownerId: string | null, ownerFence = '') => ownerId && presentationTokenAvailable
+        ? {
+          ownerId,
+          ownerFence,
+          generation: ownerFence.endsWith('generation-2') ? 5 : 4,
+        }
+        : null,
+    ),
+    markGatePresented: vi.fn(),
+  };
   const stackDepth = signal(0);
   const mockDynamicModal = { stackDepth };
   const modalServiceDepth = signal(0);
@@ -82,6 +110,10 @@ describe('GateOverlayComponent', () => {
     showCompletion.set(false);
     isActive.set(true);
     sessionExpired.set(false);
+    sessionInitialized.set(false);
+    authIdentityFence = 'generation-1';
+    presentationTokenAvailable = true;
+    readinessRevision.set(0);
     currentUserId.set('user-1');
     stackDepth.set(0);
     modalServiceDepth.set(0);
@@ -93,6 +125,7 @@ describe('GateOverlayComponent', () => {
         { provide: StrataService, useValue: mockStrataService },
         { provide: FullRecoveryDownloadService, useValue: mockRecoveryDownload },
         { provide: AuthService, useValue: mockAuthService },
+        { provide: StartupGateHandoffReadinessService, useValue: mockStartupGateReadiness },
         { provide: DynamicModalService, useValue: mockDynamicModal },
         { provide: ModalService, useValue: mockModalService },
       ],
@@ -130,6 +163,62 @@ describe('GateOverlayComponent', () => {
     recoveryExporting.set(true);
     fixture.detectChanges();
     expect(button.disabled).toBe(true);
+  });
+
+  it('emits the Gate presentation receipt only after the overlay DOM renders', async () => {
+    fixture.detectChanges();
+
+    expect(fixture.nativeElement.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+    await fixture.whenStable();
+
+    expect(mockStartupGateReadiness.capturePresentationToken).toHaveBeenCalledWith(
+      'user-1',
+      'user-1:generation-1',
+    );
+    expect(mockStartupGateReadiness.markGatePresented).toHaveBeenCalledWith(presentationToken);
+  });
+
+  it('refreshes the presentation receipt when the same owner is confirmed under a new fence', async () => {
+    fixture.detectChanges();
+    await fixture.whenStable();
+    mockStartupGateReadiness.markGatePresented.mockClear();
+
+    authIdentityFence = 'generation-2';
+    sessionInitialized.set(true);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    const refreshedToken = {
+      ownerId: 'user-1',
+      ownerFence: 'user-1:generation-2',
+      generation: 5,
+    };
+    expect(mockStartupGateReadiness.capturePresentationToken).toHaveBeenLastCalledWith(
+      'user-1',
+      'user-1:generation-2',
+    );
+    expect(mockStartupGateReadiness.markGatePresented).toHaveBeenLastCalledWith(
+      refreshedToken,
+    );
+  });
+
+  it('refreshes the receipt when a new pending local generation arrives after mount', async () => {
+    presentationTokenAvailable = false;
+    fixture.detectChanges();
+    await fixture.whenStable();
+    mockStartupGateReadiness.markGatePresented.mockClear();
+
+    authIdentityFence = 'generation-2';
+    presentationTokenAvailable = true;
+    readinessRevision.set(1);
+    fixture.detectChanges();
+    await fixture.whenStable();
+
+    expect(mockStartupGateReadiness.markGatePresented).toHaveBeenLastCalledWith({
+      ownerId: 'user-1',
+      ownerFence: 'user-1:generation-2',
+      generation: 5,
+    });
   });
 
   it('should render gate overlay with rubble chips and strata preview', () => {

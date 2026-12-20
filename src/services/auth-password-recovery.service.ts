@@ -1,9 +1,13 @@
 import { Injectable, inject } from '@angular/core';
-import { createClient, type Session, type SupabaseClient } from '@supabase/supabase-js';
+import type { Session, SupabaseClient } from '@supabase/supabase-js';
 
 import { environment } from '../environments/environment';
 import { LoggerService } from './logger.service';
 import { validateSupabaseConfiguration } from './supabase-client-configuration';
+import {
+  loadPasswordRecoveryCreateClient,
+  type PasswordRecoveryCreateClient,
+} from './auth-password-recovery-sdk-loader';
 import {
   SupabaseClientOptionsFactoryService,
   type PasswordRecoveryStorage,
@@ -78,9 +82,10 @@ export class AuthPasswordRecoveryService {
   private activeAttempt: ActiveRecoveryAttempt | null = null;
   private generation = 0;
 
-  async requestPasswordReset(email: string, origin: string): Promise<void> {
+  async requestPasswordReset(email: string, origin: string): Promise<void> { // eslint-disable-line max-lines-per-function -- request issuance keeps ledger, client, and failure cleanup contiguous
     this.requirePrerequisites();
     this.requireConfiguration();
+    const createClient = await loadPasswordRecoveryCreateClient();
     const nonce = this.randomId();
     const requestStorageKey = this.requestStorageKey(nonce);
     const now = Date.now();
@@ -100,12 +105,18 @@ export class AuthPasswordRecoveryService {
       localStorage.setItem(this.ledgerKey(nonce), JSON.stringify(ledger));
     });
 
-    const client = this.createRecoveryClient(requestStorageKey, localStorage);
+    let client: SupabaseClient | null = null;
     let completed = false;
     try {
+      const recoveryClient = this.createRecoveryClient(
+        createClient,
+        requestStorageKey,
+        localStorage,
+      );
+      client = recoveryClient;
       const redirect = new URL('/', origin);
       redirect.hash = `/reset-password?${new URLSearchParams({ recovery_nonce: nonce })}`;
-      const { error } = await client.auth.resetPasswordForEmail(email, {
+      const { error } = await recoveryClient.auth.resetPasswordForEmail(email, {
         redirectTo: redirect.toString(),
       });
       if (error) throw error;
@@ -123,9 +134,14 @@ export class AuthPasswordRecoveryService {
       });
       completed = true;
     } finally {
-      await client.auth.dispose();
-      if (!completed) {
-        await this.removeIssuedRequest(nonce, requestStorageKey);
+      try {
+        if (client) {
+          await client.auth.dispose();
+        }
+      } finally {
+        if (!completed) {
+          await this.removeIssuedRequest(nonce, requestStorageKey);
+        }
       }
     }
   }
@@ -137,13 +153,18 @@ export class AuthPasswordRecoveryService {
     const previous = this.activeAttempt;
     const generation = ++this.generation;
     this.activeAttempt = null;
-    if (previous) await previous.client.auth.dispose().catch(() => undefined);
 
+    let createClient: PasswordRecoveryCreateClient;
     let resume: Awaited<ReturnType<typeof this.migrateOwnedAttempt>>;
     let envelope: RecoveryEnvelope;
     let capabilityDigest: string;
 
     try {
+      if (previous) await previous.client.auth.dispose().catch(() => undefined);
+      this.requireGeneration(generation);
+      if (!parsed && !this.readEnvelope(ACTIVE_ATTEMPT_KEY)) return false;
+      createClient = await loadPasswordRecoveryCreateClient();
+      this.requireGeneration(generation);
       resume = await this.migrateOwnedAttempt(parsed?.nonce);
       if (resume) {
         ({ envelope, capabilityDigest } = resume);
@@ -168,13 +189,19 @@ export class AuthPasswordRecoveryService {
       throw error;
     }
 
-    const client = this.createRecoveryClient(envelope.storageKey, sessionStorage);
+    let client: SupabaseClient | null = null;
     let active: ActiveRecoveryAttempt | null = null;
     try {
+      const recoveryClient = this.createRecoveryClient(
+        createClient,
+        envelope.storageKey,
+        sessionStorage,
+      );
+      client = recoveryClient;
       if (!resume?.skipExchange) {
         const response = envelope.payload.kind === 'pkce'
-          ? await client.auth.exchangeCodeForSession(envelope.payload.code)
-          : await client.auth.setSession({
+          ? await recoveryClient.auth.exchangeCodeForSession(envelope.payload.code)
+          : await recoveryClient.auth.setSession({
             access_token: envelope.payload.accessToken,
             refresh_token: envelope.payload.refreshToken,
           });
@@ -185,7 +212,7 @@ export class AuthPasswordRecoveryService {
         }
       }
 
-      const { data, error } = await client.auth.getSession();
+      const { data, error } = await recoveryClient.auth.getSession();
       this.requireGeneration(generation);
       if (error || !data.session) {
         throw error ?? new PasswordRecoveryError('AUTH_RECOVERY_SESSION_MISSING');
@@ -210,7 +237,7 @@ export class AuthPasswordRecoveryService {
         capability: envelope.capability,
         capabilityDigest,
         storageKey: envelope.storageKey,
-        client,
+        client: recoveryClient,
         sessionDigest,
       };
       this.activeAttempt = active;
@@ -220,7 +247,9 @@ export class AuthPasswordRecoveryService {
       if (this.generation === generation) {
         await this.markTerminal(envelope, capabilityDigest, true);
       }
-      await client.auth.dispose();
+      if (client) {
+        await client.auth.dispose();
+      }
       if (error instanceof PasswordRecoveryError) return false;
       throw error;
     } finally {
@@ -466,7 +495,11 @@ export class AuthPasswordRecoveryService {
     });
   }
 
-  private createRecoveryClient(storageKey: string, storage: PasswordRecoveryStorage): SupabaseClient {
+  private createRecoveryClient(
+    createClient: PasswordRecoveryCreateClient,
+    storageKey: string,
+    storage: PasswordRecoveryStorage,
+  ): SupabaseClient {
     const scopedStorage = this.optionsFactory.buildPasswordRecoveryStorage(storageKey, storage);
     return createClient(
       environment.supabaseUrl,

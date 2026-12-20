@@ -1,6 +1,8 @@
 export interface WorkspaceShellLazyDelegateCallHostOptions<TDelegate> {
   createDelegate: () => Promise<TDelegate>;
   loadFailureMessage: string;
+  onActionFailure?: (error: unknown) => void;
+  onLoadFailure?: (error: unknown) => void;
   teardownFailureMessage?: string;
   warn: (message: string, error: unknown) => void;
 }
@@ -35,7 +37,10 @@ export class WorkspaceShellLazyDelegateCallHostController<TDelegate> {
           const result = await action(delegate);
           return this.isTornDown ? fallback : result;
         } catch (error) {
-          this.warn(failureMessage, error);
+          if (!this.isTornDown) {
+            this.warn(failureMessage, error);
+            this.notifyFailure(this.options.onActionFailure, error);
+          }
           return fallback;
         }
       })
@@ -115,6 +120,7 @@ export class WorkspaceShellLazyDelegateCallHostController<TDelegate> {
         }
 
         this.warn(loadFailureMessage, error);
+        this.notifyFailure(this.options.onLoadFailure, error);
         throw error;
       }));
   }
@@ -158,6 +164,17 @@ export class WorkspaceShellLazyDelegateCallHostController<TDelegate> {
       this.options.warn(message, error);
     } catch {
       // Warning sinks must not break teardown, fallback, or retry boundaries.
+    }
+  }
+
+  private notifyFailure(
+    callback: ((error: unknown) => void) | undefined,
+    error: unknown,
+  ): void {
+    try {
+      callback?.(error);
+    } catch {
+      // Failure observers are best-effort and must not replace fallback results.
     }
   }
 }

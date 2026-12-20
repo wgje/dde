@@ -1,4 +1,4 @@
-import { Component, Injector, inject, signal, computed, Output, EventEmitter, OnInit, OnDestroy, ElementRef, ViewChild, NgZone, ChangeDetectionStrategy, effect, untracked } from '@angular/core';
+import { Component, Injector, inject, signal, computed, Output, EventEmitter, OnInit, OnDestroy, ElementRef, ViewChild, NgZone, ChangeDetectionStrategy, afterRenderEffect, effect, untracked } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { LoggerService } from '../../../../services/logger.service';
 import { UiStateService } from '../../../../services/ui-state.service';
@@ -6,6 +6,7 @@ import { ProjectStateService } from '../../../../services/project-state.service'
 import { UserSessionService } from '../../../../services/user-session.service';
 import { TaskOperationAdapterService } from '../../../../services/task-operation-adapter.service';
 import { SyncCoordinatorService } from '../../../../services/sync-coordinator.service';
+import { HandoffCoordinatorService } from '../../../../services/handoff-coordinator.service';
 import { Task } from '../../../../models';
 import { getErrorMessage, isFailure } from '../../../../utils/result';
 import { readTaskDragPayload, writeTaskDragPayload } from '../../../../utils/task-drag-payload';
@@ -131,6 +132,9 @@ export class TextViewComponent implements OnInit, OnDestroy {
   readonly projectState = inject(ProjectStateService);
   readonly userSession = inject(UserSessionService);
   private readonly syncCoordinator = inject(SyncCoordinatorService);
+  private readonly handoffCoordinator = inject(HandoffCoordinatorService, {
+    optional: true,
+  });
   readonly dragDropService = inject(TextViewDragDropService);
   readonly ops = inject(TextViewTaskOpsService);
   private readonly ngZone = inject(NgZone);
@@ -187,6 +191,10 @@ export class TextViewComponent implements OnInit, OnDestroy {
     );
     // effect() 必须在注入上下文中调用（构造函数），否则抛 NG0203
     this.setupSignalEffects();
+    afterRenderEffect(() => {
+      const scope = this.handoffCoordinator?.captureStartupContentOwnerScope?.();
+      this.handoffCoordinator?.markStartupContentViewPresented(scope);
+    });
   }
   
   /**

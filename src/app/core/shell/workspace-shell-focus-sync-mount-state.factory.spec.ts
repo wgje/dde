@@ -29,13 +29,15 @@ function createFactoryOptions() {
       isCheckingSession: () => checkingSession(),
       isAuthLoading: () => authLoading(),
     },
-    authService: { isConfigured: true },
+    authService: { isConfigured: true as boolean },
     userSession: { currentUserId: () => currentUserId() },
     focusStartupProbe: {
       hasPendingGateWork: () => hasPendingGateWork(),
       checkGateForProjectEntry: vi.fn(),
       initialize: vi.fn(),
       warmProjectEntryGateSnapshot: vi.fn(),
+      reportFocusModeLoadFailure: vi.fn(),
+      reportStartupLazyLoadFailure: vi.fn(),
     },
     syncCoordinator: {
       initialize: vi.fn(),
@@ -95,6 +97,51 @@ describe('createWorkspaceShellFocusSyncMountState', () => {
 
     expect(source).toContain('new WorkspaceShellMountStateController({');
     expect(source).not.toContain('new WorkspaceShellMountStateController(\n    () =>');
+  });
+
+  it('forwards FocusMode lazy-load failure reporting to the startup probe', () => {
+    const { options } = createFactoryOptions();
+    const reportFocusModeLoadFailure = vi.fn();
+    options.focusStartupProbe.reportFocusModeLoadFailure = reportFocusModeLoadFailure;
+    const mountState = createWorkspaceShellFocusSyncMountState(options);
+
+    mountState.reportFocusModeLoadFailure();
+
+    expect(reportFocusModeLoadFailure).toHaveBeenCalledTimes(1);
+  });
+
+  it('invokes auth identity-fence capture with the AuthService receiver', () => {
+    const { options } = createFactoryOptions();
+    const authService = {
+      isConfigured: true,
+      identityGeneration: 'generation-bound',
+      captureAuthIdentityFence(): string {
+        return this.identityGeneration;
+      },
+    };
+    options.authService = authService;
+    const mountState = createWorkspaceShellFocusSyncMountState(options);
+
+    expect(mountState.captureStartupOwnerScope()).toEqual({
+      ownerId: 'user-1',
+      ownerFence: 'user-1:generation-bound',
+    });
+  });
+
+  it('forwards owner-scoped startup lazy-load failures to the startup probe', () => {
+    const { options } = createFactoryOptions();
+    const ownerScope = { ownerId: 'user-1', ownerFence: 'user-1:generation-1' };
+    const mountState = createWorkspaceShellFocusSyncMountState(options);
+
+    mountState.reportStartupLazyLoadFailure(
+      'signal-effects-controller-load',
+      ownerScope,
+    );
+
+    expect(options.focusStartupProbe.reportStartupLazyLoadFailure).toHaveBeenCalledWith(
+      'signal-effects-controller-load',
+      ownerScope,
+    );
   });
 
   it('wires auth and session signals into mount-state core data readiness', () => {

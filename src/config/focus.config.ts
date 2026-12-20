@@ -3,6 +3,7 @@
 // ============================================
 
 import { SYNC_CONFIG } from './sync.config';
+import { FOCUS_MODE_DATABASE_NAME } from './focus-database.config';
 
 /**
  * 专注模式配置
@@ -85,7 +86,7 @@ export const FOCUS_CONFIG = {
     /** IndexedDB 存储键前缀 */
     IDB_PREFIX: 'focus_',
     /** IndexedDB 数据库名称 */
-    IDB_NAME: 'focus_mode',
+    IDB_NAME: FOCUS_MODE_DATABASE_NAME,
     /** IndexedDB 版本 - v4: sync_metadata 游标升级为 { updatedAt, id } 组合水位 */
     IDB_VERSION: 4,
   },

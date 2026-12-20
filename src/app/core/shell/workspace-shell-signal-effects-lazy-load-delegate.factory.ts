@@ -3,6 +3,9 @@ import type {
   WorkspaceShellSignalEffectsHostDelegate,
   WorkspaceShellSignalEffectsLazyLoadHostOptions,
 } from './workspace-shell-signal-effects-lazy-load-host.controller';
+import type {
+  WorkspaceShellStartupLazyLoadOwnerScope,
+} from './workspace-shell-mount-state.controller';
 import {
   createWorkspaceShellSignalEffectsLazyLoadHostLoader,
 } from './workspace-shell-signal-effects-lazy-load-host-loader.factory';
@@ -25,11 +28,28 @@ export function createWorkspaceShellSignalEffectsLazyLoadDelegate(
       createSignalEffectsLazyLoadHost: options.createSignalEffectsLazyLoadHost,
       options,
     });
+  let loadFailureOwnerScope:
+    | WorkspaceShellStartupLazyLoadOwnerScope
+    | null
+    | undefined;
+
+  const reportOuterFailure = (): void => {
+    const ownerScope = loadFailureOwnerScope
+      ?? options.captureStartupOwnerScope?.()
+      ?? undefined;
+    options.onSetupFailure?.(ownerScope);
+  };
 
   return createWorkspaceShellDeferredController<WorkspaceShellSignalEffectsLazyLoadDelegate>(
-    loadSignalEffectsLazyLoadHost,
+    () => {
+      loadFailureOwnerScope =
+        options.captureStartupOwnerScope?.() ?? undefined;
+      return loadSignalEffectsLazyLoadHost();
+    },
     {
       failureMessage: 'Workspace shell signal effects lazy-load host failed',
+      onActionFailure: reportOuterFailure,
+      onLoadFailure: reportOuterFailure,
       warn: options.warn,
     },
   );

@@ -12,6 +12,8 @@ export function createWorkspaceShellFocusSyncMountState(
 ): WorkspaceShellMountStateController {
   return new WorkspaceShellMountStateController({
     currentUserId: () => options.userSession.currentUserId(),
+    captureAuthIdentityFence: () =>
+      options.authService.captureAuthIdentityFence?.() ?? '',
     gateState: () => gateState(),
     hasPendingGateWork: () => options.focusStartupProbe.hasPendingGateWork(),
     isAuthConfigured: () => options.authService.isConfigured,
@@ -27,6 +29,20 @@ export function createWorkspaceShellFocusSyncMountState(
     offlineMode: () => options.syncCoordinator.offlineMode(),
     pendingActionsCount: () => options.syncCoordinator.pendingActionsCount(),
     syncError: () => options.syncCoordinator.syncError(),
+    readFocusProbeTriggerState: () => {
+      const checkingSession = options.authCoord.isCheckingSession();
+      const authLoading = options.authCoord.isAuthLoading();
+      const sessionInitialized = options.authService.sessionInitialized?.() ?? false;
+      const identityFence = options.authService.captureAuthIdentityFence?.() ?? '';
+      return `${checkingSession}:${authLoading}:${sessionInitialized}:${identityFence}`;
+    },
+    reportFocusModeLoadFailure: () =>
+      options.focusStartupProbe.reportFocusModeLoadFailure?.(),
+    reportStartupLazyLoadFailure: (source, ownerScope) =>
+      options.focusStartupProbe.reportStartupLazyLoadFailure?.(
+        source,
+        ownerScope,
+      ),
   });
 }
 

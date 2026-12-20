@@ -1,5 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { ChangeDetectionStrategy, Component, signal, ɵDeferBlockState } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
 import { vi, describe, it, expect } from 'vitest';
 import { WorkspaceShellComponent } from './workspace-shell.component';
 import {
@@ -7,19 +9,35 @@ import {
   initializeWorkspaceShellComponentConstructor,
 } from './app/core/shell/workspace-shell-component.spec-helpers';
 
+@Component({
+  standalone: true,
+  changeDetection: ChangeDetectionStrategy.OnPush,
+  template: `
+    @defer (when loadNow(); prefetch on immediate) {
+      <span data-testid="deferred-content">loaded</span>
+    } @error {
+      {{ reportFocusModeLoadFailure() }}
+    }
+  `,
+})
+class DeferErrorReportingHarness {
+  readonly loadNow = signal(true);
+  readonly reportFocusModeLoadFailure = vi.fn((): void => undefined);
+}
+
 describe('WorkspaceShellComponent lifecycle delegation', () => {
   const templateSource = readFileSync(
     join(process.cwd(), 'src/workspace-shell.component.html'),
     'utf8',
   );
 
-  it('defers the sidebar panel while preserving the mounted shell geometry contract', () => {
+  it('defers the first-screen sidebar panel while preserving its existing geometry and error fallback', () => {
     const sidebarSource = templateSource.match(
       /<app-workspace-sidebar>[\s\S]*?<\/app-workspace-sidebar>/,
     )?.[0];
 
     expect(sidebarSource).toBeDefined();
-    expect(sidebarSource).toContain('@defer (on immediate)');
+    expect(sidebarSource).toContain('@defer (when !template.state.isMobile() || template.state.isSidebarOpen() || bootStage.isWorkspaceHandoffReady())');
     expect((sidebarSource?.match(/<app-workspace-sidebar-panel\b/g) ?? [])).toHaveLength(1);
     expect(sidebarSource).toContain('[template]="template"');
     expect(sidebarSource).toContain('data-testid="workspace-sidebar-placeholder"');
@@ -28,6 +46,27 @@ describe('WorkspaceShellComponent lifecycle delegation', () => {
     expect(sidebarSource).toContain('role="alert"');
     expect(sidebarSource).toContain('reloadCurrentDocument()');
     expect(sidebarSource).toContain('[style.width.px]="template.state.focusChrome.workspaceSidebarWidthPx()"');
+    expect(templateSource).toContain('@defer (when template.state.focusSyncControllers.mountState.shouldMountFocusMode()');
+    expect(templateSource).toContain('template.state.focusSyncControllers.mountState.reportFocusModeLoadFailure()');
+    expect(templateSource).toContain('@defer (when template.state.floatingNoticeChrome.blockingStartupHintOverlayVisible()');
+  });
+
+  it('reports the real Angular @defer error block through the idempotent readiness callback', async () => {
+    await TestBed.configureTestingModule({
+      imports: [DeferErrorReportingHarness],
+    }).compileComponents();
+    const fixture = TestBed.createComponent(DeferErrorReportingHarness);
+    try {
+      fixture.detectChanges();
+      const deferBlocks = await fixture.getDeferBlocks();
+      expect(deferBlocks).toHaveLength(1);
+      await deferBlocks[0].render(ɵDeferBlockState.Error);
+      fixture.detectChanges();
+      expect(fixture.componentInstance.reportFocusModeLoadFailure).toHaveBeenCalledTimes(1);
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
   });
 
   it('keeps startup hint states visible and Android callbacks actionable when the deferred chunk fails', () => {

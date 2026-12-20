@@ -6,6 +6,69 @@ const normalizeTemplateLiteralSource = (value: string | undefined): string | und
   value?.trim().replace(/\\\$\{/g, '${');
 
 describe('startup launch contract', () => {
+  it('keeps the Text and local Gate presentation contract in production builds and deployment checks', () => {
+    const read = (name: string) => fs.readFileSync(path.join(process.cwd(), name), 'utf8');
+    expect(read('src/app/core/shell/workspace-shell-handoff-effect.controller.ts'))
+      .toContain('requiresStartupContentView: hasStartupProjects');
+    const coordinator = read('src/services/handoff-coordinator.service.ts');
+    expect(coordinator).toContain('startupGateReadiness.canPublishHandoff(');
+    expect(coordinator).toContain('this.isStartupContentPending()');
+    expect(coordinator).toContain('startupCatalogPending');
+    const text = read('src/app/features/text/components/text-view.component.ts');
+    expect(text).toContain('afterRenderEffect(() =>');
+    expect(text).toContain('markStartupContentViewPresented(scope)');
+    expect(read('src/app/features/focus/components/gate/gate-overlay.component.ts'))
+      .toContain('markGatePresented(presentationToken)');
+    expect(read('.github/workflows/deploy-cloudflare-pages.yml'))
+      .toContain('npm run perf:guard:startup');
+  });
+
+  it('prewarms the existing focus database without expanding the main config closure', () => {
+    const source = fs.readFileSync(path.join(process.cwd(), 'main.ts'), 'utf8');
+    const focusConfigSource = fs.readFileSync(
+      path.join(process.cwd(), 'src/config/focus.config.ts'),
+      'utf8',
+    );
+    const prewarmSource = fs.readFileSync(
+      path.join(process.cwd(), 'src/utils/indexeddb-prewarm.ts'),
+      'utf8',
+    );
+    const prewarm = source.indexOf("import('./src/utils/indexeddb-prewarm')");
+    const startApplication = source.indexOf('async function startApplication');
+
+    expect(prewarm).toBeGreaterThan(-1);
+    expect(prewarm).toBeLessThan(startApplication);
+    expect(source).toContain("initialRoute === '/' || initialRoute.startsWith('/projects')");
+    expect(source).toContain('prewarmExistingFocusModeDatabase()');
+    expect(source).not.toContain('FOCUS_CONFIG');
+    expect(source).not.toContain("from './src/config/focus.config'");
+    expect(source).not.toContain("from './src/utils/indexeddb-prewarm'");
+    expect(focusConfigSource).toContain('IDB_NAME: FOCUS_MODE_DATABASE_NAME');
+    expect(focusConfigSource).toContain("from './focus-database.config'");
+    expect(prewarmSource).toContain('FOCUS_MODE_DATABASE_NAME');
+    expect(prewarmSource).toContain("from '../config/focus-database.config'");
+    expect(prewarmSource).not.toContain('FOCUS_CONFIG');
+  });
+
+  it('waits for workspace handoff before optional Supabase SDK prewarming', () => {
+    const source = fs.readFileSync(path.join(process.cwd(), 'main.ts'), 'utf8');
+    const prewarm = source.slice(source.indexOf('function scheduleSupabaseSdkPrewarmAfterShell()'), source.indexOf('function readStartupTraceLocationSummary()'));
+    expect(prewarm).not.toContain("detail?.stage === 'launch-shell'");
+    expect(prewarm).not.toContain('nanoflow:bootstrap-complete');
+    expect(prewarm).toContain("window.__NANOFLOW_BOOT_STAGE__ === 'handoff'");
+  });
+
+  it('starts Text module evaluation alongside the homepage route without awaiting it', () => {
+    const source = fs.readFileSync(path.join(process.cwd(), 'main.ts'), 'utf8');
+    const textWarmup = source.indexOf("void import('./src/app/features/text/components/text-view.component')");
+    const routeLoad = source.indexOf("import('./src/app.routes')");
+
+    expect(textWarmup).toBeGreaterThan(-1);
+    expect(textWarmup).toBeLessThan(routeLoad);
+    expect(source).toContain("startupRoute === '/' || startupRoute.startsWith('/projects')");
+    expect(source).not.toContain("from './src/app/features/text/components/text-view.component'");
+  });
+
   it('app tsconfig should not inherit root test/build tool entries into Angular production compilation', () => {
     const tsconfigPath = path.join(process.cwd(), 'tsconfig.app.json');
     const tsconfig = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8')) as {
@@ -186,6 +249,20 @@ describe('startup launch contract', () => {
     expect(indexHtml).not.toContain('snapshot-task-list');
     expect(indexHtml).not.toContain('id="snapshot-shell"');
     expect(indexHtml).toContain('不渲染静态预览');
+  });
+
+  it('prehydrates the launch snapshot without rewriting the startup hash route', () => {
+    const indexHtml = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf8');
+    const snapshotStart = indexHtml.indexOf('<!-- LAUNCH_SHARED_SNAPSHOT_RENDERER_START -->');
+    const snapshotEnd = indexHtml.indexOf('<!-- LAUNCH_SHARED_SNAPSHOT_RENDERER_END -->', snapshotStart);
+    const snapshotScript = indexHtml.slice(snapshotStart, snapshotEnd);
+
+    expect(snapshotStart).toBeGreaterThan(-1);
+    expect(snapshotEnd).toBeGreaterThan(snapshotStart);
+    expect(snapshotScript).toContain('window.__NANOFLOW_LAUNCH_SNAPSHOT__ = snapshot;');
+    expect(snapshotScript).not.toContain('history.replaceState');
+    expect(snapshotScript).not.toContain('__NANOFLOW_LAUNCH_ROUTE_APPLIED__');
+    expect(snapshotScript).not.toContain('openProjectTextRoute');
   });
 
   it('manifest should expose the approved static shortcut intents', () => {

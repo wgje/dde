@@ -26,7 +26,7 @@ const loaderBlock = indexHtml.slice(markerStart, markerEnd);
 const script = loaderBlock.match(/<script>([\s\S]*?)<\/script>/)?.[1];
 if (!script) throw new Error('Launch loader script is missing');
 
-function createHarness(href: string): LoaderHarness {
+function createHarness(href: string, timerAdvanceMs = 25_100): LoaderHarness {
   let now = 1_000;
   class FakeDate extends Date {
     static now(): number {
@@ -58,7 +58,7 @@ function createHarness(href: string): LoaderHarness {
     window: windowStub,
     setTimeout: vi.fn((callback: () => void) => {
       timer = () => {
-        now += 25_100;
+        now += timerAdvanceMs;
         callback();
       };
       return 1;
@@ -81,6 +81,19 @@ vm.runInContext(script!, context);
 }
 
 describe('launch loader worker recovery', () => {
+  it('keeps the loader until explicit handoff even when the workspace DOM has mounted', () => {
+    const harness = createHarness('https://nanoflow.pages.dev/', 100);
+    harness.document.querySelector.mockReturnValue({ children: [{}] });
+
+    harness.getPendingTimer()?.();
+
+    expect(harness.getLoader().style.display).not.toBe('none');
+    expect(harness.location.replace).not.toHaveBeenCalled();
+
+    harness.setBootStage('handoff');
+    expect(harness.getLoader().style.display).toBe('none');
+  });
+
   it('keeps the normal boot-stage handoff path and does not navigate', () => {
     const harness = createHarness('https://nanoflow.pages.dev/app?keep=1#/projects/p/text');
     harness.setBootStage('handoff');

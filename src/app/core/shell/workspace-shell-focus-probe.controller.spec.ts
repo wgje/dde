@@ -10,7 +10,7 @@ function createController(
 ) {
   let enabled = true;
   let currentUserId: string | null = 'user-1';
-  let coreDataLoaded = true;
+  let ownerFence = 'provisional';
   const flushWidgetWorkspaceGateRecheck = vi.fn();
   const warmMobileProjectGateSnapshot = vi.fn();
   const flushPendingMobileProjectGateCheck = vi.fn();
@@ -18,7 +18,7 @@ function createController(
   const controller = new WorkspaceShellFocusProbeController({
     isEnabled: () => enabled,
     currentUserId: () => currentUserId,
-    coreDataLoaded: () => coreDataLoaded,
+    ownerFence: () => ownerFence,
     flushWidgetWorkspaceGateRecheck,
     warmMobileProjectGateSnapshot,
     flushPendingMobileProjectGateCheck,
@@ -31,21 +31,21 @@ function createController(
     flushPendingMobileProjectGateCheck,
     flushWidgetWorkspaceGateRecheck,
     initializeFocusStartupProbe,
-    setCoreDataLoaded: (value: boolean) => {
-      coreDataLoaded = value;
-    },
     setCurrentUserId: (userId: string | null) => {
       currentUserId = userId;
     },
     setEnabled: (value: boolean) => {
       enabled = value;
     },
+    setOwnerFence: (value: string) => {
+      ownerFence = value;
+    },
     warmMobileProjectGateSnapshot,
   };
 }
 
 describe('WorkspaceShellFocusProbeController', () => {
-  it('skips all focus probe work while disabled', () => {
+  it('skips interactive probe hooks while disabled but initializes an explicit clear decision once', () => {
     const {
       controller,
       flushPendingMobileProjectGateCheck,
@@ -57,33 +57,32 @@ describe('WorkspaceShellFocusProbeController', () => {
     setEnabled(false);
 
     controller.sync();
+    controller.sync();
 
     expect(flushWidgetWorkspaceGateRecheck).not.toHaveBeenCalled();
     expect(warmMobileProjectGateSnapshot).not.toHaveBeenCalled();
     expect(flushPendingMobileProjectGateCheck).not.toHaveBeenCalled();
-    expect(initializeFocusStartupProbe).not.toHaveBeenCalled();
+    expect(initializeFocusStartupProbe).toHaveBeenCalledTimes(1);
   });
 
-  it('flushes pending focus entry gates before core data is loaded', () => {
+  it('initializes the local startup probe as soon as a trusted current user is available', () => {
     const {
       controller,
       flushPendingMobileProjectGateCheck,
       flushWidgetWorkspaceGateRecheck,
       initializeFocusStartupProbe,
-      setCoreDataLoaded,
       warmMobileProjectGateSnapshot,
     } = createController();
-    setCoreDataLoaded(false);
 
     controller.sync();
 
-    expect(flushWidgetWorkspaceGateRecheck).toHaveBeenCalledTimes(1);
+    expect(flushWidgetWorkspaceGateRecheck).toHaveBeenCalledTimes(2);
     expect(warmMobileProjectGateSnapshot).toHaveBeenCalledTimes(1);
     expect(flushPendingMobileProjectGateCheck).toHaveBeenCalledTimes(1);
-    expect(initializeFocusStartupProbe).not.toHaveBeenCalled();
+    expect(initializeFocusStartupProbe).toHaveBeenCalledTimes(1);
   });
 
-  it('initializes the focus startup probe once per confirmed user after core data loads', () => {
+  it('initializes the focus startup probe once per confirmed user', () => {
     const { controller, flushWidgetWorkspaceGateRecheck, initializeFocusStartupProbe } = createController();
 
     controller.sync();
@@ -91,6 +90,20 @@ describe('WorkspaceShellFocusProbeController', () => {
 
     expect(initializeFocusStartupProbe).toHaveBeenCalledTimes(1);
     expect(flushWidgetWorkspaceGateRecheck).toHaveBeenCalledTimes(3);
+  });
+
+  it('reruns the local probe when the same owner identity fence is confirmed', () => {
+    const {
+      controller,
+      initializeFocusStartupProbe,
+      setOwnerFence,
+    } = createController();
+
+    controller.sync();
+    setOwnerFence('confirmed');
+    controller.sync();
+
+    expect(initializeFocusStartupProbe).toHaveBeenCalledTimes(2);
   });
 
   it('resets the initialized user when the owner clears', () => {

@@ -15,17 +15,24 @@ export class WorkspaceShellStartupRouteSignalEffectsController {
     private readonly options: WorkspaceShellStartupRouteSignalEffectsControllerOptions,
   ) {}
 
-  setupLaunchAndRoute(): void {
+  setupLaunchSnapshot(): void {
     this.options.effectRegistrar.register('launch-snapshot', () => {
       this.options.launchSnapshotController.sync();
     });
+  }
 
+  setupRouteProjectSelection(): void {
     this.options.effectRegistrar.register('route-project-selection', () => {
       this.options.routeUrl();
       this.options.projects();
       this.options.activeProjectId();
       this.options.syncStateFromRoute();
     });
+  }
+
+  setupLaunchAndRoute(): void {
+    this.setupLaunchSnapshot();
+    this.setupRouteProjectSelection();
   }
 
   setupStartupEntryIntent(): void {
