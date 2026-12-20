@@ -242,18 +242,19 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
   it('refreshes one visible toast action when a different ready hash arrives', () => {
     setDocumentVisibilityState('visible');
     const context = createSwUpdateCheckContext();
-    context.toast = new ToastService() as unknown as SwUpdateLifecyclePrivate['toast'];
+    const toast = new ToastService();
+    context.toast = toast as unknown as SwUpdateLifecyclePrivate['toast'];
     context.initialize();
 
     try {
       emitVersionReady(context, 'a'.repeat(40));
-      const [firstToast] = context.toast.messages();
+      const [firstToast] = toast.messages();
       const firstAction = firstToast?.action?.onClick;
       expect(firstAction).toBeTypeOf('function');
 
       emitVersionReady(context, 'c'.repeat(40));
 
-      const messages = context.toast.messages();
+      const messages = toast.messages();
       expect(messages).toHaveLength(1);
       expect(messages[0]?.id).toBe(firstToast?.id);
       expect(messages[0]?.action?.onClick).toBeTypeOf('function');
