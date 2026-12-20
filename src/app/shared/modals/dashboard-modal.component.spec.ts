@@ -1932,6 +1932,14 @@ describe('DashboardModalComponent conflict resolution', () => {
     );
   });
 
+  it('never echoes an unknown internal conflict reason into the customer badge', async () => {
+    const record = { ...createConflictRecord(true), reason: 'SYNC_UNKNOWN_REASON task:delete 19b40ce8' };
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].reasonLabel).toBe('需要核对');
+    expect(component.conflictItems()[0].reason).toBe(record.reason);
+  });
+
   it('background conflict refresh must not take the user away from the queue tab', async () => {
     conflictStorageMock.getAllConflicts.mockResolvedValue([createConflictRecord(true)]);
     await component.loadConflicts();
@@ -1954,6 +1962,37 @@ describe('DashboardModalComponent conflict resolution', () => {
     component.onTaskSelectionChange('proj-1', new Map([['task-1', 'local'], ['task-2', 'remote']]));
     await component.loadConflicts();
     expect([...component.conflictItems()[0].taskResolutions!]).toEqual([['task-1', 'local']]);
+  });
+
+  it('does not retain a task choice when its delete baseline changes', async () => {
+    const record = createConflictRecord(true);
+    const local = createTask('task-1', '本地', record.conflictedAt);
+    const remote = createTask('task-1', '云端', record.conflictedAt);
+    const first = { ...record,
+      localProject: { ...record.localProject, tasks: [local] },
+      remoteProject: { ...record.remoteProject!, tasks: [remote] },
+    };
+    const second = { ...first, pendingTaskDeleteIds: ['task-1'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-1': record.conflictedAt } };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([first]).mockResolvedValue([second]);
+    await component.loadConflicts();
+    component.onTaskSelectionChange('proj-1', new Map([['task-1', 'local']]));
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].taskResolutions?.size ?? 0).toBe(0);
+  });
+
+  it('does not retain task choices across different conflict owners', async () => {
+    const record = createConflictRecord(true);
+    const first = { ...record,
+      localProject: { ...record.localProject, tasks: [createTask('task-1', '本地', record.conflictedAt)] },
+      remoteProject: { ...record.remoteProject!, tasks: [createTask('task-1', '云端', record.conflictedAt)] },
+    };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([first])
+      .mockResolvedValue([{ ...first, ownerUserId: 'another-owner' }]);
+    await component.loadConflicts();
+    component.onTaskSelectionChange('proj-1', new Map([['task-1', 'local']]));
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].taskResolutions?.size ?? 0).toBe(0);
   });
 
   it('applyAutoResolution 执行前应阻止旧 UI 建议覆盖已更新的冲突证据', async () => {

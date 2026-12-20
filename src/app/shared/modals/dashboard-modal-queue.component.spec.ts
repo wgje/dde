@@ -385,6 +385,27 @@ describe('DashboardModalComponent real queue template', () => {
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
   });
 
+  it('keeps unknown legacy reasons in closed diagnostics, including archived evidence', async () => {
+    const entry = { ...reviewEntry('op-internal', '保留任务'), reason: 'identity-unprovable-on-replay' };
+    reviewEntries = [entry];
+    reviewArchive = [{ archivedAt: entry.quarantinedAt, exportToken: 'token',
+      exportedAt: entry.quarantinedAt, evidenceDigest: entry.evidenceDigest,
+      operationId: entry.item.operationId!, id: entry.item.id, reason: entry.reason,
+      quarantinedAt: entry.quarantinedAt, record: entry }];
+    render();
+    await fixture.whenStable(); fixture.detectChanges();
+    const row = fixture.nativeElement.querySelector('[data-testid="legacy-review-item"]') as HTMLElement;
+    expect(row.querySelector('.conflict-notice-copy')?.textContent).toBe('需要核对写入来源，原操作已保留');
+    const details = row.querySelector('details') as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain(entry.reason);
+    fixture.componentInstance.showLegacyReviewArchive.set(true);
+    fixture.detectChanges();
+    const archive = fixture.nativeElement.querySelector('div[data-testid="legacy-review-archive"]') as HTMLElement;
+    expect(archive.querySelector('details')?.textContent).toContain(entry.reason);
+    expect((archive.querySelector('details') as HTMLDetailsElement).open).toBe(false);
+  });
+
   it('renders legacy review evidence with type, reason and operation id, not only a count', async () => {
     reviewEntries = [reviewEntry('op-1', '保留任务 A'), reviewEntry('op-2', '保留任务 B')];
     retryItems = [retryItem('retry-1')];

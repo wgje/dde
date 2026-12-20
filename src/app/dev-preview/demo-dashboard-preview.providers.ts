@@ -177,7 +177,15 @@ export class DemoDashboardMemoryService {
         actionId: crypto.randomUUID(), operationId: crypto.randomUUID(),
         payloadDigest: 'isolated-preview-original-payload', conflictFingerprint: 'isolated-preview-original-conflict' };
     }
-    const failures = createFailureFixtures(state, this.rejectDismiss);
+    if (state === 'failures-task-write-result') {
+    const retried = createTaskWritePendingDeleteAction();
+    this.pendingActions.set([retried]);
+    this.queueSize.set(1);
+    this.retryItems.set([]);
+    this.notifyPendingWriteStateListeners();
+    this.syncState.update(value => ({ ...value, pendingCount: 1 }));
+  }
+  const failures = createFailureFixtures(state, this.rejectDismiss);
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
     this.conflictCount.set(this.conflict ? 1 : 0);
@@ -655,6 +663,17 @@ function createGenericFailureFixture(): DeadLetterItem {
         order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1', createdDate: new Date().toISOString() },
         projectId }, timestamp: Date.now(), retryCount: 0, syncState: 'dead_letter' },
     failedAt: new Date().toISOString(), reason: '演示保存失败',
+  };
+}
+
+function createTaskWritePendingDeleteAction(): QueuedAction {
+  const failed = createTaskWriteFailureFixture();
+  return {
+    ...failed.action,
+    retryCount: 0,
+    lastError: undefined,
+    errorType: undefined,
+    syncState: 'pending_sync',
   };
 }
 

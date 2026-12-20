@@ -1260,6 +1260,46 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
+  it('opens failures-task-write-result with the pending original task delete and no retry or cloud work', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const retryDeadLetter = vi.spyOn(DemoDashboardMemoryService.prototype, 'retryDeadLetter');
+    const fixture = await render('failures-task-write-result');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      const pending = fixture.componentInstance.memory.pendingActions();
+      expect(dashboard.activeTab()).toBe('queue');
+      expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+      expect(fixture.componentInstance.memory.queueSize()).toBe(1);
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({
+        type: 'delete',
+        entityType: 'task',
+        retryCount: 0,
+        syncState: 'pending_sync',
+      });
+      expect(pending[0].payload).toMatchObject({
+        taskId: pending[0].entityId,
+        projectId: expect.any(String),
+        sourceUserId: expect.any(String),
+      });
+      expect(pending[0].lastError).toBeUndefined();
+      const banner = element.querySelector('[data-testid="manual-sync-result"]');
+      expect(banner?.textContent).toContain('删除操作已重新排队');
+      expect(banner?.textContent).toContain('尚未收到云端成功确认');
+      expect(banner?.textContent).not.toContain('本次已同步');
+      expect(retryDeadLetter).not.toHaveBeenCalled();
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      retryDeadLetter.mockRestore();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
   it.each([
     ['failures-focus', null, 'focus-conflict-recovery'],
     ['failures-focus-dark', 'dark', 'focus-conflict-recovery'],

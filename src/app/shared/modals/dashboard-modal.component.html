@@ -824,10 +824,10 @@
               @for (entry of legacyReviewEntries(); track entry.item.operationId) {
                 <article class="review-row review-item" data-testid="legacy-review-item">
                   <div class="flex items-start justify-between gap-3">
-                    <span class="conflict-project-name">{{ entry.item.type }} · {{ entry.item.operation }}</span>
+                    <span class="conflict-project-name">{{ legacyReviewActionLabel(entry) }}</span>
                     <span class="conflict-time">{{ formatDate(entry.quarantinedAt) }}</span>
                   </div>
-                  <p class="conflict-notice-copy">{{ entry.reason === 'expired-on-load' ? '超过自动重试期限，原操作已保留' : entry.reason === 'max-retries-on-load' ? '已达到自动重试上限，原操作已保留' : entry.reason || '需要核对写入来源' }}</p>
+                  <p class="conflict-notice-copy">{{ entry.reason === 'expired-on-load' ? '超过自动重试期限，原操作已保留' : entry.reason === 'max-retries-on-load' ? '已达到自动重试上限，原操作已保留' : '需要核对写入来源，原操作已保留' }}</p>
                   <details class="review-payload">
                     <summary class="review-payload-summary">原始内容与操作信息</summary>
                     <dl class="review-meta">
@@ -867,9 +867,14 @@
               <div class="review-archive-list" data-testid="legacy-review-archive">
                 @for (record of legacyReviewArchive(); track record.archivedAt + record.record.item.operationId) {
                   <div class="review-row review-archive-row flex flex-wrap gap-x-3 gap-y-1">
-                    <span class="conflict-project-name">{{ record.record.item.type }} · {{ record.record.item.operation }}</span>
+                    <span class="conflict-project-name">{{ legacyReviewActionLabel(record.record) }}</span>
                     <span class="conflict-time">{{ formatDate(record.archivedAt) }}</span>
-                    <span class="conflict-meta-copy">{{ record.record.reason }}</span>
+                    <span class="conflict-meta-copy">原始证据已归档</span>
+                    <details class="review-payload">
+                      <summary class="review-payload-summary">技术详情</summary>
+                      <p class="review-detail-error">{{ record.record.reason }}</p>
+                      <p class="review-detail-id">{{ record.record.item.operationId }}</p>
+                    </details>
                   </div>
                 }
               </div>

@@ -1407,6 +1407,10 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
+  legacyReviewActionLabel(entry: Pick<LegacyRetryReviewEntry, 'item'>): string {
+    return buildRetryQueueUserFeedback(entry.item).label;
+  }
+
   getActionLabel(action: { type: string; entityType: string; entityId: string }): string {
     const typeLabels: Record<string, string> = { create: '创建', update: '更新', delete: '删除' };
     const entityLabels: Record<string, string> = { project: '项目', task: '任务', connection: '连接',
@@ -2147,7 +2151,7 @@ export class DashboardModalComponent implements OnInit {
       version_mismatch: '版本不匹配', concurrent_edit: '并发编辑',
       network_recovery: '网络恢复', status_conflict: '状态冲突', field_conflict: '字段冲突',
     };
-    return labels[reason] || reason;
+    return labels[reason] || '需要核对';
   }
 
   async resolveUseLocal(projectId: string): Promise<void> { await this.resolveConflictWithStrategy(projectId, 'local'); }

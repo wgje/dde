@@ -103,6 +103,12 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     } else {
       this.dashboard.conflictRecoveryMessage.set(null);
     }
+    if (value === 'failures-task-write-result') {
+      this.dashboard.manualSyncResult.set({
+        title: '删除操作已重新排队',
+        message: '原始任务删除仍待同步；尚未收到云端成功确认。',
+      });
+    }
     if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
     if (value === 'queue-completed-result' || value === 'queue-completed-before') {
       this.dashboard.manualSyncResult.set({ title: '本次已同步 1 项',

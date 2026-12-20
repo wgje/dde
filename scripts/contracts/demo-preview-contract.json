@@ -184,7 +184,7 @@
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
       "scenario": {
         "widget": "dashboard",
-        "state": "failures-task-write"
+        "state": "failures-task-write-result"
       }
     },
     "app-flow-batch-delete-dialog": {
