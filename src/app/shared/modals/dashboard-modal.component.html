@@ -124,7 +124,7 @@
             <svg class="w-4 h-4 text-red-500 flex-shrink-0 mt-0.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
             <div>
               <h3 class="text-sm font-semibold text-red-800 dark:text-red-200 mb-0.5">同步错误</h3>
-              <p class="text-sm text-red-700 dark:text-red-300">{{ syncError() }}</p>
+              <p class="text-sm text-red-700 dark:text-red-300">{{ syncErrorUserFeedback() }}</p>
             </div>
           </div>
         }
@@ -210,23 +210,8 @@
                       data-testid="conflict-merge-blocked">
                       <div class="conflict-notice-title">无法安全合并连接</div>
                       <p class="conflict-notice-copy">
-                        两条旧版连接使用相同端点但 ID 不同，无法判断是否为同一关系；冲突与两边原件均已保留。
+                        部分关联无法自动合并，请选择保留本地或云端版本。双方记录已保留。
                       </p>
-                      @for (candidate of getMergeFailureCandidates(conflict.mergeFailure); track candidate.endpoint) {
-                        <div class="conflict-endpoint" data-testid="conflict-merge-blocked-endpoint">
-                          <span class="conflict-endpoint-name">{{ candidate.endpoint }}</span>
-                          <details class="conflict-inline-details" data-testid="conflict-merge-blocked-technical">
-                            <summary>连接 ID 与诊断</summary>
-                            <div class="conflict-technical-body">
-                              @for (id of candidate.ids; track id) {
-                                <code class="conflict-code-line">{{ id }}</code>
-                              }
-                              <div>{{ conflict.mergeFailure.code }} · {{ conflict.mergeFailure.failureKind }}</div>
-                              <div class="conflict-break">{{ conflict.mergeFailure.conflictFullFingerprint }}</div>
-                            </div>
-                          </details>
-                        </div>
-                      }
                       <div class="conflict-action-grid conflict-action-grid--four">
                         <button type="button" (click)="loadConflicts()" [disabled]="conflict.isResolving" data-testid="conflict-merge-blocked-retry"
                           class="conflict-button conflict-button--secondary">
@@ -423,12 +408,7 @@
                 <details data-testid="conflict-processing-basis" class="conflict-utility conflict-audit">
                   <summary class="conflict-utility-summary">查看处理依据</summary>
                   @if (conflict.contentAnalysis && conflict.contentAnalysis.blockingIssues.length > 0) {
-                    <details class="conflict-evidence-group">
-                      <summary class="conflict-evidence-summary">技术详情</summary>
-                      @for (issue of conflict.contentAnalysis.blockingIssues; track issue) {
-                        <p class="conflict-meta-copy">{{ issue }}</p>
-                      }
-                    </details>
+                    <p class="conflict-meta-copy">当前内容无法安全合并，请选择要保留的版本或导出恢复包。</p>
                   }
                   @if (canShowAlignedPendingSyncFooter(conflict)) {
                     @let blockers = alignmentBlockers(conflict);
@@ -489,11 +469,7 @@
                                 </div>
                               }
                             }
-                            <p class="conflict-meta-copy" [title]="summary.conflictedAt">
-                              记录于 {{ formatRelativeTime(summary.conflictedAt) }}
-                              @if (summary.operationId) { <span [title]="summary.operationId"> · 操作 {{ summary.operationId.slice(0, 12) }}</span> }
-                            </p>
-                            <p class="conflict-meta-copy">{{ summary.message }}</p>
+                            <p class="conflict-meta-copy">记录于 {{ formatRelativeTime(summary.conflictedAt) }}</p>
                           </div>
                         }
                       </div>
@@ -511,7 +487,6 @@
                           <div data-testid="conflict-field-evidence-row" class="conflict-field-evidence-row">
                             <div class="conflict-field-head">
                               <span class="conflict-field-label">{{ evidence.entityType }} · {{ evidence.field }}</span>
-                              <span class="conflict-entity-id">{{ evidence.entityId }}</span>
                               @if (evidence.valueTruncated) {
                                 <span class="conflict-tag">已截断</span>
                               }
@@ -609,11 +584,10 @@
             <div class="review-detail-group" data-testid="action-queue-details">
               <h4 class="conflict-project-name m-0 mb-1.5">操作队列（{{ pendingActions().length }}）</h4>
               @for (item of pendingActions(); track item.id) {
+                @let feedback = pendingActionUserFeedback(item);
                 <div class="review-detail-row">
-                  <span class="conflict-project-name">{{ item.entityType }} · {{ item.type }}</span>
-                  <span class="review-detail-id">{{ item.entityId }}</span>
-                  <span class="review-detail-state">{{ item.syncState || '状态未知' }}</span>
-                  <span class="review-detail-error">{{ item.lastError || '无最近错误' }}</span>
+                  <span class="conflict-project-name">{{ feedback.label }}</span>
+                  <span class="review-detail-state">{{ feedback.detail }}</span>
                 </div>
               }
             </div>
@@ -622,11 +596,10 @@
             <div class="review-detail-group" data-testid="retry-queue-details">
               <h4 class="conflict-project-name m-0 mb-1.5">重试队列（{{ retryQueueItems().length }}）</h4>
               @for (item of retryQueueItems(); track item.id) {
+                @let feedback = retryQueueUserFeedback(item);
                 <div class="review-detail-row">
-                  <span class="conflict-project-name">{{ item.type }} · {{ item.operation }}</span>
-                  <span class="review-detail-id">{{ item.projectId || item.id }}</span>
-                  <span class="review-detail-state">重试 {{ item.retryCount }} 次</span>
-                  <span class="review-detail-error">{{ item.lastFailure?.message || '无最近错误' }}</span>
+                  <span class="conflict-project-name">{{ feedback.label }}</span>
+                  <span class="review-detail-state">{{ feedback.detail }}</span>
                 </div>
               }
             </div>
@@ -645,10 +618,6 @@
             </button>
             <button type="button" class="conflict-button conflict-button--secondary" (click)="exportQueueEvidence()"
               title="导出待同步操作、失败原件及冲突归档；不等于完整恢复包">导出队列证据</button>
-            <details class="review-detail-group">
-              <summary class="conflict-meta-copy">诊断详情</summary>
-              <p class="review-detail-error">{{ queueFreezeReason() || '原因未知' }}</p>
-            </details>
           </section>
         }
         @if (localStorageCheckMessage(); as storageMessage) {
@@ -773,12 +742,6 @@
                       </button>
                     </div>
                   }
-                  <details class="review-detail-group" data-testid="dead-letter-diagnostics">
-                    <summary class="conflict-meta-copy">技术详情</summary>
-                    <p class="review-detail-error">{{ item.reason }}</p>
-                    <p class="review-detail-error">{{ item.action.lastError }}</p>
-                    <p class="review-detail-id">{{ item.action.operationId }}</p>
-                  </details>
                 </article>
               }
             </div>
@@ -828,17 +791,7 @@
                     <span class="conflict-time">{{ formatDate(entry.quarantinedAt) }}</span>
                   </div>
                   <p class="conflict-notice-copy">{{ entry.reason === 'expired-on-load' ? '超过自动重试期限，原操作已保留' : entry.reason === 'max-retries-on-load' ? '已达到自动重试上限，原操作已保留' : '需要核对写入来源，原操作已保留' }}</p>
-                  <details class="review-payload">
-                    <summary class="review-payload-summary">原始内容与操作信息</summary>
-                    <dl class="review-meta">
-                      <div><dt>原因</dt><dd>{{ entry.reason || '未记录' }}</dd></div>
-                      <div><dt>项目</dt><dd>{{ entry.item.projectId || '未关联项目' }}</dd></div>
-                      <div><dt>操作</dt><dd>{{ entry.item.operationId }}</dd></div>
-                      <div><dt>指纹</dt><dd>{{ shortDigest(entry.evidenceDigest) }}</dd></div>
-                      <div><dt>保留</dt><dd>{{ 1 + (entry.retainedVersions?.length ?? 0) }} 个版本</dd></div>
-                    </dl>
-                    <pre class="review-payload-body">{{ describeLegacyPayload(entry) }}</pre>
-                  </details>
+                  <p class="conflict-meta-copy">原操作和失败记录已保留，可导出恢复包后继续处理。</p>
                   <div class="review-actions">
                     @if (isRecoverableLegacyTaskUpsert(entry)) {
                       <button type="button" class="conflict-button conflict-button--secondary" data-testid="legacy-review-recover"
@@ -870,11 +823,6 @@
                     <span class="conflict-project-name">{{ legacyReviewActionLabel(record.record) }}</span>
                     <span class="conflict-time">{{ formatDate(record.archivedAt) }}</span>
                     <span class="conflict-meta-copy">原始证据已归档</span>
-                    <details class="review-payload">
-                      <summary class="review-payload-summary">技术详情</summary>
-                      <p class="review-detail-error">{{ record.record.reason }}</p>
-                      <p class="review-detail-id">{{ record.record.item.operationId }}</p>
-                    </details>
                   </div>
                 }
               </div>

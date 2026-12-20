@@ -220,11 +220,26 @@ describe('DashboardModalComponent real queue template', () => {
     }).compileComponents();
   });
 
-  it('renders actual failedAt and reason from DeadLetterItem, not nonexistent legacy fields', () => {
+  it('renders actual failedAt with customer-safe failure copy', () => {
     render();
-    expect(fixture.nativeElement.textContent).toContain('失败原因可见');
+    expect(fixture.nativeElement.textContent).not.toContain('失败原因可见');
     expect(fixture.nativeElement.textContent).toContain('2 分钟前');
     expect(fixture.nativeElement.textContent).not.toContain('NaN');
+  });
+
+  it('does not render raw sync errors or recovery implementation terminology', () => {
+    render();
+    const component = fixture.componentInstance;
+    const state = TestBed.inject(SyncStateService).syncState as unknown as { update(updater: (value: object) => object): void };
+    state.update((value: object) => ({ ...value, syncError: 'SYNC_TASK_WRITE_FAILED task:delete operation-secret' }));
+    component.activeTab.set('status');
+    fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).not.toMatch(/SYNC_TASK_WRITE_FAILED|operation-secret|task:delete/);
+    const recovery = component as unknown as { describeConflictRecoveryFailure(status: string): string };
+    for (const status of ['supersession-unsupported', 'retry-queue-unavailable', 'replacement-missing', 'unknown']) {
+      expect(recovery.describeConflictRecoveryFailure(status)).not.toMatch(/operationId|RetryQueue|payload|operation|技术详情|诊断详情/);
+    }
+    expect(deadLetters()[0].reason).toBe('失败原因可见');
   });
 
   it('normal retry and ignore pass action.id, preserving existing actions', () => {
@@ -258,9 +273,8 @@ describe('DashboardModalComponent real queue template', () => {
     deadLetters.set([failedItem('focus-1', true)]); render();
     expect(fixture.nativeElement.textContent).toContain('更新 专注会话');
     expect(fixture.nativeElement.textContent).toContain('云端已有更新，请选择保留版本。');
-    const details = fixture.nativeElement.querySelector('[data-testid="dead-letter-diagnostics"]') as HTMLDetailsElement;
-    expect(details.open).toBe(false);
-    expect(details.textContent).toContain(retainedMessage);
+    expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-diagnostics"]')).toBeNull();
+    expect(fixture.nativeElement.textContent).not.toContain(retainedMessage);
     expect(fixture.nativeElement.querySelector('[data-testid="focus-keep-remote"]')).toBeTruthy();
     expect(fixture.nativeElement.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-retry"]')).toBeNull();
@@ -277,7 +291,7 @@ describe('DashboardModalComponent real queue template', () => {
     deadLetters.set([{ ...item, reason: 'operation_id_payload_mismatch',
       action: { ...item.action, lastError: 'operation_id_payload_mismatch' } }]);
     render();
-    expect(fixture.nativeElement.textContent).toContain('先前操作与当前载荷不同');
+    expect(fixture.nativeElement.textContent).toContain('先前操作与当前内容不同');
     expect(fixture.nativeElement.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-dismiss"]')).toBeNull();
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-section"] h3')?.textContent).toContain('冲突待核对 (1)');
@@ -385,7 +399,7 @@ describe('DashboardModalComponent real queue template', () => {
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
   });
 
-  it('keeps unknown legacy reasons in closed diagnostics, including archived evidence', async () => {
+  it('keeps unknown legacy reasons out of customer UI, including archived evidence', async () => {
     const entry = { ...reviewEntry('op-internal', '保留任务'), reason: 'identity-unprovable-on-replay' };
     reviewEntries = [entry];
     reviewArchive = [{ archivedAt: entry.quarantinedAt, exportToken: 'token',
@@ -396,26 +410,25 @@ describe('DashboardModalComponent real queue template', () => {
     await fixture.whenStable(); fixture.detectChanges();
     const row = fixture.nativeElement.querySelector('[data-testid="legacy-review-item"]') as HTMLElement;
     expect(row.querySelector('.conflict-notice-copy')?.textContent).toBe('需要核对写入来源，原操作已保留');
-    const details = row.querySelector('details') as HTMLDetailsElement;
-    expect(details.open).toBe(false);
-    expect(details.textContent).toContain(entry.reason);
+    expect(row.querySelector('details')).toBeNull();
+    expect(row.textContent).not.toContain(entry.reason);
     fixture.componentInstance.showLegacyReviewArchive.set(true);
     fixture.detectChanges();
     const archive = fixture.nativeElement.querySelector('div[data-testid="legacy-review-archive"]') as HTMLElement;
-    expect(archive.querySelector('details')?.textContent).toContain(entry.reason);
-    expect((archive.querySelector('details') as HTMLDetailsElement).open).toBe(false);
+    expect(archive.querySelector('details')).toBeNull();
+    expect(archive.textContent).not.toContain(entry.reason);
   });
 
-  it('renders legacy review evidence with type, reason and operation id, not only a count', async () => {
+  it('renders legacy review evidence with safe action labels, not raw diagnostics', async () => {
     reviewEntries = [reviewEntry('op-1', '保留任务 A'), reviewEntry('op-2', '保留任务 B')];
     retryItems = [retryItem('retry-1')];
     render();
     await fixture.whenStable(); fixture.detectChanges();
     const text = fixture.nativeElement.textContent;
     expect(text).toContain('待核对证据');
-    expect(text).toContain('task · upsert');
-    expect(text).toContain('旧版队列项缺少写入意图');
-    expect(text).toContain('op-1');
+    expect(text).toContain('任务 · 更新');
+    expect(text).not.toContain('旧版队列项缺少写入意图');
+    expect(text).not.toContain('op-1');
     expect(text).toContain('操作队列');
     expect(text).toContain('重试队列');
     expect(fixture.nativeElement.querySelector('[data-testid=legacy-review-count]')?.textContent).toContain('2');
