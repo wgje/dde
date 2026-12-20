@@ -5,7 +5,7 @@ vi.mock('../utils/sw-installed-version', () => ({ hasDifferentInstalledShell: vi
 import { APP_LIFECYCLE_CONFIG } from '../config/app-lifecycle.config';
 import type { AppLifecycleReloadCoordinator } from './app-lifecycle-reload.coordinator';
 import { SwUpdateLifecycleService, type SwUpdateCheckReason } from './sw-update-lifecycle.service';
-import type { ToastAction } from './toast.service';
+import { ToastService, type ToastAction } from './toast.service';
 
 type SwUpdateLifecyclePrivate = {
   initialize: () => void;
@@ -18,6 +18,7 @@ type SwUpdateLifecyclePrivate = {
   swUpdateCheckInFlight: boolean;
   swUpdateCheckGeneration: number;
   versionReloadState: 'idle' | 'prompted' | 'in-flight' | 'retry-pending' | 'completed';
+  lastReadyVersionHash: string | null;
   lastSwUpdateCheckAt: number;
   versionUpdatesSubscribed: boolean;
   stopped: boolean;
@@ -50,6 +51,7 @@ function createSwUpdateCheckContext(checkForUpdate = vi.fn().mockResolvedValue(f
   context.swUpdateCheckInFlight = false;
   context.swUpdateCheckGeneration = 0;
   context.versionReloadState = 'idle';
+  context.lastReadyVersionHash = null;
   context.lastSwUpdateCheckAt = 0;
   context.versionUpdatesSubscribed = false;
   context.stopped = false;
@@ -75,8 +77,17 @@ function createSwUpdateCheckContext(checkForUpdate = vi.fn().mockResolvedValue(f
   return context;
 }
 
-function emitVersionReady(context: SwUpdateLifecyclePrivate): void {
-  context.swUpdate.versionUpdates.next({ type: 'VERSION_READY' });
+const DEFAULT_READY_HASH = 'a'.repeat(40);
+
+function emitVersionReady(
+  context: SwUpdateLifecyclePrivate,
+  latestHash = DEFAULT_READY_HASH,
+): void {
+  context.swUpdate.versionUpdates.next({
+    type: 'VERSION_READY',
+    currentVersion: { hash: 'b'.repeat(40) },
+    latestVersion: { hash: latestHash },
+  });
 }
 function latestReloadAction(context: SwUpdateLifecyclePrivate): ToastAction {
   const options = context.toast.info.mock.calls.at(-1)?.[2] as { action?: ToastAction } | undefined;
@@ -105,6 +116,12 @@ function restoreDocumentVisibilityState(): void {
 }
 
 describe('SwUpdateLifecycleService 版本更新检查', () => {
+  it('checks a foreground tab within 30 seconds and coalesces resume bursts for at most 5 seconds', () => {
+    expect(APP_LIFECYCLE_CONFIG.SW_UPDATE_VISIBLE_POLL_INTERVAL_MS).toBeLessThanOrEqual(30_000);
+    expect(APP_LIFECYCLE_CONFIG.SW_UPDATE_INITIAL_CHECK_DELAY_MS).toBeLessThanOrEqual(1_000);
+    expect(APP_LIFECYCLE_CONFIG.SW_UPDATE_RESUME_CHECK_COOLDOWN_MS).toBeLessThanOrEqual(5_000);
+  });
+
   beforeAll(() => {
     originalVisibilityStateDescriptor = Object.getOwnPropertyDescriptor(document, 'visibilityState');
     originalOnlineDescriptor = Object.getOwnPropertyDescriptor(navigator, 'onLine');
@@ -129,9 +146,20 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
     setDocumentVisibilityState('visible');
     const context = createSwUpdateCheckContext(vi.fn().mockResolvedValue(true));
     await context.checkForSwUpdate('focus', true);
-    expect(context.appLifecycle.markVersionReady).toHaveBeenCalledOnce();
+    expect(context.appLifecycle.markVersionReady).toHaveBeenCalledWith({ promptHandled: true });
     expect(context.toast.info).toHaveBeenCalledOnce();
     expect(latestReloadAction(context).label).toBe('立即刷新');
+    context.teardown();
+  });
+
+  it('still shows the first detected update from a periodic check', async () => {
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext(vi.fn().mockResolvedValue(true));
+
+    await context.checkForSwUpdate('periodic');
+
+    expect(context.toast.info).toHaveBeenCalledOnce();
+    expect(context.versionReloadState).toBe('prompted');
     context.teardown();
   });
 
@@ -167,6 +195,105 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
     } finally { context.teardown(); }
   });
 
+  it('deduplicates the same ready hash across periodic checks but reoffers on visibility', async () => {
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext();
+    context.initialize();
+
+    try {
+      emitVersionReady(context);
+      expect(context.appLifecycle.markVersionReady).toHaveBeenCalledWith({ promptHandled: true });
+      context.toast.messages.mockReturnValue([]);
+      context.swUpdate.checkForUpdate.mockImplementationOnce(async () => {
+        emitVersionReady(context);
+        return true;
+      });
+
+      await context.checkForSwUpdate('periodic', true);
+      expect(context.toast.info).toHaveBeenCalledOnce();
+      expect(context.versionReloadState).toBe('prompted');
+
+      await context.checkForSwUpdate('visibility', true);
+      expect(context.toast.info).toHaveBeenCalledTimes(2);
+      expect(context.versionReloadState).toBe('prompted');
+    } finally { context.teardown(); }
+  });
+
+  it('shows a different ready hash from a periodic check after the old prompt was dismissed', async () => {
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext();
+    context.initialize();
+
+    try {
+      emitVersionReady(context, 'a'.repeat(40));
+      context.toast.messages.mockReturnValue([]);
+      context.swUpdate.checkForUpdate.mockImplementationOnce(async () => {
+        emitVersionReady(context, 'c'.repeat(40));
+        return true;
+      });
+
+      await context.checkForSwUpdate('periodic', true);
+
+      expect(context.toast.info).toHaveBeenCalledTimes(2);
+      expect(context.versionReloadState).toBe('prompted');
+    } finally { context.teardown(); }
+  });
+
+  it('refreshes one visible toast action when a different ready hash arrives', () => {
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext();
+    context.toast = new ToastService() as unknown as SwUpdateLifecyclePrivate['toast'];
+    context.initialize();
+
+    try {
+      emitVersionReady(context, 'a'.repeat(40));
+      const [firstToast] = context.toast.messages();
+      const firstAction = firstToast?.action?.onClick;
+      expect(firstAction).toBeTypeOf('function');
+
+      emitVersionReady(context, 'c'.repeat(40));
+
+      const messages = context.toast.messages();
+      expect(messages).toHaveLength(1);
+      expect(messages[0]?.id).toBe(firstToast?.id);
+      expect(messages[0]?.action?.onClick).toBeTypeOf('function');
+      expect(messages[0]?.action?.onClick).not.toBe(firstAction);
+    } finally { context.teardown(); }
+  });
+
+  it('records a different ready hash without replacing an in-flight reload and retries on focus', async () => {
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext(vi.fn().mockResolvedValue(true));
+    let requestReset!: () => void;
+    let finishReload!: () => void;
+    context.reloadCoordinator = {
+      triggerVersionReload: vi.fn((_breadcrumb, reset) => new Promise<void>(resolve => {
+        requestReset = reset;
+        finishReload = resolve;
+      })),
+    };
+    context.initialize();
+
+    try {
+      emitVersionReady(context, 'a'.repeat(40));
+      const reload = latestReloadAction(context).onClick();
+      expect(context.versionReloadState).toBe('in-flight');
+
+      emitVersionReady(context, 'c'.repeat(40));
+      expect(context.versionReloadState).toBe('in-flight');
+      expect(context.toast.info).toHaveBeenCalledOnce();
+
+      requestReset();
+      finishReload();
+      await reload;
+      expect(context.versionReloadState).toBe('retry-pending');
+
+      await context.checkForSwUpdate('focus', true);
+      expect(context.toast.info).toHaveBeenCalledTimes(2);
+      expect(context.versionReloadState).toBe('prompted');
+    } finally { context.teardown(); }
+  });
+
   it('recovers a ready event missed before lazy subscription when the installed shell differs', async () => {
     const context = createSwUpdateCheckContext();
     context.initialize();
@@ -175,7 +302,7 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
       context.swUpdate.versionUpdates.next({ type: 'NO_NEW_VERSION_DETECTED', version: { hash: 'a'.repeat(40) } });
       await Promise.resolve(); await Promise.resolve(); await Promise.resolve();
       expect(context.toast.info).toHaveBeenCalledOnce();
-      expect(context.appLifecycle.markVersionReady).toHaveBeenCalledOnce();
+      expect(context.appLifecycle.markVersionReady).toHaveBeenCalledWith({ promptHandled: true });
     } finally { context.teardown(); }
   });
 
@@ -488,24 +615,102 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
     context.teardown();
   });
 
-  it('安全验证暂缓后，只在下一次成功版本检查时允许再次尝试', async () => {
+  it('重新提供暂缓后的重试入口，即使 focus 检查报告没有新版本', async () => {
+    setDocumentVisibilityState('visible');
+    const checkForUpdate = vi.fn().mockResolvedValue(false);
+    const context = createSwUpdateCheckContext(checkForUpdate);
+    context.reloadCoordinator = { triggerVersionReload: vi.fn(async (_breadcrumb, reset) => reset()) };
+    context.initialize();
+
+    try {
+      emitVersionReady(context);
+
+      await latestReloadAction(context).onClick();
+      expect(context.toast.info).toHaveBeenCalledTimes(1);
+      expect(context.versionReloadState).toBe('retry-pending');
+
+      await context.checkForSwUpdate('focus', true);
+
+      expect(checkForUpdate).toHaveBeenCalledOnce();
+      expect(context.toast.info).toHaveBeenCalledTimes(2);
+      expect(context.versionReloadState).toBe('prompted');
+    } finally { context.teardown(); }
+  });
+
+  it('periodic checks do not reoffer a dismissed prompt, while visibility can retry', async () => {
     vi.useFakeTimers();
     setDocumentVisibilityState('visible');
     const context = createSwUpdateCheckContext(vi.fn().mockResolvedValue(true));
-    context.reloadCoordinator = { triggerVersionReload: vi.fn(async (_breadcrumb, reset) => reset()) };
+    let displayedAction: ToastAction | undefined;
+    context.toast.info.mockImplementation((
+      _title: string,
+      _message: string,
+      options?: { action?: ToastAction },
+    ) => {
+      displayedAction = options?.action;
+    });
+    context.toast.messages.mockImplementation(() => (
+      displayedAction ? [{ action: displayedAction }] : []
+    ));
     context.initialize();
-    emitVersionReady(context);
 
-    await latestReloadAction(context).onClick();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(context.toast.info).toHaveBeenCalledTimes(1);
-    expect(context.versionReloadState).toBe('retry-pending');
+    try {
+      await vi.advanceTimersByTimeAsync(APP_LIFECYCLE_CONFIG.SW_UPDATE_INITIAL_CHECK_DELAY_MS);
+      expect(context.toast.info).toHaveBeenCalledOnce();
 
-    await context.checkForSwUpdate('focus', true);
+      displayedAction = undefined;
+      await vi.advanceTimersByTimeAsync(
+        APP_LIFECYCLE_CONFIG.SW_UPDATE_VISIBLE_POLL_INTERVAL_MS
+          - APP_LIFECYCLE_CONFIG.SW_UPDATE_INITIAL_CHECK_DELAY_MS,
+      );
+      expect(context.toast.info).toHaveBeenCalledOnce();
 
-    expect(context.toast.info).toHaveBeenCalledTimes(2);
-    expect(context.versionReloadState).toBe('prompted');
-    context.teardown();
+      displayedAction = undefined;
+      await vi.advanceTimersByTimeAsync(APP_LIFECYCLE_CONFIG.SW_UPDATE_VISIBLE_POLL_INTERVAL_MS);
+      expect(context.toast.info).toHaveBeenCalledOnce();
+
+      await context.checkForSwUpdate('visibility', true);
+      expect(context.toast.info).toHaveBeenCalledTimes(2);
+      expect(context.versionReloadState).toBe('prompted');
+    } finally {
+      context.teardown();
+    }
+  });
+
+  it('periodic checks do not restore retry-pending prompts through success or VERSION_READY', async () => {
+    vi.useFakeTimers();
+    setDocumentVisibilityState('visible');
+    const checkForUpdate = vi.fn().mockResolvedValue(true);
+    const context = createSwUpdateCheckContext(checkForUpdate);
+    context.reloadCoordinator = {
+      triggerVersionReload: vi.fn(async (_breadcrumb, reset) => reset()),
+    };
+    context.initialize();
+
+    try {
+      await vi.advanceTimersByTimeAsync(APP_LIFECYCLE_CONFIG.SW_UPDATE_INITIAL_CHECK_DELAY_MS);
+      expect(context.toast.info).toHaveBeenCalledOnce();
+
+      await latestReloadAction(context).onClick();
+      expect(context.versionReloadState).toBe('retry-pending');
+
+      checkForUpdate.mockImplementationOnce(async () => {
+        emitVersionReady(context);
+        return true;
+      });
+      await vi.advanceTimersByTimeAsync(
+        APP_LIFECYCLE_CONFIG.SW_UPDATE_VISIBLE_POLL_INTERVAL_MS
+          - APP_LIFECYCLE_CONFIG.SW_UPDATE_INITIAL_CHECK_DELAY_MS,
+      );
+      expect(context.versionReloadState).toBe('retry-pending');
+      expect(context.toast.info).toHaveBeenCalledOnce();
+
+      await context.checkForSwUpdate('focus', true);
+      expect(context.toast.info).toHaveBeenCalledTimes(2);
+      expect(context.versionReloadState).toBe('prompted');
+    } finally {
+      context.teardown();
+    }
   });
 
   it('刷新在途转离线时不应 force-clear，也不调用 service worker activation', async () => {

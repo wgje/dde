@@ -118,9 +118,9 @@ export class AppLifecycleOrchestratorService {
     });
   }
 
-  markVersionReady(): void {
+  markVersionReady(options?: { promptHandled?: boolean }): void {
     this.hasPendingVersion = true;
-    this.hasShownResumeVersionPrompt = false;
+    this.hasShownResumeVersionPrompt = options?.promptHandled ?? false;
   }
 
   isResuming(): boolean {

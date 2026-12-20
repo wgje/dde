@@ -24,9 +24,11 @@ import { SyncStateService } from '../app/core/services/sync/sync-state.service';
 import { TabSyncService } from './tab-sync.service';
 import { ToastService } from './toast.service';
 import {
+  getLocalBackupUiRestoreQuiescenceSentinelStorageKey,
   localBackupUiRestoreWriterQuiescence,
   LocalBackupUiRestoreWriterPausedError,
 } from './local-backup-ui-restore-writer-quiescence.service';
+import { readActiveLocalBackupUiRestoreWriters } from './local-backup-ui-restore-writer-quiescence-tracker';
 import { markLocalEditorInputAttempt, resetLocalEditorInputEpochForTests } from './local-editor-input-epoch';
 import type { QueueBackupLocalMutationIntentInput } from './queue-backup-local-mutation-journal';
 import type { Project } from '../models';
@@ -52,7 +54,11 @@ afterEach(() => {
   resetLocalEditorInputEpochForTests();
 });
 
-function fixture() {
+type ReloadCheckpointFixtureOptions = {
+  retryQueuePersistResult?: boolean;
+};
+
+function fixture(options: ReloadCheckpointFixtureOptions = {}) {
   const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const project: Project = {
     id: crypto.randomUUID(),
@@ -65,6 +71,11 @@ function fixture() {
   const projects: Project[] = [project];
   let snapshot!: ProjectOfflineSnapshotService;
   const syncState = { isOnline: true };
+  const retryQueuePersistNow = vi.fn(() => (
+    localBackupUiRestoreWriterQuiescence.runAsync(owner, 'retry-queue', async () => (
+      options.retryQueuePersistResult ?? true
+    ))
+  ));
   const injector = Injector.create({
     providers: [
       SyncCoordinatorPersistService,
@@ -115,7 +126,7 @@ function fixture() {
         provide: RetryQueueService,
         useValue: {
           getOwnerItemsSnapshot: () => ({ status: 'ready', items: [] }),
-          persistNow: vi.fn(async () => true),
+          persistNow: retryQueuePersistNow,
         },
       },
       { provide: SyncStateService, useValue: { syncState: () => syncState } },
@@ -171,6 +182,7 @@ function fixture() {
   const capturedIncarnation = incarnation;
   return {
     persist,
+    retryQueuePersistNow,
     queue,
     snapshot,
     projects,
@@ -254,6 +266,61 @@ describe('reload checkpoint local-mutation coupling', () => {
     } finally {
       await barrier.release();
     }
+  });
+
+  it('authorizes retry-queue persistence without leaving a sentinel or active writer', async () => {
+    const f = fixture();
+    const barrier = await f.persist.beginReloadCheckpointBarrier();
+    try {
+      const ordinaryWriter = vi.fn(async () => 'ordinary');
+      await expect(localBackupUiRestoreWriterQuiescence.runAsync(
+        owner,
+        'retry-queue',
+        ordinaryWriter,
+      )).rejects.toBeInstanceOf(LocalBackupUiRestoreWriterPausedError);
+      expect(ordinaryWriter).not.toHaveBeenCalled();
+
+      await expect(f.persist.persistRetryQueueForReload()).resolves.toBeUndefined();
+      expect(f.retryQueuePersistNow).toHaveBeenCalledOnce();
+    } finally {
+      await barrier.release();
+    }
+
+    expect(readActiveLocalBackupUiRestoreWriters(owner)).toEqual([]);
+    expect(localStorage.getItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(owner))).toBeNull();
+  });
+
+  it('rejects a false retry-queue durability result through the active barrier', async () => {
+    const f = fixture({ retryQueuePersistResult: false });
+    const barrier = await f.persist.beginReloadCheckpointBarrier();
+    try {
+      await expect(f.persist.persistRetryQueueForReload())
+        .rejects.toThrow('retry queue durability not confirmed');
+      expect(f.retryQueuePersistNow).toHaveBeenCalledOnce();
+    } finally {
+      await barrier.release();
+    }
+
+    expect(readActiveLocalBackupUiRestoreWriters(owner)).toEqual([]);
+    expect(localStorage.getItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(owner))).toBeNull();
+  });
+
+  it('rejects retry-queue persistence after the owner changes during the barrier', async () => {
+    const f = fixture();
+    const barrier = await f.persist.beginReloadCheckpointBarrier();
+    const originalOwner = owner;
+    owner = crypto.randomUUID();
+    try {
+      await expect(f.persist.persistRetryQueueForReload())
+        .rejects.toThrow('reload checkpoint barrier is required');
+      expect(f.retryQueuePersistNow).not.toHaveBeenCalled();
+    } finally {
+      owner = originalOwner;
+      await barrier.release();
+    }
+
+    expect(readActiveLocalBackupUiRestoreWriters(owner)).toEqual([]);
+    expect(localStorage.getItem(getLocalBackupUiRestoreQuiescenceSentinelStorageKey(owner))).toBeNull();
   });
 
   it.each(['owner', 'incarnation'] as const)(

@@ -47,6 +47,7 @@ export class SwUpdateLifecycleService {
   private swUpdateCheckGeneration = 0;
   private versionReloadState: VersionReloadState = 'idle';
   private versionReloadAction: (() => Promise<void>) | null = null;
+  private lastReadyVersionHash: string | null = null;
   private lastSwUpdateCheckAt = 0;
   private initialized = false;
   private versionUpdatesSubscribed = false;
@@ -92,9 +93,8 @@ export class SwUpdateLifecycleService {
             void this.recoverInstalledShellPrompt(evt.version.hash);
             return;
           }
-          this.appLifecycle.markVersionReady();
-          const expectedState = this.versionReloadState === 'retry-pending' ? 'retry-pending' : 'idle';
-          this.showVersionReloadPrompt(this.swUpdateCheckGeneration, expectedState);
+          this.appLifecycle.markVersionReady({ promptHandled: true });
+          this.handleReadyVersion(evt.latestVersion.hash);
         });
       this.versionUpdatesSubscribed = true;
     }
@@ -119,6 +119,7 @@ export class SwUpdateLifecycleService {
     this.installedShellCheckInFlight = false;
     this.versionReloadState = 'idle';
     this.versionReloadAction = null;
+    this.lastReadyVersionHash = null;
     this.initialized = false;
     this.unsubscribeVersionUpdates();
     this.teardownSwUpdateChecks();
@@ -166,11 +167,11 @@ export class SwUpdateLifecycleService {
   }
 
   private async checkForSwUpdate(reason: SwUpdateCheckReason, force = false): Promise<void> {
-    if (!this.swUpdate.isEnabled || this.stopped || this.swUpdateCheckInFlight) {
-      return;
-    }
-
-    if (typeof document === 'undefined' || document.visibilityState === 'hidden') {
+    if (!this.swUpdate.isEnabled
+      || this.stopped
+      || this.swUpdateCheckInFlight
+      || typeof document === 'undefined'
+      || document.visibilityState === 'hidden') {
       return;
     }
 
@@ -179,13 +180,7 @@ export class SwUpdateLifecycleService {
       return;
     }
 
-    // Toasts can be dismissed or evicted by other feedback. Keep a downloaded
-    // update reachable on the next eligible resume/check, without stacking prompts.
-    if (this.versionReloadState === 'prompted' && this.versionReloadAction
-      && !this.toast.messages().some(message => message.action?.onClick === this.versionReloadAction)) {
-      this.versionReloadState = 'idle';
-      this.showVersionReloadPrompt(this.swUpdateCheckGeneration, 'idle');
-    }
+    this.reofferKnownReadyPrompt(reason);
 
     const checkGeneration = this.swUpdateCheckGeneration;
     this.swUpdateCheckInFlight = true;
@@ -199,8 +194,10 @@ export class SwUpdateLifecycleService {
       if (updateFound) {
         // Do not rely on broadcast delivery alone. A successful check is also
         // authoritative; the state gate deduplicates event and acknowledgement.
-        this.appLifecycle.markVersionReady();
-        const expectedState = this.versionReloadState === 'retry-pending' ? 'retry-pending' : 'idle';
+        this.appLifecycle.markVersionReady({ promptHandled: true });
+        const expectedState = reason !== 'periodic' && this.versionReloadState === 'retry-pending'
+          ? 'retry-pending'
+          : 'idle';
         this.showVersionReloadPrompt(checkGeneration, expectedState);
         this.logger.info('SwUpdate checkForUpdate detected a deploy version', { reason });
       } else {
@@ -228,7 +225,7 @@ export class SwUpdateLifecycleService {
     try {
       const differs = await withLifecycleTimeout(hasDifferentInstalledShell(installedHash), 5000);
       if (!differs || !this.isCurrentLifecycleGeneration(generation)) return;
-      this.appLifecycle.markVersionReady();
+      this.appLifecycle.markVersionReady({ promptHandled: true });
       this.showVersionReloadPrompt(generation, 'idle');
     } catch { /* Evidence unavailable: keep editing, retry on a later check. */ }
     finally {
@@ -238,6 +235,38 @@ export class SwUpdateLifecycleService {
 
   private isCurrentLifecycleGeneration(checkGeneration: number): boolean {
     return !this.stopped && this.swUpdateCheckGeneration === checkGeneration;
+  }
+
+  private reofferKnownReadyPrompt(reason: SwUpdateCheckReason): void {
+    if (reason === 'periodic') return;
+    if (this.versionReloadState === 'retry-pending') {
+      this.showVersionReloadPrompt(this.swUpdateCheckGeneration, 'retry-pending');
+      return;
+    }
+    if (this.versionReloadState !== 'prompted') return;
+
+    const versionPromptVisible = this.toast.messages()
+      .some(message => message.action?.onClick === this.versionReloadAction);
+    if (!versionPromptVisible) {
+      this.versionReloadState = 'idle';
+      this.showVersionReloadPrompt(this.swUpdateCheckGeneration, 'idle');
+    }
+  }
+
+  private handleReadyVersion(latestHash: string): void {
+    const generation = this.swUpdateCheckGeneration;
+    const isDifferentReadyVersion = this.lastReadyVersionHash !== null
+      && this.lastReadyVersionHash !== latestHash;
+    this.lastReadyVersionHash = latestHash;
+
+    if (this.versionReloadState === 'in-flight') return;
+    if (isDifferentReadyVersion) {
+      this.versionReloadState = 'idle';
+      this.versionReloadAction = null;
+    }
+    if (isDifferentReadyVersion || this.versionReloadState === 'idle') {
+      this.showVersionReloadPrompt(generation, 'idle');
+    }
   }
 
   private showVersionReloadPrompt(generation: number, expectedState: 'idle' | 'retry-pending'): void {
