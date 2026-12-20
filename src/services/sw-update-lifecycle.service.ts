@@ -47,7 +47,6 @@ export class SwUpdateLifecycleService {
   private swUpdateCheckGeneration = 0;
   private versionReloadState: VersionReloadState = 'idle';
   private versionReloadAction: (() => Promise<void>) | null = null;
-  private versionReloadRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private lastSwUpdateCheckAt = 0;
   private initialized = false;
   private versionUpdatesSubscribed = false;
@@ -94,7 +93,8 @@ export class SwUpdateLifecycleService {
             return;
           }
           this.appLifecycle.markVersionReady();
-          this.showVersionReloadPrompt(this.swUpdateCheckGeneration, 'idle');
+          const expectedState = this.versionReloadState === 'retry-pending' ? 'retry-pending' : 'idle';
+          this.showVersionReloadPrompt(this.swUpdateCheckGeneration, expectedState);
         });
       this.versionUpdatesSubscribed = true;
     }
@@ -119,8 +119,6 @@ export class SwUpdateLifecycleService {
     this.installedShellCheckInFlight = false;
     this.versionReloadState = 'idle';
     this.versionReloadAction = null;
-    if (this.versionReloadRetryTimer !== null) clearTimeout(this.versionReloadRetryTimer);
-    this.versionReloadRetryTimer = null;
     this.initialized = false;
     this.unsubscribeVersionUpdates();
     this.teardownSwUpdateChecks();
@@ -202,7 +200,8 @@ export class SwUpdateLifecycleService {
         // Do not rely on broadcast delivery alone. A successful check is also
         // authoritative; the state gate deduplicates event and acknowledgement.
         this.appLifecycle.markVersionReady();
-        this.showVersionReloadPrompt(checkGeneration, 'idle');
+        const expectedState = this.versionReloadState === 'retry-pending' ? 'retry-pending' : 'idle';
+        this.showVersionReloadPrompt(checkGeneration, expectedState);
         this.logger.info('SwUpdate checkForUpdate detected a deploy version', { reason });
       } else {
         this.logger.debug('SwUpdate checkForUpdate completed without new version', { reason });
@@ -273,12 +272,9 @@ export class SwUpdateLifecycleService {
       return;
     }
     this.versionReloadState = 'retry-pending';
-    if (typeof navigator === 'undefined' || navigator.onLine !== false) {
-      this.versionReloadRetryTimer = setTimeout(() => {
-        this.versionReloadRetryTimer = null;
-        this.showVersionReloadPrompt(generation, 'retry-pending');
-      }, 0);
-    }
+    // The toast container dismisses an action toast after its promise settles.
+    // Keep the retry pending until an explicit online/check event instead of
+    // immediately recreating the same prompt after every blocked click.
   }
 
   private teardownSwUpdateChecks(): void {

@@ -18,7 +18,6 @@ type SwUpdateLifecyclePrivate = {
   swUpdateCheckInFlight: boolean;
   swUpdateCheckGeneration: number;
   versionReloadState: 'idle' | 'prompted' | 'in-flight' | 'retry-pending' | 'completed';
-  versionReloadRetryTimer: ReturnType<typeof setTimeout> | null;
   lastSwUpdateCheckAt: number;
   versionUpdatesSubscribed: boolean;
   stopped: boolean;
@@ -51,7 +50,6 @@ function createSwUpdateCheckContext(checkForUpdate = vi.fn().mockResolvedValue(f
   context.swUpdateCheckInFlight = false;
   context.swUpdateCheckGeneration = 0;
   context.versionReloadState = 'idle';
-  context.versionReloadRetryTimer = null;
   context.lastSwUpdateCheckAt = 0;
   context.versionUpdatesSubscribed = false;
   context.stopped = false;
@@ -463,7 +461,7 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
     }
   });
 
-  it('离线点击应仅重置意图，重连与重复版本事件不重复 prompt', async () => {
+  it('离线点击不会立即重弹，重连与重复版本事件只恢复一个 prompt', async () => {
     vi.useFakeTimers();
     Object.defineProperty(navigator, 'onLine', { configurable: true, value: false });
     const activateUpdate = vi.fn().mockResolvedValue(true);
@@ -483,9 +481,30 @@ describe('SwUpdateLifecycleService 版本更新检查', () => {
     expect(forceClear).not.toHaveBeenCalled();
     expect(context.toast.info).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(0);
+    expect(context.toast.info).toHaveBeenCalledTimes(1);
     context.onSwUpdateOnline();
     emitVersionReady(context);
     expect(context.toast.info).toHaveBeenCalledTimes(2);
+    context.teardown();
+  });
+
+  it('安全验证暂缓后，只在下一次成功版本检查时允许再次尝试', async () => {
+    vi.useFakeTimers();
+    setDocumentVisibilityState('visible');
+    const context = createSwUpdateCheckContext(vi.fn().mockResolvedValue(true));
+    context.reloadCoordinator = { triggerVersionReload: vi.fn(async (_breadcrumb, reset) => reset()) };
+    context.initialize();
+    emitVersionReady(context);
+
+    await latestReloadAction(context).onClick();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(context.toast.info).toHaveBeenCalledTimes(1);
+    expect(context.versionReloadState).toBe('retry-pending');
+
+    await context.checkForSwUpdate('focus', true);
+
+    expect(context.toast.info).toHaveBeenCalledTimes(2);
+    expect(context.versionReloadState).toBe('prompted');
     context.teardown();
   });
 
