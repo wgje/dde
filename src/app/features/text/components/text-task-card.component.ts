@@ -200,6 +200,12 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
       contain: layout paint;
     }
 
+    .text-task-card.text-task-card--writing {
+      border-color: transparent;
+      background: transparent;
+      box-shadow: none;
+    }
+
     .text-task-drag-handle { touch-action: none; }
     [data-testid="task-title-label"] { overflow-wrap: anywhere; }
     .text-task-created-date { color: var(--theme-text, #57534e); }
@@ -297,16 +303,12 @@ export class TextTaskCardComponent implements OnDestroy, OnInit {
 
   get cardClasses() {
     const selected = this.isSelected();
-    const preview = this.editorPreview();
     return {
       'virtual-list-item': !selected,
       'p-3': !this.isMobile(),
       'p-2': this.isMobile(),
       'shadow-sm border-retro-muted/20': !selected && !this.isDragging(),
-      // 预览态：去掉可见边框和金色ring，保持阴影区分层级
-      'border-transparent shadow-sm': selected && preview,
-      // 编辑态：保留金色ring和边框，作为编辑状态的视觉提示
-      'ring-1 ring-retro-gold shadow-md': selected && !preview,
+      'text-task-card--writing': selected && !this.isDockFocused(),
       'ring-2 ring-indigo-400/70 shadow-[0_0_0_1px_rgba(99,102,241,0.18),0_0_20px_rgba(99,102,241,0.16)]': this.isDockFocused(),
       'opacity-40 scale-98 border-2 border-retro-teal border-dashed bg-retro-teal/5': this.isDragging(),
     };

@@ -52,8 +52,12 @@ describe('desktop Dock real component memory preview',()=>{
     const view=await render();try{
       const radar=view.debugElement.query(By.directive(DockRadarZoneComponent)).componentInstance as DockRadarZoneComponent;
       const memory=view.componentInstance.memory;const id=memory.backupEntries()[0].taskId;
-      radar.openTaskPreview(id);radar.togglePreviewLoad();
+      radar.openTaskPreview(id);view.detectChanges();radar.togglePreviewLoad();
       expect(memory.entries().find(entry=>entry.taskId===id)?.load).toBe('high');
+      const minutes = Array.from(view.nativeElement.querySelectorAll('.radar-preview-edit input')) as HTMLInputElement[];
+      expect(minutes).toHaveLength(2);
+      expect(minutes.every(input => input.classList.contains('nf-outlined-field-control'))).toBe(true);
+      expect(minutes.map(input => input.closest('label')?.querySelector('.radar-number-unit')?.textContent?.trim())).toEqual(['分钟', '分钟']);
       const input=document.createElement('input');input.value='42';
       const event=new Event('change');Object.defineProperty(event,'target',{value:input});
       radar.commitPreviewMinutes('expected',event);await view.whenStable();

@@ -173,8 +173,30 @@
         @if (canMutate) {
           <div class="radar-preview-actions"><button type="button" [disabled]="promotionLockTaskId() !== null" (click)="togglePreviewLoad()">调整为{{ entry.load === 'low' ? '高' : '低' }}负荷</button><button type="button" class="radar-promote-button" [disabled]="promotionLockTaskId() !== null" (click)="confirmPreviewPromotion()" data-testid="dock-v3-preview-promote">{{ promotionLockTaskId() === entry.taskId ? '正在移入…' : '移入前台' }}</button></div>
           <div class="radar-preview-edit">
-            <label>预计分钟<input type="number" min="1" [value]="entry.expectedMinutes ?? ''" (change)="commitPreviewMinutes('expected', $event)" /></label>
-            <label>等待分钟<input type="number" min="0" [value]="entry.waitMinutes ?? ''" (change)="commitPreviewMinutes('wait', $event)" /></label>
+            <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+              <span class="nf-outlined-field-label">预计</span>
+              <input
+                class="nf-outlined-field-control radar-number-input"
+                data-testid="dock-v3-preview-expected-input"
+                type="number"
+                min="1"
+                [value]="entry.expectedMinutes ?? ''"
+                (change)="commitPreviewMinutes('expected', $event)"
+                aria-label="预计分钟" />
+              <span class="radar-number-unit" aria-hidden="true">分钟</span>
+            </label>
+            <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+              <span class="nf-outlined-field-label">等待</span>
+              <input
+                class="nf-outlined-field-control radar-number-input"
+                data-testid="dock-v3-preview-wait-input"
+                type="number"
+                min="0"
+                [value]="entry.waitMinutes ?? ''"
+                (change)="commitPreviewMinutes('wait', $event)"
+                aria-label="等待分钟" />
+              <span class="radar-number-unit" aria-hidden="true">分钟</span>
+            </label>
           </div>
         } @else { <p class="radar-readonly-note">只读跟随中，任务操作由主控端执行。</p> }
       </section>
@@ -189,7 +211,7 @@
       @if (previewEntry(); as entry) {
         <section class="radar-drawer-preview" id="dock-radar-task-preview" aria-label="任务预览" data-testid="dock-v3-task-preview">
           <span>任务预览 · {{ resolveStatusLabel(entry.status) }}</span><h3>{{ entry.title }}</h3><p>{{ resolvePreviewReason(entry) }}</p>
-          @if (canMutate) { <div class="radar-preview-actions"><button type="button" [disabled]="promotionLockTaskId() !== null" (click)="togglePreviewLoad()">调整为{{ entry.load === 'low' ? '高' : '低' }}负荷</button><button type="button" class="radar-promote-button" [disabled]="promotionLockTaskId() !== null" (click)="confirmPreviewPromotion()" data-testid="dock-v3-preview-promote">{{ promotionLockTaskId() === entry.taskId ? '正在移入…' : '移入前台' }}</button><button type="button" (click)="closeTaskPreview(false)">返回任务列表</button></div><div class="radar-preview-edit"><label>预计分钟<input type="number" min="1" [value]="entry.expectedMinutes ?? ''" (change)="commitPreviewMinutes('expected', $event)" /></label><label>等待分钟<input type="number" min="0" [value]="entry.waitMinutes ?? ''" (change)="commitPreviewMinutes('wait', $event)" /></label></div> } @else { <p class="radar-readonly-note">只读跟随中，任务操作由主控端执行。</p> }
+          @if (canMutate) { <div class="radar-preview-actions"><button type="button" [disabled]="promotionLockTaskId() !== null" (click)="togglePreviewLoad()">调整为{{ entry.load === 'low' ? '高' : '低' }}负荷</button><button type="button" class="radar-promote-button" [disabled]="promotionLockTaskId() !== null" (click)="confirmPreviewPromotion()" data-testid="dock-v3-preview-promote">{{ promotionLockTaskId() === entry.taskId ? '正在移入…' : '移入前台' }}</button><button type="button" (click)="closeTaskPreview(false)">返回任务列表</button></div><div class="radar-preview-edit"><label class="nf-outlined-field nf-outlined-field--compact radar-number-field"><span class="nf-outlined-field-label">预计</span><input class="nf-outlined-field-control radar-number-input" data-testid="dock-v3-preview-expected-input" type="number" min="1" [value]="entry.expectedMinutes ?? ''" (change)="commitPreviewMinutes('expected', $event)" aria-label="预计分钟" /><span class="radar-number-unit" aria-hidden="true">分钟</span></label><label class="nf-outlined-field nf-outlined-field--compact radar-number-field"><span class="nf-outlined-field-label">等待</span><input class="nf-outlined-field-control radar-number-input" data-testid="dock-v3-preview-wait-input" type="number" min="0" [value]="entry.waitMinutes ?? ''" (change)="commitPreviewMinutes('wait', $event)" aria-label="等待分钟" /><span class="radar-number-unit" aria-hidden="true">分钟</span></label></div> } @else { <p class="radar-readonly-note">只读跟随中，任务操作由主控端执行。</p> }
         </section>
       }
       <div class="radar-drawer-list">

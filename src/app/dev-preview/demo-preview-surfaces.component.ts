@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, effect, inject, Input, signal, untracked } from '@angular/core';
+import { ChangeDetectionStrategy, Component, effect, inject, Input, signal, untracked, ViewChild } from '@angular/core';
 import type { ColorMode, ThemeType } from '../../models';
 import { DockEngineService } from '../../services/dock-engine.service';
 import { FocusDockLeaderService } from '../../services/focus-dock-leader.service';
@@ -111,7 +111,7 @@ import { DemoPreviewMemoryService } from './demo-preview-memory.service';
           }
           </div>
         } @case ('focus') {
-          @if (state() === 'daily' || state() === 'daily-completed' || state() === 'fragment') {
+          @if (state() === 'daily' || state() === 'daily-add' || state() === 'daily-completed' || state() === 'fragment') {
             <app-dock-daily-slot />
           } @else {
             <app-dock-status-machine [forcedMode]="state() === 'minimal' ? 'minimal' : 'full'" />
@@ -232,8 +232,21 @@ export class DemoPreviewSurfacesComponent {
   private readonly persistentReady = signal(false);
   @Input({ alias: 'widget' }) set widgetInput(value: string) { this.widget.set(value); }
   @Input({ alias: 'state' }) set stateInput(value: string) { this.state.set(value); }
+  private dailySlotComponent: DockDailySlotComponent | undefined;
+  private previousPreviewState: string | null = null;
+  @ViewChild(DockDailySlotComponent)
+  private set dailySlot(component: DockDailySlotComponent | undefined) {
+    this.dailySlotComponent = component;
+    this.syncDailyAddState(this.state(), true);
+  }
   private recoveryRelease: (() => void) | null = null;
   releaseRecovery(): void { this.memory.setRecoveryPendingWait(null); this.recoveryRelease?.(); this.recoveryRelease = null; this.memory.releaseRecovery(); }
+  private syncDailyAddState(state = this.state(), force = false): void {
+    const daily = this.dailySlotComponent;
+    if (!daily || (!force && this.previousPreviewState === state)) return;
+    this.previousPreviewState = state;
+    daily.showAddForm.set(state === 'daily-add');
+  }
   readonly memory = inject(DemoPreviewMemoryService);
   readonly theme = signal<ThemeType>('default');
   readonly colorMode = signal<ColorMode>('light');
@@ -322,7 +335,10 @@ export class DemoPreviewSurfacesComponent {
         }
         if (widget === 'recovery') { this.memory.resetRecoveryState(state); if (state === 'pending') this.memory.setRecoveryPendingWait(new Promise(resolve => queueMicrotask(() => this.recoveryRelease = resolve))); }
         if (widget === 'black-box') this.memory.resetBlackBoxState(state);
-        if (widget === 'focus' || widget === 'daily') this.memory.resetDailyState(state);
+        if (widget === 'focus' || widget === 'daily') {
+          this.memory.resetDailyState(state);
+          this.syncDailyAddState(state);
+        }
         if (widget === 'focus' || widget === 'status') this.memory.resetStatusState(state);
         this.restorePersistent(key);
         this.persistentReady.set(true);

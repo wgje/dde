@@ -21,6 +21,20 @@ async function render(state: string) {
 afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
 
 describe('real sidebar preview', () => {
+  it.each(['rename', 'rename-mobile', 'description-edit', 'description-edit-mobile'])('shows the actual outlined editor immediately for %s', async state => {
+    const view = await render(state);
+    try {
+      const selector = state.startsWith('rename') ? '[data-testid="project-rename-input"]' : '[data-testid="project-description-input"]';
+      const input = view.nativeElement.querySelector(selector) as HTMLInputElement | HTMLTextAreaElement;
+      expect(input).not.toBeNull();
+      expect(input.className).toContain('nf-outlined-');
+      expect(view.componentInstance.memory.isMobile()).toBe(state.endsWith('-mobile'));
+      input.value = '本页虚拟编辑';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      view.detectChanges();
+      expect(view.componentInstance.memory.projects()[0].name).toBe('Alpha Protocol');
+    } finally { view.destroy(); }
+  });
   it.each(['default', 'tablet', 'mobile', 'expired', 'mobile-exception-stack', 'long-name'])('mounts the actual ready sidebar for %s', async state => {
     const view = await render(state);
     try {

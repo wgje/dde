@@ -1,0 +1,57 @@
+// @vitest-environment node
+import { readFileSync, readdirSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+const appRoot = resolve(process.cwd(), 'src/app');
+const sharedFieldHosts = new Set([
+  'shared/modals/new-project-modal.component.ts',
+  'shared/modals/login-modal.component.ts',
+  'shared/components/reset-password.component.ts',
+  'shared/modals/settings-modal-routines.component.html',
+  'shared/modals/settings-modal-siyuan.component.html',
+  'shared/modals/settings-modal-focus.component.html',
+]);
+
+describe('outlined editing coverage', () => {
+  it('accounts for every production native text, number and select editor', () => {
+    const missing: string[] = [];
+    let editorCount = 0;
+    const files = readdirSync(appRoot, { recursive: true }) as string[];
+    for (const name of files) {
+      const path = name.replaceAll(String.fromCharCode(92), '/');
+      if (path.startsWith('dev-preview/')) continue;
+      if (!path.endsWith('.component.ts') && !path.endsWith('.component.html')) continue;
+      // This emergency export surface displays read-only recovery data.
+      if (path === 'shared/modals/storage-escape-modal.component.ts') continue;
+      const source = readFileSync(resolve(appRoot, name), 'utf8').replace(/<!--[^]*?-->/g, '');
+      for (const match of source.matchAll(/<(input|textarea|select)[^>]*>/g)) {
+        const tag = match[0];
+        const type = tag.match(/type=["']([^"']+)["']/)?.[1] ?? 'text';
+        if (['checkbox', 'radio', 'range', 'file', 'hidden', 'search', 'button', 'submit'].includes(type)) continue;
+        if (tag.includes(' readonly')) continue;
+        editorCount += 1;
+        if (tag.includes('nf-outlined-') || sharedFieldHosts.has(path)) continue;
+        const line = source.slice(0, match.index).split(String.fromCharCode(10)).length;
+        missing.push(path + ':' + line);
+      }
+    }
+    expect(editorCount).toBeGreaterThan(30);
+    expect(missing, 'Editable fields missing contextual outlined styling').toEqual([]);
+  });
+
+  it('keeps the shared focus, invalid, disabled and mobile states available', () => {
+    const css = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8');
+    expect(css).toContain('.nf-outlined-field:focus-within');
+    expect(css).toContain('--nf-field-focus: #5265d9');
+    expect(css).toContain('--nf-field-focus: #8190ff');
+    expect(css).toContain('.nf-outlined-field--compact');
+    expect(css).toContain('[aria-invalid="true"]');
+    expect(css).toContain('.nf-outlined-field:has(:disabled)');
+    expect(css).toContain('@media (pointer: coarse)');
+    expect(css).toContain('font-size: max(1rem, var(--nf-field-font-size, 1rem))');
+    expect(css).not.toContain('resize: vertical');
+    expect(css).toContain('height: var(--nf-field-control-height, var(--nf-field-min-height, 2.625rem))');
+    expect(css).toContain('--nf-field-min-height: 2.125rem');
+  });
+});

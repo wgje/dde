@@ -1,0 +1,81 @@
+:host {
+  --nf-field-surface: #fbfcfe;
+  --nf-field-text: #283849;
+  --nf-field-muted: #66788a;
+  --nf-field-border: #9aabba;
+  --nf-field-hover: #70869a;
+  --nf-field-focus: #3977ad;
+  --nf-field-error: #b3261e;
+  --nf-field-disabled: #f0f3f7;
+}
+
+:host-context([data-color-mode="dark"]) {
+  --nf-field-surface: #1c232b;
+  --nf-field-text: #dfe7ee;
+  --nf-field-muted: #a7b5c2;
+  --nf-field-border: #627586;
+  --nf-field-hover: #8fa3b4;
+  --nf-field-focus: #8fb8d8;
+  --nf-field-error: #f2b8b5;
+  --nf-field-disabled: #242d36;
+}
+
+.flow-connection-card {
+  border-color: color-mix(in srgb, var(--nf-field-border) 68%, transparent);
+  border-radius: 0.75rem;
+  background: var(--nf-field-surface);
+}
+
+.flow-connection-header {
+  border-bottom-color: color-mix(in srgb, var(--nf-field-border) 42%, transparent);
+  background: linear-gradient(
+    90deg,
+    color-mix(in srgb, var(--nf-field-focus) 10%, var(--nf-field-surface)),
+    color-mix(in srgb, var(--nf-field-focus) 5%, var(--nf-field-surface))
+  );
+}
+
+.flow-connection-kicker {
+  color: color-mix(in srgb, var(--nf-field-focus) 70%, var(--nf-field-text));
+}
+
+.flow-connection-meta {
+  border-bottom-color: color-mix(in srgb, var(--nf-field-border) 38%, transparent);
+  background: color-mix(in srgb, var(--nf-field-text) 3%, var(--nf-field-surface));
+}
+
+.flow-connection-content--editing {
+  padding-top: 1rem;
+  padding-bottom: 0.75rem;
+}
+
+.flow-connection-fields {
+  display: grid;
+  gap: 0.75rem;
+  min-width: 0;
+}
+
+.flow-connection-title-field {
+  --nf-field-radius: 8px;
+  --nf-field-control-height: 2.125rem;
+  --nf-field-min-height: 2.125rem;
+  --nf-field-padding: 0.375rem 0.75rem;
+  --nf-field-font-size: 0.8125rem;
+  --nf-field-line-height: 1.4;
+}
+
+.flow-connection-description-field {
+  --nf-field-radius: 8px;
+  --nf-field-control-height: 3rem;
+  --nf-field-min-height: 3rem;
+  --nf-field-padding: 0.5rem 0.75rem;
+  --nf-field-font-size: 0.75rem;
+  --nf-field-line-height: 1.55;
+}
+
+@media (pointer: coarse) {
+  .flow-connection-title-field {
+    --nf-field-control-height: 2.625rem;
+    --nf-field-min-height: 2.625rem;
+  }
+}

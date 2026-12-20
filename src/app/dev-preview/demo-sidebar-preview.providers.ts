@@ -135,7 +135,7 @@ export class DemoSidebarPreviewMemory {
     this.sharedFocusPhase.set(state === 'follower-recovery' ? 'focused' : 'idle');
     const isExceptionStack = state === 'mobile-exception-stack';
     const isExpired = state === 'expired' || isExceptionStack;
-    this.isMobile.set(state === 'mobile' || isExceptionStack);
+    this.isMobile.set(state === 'mobile' || state.endsWith('-mobile') || isExceptionStack);
     this.sidebarWidth.set(this.isMobile() ? 240 : 280);
     this.isSidebarOpen.set(true);
     this.result.set('');
@@ -152,6 +152,15 @@ export class DemoSidebarPreviewMemory {
       : ['Alpha Protocol', '日常安排', '资料整理'];
     this.projects.set(names.map(name => this.createProject(name)));
     this.activeProjectId.set(this.projects()[0].id);
+    this.draftDescription = this.projects()[0].description;
+    if (state === 'rename' || state === 'rename-mobile') {
+      this.renamingProjectId.set(this.projects()[0].id);
+      this.renameProjectName.set(this.projects()[0].name);
+    }
+    if (state === 'description-edit' || state === 'description-edit-mobile') {
+      this.expandedProjectId.set(this.projects()[0].id);
+      this.isEditingDescription.set(true);
+    }
   }
 
   private createProject(name: string): SidebarPreviewProject {

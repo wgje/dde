@@ -8,7 +8,7 @@ import { DemoSidebarPreviewMemory } from './demo-sidebar-preview.providers';
   imports: [WorkspaceSidebarPanelComponent], providers: [DemoSidebarPreviewMemory],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
-    <section class="sidebar-preview" [class.mobile-preview]="state === 'mobile' || state === 'mobile-exception-stack'"
+    <section class="sidebar-preview" [class.mobile-preview]="memory.isMobile()"
       [class.tablet-preview]="state === 'tablet'" data-testid="demo-sidebar-preview" aria-label="项目导航预览">
       <app-workspace-sidebar-panel [template]="memory.surface" />
       <div class="preview-content">

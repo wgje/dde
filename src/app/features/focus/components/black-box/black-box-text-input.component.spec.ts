@@ -21,6 +21,17 @@ describe('BlackBoxTextInputComponent', () => {
     return { component, fixture, submitted };
   }
 
+  it('uses the shared outlined multiline field and keeps submit outside the editor', async () => {
+    const { fixture } = await render();
+    const input = fixture.nativeElement.querySelector('[data-testid="black-box-text-input"]') as HTMLTextAreaElement;
+    const submit = fixture.nativeElement.querySelector('[data-testid="black-box-submit"]') as HTMLButtonElement;
+
+    expect(input.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(input.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('想法');
+    expect(fixture.nativeElement.querySelector('.nf-outlined-warm')).not.toBeNull();
+    expect(input.parentElement?.contains(submit)).toBe(false);
+  });
+
   it('does not submit while IME composition is active on Enter', async () => {
     const { component, submitted } = await render();
     component.inputText = '正在输入';

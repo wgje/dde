@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, Injectable, computed, effect, inject, input, signal, viewChild } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Injectable, ViewChild, computed, effect, inject, input, signal, untracked } from '@angular/core';
 import type { BlackBoxEntry, StrataLayer } from '../../models/focus';
 import { BlackBoxService } from '../../services/black-box.service';
 import { SpeechToTextService } from '../../services/speech-to-text.service';
@@ -77,6 +77,8 @@ export class DemoInboxMemory {
   restore(id: string): void { this.layers.update(layers => layers.map(layer => ({...layer, items:layer.items.filter(item => item.id !== id)})));this.message.set('虚拟历史条目已恢复'); }
 }
 
+const DEMO_TRANSCRIPTION = '这是待保存的虚拟录音文字。';
+
 @Component({selector:'app-demo-black-box-preview',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
   imports:[MobileBlackBoxDrawerComponent,BlackBoxPanelComponent,BlackBoxRecorderComponent,StrataViewComponent],
   providers:[DemoInboxMemory, ...[BlackBoxService,SpeechToTextService,FocusPreferenceService,StrataService,ProjectStateService,LoggerService,ToastService,TaskOperationAdapterService].map(provide=>({provide,useExisting:DemoInboxMemory}))],
@@ -89,7 +91,39 @@ export class DemoInboxMemory {
     <p role="status">{{ memory.message() }}</p>
   </section>`, styles:[`:host{display:block}.inbox-preview{padding:24px;background:#171923;color:#e7e5e4;border-radius:12px;min-height:300px}`]})
 export class DemoBlackBoxPreviewComponent {
-  readonly state=input('panel'); readonly memory=inject(DemoInboxMemory);
-  private readonly recorder=viewChild(BlackBoxRecorderComponent);
-  constructor(){effect(()=>this.memory.reset(this.state()));effect(()=>{const recorder=this.recorder();if(recorder && this.state()==='transcription'){recorder.transcription.set('这是待保存的虚拟录音文字。');recorder.editableText='这是待保存的虚拟录音文字。';}});}
+  readonly state = input('panel');
+  readonly memory = inject(DemoInboxMemory);
+  private recorderComponent: BlackBoxRecorderComponent | undefined;
+
+  @ViewChild(BlackBoxRecorderComponent)
+  private set recorder(component: BlackBoxRecorderComponent | undefined) {
+    this.recorderComponent = component;
+    this.syncTranscription();
+  }
+
+  constructor() {
+    effect(() => {
+      this.memory.reset(this.state());
+    });
+    effect(() => {
+      const state = this.state();
+      untracked(() => this.syncTranscription(state));
+    });
+  }
+
+  private syncTranscription(state = this.state()): void {
+    const recorder = this.recorderComponent;
+    if (!recorder) return;
+    if (state === 'transcription') {
+      if (recorder.transcription() !== DEMO_TRANSCRIPTION) {
+        recorder.transcription.set(DEMO_TRANSCRIPTION);
+      }
+      recorder.editableText = DEMO_TRANSCRIPTION;
+      return;
+    }
+    if (recorder.transcription()) {
+      recorder.transcription.set('');
+      recorder.editableText = '';
+    }
+  }
 }

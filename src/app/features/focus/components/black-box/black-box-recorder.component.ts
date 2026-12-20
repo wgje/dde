@@ -33,26 +33,27 @@ import { LoggerService } from '../../../../../services/logger.service';
     <div class="black-box-recorder">
       <!-- 转写结果编辑区 -->
       @if (transcription()) {
-        <div class="mb-2 rounded-lg animate-fade-in" [class]="transcriptionPreviewClass()">
-          <textarea
-            class="w-full bg-transparent border-0 text-xs leading-relaxed resize-none
-                   focus:ring-0 focus:outline-none p-2"
-            [class]="transcriptionTextClass()"
-            rows="3"
-            [(ngModel)]="editableText"
-            placeholder="编辑转录内容..."
-            data-testid="transcription-editor">
-          </textarea>
-          <div class="flex items-center justify-end gap-2 px-2 pb-2">
+        <div class="mb-2 animate-fade-in" [class.nf-outlined-dark]="appearance() === 'obsidian'" [class.nf-outlined-warm]="appearance() === 'default'">
+          <label class="nf-outlined-field nf-outlined-field--compact nf-outlined-field--multiline" style="--nf-field-textarea-height: 5rem">
+            <span class="nf-outlined-field-label">转写内容</span>
+            <textarea
+              class="nf-outlined-field-control w-full resize-none leading-relaxed"
+              rows="3"
+              [(ngModel)]="editableText"
+              aria-label="转写内容"
+              data-testid="transcription-editor">
+            </textarea>
+          </label>
+          <div class="mt-2 flex items-center justify-end gap-2">
             <button
-              class="px-3 py-1 rounded text-[10px] transition-colors"
+              class="px-3 py-1 rounded-md text-[10px] transition-colors"
               [class]="cancelBtnClass()"
               (click)="cancelTranscription()"
               data-testid="transcription-cancel">
               取消
             </button>
             <button
-              class="px-3 py-1 rounded text-[10px] transition-colors"
+              class="px-3 py-1 rounded-md text-[10px] transition-colors"
               [class]="confirmBtnClass()"
               (click)="confirmTranscription()"
               data-testid="transcription-confirm">
@@ -118,6 +119,28 @@ import { LoggerService } from '../../../../../services/logger.service';
       user-select: none;
       -webkit-user-select: none;
       -webkit-touch-callout: none;
+    }
+
+    .nf-outlined-dark {
+      --nf-field-surface: #211e19;
+      --nf-field-text: #f2eadf;
+      --nf-field-muted: #bcad96;
+      --nf-field-border: #786a53;
+      --nf-field-hover: #a7977e;
+      --nf-field-focus: #e1b568;
+      --nf-field-error: #f2b8b5;
+      --nf-field-disabled: #2b2721;
+    }
+
+    .nf-outlined-warm {
+      --nf-field-surface: #fff8e8;
+      --nf-field-text: #3e3527;
+      --nf-field-muted: #84735a;
+      --nf-field-border: #c2a06b;
+      --nf-field-hover: #a78147;
+      --nf-field-focus: #b86b16;
+      --nf-field-error: #b3261e;
+      --nf-field-disabled: #f1e5cd;
     }
     
     .record-zone.recording {
@@ -367,20 +390,6 @@ export class BlackBoxRecorderComponent implements OnDestroy {
             text-amber-700 dark:text-amber-300 
             hover:bg-amber-200 dark:hover:bg-stone-600 
             active:scale-[0.98]`;
-  }
-
-  transcriptionPreviewClass(): string {
-    if (this.appearance() === 'obsidian') {
-      return 'bg-stone-800 border border-stone-700 text-stone-200';
-    }
-    return 'bg-amber-100/80 dark:bg-stone-700 text-stone-700 dark:text-stone-200';
-  }
-
-  transcriptionTextClass(): string {
-    if (this.appearance() === 'obsidian') {
-      return 'text-stone-200 placeholder-stone-500';
-    }
-    return 'text-stone-700 dark:text-stone-200 placeholder-stone-400';
   }
 
   cancelBtnClass(): string {

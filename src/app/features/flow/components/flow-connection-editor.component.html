@@ -5,15 +5,15 @@
     [style.left.px]="clampedPosition().x"
     [style.top.px]="clampedPosition().y">
     <div
-      class="bg-white dark:bg-stone-900 rounded-lg shadow-xl border border-violet-200 dark:border-violet-800 overflow-hidden w-52 max-w-[calc(100vw-1.5rem)]"
+      class="flow-connection-card shadow-xl border overflow-hidden w-52 max-w-[calc(100vw-1.5rem)]"
       (click)="$event.stopPropagation()">
       <!-- 可拖动标题栏 - 整个标题栏都可拖动 -->
       <div
-        class="px-2 py-1.5 bg-gradient-to-r from-violet-50 to-indigo-50 dark:from-violet-900/30 dark:to-indigo-900/30 border-b border-violet-100 dark:border-violet-800 flex items-center gap-1.5 cursor-move select-none"
+        class="flow-connection-header px-2 py-1.5 border-b flex items-center gap-1.5 cursor-move select-none"
         (mousedown)="onDragStart($event)"
         (touchstart)="onDragStart($event)">
         <span class="text-[10px]">{{ isParentChildLink() ? '🔀' : '🔗' }}</span>
-        <span class="text-[10px] font-medium text-violet-700 dark:text-violet-300 flex-1">
+        <span class="flow-connection-kicker text-[10px] font-medium flex-1">
           {{ isParentChildLink() ? '父子关系' : '跨树连接' }}
         </span>
         @if (!readOnly()) {
@@ -32,7 +32,7 @@
       </div>
 
       <!-- 连接的两个任务 + 模式切换 - 超紧凑显示 -->
-      <div class="px-2 py-1 bg-stone-50/50 dark:bg-stone-800/50 border-b border-stone-100 dark:border-stone-700">
+      <div class="flow-connection-meta px-2 py-1 border-b">
         <div class="flex items-center gap-1 text-[9px]">
           @if (connectionTasks().source; as source) {
             <span class="font-bold text-violet-500 truncate max-w-[55px]">{{ compressDisplayId(source.displayId) }}</span>
@@ -59,7 +59,7 @@
       </div>
 
       <!-- 标题和描述区域 -->
-      <div class="px-2 py-1.5 space-y-2">
+      <div class="flow-connection-content px-2 py-1.5" [class.flow-connection-content--editing]="isEditMode()">
         @if (isParentChildLink()) {
           <!-- 父子连接：只读模式，显示说明 -->
           <div class="text-[10px] text-stone-600 dark:text-stone-300 px-1.5 py-2 rounded bg-stone-50 dark:bg-stone-800/50 border border-stone-200 dark:border-stone-700">
@@ -81,41 +81,43 @@
           <!-- 跨树连接：支持编辑标题和描述 -->
           @if (isEditMode()) {
             <!-- 编辑模式 -->
-            <!-- 标题输入 -->
-            <div>
-              <label class="text-[9px] text-stone-400 dark:text-stone-500 font-medium block mb-0.5">标题（外显）</label>
-              <input
-                #titleInput
-                type="text"
-                [(ngModel)]="editingTitle"
-                (ngModelChange)="onTitleChange($event)"
-                (compositionstart)="onCompositionStart('title')"
-                (compositionend)="onCompositionEnd('title', $any($event.target).value)"
-                (keydown.escape)="exitEditMode()"
-                (blur)="onInputBlur($event)"
-                spellcheck="false"
-                class="w-full text-[11px] text-stone-700 dark:text-stone-200 border border-violet-300 dark:border-violet-600 rounded px-1.5 py-1 focus:outline-none focus:ring-1 focus:ring-violet-400 dark:focus:ring-violet-500 bg-white dark:bg-stone-800"
-                placeholder="输入关联标题..."
-                maxlength="20">
-            </div>
-            <!-- 描述输入 -->
-            <div>
-              <label class="text-[9px] text-stone-400 dark:text-stone-500 font-medium block mb-0.5">描述（悬停显示）</label>
-              <textarea
-                #descInput
-                [(ngModel)]="editingDescription"
-                (ngModelChange)="onDescriptionChange($event)"
-                (compositionstart)="onCompositionStart('description')"
-                (compositionend)="onCompositionEnd('description', $any($event.target).value)"
-                (keydown.escape)="exitEditMode()"
-                (blur)="onInputBlur($event)"
-                (mousedown)="isSelecting = true"
-                (mouseup)="isSelecting = false"
-                spellcheck="false"
-                class="w-full text-[11px] text-stone-700 dark:text-stone-200 border border-violet-300 dark:border-violet-600 rounded px-1.5 py-1 focus:outline-none focus:ring-1 focus:ring-violet-400 dark:focus:ring-violet-500 bg-white dark:bg-stone-800 resize-none font-mono"
-                placeholder="输入详细描述（支持 Markdown）..."
-                [style.min-height.px]="48"
-                [style.max-height.px]="100"></textarea>
+            <div class="flow-connection-fields">
+              <!-- 标题输入 -->
+              <label class="flow-connection-title-field nf-outlined-field nf-outlined-field--compact">
+                <span class="nf-outlined-field-label">标题（外显）</span>
+                <input
+                  #titleInput
+                  type="text"
+                  [(ngModel)]="editingTitle"
+                  (ngModelChange)="onTitleChange($event)"
+                  (compositionstart)="onCompositionStart('title')"
+                  (compositionend)="onCompositionEnd('title', $any($event.target).value)"
+                  (keydown.escape)="exitEditMode()"
+                  (blur)="onInputBlur($event)"
+                  spellcheck="false"
+                  class="nf-outlined-field-control w-full"
+                  placeholder="输入关联标题..."
+                  maxlength="20">
+              </label>
+              <!-- 描述输入 -->
+              <label class="flow-connection-description-field nf-outlined-field nf-outlined-field--compact">
+                <span class="nf-outlined-field-label">描述（悬停显示）</span>
+                <textarea
+                  #descInput
+                  [(ngModel)]="editingDescription"
+                  (ngModelChange)="onDescriptionChange($event)"
+                  (compositionstart)="onCompositionStart('description')"
+                  (compositionend)="onCompositionEnd('description', $any($event.target).value)"
+                  (keydown.escape)="exitEditMode()"
+                  (blur)="onInputBlur($event)"
+                  (mousedown)="isSelecting = true"
+                  (mouseup)="isSelecting = false"
+                  spellcheck="false"
+                  class="nf-outlined-field-control w-full resize-none"
+                  placeholder="输入详细描述（支持 Markdown）..."
+                  [style.min-height.px]="48"
+                  [style.max-height.px]="100"></textarea>
+              </label>
             </div>
           } @else {
             <!-- 预览模式 -->

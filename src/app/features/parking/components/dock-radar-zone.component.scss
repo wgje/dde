@@ -613,9 +613,42 @@
 .radar-preview-actions button:disabled { cursor: not-allowed; opacity: .55; }
 .radar-readonly-note { color: #cbd5e1 !important; }
 .radar-icon-close { min-width: 44px; min-height: 44px; border: 0; border-radius: 10px; color: #cbd5e1; background: transparent; font-size: 20px; cursor: pointer; }
-.radar-preview-edit { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
-.radar-preview-edit label { display: grid; gap: 4px; color: #a6b1c1; font-size: 11px; }
-.radar-preview-edit input { width: 100%; min-width: 0; min-height: 44px; padding: 0 9px; border: 1px solid rgba(148, 163, 184, .24); border-radius: 9px; color: #f1f5f9; background: rgba(148, 163, 184, .08); font: inherit; font-size: 12px; }
+.radar-preview-edit {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+  --nf-field-surface: #131724;
+  --nf-field-text: #e4e7f1;
+  --nf-field-muted: #a7afc2;
+  --nf-field-border: #586177;
+  --nf-field-hover: #8791ad;
+  --nf-field-focus: #8190ff;
+  --nf-field-error: #f2b8b5;
+  --nf-field-disabled: #1a1f2d;
+}
+.radar-number-field { min-width: 0; }
+.radar-number-field > .radar-number-input {
+  padding-right: 2.75rem !important;
+  appearance: textfield;
+  font-variant-numeric: tabular-nums;
+}
+.radar-number-input::-webkit-inner-spin-button,
+.radar-number-input::-webkit-outer-spin-button {
+  margin: 0;
+  -webkit-appearance: none;
+}
+.radar-number-unit {
+  position: absolute;
+  top: 50%;
+  right: 0.75rem;
+  transform: translateY(-50%);
+  color: var(--nf-field-muted);
+  font-size: 0.75rem;
+  line-height: 1;
+  pointer-events: none;
+}
+.radar-number-field:focus-within .radar-number-unit { color: var(--nf-field-focus); }
 
 .radar-mobile-rail,
 .radar-mobile-backdrop,

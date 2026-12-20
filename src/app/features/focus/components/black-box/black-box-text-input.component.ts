@@ -19,29 +19,26 @@ import { FormsModule } from '@angular/forms';
   standalone: true,
   imports: [CommonModule, FormsModule],
   template: `
-    <div class="black-box-text-input">
+    <div class="black-box-text-input" [class.nf-outlined-dark]="appearance() === 'obsidian'" [class.nf-outlined-warm]="appearance() === 'default'">
       <!-- 不支持录音提示 -->
       @if (showFallbackHint()) {
-        <div class="mb-2 px-2 py-1.5 bg-stone-100 dark:bg-stone-700 
+        <div class="mb-2 px-2 py-1.5 bg-stone-100 dark:bg-stone-700
                     rounded-lg text-xs text-stone-500 dark:text-stone-400
                     flex items-center gap-2">
           <span>📝</span>
           <span>当前浏览器不支持录音，请使用文字输入</span>
         </div>
       }
-      
-      <!-- 输入框 -->
-      <div class="relative">
+
+      <label
+        class="nf-outlined-field nf-outlined-field--compact nf-outlined-field--multiline"
+        [class.nf-outlined-field--pressed]="isPressed()"
+        style="--nf-field-textarea-height: 4.75rem">
+        <span class="nf-outlined-field-label">想法</span>
         <textarea
-          [(ngModel)]="inputText"
-          [ngClass]="{
-            'border-dashed border-amber-300': isPressed(),
-            'dark:border-stone-500': isPressed(),
-            'border-solid': !isPressed()
-          }"
-          [class]="'block w-full px-2 py-1.5 rounded-lg text-sm border-2 transition-colors duration-200 focus:outline-none focus:border-dashed focus:border-amber-400 dark:focus:border-amber-500 resize-none ' + textareaToneClass()"
+          class="nf-outlined-field-control block w-full resize-none"
           rows="2"
-          placeholder="记录你的想法..."
+          [(ngModel)]="inputText"
           maxlength="10000"
           (keydown.enter)="onEnterKey($event)"
           (touchstart)="isPressed.set(true)"
@@ -50,11 +47,11 @@ import { FormsModule } from '@angular/forms';
           aria-label="输入想法"
           data-testid="black-box-text-input">
         </textarea>
-        
-        <!-- 提交按钮 -->
+      </label>
+
+      <div class="mt-2 flex justify-end">
         <button
-          class="absolute right-1 bottom-1 px-2.5 py-0.5 rounded-br-md rounded-tl-md text-xs font-medium
-                 transition-all duration-200 border-l border-t"
+          class="px-3 py-1 rounded-md text-xs font-medium transition-all duration-200"
           [class]="submitBtnClass()"
           [disabled]="!inputText.trim()"
           (click)="submit()"
@@ -68,6 +65,32 @@ import { FormsModule } from '@angular/forms';
   styles: [`
     :host {
       display: block;
+    }
+
+    .nf-outlined-dark {
+      --nf-field-surface: #211e19;
+      --nf-field-text: #f2eadf;
+      --nf-field-muted: #bcad96;
+      --nf-field-border: #786a53;
+      --nf-field-hover: #a7977e;
+      --nf-field-focus: #e1b568;
+      --nf-field-error: #f2b8b5;
+      --nf-field-disabled: #2b2721;
+    }
+
+    .nf-outlined-warm {
+      --nf-field-surface: #fff8e8;
+      --nf-field-text: #3e3527;
+      --nf-field-muted: #84735a;
+      --nf-field-border: #c2a06b;
+      --nf-field-hover: #a78147;
+      --nf-field-focus: #b86b16;
+      --nf-field-error: #b3261e;
+      --nf-field-disabled: #f1e5cd;
+    }
+
+    .nf-outlined-field--pressed {
+      border-color: var(--nf-field-focus);
     }
   `],
   changeDetection: ChangeDetectionStrategy.OnPush
@@ -105,14 +128,6 @@ export class BlackBoxTextInputComponent {
     }
   }
 
-  textareaToneClass(): string {
-    if (this.appearance() === 'obsidian') {
-      return `bg-stone-900/70 border-stone-700/80 text-stone-200
-              placeholder:text-stone-500`;
-    }
-    return `bg-amber-50/80 dark:bg-stone-700/80 text-stone-700 dark:text-stone-200
-            placeholder:text-stone-400 dark:placeholder:text-stone-500`;
-  }
 
   submitBtnClass(): string {
     const hasContent = !!this.inputText.trim();

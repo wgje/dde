@@ -111,4 +111,33 @@ describe('DemoFlowControlsPreviewComponent real safe controls', () => {
     expect(next.componentInstance.connection().title).not.toBe('新标题');
     fixture.destroy(); next.destroy();
   });
+  it('renders connection editing with outlined fields and leaves preview mode free of editor chrome', async () => {
+    const fixture = await render('connection-edit');
+    const connection = fixture.nativeElement.querySelector('app-flow-connection-editor') as HTMLElement;
+    expect(connection.querySelector('.flow-connection-card')).not.toBeNull();
+    expect(connection.querySelector('.flow-connection-header')).not.toBeNull();
+    expect(connection.querySelector('.flow-connection-content--editing')).not.toBeNull();
+    const fields = Array.from(connection.querySelectorAll('label.nf-outlined-field'));
+    expect(fields).toHaveLength(2);
+    expect(fields[0].classList.contains('flow-connection-title-field')).toBe(true);
+    expect(fields[1].classList.contains('flow-connection-description-field')).toBe(true);
+    expect(fields[0].parentElement?.classList.contains('flow-connection-fields')).toBe(true);
+    expect(fields[1].parentElement?.classList.contains('flow-connection-fields')).toBe(true);
+    expect(fields.map(field => field.querySelector('.nf-outlined-field-label')?.textContent?.trim())).toEqual([
+      '标题（外显）',
+      '描述（悬停显示）',
+    ]);
+    expect(fields.every(field => field.classList.contains('nf-outlined-field--compact'))).toBe(true);
+    expect(fields.every(field => field.querySelectorAll('.nf-outlined-field-control').length === 1)).toBe(true);
+    expect((fields[0].querySelector('input') as HTMLInputElement).value).toBe('方案完成后开始实现');
+    expect((fields[1].querySelector('textarea') as HTMLTextAreaElement).value).toBe('这是一条可编辑的虚拟关联。');
+    expect((fields[1].querySelector('textarea') as HTMLTextAreaElement).style.minHeight).toBe('48px');
+    fixture.destroy(); TestBed.resetTestingModule();
+
+    const preview = await render('connection-preview');
+    expect(preview.nativeElement.querySelectorAll('app-flow-connection-editor .nf-outlined-field')).toHaveLength(0);
+    expect(preview.nativeElement.querySelector('app-flow-connection-editor .flow-connection-content--editing')).toBeNull();
+    preview.destroy();
+  });
+
 });

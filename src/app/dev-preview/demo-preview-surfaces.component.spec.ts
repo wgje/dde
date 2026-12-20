@@ -128,6 +128,18 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     complete.click(); await fixture.whenStable(); fixture.detectChanges();
     expect(fixture.componentInstance.memory.availableDailySlots()[0].todayCompletedCount).toBe(2);
   });
+  it('opens the real daily-slot add form directly from the ready state', () => {
+    const fixture = render('focus', 'daily-add');
+    const title = fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-title-input"]') as HTMLInputElement;
+    const count = fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-count-input"]') as HTMLInputElement;
+    expect(title).toBeTruthy();
+    expect(count).toBeTruthy();
+    expect(title.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('日常任务');
+    expect(title.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(count.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('每日');
+    expect(count.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(count.parentElement?.querySelector('.daily-count-unit')?.textContent?.trim()).toBe('次');
+  });
   it('shows daily-completed result without issuing a completion action', () => {
     const fixture = render('focus', 'daily-completed');
     expect(fixture.componentInstance.memory.availableDailySlots()[0].todayCompletedCount).toBe(3);
@@ -143,6 +155,15 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     const toggle = fixture.nativeElement.querySelector('[data-testid="settings-gate-toggle"]') as HTMLButtonElement;
     toggle.click(); fixture.detectChanges();
     expect(fixture.componentInstance.focusPreferences().gateEnabled).toBe(false);
+  });
+  it('renders outlined routine title and count fields on first render', () => {
+    const fixture = render('settings', 'routines');
+    const title = fixture.nativeElement.querySelector('.settings-routine-title') as HTMLElement;
+    const count = fixture.nativeElement.querySelector('.settings-routine-count') as HTMLElement;
+    expect(title.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('日常任务');
+    expect(title.querySelector('input')?.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(count.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('次数');
+    expect(count.querySelector('input')?.classList.contains('nf-outlined-field-control')).toBe(true);
   });
   it('uses extracted real routine controls with local progress', async () => {
     const fixture = render('settings', 'routines');
@@ -254,6 +275,9 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
   });
   it('renders all real SiYuan connection modes without a network request', () => {
     const fixture = render('settings', 'siyuan-cache');
+    const mode = fixture.nativeElement.querySelector('[data-testid="siyuan-runtime-mode-select"]') as HTMLSelectElement;
+    expect(mode.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('连接方式');
+    expect(mode.classList.contains('nf-outlined-field-control')).toBe(true);
     expect(fixture.nativeElement.querySelector('[data-testid="siyuan-base-url-input"]').disabled).toBe(true);
     fixture.componentInstance.siyuanAction('test'); fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('没有网络请求');

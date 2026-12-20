@@ -42,6 +42,13 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
     expect(view.componentInstance.memory.task().status).toBe(state === 'completed' || state === 'archived' ? state : 'active');
     if (state === 'sidecar') expect(view.nativeElement.querySelector('app-text-task-editor')).not.toBeNull();
   });
+  it.each(['sidecar-expanded', 'attention-expanded', 'attention-mobile-preview', 'parking-attention', 'parking-planning'])('opens task options explicitly for the expanded editor fixture %s', async state => {
+    const view = await render(state);
+    const options = view.nativeElement.querySelector('details[data-testid="task-options"]') as HTMLDetailsElement | null;
+    expect(options).not.toBeNull();
+    expect(options?.open).toBe(true);
+    expect(options?.querySelector('[data-testid="task-parking-planner"]')).not.toBeNull();
+  });
   it('keeps title, planner and todo changes only in the component-scoped memory', async () => {
     const read = vi.spyOn(Storage.prototype, 'getItem');
     const write = vi.spyOn(Storage.prototype, 'setItem');

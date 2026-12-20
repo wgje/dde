@@ -46,6 +46,7 @@ const DRAWER_MAX_HEIGHT_VH = 70;
   // Host defaults to pointer-events none; interactive children explicitly opt in.
   host: { style: 'pointer-events: none' },
   templateUrl: './flow-task-detail.component.html',
+  styleUrl: './flow-task-detail.component.css',
 })
 export class FlowTaskDetailComponent implements OnDestroy {
   // P2-1 迁移：直接注入子服务
