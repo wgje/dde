@@ -82,7 +82,13 @@ function createFocusProbeController(
   return new WorkspaceShellFocusProbeController({
     isEnabled: () => FEATURE_FLAGS.FOCUS_STARTUP_THROTTLED_CHECK_V1,
     currentUserId: () => options.userSession.currentUserId(),
-    coreDataLoaded: () => mountState.coreDataLoaded(),
+    ownerFence: () => {
+      const checkingSession = options.authCoord.isCheckingSession();
+      const authLoading = options.authCoord.isAuthLoading();
+      const sessionInitialized = options.authService.sessionInitialized?.() ?? false;
+      const identityFence = options.authService.captureAuthIdentityFence?.() ?? '';
+      return `${checkingSession}:${authLoading}:${sessionInitialized}:${identityFence}`;
+    },
     flushWidgetWorkspaceGateRecheck: options.flushWidgetWorkspaceGateRecheck,
     warmMobileProjectGateSnapshot: () =>
       mobileFocusGate.warmMobileProjectGateSnapshot(),

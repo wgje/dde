@@ -159,6 +159,13 @@ export function createWorkspaceShellSignalEffectsOptions(
       transition: options.sessionLaunchControllers.sessionTransition,
     },
     warn: options.warn,
+    captureStartupOwnerScope: () =>
+      options.focusSyncControllers.mountState.captureStartupOwnerScope(),
+    onSetupFailure: ownerScope =>
+      options.focusSyncControllers.mountState.reportStartupLazyLoadFailure(
+        'signal-effects-controller-load',
+        ownerScope,
+      ),
     ...createOptionalSignalEffectsFactories(options),
   };
 }

@@ -14,6 +14,7 @@ import { WorkspaceStartupHintOverlaysComponent } from './app/core/shell/workspac
 import { WorkspaceLoginRequiredOverlayComponent } from './app/core/shell/workspace-login-required-overlay.component';
 import { FocusModeComponent } from './app/features/focus/focus-mode.component';
 import { createWorkspaceShellControllerGraph } from './app/core/shell/workspace-shell-controller-graph.factory';
+import { BootStageService } from './services/boot-stage.service';
 
 /**
  * 应用根组件
@@ -47,6 +48,7 @@ export class WorkspaceShellComponent
   implements OnInit, OnDestroy, AfterViewInit
 {
   private readonly documentRef = inject(DOCUMENT);
+  protected readonly bootStage = inject(BootStageService);
   private readonly shellGraph = createWorkspaceShellControllerGraph();
   protected readonly template = this.shellGraph.template;
   private readonly shellLifecycle = this.shellGraph.shellLifecycle;

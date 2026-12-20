@@ -8,10 +8,20 @@ import {
 import type { GateState } from '../../../models/focus';
 
 export type WorkspaceShellStartupTier = 'p0' | 'p1' | 'p2';
+export type WorkspaceShellStartupLazyLoadSource =
+  | 'signal-effects-controller-load'
+  | 'focus-probe-controller-load'
+  | 'focus-mode-chunk-load';
+
+export interface WorkspaceShellStartupLazyLoadOwnerScope {
+  readonly ownerId: string;
+  readonly ownerFence: string;
+}
 
 export interface WorkspaceShellMountStateControllerOptions {
   isCheckingSession: () => boolean;
   currentUserId: () => string | null;
+  captureAuthIdentityFence?: () => string;
   isAuthLoading: () => boolean;
   isAuthConfigured: () => boolean;
   gateState: () => GateState;
@@ -24,6 +34,12 @@ export interface WorkspaceShellMountStateControllerOptions {
   isOnline: () => boolean;
   syncError: () => unknown;
   isStartupTierReady: (tier: WorkspaceShellStartupTier) => boolean;
+  readFocusProbeTriggerState?: () => unknown;
+  reportFocusModeLoadFailure?: () => void;
+  reportStartupLazyLoadFailure?: (
+    source: WorkspaceShellStartupLazyLoadSource,
+    ownerScope?: WorkspaceShellStartupLazyLoadOwnerScope | null,
+  ) => void;
 }
 
 export class WorkspaceShellMountStateController {
@@ -39,6 +55,33 @@ export class WorkspaceShellMountStateController {
   readonly shouldMountFocusMode: Signal<boolean>;
 
   readonly shouldMountDeferredSyncStatus: Signal<boolean>;
+
+  trackFocusProbeStartupSignals(): void {
+    this.options.readFocusProbeTriggerState?.();
+  }
+
+  captureStartupOwnerScope(): WorkspaceShellStartupLazyLoadOwnerScope | null {
+    const ownerId = this.options.currentUserId();
+    if (!ownerId) {
+      return null;
+    }
+
+    return {
+      ownerId,
+      ownerFence: `${ownerId}:${this.options.captureAuthIdentityFence?.() ?? ''}`,
+    };
+  }
+
+  reportFocusModeLoadFailure(): void {
+    this.options.reportFocusModeLoadFailure?.();
+  }
+
+  reportStartupLazyLoadFailure(
+    source: WorkspaceShellStartupLazyLoadSource,
+    ownerScope?: WorkspaceShellStartupLazyLoadOwnerScope | null,
+  ): void {
+    this.options.reportStartupLazyLoadFailure?.(source, ownerScope);
+  }
 
   constructor(
     private readonly options: WorkspaceShellMountStateControllerOptions,

@@ -3,15 +3,29 @@ import { AuthService } from './auth.service';
 import { BlackBoxSyncService } from './black-box-sync.service';
 import { GateService } from './gate.service';
 import { LoggerService } from './logger.service';
+import { StartupGateHandoffReadinessService } from './startup-gate-handoff-readiness.service';
+import { getTodayDate } from '../state/focus-stores';
 import { FEATURE_FLAGS } from '../config/feature-flags.config';
+import { pushStartupTrace } from '../utils/startup-trace';
 
 type FocusProbeSource = 'startup' | 'resume-local' | 'resume-remote' | 'manual' | 'widget-open-workspace' | 'project-entry';
+type FocusStartupLazyLoadSource =
+  | 'signal-effects-controller-load'
+  | 'focus-probe-controller-load'
+  | 'focus-mode-chunk-load';
+interface FocusStartupLazyLoadOwnerScope {
+  readonly ownerId: string;
+  readonly ownerFence: string;
+}
 
 @Injectable({ providedIn: 'root' })
 export class FocusStartupProbeService {
   private readonly auth = inject(AuthService);
   private readonly blackBoxSync = inject(BlackBoxSyncService);
   private readonly gateService = inject(GateService);
+  private readonly handoffReadiness = inject(StartupGateHandoffReadinessService, {
+    optional: true,
+  });
   private readonly logger = inject(LoggerService).category('FocusStartupProbe');
 
   private readonly probeDoneSignal = signal(false);
@@ -21,14 +35,38 @@ export class FocusStartupProbeService {
   private projectEntryProbePromise: Promise<void> | null = null;
   private projectEntryWarmupPromise: Promise<void> | null = null;
   private projectEntryWarmupUserId: string | null = null;
+  private projectEntryWarmupOwnerFence: string | null = null;
   private projectEntryWarmupHydratedUserId: string | null = null;
+  private projectEntryWarmupHydratedOwnerFence: string | null = null;
   private initializedForUser: string | null = null;
+  private initializedForOwnerFence: string | null = null;
+  private automaticDecisionScope: string | null = null;
   private widgetWorkspaceRemoteFirst = false;
   /** 【修复 P1-06】版本号递增，异步完成后对比确保不写入过期用户数据 */
   private probeVersion = 0;
 
   initialize(): void {
+    if (!this.auth.currentUserId()) {
+      this.resetOwnerScope();
+      return;
+    }
     void this.startProbe({ force: false, reloadLocal: true, source: 'startup' });
+  }
+
+  private resetOwnerScope(): void {
+    this.probeVersion += 1;
+    this.probePromise = null;
+    this.projectEntryProbePromise = null;
+    this.projectEntryWarmupPromise = null;
+    this.projectEntryWarmupUserId = null;
+    this.projectEntryWarmupOwnerFence = null;
+    this.projectEntryWarmupHydratedUserId = null;
+    this.projectEntryWarmupHydratedOwnerFence = null;
+    this.initializedForUser = null;
+    this.initializedForOwnerFence = null;
+    this.automaticDecisionScope = null;
+    this.widgetWorkspaceRemoteFirst = false;
+    this.resetProbeSignals();
   }
 
   isProbeDone(): boolean {
@@ -40,7 +78,7 @@ export class FocusStartupProbeService {
   }
 
   warmProjectEntryGateSnapshot(): void {
-    if (!FEATURE_FLAGS.FOCUS_STARTUP_THROTTLED_CHECK_V1 || this.projectEntryWarmupPromise) {
+    if (!FEATURE_FLAGS.FOCUS_STARTUP_THROTTLED_CHECK_V1) {
       return;
     }
 
@@ -49,17 +87,23 @@ export class FocusStartupProbeService {
       return;
     }
 
+    const ownerFence = this.captureLocalReadinessFence(userId);
+    if (this.projectEntryWarmupPromise
+      && this.projectEntryWarmupUserId === userId
+      && this.projectEntryWarmupOwnerFence === ownerFence) return;
     this.projectEntryWarmupUserId = userId;
+    this.projectEntryWarmupOwnerFence = ownerFence;
     const warmup = this.blackBoxSync.loadFromLocal({
       expectedUserId: userId,
       requireCurrentUser: true,
     })
       .then(() => {
-        if (this.auth.currentUserId() !== userId) {
+        if (!this.isProbeUserStillValid(userId, 'project-entry', ownerFence)) {
           this.logger.debug('项目入口 gate 预热结果已过期，忽略本次本地快照');
           return;
         }
         this.projectEntryWarmupHydratedUserId = userId;
+        this.projectEntryWarmupHydratedOwnerFence = ownerFence;
       })
       .catch((error) => {
         this.logger.warn('项目入口 gate 本地快照预热失败，等待点击时按需加载', {
@@ -70,6 +114,7 @@ export class FocusStartupProbeService {
         if (this.projectEntryWarmupPromise === warmup) {
           this.projectEntryWarmupPromise = null;
           this.projectEntryWarmupUserId = null;
+          this.projectEntryWarmupOwnerFence = null;
         }
       });
 
@@ -77,30 +122,40 @@ export class FocusStartupProbeService {
   }
 
   checkGateForProjectEntry(): void {
+    const projectEntryUserId = this.auth.currentUserId();
     if (!FEATURE_FLAGS.FOCUS_STARTUP_THROTTLED_CHECK_V1) {
+      if (projectEntryUserId) {
+        this.markStartupGateCheckSkipped(projectEntryUserId, 'project-entry');
+      }
       this.probeDoneSignal.set(true);
       this.pendingGateWorkSignal.set(false);
       return;
     }
 
-    const projectEntryUserId = this.auth.currentUserId();
     if (!projectEntryUserId) {
       this.probeDoneSignal.set(false);
       this.pendingGateWorkSignal.set(false);
       return;
     }
 
+    const ownerFence = this.captureLocalReadinessFence(projectEntryUserId);
     const warmupForCurrentUser = this.projectEntryWarmupUserId === projectEntryUserId
+      && this.projectEntryWarmupOwnerFence === ownerFence
       ? this.projectEntryWarmupPromise
       : null;
 
     if (!this.projectEntryProbePromise) {
-      const runProjectEntryProbe = () => this.startProbe({
-        force: true,
-        reloadLocal: this.projectEntryWarmupHydratedUserId !== projectEntryUserId,
-        source: 'project-entry',
-        localFirstWhileInFlight: this.projectEntryWarmupHydratedUserId !== projectEntryUserId,
-      });
+      const runProjectEntryProbe = () => {
+        if (!this.isProbeUserStillValid(projectEntryUserId, 'project-entry', ownerFence)) return Promise.resolve();
+        const localSnapshotReady = this.projectEntryWarmupHydratedUserId === projectEntryUserId
+          && this.projectEntryWarmupHydratedOwnerFence === ownerFence;
+        return this.startProbe({
+          force: true,
+          reloadLocal: !localSnapshotReady,
+          source: 'project-entry',
+          localFirstWhileInFlight: !localSnapshotReady,
+        });
+      };
       const projectEntryProbe = (warmupForCurrentUser
         ? warmupForCurrentUser.then(runProjectEntryProbe)
         : runProjectEntryProbe()
@@ -112,12 +167,18 @@ export class FocusStartupProbeService {
       this.projectEntryProbePromise = projectEntryProbe;
     }
 
-    this.applyGateSnapshot('project-entry', 'memory');
+    this.applyGateSnapshot(projectEntryUserId, 'project-entry', 'memory');
 
     if (warmupForCurrentUser) {
+      const warmupReadinessGeneration = this.beginLocalReadinessDecision(projectEntryUserId);
       void warmupForCurrentUser.then(() => {
-        if (this.auth.currentUserId() === projectEntryUserId) {
-          this.applyGateSnapshot('project-entry', 'local');
+        if (this.isProbeUserStillValid(projectEntryUserId, 'project-entry', ownerFence)) {
+          this.applyGateSnapshot(
+            projectEntryUserId,
+            'project-entry',
+            'local',
+            warmupReadinessGeneration,
+          );
         }
       });
     }
@@ -135,6 +196,36 @@ export class FocusStartupProbeService {
     this.widgetWorkspaceRemoteFirst = true;
   }
 
+  reportFocusModeLoadFailure(): void {
+    this.reportStartupLazyLoadFailure('focus-mode-chunk-load');
+  }
+
+  reportStartupLazyLoadFailure(
+    source: FocusStartupLazyLoadSource,
+    originScope?: FocusStartupLazyLoadOwnerScope | null,
+  ): void {
+    const ownerId = this.auth.currentUserId();
+    if (!ownerId) {
+      return;
+    }
+
+    const ownerFence = this.captureLocalReadinessFence(ownerId);
+    if (
+      originScope !== undefined
+      && (
+        !originScope
+        || originScope.ownerId !== ownerId
+        || originScope.ownerFence !== ownerFence
+      )
+    ) {
+      return;
+    }
+
+    pushStartupTrace('focus.lazy_load_failed', { source });
+    this.handoffReadiness?.markLazyLoadFailed(ownerId, ownerFence);
+  }
+
+
   private async startProbe(options: {
     force: boolean;
     reloadLocal: boolean;
@@ -142,6 +233,10 @@ export class FocusStartupProbeService {
     localFirstWhileInFlight?: boolean;
   }): Promise<void> {
     if (!FEATURE_FLAGS.FOCUS_STARTUP_THROTTLED_CHECK_V1) {
+      const currentOwnerId = this.auth.currentUserId();
+      if (currentOwnerId) {
+        this.markStartupGateCheckSkipped(currentOwnerId, options.source);
+      }
       this.probeDoneSignal.set(true);
       this.pendingGateWorkSignal.set(false);
       return;
@@ -149,28 +244,53 @@ export class FocusStartupProbeService {
 
     const userId = this.resolveProbeUserId(options.force);
     if (!userId) {
-      this.initializedForUser = null;
-      this.probeDoneSignal.set(false);
-      this.pendingGateWorkSignal.set(false);
+      this.resetOwnerScope();
       return;
     }
 
-    if (!options.force && this.initializedForUser === userId && (this.probeDoneSignal() || this.probePromise)) {
+    const ownerFence = this.captureLocalReadinessFence(userId);
+    if (
+      !options.force
+      && this.initializedForUser === userId
+      && this.initializedForOwnerFence === ownerFence
+      && (this.probeDoneSignal() || this.probePromise)
+    ) {
       return;
     }
 
-    // 用户切换时标记之前正在运行的探测为已中止
-    if (this.initializedForUser !== null && this.initializedForUser !== userId && this.probePromise) {
-      this.probeVersion++;
-      this.probePromise = null;
+    // 用户或同一用户的身份确认代次变化时，中止旧探测并重新执行本地判定。
+    const ownerScopeChanged = this.initializedForUser !== null
+      && (
+        this.initializedForUser !== userId
+        || this.initializedForOwnerFence !== ownerFence
+      );
+    if (ownerScopeChanged) {
+      if (this.initializedForUser !== userId) this.automaticDecisionScope = null;
+      this.projectEntryProbePromise = null;
+      this.projectEntryWarmupHydratedUserId = null;
+      this.projectEntryWarmupHydratedOwnerFence = null;
+      if (this.probePromise) {
+        this.probeVersion++;
+        this.probePromise = null;
+      }
     }
 
     this.initializedForUser = userId;
+    this.initializedForOwnerFence = ownerFence;
+    if (options.reloadLocal) {
+      pushStartupTrace('focus.local_probe_start', { source: options.source });
+    }
     this.resetProbeSignals();
 
     if (this.probePromise) {
       if (options.force && options.reloadLocal && options.localFirstWhileInFlight) {
-        await this.applyLocalGateSnapshotDuringInFlight(userId, options.source);
+        const inFlightReadinessGeneration = this.beginLocalReadinessDecision(userId);
+        await this.applyLocalGateSnapshotDuringInFlight(
+          userId,
+          options.source,
+          inFlightReadinessGeneration,
+          ownerFence,
+        );
       }
 
       await this.probePromise;
@@ -178,9 +298,12 @@ export class FocusStartupProbeService {
         return;
       }
 
-      if (this.initializedForUser !== userId) {
+      if (this.initializedForUser !== userId
+        || this.initializedForOwnerFence !== ownerFence
+        || this.captureLocalReadinessFence(userId) !== ownerFence) {
         return;
       }
+      return this.startProbe({ ...options, localFirstWhileInFlight: false });
     }
 
     const remoteFirst = this.widgetWorkspaceRemoteFirst;
@@ -204,7 +327,17 @@ export class FocusStartupProbeService {
     options: { reloadLocal: boolean; source: FocusProbeSource },
   ): Promise<void> {
     const capturedVersion = ++this.probeVersion;
-    const probePromise = this.runProbe(capturedVersion, userId, options).finally(() => {
+    const ownerFence = this.captureLocalReadinessFence(userId);
+    const readinessGeneration = options.reloadLocal || options.source === 'widget-open-workspace'
+      ? this.beginLocalReadinessDecision(userId)
+      : null;
+    const probePromise = this.runProbe(
+      capturedVersion,
+      userId,
+      options,
+      readinessGeneration,
+      ownerFence,
+    ).finally(() => {
       if (this.probePromise === probePromise) {
         this.probePromise = null;
       }
@@ -220,17 +353,31 @@ export class FocusStartupProbeService {
       : null);
   }
 
-  private async applyLocalGateSnapshotDuringInFlight(userId: string, source: FocusProbeSource): Promise<void> {
+  private async applyLocalGateSnapshotDuringInFlight(
+    userId: string,
+    source: FocusProbeSource,
+    readinessGeneration: number | null,
+    ownerFence: string,
+  ): Promise<void> {
+    const version = this.probeVersion;
     try {
       await this.loadLocalSnapshotForProbe(userId, source);
 
-      if (!this.isProbeUserStillValid(userId, source)) {
+      if (version !== this.probeVersion || !this.isProbeUserStillValid(userId, source, ownerFence)) {
         this.logger.debug('项目入口本地 gate 快照已过期，忽略本次结果');
         return;
       }
 
-      this.applyGateSnapshot(source, 'local');
+      this.applyGateSnapshot(userId, source, 'local', readinessGeneration);
     } catch (error) {
+      if (version !== this.probeVersion || !this.isProbeUserStillValid(userId, source, ownerFence)) return;
+      pushStartupTrace('focus.local_decision', {
+        source,
+        decision: 'failed',
+      });
+      if (readinessGeneration !== null) {
+        this.handoffReadiness?.markLocalDecisionFailed(userId, readinessGeneration);
+      }
       this.logger.warn('项目入口本地 gate 快照加载失败，等待常规探针继续', {
         source,
         error,
@@ -241,7 +388,9 @@ export class FocusStartupProbeService {
   private async runProbe(
     version: number,
     userId: string,
-    options: { reloadLocal: boolean; source: FocusProbeSource }
+    options: { reloadLocal: boolean; source: FocusProbeSource },
+    readinessGeneration: number | null,
+    ownerFence: string,
   ): Promise<void> {
     let hasLocalGateSnapshot = false;
 
@@ -256,13 +405,13 @@ export class FocusStartupProbeService {
         return;
       }
 
-      if (!this.isProbeUserStillValid(userId, options.source)) {
+      if (!this.isProbeUserStillValid(userId, options.source, ownerFence)) {
         this.logger.debug('探测被中止（用户作用域已变化）');
         return;
       }
 
       if (options.reloadLocal) {
-        this.applyGateSnapshot(options.source, 'local');
+        this.applyGateSnapshot(userId, options.source, 'local', readinessGeneration);
         hasLocalGateSnapshot = true;
       }
 
@@ -277,13 +426,16 @@ export class FocusStartupProbeService {
         return;
       }
 
-      if (!this.isProbeUserStillValid(userId, options.source)) {
+      if (!this.isProbeUserStillValid(userId, options.source, ownerFence)) {
         this.logger.debug('远端 gate 复核结果用户作用域已变化，忽略本次结果');
         return;
       }
 
-      this.applyGateSnapshot(options.source, 'remote');
+      this.applyGateSnapshot(
+        userId, options.source, 'remote', options.reloadLocal ? null : readinessGeneration,
+      );
     } catch (error) {
+      if (version !== this.probeVersion || !this.isProbeUserStillValid(userId, options.source, ownerFence)) return;
       this.logger.warn('Focus 大门探针失败', {
         source: options.source,
         reloadLocal: options.reloadLocal,
@@ -292,14 +444,25 @@ export class FocusStartupProbeService {
       });
       if (!hasLocalGateSnapshot) {
         this.pendingGateWorkSignal.set(false);
+        if (options.reloadLocal) {
+          pushStartupTrace('focus.local_decision', {
+            source: options.source,
+            decision: 'failed',
+          });
+        }
+        if (readinessGeneration !== null) {
+          this.handoffReadiness?.markLocalDecisionFailed(userId, readinessGeneration);
+        }
       }
     } finally {
-      this.markProbeDoneIfCurrent(version, userId, options.source);
+      this.markProbeDoneIfCurrent(version, userId, options.source, ownerFence);
     }
   }
 
-  private markProbeDoneIfCurrent(version: number, userId: string, source: FocusProbeSource): void {
-    if (version !== this.probeVersion || !this.isProbeUserStillValid(userId, source)) {
+  private markProbeDoneIfCurrent(
+    version: number, userId: string, source: FocusProbeSource, ownerFence: string,
+  ): void {
+    if (version !== this.probeVersion || !this.isProbeUserStillValid(userId, source, ownerFence)) {
       return;
     }
 
@@ -307,7 +470,7 @@ export class FocusStartupProbeService {
   }
 
   private loadLocalSnapshotForProbe(userId: string, source: FocusProbeSource): Promise<unknown> {
-    if (source !== 'project-entry') {
+    if (source !== 'project-entry' && source !== 'startup') {
       return this.blackBoxSync.loadFromLocal();
     }
 
@@ -317,11 +480,65 @@ export class FocusStartupProbeService {
     });
   }
 
-  private applyGateSnapshot(source: FocusProbeSource, phase: 'memory' | 'local' | 'remote'): void {
-    this.gateService.checkGate({
-      ignoreHandledToday: source === 'widget-open-workspace',
+  private markStartupGateCheckSkipped(userId: string, source: FocusProbeSource): void {
+    pushStartupTrace('focus.local_decision', {
+      source,
+      decision: 'clear',
+      reason: 'feature-disabled',
     });
-    this.pendingGateWorkSignal.set(this.gateService.state() === 'reviewing');
+    const readinessGeneration = this.beginLocalReadinessDecision(userId);
+    if (readinessGeneration !== null) {
+      this.handoffReadiness?.markLocalDecision(userId, readinessGeneration, 'clear');
+    }
+  }
+
+  private beginLocalReadinessDecision(userId: string): number | null {
+    return this.handoffReadiness?.beginLocalDecision(
+      userId,
+      this.captureLocalReadinessFence(userId),
+    ) ?? null;
+  }
+
+  private captureLocalReadinessFence(userId: string): string {
+    return `${userId}:${this.auth.captureAuthIdentityFence?.() ?? ''}`;
+  }
+
+  private applyGateSnapshot(
+    userId: string,
+    source: FocusProbeSource,
+    phase: 'memory' | 'local' | 'remote',
+    readinessGeneration: number | null = null,
+  ): void {
+    const automatic = source === 'startup' || source === 'resume-local' || source === 'resume-remote';
+    const decisionScope = `${userId}:${getTodayDate()}`;
+    // Local data chooses the automatic entry once. Later sync and resume keep
+    // that presentation stable while preserving fresh data for explicit entry.
+    const deferActivation = automatic
+      && this.automaticDecisionScope === decisionScope
+      && this.gateService.state() !== 'reviewing';
+    if (deferActivation) {
+      pushStartupTrace('focus.presentation_deferred', { source, phase });
+    } else {
+      this.gateService.checkGate({
+        ignoreHandledToday: source === 'widget-open-workspace',
+      });
+      if (automatic) this.automaticDecisionScope = decisionScope;
+    }
+    const pendingGateWork = this.gateService.state() === 'reviewing';
+    this.pendingGateWorkSignal.set(pendingGateWork);
+    if (phase === 'local') {
+      pushStartupTrace('focus.local_decision', {
+        source,
+        decision: pendingGateWork ? 'pending' : 'clear',
+      });
+    }
+    if (readinessGeneration !== null) {
+      this.handoffReadiness?.markLocalDecision(
+        userId,
+        readinessGeneration,
+        pendingGateWork ? 'pending' : 'clear',
+      );
+    }
 
     this.logger.debug('Focus 大门探针完成', {
       source,
@@ -330,11 +547,11 @@ export class FocusStartupProbeService {
     });
   }
 
-  private isProbeUserStillValid(userId: string, source: FocusProbeSource): boolean {
-    if (source === 'project-entry') {
-      return this.auth.currentUserId() === userId;
-    }
-
-    return this.resolveProbeUserId(true) === userId;
+  private isProbeUserStillValid(userId: string, source: FocusProbeSource, ownerFence?: string): boolean {
+    const currentUserId = source === 'project-entry' || source === 'startup'
+      ? this.auth.currentUserId()
+      : this.resolveProbeUserId(true);
+    return currentUserId === userId
+      && (ownerFence === undefined || this.captureLocalReadinessFence(userId) === ownerFence);
   }
 }

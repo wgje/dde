@@ -68,12 +68,29 @@ export abstract class BlackBoxSyncBase {
   protected readonly BLACKBOX_ENTRY_SELECT_COLUMNS =
     'id, project_id, user_id, content, focus_meta, date, created_at, updated_at, completed_at, is_read, is_completed, is_archived, snooze_until, snooze_count, deleted_at';
   protected initIndexedDBPromise: Promise<void> | null = null;
+  protected localReadInFlightPromise: Promise<BlackBoxEntry[]> | null = null;
+  protected syncCursorLoadPromise: Promise<void> | null = null;
+  protected syncCursorLoadUserId: string | null | undefined = undefined;
+  protected syncCursorLoadGeneration = 0;
   protected realtimeChannel: RealtimeChannel | null = null;
   protected realtimeSubscribedUserId: string | null = null;
   protected realtimeDesiredUserId: string | null = null;
   protected realtimeSubscriptionGeneration = 0;
   protected realtimeConsecutiveErrors = 0;
   protected realtimeCircuitRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  protected monotonicNowMs(): number {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  protected elapsedMsSince(startedAt: number): number {
+    return Math.max(
+      0,
+      Math.round((this.monotonicNowMs() - startedAt) * 10) / 10,
+    );
+  }
 
   protected abstract isRemoteUnavailable(): boolean;
   protected abstract getRealtimeCircuitSnapshot(userId: string): { remainingMs: number; failures: number; lastError: string | null };
@@ -101,7 +118,10 @@ export abstract class BlackBoxSyncBase {
   protected abstract resolvePendingEntriesForRecovery(entries: BlackBoxEntry[]): Promise<BlackBoxEntry[]>;
   protected abstract initIndexedDB(): Promise<void>;
   protected abstract ensureFocusModeStores(db: IDBDatabase): void;
-  protected abstract loadLastSyncTime(userId?: string | null): Promise<void>;
+  protected abstract loadLastSyncTime(
+    userId?: string | null,
+    expectedSyncCursorGeneration?: number,
+  ): Promise<void>;
   protected abstract persistBlackBoxCursorIfNewer(cursor: BlackBoxSyncCursor): Promise<BlackBoxSyncCursor | null>;
   protected abstract syncCursorScope(userId: string | null): Promise<void>;
   protected abstract setupNetworkListener(): void;

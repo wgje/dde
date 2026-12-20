@@ -18,7 +18,7 @@ import { UiStateService } from '../../../services/ui-state.service';
       <!-- 右上角显示，移动端紧凑宽度 -->
       <div 
         data-testid="toast-stack"
-        class="fixed right-4 top-[max(1rem,env(safe-area-inset-top))] z-[10005] flex max-h-[calc(100dvh-2rem)] w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 overflow-y-auto overscroll-contain pointer-events-none">
+        class="fixed right-4 top-[max(1rem,env(safe-area-inset-top))] z-[10005] flex max-h-[calc(100dvh-2rem)] w-80 max-w-[calc(100vw-2rem)] flex-col gap-2 overflow-x-hidden overflow-y-auto overscroll-contain pointer-events-none">
         @for (message of toast.messages(); track message.id) {
           <div 
             class="pointer-events-auto animate-toast-in rounded-lg shadow-lg border backdrop-blur-sm flex items-start transition-all duration-300"

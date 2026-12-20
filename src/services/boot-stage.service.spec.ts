@@ -47,9 +47,19 @@ describe('BootStageService', () => {
       ).__NANOFLOW_STARTUP_TRACE__?.some((entry) => entry.event === 'boot.stage')
     ).toBe(true);
 
-    service.markWorkspaceHandoffReady();
+    const bootStages: string[] = [];
+    const onBootStage = (event: Event) => {
+      bootStages.push((event as CustomEvent<{ stage: string }>).detail.stage);
+    };
+    window.addEventListener('nanoflow:boot-stage', onBootStage);
+    try {
+      service.markWorkspaceHandoffReady();
+    } finally {
+      window.removeEventListener('nanoflow:boot-stage', onBootStage);
+    }
     expect(service.currentStage()).toBe('handoff');
     expect(window.__NANOFLOW_BOOT_STAGE__).toBe('handoff');
+    expect(bootStages).toContain('handoff');
 
     service.markApplicationReady();
     expect(service.currentStage()).toBe('ready');

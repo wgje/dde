@@ -3,6 +3,7 @@ import { By } from '@angular/platform-browser';
 import { afterEach,describe,expect,it,vi } from 'vitest';
 import { DemoFocusShellPreviewComponent } from './demo-focus-shell-preview.component';
 import { GateOverlayComponent } from '../features/focus/components/gate/gate-overlay.component';
+import { StartupGateHandoffReadinessService } from '../../services/startup-gate-handoff-readiness.service';
 import { FocusSessionTriggerComponent } from '../features/focus/components/focus-session-trigger.component';
 import { LoginModalComponent } from '../shared/modals/login-modal.component';
 describe('safe actual Focus shell previews',()=>{
@@ -125,6 +126,15 @@ describe('safe actual Focus shell previews',()=>{
    expect(view.componentInstance.memory.currentEntry()).toEqual(before);
    expect(view.componentInstance.memory.loginEvents()).toBe('');
   }finally{view.destroy();}
+ });
+
+ it('real gate fixture reports presentation after its overlay element mounts',async()=>{
+  const presentation=vi.spyOn(StartupGateHandoffReadinessService.prototype,'markGatePresented').mockImplementation(()=>{});
+  const view=await render('gate-overlay');
+  try{
+   expect(view.nativeElement.querySelector('[data-testid="gate-overlay"]')).not.toBeNull();
+   expect(presentation).toHaveBeenCalledTimes(1);
+  }finally{presentation.mockRestore();view.destroy();}
  });
 
 });

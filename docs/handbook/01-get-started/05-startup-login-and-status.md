@@ -2,7 +2,7 @@
 title: 启动、登录与状态提示
 status: canonical
 audience: user, operator
-last_verified: 2026-07-15
+last_verified: 2026-12-20
 category: get-started
 source_paths:
   - src/workspace-shell.component.ts
@@ -12,6 +12,10 @@ source_paths:
   - src/services/user-session-*.ts
   - src/app/shared/modals/login-modal.component.ts
   - src/app/shared/components/reset-password.component.ts
+  - src/services/boot-stage.service.ts
+  - src/services/handoff-coordinator.service.ts
+  - src/services/startup-gate-handoff-readiness.service.ts
+  - src/services/focus-startup-probe.service.ts
 ---
 
 # 启动、登录与状态提示
@@ -255,3 +259,11 @@ Android 小组件、通知或深链接可能带着一个“进入后应该打开
 ### 更新提示与安全刷新（2026-12-20 候选验证）
 
 同一新版本不应叠加多个刷新提示。已有提示会更新为最新版本的动作；后台定时检查不会反复弹出已关闭的提示，回到页面或主动检查时仍可重新获得入口。刷新前继续核对本地快照、待同步操作与账号；保存未确认时保持当前工作区，不清空本地数据。
+
+## 2026-12-20 启动交接与后台 Gate 边界（候选）
+
+候选实现把首个可操作的 Text 工作区视为一次交接。只有当前账号要求的启动内容已经实际呈现，并且本地已经命中的 Gate 已经呈现时，启动壳才结束。迟到请求、后台同步结果或另一个账号身份的旧回调不能替代这次呈现。
+
+同一账号当天的首次自动检查会确定进入画面，登录身份确认期间也会保持该画面。交接完成后，自动恢复继续刷新数据，并保留当前工作区。已经打开的 Gate 可以继续刷新。手动检查、项目入口、小组件入口、切换账号和新的一天仍执行各自原本的 Gate 进入检查。
+
+这是候选实现边界，尚未完成目标生产版本、真机和恢复时序验收。若仍出现 Text 后黑屏、重复闪过界面或 Gate 晚到，请保留启动 trace、当前账号和入口来源，不要清除站点数据。

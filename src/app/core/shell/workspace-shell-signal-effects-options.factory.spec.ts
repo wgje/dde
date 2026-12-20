@@ -101,11 +101,16 @@ describe('workspace shell signal effects options', () => {
       startSyncHydrationIfReady: vi.fn(),
     };
     const syncPulseLifecycle = { sync: vi.fn() };
+    const ownerScope = { ownerId: 'user-a', ownerFence: 'user-a:fence-1' };
+    const captureStartupOwnerScope = vi.fn(() => ownerScope);
+    const reportStartupLazyLoadFailure = vi.fn();
     const focusSyncControllers = {
       focusEntrySyncPulse,
       focusProbeController,
       mountState: {
+        captureStartupOwnerScope,
         coreDataLoaded: vi.fn(() => true),
+        reportStartupLazyLoadFailure,
       },
       startupTierHydration,
       syncPulseLifecycle,
@@ -197,8 +202,16 @@ describe('workspace shell signal effects options', () => {
         transition: sessionTransition,
       },
       warn,
+      captureStartupOwnerScope: expect.any(Function),
+      onSetupFailure: expect.any(Function),
     });
     expect(options?.startupTierState.coreDataLoaded()).toBe(true);
+    expect(options?.captureStartupOwnerScope?.()).toBe(ownerScope);
+    options?.onSetupFailure?.(ownerScope);
+    expect(reportStartupLazyLoadFailure).toHaveBeenCalledWith(
+      'signal-effects-controller-load',
+      ownerScope,
+    );
     void options?.runtime.androidWidgetLazyLoad.captureFromRoute('/widget');
     expect(androidWidgetLazyLoad.captureFromRoute).toHaveBeenCalledWith('/widget');
     TestBed.configureTestingModule({});

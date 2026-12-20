@@ -5,13 +5,19 @@ import type { Observable } from 'rxjs';
 import { filter, startWith } from 'rxjs/operators';
 
 import { LocalBackupService } from '../../../services/local-backup.service';
+import type { HandoffCoordinatorService } from '../../../services/handoff-coordinator.service';
 
 type ProjectsProvider = Parameters<LocalBackupService['setProjectsProvider']>[0];
 
 export interface ProjectShellLifecycleControllerOptions {
+  activeProjectId: () => string | null;
   contentResize: {
     cleanup(): void;
   };
+  handoffCoordinator: Pick<
+    HandoffCoordinatorService,
+    'requireStartupContentView' | 'reportStartupContentViewFailure'
+  >;
   destroyRef: DestroyRef;
   getProjects: ProjectsProvider;
   injector: Injector;
@@ -31,6 +37,16 @@ export class ProjectShellLifecycleController {
   private initialized = false;
   private destroyed = false;
   constructor(private readonly options: ProjectShellLifecycleControllerOptions) {}
+
+  requireStartupContentViewIfActive(): void {
+    if (this.options.activeProjectId()) {
+      this.options.handoffCoordinator.requireStartupContentView();
+    }
+  }
+
+  reportStartupContentViewFailure(): void {
+    this.options.handoffCoordinator.reportStartupContentViewFailure();
+  }
 
   initialize(): void {
     if (this.initialized || this.destroyed) return;

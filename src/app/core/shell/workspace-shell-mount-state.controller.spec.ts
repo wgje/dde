@@ -1,5 +1,5 @@
 import { signal } from '@angular/core';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import type { GateState } from '../../../models/focus';
 import {
@@ -82,6 +82,18 @@ describe('WorkspaceShellMountStateController', () => {
     isAuthLoading.set(false);
     currentUserId.set(null);
     expect(controller.coreDataLoaded()).toBe(false);
+  });
+
+  it('delegates FocusMode lazy-load failure reporting without changing mount state', () => {
+    const reportFocusModeLoadFailure = vi.fn();
+    const { controller, pendingGateWork } = createController({
+      reportFocusModeLoadFailure,
+    });
+    pendingGateWork.set(true);
+
+    expect(controller.reportFocusModeLoadFailure()).toBeUndefined();
+    expect(reportFocusModeLoadFailure).toHaveBeenCalledTimes(1);
+    expect(controller.shouldMountFocusMode()).toBe(true);
   });
 
   it('honors gate review and throttled access checks before mounting FocusMode', () => {

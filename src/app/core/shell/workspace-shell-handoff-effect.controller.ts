@@ -32,7 +32,10 @@ export class WorkspaceShellHandoffEffectController {
 
     const projects = this.options.projects();
     const activeProjectId = this.options.activeProjectId();
-    const trustedStartupSnapshot = this.resolveTrustedStartupSnapshot();
+    const startupProjectCatalogStage = this.options.startupProjectCatalogStage();
+    const trustedStartupSnapshot = this.resolveTrustedStartupSnapshot(startupProjectCatalogStage);
+    const hasStartupProjects = projects.length > 0
+      || (trustedStartupSnapshot?.projects.length ?? 0) > 0;
     const result = this.options.resolveHandoff({
       routeUrl: this.options.routeUrl(),
       isMobile: this.options.isMobile(),
@@ -45,6 +48,8 @@ export class WorkspaceShellHandoffEffectController {
       bootstrapFailed: this.options.bootstrapFailed(),
       snapshot: trustedStartupSnapshot,
       snapshotProjectsTrusted: trustedStartupSnapshot !== null,
+      startupProjectCatalogStage,
+      requiresStartupContentView: hasStartupProjects,
     });
 
     if (result.kind === 'degraded-to-project' && !activeProjectId && projects.length > 0) {
@@ -52,10 +57,12 @@ export class WorkspaceShellHandoffEffectController {
     }
   }
 
-  private resolveTrustedStartupSnapshot(): LaunchSnapshot | null {
+  private resolveTrustedStartupSnapshot(
+    startupProjectCatalogStage: 'unresolved' | 'partial' | 'resolved',
+  ): LaunchSnapshot | null {
     if (
       !this.options.trustedPrehydratedSnapshotVisible()
-      || this.options.startupProjectCatalogStage() !== 'partial'
+      || startupProjectCatalogStage !== 'partial'
     ) {
       return null;
     }

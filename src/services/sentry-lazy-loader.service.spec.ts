@@ -3,12 +3,15 @@ import { TestBed } from '@angular/core/testing';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { environment } from '../environments/environment';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../utils/browser-network-suspension';
+import { IDLE_SCHEDULE_CONFIG } from '../config/timeout.config';
 
 type MutableService = {
   pendingEvents: Array<Record<string, unknown>>;
   pendingUser: { id: string } | null;
   sentryModule: { set: (value: unknown) => void };
+  initSentry: () => Promise<void>;
   flushPendingEvents: () => void;
+  cleanupLazyInitScheduling: () => void;
   cleanupPendingFlushResume: () => void;
   buildRelease: () => string;
 };
@@ -20,6 +23,13 @@ const createService = (): SentryLazyLoaderService => {
   const service = new SentryLazyLoaderService();
   createdServices.push(service);
   return service;
+};
+
+const cleanupCreatedServices = (): void => {
+  for (const createdService of createdServices.splice(0)) {
+    mut(createdService).cleanupLazyInitScheduling();
+    mut(createdService).cleanupPendingFlushResume();
+  }
 };
 
 type SentryLazyLoaderStatic = {
@@ -82,9 +92,7 @@ function setVisibilityState(state: DocumentVisibilityState): void {
 }
 
 afterEach(() => {
-  for (const createdService of createdServices.splice(0)) {
-    mut(createdService).cleanupPendingFlushResume();
-  }
+  cleanupCreatedServices();
 });
 
 describe('SentryLazyLoaderService', () => {
@@ -270,6 +278,162 @@ describe('SentryLazyLoaderService triggerLazyInit', () => {
     service.triggerLazyInit();
 
     expect(infoSpy).toHaveBeenCalledTimes(1);
+  });
+
+  describe('workspace boot-stage scheduling', () => {
+    const originalDsn = environment.SENTRY_DSN;
+
+    beforeEach(() => {
+      (environment as { SENTRY_DSN: string }).SENTRY_DSN = 'https://dsn.example.invalid/1';
+      delete window.__NANOFLOW_BOOT_STAGE__;
+      vi.useFakeTimers();
+    });
+
+    afterEach(() => {
+      cleanupCreatedServices();
+      TestBed.resetTestingModule();
+      vi.unstubAllGlobals();
+      delete window.__NANOFLOW_BOOT_STAGE__;
+      vi.useRealTimers();
+      (environment as { SENTRY_DSN: string }).SENTRY_DSN = originalDsn;
+    });
+
+    it('launch-shell 阶段不应启动 Sentry，收到 ready 事件后才进入空闲初始化', () => {
+      const requestIdleCallbackSpy = vi.fn(() => 1);
+      vi.stubGlobal('requestIdleCallback', requestIdleCallbackSpy);
+      vi.stubGlobal('cancelIdleCallback', vi.fn());
+      window.__NANOFLOW_BOOT_STAGE__ = 'launch-shell';
+      const schedulingService = createService();
+
+      schedulingService.triggerLazyInit();
+      window.dispatchEvent(new CustomEvent('nanoflow:boot-stage', {
+        detail: { stage: 'launch-shell' },
+      }));
+
+      expect(requestIdleCallbackSpy).not.toHaveBeenCalled();
+
+      window.dispatchEvent(new CustomEvent('nanoflow:boot-stage', {
+        detail: { stage: 'ready' },
+      }));
+
+      expect(requestIdleCallbackSpy).toHaveBeenCalledTimes(1);
+      expect(requestIdleCallbackSpy).toHaveBeenCalledWith(expect.any(Function), {
+        timeout: IDLE_SCHEDULE_CONFIG.LONG_MS,
+      });
+    });
+
+    it('handoff 已写入时立即进入空闲初始化，重复触发保持幂等', () => {
+      const requestIdleCallbackSpy = vi.fn(() => 1);
+      vi.stubGlobal('requestIdleCallback', requestIdleCallbackSpy);
+      vi.stubGlobal('cancelIdleCallback', vi.fn());
+      window.__NANOFLOW_BOOT_STAGE__ = 'handoff';
+      const schedulingService = createService();
+
+      schedulingService.triggerLazyInit();
+      schedulingService.triggerLazyInit();
+
+      expect(requestIdleCallbackSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('启动阶段事件缺失时在 5 秒兜底后进入空闲初始化且不再重复调度', async () => {
+      const requestIdleCallbackSpy = vi.fn(() => 1);
+      vi.stubGlobal('requestIdleCallback', requestIdleCallbackSpy);
+      vi.stubGlobal('cancelIdleCallback', vi.fn());
+      window.__NANOFLOW_BOOT_STAGE__ = 'launch-shell';
+      const schedulingService = createService();
+
+      schedulingService.triggerLazyInit();
+      await vi.advanceTimersByTimeAsync(IDLE_SCHEDULE_CONFIG.LONG_MS - 1);
+      expect(requestIdleCallbackSpy).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(requestIdleCallbackSpy).toHaveBeenCalledTimes(1);
+
+      window.dispatchEvent(new CustomEvent('nanoflow:boot-stage', {
+        detail: { stage: 'ready' },
+      }));
+      expect(requestIdleCallbackSpy).toHaveBeenCalledTimes(1);
+    });
+
+    it('handoff 前捕获的异常保持排队，handoff 后的空闲初始化应完成上报且只初始化一次', async () => {
+      const idleCallback: { current: (() => void) | null } = { current: null };
+      const requestIdleCallbackSpy = vi.fn((callback: IdleRequestCallback) => {
+        idleCallback.current = callback as () => void;
+        return 7;
+      });
+      vi.stubGlobal('requestIdleCallback', requestIdleCallbackSpy);
+      vi.stubGlobal('cancelIdleCallback', vi.fn());
+      window.__NANOFLOW_BOOT_STAGE__ = 'launch-shell';
+      const schedulingService = createService();
+      const scope = createScopeMock();
+      const sentryMock = createSentryMock(scope);
+      const initSentry = vi.fn(async () => {
+        mut(schedulingService).sentryModule.set(sentryMock);
+        mut(schedulingService).flushPendingEvents();
+      });
+      mut(schedulingService).initSentry = initSentry;
+      const capturedError = new Error('startup failure before handoff');
+
+      schedulingService.captureException(capturedError, { operation: 'startup' });
+
+      expect(mut(schedulingService).pendingEvents).toHaveLength(1);
+      expect(initSentry).not.toHaveBeenCalled();
+      expect(sentryMock.captureException).not.toHaveBeenCalled();
+
+      window.__NANOFLOW_BOOT_STAGE__ = 'handoff';
+      window.dispatchEvent(new CustomEvent('nanoflow:boot-stage', {
+        detail: { stage: 'handoff' },
+      }));
+
+      expect(requestIdleCallbackSpy).toHaveBeenCalledTimes(1);
+      expect(initSentry).not.toHaveBeenCalled();
+
+      idleCallback.current?.();
+      await Promise.resolve();
+
+      expect(initSentry).toHaveBeenCalledTimes(1);
+      expect(sentryMock.captureException).toHaveBeenCalledWith(capturedError);
+      expect(scope.setExtra).toHaveBeenCalledWith('operation', 'startup');
+      expect(scope.setExtra).toHaveBeenCalledWith('delayedCapture', true);
+      expect(mut(schedulingService).pendingEvents).toHaveLength(0);
+    });
+
+    it('DestroyRef 销毁时应移除 boot-stage 监听并取消启动兜底', async () => {
+      const requestIdleCallbackSpy = vi.fn(() => 1);
+      vi.stubGlobal('requestIdleCallback', requestIdleCallbackSpy);
+      vi.stubGlobal('cancelIdleCallback', vi.fn());
+      window.__NANOFLOW_BOOT_STAGE__ = 'launch-shell';
+      TestBed.configureTestingModule({
+        providers: [SentryLazyLoaderService],
+      });
+      const destroyedService = TestBed.inject(SentryLazyLoaderService);
+
+      destroyedService.triggerLazyInit();
+      TestBed.resetTestingModule();
+
+      window.__NANOFLOW_BOOT_STAGE__ = 'ready';
+      window.dispatchEvent(new CustomEvent('nanoflow:boot-stage', {
+        detail: { stage: 'ready' },
+      }));
+      await vi.advanceTimersByTimeAsync(IDLE_SCHEDULE_CONFIG.LONG_MS);
+
+      expect(requestIdleCallbackSpy).not.toHaveBeenCalled();
+    });
+
+    it('销毁时应取消已经排队的空闲初始化', () => {
+      const requestIdleCallbackSpy = vi.fn(() => 7);
+      const cancelIdleCallbackSpy = vi.fn();
+      vi.stubGlobal('requestIdleCallback', requestIdleCallbackSpy);
+      vi.stubGlobal('cancelIdleCallback', cancelIdleCallbackSpy);
+      window.__NANOFLOW_BOOT_STAGE__ = 'ready';
+      const schedulingService = createService();
+
+      schedulingService.triggerLazyInit();
+      mut(schedulingService).cleanupLazyInitScheduling();
+
+      expect(requestIdleCallbackSpy).toHaveBeenCalledTimes(1);
+      expect(cancelIdleCallbackSpy).toHaveBeenCalledWith(7);
+    });
   });
 });
 

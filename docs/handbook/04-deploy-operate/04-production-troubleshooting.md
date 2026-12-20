@@ -2,7 +2,7 @@
 title: 生产排障
 status: canonical
 audience: operator
-last_verified: 2026-07-15
+last_verified: 2026-12-20
 category: deploy-operate
 source_paths:
   - docs/handbook/01-get-started/06-pwa-offline-and-error-recovery.md
@@ -18,6 +18,10 @@ source_paths:
   - src/services/storage-quota.service.ts
   - src/services/action-queue-storage.service.ts
   - src/services/action-queue-owner-storage.service.ts
+  - src/config/focus-database.config.ts
+  - src/config/focus.config.ts
+  - src/utils/indexeddb-open.ts
+  - src/utils/indexeddb-prewarm.ts
   - src/utils/supabase-error.ts
   - src/app/core/shell/workspace-shell-startup-entry-intent-sync.controller.ts
   - src/app/core/shell/workspace-shell-startup-widget-gate-mutation-effect.controller.ts
@@ -545,3 +549,13 @@ source_paths:
 ### 生产基线与更新提示核对（2026-12-20）
 
 发布冲突中心修复前，核对 Pages 当前生产部署与候选提交的祖先关系，保留已经部署的安全刷新修复，不能仅依据主分支名称覆盖更新的生产基线。版本检查与提示去重只影响后台更新调度，不替代同步成功证明。刷新检查点写入仍需要原屏障授权，账号、队列和快照任一无法验证时应停止刷新。验收需分别记录部署版本、普通页面实际加载版本、原账号队列及冲突状态；不得清理站点数据来获取通过结果。
+
+### Focus 模式 IndexedDB 预热（2026-12-20 候选）
+
+Focus 模式继续使用稳定的 IndexedDB 名称 `focus_mode`。本轮只是把数据库名称抽取到 `src/config/focus-database.config.ts`，没有改名、提升数据库版本、迁移表结构或新增部署变量。
+
+启动预热可能提前打开这个数据库。它不会删除 Black Box、Focus 偏好、离线音频、停泊任务缓存或同步元数据。看到预热相关日志，不应据此修改 Supabase、Cloudflare Pages 或环境变量，也不执行运维型数据库迁移。
+
+如果浏览器存储压力或其他标签页阻塞打开，先保留当前标签页和本地数据，关闭重复标签页后只刷新一次。出现存储失败提示时按本文的导出顺序处理，不要用清站点数据代替排障。
+
+这是源码级内部配置边界，不是生产部署验收结论。

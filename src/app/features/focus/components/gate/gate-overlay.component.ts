@@ -12,6 +12,7 @@ import {
   Component,
   HostListener,
   OnDestroy,
+  afterRenderEffect,
   computed,
   effect,
   inject,
@@ -20,6 +21,7 @@ import {
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { GateService } from '../../../../../services/gate.service';
+import { StartupGateHandoffReadinessService } from '../../../../../services/startup-gate-handoff-readiness.service';
 import { FullRecoveryDownloadService } from '../../../../../services/full-recovery-download.service';
 import { StrataService } from '../../../../../services/strata.service';
 import { AuthService } from '../../../../../services/auth.service';
@@ -388,6 +390,9 @@ export class GateOverlayComponent implements OnDestroy {
   readonly recoveryDownload = inject(FullRecoveryDownloadService);
   private readonly strataService = inject(StrataService);
   private readonly authService = inject(AuthService);
+  private readonly startupGateReadiness = inject(StartupGateHandoffReadinessService, {
+    optional: true,
+  });
   private readonly dynamicModal = inject(DynamicModalService);
   private readonly modalService = inject(ModalService);
 
@@ -427,6 +432,23 @@ export class GateOverlayComponent implements OnDestroy {
   });
 
   constructor() {
+    afterRenderEffect(() => {
+      this.startupGateReadiness?.revision?.();
+      const isActive = this.gateService.isActive();
+      const presentationOwnerId = this.authService.currentUserId();
+      this.authService.sessionInitialized?.();
+      const presentationOwnerFence =
+        `${presentationOwnerId ?? ''}:${this.authService.captureAuthIdentityFence?.() ?? ''}`;
+      if (!isActive || !presentationOwnerId) {
+        return;
+      }
+      const presentationToken = this.startupGateReadiness?.capturePresentationToken(
+        presentationOwnerId,
+        presentationOwnerFence,
+      ) ?? null;
+      this.startupGateReadiness?.markGatePresented(presentationToken);
+    });
+
     try {
       effect(() => {
         if (this.gateService.isActive()) {

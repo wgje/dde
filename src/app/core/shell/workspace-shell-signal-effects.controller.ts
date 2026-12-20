@@ -4,7 +4,6 @@ import {
 } from './workspace-shell-signal-effect-registrar.controller';
 import { WorkspaceShellAndroidWidgetSignalEffectsController } from './workspace-shell-android-widget-signal-effects.controller';
 import { WorkspaceShellFocusSyncSignalEffectsController } from './workspace-shell-focus-sync-signal-effects.controller';
-import { WorkspaceShellHandoffSignalEffectsController } from './workspace-shell-handoff-signal-effects.controller';
 import { WorkspaceShellSessionSyncSignalEffectsController } from './workspace-shell-session-sync-signal-effects.controller';
 import { WorkspaceShellStartupRouteSignalEffectsController } from './workspace-shell-startup-route-signal-effects.controller';
 import { WorkspaceShellStartupTierSignalEffectsController } from './workspace-shell-startup-tier-signal-effects.controller';
@@ -75,12 +74,6 @@ function createStartupSignalEffectGroups(
       syncAndroidWidgetBootstrapProcessing:
         options.syncAndroidWidgetBootstrapProcessing,
     }),
-    handoffSignalEffects: new WorkspaceShellHandoffSignalEffectsController({
-      effectRegistrar,
-      handoffEffect: options.handoffEffect,
-      isWorkspaceHandoffReady: options.isWorkspaceHandoffReady,
-      commitWorkspaceHandoff: options.commitWorkspaceHandoff,
-    }),
     startupRouteEffects: new WorkspaceShellStartupRouteSignalEffectsController({
       effectRegistrar,
       launchSnapshotController: options.launchSnapshotController,
@@ -127,8 +120,10 @@ function createRuntimeSignalEffectGroups(
   };
 }
 
-function createSignalEffectGroups(options: WorkspaceShellSignalEffectsControllerOptions) {
-  const effectRegistrar = createSignalEffectRegistrar(options);
+function createSignalEffectGroups(
+  options: WorkspaceShellSignalEffectsControllerOptions,
+  effectRegistrar: WorkspaceShellSignalEffectRegistrarController,
+) {
   return {
     ...createStartupSignalEffectGroups(options, effectRegistrar),
     ...createRuntimeSignalEffectGroups(options, effectRegistrar),
@@ -136,22 +131,70 @@ function createSignalEffectGroups(options: WorkspaceShellSignalEffectsController
 }
 
 export class WorkspaceShellSignalEffectsController {
+  private readonly effectRegistrar: WorkspaceShellSignalEffectRegistrarController;
   private readonly groups: ReturnType<typeof createSignalEffectGroups>;
+  private deferredSetupScheduled = false;
+  private deferredSetupCompleted = false;
+  private tornDown = false;
 
-  constructor(options: WorkspaceShellSignalEffectsControllerOptions) {
-    this.groups = createSignalEffectGroups(options);
+  constructor(private readonly options: WorkspaceShellSignalEffectsControllerOptions) {
+    const effectRegistrar = createSignalEffectRegistrar(options);
+    this.groups = createSignalEffectGroups(options, effectRegistrar);
+    this.effectRegistrar = effectRegistrar;
   }
 
   setup(): void {
-    this.groups.uiEffects.setup();
-    this.groups.startupRouteEffects.setupLaunchAndRoute();
+    if (this.tornDown) {
+      return;
+    }
+
+    this.groups.startupRouteEffects.setupRouteProjectSelection();
     this.groups.androidWidgetEffects.setup();
     this.groups.startupRouteEffects.setupStartupEntryIntent();
-    this.groups.handoffSignalEffects.setup();
+    this.groups.focusSyncEffects.setupOwnerChange();
+    this.groups.sessionSyncEffects.setupSessionTransitionHandlers();
+    this.registerHandoffReadySetupEffect();
+  }
+
+  private registerHandoffReadySetupEffect(): void {
+    this.effectRegistrar.register('deferred-signal-effects-setup', () => {
+      if (
+        this.tornDown
+        || this.deferredSetupScheduled
+        || this.deferredSetupCompleted
+        || this.options.destroyed()
+        || !this.options.isWorkspaceHandoffReady()
+      ) {
+        return;
+      }
+
+      this.deferredSetupScheduled = true;
+      queueMicrotask(() => {
+        this.deferredSetupScheduled = false;
+        if (this.tornDown || this.deferredSetupCompleted || this.options.destroyed()) {
+          return;
+        }
+
+        try {
+          this.setupDeferredGroups();
+        } catch (error) {
+          this.effectRegistrar.report('deferred-signal-effects-setup', error);
+        }
+      });
+    });
+  }
+
+  private setupDeferredGroups(): void {
+    this.deferredSetupCompleted = true;
+    this.groups.uiEffects.setup();
+    this.groups.startupRouteEffects.setupLaunchSnapshot();
     this.groups.focusSyncEffects.setupProbe();
     this.groups.startupTierEffects.setup();
     this.groups.sessionSyncEffects.setupEffects();
-    this.groups.focusSyncEffects.setupOwnerAndSyncPulse();
-    this.groups.sessionSyncEffects.setupSessionTransitionHandlers();
+    this.groups.focusSyncEffects.setupSyncPulse();
+  }
+
+  teardown(): void {
+    this.tornDown = true;
   }
 }

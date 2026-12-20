@@ -133,9 +133,7 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
       return { status: 'done' };
     }
 
-    if (this.currentSyncUserId !== (expectedUserId ?? null)) {
-      await this.syncCursorScope(expectedUserId ?? null);
-    }
+    await this.ensureSyncCursorReady(expectedUserId ?? null);
 
     if (!this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)) {
       this.logger.info('黑匣子拉取在 Realtime 订阅切换后跳过，避免旧会话覆盖当前视图');

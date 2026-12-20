@@ -37,7 +37,7 @@ import { UnfinishedItem } from './text-view.types';
       </header>
       
       @if (uiState.isTextUnfinishedOpen()) {
-        <div class="pb-2 overflow-y-auto grid grid-cols-1 animate-collapse-open"
+        <div class="pb-2 overflow-x-hidden overflow-y-auto grid grid-cols-1 animate-collapse-open"
              [ngClass]="{'max-h-48 gap-2': !isMobile(), 'max-h-36 gap-1': isMobile()}">
           @for (item of projectState.unfinishedItems(); track trackItem(item)) {
             <div class="unfinished-row p-2 bg-panel/50 dark:bg-stone-700/50 backdrop-blur-sm rounded-lg border border-retro-muted/20 dark:border-stone-600 hover:border-retro-rust hover:shadow-sm cursor-pointer group flex items-start gap-2 active:scale-[0.98] transition-all">

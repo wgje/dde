@@ -60,6 +60,8 @@ describe('GlobalErrorHandler', () => {
   });
 
   afterEach(() => {
+    document.querySelector('app-workspace-shell')?.remove();
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
 
@@ -87,6 +89,105 @@ describe('GlobalErrorHandler', () => {
     } finally {
       // @ts-ignore
       window.location = originalLocation;
+    }
+  });
+
+  it.each(['handoff', 'ready'] as const)('preserves the document on a late lazy-chunk failure at %s', async stage => {
+    document.body.appendChild(document.createElement('app-workspace-shell'));
+    const reloadSpy = vi.fn();
+    const originalLocation = window.location;
+    const originalBootStage = (window as Window & { __NANOFLOW_BOOT_STAGE__?: string }).__NANOFLOW_BOOT_STAGE__;
+    // @ts-ignore
+    delete window.location;
+    // @ts-ignore
+    window.location = { reload: reloadSpy };
+    window.__NANOFLOW_BOOT_STAGE__ = stage;
+
+    try {
+      service.handleError(new Error('Failed to fetch dynamically imported module: https://example.com/chunk.js'));
+
+      expect(reloadSpy).not.toHaveBeenCalled();
+      expect(loggerSpy.warn).toHaveBeenCalledWith(
+        'Chunk load error after workspace handoff; preserving current document',
+        { message: expect.stringContaining('Failed to fetch dynamically imported module'), bootStage: stage },
+      );
+      expect(sessionStorage.setItem).not.toHaveBeenCalledWith(
+        'chunk_load_error_reload_timestamp',
+        expect.any(String),
+      );
+      expect(sentryLoaderSpy.captureException).toHaveBeenCalledWith(
+        expect.any(Error), expect.objectContaining({ mechanism: 'late-lazy-chunk', bootStage: stage }),
+      );
+      const recovery = service.recoverableError();
+      expect(recovery?.options.map(option => option.id)).toEqual(['dismiss', 'reload']);
+      expect(recovery?.autoSelectIn).toBeUndefined();
+      service.handleError(new Error('Failed to fetch dynamically imported module: https://example.com/chunk.js'));
+      expect(service.recoverableError()).toBe(recovery);
+      recovery?.resolve('dismiss');
+      await Promise.resolve();
+      expect(reloadSpy).not.toHaveBeenCalled();
+    } finally {
+      // @ts-ignore
+      window.location = originalLocation;
+      if (originalBootStage === undefined) {
+        delete (window as Window & { __NANOFLOW_BOOT_STAGE__?: string }).__NANOFLOW_BOOT_STAGE__;
+      } else {
+        (window as Window & { __NANOFLOW_BOOT_STAGE__?: string }).__NANOFLOW_BOOT_STAGE__ = originalBootStage;
+      }
+    }
+  });
+
+  it('runs late chunk recovery only after the existing dialog explicitly requests it', async () => {
+    document.body.appendChild(document.createElement('app-workspace-shell'));
+    const originalBootStage = (window as Window & { __NANOFLOW_BOOT_STAGE__?: string }).__NANOFLOW_BOOT_STAGE__;
+    const forceClear = vi.fn();
+    const originalForceClear = (window as Window & { __NANOFLOW_FORCE_CLEAR_CACHE__?: () => void }).__NANOFLOW_FORCE_CLEAR_CACHE__;
+    (window as Window & { __NANOFLOW_BOOT_STAGE__?: string }).__NANOFLOW_BOOT_STAGE__ = 'ready';
+    (window as Window & { __NANOFLOW_FORCE_CLEAR_CACHE__?: () => void }).__NANOFLOW_FORCE_CLEAR_CACHE__ = forceClear;
+    try {
+      service.handleError(new Error('ChunkLoadError: Loading chunk 123 failed.'));
+      expect(forceClear).not.toHaveBeenCalled();
+      service.recoverableError()?.resolve('reload');
+      await Promise.resolve();
+      expect(forceClear).toHaveBeenCalledOnce();
+    } finally {
+      if (originalBootStage === undefined) delete (window as Window & { __NANOFLOW_BOOT_STAGE__?: string }).__NANOFLOW_BOOT_STAGE__;
+      else (window as Window & { __NANOFLOW_BOOT_STAGE__?: string }).__NANOFLOW_BOOT_STAGE__ = originalBootStage;
+      if (originalForceClear === undefined) delete (window as Window & { __NANOFLOW_FORCE_CLEAR_CACHE__?: () => void }).__NANOFLOW_FORCE_CLEAR_CACHE__;
+      else (window as Window & { __NANOFLOW_FORCE_CLEAR_CACHE__?: () => void }).__NANOFLOW_FORCE_CLEAR_CACHE__ = originalForceClear;
+    }
+  });
+
+  it('reports distinct late failures while keeping one recovery dialog', () => {
+    document.body.appendChild(document.createElement('app-workspace-shell'));
+    const originalBootStage = window.__NANOFLOW_BOOT_STAGE__;
+    window.__NANOFLOW_BOOT_STAGE__ = 'ready';
+    try {
+      const first = new Error('ChunkLoadError: Loading chunk 123 failed.');
+      const second = new Error('ChunkLoadError: Loading chunk 456 failed.');
+      service.handleError(first);
+      const recovery = service.recoverableError();
+      service.handleError(second);
+      expect(service.recoverableError()).toBe(recovery);
+      expect(sentryLoaderSpy.captureException).toHaveBeenCalledWith(first, expect.any(Object));
+      expect(sentryLoaderSpy.captureException).toHaveBeenCalledWith(second, expect.any(Object));
+    } finally {
+      window.__NANOFLOW_BOOT_STAGE__ = originalBootStage;
+    }
+  });
+
+  it('keeps runtime-skew recovery active in a ready workspace', () => {
+    document.body.appendChild(document.createElement('app-workspace-shell'));
+    const originalBootStage = window.__NANOFLOW_BOOT_STAGE__;
+    const recovery = vi.spyOn(service as unknown as { handleChunkLoadError(message: string): void }, 'handleChunkLoadError')
+      .mockImplementation(() => undefined);
+    window.__NANOFLOW_BOOT_STAGE__ = 'ready';
+    try {
+      service.handleError(new Error('JIT compiler unavailable'));
+      expect(recovery).toHaveBeenCalledOnce();
+      expect(service.recoverableError()).toBeNull();
+    } finally {
+      window.__NANOFLOW_BOOT_STAGE__ = originalBootStage;
     }
   });
 

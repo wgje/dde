@@ -106,4 +106,16 @@ describe('WorkspaceShellStartupRouteSignalEffectsController', () => {
 
     expect(startupEntryIntentController.sync).toHaveBeenCalledTimes(1);
   });
+
+  it('allows launch snapshot and route selection to be registered in separate startup phases', () => {
+    const { controller, register } = createController();
+
+    controller.setupRouteProjectSelection();
+    controller.setupLaunchSnapshot();
+
+    expect(register.mock.calls.map(([effectName]) => effectName)).toEqual([
+      'route-project-selection',
+      'launch-snapshot',
+    ]);
+  });
 });

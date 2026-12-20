@@ -72,4 +72,16 @@ describe('WorkspaceShellFocusSyncSignalEffectsController', () => {
     expect(tornDown.currentUserId).toHaveBeenCalledTimes(1);
     expect(tornDown.focusEntrySyncPulse.handleOwnerChange).not.toHaveBeenCalled();
   });
+
+  it('allows owner tracking and sync pulse registration to be split across startup phases', () => {
+    const { controller, register } = createController();
+
+    controller.setupOwnerChange();
+    controller.setupSyncPulse();
+
+    expect(register.mock.calls.map(([effectName]) => effectName)).toEqual([
+      'focus-entry-owner',
+      'sync-pulse',
+    ]);
+  });
 });

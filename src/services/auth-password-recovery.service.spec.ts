@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { Injector } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -13,9 +15,14 @@ const createClientMock = vi.hoisted(() => {
   vi.resetModules();
   return vi.fn();
 });
+const loadCreateClientMock = vi.hoisted(() => vi.fn());
 
 vi.mock('@supabase/supabase-js', () => ({
   createClient: createClientMock,
+}));
+
+vi.mock('./auth-password-recovery-sdk-loader', () => ({
+  loadPasswordRecoveryCreateClient: loadCreateClientMock,
 }));
 
 vi.mock('../environments/environment', () => ({
@@ -42,10 +49,12 @@ type RecoveryClientOptions = {
 type Deferred<T> = {
   promise: Promise<T>;
   resolve: (value: T) => void;
+  reject: (reason?: unknown) => void;
 };
 
 type RecoveryClientRecord = {
   dispose: ReturnType<typeof vi.fn>;
+  exchangeCodeForSession: ReturnType<typeof vi.fn>;
   signOut: ReturnType<typeof vi.fn>;
   storage: RecoveryStorage;
   storageKey: string;
@@ -53,10 +62,12 @@ type RecoveryClientRecord = {
 
 function deferred<T>(): Deferred<T> {
   let resolve!: (value: T) => void;
-  const promise = new Promise<T>(promiseResolve => {
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((promiseResolve, promiseReject) => {
     resolve = promiseResolve;
+    reject = promiseReject;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 }
 
 describe('AuthPasswordRecoveryService', () => {
@@ -80,6 +91,8 @@ describe('AuthPasswordRecoveryService', () => {
     updateTransportError = null;
     clients = [];
     createClientMock.mockReset();
+    loadCreateClientMock.mockReset();
+    loadCreateClientMock.mockResolvedValue(createClientMock);
     installSerializedWebLocks();
     installFakeSupabaseClients();
   });
@@ -161,17 +174,18 @@ describe('AuthPasswordRecoveryService', () => {
         await storage.removeItem(storageKey);
         return { error: signOutError };
       });
+      const exchangeCodeForSession = vi.fn(async () => {
+        if (exchangeGate) await exchangeGate.promise;
+        const verifier = await storage.getItem(`${storageKey}-code-verifier`);
+        if (!verifier) return { data: { session: null }, error: new Error('missing verifier') };
+        await storage.removeItem(`${storageKey}-code-verifier`);
+        await storage.setItem(storageKey, JSON.stringify(session));
+        return { data: { session }, error: null };
+      });
       const client = {
         auth: {
           dispose,
-          exchangeCodeForSession: vi.fn(async () => {
-            if (exchangeGate) await exchangeGate.promise;
-            const verifier = await storage.getItem(`${storageKey}-code-verifier`);
-            if (!verifier) return { data: { session: null }, error: new Error('missing verifier') };
-            await storage.removeItem(`${storageKey}-code-verifier`);
-            await storage.setItem(storageKey, JSON.stringify(session));
-            return { data: { session }, error: null };
-          }),
+          exchangeCodeForSession,
           getSession: vi.fn(async () => {
             const raw = await storage.getItem(storageKey);
             return { data: { session: raw ? JSON.parse(raw) : null }, error: null };
@@ -196,7 +210,7 @@ describe('AuthPasswordRecoveryService', () => {
           }),
         },
       };
-      clients.push({ dispose, signOut, storage, storageKey });
+      clients.push({ dispose, exchangeCodeForSession, signOut, storage, storageKey });
       return client;
     });
   }
@@ -219,6 +233,15 @@ describe('AuthPasswordRecoveryService', () => {
     return raw ? JSON.parse(raw) as Record<string, unknown> : null;
   }
 
+  function recoveryStorageKeys(storage: Storage): string[] {
+    const keys: string[] = [];
+    for (let index = 0; index < storage.length; index += 1) {
+      const key = storage.key(index);
+      if (key?.startsWith('nanoflow:auth-recovery:v1:')) keys.push(key);
+    }
+    return keys;
+  }
+
   it('uses isolated storage for PKCE recovery without changing the primary session', async () => {
     const service = createService();
     localStorage.setItem(primaryStorageKey, 'primary-session-b');
@@ -237,6 +260,108 @@ describe('AuthPasswordRecoveryService', () => {
     expect(localStorage.getItem(primaryStorageKey)).toBe('primary-session-b');
     expect(clients.every(client => client.storageKey !== primaryStorageKey)).toBe(true);
     expect(clients.every(client => client.dispose.mock.calls.length === 1)).toBe(true);
+  });
+
+  it('skips loading the recovery SDK when there is no callback or active attempt', async () => {
+    const service = createService();
+
+    await expect(service.prepareFromCurrentUrl()).resolves.toBe(false);
+    expect(loadCreateClientMock).not.toHaveBeenCalled();
+    expect(clients).toHaveLength(0);
+  });
+
+  it('fences a delayed SDK load when disposed before creating a callback client', async () => {
+    const service = createService();
+    const nonce = await issueRecovery(service);
+    const requestStorageKey = String(recoveryLedger(nonce)?.['requestStorageKey']);
+    const clientCount = clients.length;
+    const sdkLoad = deferred<typeof createClientMock>();
+    loadCreateClientMock.mockReturnValueOnce(sdkLoad.promise);
+    window.history.replaceState(null, '', `/reset-password?recovery_nonce=${nonce}&code=code-a`);
+
+    const preparation = service.prepareFromCurrentUrl();
+    await service.dispose();
+    sdkLoad.resolve(createClientMock);
+
+    await expect(preparation).resolves.toBe(false);
+    expect(clients).toHaveLength(clientCount);
+    expect(recoveryLedger(nonce)).toMatchObject({ state: 'issued' });
+    expect(localStorage.getItem(`${requestStorageKey}-code-verifier`)).toBe('verifier/recovery');
+  });
+
+  it('lets only the latest preparation continue after a shared delayed SDK load', async () => {
+    const service = createService();
+    const nonce = await issueRecovery(service);
+    const clientCount = clients.length;
+    const sdkLoad = deferred<typeof createClientMock>();
+    loadCreateClientMock.mockReturnValue(sdkLoad.promise);
+    window.history.replaceState(null, '', `/reset-password?recovery_nonce=${nonce}&code=code-a`);
+
+    const firstPreparation = service.prepareFromCurrentUrl();
+    const secondPreparation = service.prepareFromCurrentUrl();
+    sdkLoad.resolve(createClientMock);
+
+    await expect(firstPreparation).resolves.toBe(false);
+    await expect(secondPreparation).resolves.toBe(true);
+    expect(clients).toHaveLength(clientCount + 1);
+    expect(clients.at(-1)?.exchangeCodeForSession).toHaveBeenCalledTimes(1);
+    expect(recoveryLedger(nonce)?.['state']).toBe('session-ready');
+  });
+
+  it('keeps the issued recovery intact when the SDK load fails and succeeds on retry', async () => {
+    const service = createService();
+    const nonce = await issueRecovery(service);
+    const requestStorageKey = String(recoveryLedger(nonce)?.['requestStorageKey']);
+    const clientCount = clients.length;
+    const sdkError = new Error('recovery SDK chunk failed');
+    loadCreateClientMock.mockRejectedValueOnce(sdkError);
+    window.history.replaceState(null, '', `/reset-password?recovery_nonce=${nonce}&code=code-a`);
+
+    await expect(service.prepareFromCurrentUrl()).rejects.toBe(sdkError);
+    expect(clients).toHaveLength(clientCount);
+    expect(recoveryLedger(nonce)).toMatchObject({ state: 'issued' });
+    expect(localStorage.getItem(`${requestStorageKey}-code-verifier`)).toBe('verifier/recovery');
+
+    await expect(service.prepareFromCurrentUrl()).resolves.toBe(true);
+    expect(clients).toHaveLength(clientCount + 1);
+    expect(recoveryLedger(nonce)?.['state']).toBe('session-ready');
+  });
+
+  it('does not persist recovery state when the SDK load fails while issuing a request', async () => {
+    const service = createService();
+    const sdkError = new Error('recovery SDK chunk failed');
+    loadCreateClientMock.mockRejectedValueOnce(sdkError);
+
+    await expect(service.requestPasswordReset('user@example.com', window.location.origin))
+      .rejects.toBe(sdkError);
+    expect(clients).toHaveLength(0);
+    expect(recoveryStorageKeys(localStorage)).toEqual([]);
+    expect(recoveryStorageKeys(sessionStorage)).toEqual([]);
+
+    await expect(service.requestPasswordReset('user@example.com', window.location.origin))
+      .resolves.toBeUndefined();
+    expect(clients).toHaveLength(1);
+    expect(resetRedirectTo).toContain('recovery_nonce=');
+  });
+
+  it('keeps the Supabase SDK behind the narrow dynamic loader', () => {
+    const serviceSource = readFileSync(
+      join(process.cwd(), 'src/services/auth-password-recovery.service.ts'),
+      'utf8',
+    );
+    const loaderSource = readFileSync(
+      join(process.cwd(), 'src/services/auth-password-recovery-sdk-loader.ts'),
+      'utf8',
+    );
+
+    expect(serviceSource).toContain(
+      "import type { Session, SupabaseClient } from '@supabase/supabase-js';",
+    );
+    expect(serviceSource).not.toMatch(
+      /(?:^|\n)\s*import\s+(?!type\b)[^;]*?from ['"]@supabase\/supabase-js['"]/,
+    );
+    expect(serviceSource).not.toMatch(/\bimport\s*\(\s*['"]@supabase\/supabase-js['"]\s*\)/);
+    expect(loaderSource).toContain("import('@supabase/supabase-js')");
   });
 
   it('accepts the hash-routed PKCE callback and scrubs secrets without leaving the reset route', async () => {

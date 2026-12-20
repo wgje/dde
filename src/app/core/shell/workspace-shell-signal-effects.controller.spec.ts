@@ -10,6 +10,11 @@ type StartupTierTrackingTestOptions = {
   isStartupTierReady: (tier: 'p1' | 'p2') => boolean;
 };
 
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
 function createController(
   overrides: Partial<
     WorkspaceShellSignalEffectsControllerOptions & StartupTierTrackingTestOptions
@@ -36,7 +41,7 @@ function createController(
     syncAndroidWidgetBootstrapProcessing: vi.fn(),
     startupEntryIntentController: { sync: vi.fn() },
     handoffEffect: { sync: vi.fn() },
-    isWorkspaceHandoffReady: vi.fn(() => true),
+    isWorkspaceHandoffReady: vi.fn(() => false),
     commitWorkspaceHandoff: vi.fn(),
     focusProbeController: { sync: vi.fn() },
     coreDataLoaded: vi.fn(() => true),
@@ -64,13 +69,45 @@ function createController(
 }
 
 describe('WorkspaceShellSignalEffectsController', () => {
-  it('registers workspace shell effects and session transition handlers', () => {
-    const { controller, effects, options } = createController();
+  it('keeps critical startup listeners active and defers non-critical effects until handoff', async () => {
+    let handoffReady = false;
+    const { controller, effects, options } = createController({
+      isWorkspaceHandoffReady: vi.fn(() => handoffReady),
+    });
 
     controller.setup();
-    effects.forEach(run => run());
+    expect(effects).toHaveLength(6);
+    const handoffGate = effects.at(-1);
+    expect(handoffGate).toEqual(expect.any(Function));
+    expect(options.sessionTransition.setupSessionHandlers).toHaveBeenCalledTimes(1);
 
-    expect(effects).toHaveLength(19);
+    effects.slice(0, -1).forEach(run => run());
+    handoffGate?.();
+    await flushMicrotasks();
+
+    expect(effects).toHaveLength(6);
+    expect(options.modalEffects.syncRecoverableError).not.toHaveBeenCalled();
+    expect(options.launchSnapshotController.sync).not.toHaveBeenCalled();
+    expect(options.focusProbeController.sync).not.toHaveBeenCalled();
+    expect(options.startupTierHydration.markAuthReadyIfReady).not.toHaveBeenCalled();
+    expect(options.remoteCallbacks.registerIfReady).not.toHaveBeenCalled();
+    expect(options.syncPulseEffect.sync).not.toHaveBeenCalled();
+    expect(options.routeUrl).toHaveBeenCalledTimes(2);
+    expect(options.projects).toHaveBeenCalledTimes(1);
+    expect(options.activeProjectId).toHaveBeenCalledTimes(1);
+    expect(options.syncStateFromRoute).toHaveBeenCalledTimes(1);
+    expect(options.captureAndroidWidgetBootstrapFromRoute).toHaveBeenCalledWith('/projects/project-1');
+    expect(options.syncAndroidWidgetBootstrapProcessing).toHaveBeenCalledTimes(1);
+    expect(options.startupEntryIntentController.sync).toHaveBeenCalledTimes(1);
+    expect(options.focusEntrySyncPulse.handleOwnerChange).toHaveBeenCalledWith('user-1');
+
+    handoffReady = true;
+    handoffGate?.();
+    await flushMicrotasks();
+
+    expect(effects).toHaveLength(18);
+    effects.slice(6).forEach(run => run());
+
     expect(options.modalEffects.syncRecoverableError).toHaveBeenCalledTimes(1);
     expect(options.modalEffects.syncLoginRequest).toHaveBeenCalledTimes(1);
     expect(options.modalEffects.syncMigrationRequest).toHaveBeenCalledTimes(1);
@@ -83,8 +120,8 @@ describe('WorkspaceShellSignalEffectsController', () => {
     expect(options.captureAndroidWidgetBootstrapFromRoute).toHaveBeenCalledWith('/projects/project-1');
     expect(options.syncAndroidWidgetBootstrapProcessing).toHaveBeenCalledTimes(1);
     expect(options.startupEntryIntentController.sync).toHaveBeenCalledTimes(1);
-    expect(options.handoffEffect.sync).toHaveBeenCalledTimes(1);
-    expect(options.commitWorkspaceHandoff).toHaveBeenCalledTimes(1);
+    expect(options.handoffEffect.sync).not.toHaveBeenCalled();
+    expect(options.commitWorkspaceHandoff).not.toHaveBeenCalled();
     expect(options.focusProbeController.sync).toHaveBeenCalledTimes(1);
     expect(options.coreDataLoaded).toHaveBeenCalledTimes(1);
     expect(options.isStartupTierReady).toHaveBeenCalledWith('p1');
@@ -99,15 +136,53 @@ describe('WorkspaceShellSignalEffectsController', () => {
     expect(options.sessionTransition.setupSessionHandlers).toHaveBeenCalledTimes(1);
   });
 
-  it('does not commit workspace handoff until the boot stage is ready', () => {
+  it('runs deferred effect registration only once after handoff', async () => {
+    let handoffReady = false;
     const { controller, effects, options } = createController({
-      isWorkspaceHandoffReady: vi.fn(() => false),
+      isWorkspaceHandoffReady: vi.fn(() => handoffReady),
     });
 
     controller.setup();
-    effects.forEach(run => run());
+    const handoffGate = effects.at(-1);
+    handoffReady = true;
+    handoffGate?.();
+    await flushMicrotasks();
+    handoffGate?.();
+    await flushMicrotasks();
 
+    expect(effects).toHaveLength(18);
+    expect(options.modalEffects.syncRecoverableError).not.toHaveBeenCalled();
+    expect(options.handoffEffect.sync).not.toHaveBeenCalled();
     expect(options.commitWorkspaceHandoff).not.toHaveBeenCalled();
+  });
+
+  it('does not register deferred effects after destroy', async () => {
+    const { controller, effects } = createController({
+      destroyed: vi.fn(() => true),
+      isWorkspaceHandoffReady: vi.fn(() => true),
+    });
+
+    controller.setup();
+    effects.at(-1)?.();
+    await flushMicrotasks();
+
+    expect(effects).toHaveLength(6);
+  });
+
+  it('does not register scheduled deferred effects after teardown', async () => {
+    let handoffReady = false;
+    const { controller, effects } = createController({
+      isWorkspaceHandoffReady: vi.fn(() => handoffReady),
+    });
+
+    controller.setup();
+    const handoffGate = effects.at(-1);
+    handoffReady = true;
+    handoffGate?.();
+    controller.teardown();
+    await flushMicrotasks();
+
+    expect(effects).toHaveLength(6);
   });
 
   it('does not notify focus-entry owner changes after destroy', () => {
@@ -118,7 +193,7 @@ describe('WorkspaceShellSignalEffectsController', () => {
     controller.setup();
     effects.forEach(run => run());
 
-    expect(options.currentUserId).toHaveBeenCalledTimes(2);
+    expect(options.currentUserId).toHaveBeenCalledTimes(1);
     expect(options.focusEntrySyncPulse.handleOwnerChange).not.toHaveBeenCalled();
   });
 
@@ -164,10 +239,12 @@ describe('WorkspaceShellSignalEffectsController', () => {
     );
   });
 
-  it('keeps later signal effects running when one sync effect fails', () => {
+  it('keeps later signal effects running when one sync effect fails', async () => {
     const error = new Error('launch snapshot failed');
+    let handoffReady = false;
     const onEffectError = vi.fn();
     const { controller, effects, options } = createController({
+      isWorkspaceHandoffReady: vi.fn(() => handoffReady),
       launchSnapshotController: {
         sync: vi.fn(() => {
           throw error;
@@ -177,7 +254,11 @@ describe('WorkspaceShellSignalEffectsController', () => {
     });
 
     controller.setup();
-    expect(() => effects.forEach(run => run())).not.toThrow();
+    effects.slice(0, -1).forEach(run => run());
+    handoffReady = true;
+    effects.at(-1)?.();
+    await flushMicrotasks();
+    expect(() => effects.slice(6).forEach(run => run())).not.toThrow();
 
     expect(onEffectError).toHaveBeenCalledWith(
       'launch-snapshot',

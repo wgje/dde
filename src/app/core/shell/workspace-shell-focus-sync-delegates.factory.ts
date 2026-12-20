@@ -36,7 +36,7 @@ export function createWorkspaceShellFocusSyncDelegates({
     focusMountIntent: createFocusMountIntentDelegate(lazyHosts),
     ...pulseDelegates,
     mobileFocusGate: createMobileFocusGateDelegate(lazyHosts),
-    focusProbeController: createFocusProbeDelegate(lazyHosts),
+    focusProbeController: createFocusProbeDelegate(lazyHosts, mountState),
     startupTierHydration: createStartupTierHydrationDelegate(lazyHosts),
   };
 }
@@ -77,12 +77,16 @@ function createMobileFocusGateDelegate(
 
 function createFocusProbeDelegate(
   lazyHosts: WorkspaceShellFocusSyncLazyHost,
+  mountState: WorkspaceShellMountStateController,
 ): WorkspaceShellFocusProbeDelegate {
   return {
-    sync: () => lazyHosts.run(
-      host => host.focusProbeController.sync(),
-      FOCUS_SYNC_OPERATION_FAILURE_MESSAGE,
-    ),
+    sync: () => {
+      mountState.trackFocusProbeStartupSignals();
+      lazyHosts.run(
+        host => host.focusProbeController.sync(),
+        FOCUS_SYNC_OPERATION_FAILURE_MESSAGE,
+      );
+    },
   };
 }
 

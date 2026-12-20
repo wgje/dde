@@ -1,3 +1,4 @@
+import { signal } from '@angular/core';
 import type {
   WorkspaceShellSessionLaunchDelegatesOptions,
 } from './workspace-shell-session-launch-delegates.factory';
@@ -23,16 +24,31 @@ export interface WorkspaceShellSessionLaunchLazyDelegateControllerOptions {
 
 export class WorkspaceShellSessionLaunchLazyDelegateController
 implements WorkspaceShellSessionLaunchControllers {
+  private readonly delegateReady = signal(false);
   private readonly host: WorkspaceShellLazyDelegateCallHostController<
     WorkspaceShellSessionLaunchControllers
   >;
 
   readonly launchSnapshotController = {
-    sync: () => this.host.run(
-      delegate => delegate.launchSnapshotController.sync(),
-      SESSION_LAUNCH_ACTION_FAILURE_MESSAGE,
-      SESSION_LAUNCH_LOAD_FAILURE_MESSAGE,
-    ),
+    sync: () => {
+      if (this.delegateReady()) {
+        // Read snapshot signals inside the caller's effect after lazy loading.
+        this.host.runIfLoaded(
+          delegate => delegate.launchSnapshotController.sync(),
+          SESSION_LAUNCH_ACTION_FAILURE_MESSAGE,
+        );
+        return;
+      }
+
+      this.host.run(
+        delegate => {
+          this.delegateReady.set(true);
+          delegate.launchSnapshotController.sync();
+        },
+        SESSION_LAUNCH_ACTION_FAILURE_MESSAGE,
+        SESSION_LAUNCH_LOAD_FAILURE_MESSAGE,
+      );
+    },
   };
 
   readonly sessionTransition = {

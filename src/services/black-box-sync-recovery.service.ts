@@ -2,7 +2,9 @@ import { FOCUS_CONFIG } from '../config/focus.config';
 import { type BlackBoxEntry } from '../models/focus';
 import { blackBoxEntriesMap } from '../state/focus-stores';
 import { openIndexedDBAdaptive } from '../utils/indexeddb-open';
+import { acquirePrewarmedIndexedDatabase } from '../utils/indexeddb-prewarm';
 import { isValidUUID } from '../utils/validation';
+import { pushStartupTrace } from '../utils/startup-trace';
 import { type BlackBoxSyncCursor } from './black-box-sync-cursor';
 import { BlackBoxSyncLifecycleLayer } from './black-box-sync-lifecycle.service';
 import { type RetryQueueHandler } from './black-box-sync.types';
@@ -162,22 +164,32 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
     if (this.db) return;
     if (this.initIndexedDBPromise) return this.initIndexedDBPromise;
 
+    const startedAt = this.monotonicNowMs();
+    const requiredStores = [
+      this.STORE_NAME,
+      FOCUS_CONFIG.IDB_STORES.OFFLINE_AUDIO_CACHE,
+      FOCUS_CONFIG.IDB_STORES.FOCUS_PREFERENCES,
+      FOCUS_CONFIG.IDB_STORES.SYNC_METADATA,
+      FOCUS_CONFIG.IDB_STORES.PARKED_TASKS,
+    ];
     this.initIndexedDBPromise = (async () => {
       try {
         this.db = await openIndexedDBAdaptive({
           dbName: this.IDB_NAME,
           targetVersion: this.IDB_VERSION,
-          requiredStores: [
-            this.STORE_NAME,
-            FOCUS_CONFIG.IDB_STORES.OFFLINE_AUDIO_CACHE,
-            FOCUS_CONFIG.IDB_STORES.FOCUS_PREFERENCES,
-            FOCUS_CONFIG.IDB_STORES.SYNC_METADATA,
-            FOCUS_CONFIG.IDB_STORES.PARKED_TASKS
-          ],
+          requiredStores,
           ensureStores: db => this.ensureFocusModeStores(db),
+          prewarmedDatabase: acquirePrewarmedIndexedDatabase(this.IDB_NAME),
         });
+        this.attachFocusModeDatabaseLifecycle(this.db);
         this.logger.debug('IndexedDB opened for focus mode', { version: this.db.version });
-        await this.loadLastSyncTime(this.currentSyncUserId);
+        pushStartupTrace('blackbox.idb_open_complete', {
+          durationMs: this.elapsedMsSince(startedAt),
+          ok: true,
+          version: this.db.version,
+          storeCount: this.db.objectStoreNames?.length ?? 0,
+          requiredStoreCount: requiredStores.length,
+        });
       } catch (error) {
         // 【H-13】Only null out the cached promise on failure so that a
         // subsequent call retries initialization. On success, keep the
@@ -186,11 +198,28 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
         // race where concurrent callers would each trigger a new open).
         this.initIndexedDBPromise = null;
         this.logger.error('Failed to open IndexedDB for focus mode', error instanceof Error ? error.message : String(error));
+        pushStartupTrace('blackbox.idb_open_complete', {
+          durationMs: this.elapsedMsSince(startedAt),
+          ok: false,
+          version: null,
+          storeCount: 0,
+          requiredStoreCount: requiredStores.length,
+        });
         throw error;
       }
     })();
 
     return this.initIndexedDBPromise;
+  }
+
+  private attachFocusModeDatabaseLifecycle(db: IDBDatabase): void {
+    db.addEventListener('versionchange', () => {
+      db.close();
+      if (this.db === db) {
+        this.db = null;
+        this.initIndexedDBPromise = null;
+      }
+    }, { once: true });
   }
 
   protected ensureFocusModeStores(db: IDBDatabase): void {
@@ -222,46 +251,98 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
   /**
    * 从 IndexedDB 加载上次同步时间
    */
-  protected async loadLastSyncTime(userId: string | null = this.currentSyncUserId): Promise<void> {
-    if (!this.db) return;
-
-    if (!userId) {
-      this.lastSyncTime = null;
+  protected async loadLastSyncTime(
+    userId: string | null = this.currentSyncUserId,
+    expectedSyncCursorGeneration: number = this.syncCursorLoadGeneration,
+  ): Promise<void> {
+    const startedAt = this.monotonicNowMs();
+    if (!this.db) {
+      this.traceSyncCursorLoadComplete(startedAt, false, false, false, 'database-unavailable');
       return;
     }
+    if (!userId) {
+      this.lastSyncTime = null;
+      this.traceSyncCursorLoadComplete(startedAt, true, false, false, 'no-owner');
+      return;
+    }
+    await this.readStoredSyncCursor(userId, expectedSyncCursorGeneration, startedAt);
+  }
 
+  private readStoredSyncCursor(
+    userId: string,
+    expectedSyncCursorGeneration: number,
+    startedAt: number,
+  ): Promise<void> {
     return new Promise((resolve) => {
       try {
         const tx = this.db!.transaction(this.SYNC_METADATA_STORE, 'readonly');
         const store = tx.objectStore(this.SYNC_METADATA_STORE);
         const request = store.get(this.getLastSyncTimeKey(userId));
-
         request.onsuccess = () => {
-          if (this.currentSyncUserId !== userId) {
-            resolve();
-            return;
-          }
-
-          if (request.result) {
-            this.lastSyncCursor = this.parseStoredSyncCursor(request.result.value);
-            this.lastSyncTime = this.lastSyncCursor?.updatedAt ?? null;
-            this.logger.debug(`Loaded lastSyncTime: ${this.lastSyncTime}`);
-          } else {
-            this.lastSyncCursor = null;
-            this.lastSyncTime = null;
-          }
-          resolve();
+          this.applyStoredSyncCursor(
+            request,
+            userId,
+            expectedSyncCursorGeneration,
+            startedAt,
+            resolve,
+          );
         };
-
         request.onerror = () => {
           this.logger.warn('Failed to load lastSyncTime');
+          this.traceSyncCursorLoadComplete(startedAt, false, false, false, 'read-failed');
           resolve();
         };
       } catch (e) {
         // 降级处理：Store 可能不存在（首次升级前）
         this.logger.debug('IndexedDB store 不存在', { error: e });
+        this.traceSyncCursorLoadComplete(startedAt, false, false, false, 'request-failed');
         resolve();
       }
+    });
+  }
+
+  private applyStoredSyncCursor(
+    request: IDBRequest,
+    userId: string,
+    expectedSyncCursorGeneration: number,
+    startedAt: number,
+    resolve: () => void,
+  ): void {
+    if (
+      this.currentSyncUserId !== userId
+      || expectedSyncCursorGeneration !== this.syncCursorLoadGeneration
+    ) {
+      this.traceSyncCursorLoadComplete(startedAt, true, false, true, 'stale-scope');
+      resolve();
+      return;
+    }
+
+    const found = Boolean(request.result);
+    if (request.result) {
+      this.lastSyncCursor = this.parseStoredSyncCursor(request.result.value);
+      this.lastSyncTime = this.lastSyncCursor?.updatedAt ?? null;
+      this.logger.debug(`Loaded lastSyncTime: ${this.lastSyncTime}`);
+    } else {
+      this.lastSyncCursor = null;
+      this.lastSyncTime = null;
+    }
+    this.traceSyncCursorLoadComplete(startedAt, true, found, false);
+    resolve();
+  }
+
+  private traceSyncCursorLoadComplete(
+    startedAt: number,
+    ok: boolean,
+    found: boolean,
+    stale: boolean,
+    reason?: string,
+  ): void {
+    pushStartupTrace('blackbox.cursor_load_complete', {
+      durationMs: this.elapsedMsSince(startedAt),
+      ok,
+      found,
+      stale,
+      ...(reason ? { reason } : {}),
     });
   }
 
@@ -317,13 +398,71 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
     });
   }
 
+  protected async ensureSyncCursorReady(userId: string | null): Promise<void> {
+    if (this.currentSyncUserId !== userId) {
+      await this.syncCursorScope(userId);
+      return;
+    }
+    if (this.syncCursorLoadUserId === userId && this.syncCursorLoadPromise) {
+      await this.syncCursorLoadPromise;
+      return;
+    }
+    await this.startSyncCursorLoad(userId);
+  }
+
   protected async syncCursorScope(userId: string | null): Promise<void> {
+    if (
+      this.currentSyncUserId === userId
+      && this.syncCursorLoadUserId === userId
+      && this.syncCursorLoadPromise
+    ) {
+      await this.syncCursorLoadPromise;
+      return;
+    }
+
     this.currentSyncUserId = userId;
     this.lastSyncTime = null;
     this.lastSyncCursor = null;
     this.lastPullTime = 0;
     this.lastResumePullAt = 0;
-    await this.loadLastSyncTime(userId);
+    await this.startSyncCursorLoad(userId);
+  }
+
+  private startSyncCursorLoad(userId: string | null): Promise<void> {
+    const generation = ++this.syncCursorLoadGeneration;
+    const startedAt = this.monotonicNowMs();
+    this.syncCursorLoadUserId = userId;
+    const load = (async () => {
+      if (userId === null) {
+        this.lastSyncCursor = null;
+        this.lastSyncTime = null;
+        return;
+      }
+
+      await this.initIndexedDB();
+      if (
+        generation !== this.syncCursorLoadGeneration
+        || this.currentSyncUserId !== userId
+      ) {
+        return;
+      }
+
+      await this.loadLastSyncTime(userId, generation);
+    })().catch((error: unknown) => {
+      if (this.syncCursorLoadGeneration === generation) {
+        this.syncCursorLoadPromise = null;
+        this.syncCursorLoadUserId = undefined;
+      }
+      // Cursor hydration is an optimization. If IndexedDB is unavailable,
+      // remote pull falls back to a full LWW reconciliation from baseline.
+      this.logger.debug('黑匣子同步游标加载延后', {
+        userId,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      this.traceSyncCursorLoadComplete(startedAt, false, false, false, 'database-unavailable');
+    });
+    this.syncCursorLoadPromise = load;
+    return load;
   }
 
   /**

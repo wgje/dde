@@ -426,7 +426,7 @@ describe('Cloudflare migration artifact contracts', () => {
     }
   });
 
-  it('runs the canonical origin gate before resource hints and cleans stale SW caches once', () => {
+  it('runs the canonical origin gate before resource hints and retains explicit cache recovery', () => {
     const indexHtml = read('index.html');
     const gateIndex = indexHtml.indexOf('id="canonical-origin-gate"');
 

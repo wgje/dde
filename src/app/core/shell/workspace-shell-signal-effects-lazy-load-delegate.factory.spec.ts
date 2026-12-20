@@ -51,6 +51,76 @@ describe('createWorkspaceShellSignalEffectsLazyLoadDelegate', () => {
     expect(signalEffects.setup).toHaveBeenCalledTimes(2);
   });
 
+  it('reports outer host import rejection through onSetupFailure with the load-start owner scope', async () => {
+    const error = new Error('signal effects outer host chunk missing');
+    const ownerScope = { ownerId: 'user-1', ownerFence: 'user-1:fence-1' };
+    const signalEffects = createSignalEffectsHost();
+    const onSetupFailure = vi.fn();
+    const captureStartupOwnerScope = vi.fn(() => ownerScope);
+    const createSignalEffectsLazyLoadHost = vi.fn()
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce(signalEffects);
+    const delegate = createWorkspaceShellSignalEffectsLazyLoadDelegate({
+      captureStartupOwnerScope,
+      createSignalEffectsLazyLoadHost,
+      onSetupFailure,
+      warn: vi.fn(),
+    });
+
+    void delegate.setup();
+    await flushMicrotasks();
+    expect(onSetupFailure).toHaveBeenCalledOnce();
+    expect(onSetupFailure).toHaveBeenCalledWith(ownerScope);
+
+    void delegate.setup();
+    await flushMicrotasks();
+    expect(captureStartupOwnerScope).toHaveBeenCalledTimes(2);
+    expect(signalEffects.setup).toHaveBeenCalledOnce();
+  });
+
+  it('captures late owner scope when auth arrives before reporting an outer load rejection', async () => {
+    const error = new Error('signal effects outer host chunk missing');
+    const ownerScope = { ownerId: 'user-1', ownerFence: 'user-1:fence-late' };
+    const onSetupFailure = vi.fn();
+    const captureStartupOwnerScope = vi.fn()
+      .mockReturnValueOnce(null)
+      .mockReturnValue(ownerScope);
+    const delegate = createWorkspaceShellSignalEffectsLazyLoadDelegate({
+      captureStartupOwnerScope,
+      createSignalEffectsLazyLoadHost: vi.fn().mockRejectedValue(error),
+      onSetupFailure,
+      warn: vi.fn(),
+    });
+
+    void delegate.setup();
+    await flushMicrotasks();
+
+    expect(captureStartupOwnerScope).toHaveBeenCalledTimes(2);
+    expect(onSetupFailure).toHaveBeenCalledWith(ownerScope);
+  });
+
+  it('forwards an unexpected outer setup throw through onSetupFailure', async () => {
+    const error = new Error('signal effects host setup failed');
+    const ownerScope = { ownerId: 'user-1', ownerFence: 'user-1:fence-1' };
+    const signalEffects = createSignalEffectsHost();
+    vi.mocked(signalEffects.setup).mockImplementation(() => {
+      throw error;
+    });
+    const onSetupFailure = vi.fn();
+    const delegate = createWorkspaceShellSignalEffectsLazyLoadDelegate({
+      captureStartupOwnerScope: () => ownerScope,
+      createSignalEffectsLazyLoadHost: vi.fn().mockResolvedValue(signalEffects),
+      onSetupFailure,
+      warn: vi.fn(),
+    });
+
+    await delegate.setup();
+    await flushMicrotasks();
+
+    expect(onSetupFailure).toHaveBeenCalledOnce();
+    expect(onSetupFailure).toHaveBeenCalledWith(ownerScope);
+  });
+
   it('warns and allows retrying after the signal effects lazy host chunk fails', async () => {
     const error = new Error('signal effects lazy host chunk missing');
     const signalEffects = createSignalEffectsHost();

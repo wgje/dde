@@ -29,6 +29,9 @@
     "widget-bootstrap"
   ],
   "exceptions": {
+    "app-deferred-flow-view": "Workspace-only lazy boundary extracted from ProjectShell to keep GoJS out of the eager route closure. It retains the existing entry, loading and failure states. No isolated fixture mounts this boundary; full workspace startup and Flow navigation require integration acceptance.",
+    "app-deferred-parking-dock": "Workspace-only timer defer boundary around the existing ParkingDock orchestrator. Its authenticated workspace integration has no isolated fixture; dock leaf fixtures do not claim coverage of this boundary.",
+    "app-deferred-parking-notice": "Workspace-only idle defer boundary around the existing ParkingNotice. Its startup scheduling has no isolated fixture and is verified through workspace integration acceptance.",
     "recovery-evidence-entry": "Non-Angular early recovery entry. Standalone fixture at recovery-evidence.html?preview=fixture mounts the real DOM entry with synthetic statuses and performs zero auth, storage, reader, or network access.",
     "app-flow-view": "Full GoJS workspace orchestrator remains in the ordinary Demo. This change only wires the real toolbar navigation TemplateRef into the real detail drawer; flow/detail-parked-mobile and flow-controls/toolbar-mobile fixtures cover those actual children, boundary anchoring and callbacks, not full canvas integration.",
     "app-project-shell": "ordinary Demo structural shell",

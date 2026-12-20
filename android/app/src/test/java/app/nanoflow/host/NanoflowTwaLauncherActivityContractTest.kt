@@ -18,6 +18,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import org.junit.runner.RunWith
 import org.robolectric.Robolectric
@@ -282,12 +283,30 @@ class NanoflowTwaLauncherActivityContractTest {
   }
 
   @Test
-  fun `onNewIntent retires the previous generation before relaunching`() {
+  fun `only explicit nanoflow widget intents request onNewIntent relaunch`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val bareLauncher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val foreignScheme = Intent(Intent.ACTION_VIEW, Uri.parse("https://nanoflow.pages.dev/"))
+    val widgetIntent = NanoflowTwaLauncherActivity.intentForWidget(
+      context,
+      342,
+      NanoFlowLaunchIntent.OPEN_WORKSPACE,
+    )
+
+    assertFalse(shouldRelaunchFromNewIntent(bareLauncher))
+    assertFalse(shouldRelaunchFromNewIntent(foreignScheme))
+    assertTrue(shouldRelaunchFromNewIntent(widgetIntent))
+  }
+
+  @Test
+  fun `widget onNewIntent retires the previous generation before relaunching`() {
     val body = functionBody("override fun onNewIntent")
+    val guardIndex = body.indexOf("shouldRelaunchFromNewIntent(intent)")
     val retireIndex = body.indexOf("retireGeneration()")
     val launchIndex = body.indexOf("launchFromCurrentIntent()")
 
-    assertTrue(retireIndex >= 0, "onNewIntent must retire the previous generation")
+    assertTrue(guardIndex >= 0, "onNewIntent must classify ordinary and widget intents")
+    assertTrue(retireIndex > guardIndex, "widget intents must retire the previous generation")
     assertTrue(launchIndex > retireIndex, "the previous generation must retire before relaunch")
   }
 
@@ -440,6 +459,58 @@ class NanoflowTwaLauncherActivityContractTest {
   }
 
   @Test
+  fun `bare launcher and foreign scheme new intents preserve URL generation and launch count`() {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    val widgetIntent = NanoflowTwaLauncherActivity.intentForWidget(
+      context,
+      342,
+      NanoFlowLaunchIntent.OPEN_WORKSPACE,
+    )
+    val expectedUri = bootstrapLaunchUri()
+    ShadowLog.clear()
+    NanoflowTwaLauncherActivity.widgetLaunchUriBuilderForTest = { _, _, _, _, _, _, _ -> expectedUri }
+    try {
+      val controller = Robolectric.buildActivity(
+        NanoflowTwaLauncherActivity::class.java,
+        widgetIntent,
+      ).setup()
+      val activity = controller.get()
+      val launcher = awaitTwaLauncher(
+        activity,
+        previous = null,
+        expectedSessionId = BOOTSTRAP_TWA_SESSION_ID,
+      )
+      shadowOf(Looper.getMainLooper()).idle()
+      val cachedUri = assertNotNull(readCachedLaunchUri(activity))
+      val coordinator = assertNotNull(readLaunchCoordinator(activity))
+      val generation = readLaunchGeneration(coordinator)
+      val launchCount = launchStartedCount()
+      assertSame(expectedUri, cachedUri)
+      assertEquals(1, launchCount)
+
+      val ignoredIntents = listOf(
+        Intent(Intent.ACTION_MAIN)
+          .addCategory(Intent.CATEGORY_LAUNCHER)
+          .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED),
+        Intent(Intent.ACTION_VIEW, Uri.parse("https://nanoflow.pages.dev/")),
+      )
+      ignoredIntents.forEach { ignoredIntent ->
+        deliverNewIntent(activity, ignoredIntent)
+        shadowOf(Looper.getMainLooper()).idle()
+
+        assertSame(expectedUri, readCachedLaunchUri(activity))
+        assertSame(coordinator, readLaunchCoordinator(activity))
+        assertEquals(generation, readLaunchGeneration(coordinator))
+        assertEquals(launchCount, launchStartedCount())
+        assertSame(launcher, readTwaLauncher(activity))
+      }
+      controller.destroy()
+    } finally {
+      NanoflowTwaLauncherActivity.resetLaunchTestState()
+    }
+  }
+
+  @Test
   fun `launcher telemetry records session policy and URL classifications without URL or ticket values`() {
     val launchUri = bootstrapLaunchUri()
     val telemetry = telemetryFieldsFor(launchUri)
@@ -509,6 +580,24 @@ class NanoflowTwaLauncherActivityContractTest {
     val field = NanoflowTwaLauncherActivity::class.java.getDeclaredField("cachedLaunchUri")
     field.isAccessible = true
     return field.get(activity) as Uri?
+  }
+
+  private fun readLaunchCoordinator(activity: NanoflowTwaLauncherActivity): Any? {
+    val field = NanoflowTwaLauncherActivity::class.java.getDeclaredField("launchCoordinator")
+    field.isAccessible = true
+    return field.get(activity)
+  }
+
+  private fun readLaunchGeneration(coordinator: Any): Long {
+    val field = coordinator.javaClass.getDeclaredField("generation")
+    field.isAccessible = true
+    return field.getLong(coordinator)
+  }
+
+  private fun launchStartedCount(): Int {
+    return ShadowLog.getLogsForTag("NanoFlowWidget").count { log ->
+      log.msg.contains("\"event\":\"widget_twa_launch_started\"")
+    }
   }
 
   // Pinned ABH 2.5.0 keeps the last launcher in this field; the lifecycle test verifies the actual constructed session id.

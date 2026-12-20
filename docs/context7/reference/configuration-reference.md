@@ -2,10 +2,11 @@
 title: Configuration Reference
 status: canonical
 audience: ai-agent, maintainer
-last_verified: 2026-06-09
+last_verified: 2026-12-20
 source_paths:
   - src/config/sync.config.ts
   - src/config/focus.config.ts
+  - src/config/focus-database.config.ts
   - src/config/parking.config.ts
   - src/config/layout.config.ts
   - src/config/timeout.config.ts
@@ -142,6 +143,9 @@ Source: `src/config/focus.config.ts`.
 | `FOCUS_CONFIG.SPEECH_TO_TEXT.DAILY_QUOTA` | `50` | Daily transcription quota. |
 | `FOCUS_CONFIG.SPEECH_TO_TEXT.EDGE_FUNCTION_NAME` | `'transcribe'` | Supabase Edge Function name. |
 | `FOCUS_CONFIG.SPEECH_TO_TEXT.MAX_FILE_SIZE` | 25 MB | Groq upload limit. |
+| `FOCUS_CONFIG.SYNC.IDB_NAME` | `focus_mode` through `FOCUS_MODE_DATABASE_NAME` | Stable IndexedDB namespace for Focus, Black Box, offline audio, parked-task cache and Focus sync metadata. |
+
+The Focus database identifier is now sourced from `src/config/focus-database.config.ts`. Extracting the constant does not rename, bump or migrate the database. Startup prewarming may open `focus_mode` earlier, but it does not clear stores, create a deployment action or require operators to set a new environment variable.
 
 ## Parking Configuration
 

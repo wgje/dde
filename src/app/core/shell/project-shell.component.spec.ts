@@ -245,6 +245,33 @@ describe('ProjectShellComponent content resize lifecycle', () => {
 });
 
 describe('ProjectShellComponent flow view loading contract', () => {
+  it('首屏文本栏在首轮模板检查时开始加载，并保留既有错误恢复 UI', () => {
+    const template = readFileSync(
+      join(process.cwd(), 'src/app/core/shell/project-shell.component.html'),
+      'utf-8',
+    );
+    const textSurfaceStart = template.indexOf('<!-- @defer 块用于懒加载视图组件 -->');
+    const textSurfaceEnd = template.indexOf('</div><!-- /text-col-inner -->');
+    expect(textSurfaceStart).toBeGreaterThanOrEqual(0);
+    expect(textSurfaceEnd).toBeGreaterThan(textSurfaceStart);
+    const textSurface = template.slice(textSurfaceStart, textSurfaceEnd);
+
+    expect(textSurface).toContain('@defer (when true)');
+    expect(textSurface).toContain('@placeholder { }');
+    expect(textSurface).not.toContain('animate-spin');
+    expect((template.match(/<app-text-view\s/g) ?? [])).toHaveLength(1);
+    expect(textSurface).toContain('文本视图加载失败');
+    expect(textSurface).toContain('reloadPage()');
+    expect(textSurface).toContain('reportTextViewLoadFailure()');
+
+    const textViewSource = readFileSync(
+      join(process.cwd(), 'src/app/features/text/components/text-view.component.ts'),
+      'utf-8',
+    );
+    expect(textViewSource).toContain('afterRenderEffect(() =>');
+    expect(textViewSource).toContain('markStartupContentViewPresented(scope)');
+  });
+
   it('Shell 首屏组件不得在构造期直接注入 TaskOperationAdapterService', () => {
     const startupFiles = [
       'src/workspace-shell.component.ts',
@@ -274,16 +301,19 @@ describe('ProjectShellComponent flow view loading contract', () => {
     const flowColumnStart = template.indexOf('<!-- Flow Column - 移动端条件渲染，桌面端始终显示 -->');
     expect(flowColumnStart).toBeGreaterThanOrEqual(0);
 
-    const flowColumnEnd = template.indexOf('@defer (on timer(300))', flowColumnStart);
+    const flowColumnEnd = template.indexOf('<!-- 停泊坞', flowColumnStart);
     expect(flowColumnEnd).toBeGreaterThan(flowColumnStart);
 
     const flowColumn = template.slice(flowColumnStart, flowColumnEnd);
-    expect(flowColumn).toContain('@defer (when shouldLoadFlowNow(); prefetch when shouldPrefetchFlowChunk())');
+    expect(flowColumn).toContain('<app-deferred-flow-view');
     expect(flowColumn).not.toMatch(/@if \(!uiState\.isMobile\(\)\) \{\s*<app-flow-view/s);
 
-    const deferStart = flowColumn.indexOf('@defer (when shouldLoadFlowNow(); prefetch when shouldPrefetchFlowChunk())');
-    const appFlowViewStart = flowColumn.indexOf('<app-flow-view', deferStart);
-    expect(appFlowViewStart).toBeGreaterThan(deferStart);
+    const deferredFlowSource = readFileSync(
+      join(process.cwd(), 'src/app/core/shell/deferred-flow-view.component.ts'),
+      'utf-8',
+    );
+    expect(deferredFlowSource).toContain('@defer (when loadNow; prefetch when prefetch)');
+    expect(deferredFlowSource).toContain('<app-flow-view');
   });
 
   it('移动端 Flow 列必须通过 activeView 条件挂载，避免隐藏保活 GoJS 实例', () => {

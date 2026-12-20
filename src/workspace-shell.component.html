@@ -29,7 +29,8 @@
     @defer (when template.state.focusSyncControllers.mountState.shouldMountFocusMode(); prefetch on immediate) {
       <app-focus-mode></app-focus-mode>
     } @error {
-      <!-- 专注模式 chunk 加载失败，静默降级（不阻塞主流程） -->
+      <!-- 专注模式 chunk 加载失败时幂等上报，由现有启动恢复分支释放 loader。 -->
+      {{ template.state.focusSyncControllers.mountState.reportFocusModeLoadFailure() }}
     }
   </app-workspace-overlays>
 
@@ -108,7 +109,7 @@
 
   <!-- Left Sidebar: Project List -->
   <app-workspace-sidebar>
-    @defer (on immediate) {
+    @defer (when !template.state.isMobile() || template.state.isSidebarOpen() || bootStage.isWorkspaceHandoffReady()) {
       <app-workspace-sidebar-panel [template]="template" />
     } @placeholder {
       <aside data-testid="workspace-sidebar-placeholder"

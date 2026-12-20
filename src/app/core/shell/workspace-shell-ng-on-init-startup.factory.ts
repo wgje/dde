@@ -1,9 +1,9 @@
 import {
-  createWorkspaceShellNgOnInitStartupLazyLoadHostLoader,
-} from './workspace-shell-ng-on-init-startup-lazy-load-host-loader.factory';
+  WorkspaceShellNgOnInitStartupController,
+} from './workspace-shell-ng-on-init-startup.controller';
 import {
-  WorkspaceShellNgOnInitStartupLazyDelegateController,
-} from './workspace-shell-ng-on-init-startup-lazy-delegate.controller';
+  createWorkspaceShellNgOnInitStartupHostOptions,
+} from './workspace-shell-ng-on-init-startup-host-options.factory';
 
 type StartupPreloadReason = 'startup';
 type ScheduleTimeout = (callback: () => void, delayMs: number) => unknown;
@@ -51,11 +51,7 @@ export interface WorkspaceShellNgOnInitStartupControllerLike {
 export function createWorkspaceShellNgOnInitStartupController(
   options: WorkspaceShellNgOnInitStartupFactoryOptions,
 ): WorkspaceShellNgOnInitStartupControllerLike {
-  const loadNgOnInitStartupHost =
-    createWorkspaceShellNgOnInitStartupLazyLoadHostLoader({ options });
-
-  return new WorkspaceShellNgOnInitStartupLazyDelegateController({
-    loadDelegate: loadNgOnInitStartupHost,
-    warn: options.warn,
-  });
+  return new WorkspaceShellNgOnInitStartupController(
+    createWorkspaceShellNgOnInitStartupHostOptions(options),
+  );
 }

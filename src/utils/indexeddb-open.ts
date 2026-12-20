@@ -6,6 +6,7 @@ export interface OpenIndexedDBAdaptiveOptions {
   ensureStores?: IndexedDBUpgradeHandler;
   requiredStores?: readonly string[];
   schemaNeedsUpgrade?: (db: IDBDatabase) => boolean;
+  prewarmedDatabase?: Promise<IDBDatabase | null>;
 }
 
 interface IndexedDBOpenState {
@@ -31,15 +32,16 @@ export async function openIndexedDBAdaptive(options: OpenIndexedDBAdaptiveOption
     throw new Error(`Invalid IndexedDB targetVersion for ${dbName}: ${targetVersion}`);
   }
 
-  const existingDb = await openIndexedDB(dbName);
-  const missingStores = requiredStores.filter(store => !existingDb.objectStoreNames.contains(store));
-  let missingSchema = false;
-  try {
-    missingSchema = schemaNeedsUpgrade?.(existingDb) === true;
-  } catch (error) {
-    existingDb.close();
-    throw error;
-  }
+  const {
+    db: existingDb,
+    missingStores,
+    missingSchema,
+  } = await openAndInspectInitialIndexedDatabase(
+    dbName,
+    options.prewarmedDatabase,
+    requiredStores,
+    schemaNeedsUpgrade,
+  );
   const needsVersionUpgrade = existingDb.version < targetVersion;
   const needsSchemaRepair = missingStores.length > 0 || missingSchema;
 
@@ -57,6 +59,114 @@ export async function openIndexedDBAdaptive(options: OpenIndexedDBAdaptiveOption
   const nextVersion = needsVersionUpgrade ? targetVersion : existingDb.version + 1;
   existingDb.close();
   return openIndexedDB(dbName, nextVersion, ensureStores);
+}
+
+async function openAndInspectInitialIndexedDatabase(
+  dbName: string,
+  prewarmedDatabase: Promise<IDBDatabase | null> | undefined,
+  requiredStores: readonly string[],
+  schemaNeedsUpgrade: ((db: IDBDatabase) => boolean) | undefined,
+): Promise<{ db: IDBDatabase; missingStores: string[]; missingSchema: boolean }> {
+  const initial = await openInitialIndexedDatabase(dbName, prewarmedDatabase);
+  let existingDb = initial.db;
+  let verifyPrewarmedConnection = initial.fromPrewarmed;
+  try {
+    const inspection = inspectExistingDatabase(
+      existingDb,
+      dbName,
+      requiredStores,
+      schemaNeedsUpgrade,
+      verifyPrewarmedConnection,
+    );
+    return { db: existingDb, ...inspection };
+  } catch (error) {
+    closeIndexedDBQuietly(existingDb);
+    if (!initial.fromPrewarmed) {
+      throw error;
+    }
+    existingDb = await openIndexedDB(dbName);
+    verifyPrewarmedConnection = false;
+    try {
+      const inspection = inspectExistingDatabase(
+        existingDb,
+        dbName,
+        requiredStores,
+        schemaNeedsUpgrade,
+        verifyPrewarmedConnection,
+      );
+      return { db: existingDb, ...inspection };
+    } catch (retryError) {
+      closeIndexedDBQuietly(existingDb);
+      throw retryError;
+    }
+  }
+}
+
+async function openInitialIndexedDatabase(
+  dbName: string,
+  prewarmedDatabase?: Promise<IDBDatabase | null>,
+): Promise<{ db: IDBDatabase; fromPrewarmed: boolean }> {
+  if (prewarmedDatabase) {
+    let prewarmed: IDBDatabase | null = null;
+    try {
+      prewarmed = await prewarmedDatabase;
+    } catch {
+      prewarmed = null;
+    }
+    if (prewarmed) {
+      try {
+        if (prewarmed.name === dbName) {
+          return { db: prewarmed, fromPrewarmed: true };
+        }
+      } catch {
+        // Fall through and reopen when a prewarmed connection is already closed.
+      }
+      closeIndexedDBQuietly(prewarmed);
+    }
+  }
+  return { db: await openIndexedDB(dbName), fromPrewarmed: false };
+}
+
+function inspectExistingDatabase(
+  db: IDBDatabase,
+  dbName: string,
+  requiredStores: readonly string[],
+  schemaNeedsUpgrade: ((db: IDBDatabase) => boolean) | undefined,
+  verifyConnection: boolean,
+): { missingStores: string[]; missingSchema: boolean } {
+  if (db.name !== dbName) {
+    throw new Error(`Prewarmed IndexedDB connection name mismatch for ${dbName}`);
+  }
+  const missingStores = requiredStores.filter(store => !db.objectStoreNames.contains(store));
+  const missingSchema = schemaNeedsUpgrade?.(db) === true;
+  if (verifyConnection) {
+    assertDatabaseTransactionAvailable(db, requiredStores);
+  }
+  return { missingStores, missingSchema };
+}
+
+function assertDatabaseTransactionAvailable(
+  db: IDBDatabase,
+  requiredStores: readonly string[],
+): void {
+  const firstStore = typeof db.objectStoreNames.item === 'function'
+    ? db.objectStoreNames.item(0)
+    : db.objectStoreNames[0];
+  const probeStore = requiredStores.find(store => db.objectStoreNames.contains(store))
+    ?? firstStore;
+  if (!probeStore) {
+    return;
+  }
+  const transaction = db.transaction(probeStore, 'readonly');
+  transaction.objectStore(probeStore);
+}
+
+function closeIndexedDBQuietly(db: IDBDatabase): void {
+  try {
+    db.close();
+  } catch {
+    // The connection may already be closed by a versionchange event.
+  }
 }
 
 function openIndexedDB(

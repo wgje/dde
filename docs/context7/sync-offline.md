@@ -2,12 +2,15 @@
 title: Sync and Offline Behavior
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-12-17
+last_verified: 2026-12-20
 source_paths:
   - src/config/sync.config.ts
   - src/app/core/services/sync/
   - src/app/core/state/store-persistence.service.ts
   - src/services/sync-coordinator*.ts
+  - src/services/black-box-sync-*.ts
+  - src/services/focus-startup-probe.service.ts
+  - src/services/handoff-coordinator.service.ts
   - src/services/focus-conflict-*.ts
 ---
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
@@ -488,3 +491,13 @@ Background conflict reads retain the selected tab. Task choices survive a new co
 Customer feedback uses a dedicated safe-text formatter rather than raw queue reasons, operation IDs or internal error codes. The dashboard has no technical-details disclosure; queue rows, failure rows, legacy review and merge-blocked states keep actionable copy only. Raw diagnostics remain unchanged in storage, logs and recovery exports. This is presentation isolation, not evidence removal or acknowledgement. Real-component dashboard previews cover failures and background refresh using memory-only services; local tests and preview checks are not production acceptance.
 
 Unknown conflict reasons and legacy-review quarantine codes also use generic customer-safe labels. Active and archived legacy records retain their exact reason in closed details and unchanged exports. The paired dashboard/failures-task-write-result direct preview seeds a pending original delete without invoking retry or claiming cloud success.
+
+## Startup Gate handoff and resume synchronization (2026-12-20 candidate)
+
+A locally pending startup Gate is a handoff blocker. The loader must remain until the current owner's Text content has actually rendered and the Gate presentation token has been observed. A remote result cannot clear an undecided local scope by itself.
+
+After handoff, automatic startup and resume synchronization must not publish a second boot-stage handoff for the same owner and auth fence. For the same logical day, that automatic path must not activate a new Gate into an already handed-off Text workspace. A Gate that is already `reviewing` can continue to refresh locally and remotely. Manual recheck, project entry, widget entry and a new logical day remain explicit Gate entry paths.
+
+Black Box startup reads are coalesced across in-flight callers. Sync-cursor hydration is scoped to the current owner and generation, and a late cursor result from another owner is ignored. If IndexedDB is unavailable, synchronization degrades to a full LWW reconciliation from the baseline instead of presenting an empty queue as confirmed state.
+
+These statements describe the candidate contract. Local tests do not establish production timing, native launch acceptance or a completed production release.

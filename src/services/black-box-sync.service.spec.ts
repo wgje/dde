@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TestBed } from '@angular/core/testing';
+import { IDBFactory } from 'fake-indexeddb';
 import { signal } from '@angular/core';
 import { BlackBoxSyncService } from './black-box-sync.service';
 import { SupabaseClientService } from './supabase-client.service';
@@ -14,6 +15,12 @@ import { SessionManagerService } from '../app/core/services/sync/session-manager
 import { blackBoxEntriesMap, setBlackBoxEntries } from '../state/focus-stores';
 import type { BlackBoxEntry } from '../models/focus';
 import { AUTH_CONFIG } from '../config/auth.config';
+import { FOCUS_MODE_DATABASE_NAME } from '../config/focus-database.config';
+import { openIndexedDBAdaptive } from '../utils/indexeddb-open';
+import {
+  prewarmExistingIndexedDatabase,
+  resetPrewarmedIndexedDatabaseForTests,
+} from '../utils/indexeddb-prewarm';
 import {
   ensureBrowserNetworkSuspensionTracking,
   resetBrowserNetworkSuspensionTrackingForTests,
@@ -35,6 +42,16 @@ import { registerBlackBoxSyncDirectWidgetNotifySpecs } from './black-box-sync-di
 import { registerBlackBoxSyncMappingSpecs } from './black-box-sync-mapping.spec-helpers';
 import { registerBlackBoxSyncPullBehaviorSpecs } from './black-box-sync-pull-behavior.spec-helpers';
 import { registerBlackBoxSyncStalePushSpecs } from './black-box-sync-stale-push.spec-helpers';
+
+function captureStartupTrace(): Array<{ event: string; data: Record<string, unknown> | null }> {
+  const events: Array<{ event: string; data: Record<string, unknown> | null }> = [];
+  (window as Window & {
+    __NANOFLOW_PUSH_STARTUP_TRACE__?: (event: string, data?: Record<string, unknown>) => void;
+  }).__NANOFLOW_PUSH_STARTUP_TRACE__ = (event, data) => {
+    events.push({ event, data: data ?? null });
+  };
+  return events;
+}
 
 describe('BlackBoxSyncService', () => {
   let service: BlackBoxSyncService;
@@ -176,6 +193,9 @@ describe('BlackBoxSyncService', () => {
     setVisibilityState('visible');
     setBlackBoxEntries([]);
     localStorage.removeItem(AUTH_CONFIG.LOCAL_MODE_CACHE_KEY);
+    delete (window as Window & {
+      __NANOFLOW_PUSH_STARTUP_TRACE__?: (event: string, data?: Record<string, unknown>) => void;
+    }).__NANOFLOW_PUSH_STARTUP_TRACE__;
   });
 
   registerBlackBoxSyncMappingSpecs({
@@ -229,6 +249,407 @@ describe('BlackBoxSyncService', () => {
     vi.spyOn(service, 'saveToLocal').mockRejectedValueOnce(new Error('idb write failed'));
 
     await expect(service.scheduleSync(entry)).rejects.toThrow('idb write failed');
+  });
+
+  it('loadFromLocal resolves after the database opens without waiting for cursor hydration', async () => {
+    initDbSpy.mockRestore();
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    let resolveCursor!: () => void;
+    const cursorLoad = new Promise<void>((resolve) => {
+      resolveCursor = resolve;
+    });
+    const loadCursorSpy = vi.spyOn(
+      service as unknown as {
+        loadLastSyncTime: (userId?: string | null) => Promise<void>;
+      },
+      'loadLastSyncTime',
+    ).mockReturnValue(cursorLoad);
+    const internals = service as unknown as {
+      currentSyncUserId: string | null;
+      db: IDBDatabase | null;
+      initIndexedDBPromise: Promise<void> | null;
+      readAllLocalEntries: () => Promise<BlackBoxEntry[]>;
+      loadFromLocal: () => Promise<BlackBoxEntry[]>;
+      syncCursorLoadPromise: Promise<void> | null;
+      syncCursorLoadUserId: string | null | undefined;
+      syncCursorLoadGeneration: number;
+    };
+    internals.currentSyncUserId = 'user-1';
+    internals.db = null;
+    internals.initIndexedDBPromise = null;
+    internals.syncCursorLoadPromise = null;
+    internals.syncCursorLoadUserId = undefined;
+    internals.syncCursorLoadGeneration = 0;
+    vi.spyOn(internals, 'readAllLocalEntries').mockResolvedValue([]);
+    const traceEvents = captureStartupTrace();
+
+    try {
+      const outcome = await Promise.race([
+        internals.loadFromLocal().then(() => 'loaded'),
+        new Promise<'waiting-cursor'>((resolve) => {
+          setTimeout(() => resolve('waiting-cursor'), 100);
+        }),
+      ]);
+
+      expect(outcome).toBe('loaded');
+      expect(loadCursorSpy).not.toHaveBeenCalled();
+      expect(traceEvents).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          event: 'blackbox.idb_open_complete',
+          data: expect.objectContaining({
+            ok: true,
+            requiredStoreCount: 5,
+            storeCount: 5,
+          }),
+        }),
+        expect.objectContaining({
+          event: 'blackbox.local_hydrate_complete',
+          data: expect.objectContaining({
+            committed: true,
+            inputCount: 0,
+            visibleCount: 0,
+            repairCount: 0,
+          }),
+        }),
+        expect.objectContaining({
+          event: 'blackbox.local_repair_complete',
+          data: expect.objectContaining({ repairCount: 0, failedCount: 0 }),
+        }),
+        expect.objectContaining({
+          event: 'blackbox.local_load_complete',
+          data: expect.objectContaining({ ok: true, entryCount: 0 }),
+        }),
+      ]));
+      expect(JSON.stringify(traceEvents)).not.toContain('user-1');
+    } finally {
+      resolveCursor();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('coalesces concurrent local reads on the same instance and traces counts without payloads', async () => {
+    type ReadRequest = {
+      result: unknown;
+      onsuccess: ((event: Event) => void) | null;
+      onerror: ((event: Event) => void) | null;
+    };
+    const requests: ReadRequest[] = [];
+    const transaction = vi.fn(() => ({
+      objectStore: vi.fn(() => ({
+        getAll: vi.fn(() => {
+          const request: ReadRequest = {
+            result: undefined,
+            onsuccess: null,
+            onerror: null,
+          };
+          requests.push(request);
+          return request;
+        }),
+      })),
+    }));
+    const internals = service as unknown as {
+      db: IDBDatabase | null;
+      localReadInFlightPromise: Promise<BlackBoxEntry[]> | null;
+      readAllLocalEntries: () => Promise<BlackBoxEntry[]>;
+    };
+    internals.db = { transaction } as unknown as IDBDatabase;
+    internals.localReadInFlightPromise = null;
+    const traceEvents = captureStartupTrace();
+    const storedEntry = {
+      ...createEntry({
+        id: 'entry-private-1',
+        userId: 'user-secret',
+        content: 'private content',
+      }),
+      _localVersion: 1,
+    };
+
+    const firstRead = internals.readAllLocalEntries();
+    const secondRead = internals.readAllLocalEntries();
+
+    expect(requests).toHaveLength(1);
+    expect(transaction).toHaveBeenCalledTimes(1);
+    requests[0].result = [storedEntry];
+    requests[0].onsuccess?.(new Event('success'));
+    const [firstEntries, secondEntries] = await Promise.all([firstRead, secondRead]);
+
+    expect(firstEntries).toEqual([expect.objectContaining({
+      id: storedEntry.id,
+      userId: storedEntry.userId,
+      content: storedEntry.content,
+    })]);
+    expect(secondEntries).toEqual(firstEntries);
+    expect(firstEntries[0]).not.toHaveProperty('_localVersion');
+
+    const readStarts = traceEvents.filter(entry => entry.event === 'blackbox.local_read_start');
+    const readCompletes = traceEvents.filter(entry => entry.event === 'blackbox.local_read_complete');
+    expect(readStarts.map(entry => entry.data?.['joinedInFlight'])).toEqual([false, true]);
+    expect(readCompletes.map(entry => entry.data?.['joinedInFlight'])).toEqual([false, true]);
+    expect(readCompletes).toEqual([
+      expect.objectContaining({ data: expect.objectContaining({ ok: true, entryCount: 1 }) }),
+      expect.objectContaining({ data: expect.objectContaining({ ok: true, entryCount: 1 }) }),
+    ]);
+    const serializedTrace = JSON.stringify(traceEvents);
+    expect(serializedTrace).not.toContain('user-secret');
+    expect(serializedTrace).not.toContain('private content');
+    expect(serializedTrace).not.toContain('entry-private-1');
+
+    const thirdRead = internals.readAllLocalEntries();
+    expect(requests).toHaveLength(2);
+    expect(transaction).toHaveBeenCalledTimes(2);
+    requests[1].result = [];
+    requests[1].onsuccess?.(new Event('success'));
+    await expect(thirdRead).resolves.toEqual([]);
+  });
+
+  it('reuses an early prewarmed connection and clears it on versionchange', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    const dbName = FOCUS_MODE_DATABASE_NAME;
+    const requiredStores = [
+      'black_box_entries',
+      'offline_audio_cache',
+      'focus_preferences',
+      'sync_metadata',
+      'parked_tasks',
+    ];
+    const ensureStores = (db: IDBDatabase): void => {
+      for (const store of requiredStores) {
+        if (!db.objectStoreNames.contains(store)) {
+          const keyPath = store === 'sync_metadata' || store === 'focus_preferences'
+            ? 'key'
+            : store === 'parked_tasks' ? 'taskId' : 'id';
+          db.createObjectStore(store, { keyPath });
+        }
+      }
+    };
+    const created = await openIndexedDBAdaptive({
+      dbName,
+      targetVersion: 4,
+      requiredStores,
+      ensureStores,
+    });
+    created.close();
+    initDbSpy.mockRestore();
+    const openSpy = vi.spyOn(indexedDB, 'open');
+
+    try {
+      const prewarmed = await prewarmExistingIndexedDatabase(dbName);
+      expect(prewarmed).not.toBeNull();
+      const internals = service as unknown as {
+        db: IDBDatabase | null;
+        initIndexedDBPromise: Promise<void> | null;
+        initIndexedDB: () => Promise<void>;
+      };
+      internals.db = null;
+      internals.initIndexedDBPromise = null;
+
+      await internals.initIndexedDB();
+
+      expect(internals.db).toBe(prewarmed);
+      expect(openSpy).toHaveBeenCalledTimes(1);
+
+      const upgradeRequest = indexedDB.open(dbName, 5);
+      await new Promise<void>((resolve, reject) => {
+        upgradeRequest.onsuccess = () => {
+          upgradeRequest.result.close();
+          resolve();
+        };
+        upgradeRequest.onerror = () => reject(upgradeRequest.error);
+      });
+      expect(internals.db).toBeNull();
+      expect(internals.initIndexedDBPromise).toBeNull();
+    } finally {
+      resetPrewarmedIndexedDatabaseForTests(dbName);
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('manual pull explicitly waits for the current owner cursor to load', async () => {
+    let resolveCursor!: () => void;
+    const cursorLoad = new Promise<void>((resolve) => {
+      resolveCursor = resolve;
+    });
+    const loadCursorSpy = vi.spyOn(
+      service as unknown as {
+        loadLastSyncTime: (userId?: string | null) => Promise<void>;
+      },
+      'loadLastSyncTime',
+    ).mockReturnValue(cursorLoad);
+    const doPullSpy = vi.spyOn(
+      service as unknown as { doPullChanges: () => Promise<boolean> },
+      'doPullChanges',
+    ).mockResolvedValue(true);
+    const internals = service as unknown as {
+      currentSyncUserId: string | null;
+      syncCursorLoadPromise: Promise<void> | null;
+      syncCursorLoadUserId: string | null | undefined;
+      syncCursorLoadGeneration: number;
+    };
+    internals.currentSyncUserId = 'user-1';
+    internals.syncCursorLoadPromise = null;
+    internals.syncCursorLoadUserId = undefined;
+    internals.syncCursorLoadGeneration = 0;
+
+    const pull = service.pullChanges({ reason: 'manual', force: true });
+    await flushMicrotasks(12);
+
+    expect(loadCursorSpy).toHaveBeenCalledWith('user-1', 1);
+    expect(doPullSpy).not.toHaveBeenCalled();
+
+    resolveCursor();
+    await pull;
+
+    expect(doPullSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('manual pull reuses an in-flight cursor load for the same owner', async () => {
+    let resolveCursor!: () => void;
+    const cursorLoad = new Promise<void>((resolve) => {
+      resolveCursor = resolve;
+    });
+    const loadCursorSpy = vi.spyOn(
+      service as unknown as {
+        loadLastSyncTime: (userId?: string | null) => Promise<void>;
+      },
+      'loadLastSyncTime',
+    ).mockReturnValue(cursorLoad);
+    const doPullSpy = vi.spyOn(
+      service as unknown as { doPullChanges: () => Promise<boolean> },
+      'doPullChanges',
+    ).mockResolvedValue(true);
+    const internals = service as unknown as {
+      syncCursorScope: (userId: string | null) => Promise<void>;
+    };
+
+    const scopeReady = internals.syncCursorScope('user-1');
+    await flushMicrotasks(8);
+    const repeatedScopeReady = internals.syncCursorScope('user-1');
+    const pull = service.pullChanges({ reason: 'manual', force: true });
+    await flushMicrotasks(12);
+
+    expect(doPullSpy).not.toHaveBeenCalled();
+
+    resolveCursor();
+    await Promise.all([scopeReady, repeatedScopeReady, pull]);
+
+    expect(loadCursorSpy).toHaveBeenCalledTimes(1);
+    expect(doPullSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to a full pull when cursor database initialization fails and retries hydration later', async () => {
+    initDbSpy
+      .mockRejectedValueOnce(new Error('cursor database unavailable'))
+      .mockResolvedValue(undefined);
+    const loadCursorSpy = vi.spyOn(
+      service as unknown as {
+        loadLastSyncTime: (userId?: string | null, generation?: number) => Promise<void>;
+      },
+      'loadLastSyncTime',
+    ).mockResolvedValue(undefined);
+    const doPullSpy = vi.spyOn(
+      service as unknown as { doPullChanges: () => Promise<boolean> },
+      'doPullChanges',
+    ).mockResolvedValue(true);
+    const internals = service as unknown as {
+      currentSyncUserId: string | null;
+      syncCursorLoadPromise: Promise<void> | null;
+      syncCursorLoadUserId: string | null | undefined;
+      syncCursorLoadGeneration: number;
+    };
+    internals.currentSyncUserId = 'user-1';
+    internals.syncCursorLoadPromise = null;
+    internals.syncCursorLoadUserId = undefined;
+    internals.syncCursorLoadGeneration = 0;
+
+    await service.pullChanges({ reason: 'manual', force: true });
+
+    expect(loadCursorSpy).not.toHaveBeenCalled();
+    expect(doPullSpy).toHaveBeenCalledTimes(1);
+
+    await service.pullChanges({ reason: 'manual', force: true });
+
+    expect(loadCursorSpy).toHaveBeenCalledTimes(1);
+    expect(loadCursorSpy).toHaveBeenCalledWith('user-1', 2);
+    expect(doPullSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores a stale same-owner cursor completion after an A to B to A scope change', async () => {
+    type CursorRequest = {
+      result: unknown;
+      onsuccess: ((event: Event) => void) | null;
+      onerror: ((event: Event) => void) | null;
+    };
+    const requests: Array<{ key: string; request: CursorRequest }> = [];
+    const db = {
+      transaction: vi.fn(() => ({
+        objectStore: vi.fn(() => ({
+          get: vi.fn((key: string) => {
+            const request: CursorRequest = {
+              result: undefined,
+              onsuccess: null,
+              onerror: null,
+            };
+            requests.push({ key, request });
+            return request;
+          }),
+        })),
+      })),
+    } as unknown as IDBDatabase;
+    const internals = service as unknown as {
+      db: IDBDatabase | null;
+      lastSyncCursor: { updatedAt: string; id: string } | null;
+      lastSyncTime: string | null;
+      syncCursorScope: (userId: string | null) => Promise<void>;
+    };
+    internals.db = db;
+    internals.lastSyncCursor = null;
+    internals.lastSyncTime = null;
+    const traceEvents = captureStartupTrace();
+
+    const firstOwnerLoad = internals.syncCursorScope('user-1');
+    await flushMicrotasks(8);
+    const secondOwnerLoad = internals.syncCursorScope('user-2');
+    await flushMicrotasks(8);
+    const returningOwnerLoad = internals.syncCursorScope('user-1');
+    await flushMicrotasks(8);
+
+    expect(requests.map(entry => entry.key)).toEqual([
+      'black_box_last_sync_time:user-1',
+      'black_box_last_sync_time:user-2',
+      'black_box_last_sync_time:user-1',
+    ]);
+
+    const currentCursor = {
+      updatedAt: '2026-03-04T00:00:05.000Z',
+      id: 'entry-current',
+    };
+    requests[2].request.result = { value: currentCursor };
+    requests[2].request.onsuccess?.(new Event('success'));
+    await returningOwnerLoad;
+
+    expect(internals.lastSyncCursor).toEqual(currentCursor);
+    expect(internals.lastSyncTime).toBe(currentCursor.updatedAt);
+
+    const staleCursor = {
+      updatedAt: '2026-03-04T00:00:01.000Z',
+      id: 'entry-stale',
+    };
+    requests[0].request.result = { value: staleCursor };
+    requests[0].request.onsuccess?.(new Event('success'));
+    requests[1].request.result = { value: { updatedAt: '2026-03-04T00:00:03.000Z', id: 'entry-b' } };
+    requests[1].request.onsuccess?.(new Event('success'));
+    await Promise.all([firstOwnerLoad, secondOwnerLoad]);
+
+    expect(internals.lastSyncCursor).toEqual(currentCursor);
+    expect(internals.lastSyncTime).toBe(currentCursor.updatedAt);
+    const cursorTraces = traceEvents.filter(
+      entry => entry.event === 'blackbox.cursor_load_complete',
+    );
+    expect(cursorTraces).toHaveLength(3);
+    expect(cursorTraces.filter(entry => entry.data?.['found'] === true)).toHaveLength(1);
+    expect(cursorTraces.filter(entry => entry.data?.['stale'] === true)).toHaveLength(2);
+    expect(JSON.stringify(cursorTraces)).not.toContain('user-1');
+    expect(JSON.stringify(cursorTraces)).not.toContain('entry-current');
   });
 
   registerBlackBoxSyncCoreSpecs({

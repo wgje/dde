@@ -5,13 +5,40 @@ import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const { findForbiddenModulepreloadFiles } = require('../../../scripts/perf-startup-guard.cjs');
+const {
+  detectEagerHomeRouteChunk,
+  findForbiddenModulepreloadFiles,
+} = require('../../../scripts/perf-startup-guard.cjs');
+const {
+  getStartupFirstScreenLeafChunkFiles,
+} = require('../../../scripts/inject-modulepreload.cjs');
 
 const tempRoots: string[] = [];
 
 function writeFile(filepath: string, content: string): void {
   fs.mkdirSync(path.dirname(filepath), { recursive: true });
   fs.writeFileSync(filepath, content);
+}
+
+function createEagerHomeRouteOutputs(extraInputs: string[] = []): Record<string, unknown> {
+  const homeRouteInputs = [
+    'src/app.routes.ts',
+    'src/workspace-shell.component.ts',
+    'src/app/core/shell/project-shell.component.ts',
+    'src/app/core/shell/deferred-flow-view.component.ts',
+    'src/app/core/shell/deferred-parking-dock.component.ts',
+    'src/app/core/shell/deferred-parking-notice.component.ts',
+    ...extraInputs,
+  ];
+
+  return {
+    'main-ABC123.js': { bytes: 20480, imports: [], inputs: {} },
+    'polyfills-XYZ999.js': { bytes: 8192, imports: [], inputs: {} },
+    'chunk-home-route.js': {
+      bytes: 4096,
+      inputs: Object.fromEntries(homeRouteInputs.map((input) => [input, { bytesInOutput: 128 }])),
+    },
+  };
 }
 
 function createDistFixture(): string {
@@ -99,6 +126,65 @@ describe('perf-startup-guard', () => {
     }
   });
 
+  it('recognizes the lean eager home route chunk as the first-screen route', () => {
+    const outputs = createEagerHomeRouteOutputs();
+
+    expect(detectEagerHomeRouteChunk(outputs, 'main-ABC123.js', 'polyfills-XYZ999.js')).toEqual({
+      key: 'chunk-home-route.js',
+      bytes: 4096,
+    });
+  });
+
+  it('recognizes only the exact Text and sidebar chunks dynamically imported by the eager route', () => {
+    const outputs = createEagerHomeRouteOutputs();
+    const route = outputs['chunk-home-route.js'] as {
+      imports: Array<{ kind: string; path: string }>;
+    };
+    route.imports = [
+      { kind: 'dynamic-import', path: 'chunk-text.js' },
+      { kind: 'dynamic-import', path: 'chunk-sidebar.js' },
+      { kind: 'dynamic-import', path: 'chunk-flow.js' },
+    ];
+    Object.assign(outputs, {
+      'chunk-text.js': {
+        bytes: 4096,
+        inputs: {
+          'src/app/features/text/components/text-view.component.ts': { bytesInOutput: 1024 },
+        },
+      },
+      'chunk-sidebar.js': {
+        bytes: 2048,
+        inputs: {
+          'src/app/core/shell/workspace-sidebar-panel.component.ts': { bytesInOutput: 512 },
+        },
+      },
+      'chunk-flow.js': {
+        bytes: 4096,
+        inputs: {
+          'src/app/features/flow/components/flow-view.component.ts': { bytesInOutput: 1024 },
+        },
+      },
+    });
+
+    expect(getStartupFirstScreenLeafChunkFiles('', outputs)).toEqual([
+      'chunk-text.js',
+      'chunk-sidebar.js',
+    ]);
+  });
+
+  it.each([
+    ['Text view', 'src/app/features/text/components/text-view.component.ts'],
+    ['sidebar panel', 'src/app/core/shell/workspace-sidebar-panel.component.ts'],
+    ['Flow view', 'src/app/features/flow/components/flow-view.component.ts'],
+    ['GoJS', 'node_modules/gojs/release/go.mjs'],
+    ['parking dock', 'src/app/features/parking/parking-dock.component.ts'],
+    ['focus mode', 'src/app/features/focus/components/focus-mode.component.ts'],
+  ])('does not recognize the home route chunk when %s is bundled', (_label, forbiddenInput) => {
+    const outputs = createEagerHomeRouteOutputs([forbiddenInput]);
+
+    expect(detectEagerHomeRouteChunk(outputs, 'main-ABC123.js', 'polyfills-XYZ999.js')).toBeNull();
+  });
+
   it('flags route component chunks inside modulepreload tags', () => {
     const root = createDistFixture();
     const distDir = path.join(root, 'browser');
@@ -127,5 +213,8 @@ describe('perf-startup-guard', () => {
     expect(result.violations).toContain('launch.html 缺少 main/polyfills 入口脚本');
     expect(result.violations).toContain('launch.html 缺少 main 入口 modulepreload');
     expect(result.violations).toContain('launch.html 缺少 polyfills 入口 modulepreload');
+    expect(result.violations).toContain(
+      'Startup handoff contract missing from build: src/services/startup-gate-handoff-readiness.service.ts',
+    );
   });
 });

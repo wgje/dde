@@ -70,15 +70,17 @@ function createMountState(): WorkspaceShellMountStateController {
     focusModeIntentActivated: {
       set: vi.fn(),
     },
+    trackFocusProbeStartupSignals: vi.fn(),
   } as unknown as WorkspaceShellMountStateController;
 }
 
 describe('createWorkspaceShellFocusSyncDelegates', () => {
   it('preserves the public delegate surface while mapping non-pulse operations', () => {
     const { host, lazyHosts } = createLazyHosts();
+    const mountState = createMountState();
     const delegates = createWorkspaceShellFocusSyncDelegates({
       lazyHosts,
-      mountState: createMountState(),
+      mountState,
     });
 
     expect(Object.keys(delegates)).toEqual([
@@ -105,6 +107,7 @@ describe('createWorkspaceShellFocusSyncDelegates', () => {
     expect(host.mobileFocusGate.checkGateForMobileProjectEntry).toHaveBeenCalledOnce();
     expect(host.mobileFocusGate.flushPendingMobileProjectGateCheck).toHaveBeenCalledOnce();
     expect(host.mobileFocusGate.warmMobileProjectGateSnapshot).toHaveBeenCalledOnce();
+    expect(mountState.trackFocusProbeStartupSignals).toHaveBeenCalledOnce();
     expect(host.focusProbeController.sync).toHaveBeenCalledOnce();
     expect(host.startupTierHydration.markAuthReadyIfReady).toHaveBeenCalledOnce();
     expect(host.startupTierHydration.startSyncHydrationIfReady).toHaveBeenCalledOnce();

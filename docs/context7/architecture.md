@@ -2,7 +2,7 @@
 title: NanoFlow Architecture
 status: canonical
 audience: ai-agent, maintainer
-last_verified: 2026-12-14
+last_verified: 2026-12-20
 source_paths:
   - src/app/core/state/stores.ts
   - src/app/core/state/store-persistence.service.ts
@@ -179,3 +179,13 @@ The queue center exposes storage protection and an owner-fenced local-only reche
 The archive-aware queue evidence export stays reachable during storage protection or explicit conflict recovery, independently of strict full-recovery eligibility; its queue-only scope remains explicit.
 Focus RPC operation/payload mismatch remains a terminal evidence-bearing conflict instead of a generic transient retry; the center routes it through explicit recovery and excludes it from ordinary actionable failure counts.
 - Explicit Focus recovery can preserve multiple pending attempts only when owner, session and the entire business fact match exactly after excluding LWW timestamps. Different content stays blocked; each superseded attempt remains independently digest-verified and exportable.
+
+## Startup handoff and Gate presentation boundary (2026-12-20 candidate)
+
+`BootStageService` exposes a monotonic boot sequence from `booting` through `launch-shell` and `handoff` to `ready`. Snapshot mode first marks the layout stable. `HandoffCoordinatorService` then releases handoff only after the current owner's required startup content has actually been presented and any locally pending Gate has an owner/fence/generation-scoped presentation token.
+
+A user or auth-fence change invalidates the previous local Gate decision, Gate presentation token and forced-release token. A remote Gate refresh may update data or an already reviewing queue, but it cannot substitute for a required local presentation or preempt a Text workspace that has already completed handoff.
+
+The current candidate separates the automatic presentation decision from subsequent data refresh. The first successful automatic check chooses the presentation for the current owner and logical day, including the interval before handoff. Provisional-to-confirmed identity changes retain that presentation for the same owner. Async completions still require their captured auth fence. An existing `reviewing` Gate continues refreshing. Manual recheck, project entry, widget entry, owner changes and a new logical day perform a fresh entry decision.
+
+This section records the candidate contract and its regression boundary. It is not proof that the production deployment, native hosts or recovery timing have passed acceptance.

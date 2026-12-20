@@ -120,11 +120,17 @@ export class SentryLazyLoaderService {
   private pendingFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingFlushResumeListener: EventListener | null = null;
   private pendingFlushListenersBound = false;
+  private bootStageReadyListener: EventListener | null = null;
+  private bootStageFallbackTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingIdleInitCancel: (() => void) | null = null;
   private hasLoggedMissingDsn = false;
 
   constructor(@Optional() @Inject(DestroyRef) destroyRef: DestroyRef | null = null) {
     this.bindPendingFlushResumeListeners();
-    destroyRef?.onDestroy(() => this.cleanupPendingFlushResume());
+    destroyRef?.onDestroy(() => {
+      this.cleanupLazyInitScheduling();
+      this.cleanupPendingFlushResume();
+    });
   }
 
   isConfigured(): boolean {
@@ -167,6 +173,29 @@ export class SentryLazyLoaderService {
     window.removeEventListener('pageshow', listener);
     this.pendingFlushResumeListener = null;
     this.pendingFlushListenersBound = false;
+  }
+
+  private cleanupLazyInitScheduling(): void {
+    this.clearBootStageWait();
+    this.pendingIdleInitCancel?.();
+    this.pendingIdleInitCancel = null;
+  }
+
+  private clearBootStageWait(): void {
+    if (this.bootStageFallbackTimer !== null) {
+      clearTimeout(this.bootStageFallbackTimer);
+      this.bootStageFallbackTimer = null;
+    }
+
+    const listener = this.bootStageReadyListener;
+    if (!listener) {
+      return;
+    }
+
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('nanoflow:boot-stage', listener);
+    }
+    this.bootStageReadyListener = null;
   }
 
   private schedulePendingFlush(): void {
@@ -213,7 +242,7 @@ export class SentryLazyLoaderService {
 
   /**
    * 触发 Sentry 懒加载初始化
-   * 使用 requestIdleCallback 确保不阻塞主线程
+   * 等待 Workspace handoff 后再使用 requestIdleCallback 初始化，避免与首屏竞争主线程
    * 
    * 调用时机：
    * 1. APP_INITIALIZER 中通过 queueMicrotask 调用
@@ -236,20 +265,99 @@ export class SentryLazyLoaderService {
     // 同步设置 isInitializing，防止在 requestIdleCallback 调度窗口期（最长 5s）内重复调度
     this.isInitializing = true;
 
+    const currentBootStage = typeof window !== 'undefined' ? window.__NANOFLOW_BOOT_STAGE__ : undefined;
+    if (this.isWorkspaceHandoffStage(currentBootStage)) {
+      this.scheduleIdleInit();
+      return;
+    }
+
+    this.waitForBootStageThenScheduleIdleInit();
+  }
+
+  private isWorkspaceHandoffStage(stage: unknown): boolean {
+    return stage === 'handoff' || stage === 'ready';
+  }
+
+  private waitForBootStageThenScheduleIdleInit(): void {
+    if (typeof window !== 'undefined') {
+      const handleBootStage: EventListener = event => {
+        if (this.bootStageReadyListener !== handleBootStage) {
+          return;
+        }
+
+        const detailStage = (event as CustomEvent<{ stage?: unknown }>).detail?.stage;
+        const currentStage = window.__NANOFLOW_BOOT_STAGE__;
+        if (!this.isWorkspaceHandoffStage(detailStage) && !this.isWorkspaceHandoffStage(currentStage)) {
+          return;
+        }
+
+        this.clearBootStageWait();
+        this.scheduleIdleInit();
+      };
+
+      this.bootStageReadyListener = handleBootStage;
+      window.addEventListener('nanoflow:boot-stage', handleBootStage);
+    }
+
+    this.bootStageFallbackTimer = setTimeout(() => {
+      this.bootStageFallbackTimer = null;
+      this.clearBootStageWait();
+      this.scheduleIdleInit();
+    }, IDLE_SCHEDULE_CONFIG.LONG_MS);
+  }
+
+  private scheduleIdleInit(): void {
+    let settled = false;
+    let cancelHandle: (() => void) | null = null;
+    const cancelPending = (): void => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cancelHandle?.();
+      cancelHandle = null;
+      if (this.pendingIdleInitCancel === cancelPending) {
+        this.pendingIdleInitCancel = null;
+      }
+    };
+
     const initCallback = () => {
+      if (settled) {
+        return;
+      }
+
+      settled = true;
+      cancelHandle = null;
+      if (this.pendingIdleInitCancel === cancelPending) {
+        this.pendingIdleInitCancel = null;
+      }
       this.isInitializing = false;
       this.initPromise = this.initSentry();
     };
+
+    this.pendingIdleInitCancel = cancelPending;
 
     // 使用 requestIdleCallback 在浏览器空闲时初始化
     // 超时 5s 确保 Sentry 不在关键渲染路径上
     // 【性能优化 2026-02-05】从 2s 增加到 5s，减少对 LCP 的影响
     // 【超时治理 2026-04-16】常量化为 IDLE_SCHEDULE_CONFIG.LONG_MS
     if (typeof requestIdleCallback !== 'undefined') {
-      requestIdleCallback(initCallback, { timeout: IDLE_SCHEDULE_CONFIG.LONG_MS });
-    } else {
-      // Safari 等不支持 requestIdleCallback 的浏览器
-      setTimeout(initCallback, IDLE_SCHEDULE_CONFIG.LONG_MS);
+      const handle = requestIdleCallback(initCallback, { timeout: IDLE_SCHEDULE_CONFIG.LONG_MS });
+      if (!settled) {
+        cancelHandle = () => {
+          if (typeof cancelIdleCallback !== 'undefined') {
+            cancelIdleCallback(handle);
+          }
+        };
+      }
+      return;
+    }
+
+    // Safari 等不支持 requestIdleCallback 的浏览器
+    const handle = setTimeout(initCallback, IDLE_SCHEDULE_CONFIG.LONG_MS);
+    if (!settled) {
+      cancelHandle = () => clearTimeout(handle);
     }
   }
 

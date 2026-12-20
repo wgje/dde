@@ -13,6 +13,7 @@ import { KnowledgeAnchorComponent } from '../shared/components/knowledge-anchor/
 import { DemoTextViewMemory } from './demo-text-view-memory.providers';
 import { DemoTaskPreviewMemory } from './demo-task-preview.providers';
 import { writeTaskDragPayload } from '../../utils/task-drag-payload';
+import { HandoffCoordinatorService } from '../../services/handoff-coordinator.service';
 
 function dragTransfer(taskId: string, projectId: string): DataTransfer {
   const store = new Map<string, string>();
@@ -45,6 +46,12 @@ class RecordingMutationObserver {
 }
 
 describe('real TextViewComponent development preview', () => {
+  let handoffCoordinatorStub: {
+    markStartupContentViewPresented: ReturnType<typeof vi.fn>;
+    reportStartupContentViewFailure: ReturnType<typeof vi.fn>;
+    requireStartupContentView: ReturnType<typeof vi.fn>;
+  };
+
   /**
    * Signal-input metadata is not compiled for these components in the JIT test lane (the existing
    * task-tree fixture patches the same ɵcmp tables); without it Angular treats the real
@@ -75,6 +82,11 @@ describe('real TextViewComponent development preview', () => {
   }
 
   beforeEach(() => {
+    handoffCoordinatorStub = {
+      markStartupContentViewPresented: vi.fn(),
+      reportStartupContentViewFailure: vi.fn(),
+      requireStartupContentView: vi.fn(),
+    };
     // happy-dom ships a MutationObserver without observe() in this lane; the container only needs
     // "attach/disconnect" semantics for the nested-scroll handoff.
     vi.stubGlobal('MutationObserver', RecordingMutationObserver);
@@ -83,7 +95,13 @@ describe('real TextViewComponent development preview', () => {
   afterEach(() => { vi.unstubAllGlobals(); TestBed.resetTestingModule(); });
 
   async function mount(state = 'archive-before') {
-    await TestBed.configureTestingModule({ imports: [DemoTextViewPreviewComponent] }).compileComponents();
+    await TestBed.configureTestingModule({
+      imports: [DemoTextViewPreviewComponent],
+      providers: [{
+        provide: HandoffCoordinatorService,
+        useValue: handoffCoordinatorStub,
+      }],
+    }).compileComponents();
     const fixture = TestBed.createComponent(DemoTextViewPreviewComponent);
     fixture.componentRef.setInput('state', state);
     fixture.detectChanges();
@@ -106,6 +124,14 @@ describe('real TextViewComponent development preview', () => {
       const realView=fixture.debugElement.query(By.directive(TextViewComponent)).componentInstance as TextViewComponent;
       expect(realView.stagesRef?.isStageExpanded(1)).toBe(true);
       expect(realView.stagesRef?.isStageExpanded(2)).toBe(true);
+    } finally { fixture.destroy(); }
+  });
+
+  it('reports the real first Text surface mount to the existing handoff coordinator', async () => {
+    const fixture = await mount('archive-before');
+    try {
+      expect(fixture.debugElement.query(By.directive(TextViewComponent))).not.toBeNull();
+      expect(handoffCoordinatorStub.markStartupContentViewPresented).toHaveBeenCalledTimes(1);
     } finally { fixture.destroy(); }
   });
 

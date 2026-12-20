@@ -5,13 +5,16 @@
  * - main/polyfills 静态依赖闭包体积 <= 340KB（raw）
  * - workspace shell chunk <= 124KB（raw）
  * - modulepreload 数量 <= 10
- * - 首屏 modulepreload 不允许包含 route component chunk
+ * - 首屏 modulepreload 只允许首页 eager route chunk 与两个首屏 leaf chunk，其余 route component chunk 禁止
  * - launch.html 必须作为 legacy bootstrap alias，与旧安装图标保持同一路启动能力
  * - main 不包含 @angular/compiler
  */
 
 const fs = require('fs');
 const path = require('path');
+const {
+  getStartupFirstScreenLeafChunkFiles,
+} = require('./inject-modulepreload.cjs');
 
 const PROJECT_ROOT = path.join(__dirname, '..');
 const INDEX_HTML_PATH = path.join(PROJECT_ROOT, 'dist', 'browser', 'index.html');
@@ -28,10 +31,12 @@ const STARTUP_WORKSPACE_CHUNK_MAX_KB = Number(process.env.STARTUP_WORKSPACE_CHUN
 const STARTUP_EAGER_HOME_ROUTE_CHUNK_MAX_KB = Number(
   process.env.STARTUP_EAGER_HOME_ROUTE_CHUNK_MAX_KB || 220,
 );
+// Text 与 sidebar 是首屏 deferred leaf；只允许其独立 chunk 预加载，禁止重新并回 route chunk。
 const EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS = [
-  /text-view-component|text-view\.component/i,
-  /flow-view-component|flow-view\.component/i,
-  /parking-dock/i,
+  /src[\\/]app[\\/]features[\\/]text[\\/]components[\\/]text-view\.component/i,
+  /src[\\/]app[\\/]core[\\/]shell[\\/]workspace-sidebar-panel\.component/i,
+  /src[\\/]app[\\/]features[\\/]flow[\\/]components[\\/]flow-view\.component/i,
+  /src[\\/]app[\\/]features[\\/]parking[\\/].*parking-dock/i,
   /focus-mode/i,
   /gojs/i,
   /sentry/i,
@@ -60,12 +65,14 @@ const HOTPATH_CONFIG_BARREL_BAN_FILES = [
 ];
 const FORBIDDEN_MODULEPRELOAD_PATTERNS = [
   /text-view/i,
+  /workspace-sidebar-panel/i,
   /flow-view/i,
   /workspace-shell/i,
   /project-shell/i,
 ];
 const FORBIDDEN_MODULEPRELOAD_MARKERS = [
   'TextViewComponent',
+  'WorkspaceSidebarPanelComponent',
   'FlowViewComponent',
   'WorkspaceShellComponent',
   'ProjectShellComponent',
@@ -187,7 +194,8 @@ function readEagerHomeRouteChunkFiles(distDir) {
   try {
     const outputs = JSON.parse(fs.readFileSync(statsPath, 'utf8')).outputs || {};
     const eager = detectEagerHomeRouteChunk(outputs, null, null);
-    return eager ? [eager.key] : [];
+    const firstScreenLeafChunks = getStartupFirstScreenLeafChunkFiles(distDir, outputs);
+    return eager ? [eager.key, ...firstScreenLeafChunks] : [];
   } catch {
     return [];
   }
@@ -430,6 +438,17 @@ function evaluateStartupGuard(options = {}) {
     : { violations: [], warnings: [] };
 
   const violations = [];
+  const compiledInputs = new Set(Object.values(outputs)
+    .flatMap(output => Object.keys(output.inputs || {}))
+    .map(input => input.replace(/\\/g, '/')));
+  for (const requiredInput of [
+    'src/services/startup-gate-handoff-readiness.service.ts',
+    'src/services/handoff-coordinator.service.ts',
+  ]) {
+    if (!compiledInputs.has(requiredInput)) {
+      violations.push('Startup handoff contract missing from build: ' + requiredInput);
+    }
+  }
   if (mainKB > STARTUP_MAIN_MAX_KB) {
     violations.push(`main 包体超限: ${formatKB(mainKB)} > ${STARTUP_MAIN_MAX_KB}KB`);
   }

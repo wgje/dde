@@ -128,6 +128,62 @@ describe('WorkspaceShellHandoffEffectController', () => {
     }));
   });
 
+  it('passes the local project catalog stage into handoff resolution before and after resolution', () => {
+    const {
+      controller,
+      resolveHandoff,
+      setProjects,
+      setStartupProjectCatalogStage,
+    } = createController();
+    setProjects([]);
+    setStartupProjectCatalogStage('unresolved');
+
+    controller.sync();
+
+    expect(resolveHandoff).toHaveBeenLastCalledWith(expect.objectContaining({
+      hasProjects: false,
+      startupProjectCatalogStage: 'unresolved',
+    }));
+
+    setStartupProjectCatalogStage('resolved');
+    controller.sync();
+
+    expect(resolveHandoff).toHaveBeenLastCalledWith(expect.objectContaining({
+      hasProjects: false,
+      startupProjectCatalogStage: 'resolved',
+    }));
+  });
+
+  it('declares that startup content is expected for local or trusted snapshot projects', () => {
+    const {
+      controller,
+      resolveHandoff,
+      setProjects,
+      setStartupLaunchSnapshot,
+      setStartupProjectCatalogStage,
+      setTrustedPrehydratedSnapshotVisible,
+    } = createController();
+
+    controller.sync();
+    expect(resolveHandoff).toHaveBeenLastCalledWith(expect.objectContaining({
+      requiresStartupContentView: true,
+    }));
+
+    setProjects([]);
+    controller.sync();
+    expect(resolveHandoff).toHaveBeenLastCalledWith(expect.objectContaining({
+      requiresStartupContentView: false,
+    }));
+
+    setStartupLaunchSnapshot(createStartupSnapshot('snapshot-project'));
+    setStartupProjectCatalogStage('partial');
+    setTrustedPrehydratedSnapshotVisible(true);
+    controller.sync();
+    expect(resolveHandoff).toHaveBeenLastCalledWith(expect.objectContaining({
+      requiresStartupContentView: true,
+    }));
+  });
+
   it('ignores startup snapshot when it is not both visible and partial', () => {
     const {
       controller,

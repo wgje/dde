@@ -44,6 +44,8 @@ function createContext(): ProjectShellGraphContext {
     flowIntentLazyLoadEnabled: true,
     flowStateAwareRestoreEnabled: true,
     handoffCoordinator: {
+      reportStartupContentViewFailure: vi.fn(),
+      requireStartupContentView: vi.fn(),
       result: () => ({ kind: 'full' }),
     },
     injector: { get: vi.fn() },
@@ -92,6 +94,17 @@ describe('createProjectShellControllerGraphFromContext', () => {
 
     expect(graph.template.flowIntentActivated()).toBe(true);
     expect(context.uiState.activeView()).toBe('flow');
+  });
+
+  it('delegates startup content readiness through the lifecycle controller', () => {
+    const context = createContext();
+    const graph = createProjectShellControllerGraphFromContext(context);
+
+    graph.controllers.lifecycle.requireStartupContentViewIfActive();
+    expect(context.handoffCoordinator.requireStartupContentView).toHaveBeenCalledOnce();
+
+    graph.controllers.lifecycle.reportStartupContentViewFailure();
+    expect(context.handoffCoordinator.reportStartupContentViewFailure).toHaveBeenCalledOnce();
   });
 
   it('keeps a read-only follower main content interactive while the local leader is taken over', () => {

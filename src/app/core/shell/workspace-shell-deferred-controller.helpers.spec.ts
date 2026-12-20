@@ -58,6 +58,96 @@ describe('createWorkspaceShellDeferredController', () => {
     expect(warn).not.toHaveBeenCalled();
   });
 
+  it('notifies load failure observers once and allows retry without duplicate callbacks', async () => {
+    const error = new Error('chunk missing');
+    const controller = createController();
+    const create = vi.fn()
+      .mockRejectedValueOnce(error)
+      .mockResolvedValueOnce(controller);
+    const onActionFailure = vi.fn();
+    const onLoadFailure = vi.fn();
+    const deferred = createWorkspaceShellDeferredController<TestDeferredController>(
+      create,
+      {
+        failureMessage: 'failed',
+        onActionFailure,
+        onLoadFailure,
+        warn: vi.fn(),
+      },
+    );
+
+    await deferred.run('first');
+    await deferred.run('second');
+
+    expect(onLoadFailure).toHaveBeenCalledOnce();
+    expect(onLoadFailure).toHaveBeenCalledWith(error);
+    expect(onActionFailure).not.toHaveBeenCalled();
+    expect(controller.run).toHaveBeenCalledWith('second');
+  });
+
+  it('notifies action failure observers but not load failure observers', async () => {
+    const error = new Error('delegate action failed');
+    const controller = createController({ failError: error });
+    const onActionFailure = vi.fn();
+    const onLoadFailure = vi.fn();
+    const deferred = createWorkspaceShellDeferredController<TestDeferredController>(
+      vi.fn().mockResolvedValue(controller),
+      {
+        failureMessage: 'load failed',
+        onActionFailure,
+        onLoadFailure,
+        warn: vi.fn(),
+      },
+    );
+
+    await deferred.fail();
+
+    expect(onActionFailure).toHaveBeenCalledOnce();
+    expect(onActionFailure).toHaveBeenCalledWith(error);
+    expect(onLoadFailure).not.toHaveBeenCalled();
+  });
+
+  it('does not notify failure observers for teardown-owned rejection', async () => {
+    const error = new Error('late chunk failure');
+    const pending = createDeferred<TestDeferredController>();
+    const onActionFailure = vi.fn();
+    const onLoadFailure = vi.fn();
+    const deferred = createWorkspaceShellDeferredController<TestDeferredController>(
+      vi.fn(() => pending.promise),
+      {
+        failureMessage: 'failed',
+        onActionFailure,
+        onLoadFailure,
+        warn: vi.fn(),
+      },
+    );
+
+    void deferred.run('a');
+    deferred.teardown();
+    pending.reject(error);
+    await flushMicrotasks();
+
+    expect(onLoadFailure).not.toHaveBeenCalled();
+    expect(onActionFailure).not.toHaveBeenCalled();
+  });
+
+  it('keeps fallback behavior when a failure observer throws', async () => {
+    const error = new Error('delegate action failed');
+    const controller = createController({ failError: error });
+    const deferred = createWorkspaceShellDeferredController<TestDeferredController>(
+      vi.fn().mockResolvedValue(controller),
+      {
+        failureMessage: 'load failed',
+        onActionFailure: () => {
+          throw new Error('observer failed');
+        },
+        warn: vi.fn(),
+      },
+    );
+
+    await expect(deferred.fail()).resolves.toBeUndefined();
+  });
+
   it('warns and allows retry after a load failure', async () => {
     const error = new Error('chunk missing');
     const controller = createController();

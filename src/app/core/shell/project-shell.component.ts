@@ -4,6 +4,7 @@ import {
   OnDestroy,
   HostListener,
   ChangeDetectionStrategy,
+  effect,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { TextViewHeaderComponent } from '../../features/text/components/text-view-header.component';
@@ -12,10 +13,9 @@ import { RouterOutlet } from '@angular/router';
 // barrel 会把所有子组件一起 re-export，导致 esbuild 代码分割时 AOT 元数据丢失，
 // 触发运行时 JIT 编译失败（TextStageCardComponent / FlowView 等）
 import { TextViewComponent } from '../../features/text/components/text-view.component';
-import { FlowViewComponent } from '../../features/flow/components/flow-view.component';
-// @defer 使用的组件：直接引用源文件（同上理由）
-import { ParkingDockComponent } from '../../features/parking/parking-dock.component';
-import { ParkingNoticeComponent } from '../../features/parking/parking-notice.component';
+import { DeferredFlowViewComponent } from './deferred-flow-view.component';
+import { DeferredParkingDockComponent } from './deferred-parking-dock.component';
+import { DeferredParkingNoticeComponent } from './deferred-parking-notice.component';
 import {
   type ProjectShellFlowIntentSource,
 } from './project-shell-flow-intent.controller';
@@ -43,7 +43,7 @@ import { createProjectShellControllerGraph } from './project-shell-controller-gr
   standalone: true,
   // 【P2-22 修复】添加 OnPush 变更检测策略
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [CommonModule, TextViewHeaderComponent, TextViewComponent, FlowViewComponent, RouterOutlet, ParkingDockComponent, ParkingNoticeComponent],
+  imports: [CommonModule, TextViewHeaderComponent, TextViewComponent, DeferredFlowViewComponent, RouterOutlet, DeferredParkingDockComponent, DeferredParkingNoticeComponent],
   styleUrl: './project-shell.component.css',
   templateUrl: './project-shell.component.html'
 })
@@ -67,8 +67,15 @@ export class ProjectShellComponent implements OnInit, OnDestroy {
   readonly shouldPrefetchFlowChunk = this.shellGraph.template.shouldPrefetchFlowChunk;
   readonly collapseAnimating = this.shellGraph.template.collapseAnimating;
 
+  constructor() {
+    effect(() => {
+      this.shellGraph.controllers.lifecycle.requireStartupContentViewIfActive();
+    });
+  }
+
   ngOnInit(): void {
     this.shellGraph.controllers.lifecycle.initialize();
+    this.shellGraph.controllers.lifecycle.requireStartupContentViewIfActive();
   }
 
   /**
@@ -162,6 +169,10 @@ export class ProjectShellComponent implements OnInit, OnDestroy {
    */
   retryTextView(): void {
     this.shellGraph.controllers.viewActions.retryTextView();
+  }
+
+  reportTextViewLoadFailure(): void {
+    this.shellGraph.controllers.lifecycle.reportStartupContentViewFailure();
   }
   
   /**

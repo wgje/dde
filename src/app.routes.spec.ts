@@ -1,5 +1,17 @@
+import { HashLocationStrategy, LocationStrategy } from '@angular/common';
+import { Component } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
-import { UrlSegment } from '@angular/router';
+import {
+  provideRouter,
+  Route,
+  Router,
+  RouterOutlet,
+  Routes,
+  UrlSegment,
+  withHashLocation,
+  withRouterConfig,
+} from '@angular/router';
+import { RouterTestingHarness } from '@angular/router/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
@@ -34,6 +46,47 @@ import { WorkspaceShellComponent } from './workspace-shell.component';
 import { AuthService } from './services/auth.service';
 import { LocalBackupUiRestorePreActionQueueFenceService } from './services/local-backup-ui-restore-pre-actionqueue-fence.service';
 import { UnsavedChangesGuard } from './services/guards/unsaved-changes.guard';
+
+let workspaceShellInstances: WorkspaceShellStubComponent[] = [];
+let projectShellInstances: ProjectShellStubComponent[] = [];
+
+@Component({
+  selector: 'app-workspace-shell-stub',
+  standalone: true,
+  imports: [RouterOutlet],
+  template: '<div data-testid="workspace-shell-stub"><router-outlet /></div>',
+})
+class WorkspaceShellStubComponent {
+  constructor() {
+    workspaceShellInstances.push(this);
+  }
+}
+
+@Component({
+  selector: 'app-project-shell-stub',
+  standalone: true,
+  template: '<div data-testid="project-shell-stub"></div>',
+})
+class ProjectShellStubComponent {
+  constructor() {
+    projectShellInstances.push(this);
+  }
+}
+
+function stubShellComponents(routeList: Routes): Routes {
+  return routeList.map(route => {
+    const cloned: Route = { ...route };
+    if (route.component === WorkspaceShellComponent) {
+      cloned.component = WorkspaceShellStubComponent;
+    } else if (route.component === ProjectShellComponent) {
+      cloned.component = ProjectShellStubComponent;
+    }
+    if (route.children) {
+      cloned.children = stubShellComponents(route.children);
+    }
+    return cloned;
+  });
+}
 
 describe('app.routes lazy guard wrappers', () => {
   it('registers isolated development previews only outside production', () => {
@@ -229,5 +282,102 @@ describe('app.routes lazy guard wrappers', () => {
       unsavedChangesGuardLazy({} as never, {} as never, {} as never, {} as never)
     );
     expect(result).toBe(false);
+  });
+});
+
+describe('production workspace routes with RouterTestingHarness', () => {
+  let router: Router;
+
+  beforeEach(() => {
+    workspaceShellInstances = [];
+    projectShellInstances = [];
+    requireAuthGuardMock.mockReset();
+    projectExistsGuardMock.mockReset();
+    projectExistsGuardMock.mockResolvedValue(true);
+    TestBed.configureTestingModule({
+      providers: [
+        provideRouter(
+          stubShellComponents(routes),
+          withHashLocation(),
+          withRouterConfig({
+            canceledNavigationResolution: 'computed',
+            paramsInheritanceStrategy: 'always',
+          }),
+        ),
+        {
+          provide: AuthService,
+          useValue: {
+            currentUserId: () => null,
+            captureAuthIdentityFence: () => 'anonymous-fence',
+          },
+        },
+        {
+          provide: LocalBackupUiRestorePreActionQueueFenceService,
+          useValue: {
+            run: vi.fn(async (input: { ownerUserId: string }) => ({
+              status: 'CLEAR' as const,
+              ownerUserId: input.ownerUserId,
+              recovered: false,
+              terminalResultDigest: null,
+            })),
+          },
+        },
+        {
+          provide: UnsavedChangesGuard,
+          useValue: { canDeactivate: vi.fn().mockResolvedValue(true) },
+        },
+      ],
+    });
+    router = TestBed.inject(Router);
+  });
+
+  it('cold-starts at / without auth or snapshot and keeps ProjectShell alive through /projects', async () => {
+    const harness = await RouterTestingHarness.create('/');
+
+    expect(router.url).toBe('/');
+    expect(TestBed.inject(LocationStrategy)).toBeInstanceOf(HashLocationStrategy);
+    expect(workspaceShellInstances).toHaveLength(1);
+    expect(projectShellInstances).toHaveLength(1);
+    expect(projectExistsGuardMock).not.toHaveBeenCalled();
+    expect(requireAuthGuardMock).not.toHaveBeenCalled();
+    const workspaceShell = workspaceShellInstances[0];
+    const projectShell = projectShellInstances[0];
+
+    await harness.navigateByUrl('/projects');
+
+    expect(router.url).toBe('/projects');
+    expect(workspaceShellInstances).toEqual([workspaceShell]);
+    expect(projectShellInstances).toEqual([projectShell]);
+    expect(projectExistsGuardMock).not.toHaveBeenCalled();
+    expect(requireAuthGuardMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the root ProjectShell instance alive and preserves /projects/:id params', async () => {
+    const harness = await RouterTestingHarness.create('/');
+    const workspaceShell = workspaceShellInstances[0];
+    const projectShell = projectShellInstances[0];
+
+    await harness.navigateByUrl('/projects/project-1/text');
+
+    expect(router.url).toBe('/projects/project-1/text');
+    expect(workspaceShellInstances).toEqual([workspaceShell]);
+    expect(projectShellInstances).toEqual([projectShell]);
+    expect(projectExistsGuardMock).toHaveBeenCalledTimes(1);
+    const [routeSnapshot, stateSnapshot] = projectExistsGuardMock.mock.calls[0] as [
+      { params: { projectId?: string } },
+      { url: string },
+    ];
+    expect(routeSnapshot.params.projectId).toBe('project-1');
+    expect(stateSnapshot.url).toBe('/projects/project-1/text');
+  });
+
+  it('cold-starts directly on /projects/:id/text without auth', async () => {
+    const harness = await RouterTestingHarness.create('/projects/project-1/text');
+
+    expect(router.url).toBe('/projects/project-1/text');
+    expect(workspaceShellInstances).toHaveLength(1);
+    expect(projectShellInstances).toHaveLength(1);
+    expect(projectExistsGuardMock).toHaveBeenCalledTimes(1);
+    expect(requireAuthGuardMock).not.toHaveBeenCalled();
   });
 });

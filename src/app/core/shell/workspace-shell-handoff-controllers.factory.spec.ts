@@ -236,6 +236,20 @@ describe('createWorkspaceShellHandoffControllers', () => {
       .toHaveBeenCalledTimes(1);
   });
 
+  it('forwards startup project catalog stage into the handoff decision', () => {
+    const context = createFactoryOptions();
+    context.setStartupProjectCatalogStage('unresolved');
+    const controllers = createWorkspaceShellHandoffControllers(context.options);
+
+    controllers.effect.sync();
+
+    expect(context.handoffCoordinator.resolve).toHaveBeenCalledWith(
+      expect.objectContaining({
+        startupProjectCatalogStage: 'unresolved',
+      }),
+    );
+  });
+
   it('wires trusted partial snapshot data into the handoff effect', () => {
     const context = createFactoryOptions();
     const snapshot = createLaunchSnapshot('project-2');

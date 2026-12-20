@@ -169,6 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           npm run perf:guard:nojit
+          npm run perf:guard:startup
           npm run quality:guard:font-contract
           npm run quality:guard:supabase-ready
 

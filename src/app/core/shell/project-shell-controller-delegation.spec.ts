@@ -114,6 +114,17 @@ describe('ProjectShellComponent controller delegation', () => {
     expect(source).not.toContain('this.routeController.setActiveView(');
   });
 
+  it('delegates startup content readiness through the lifecycle controller', () => {
+    const source = readFileSync(
+      join(__dirname, 'project-shell.component.ts'),
+      'utf8',
+    );
+
+    expect(source).toContain('lifecycle.requireStartupContentViewIfActive()');
+    expect(source).toContain('lifecycle.reportStartupContentViewFailure()');
+    expect(source).not.toContain('HandoffCoordinatorService');
+  });
+
   it('keeps dependency injection and controller construction outside the component', () => {
     const source = readFileSync(
       join(__dirname, 'project-shell.component.ts'),

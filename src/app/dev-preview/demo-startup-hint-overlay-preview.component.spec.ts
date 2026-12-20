@@ -173,7 +173,7 @@ describe('DemoStartupHintOverlayPreviewComponent', () => {
     expect(host.querySelector('[data-testid="startup-hint-preview-result"]')?.textContent).toContain('已触发返回小组件');
   });
 
-  it('Gate + real toast fixture keeps the update action above the Gate and wired to memory', async () => {
+  it('Gate + real toast fixture keeps the update action above the Gate, clips slide-in overflow, and stays wired to memory', async () => {
     const fixture = await create('gate-toast-update-before');
     const host = fixture.nativeElement as HTMLElement;
     const gate = host.querySelector('[data-testid="gate-overlay"]') as HTMLElement | null;
@@ -184,6 +184,8 @@ describe('DemoStartupHintOverlayPreviewComponent', () => {
     expect(gate!.className).toContain('gate-overlay');
     // The Gate is fixed inset-0 at z-9999; the toast must outrank it and stay clickable.
     expect(stack!.className).toContain('z-[10005]');
+    expect(stack!.className).toContain('overflow-x-hidden');
+    expect(stack!.className).toContain('overflow-y-auto');
     expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).toBeNull();
     // Production mounts the toast before the Gate, so DOM order alone would let the Gate win.
     // jsdom has no layout engine, so real hit-testing of this pair stays a browser check.

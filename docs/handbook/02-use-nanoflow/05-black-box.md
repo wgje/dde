@@ -2,7 +2,7 @@
 title: Black Box 黑匣子
 status: canonical
 audience: user
-last_verified: 2026-07-15
+last_verified: 2026-12-20
 category: use-nanoflow
 source_paths:
   - src/app/core/shell/workspace-sidebar-panel.component.ts
@@ -16,6 +16,11 @@ source_paths:
   - src/services/black-box.service.ts
   - src/services/black-box-sync.service.ts
   - src/services/black-box-sync-queue-realtime.service.ts
+  - src/services/black-box-sync-base.service.ts
+  - src/services/black-box-sync-local.service.ts
+  - src/services/black-box-sync-pull.service.ts
+  - src/services/black-box-sync-recovery.service.ts
+  - src/services/handoff-coordinator.service.ts
   - src/services/speech-to-text-offline-cache.store.ts
   - src/services/speech-to-text-offline-replay.controller.ts
   - src/services/speech-to-text-offline-replay.ts
@@ -230,3 +235,11 @@ Black Box 堆积过多会带来两个直接问题：
 开发演示的黑匣子示例先等待本地数据恢复，再逐项持久化；删除过的示例不会在刷新时复活。补种期间切换账号会停止后续创建，不把示例写进新账号。普通工作区及生产账号不进入此分支。
 
 黑匣子文字输入采用暖琥珀描边字段，暗色观察面板使用暖黑色调。输入区与保存按钮保持独立，便于快速记录。
+
+## 2026-12-20 启动读取、账号游标与 Gate 抢占边界（候选）
+
+启动时并发的 Black Box 本地读取会合并到同一次进行中的读取。同步游标按当前账号和身份代次加载，旧账号迟到的游标结果不能写入新账号。IndexedDB 不可用时，远端拉取会退回基线的完整 LWW 核对，不能把无法读取的本地队列直接显示成已确认的空队列。
+
+同一账号同一天且 Text 工作区已经交接后，自动启动或恢复检查不应再凭空激活新的 Gate。正在 reviewing 的 Gate 继续刷新队列。手动入口、项目入口、小组件入口和新一天仍是明确的新检查入口。
+
+以上是候选实现约束。待同步、需确认和云端确认仍按各自结果解释，不能因为本地读取完成就宣称已经上云。

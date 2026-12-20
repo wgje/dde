@@ -61,6 +61,10 @@ export interface WorkspaceShellSignalEffectsDelegatesOptions {
       WorkspaceShellSignalEffectsLazyLoadDelegateOptions['sessionTransition'];
   };
   warn: WorkspaceShellSignalEffectsLazyLoadDelegateOptions['warn'];
+  captureStartupOwnerScope?:
+    WorkspaceShellSignalEffectsLazyLoadDelegateOptions['captureStartupOwnerScope'];
+  onSetupFailure?:
+    WorkspaceShellSignalEffectsLazyLoadDelegateOptions['onSetupFailure'];
   createSignalEffectsLazyLoadDelegate?: (
     options: WorkspaceShellSignalEffectsLazyLoadDelegateOptions,
   ) => WorkspaceShellSignalEffectsLazyLoadDelegate;
@@ -126,6 +130,12 @@ export function createWorkspaceShellSignalEffectsDelegates(
     sessionTransition: options.session.transition,
     ...createSignalEffectErrorHandlers(options.warn),
     warn: options.warn,
+    ...(options.captureStartupOwnerScope
+      ? { captureStartupOwnerScope: options.captureStartupOwnerScope }
+      : {}),
+    ...(options.onSetupFailure
+      ? { onSetupFailure: options.onSetupFailure }
+      : {}),
     ...(options.createSignalEffectsLazyLoadHost
       ? { createSignalEffectsLazyLoadHost: options.createSignalEffectsLazyLoadHost }
       : {}),
