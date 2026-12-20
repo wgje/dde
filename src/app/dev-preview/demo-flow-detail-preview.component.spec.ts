@@ -520,4 +520,55 @@ describe('real Flow detail memory preview', () => {
     const adapter=fixture.debugElement.injector.get(TaskOperationAdapterService);const save=vi.spyOn(adapter,'updateTaskAttentionItems');
     await fixture.whenStable();fixture.detectChanges();expect(save).not.toHaveBeenCalled();
   });
+  it.each(['detail-edit', 'detail-edit-mobile'])('uses outlined editing surfaces for %s while keeping reading mode clean', async state => {
+    fixture = await render(state);
+    const host = fixture.nativeElement as HTMLElement;
+    const suffix = state.endsWith('mobile') ? '-mobile' : '';
+    const detail = host.querySelector('app-flow-task-detail') as HTMLElement;
+    const title = detail.querySelector('label.nf-outlined-field:not(.nf-outlined-field--compact):not(.nf-outlined-field--multiline) > input.nf-outlined-field-control') as HTMLInputElement;
+    const body = detail.querySelector('label.nf-outlined-field--multiline > textarea.nf-outlined-field-control') as HTMLTextAreaElement;
+    expect(title.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('标题');
+    expect(title.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(title.classList.contains('focus:ring-1')).toBe(false);
+    expect(title.closest('.flow-detail-writing-fields')).not.toBeNull();
+    expect(title.closest('label.nf-outlined-field')?.classList.contains('flow-detail-title-field')).toBe(true);
+    expect(body.closest('label.nf-outlined-field--multiline')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('正文');
+    expect(body.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(body.classList.contains('font-mono')).toBe(false);
+    expect(body.getAttribute('rows')).toBe('2');
+    expect(body.closest('label.nf-outlined-field')?.classList.contains('flow-detail-content-field')).toBe(true);
+    expect(body.closest('.flow-detail-writing-fields')).not.toBeNull();
+
+    const attention = host.querySelector(`[data-testid="flow-task-attention-editor${suffix}"]`) as HTMLElement;
+    expect(attention.classList.contains('flow-detail-attention-editor')).toBe(true);
+    const attentionInputs = Array.from(attention.querySelectorAll('input.nf-outlined-input'));
+    expect(attentionInputs.length).toBeGreaterThan(0);
+    expect(attentionInputs.every(input => input.getAttribute('aria-label') === '注意事项')).toBe(true);
+    expect(attention.querySelector('.flow-detail-attention-list')).not.toBeNull();
+
+    const planning = host.querySelector(`[data-testid="flow-task-parking-planner${suffix}"]`) as HTMLElement;
+    expect(planning.classList.contains('flow-detail-planner')).toBe(true);
+    const plannerGrid = planning.querySelector('.flow-detail-planner-grid');
+    expect(plannerGrid).not.toBeNull();
+    const plannerLabels = Array.from(planning.querySelectorAll('.nf-outlined-field-label')).map(label => label.textContent?.trim());
+    expect(plannerLabels).toEqual(['预计', '负荷', '等待']);
+    const plannerFields = Array.from(planning.querySelectorAll('.nf-outlined-field'));
+    expect(plannerFields.every(field => field.classList.contains('flow-detail-planner-field'))).toBe(true);
+    expect(planning.querySelectorAll('.nf-outlined-field-control')).toHaveLength(3);
+    expect(planning.querySelector('select.nf-outlined-field-control')).not.toBeNull();
+
+    const quickTodo = host.querySelector('input[placeholder="回车添加..."]');
+    if (state.endsWith('mobile')) {
+      expect(quickTodo?.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('添加待办');
+      expect(quickTodo?.closest('.flow-detail-writing-fields')).not.toBeNull();
+      expect(detail.querySelector('.flow-detail-mobile-edit-stack')).not.toBeNull();
+    } else {
+      expect(quickTodo).toBeNull();
+    }
+    fixture.destroy(); fixture = undefined; TestBed.resetTestingModule();
+
+    fixture = await render('detail');
+    expect(fixture.nativeElement.querySelectorAll('.nf-outlined-field')).toHaveLength(0);
+  });
+
 });

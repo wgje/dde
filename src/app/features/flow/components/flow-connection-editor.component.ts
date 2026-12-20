@@ -59,6 +59,7 @@ type PendingCompositionAction = {
   imports: [CommonModule, FormsModule, SafeMarkdownPipe],
   providers: [{ provide: COMPOSITION_BUFFER_MODE, useValue: false }],
   templateUrl: './flow-connection-editor.component.html',
+  styleUrl: './flow-connection-editor.component.css',
 })
 export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
   @ViewChild('descInput') descInput!: ElementRef<HTMLTextAreaElement>;

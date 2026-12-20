@@ -58,7 +58,7 @@
   <div class="sidebar-search-wrap px-4 pb-3" [ngClass]="{'px-3 pb-2': template().state.isMobile()}">
     <div class="relative">
       <input
-        type="text"
+        type="search"
         [value]="template().state.unifiedSearchQuery()"
         (input)="template().interaction.actions.onUnifiedSearchInput($event)"
         placeholder="搜索项目或任务..."
@@ -141,7 +141,8 @@
               <!-- 重命名输入框 -->
               <input
                 type="text"
-                class="flex-1 min-w-0 text-sm font-medium bg-white dark:bg-stone-700 border border-indigo-300 dark:border-indigo-500 rounded-md px-2 py-1 focus:outline-none focus:ring-2 focus:ring-indigo-400/50 dark:focus:ring-indigo-500/50 dark:text-stone-100"
+                data-testid="project-rename-input"
+                class="nf-outlined-input flex-1 min-w-0 text-sm font-medium"
                 [value]="template().state.projectCoord.renameProjectName()"
                 (input)="template().interaction.actions.onRenameProjectNameInput($event)"
                 (keydown)="template().interaction.actions.onRenameKeydown($event)"
@@ -203,17 +204,20 @@
                 <!-- 简介编辑 -->
                 @if (template().state.projectCoord.isEditingDescription()) {
                   <div class="animate-fade-in space-y-1.5" (click)="$event.stopPropagation()" (touchstart)="$event.stopPropagation()">
-                    <textarea
-                      [rows]="3"
-                      class="w-full border border-stone-200 dark:border-stone-600 rounded-md text-xs text-stone-600 dark:text-stone-300 bg-transparent dark:bg-stone-700/50 focus:outline-none focus:ring-2 focus:ring-indigo-300/50 dark:focus:ring-indigo-500/50 resize-none touch-manipulation px-2.5 py-1.5 dark:placeholder-stone-500"
-                      [value]="draft.description"
-                      (input)="template().interaction.actions.onProjectDescriptionInput(proj.id, $event)"
-                      (click)="$event.stopPropagation()"
-                      (touchstart)="$event.stopPropagation()"
-                      (focus)="$event.stopPropagation()"
-                      spellcheck="false"
-                      placeholder="添加项目简介..."
-                      aria-label="项目简介"></textarea>
+                    <label class="nf-outlined-field nf-outlined-field--compact nf-outlined-field--multiline" style="--nf-field-textarea-height: 5rem">
+                      <span class="nf-outlined-field-label">项目简介</span>
+                      <textarea
+                        data-testid="project-description-input"
+                        class="nf-outlined-field-control resize-none touch-manipulation"
+                        [rows]="3"
+                        [value]="draft.description"
+                        (input)="template().interaction.actions.onProjectDescriptionInput(proj.id, $event)"
+                        (click)="$event.stopPropagation()"
+                        (touchstart)="$event.stopPropagation()"
+                        (focus)="$event.stopPropagation()"
+                        spellcheck="false"
+                        aria-label="项目简介"></textarea>
+                    </label>
                     <div class="flex justify-end">
                       <button
                         type="button"

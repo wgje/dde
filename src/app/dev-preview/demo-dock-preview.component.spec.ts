@@ -30,6 +30,25 @@ describe('DemoDockPreviewComponent ready initial states', () => {
     const fixture = render('dock', 'create');
     expect(fixture.nativeElement.querySelector('app-dock-inline-task-form')).not.toBeNull();
     expect(fixture.componentInstance.title()).toBe('检查今天的任务');
+    const title = fixture.nativeElement.querySelector('[data-testid="dock-v3-task-title-input"]') as HTMLInputElement;
+    const lane = fixture.nativeElement.querySelector('[data-testid="dock-v3-task-lane-select"]') as HTMLSelectElement;
+    const load = fixture.nativeElement.querySelector('[data-testid="dock-v3-task-load-select"]') as HTMLSelectElement;
+    const expected = fixture.nativeElement.querySelector('[data-testid="dock-v3-expected-input"]') as HTMLInputElement;
+    const submit = fixture.nativeElement.querySelector('[data-testid="dock-v3-create-submit"]') as HTMLButtonElement;
+    expect(title.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('任务名称');
+    expect(title.closest('label.nf-outlined-field')?.classList.contains('dock-task-title-field')).toBe(true);
+    expect(title.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(lane.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('分区');
+    expect(lane.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(load.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('负荷');
+    expect(load.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(expected.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('预计');
+    expect(expected.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(expected.parentElement?.querySelector('.dock-number-unit')?.textContent?.trim()).toBe('分钟');
+    expect(submit.classList.contains('dock-create-button')).toBe(true);
+    const styles = Array.from(document.querySelectorAll('style'), style => style.textContent).join('\n');
+    expect(styles).toContain('max-width: 40rem');
+    expect(styles).toContain('--nf-field-min-height: 2.5rem');
   });
 
   it('mounts and opens the real result drawer on the first render', () => {

@@ -211,6 +211,16 @@ describe('BlackBoxRecorderComponent', () => {
     isRecording.set(false);
   });
 
+  it('renders transcription as a shared outlined field without an outer editor card', async () => {
+    component.transcription.set('captured thought');
+    fixture.detectChanges();
+
+    const editor = fixture.nativeElement.querySelector('[data-testid="transcription-editor"]') as HTMLTextAreaElement;
+    expect(editor.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(editor.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('转写内容');
+    expect(fixture.nativeElement.querySelector('.nf-outlined-warm')).not.toBeNull();
+  });
+
   it('keeps the record zone focusable with truthful button semantics', async () => {
     const zone = fixture.nativeElement.querySelector(
       '[data-testid="black-box-recorder"]',

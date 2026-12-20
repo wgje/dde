@@ -437,7 +437,13 @@ describe('KnowledgeAnchorComponent', () => {
     await fixture.whenStable();
     fixture.detectChanges();
 
-    expect(fixture.nativeElement.querySelector('[data-testid="knowledge-anchor-input"]')).not.toBeNull();
+    const input = fixture.nativeElement.querySelector('[data-testid="knowledge-anchor-input"]') as HTMLInputElement;
+    expect(input).not.toBeNull();
+    expect(input.classList.contains('nf-outlined-field-control')).toBe(true);
+    const field = input.closest('label.nf-outlined-field') as HTMLElement | null;
+    expect(field?.classList.contains('nf-outlined-field--compact')).toBe(true);
+    expect(field?.classList.contains('knowledge-anchor-field')).toBe(true);
+    expect(field?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('思源链接');
   });
 
   it('keeps the editable form as an add-link path until edit mode is selected', async () => {

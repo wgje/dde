@@ -530,6 +530,13 @@ describe('DockRadarZoneComponent', () => {
     fixture.detectChanges();
     component.togglePreviewLoad();
     const expected = fixture.nativeElement.querySelector('[data-testid="dock-v3-task-preview"] .radar-preview-edit input[min="1"]') as HTMLInputElement;
+    const wait = fixture.nativeElement.querySelector('[data-testid="dock-v3-task-preview"] .radar-preview-edit input[min="0"]') as HTMLInputElement;
+    expect(expected.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('预计');
+    expect(expected.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(expected.parentElement?.querySelector('.radar-number-unit')?.textContent?.trim()).toBe('分钟');
+    expect(wait.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('等待');
+    expect(wait.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(wait.parentElement?.querySelector('.radar-number-unit')?.textContent?.trim()).toBe('分钟');
     expected.value = '35';
     expected.dispatchEvent(new Event('change', { bubbles: true }));
     await Promise.resolve();

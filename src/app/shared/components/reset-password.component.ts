@@ -100,11 +100,9 @@ import { LoggerService } from '../../../services/logger.service';
               </div>
             }
 
-            <div class="space-y-4">
-              <div>
-                <label for="password" class="block text-sm font-medium text-gray-700 dark:text-gray-300">
-                  新密码
-                </label>
+            <div class="grid gap-5">
+              <label for="password" class="nf-outlined-field">
+                <span class="nf-outlined-field-label">新密码</span>
                 <input
                   id="password"
                   name="password"
@@ -112,25 +110,23 @@ import { LoggerService } from '../../../services/logger.service';
                   required
                   minlength="8"
                   [(ngModel)]="newPassword"
-                  class="mt-1 block w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-primary focus:border-primary dark:bg-gray-800 dark:text-white"
+                  class="nf-outlined-field-control"
                   placeholder="至少 8 个字符"
                 />
-              </div>
+              </label>
 
-              <div>
-                <label for="confirmPassword" class="block text-sm font-medium text-gray-700 dark:text-gray-300">
-                  确认新密码
-                </label>
+              <label for="confirmPassword" class="nf-outlined-field">
+                <span class="nf-outlined-field-label">确认新密码</span>
                 <input
                   id="confirmPassword"
                   name="confirmPassword"
                   type="password"
                   required
                   [(ngModel)]="confirmPassword"
-                  class="mt-1 block w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-md shadow-sm placeholder-gray-400 focus:outline-none focus:ring-primary focus:border-primary dark:bg-gray-800 dark:text-white"
+                  class="nf-outlined-field-control"
                   placeholder="再次输入新密码"
                 />
-              </div>
+              </label>
             </div>
 
             <div>

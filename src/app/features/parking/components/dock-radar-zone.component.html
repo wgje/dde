@@ -213,8 +213,30 @@
             <summary>任务设置</summary>
             <button type="button" [disabled]="promotionLockTaskId() !== null" (click)="togglePreviewLoad()">调整为{{ entry.load === 'low' ? '高' : '低' }}负荷</button>
             <div class="radar-preview-edit">
-              <label>预计 <input aria-label="预计分钟" type="number" min="1" [value]="entry.expectedMinutes ?? ''" (change)="commitPreviewMinutes('expected', $event)" /> 分钟</label>
-              <label>等待 <input aria-label="等待分钟" type="number" min="0" [value]="entry.waitMinutes ?? ''" (change)="commitPreviewMinutes('wait', $event)" /> 分钟</label>
+              <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+                <span class="nf-outlined-field-label">预计</span>
+                <input
+                  class="nf-outlined-field-control radar-number-input"
+                  data-testid="dock-v3-preview-expected-input"
+                  type="number"
+                  min="1"
+                  [value]="entry.expectedMinutes ?? ''"
+                  (change)="commitPreviewMinutes('expected', $event)"
+                  aria-label="预计分钟" />
+                <span class="radar-number-unit" aria-hidden="true">分钟</span>
+              </label>
+              <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+                <span class="nf-outlined-field-label">等待</span>
+                <input
+                  class="nf-outlined-field-control radar-number-input"
+                  data-testid="dock-v3-preview-wait-input"
+                  type="number"
+                  min="0"
+                  [value]="entry.waitMinutes ?? ''"
+                  (change)="commitPreviewMinutes('wait', $event)"
+                  aria-label="等待分钟" />
+                <span class="radar-number-unit" aria-hidden="true">分钟</span>
+              </label>
             </div>
           </details>
         } @else { <p class="radar-readonly-note">只读跟随中，任务操作由主控端执行。</p> }
@@ -247,8 +269,30 @@
                 <summary>更多设置</summary>
                 <button type="button" class="radar-preview-load" (click)="togglePreviewLoad()" [disabled]="promotionLockTaskId() !== null">调为{{ entry.load === 'low' ? '高' : '低' }}负荷</button>
                 <div class="radar-preview-edit-fields">
-                  <label>预计分钟<input aria-label="预计分钟" type="number" min="1" [value]="entry.expectedMinutes ?? ''" (change)="commitPreviewMinutes('expected', $event)" /></label>
-                  <label>等待分钟<input aria-label="等待分钟" type="number" min="0" [value]="entry.waitMinutes ?? ''" (change)="commitPreviewMinutes('wait', $event)" /></label>
+                  <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+                    <span class="nf-outlined-field-label">预计</span>
+                    <input
+                      class="nf-outlined-field-control radar-number-input"
+                      data-testid="dock-v3-preview-expected-input"
+                      type="number"
+                      min="1"
+                      [value]="entry.expectedMinutes ?? ''"
+                      (change)="commitPreviewMinutes('expected', $event)"
+                      aria-label="预计分钟" />
+                    <span class="radar-number-unit" aria-hidden="true">分钟</span>
+                  </label>
+                  <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+                    <span class="nf-outlined-field-label">等待</span>
+                    <input
+                      class="nf-outlined-field-control radar-number-input"
+                      data-testid="dock-v3-preview-wait-input"
+                      type="number"
+                      min="0"
+                      [value]="entry.waitMinutes ?? ''"
+                      (change)="commitPreviewMinutes('wait', $event)"
+                      aria-label="等待分钟" />
+                    <span class="radar-number-unit" aria-hidden="true">分钟</span>
+                  </label>
                 </div>
               </details>
             </div>

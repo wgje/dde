@@ -195,3 +195,16 @@ network access, authentication or durable user storage. Both the standalone page
 and Demo panel render the same fixture. Reloading creates fresh data; production
 route tables omit these development previews. SVG semantics and real action outputs
 are covered by `demo-black-box-preview.component.spec.ts`.
+
+## Contextual outlined editors
+
+Native editing fields share `.nf-outlined-field` and `.nf-outlined-input` in
+`src/styles.css`. Each surface sets its own palette and density. Text uses warm
+stone, Flow uses blue-gray, parking uses navy, and Black Box uses warm amber.
+Desktop inline fields use 32–44px outer heights. Coarse-pointer fields retain
+44px touch targets. Text and Flow short-body editors start near 80px and grow
+with content up to their local scroll limits. Floating labels need at least
+8px clearance inside clipping scrollports. The real-component previews include
+`text-layout/editing`, `text-layout/mobile-editing`, `flow/detail-edit`,
+`flow/detail-edit-mobile`, `dock/create`, `inbox/panel`, and
+`sidebar/description-edit`.

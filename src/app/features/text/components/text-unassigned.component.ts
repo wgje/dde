@@ -75,39 +75,42 @@ import type { TaskTouchStartPayload } from './text-view.types';
                     data-testid="task-card"
                     [attr.data-unassigned-task]="task.id"
                     class="w-full rounded-lg shadow-sm animate-collapse-open"
+                    [class.text-unassigned-edit-card]="isEditMode()"
                     [ngClass]="{
-                      'p-2 bg-white dark:bg-stone-800 border border-retro-teal dark:border-retro-teal': isEditMode(),
+                      'p-2': isEditMode(),
                       'px-2 py-1.5 bg-retro-teal/5 dark:bg-retro-teal/10 border border-retro-teal/20 dark:border-retro-teal/30 hover:border-retro-teal/40': !isEditMode()
                     }">
                     @if (isEditMode()) {
                       <!-- 【修复】编辑容器需要防止事件冒泡导致缩小 -->
-                      <div class="space-y-2" (click)="$event.stopPropagation()">
-                        <input #editInput
-                          data-testid="task-title-input"
-                          data-title-input
-                          class="w-full bg-transparent border-none focus:ring-0 text-retro-dark dark:text-stone-200 p-0 mb-1"
-                          [ngClass]="{'text-sm': !isMobile(), 'text-xs': isMobile()}"
-                          [value]="localTitle()"
-                          (input)="localTitle.set(editInput.value)"
-                          (keydown.enter)="saveTask(task)"
-                          (keydown.escape)="cancelEdit()"
-                          (blur)="onTitleBlur($event, task)"
-                          placeholder="输入任务标题..."
-                          (click)="$event.stopPropagation()">
-                        <textarea
-                          #contentInput
-                          data-testid="task-content-editor"
-                          class="w-full border border-stone-200 dark:border-stone-700 rounded-md bg-white dark:bg-stone-700 text-stone-700 dark:text-stone-300 focus:ring-1 focus:ring-retro-teal focus:border-retro-teal outline-none resize-none"
-                          [ngClass]="{'text-xs p-2 min-h-[90px]': !isMobile(), 'text-[11px] p-1.5 min-h-[100px]': isMobile()}"
-                          [value]="localContent()"
-                          (input)="localContent.set(contentInput.value)"
-                          (keydown.meta.enter)="saveTask(task)"
-                          (keydown.ctrl.enter)="saveTask(task)"
-                          (click)="$event.stopPropagation()"
-                          placeholder="输入任务内容 (Markdown)..."></textarea>
-                        <div class="flex justify-end gap-2">
-                          <button (click)="cancelEdit(); $event.stopPropagation()" class="text-[10px] text-stone-400 hover:text-stone-600">取消</button>
-                          <button data-testid="save-task-btn" (click)="saveTask(task); $event.stopPropagation()" class="text-[10px] text-retro-teal hover:text-retro-teal/80 font-bold">保存</button>
+                      <div class="text-unassigned-edit-form" [class.text-unassigned-edit-form--mobile]="isMobile()" (click)="$event.stopPropagation()">
+                        <label class="nf-outlined-field text-unassigned-title-field">
+                          <span class="nf-outlined-field-label">任务名称</span>
+                          <input #editInput
+                            data-testid="task-title-input"
+                            data-title-input
+                            class="nf-outlined-field-control text-unassigned-title-input"
+                            [value]="localTitle()"
+                            (input)="localTitle.set(editInput.value)"
+                            (keydown.enter)="saveTask(task)"
+                            (keydown.escape)="cancelEdit()"
+                            (blur)="onTitleBlur($event, task)"
+                            (click)="$event.stopPropagation()">
+                        </label>
+                        <label class="nf-outlined-field nf-outlined-field--multiline text-unassigned-content-field">
+                          <span class="nf-outlined-field-label">任务内容</span>
+                          <textarea
+                            #contentInput
+                            data-testid="task-content-editor"
+                            class="nf-outlined-field-control text-unassigned-content-input"
+                            [value]="localContent()"
+                            (input)="localContent.set(contentInput.value)"
+                            (keydown.meta.enter)="saveTask(task)"
+                            (keydown.ctrl.enter)="saveTask(task)"
+                            (click)="$event.stopPropagation()"></textarea>
+                        </label>
+                        <div class="flex justify-end items-center gap-1.5">
+                          <button type="button" (click)="cancelEdit(); $event.stopPropagation()" class="text-unassigned-edit-cancel rounded px-2.5 text-stone-500 hover:bg-stone-100 dark:text-stone-400 dark:hover:bg-stone-700 transition-colors">取消</button>
+                          <button type="button" data-testid="save-task-btn" (click)="saveTask(task); $event.stopPropagation()" class="text-unassigned-edit-save rounded bg-retro-teal px-3 text-white font-medium hover:bg-retro-teal/90 transition-colors">保存</button>
                         </div>
                         <div class="flex gap-2 items-center">
                           <button
@@ -244,7 +247,80 @@ import type { TaskTouchStartPayload } from './text-view.types';
   styles: [`
     :host { display: block; min-width: 0; }
     input, textarea { min-width: 0; }
+    .text-unassigned-edit-card {
+      --nf-field-surface: #fffdf9;
+      --nf-field-text: #3f3832;
+      --nf-field-muted: #7d7064;
+      --nf-field-border: #8e8073;
+      --nf-field-hover: #8d7b6b;
+      --nf-field-focus: #9d633e;
+      --nf-field-error: #b3261e;
+      --nf-field-disabled: #f2ede7;
+      border: 1px solid var(--nf-field-border, #b5a89b);
+      border-radius: var(--nf-field-radius, 8px);
+      background: var(--nf-field-surface, #fffdf9);
+      color: var(--nf-field-text, #3f3832);
+    }
+    :host-context([data-color-mode="dark"]) .text-unassigned-edit-card {
+      --nf-field-surface: #24211f;
+      --nf-field-text: #e7e2dc;
+      --nf-field-muted: #afa59b;
+      --nf-field-border: #776b60;
+      --nf-field-hover: #928579;
+      --nf-field-focus: #c7ab8b;
+      --nf-field-error: #f2b8b5;
+      --nf-field-disabled: #302c29;
+    }
+    .text-unassigned-edit-form {
+      display: grid;
+      row-gap: 1rem;
+      padding-top: 0.25rem;
+    }
+    .text-unassigned-edit-form .nf-outlined-field > .nf-outlined-field-label {
+      font-weight: 500;
+      letter-spacing: 0.01em;
+    }
+    .text-unassigned-title-field {
+      --nf-field-control-height: 2.5rem;
+      --nf-field-min-height: 2.5rem;
+      --nf-field-padding: 0.5rem 0.875rem;
+      --nf-field-font-size: 1rem;
+      --nf-field-line-height: 1.5;
+    }
+    .text-unassigned-title-input { font-weight: 600; }
+    .text-unassigned-content-field {
+      --nf-field-control-height: 5rem;
+      --nf-field-min-height: 5rem;
+      --nf-field-textarea-height: 5rem;
+      --nf-field-padding: 0.625rem 0.875rem;
+      --nf-field-font-size: 0.9375rem;
+      --nf-field-line-height: 1.75;
+    }
+    .text-unassigned-content-input { max-height: 16rem; field-sizing: content; overflow-y: auto; }
+    .text-unassigned-edit-form .text-unassigned-content-field > textarea.nf-outlined-field-control { resize: none; }
+    .text-unassigned-edit-cancel, .text-unassigned-edit-save {
+      min-height: 2.5rem;
+      border-radius: var(--nf-field-radius, 8px);
+      font-size: 0.8125rem;
+    }
+    .text-unassigned-edit-form--mobile .text-unassigned-title-field {
+      --nf-field-control-height: 2.625rem;
+      --nf-field-min-height: 2.625rem;
+      --nf-field-padding: 0.5rem 0.875rem;
+      --nf-field-font-size: 1rem;
+      --nf-field-line-height: 1.5;
+    }
+    .text-unassigned-edit-form--mobile .text-unassigned-content-field {
+      --nf-field-padding: 0.625rem 0.875rem;
+      --nf-field-font-size: 0.9375rem;
+    }
+    .text-unassigned-edit-form--mobile .text-unassigned-edit-cancel,
+    .text-unassigned-edit-form--mobile .text-unassigned-edit-save { min-height: 2.75rem; font-size: 0.8125rem; }
     button:focus-visible { outline: 2px solid var(--theme-text-dark, #44403c); outline-offset: 2px; }
+    @media (pointer: coarse) {
+      .text-unassigned-edit-form :is(input, textarea) { font-size: 16px; }
+      .text-unassigned-edit-form button { min-width: 2.75rem; min-height: 2.75rem; }
+    }
     @media (prefers-reduced-motion: reduce) { .text-list-section { transition: none; } .text-list-section .animate-collapse-open { animation: none; } }
     .animate-collapse-open {
       animation: collapse-open 0.25s cubic-bezier(0.4, 0, 0.2, 1);

@@ -43,6 +43,10 @@
     "app-dock-status-machine-pip": "Native document-picture-in-picture host requires user gesture/browser capability; status/* covers in-page HUD, not native PiP."
   },
   "selectorFixtureHints": {
+    "app-reset-password": {
+      "test": "src/app/dev-preview/demo-controls-preview.component.spec.ts",
+      "scenario": { "widget": "controls", "state": "reset-password" }
+    },
     "app-toast-container": {
       "test": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.spec.ts",
       "scenario": {
@@ -72,10 +76,10 @@
       }
     },
     "app-text-task-card": {
-      "test": "src/app/dev-preview/demo-task-preview.component.spec.ts",
+      "test": "src/app/dev-preview/demo-text-layout-preview.component.spec.ts",
       "scenario": {
-        "widget": "task",
-        "state": "active"
+        "widget": "text-layout",
+        "state": "reading"
       }
     },
     "app-flow-task-detail": {
@@ -131,7 +135,7 @@
       "test": "src/app/dev-preview/demo-knowledge-preview.component.spec.ts",
       "scenario": {
         "widget": "knowledge",
-        "state": "bound"
+        "state": "unbound"
       }
     },
     "app-knowledge-anchor-popover": {
@@ -328,7 +332,7 @@
       "test": "src/app/dev-preview/demo-black-box-preview.component.spec.ts",
       "scenario": {
         "widget": "inbox",
-        "state": "recorder"
+        "state": "transcription"
       }
     },
     "app-strata-view": {
@@ -409,17 +413,17 @@
       }
     },
     "app-text-task-editor": {
-      "test": "src/app/dev-preview/demo-task-preview.component.spec.ts",
+      "test": "src/app/dev-preview/demo-text-layout-preview.component.spec.ts",
       "scenario": {
-        "widget": "task",
-        "state": "sidecar-expanded"
+        "widget": "text-layout",
+        "state": "long-editing"
       }
     },
     "app-gate-actions": {
       "test": "src/app/dev-preview/demo-controls-preview.component.spec.ts",
       "scenario": {
         "widget": "controls",
-        "state": "gate-actions"
+        "state": "gate-quick-input"
       }
     },
     "app-gate-card": {
@@ -447,7 +451,7 @@
       "test": "src/app/dev-preview/demo-preview-surfaces.component.spec.ts",
       "scenario": {
         "widget": "focus",
-        "state": "daily"
+        "state": "daily-add"
       }
     },
     "app-dock-focus-scene": {

@@ -8,18 +8,19 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 
 | Widget | Registered states | Real UI covered |
 |---|---|---|
-| controls | login-ready, login-complete, project-create, delete-confirm, config-help, gate-actions | new-project/delete-confirm/config-help dialogs and gate action buttons |
+| controls | login-ready, login-complete, signup-ready, reset-email, reset-password, project-create, delete-confirm, config-help, gate-actions, gate-quick-input, gate-transcription | real login/signup/password-reset forms, new-project/delete-confirm/config-help dialogs and outlined gate quick-input/transcription controls; all callbacks are memory-only |
 | knowledge | bound, preview, unbound | actual knowledge chip, binding form and standalone content popover with virtual text/children |
 | task | active, completed, archived, sidecar, sidecar-summary, sidecar-expanded, parking-only, parking-planning, combined-expanded, combined-parked, combined-mobile, combined-mobile-parked, combined-save-result, combined-attention-result, siyuan | actual task card/editor, independent parking planning and task-attention groups, bound virtual knowledge block |
 | filters | top, top-search, top-selected, top-empty, top-mobile, stage, stage-selected, root, root-selected, mobile, mobile-scope, mobile-selected, mobile-stage, mobile-stage-selected, mobile-root, mobile-root-selected | actual searchable Text header and inline stage/root controls; combined 390×844 mobile fixture, 48 virtual roots, local-only selection and fresh instances |
-| sidebar | default, tablet, mobile, expired, relogin-result, mobile-exception-stack, mobile-sync-review, mobile-sync-review-dark, desktop-sync-review, desktop-sync-review-dark, long-name | real workspace sidebar with virtual projects; expired and relogin-result mount the real login modal wired to in-memory callbacks only; exception stack combines mobile, expired identity, configuration help, lazy tool fallbacks and deferred sync placeholder; desktop/mobile sync fixtures keep only one compact status entry and route recovery work to the center |
+| sidebar | default, tablet, mobile, rename, rename-mobile, description-edit, description-edit-mobile, expired, relogin-result, mobile-exception-stack, mobile-sync-review, mobile-sync-review-dark, desktop-sync-review, desktop-sync-review-dark, long-name | real workspace sidebar with virtual projects; outlined rename/description editors operate on virtual projects only; expired and relogin-result mount the real login modal wired to in-memory callbacks only; exception stack combines mobile, expired identity, configuration help, lazy tool fallbacks and deferred sync placeholder; desktop/mobile sync fixtures keep only one compact status entry and route recovery work to the center |
+| text-layout | default, mobile, tablet, editing, mobile-editing, reading, mobile-reading, long-editing, more-open, filter-selected, delete-pending, mobile-collapsed, mobile-stage-open | real Text layout and task editor, outlined desktop/mobile editing, reading and long-content states, filter and delete results, collapsed sections and expanded mobile actions |
 | task-tree | expanded, collapsed, mobile, connections, connections-incoming, connections-both, connections-collapsed | actual stage card and incoming/outgoing task connection controls |
 | desktop-dock | console, main, backup, waiting, planner, planner-complete, low-load, no-detail, wait-presets, radar-preview, radar-panorama, radar-overflow, radar-groups | actual console stack, radar and planner quick-edit panel |
 | dock | create, created, mobile-entry, mobile-open | inline task form, transparent collapsed mobile entry, and directly mounted result drawer; real component fixture tested in demo-dock-preview.component.spec.ts |
 | flow | normal, sidecar, parked, focused, search, detail, detail-completed, detail-edit, detail-edit-mobile, detail-parked, detail-parked-mobile, detail-save-result, detail-attention-result, legend, overview, overview-collapsed, overview-mobile | real GoJS model/canvas and SVG minimap; formal body/sidecar/port helpers; actual detail editor and completion result; minimap legend |
 | inbox | panel, mobile, recorder, recording, transcription, strata | actual Black Box panel/date groups/entry/text input/recorder, mobile inbox, historical strata |
 | black-box | unread, read, completed | actual individual entry actions/result states |
-| focus | full, minimal, gate, daily, daily-completed, fragment, scene, zen, burnout | actual status HUD, gate card, daily slot and normal focus-scene/zen leaves |
+| focus | full, minimal, gate, daily, daily-add, daily-completed, fragment, scene, zen, burnout | actual status HUD, gate card, daily slot including its add form, and normal focus-scene/zen leaves |
 | focus-decision | decision, countdown | actual pending-decision and fragment-countdown leaves |
 | status | normal, focusing, waiting, queued, waiting-done, stalled, minimal | actual task status machine normal rows |
 | settings | appearance, light, dark, system, focus, focus-off, routines, routines-completed, all | actual appearance/focus/routines sections |
@@ -49,7 +50,7 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 - Flow screenshots were disrupted by live HMR navigation; actual Canvas export and diagram/model/minimap geometry were nonempty. A stable no-live-reload acceptance port is used for final screen verification. Do not infer screen visibility from mock tests.
 ## Scope exclusions, not missing implementation
 
-- Login, account consent, auth callback, password reset, bootstrap failure/loading hints, generic error boundary/page/not-found and migration/error/storage escape recovery dialogs.
+- Real login or password-reset submission, account consent, auth callback, bootstrap failure/loading hints, generic error boundary/page/not-found and migration/error/storage escape recovery dialogs.
 - Offline banners, conflict difference/choice panels and failed-operation/dead-letter states are exceptional/recovery states, not the chosen normal-state fixture matrix.
 - Real file/directory permission prompts, network synchronization, credential use, actual backup transaction and external application launching remain deliberately absent from virtual examples. Their labels/buttons may be real; their effect is safely replaced.
 
@@ -136,9 +137,9 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-text-delete-dialog` | `src/app/features/text/components/text-delete-dialog.component.ts` | fixture leaf: text-lists/* |
 | `app-text-stage-card` | `src/app/features/text/components/text-stage-card.component.ts` | fixture leaf: task-tree/* |
 | `app-text-stages` | `src/app/features/text/components/text-stages.component.ts` | ordinary Demo structural shell |
-| `app-text-task-card` | `src/app/features/text/components/text-task-card.component.ts` | fixture leaf: task/* |
+| `app-text-task-card` | `src/app/features/text/components/text-task-card.component.ts` | fixture leaf: text-layout/reading |
 | `app-text-task-connections` | `src/app/features/text/components/text-task-connections.component.ts` | fixture leaf: task-tree/* |
-| `app-text-task-editor` | `src/app/features/text/components/text-task-editor.component.ts` | fixture leaf: task/* |
+| `app-text-task-editor` | `src/app/features/text/components/text-task-editor.component.ts` | fixture leaf: text-layout/long-editing |
 | `app-text-unassigned` | `src/app/features/text/components/text-unassigned.component.ts` | fixture leaf: text-lists/* |
 | `app-text-unfinished` | `src/app/features/text/components/text-unfinished.component.ts` | fixture leaf: text-lists/* |
 | `app-text-view-loading` | `src/app/features/text/components/text-view-loading.component.ts` | out of agreed normal-state scope |
@@ -152,7 +153,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-not-found` | `src/app/shared/components/not-found.component.ts` | out of agreed normal-state scope |
 | `app-offline-banner` | `src/app/shared/components/offline-banner.component.ts` | out of agreed normal-state scope |
 | `app-pwa-install-prompt-banner` | `src/app/shared/components/pwa-install-prompt-banner.component.ts` | fixture leaf: feedback/pwa |
-| `app-reset-password` | `src/app/shared/components/reset-password.component.ts` | out of agreed normal-state scope |
+| `app-reset-password` | `src/app/shared/components/reset-password.component.ts` | fixture leaf: controls/reset-password |
 | `app-sync-status` | `src/app/shared/components/sync-status.component.ts` | fixture leaf: feedback/sync* |
 | `app-toast-container` | `src/app/shared/components/toast-container.component.ts` | fixture leaf: feedback/toast*, feedback/update-* |
 | `app-knowledge-anchor-popover` | `src/app/shared/components/knowledge-anchor/knowledge-anchor-popover.component.ts` | fixture leaf: knowledge/* and task/siyuan |
@@ -162,7 +163,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-dashboard-modal` | `src/app/shared/modals/dashboard-modal.component.ts` | fixture leaf: dashboard/* |
 | `app-delete-confirm-modal` | `src/app/shared/modals/delete-confirm-modal.component.ts` | fixture leaf: controls/* |
 | `app-error-recovery-modal` | `src/app/shared/modals/error-recovery-modal.component.ts` | out of agreed normal-state scope |
-| `app-login-modal` | `src/app/shared/modals/login-modal.component.ts` | out of agreed normal-state scope |
+| `app-login-modal` | `src/app/shared/modals/login-modal.component.ts` | fixture leaf: sidebar/relogin-result |
 | `app-migration-modal` | `src/app/shared/modals/migration-modal.component.ts` | out of agreed normal-state scope |
 | `app-new-project-modal` | `src/app/shared/modals/new-project-modal.component.ts` | fixture leaf: controls/* |
 | `app-settings-modal-appearance` | `src/app/shared/modals/settings-modal-appearance.component.ts` | fixture leaf: settings/* |

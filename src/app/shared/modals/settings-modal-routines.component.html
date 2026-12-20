@@ -19,23 +19,31 @@
             </div>
 
             <!-- 按设置内容区宽度重排：窄列中名称单独一行，次数和添加按钮仍并排。 -->
-            <div class="settings-routines-add-row grid grid-cols-[minmax(0,1fr)_64px_auto] items-center gap-x-2 gap-y-2">
+            <div class="settings-routines-add-row grid grid-cols-[minmax(0,1fr)_64px_auto] items-center gap-x-2 gap-y-5 pt-2">
+              <label class="settings-routine-title nf-outlined-field nf-outlined-field--compact min-w-0">
+                <span class="nf-outlined-field-label">日常任务</span>
               <input
                 type="text"
+                aria-label="日常任务名称"
                 [ngModel]="newRoutineTitle" (ngModelChange)="titleChange.emit($event)"
                 placeholder="新增日常任务，例如：喝水"
-                class="settings-routine-title w-full min-w-0 rounded-lg border border-slate-200 dark:border-stone-600 bg-slate-50 dark:bg-stone-700 px-3 py-2 text-xs text-slate-700 dark:text-stone-200 outline-none" />
+                class="nf-outlined-field-control" />
+              </label>
               <div class="contents">
+                <label class="settings-routine-count nf-outlined-field nf-outlined-field--compact min-w-0" style="--nf-field-padding: .625rem .375rem">
+                  <span class="nf-outlined-field-label">次数</span>
                 <input
                   type="number"
+                  aria-label="每日次数上限"
                   min="1"
                   max="24"
                   [ngModel]="newRoutineMaxCount" (ngModelChange)="maxCountChange.emit($event)"
-                  class="settings-routine-count w-16 flex-shrink-0 rounded-lg border border-slate-200 dark:border-stone-600 bg-slate-50 dark:bg-stone-700 px-2 py-2 text-xs text-slate-700 dark:text-stone-200 outline-none"
+                  class="nf-outlined-field-control text-center"
                   placeholder="次数" />
+                </label>
                 <button
                   type="button"
-                  class="settings-routine-add rounded-lg bg-indigo-600 px-3 py-2 text-[11px] font-semibold text-white hover:bg-indigo-500"
+                  class="settings-routine-add min-h-10 rounded-full bg-indigo-600 px-4 py-2 text-[11px] font-semibold text-white hover:bg-indigo-500"
                   (click)="add.emit()">
                   添加
                 </button>

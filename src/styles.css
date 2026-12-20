@@ -80,6 +80,257 @@ app-project-shell {
   font-family: "LXGW WenKai Screen", -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif !important;
 }
 
+/* Shared outlined editing fields. Native controls retain their event/IME lifecycle. */
+:root {
+  --nf-field-surface: #ffffff;
+  --nf-field-text: #252b3b;
+  --nf-field-muted: #677086;
+  --nf-field-border: #7c8599;
+  --nf-field-hover: #737e99;
+  --nf-field-focus: #5265d9;
+  --nf-field-error: #b3261e;
+  --nf-field-disabled: #f0f1f5;
+  --nf-field-radius: 8px;
+}
+
+[data-color-mode="dark"] {
+  --nf-field-surface: #131724;
+  --nf-field-text: #e4e7f1;
+  --nf-field-muted: #a7afc2;
+  --nf-field-border: #6e7892;
+  --nf-field-hover: #8791ad;
+  --nf-field-focus: #8190ff;
+  --nf-field-error: #f2b8b5;
+  --nf-field-disabled: #1a1f2d;
+}
+
+/* Utility forms fit their warm settings/dialog surfaces and narrower columns. */
+:is(app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus, app-new-project-modal, app-login-modal, app-reset-password) {
+  --nf-field-surface: #fffdfa;
+  --nf-field-text: #332f2d;
+  --nf-field-muted: #746e69;
+  --nf-field-border: #8b827b;
+  --nf-field-hover: #7e7772;
+  --nf-field-focus: #5d65c8;
+  --nf-field-disabled: #f1eeeb;
+}
+
+[data-color-mode="dark"] :is(app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus, app-new-project-modal, app-login-modal, app-reset-password) {
+  --nf-field-surface: #211f24;
+  --nf-field-text: #e9e4e2;
+  --nf-field-muted: #b5acb2;
+  --nf-field-border: #89818d;
+  --nf-field-hover: #968a9b;
+  --nf-field-focus: #a3a8f5;
+  --nf-field-disabled: #2b272e;
+}
+
+app-workspace-sidebar-panel {
+  --nf-field-radius: 6px;
+  --nf-field-min-height: 2.5rem;
+  --nf-field-surface: #fffdf9;
+  --nf-field-text: #3f3832;
+  --nf-field-muted: #7d7064;
+  --nf-field-border: #8e8073;
+  --nf-field-hover: #8c7d6f;
+  --nf-field-focus: #9d633e;
+}
+
+[data-color-mode="dark"] app-workspace-sidebar-panel {
+  --nf-field-surface: #24211f;
+  --nf-field-text: #e7e2dc;
+  --nf-field-muted: #afa59b;
+  --nf-field-border: #776b60;
+  --nf-field-hover: #a49382;
+  --nf-field-focus: #c7ab8b;
+  --nf-field-disabled: #302a26;
+}
+
+:is(app-login-modal, app-reset-password) {
+  --nf-field-min-height: 3rem;
+  --nf-field-padding: 0.75rem 1rem;
+}
+
+.nf-outlined-field {
+  position: relative;
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  margin: 0;
+  border: 1px solid var(--nf-field-border);
+  border-radius: var(--nf-field-radius);
+  background: var(--nf-field-surface);
+  color: var(--nf-field-text);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.nf-outlined-field > .nf-outlined-field-label {
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  left: 0.75rem;
+  max-width: calc(100% - 1.5rem);
+  padding: 0 0.25rem;
+  transform: translateY(-50%);
+  background: var(--nf-field-surface);
+  color: var(--nf-field-muted);
+  font-size: 0.75rem;
+  font-weight: 400;
+  line-height: 1rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.nf-outlined-field > .nf-outlined-field-control {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  min-height: var(--nf-field-min-height, 2.625rem);
+  margin: 0;
+  padding: var(--nf-field-padding, 0.625rem 0.875rem) !important;
+  border: 0 !important;
+  border-radius: max(0px, calc(var(--nf-field-radius) - 1px));
+  outline: 0;
+  background: transparent !important;
+  color: var(--nf-field-text);
+  box-shadow: none !important;
+  font-size: var(--nf-field-font-size, 0.9375rem);
+  line-height: var(--nf-field-line-height, 1.6);
+}
+
+.nf-outlined-field--compact {
+  --nf-field-min-height: 2.125rem;
+  --nf-field-padding: 0.375rem 0.625rem;
+  --nf-field-font-size: 0.8125rem;
+}
+
+.nf-outlined-field > :is(input, select).nf-outlined-field-control {
+  height: var(--nf-field-control-height, var(--nf-field-min-height, 2.625rem));
+}
+
+.nf-outlined-field--multiline > textarea.nf-outlined-field-control {
+  min-height: var(--nf-field-textarea-height, 9rem);
+}
+
+.nf-outlined-field,
+.nf-outlined-field *,
+.nf-outlined-input {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+}
+
+/* Sidebar search already supplies its own clear action. */
+app-workspace-sidebar-panel input[type="search"]::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+}
+
+.nf-outlined-field:hover:not(:has(:disabled)) {
+  border-color: var(--nf-field-hover);
+}
+
+.nf-outlined-field:focus-within {
+  border-color: var(--nf-field-focus) !important;
+  box-shadow: inset 0 0 0 1px var(--nf-field-focus) !important;
+}
+
+.nf-outlined-field:focus-within > .nf-outlined-field-label {
+  color: var(--nf-field-focus);
+}
+
+/* Compact fields keep their existing labels and contextual dimensions. */
+:is(input, textarea, select).nf-outlined-input,
+:is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+  :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], textarea, select):not(.nf-outlined-field-control) {
+  box-sizing: border-box;
+  min-width: 0;
+  min-height: var(--nf-field-min-height, 2.25rem);
+  padding: var(--nf-field-padding, 0.5rem 0.75rem) !important;
+  border: 1px solid var(--nf-field-border) !important;
+  border-radius: var(--nf-field-radius) !important;
+  background: var(--nf-field-surface) !important;
+  color: var(--nf-field-text) !important;
+  box-shadow: none !important;
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+  font-size: var(--nf-field-font-size, 0.8125rem);
+  line-height: var(--nf-field-line-height, 1.5);
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+:is(input, textarea, select).nf-outlined-input:focus,
+:is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+  :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], textarea, select):not(.nf-outlined-field-control):focus {
+  border-color: var(--nf-field-focus) !important;
+  box-shadow: inset 0 0 0 1px var(--nf-field-focus) !important;
+  outline: 0;
+}
+
+.nf-outlined-field:has(:disabled),
+:is(input, textarea, select).nf-outlined-input:disabled,
+:is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+  :is(input, textarea, select):disabled:not(.nf-outlined-field-control) {
+  border-color: color-mix(in srgb, var(--nf-field-border) 40%, transparent) !important;
+  background: var(--nf-field-disabled) !important;
+  color: var(--nf-field-muted) !important;
+  cursor: not-allowed;
+}
+
+.nf-outlined-field:has(:disabled) > .nf-outlined-field-label {
+  background: var(--nf-field-disabled);
+}
+
+.nf-outlined-field > .nf-outlined-field-control:disabled {
+  color: var(--nf-field-muted);
+  cursor: not-allowed;
+}
+
+.nf-outlined-field:has([aria-invalid="true"]),
+:is(input, textarea, select).nf-outlined-input[aria-invalid="true"],
+:is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+  :is(input, textarea, select)[aria-invalid="true"]:not(.nf-outlined-field-control) {
+  border-color: var(--nf-field-error) !important;
+}
+
+.nf-outlined-field:has([aria-invalid="true"]):focus-within,
+:is(input, textarea, select).nf-outlined-input[aria-invalid="true"]:focus,
+:is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+  :is(input, textarea, select)[aria-invalid="true"]:not(.nf-outlined-field-control):focus {
+  border-color: var(--nf-field-error) !important;
+  box-shadow: inset 0 0 0 1px var(--nf-field-error) !important;
+}
+
+.nf-outlined-field:has([aria-invalid="true"]) > .nf-outlined-field-label {
+  color: var(--nf-field-error);
+}
+
+.nf-outlined-field-control::placeholder,
+.nf-outlined-input::placeholder,
+:is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+  :is(input, textarea)::placeholder {
+  color: var(--nf-field-muted);
+  opacity: 1;
+}
+
+@media (pointer: coarse) {
+  .nf-outlined-field > .nf-outlined-field-control,
+  :is(input, textarea, select).nf-outlined-input,
+  :is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+    :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], textarea, select) {
+    min-height: 2.625rem;
+    font-size: max(1rem, var(--nf-field-font-size, 1rem)) !important;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .nf-outlined-field,
+  .nf-outlined-input,
+  :is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+    :is(input, textarea, select) {
+    transition: none;
+  }
+}
+
 /* ========== 主题变量 ========== */
 :root {
   /* ========== Parking/Dock 动效令牌 (同步自 PARKING_CONFIG) ========== */
