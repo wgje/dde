@@ -15,6 +15,7 @@ import {
 } from './workspace-shell-android-widget-bootstrap-processing.controller';
 import { WorkspaceShellAndroidWidgetBootstrapStorageController } from './workspace-shell-android-widget-bootstrap-storage.controller';
 import { WorkspaceShellAndroidWidgetManualCallbackController } from './workspace-shell-android-widget-manual-callback.controller';
+import { AUTH_CONFIG } from '../../../config/auth.config';
 
 type AndroidWidgetBootstrapCompleteResult =
   | { ok: true; value: AndroidWidgetBootstrapCallbackResult }
@@ -40,6 +41,8 @@ export interface WorkspaceShellAndroidWidgetLazyLoadControllerOptions {
   getWindow: () => WorkspaceShellAndroidWidgetLazyLoadWindow | undefined;
   getDocument: () => Document | object | undefined;
   readRuntimePlatform: () => Pick<RuntimePlatformSnapshot, 'isAndroid' | 'isTwa'>;
+  /** Live route source; guards deferred startup-query cleanup against stale queued syncs. */
+  routeUrl?: () => string | null;
   warningToast: (title: string, message: string) => void;
 }
 
@@ -49,7 +52,9 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
   private readonly bootstrap: WorkspaceShellAndroidWidgetBootstrapController;
   private readonly processing: WorkspaceShellAndroidWidgetBootstrapProcessingController;
   private completionGeneration: number | null = null;
+  private completionRequest: AndroidWidgetBootstrapRequest | null = null;
   private captureMutationActive = false;
+  private tornDown = false;
 
   constructor(private readonly options: WorkspaceShellAndroidWidgetLazyLoadControllerOptions) {
     this.storage = new WorkspaceShellAndroidWidgetBootstrapStorageController({
@@ -65,6 +70,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       getWindow: this.options.getWindow,
       getDocument: this.options.getDocument,
       readRuntimePlatform: this.options.readRuntimePlatform,
+      onDismiss: () => this.bootstrap.settleCallbackHandoff(),
     });
 
     this.bootstrap = new WorkspaceShellAndroidWidgetBootstrapController({
@@ -81,10 +87,10 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       completeAndroidBootstrap: request => this.completeCurrentBootstrap(request),
       currentUserId: this.options.currentUserId,
       isSessionInitialized: this.options.isSessionInitialized,
-      navigateToCallback: callback => {
-        if (this.canPublishCompletion()) this.manualCallback.navigate(callback);
-      },
+      navigateToCallback: callback =>
+        this.canPublishCompletion() ? this.manualCallback.navigate(callback) : false,
       readRuntimePlatform: this.options.readRuntimePlatform,
+      routeUrl: this.options.routeUrl,
       warn: (message, context) => {
         if (this.canPublishCompletion()) this.options.logger.warn(message, context);
       },
@@ -102,6 +108,8 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
         this.storage.preparePendingBootstrap(request, ownerUserId, isCurrent),
       completeAndroidWidgetBootstrap: (bootstrapRequest, generation) =>
         this.complete(bootstrapRequest, generation),
+      isCapturedRouteCurrent: () => this.bootstrap.isCapturedRouteCurrent(),
+      onBootstrapDurablyPersisted: () => this.bootstrap.consumeCapturedStartupEntryIntent(),
     });
   }
 
@@ -110,14 +118,17 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
   }
 
   persistPendingBootstrap(request: AndroidWidgetBootstrapRequest | null): void {
+    if (this.tornDown) return;
     this.storage.persistPendingBootstrap(request);
   }
 
   persistDeferredStartupEntryIntent(startupEntryIntent: StartupEntryIntent | null): void {
+    if (this.tornDown) return;
     this.storage.persistDeferredStartupEntryIntent(startupEntryIntent);
   }
 
   captureFromRoute(routeUrl: string | null): boolean {
+    if (this.tornDown) return false;
     this.captureMutationActive = true;
     try {
       return this.bootstrap.captureFromRoute(routeUrl);
@@ -127,6 +138,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
   }
 
   syncProcessing(): void {
+    if (this.tornDown) return;
     this.processing.sync();
   }
 
@@ -134,12 +146,26 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
     bootstrapRequest: AndroidWidgetBootstrapRequest,
     generation = currentWidgetBootstrapAttempt(),
   ): Promise<void> {
-    if (!isWidgetBootstrapAttemptCurrent(generation) || this.bootstrap.isInFlight()) {
+    if (
+      this.tornDown
+      || !isWidgetBootstrapAttemptCurrent(generation)
+      || this.bootstrap.isInFlight()
+      || this.bootstrap.isAwaitingCallback(bootstrapRequest)
+      || !this.isBootstrapIdentityReady()
+    ) {
       return Promise.resolve();
     }
     this.completionGeneration = generation;
+    this.completionRequest = bootstrapRequest;
     return this.bootstrap.complete(bootstrapRequest).finally(() => {
-      if (this.completionGeneration === generation) this.completionGeneration = null;
+      if (this.completionGeneration !== generation) return;
+      const pendingRequest = this.options.pendingBootstrap();
+      const shouldContinue = !this.tornDown
+        && !!pendingRequest
+        && !this.sameRequest(pendingRequest, bootstrapRequest);
+      this.completionGeneration = null;
+      this.completionRequest = null;
+      if (shouldContinue) this.syncProcessing();
     });
   }
 
@@ -155,25 +181,71 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
     this.manualCallback.dismiss();
   }
 
-  teardown(): void {}
+  teardown(): void {
+    this.tornDown = true;
+  }
 
+  /**
+   * Bootstrap may only run for an established, non-local session. This mirrors the
+   * gate in `processing.sync()` so a direct `complete()` call can never dispatch a
+   * widget-register before the session is ready.
+   */
+  private isBootstrapIdentityReady(): boolean {
+    if (!this.options.isSessionInitialized()) return false;
+    const ownerUserId = this.options.currentUserId();
+    return !!ownerUserId && ownerUserId !== AUTH_CONFIG.LOCAL_MODE_USER_ID;
+  }
   private async completeCurrentBootstrap(
     request: AndroidWidgetBootstrapRequest,
   ): Promise<AndroidWidgetBootstrapCompleteResult> {
     const generation = this.completionGeneration;
-    if (generation === null || !isWidgetBootstrapAttemptCurrent(generation)) {
+    if (
+      this.tornDown
+      || generation === null
+      || !isWidgetBootstrapAttemptCurrent(generation)
+    ) {
       throw new Error('stale Android widget bootstrap attempt');
     }
+    // The lazy import above resolves asynchronously, so identity must be re-checked
+    // immediately before dispatch: a logout/login during that await must not send
+    // widget-register under a different session.
+    if (!this.isBootstrapIdentityReady()) {
+      throw new Error('stale Android widget bootstrap identity');
+    }
     const result = await this.options.completeAndroidBootstrap(request);
-    if (!isWidgetBootstrapAttemptCurrent(generation)) {
+    if (this.tornDown || !isWidgetBootstrapAttemptCurrent(generation)) {
       throw new Error('stale Android widget bootstrap result');
     }
     return result;
   }
 
   private canPublishCompletion(): boolean {
-    return this.completionGeneration === null
-      || isWidgetBootstrapAttemptCurrent(this.completionGeneration);
+    if (this.tornDown) return false;
+    if (this.completionGeneration === null) return true;
+    if (!isWidgetBootstrapAttemptCurrent(this.completionGeneration)) return false;
+    const pendingRequest = this.options.pendingBootstrap();
+    if (!pendingRequest) return true;
+    return !this.completionRequest || this.sameRequest(pendingRequest, this.completionRequest);
+  }
+
+  private sameRequest(
+    left: AndroidWidgetBootstrapRequest,
+    right: AndroidWidgetBootstrapRequest,
+  ): boolean {
+    return left.callbackUri === right.callbackUri
+      && left.installationId === right.installationId
+      && left.deviceId === right.deviceId
+      && left.deviceSecret === right.deviceSecret
+      && left.clientVersion === right.clientVersion
+      && left.instanceId === right.instanceId
+      && left.hostInstanceId === right.hostInstanceId
+      && left.sizeBucket === right.sizeBucket
+      && left.bootstrapNonce === right.bootstrapNonce
+      && left.pendingPushToken === right.pendingPushToken
+      && left.bootstrapTicket === right.bootstrapTicket
+      && left.bootstrapTicketId === right.bootstrapTicketId
+      && left.originOwnerUserId === right.originOwnerUserId
+      && left.bootstrapPhase === right.bootstrapPhase;
   }
 
   private mutateBootstrapState(action: () => void): void {

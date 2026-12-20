@@ -59,6 +59,10 @@ function makeFixture(
     path.join(root, 'scripts/lib/supabase-browser-key-safety.cjs'),
     path.join(libDir, 'supabase-browser-key-safety.cjs'),
   );
+  fs.copyFileSync(
+    path.join(root, 'scripts/lib/cloudflare-origin-gate-env.cjs'),
+    path.join(libDir, 'cloudflare-origin-gate-env.cjs'),
+  );
   if (scriptName === 'set-env.cjs') {
     fs.copyFileSync(
       path.join(root, 'scripts/write-file-if-changed.cjs'),

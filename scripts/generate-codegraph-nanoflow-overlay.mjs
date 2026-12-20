@@ -264,6 +264,12 @@ function canonicalNodeMetadata(metadata, kind) {
   if (!order) throw new Error(`codegraph-overlay-node-metadata-order-ambiguous:${relation}:${sortedShape}`);
   return Object.fromEntries(order.map(key => [key, canonicalizeMetadataValue(metadata[key])]));
 }
+function registeredNodeMetadataShape(relation, metadata) {
+  const shape = JSON.stringify(Object.keys(stripNullValues(metadata)).sort());
+  if (NODE_METADATA_ORDERS_BY_RELATION_AND_SHAPE.has(`${relation}\0${shape}`)) return true;
+  return (NODE_METADATA_ORDERS_BY_SHAPE.get(shape) ?? []).length === 1;
+}
+
 const CALL_RECEIVER_SKIP_NAMES = new Set(['self', 'this', 'cls', 'super']);
 
 const args = parseArgs(process.argv.slice(2));
@@ -917,6 +923,9 @@ function readAndroidKotlinFileSymbols(
   const companionObjects = readAndroidKotlinCompanionObjectsFromSource(source, relativeFile, packageName, nonEnumDeclarations);
   const classes = [...nonEnumDeclarations, ...companionObjects];
   const callableClasses = readAndroidKotlinCallableOwnerClasses(source, classes);
+  // Enum members are indexed as methods by the native graph. Include enum
+  // owners when classifying top-level functions so they are not double-counted.
+  const functionOwnerClasses = readAndroidKotlinCallableOwnerClasses(source, [...classes, ...enumDeclarations]);
   return {
     classes,
     enums: enumDeclarations.map(enumDeclaration => ({
@@ -934,12 +943,12 @@ function readAndroidKotlinFileSymbols(
     properties: readAndroidKotlinPropertiesFromSource(source, relativeFile, packageName, classes),
     methods: readAndroidKotlinMethodsFromSource(source, relativeFile, packageName, callableClasses),
     functions: nativeFunctionsByFile === null
-      ? readAndroidKotlinFunctionsFromSource(source, relativeFile, packageName, callableClasses)
+      ? readAndroidKotlinFunctionsFromSource(source, relativeFile, packageName, functionOwnerClasses)
       : readAndroidKotlinFunctionsFromNativeEndpoints(
           source,
           relativeFile,
           packageName,
-          callableClasses,
+          functionOwnerClasses,
           nativeFunctionsByFile.get(relativeFile) ?? [],
         ),
   };
@@ -1898,7 +1907,7 @@ function readAndroidKotlinMethodsFromSource(source, relativeFile, packageName, c
 function readAndroidKotlinFunctionsFromSource(source, relativeFile, packageName, classes) {
   const functions = [];
   const searchableSource = maskAndroidKotlinNonCode(source);
-  const functionPattern = /\b((?:(?:suspend|public|private|protected|internal|open|abstract|final|operator|infix|tailrec|inline|external)\s+)*)fun\s+(?:<[^>\n]+>\s*)?([A-Za-z_][\w]*)\s*/g;
+  const functionPattern = /\b((?:(?:override|suspend|public|private|protected|internal|open|abstract|final|operator|infix|tailrec|inline|external)\s+)*)fun\s+(?:<[^>\n]+>\s*)?(`[^`\r\n]+`|[A-Za-z_][\w]*)\s*/g;
   let match;
   while ((match = functionPattern.exec(searchableSource)) !== null) {
     const declarationPrefix = searchableSource.slice(
@@ -1979,14 +1988,34 @@ function readAndroidKotlinFunctionsFromNativeEndpoints(
     packageName,
     classes,
   );
-  assertNativeAndroidKotlinFunctionCompleteness(functions, endpoints, relativeFile);
+  // The pinned native indexer can classify class members as functions when it
+  // misses the enclosing class node. Keep the top-level inventory as the
+  // producer output, but accept any real declaration for native endpoint
+  // completeness so a misclassified member is not reported as an extra.
+  const declarationFunctions = readAndroidKotlinFunctionsFromSource(
+    source,
+    relativeFile,
+    packageName,
+    [],
+  );
+  assertNativeAndroidKotlinFunctionCompleteness(
+    functions,
+    endpoints,
+    relativeFile,
+    declarationFunctions,
+  );
   return functions;
 }
 
-function assertNativeAndroidKotlinFunctionCompleteness(functions, endpoints, relativeFile) {
+function assertNativeAndroidKotlinFunctionCompleteness(
+  functions,
+  endpoints,
+  relativeFile,
+  declarationFunctions = functions,
+) {
   const localIdentities = new Map();
   for (const item of functions) {
-    const identity = `${relativeFile}\0${item.line}\0${item.name}`;
+    const identity = `${relativeFile}\0${item.startLine}\0${item.name}`;
     if (localIdentities.has(identity)) {
       throw new Error(`Local Android function identity is ambiguous: ${identity}`);
     }
@@ -2002,8 +2031,12 @@ function assertNativeAndroidKotlinFunctionCompleteness(functions, endpoints, rel
     nativeIdentities.set(identity, endpoint.nativeNodeId);
   }
 
+  const declarationIdentities = new Set();
+  for (const item of declarationFunctions) {
+    declarationIdentities.add(`${relativeFile}\0${item.startLine}\0${item.name}`);
+  }
   const missing = [...localIdentities.keys()].filter(identity => !nativeIdentities.has(identity));
-  const extra = [...nativeIdentities.keys()].filter(identity => !localIdentities.has(identity));
+  const extra = [...nativeIdentities.keys()].filter(identity => !declarationIdentities.has(identity));
   if (missing.length > 0 || extra.length > 0) {
     throw new Error(
       `Native Android function completeness mismatch for ${relativeFile}: ${JSON.stringify({ missing, extra })}`,
@@ -6790,7 +6823,7 @@ function buildNativeGraph(overlay) {
     addParameterEdges(addNode, addReferenceNode, addEdge, functionId, functionSymbol.file, functionSymbol.qualifiedName ?? functionSymbol.name, functionSymbol.qualifiedName ?? functionSymbol.name, functionSymbol.parameters);
     addTypeParameterReferenceEdges(addReferenceNode, addEdge, functionId, functionSymbol.file, functionSymbol.typeParameterReferences);
     for (const localTypeReference of functionSymbol.localTypeReferences ?? []) {
-      addEdge('type_of', functionId, addReferenceNode(localTypeReference, functionSymbol.file, { relation: 'local-variable-type' }), {
+      addEdge('type_of', functionId, addReferenceNode(localTypeReference, functionSymbol.file, { relation: 'type-reference' }), {
         relation: 'local-variable-type',
       });
     }
@@ -7165,13 +7198,11 @@ function buildNativeGraph(overlay) {
       startLine: kotlinEnum.startLine,
       endLine: kotlinEnum.endLine,
       signature: `enum class ${kotlinEnum.name}`,
-      decorators: androidKotlinAnnotationNames(kotlinEnum),
       metadata: {
         platform: 'android',
         relation: 'android-kotlin-enum',
         packageName: kotlinEnum.packageName,
         classKind: kotlinEnum.classKind,
-        annotationNames: androidKotlinAnnotationNames(kotlinEnum),
       },
     });
     for (const member of kotlinEnum.members ?? []) {
@@ -7219,6 +7250,23 @@ function buildNativeGraph(overlay) {
   }
 
   for (const kotlinProperty of overlay.android?.kotlinProperties ?? []) {
+    const kotlinPropertyMetadata = {
+      platform: 'android',
+      relation: 'android-kotlin-property',
+      packageName: kotlinProperty.packageName,
+      ownerName: kotlinProperty.ownerName,
+      ownerQualifiedName: kotlinProperty.ownerQualifiedName,
+      isConst: kotlinProperty.isConst,
+      isMutable: kotlinProperty.isMutable,
+      isOverride: kotlinProperty.isOverride,
+      constructorParameter: kotlinProperty.constructorParameter,
+      typeName: kotlinProperty.typeName,
+    };
+    const kotlinPropertyAnnotationNames = androidKotlinAnnotationNames(kotlinProperty);
+    if (kotlinPropertyAnnotationNames && registeredNodeMetadataShape('android-kotlin-property',
+      { ...kotlinPropertyMetadata, annotationNames: kotlinPropertyAnnotationNames })) {
+      kotlinPropertyMetadata.annotationNames = kotlinPropertyAnnotationNames;
+    }
     addNode('property', kotlinProperty.name, kotlinProperty.file, {
       id: graphNodeId('property', kotlinProperty.file, kotlinProperty.qualifiedName ?? kotlinProperty.name),
       qualifiedName: kotlinProperty.qualifiedName ?? kotlinProperty.name,
@@ -7227,22 +7275,10 @@ function buildNativeGraph(overlay) {
       startLine: kotlinProperty.startLine,
       endLine: kotlinProperty.endLine,
       signature: kotlinProperty.signature,
-      decorators: androidKotlinAnnotationNames(kotlinProperty),
+      decorators: kotlinPropertyAnnotationNames,
       visibility: kotlinProperty.visibility,
       isStatic: kotlinProperty.isStatic,
-      metadata: {
-        platform: 'android',
-        relation: 'android-kotlin-property',
-        packageName: kotlinProperty.packageName,
-        ownerName: kotlinProperty.ownerName,
-        ownerQualifiedName: kotlinProperty.ownerQualifiedName,
-        isConst: kotlinProperty.isConst,
-        isMutable: kotlinProperty.isMutable,
-        isOverride: kotlinProperty.isOverride,
-        constructorParameter: kotlinProperty.constructorParameter,
-        typeName: kotlinProperty.typeName,
-        annotationNames: androidKotlinAnnotationNames(kotlinProperty),
-      },
+      metadata: kotlinPropertyMetadata,
     });
   }
 
@@ -7281,7 +7317,6 @@ function buildNativeGraph(overlay) {
       startLine: kotlinFunction.startLine,
       endLine: kotlinFunction.endLine,
       signature: kotlinFunction.signature,
-      decorators: androidKotlinAnnotationNames(kotlinFunction),
       visibility: kotlinFunction.visibility,
       isAsync: kotlinFunction.isAsync,
       isStatic: kotlinFunction.isStatic,
@@ -7290,7 +7325,6 @@ function buildNativeGraph(overlay) {
         platform: 'android',
         relation: 'android-kotlin-function',
         packageName: kotlinFunction.packageName,
-        annotationNames: androidKotlinAnnotationNames(kotlinFunction),
       },
     });
   }
@@ -8688,9 +8722,9 @@ function buildNativeGraph(overlay) {
 
   return {
     schemaVersion: 1,
-    nodes: [...nodesById.values()].map(node => node.metadata
+    nodes: [...nodesById.values()].map(node => canonicalGraphNode(node.metadata
       ? { ...node, metadata: canonicalNodeMetadata(node.metadata, node.kind) }
-      : node).sort(compareGraphNodes),
+      : node)).sort(compareGraphNodes),
     edges: edges.sort(compareGraphEdges),
   };
 }
@@ -10293,6 +10327,15 @@ function isCallableGraphNodeKind(kind) {
 
 function variableKind(symbol) {
   return symbol?.isConst ? 'constant' : 'variable';
+}
+
+function canonicalGraphNode(node) {
+  const keys = Object.keys(node);
+  const orders = graphSchema.nodeOrdersByKind.find(([kind]) => kind === node.kind)?.[1];
+  const order = orders?.find(candidate => candidate.length === keys.length
+    && candidate.every(key => keys.includes(key)));
+  if (!order) throw new Error('codegraph-overlay-graph-node-order-missing: ' + keys.join(','));
+  return Object.fromEntries(order.map(key => [key, node[key]]));
 }
 
 function mergeNode(existing, next) {

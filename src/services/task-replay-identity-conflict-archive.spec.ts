@@ -1,0 +1,279 @@
+import { Injector, runInInjectionContext, signal } from '@angular/core';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { IDBFactory } from 'fake-indexeddb';
+import { ActionQueueStorageService, LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
+import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
+import { ActionQueueSchedulerService } from './action-queue-scheduler.service';
+import { QueueBackupService } from './queue-backup.service';
+import { AuthService } from './auth.service';
+import { LoggerService } from './logger.service';
+import { ToastService } from './toast.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
+import { NetworkAwarenessService } from './network-awareness.service';
+import { mockSentryLazyLoaderService } from '../test-setup.mocks';
+import { createMockContext, mockLoggerService, mockNetworkAwarenessService, mockToastService } from './action-queue-storage.spec-helpers';
+import { buildTaskReplayIdentityConflictError } from './action-queue-task-conflict-evidence.helpers';
+import { formatRetryError } from './action-queue-retry-serialization';
+import { createSyncOperationId } from '../utils/sync-operation-id';
+import {
+  buildTaskReplaySupersessionReservation,
+  type TaskReplayRemoteEvidence,
+} from './queue-conflict-recovery.helpers';
+import type { DeadLetterItem, TaskPayload } from './action-queue.types';
+import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
+
+const ownerId = 'user-1';
+const projectId = 'project-1';
+const taskId = 'task-1';
+
+function payload(title: string): TaskPayload {
+  return {
+    projectId,
+    sourceUserId: ownerId,
+    writeIntent: 'task_full_upsert',
+    task: {
+      id: taskId,
+      displayId: 'T-1',
+      title,
+      content: `${title} body`,
+      stage: 0,
+      parentId: null,
+      order: 0,
+      rank: 10000,
+      status: 'active',
+      x: 0,
+      y: 0,
+      createdDate: '2026-12-16T00:00:00.000Z',
+      updatedAt: '2026-12-16T00:01:00.000Z',
+      deletedAt: null,
+    },
+  };
+}
+
+function candidate(): RetryQueueItem {
+  const data = payload('retry candidate');
+  return {
+    id: 'retry-candidate-1',
+    type: 'task',
+    operation: 'upsert',
+    data: data.task,
+    projectId,
+    retryCount: 2,
+    createdAt: 1765843200000,
+    sourceUserId: ownerId,
+    operationId: '00000000-0000-4000-8000-000000000811',
+    writeIntent: data.writeIntent,
+  };
+}
+
+function conflictItem(retryCandidates: RetryQueueItem[]): DeadLetterItem {
+  const data = payload('failed action');
+  const error = buildTaskReplayIdentityConflictError({
+    actionId: 'action-task-conflict',
+    operationId: '00000000-0000-4000-8000-000000000812',
+    taskId,
+    projectId,
+    sourceUserId: ownerId,
+    actionType: 'task:update',
+    conflictKind: 'retry-identity-mismatch',
+    retryCandidates,
+    capturedAt: '2026-12-16T00:02:00.000Z',
+  });
+  return {
+    action: {
+      id: 'action-task-conflict',
+      operationId: '00000000-0000-4000-8000-000000000812',
+      type: 'update',
+      entityType: 'task',
+      entityId: taskId,
+      payload: data,
+      timestamp: 1765843200000,
+      localCommittedAt: 1765843200000,
+      retryCount: 1,
+      syncState: 'dead_letter',
+      lastError: formatRetryError(error),
+      errorType: 'business',
+    },
+    failedAt: '2026-12-16T00:03:00.000Z',
+    reason: 'business',
+  };
+}
+
+describe('Task replay identity conflict durable archive', () => {
+  let service: ActionQueueStorageService;
+  let backup: QueueBackupService;
+  let context = createMockContext();
+  const owner = signal<string | null>(ownerId);
+  const remoteEvidence: TaskReplayRemoteEvidence = {
+    ownerUserId: ownerId,
+    projectId,
+    taskId,
+    readAt: '2026-12-16T00:04:00.000Z',
+    row: { id: taskId, project_id: projectId, title: 'remote', content: 'remote body' },
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    owner.set(ownerId);
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    const injector = Injector.create({ providers: [ActionQueueStorageService,
+      ActionQueueOwnerStorageService, ActionQueueSchedulerService, QueueBackupService,
+      { provide: LoggerService, useValue: mockLoggerService },
+      { provide: ToastService, useValue: mockToastService },
+      { provide: SentryLazyLoaderService, useValue: mockSentryLazyLoaderService },
+      { provide: NetworkAwarenessService, useValue: mockNetworkAwarenessService },
+      { provide: AuthService, useValue: { currentUserId: owner } },
+    ] });
+    service = runInInjectionContext(injector, () => injector.get(ActionQueueStorageService));
+    backup = injector.get(QueueBackupService);
+    context = createMockContext();
+    service.init(context);
+  });
+
+  afterEach(() => { service.reset(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+
+  async function seed(retryCandidates = [candidate()]) {
+    const item = conflictItem(retryCandidates);
+    service.deadLetterQueue.set([item]);
+    service.deadLetterSize.set(1);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`, JSON.stringify([item]));
+    await backup.backupDeadLetters([item], ownerId);
+    return item;
+  }
+
+  it('stages the original action, live candidate, failure snapshot and remote row without hiding the source', async () => {
+    const item = await seed();
+    const token = createSyncOperationId();
+    const result = await service.archiveTaskReplayIdentityConflict(item.action.id, item, {
+      decision: 'use-action-payload-preserve-conflict',
+      retryCandidates: [candidate()],
+      remoteEvidence,
+      supersessionToken: token,
+    }, false);
+
+    expect(result).toMatchObject({
+      status: 'archived',
+      sourceRemoved: false,
+      archive: {
+        decision: 'use-action-payload-preserve-conflict',
+        item,
+        retryCandidates: [candidate()],
+        remoteEvidence,
+        failureEvidence: {
+          actionId: item.action.id,
+          retryCandidates: [candidate()],
+        },
+        supersessionToken: token,
+      },
+    });
+    expect(service.deadLetterQueue()).toEqual([item]);
+    expect(await backup.restoreDeadLetters(ownerId)).toEqual([item]);
+    const archives = await backup.restoreTaskReplayIdentityConflictArchives(ownerId);
+    expect(archives).toHaveLength(1);
+    expect(archives?.[0].item.action.operationId).toBe(item.action.operationId);
+    expect(archives?.[0].item.action.payload).toEqual(item.action.payload);
+  });
+
+  it('requeues the exact original operation with its fenced supersession only after an archive seal exists', async () => {
+    const item = await seed();
+    const token = createSyncOperationId();
+    await service.archiveTaskReplayIdentityConflict(item.action.id, item, {
+      decision: 'use-action-payload-preserve-conflict',
+      retryCandidates: [candidate()],
+      remoteEvidence,
+      supersessionToken: token,
+    }, false);
+    const archives = await backup.restoreTaskReplayIdentityConflictArchives(ownerId);
+    const reservation = buildTaskReplaySupersessionReservation(archives![0])!;
+    expect(await service.retryDeadLetterWithSupersessions(
+      item.action.id,
+      item,
+      [{ ...reservation, token: createSyncOperationId() }],
+    )).toBe(false);
+    expect(service.deadLetterQueue()).toEqual([item]);
+
+    expect(await service.retryDeadLetterWithSupersessions(
+      item.action.id, item, [reservation],
+    )).toBe(true);
+    expect(context.pendingActions()).toEqual([expect.objectContaining({
+      id: item.action.id,
+      operationId: item.action.operationId,
+      payload: item.action.payload,
+      syncState: 'pending_sync',
+      retryQueueSupersessions: [reservation],
+    })]);
+    expect(service.deadLetterQueue()).toEqual([]);
+    expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`)).toBe('[]');
+  });
+
+  it('archives and removes the failed action when the live retry candidate is kept', async () => {
+    const item = await seed();
+    const result = await service.archiveTaskReplayIdentityConflict(item.action.id, item, {
+      decision: 'keep-retry-candidate-preserve-action',
+      retryCandidates: [candidate()],
+      remoteEvidence,
+    }, true);
+
+    expect(result).toMatchObject({
+      status: 'archived',
+      sourceRemoved: true,
+      archive: { decision: 'keep-retry-candidate-preserve-action' },
+    });
+    expect(service.deadLetterQueue()).toEqual([]);
+    expect(await backup.restoreDeadLetters(ownerId)).toEqual([]);
+    expect(await backup.restoreTaskReplayIdentityConflictArchives(ownerId)).toHaveLength(1);
+  });
+
+  it('rejects an archive when the candidate evidence differs from the durable live snapshot', async () => {
+    const item = await seed();
+    const changed = candidate();
+    changed.operationId = '';
+    const result = await service.archiveTaskReplayIdentityConflict(item.action.id, item, {
+      decision: 'keep-retry-candidate-preserve-action',
+      retryCandidates: [changed],
+      remoteEvidence,
+    }, true);
+
+    expect(result).toMatchObject({ status: 'rejected', reason: 'invalid-evidence' });
+    expect(service.deadLetterQueue()).toEqual([item]);
+    expect(await backup.restoreTaskReplayIdentityConflictArchives(ownerId)).toEqual([]);
+  });
+
+  it('recovers a durable source that is missing from the in-memory list instead of requiring list membership', async () => {
+    const item = await seed();
+    service.deadLetterQueue.set([]);
+    service.deadLetterSize.set(0);
+
+    const result = await service.archiveTaskReplayIdentityConflict(item.action.id, item, {
+      decision: 'keep-retry-candidate-preserve-action',
+      retryCandidates: [candidate()],
+      remoteEvidence,
+    }, true);
+
+    expect(result.status).toBe('archived');
+    expect(service.deadLetterQueue()).toEqual([]);
+    expect(await backup.restoreDeadLetters(ownerId)).toEqual([]);
+    expect(await backup.restoreTaskReplayIdentityConflictArchives(ownerId)).toHaveLength(1);
+  });
+
+  it('resolves the exact source by identity even when it is not the first listed dead letter', async () => {
+    const other = conflictItem([candidate()]);
+    other.action.id = 'other-conflict';
+    other.action.operationId = '00000000-0000-4000-8000-000000000899';
+    const item = conflictItem([candidate()]);
+    service.deadLetterQueue.set([other, item]);
+    service.deadLetterSize.set(2);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`, JSON.stringify([other, item]));
+    await backup.backupDeadLetters([other, item], ownerId);
+
+    const result = await service.archiveTaskReplayIdentityConflict(item.action.id, item, {
+      decision: 'keep-retry-candidate-preserve-action',
+      retryCandidates: [candidate()],
+      remoteEvidence,
+    }, true);
+
+    expect(result.status).toBe('archived');
+    expect(service.deadLetterQueue()).toEqual([other]);
+    expect(await backup.restoreDeadLetters(ownerId)).toEqual([other]);
+  });
+});

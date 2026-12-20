@@ -5,6 +5,7 @@ import { AuthService } from '../../../../services/auth.service';
 import { BlackBoxSyncService } from '../../../../services/black-box-sync.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
+import { RetryQueueMemorySnapshotRegistry } from '../../../../services/retry-queue-memory-snapshot-provider';
 import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
 import { SyncWriterLeaseService } from '../../../../services/sync-writer-lease.service';
 import { ToastService } from '../../../../services/toast.service';
@@ -20,6 +21,9 @@ import {
 
 export interface RetryQueueServiceSpecHarness {
   service: RetryQueueService;
+  injector: Injector;
+  memorySnapshotRegistry: RetryQueueMemorySnapshotRegistry;
+  storageInitializationPromise: Promise<void>;
   loggerCategory: {
     info: ReturnType<typeof vi.fn>;
     warn: ReturnType<typeof vi.fn>;
@@ -29,6 +33,7 @@ export interface RetryQueueServiceSpecHarness {
   handler: RetryOperationHandler;
   authServiceMock: {
     currentUserId: ReturnType<typeof vi.fn>;
+    captureAuthIdentityFence: ReturnType<typeof vi.fn>;
     peekPersistedOwnerHint: ReturnType<typeof vi.fn>;
     peekPersistedSessionIdentity: ReturnType<typeof vi.fn>;
   };
@@ -52,6 +57,7 @@ export interface RetryQueueServiceSpecHarness {
   syncWriterLeaseMock: {
     isFeatureEnabled: ReturnType<typeof vi.fn>;
     requestLease: ReturnType<typeof vi.fn>;
+    createNestedLeaseCapability: ReturnType<typeof vi.fn>;
   };
   sentryLazyLoaderMock: {
     captureMessage: ReturnType<typeof vi.fn>;
@@ -96,14 +102,17 @@ export function createRetryQueueServiceSpecHarness(
 
   let online = false;
   const mocks = createRetryQueueServiceSpecMocks();
-  const { initDbSpy, loadFromStorageSpy } = createRetryQueueStorageSpies(options);
+  const { initDbSpy, loadFromStorageSpy, closeTrackedIdbConnections } =
+    createRetryQueueStorageSpies(options);
   const injector = createRetryQueueServiceSpecInjector(mocks, options.providers);
+  const memorySnapshotRegistry = injector.get(RetryQueueMemorySnapshotRegistry);
   const { service, storageInitializationPromise } = createRetryQueueServiceInstance(injector);
   const { destroy, teardown } = createRetryQueueDestroyLifecycle(
     service,
     injector,
     mocks,
     storageInitializationPromise,
+    closeTrackedIdbConnections,
   );
   const saveToStorageSpy = vi.spyOn(
     service as unknown as { saveToStorage: () => Promise<void> },
@@ -114,6 +123,9 @@ export function createRetryQueueServiceSpecHarness(
 
   return {
     service,
+    injector,
+    memorySnapshotRegistry,
+    storageInitializationPromise,
     loggerCategory: mocks.loggerCategory,
     handler,
     authServiceMock: mocks.authServiceMock,
@@ -159,6 +171,7 @@ function createRetryQueueDestroyLifecycle(
   injector: Injector,
   mocks: RetryQueueServiceSpecMocks,
   storageInitializationPromise: Promise<void>,
+  closeTrackedIdbConnections: () => void,
 ): Pick<RetryQueueServiceSpecHarness, 'destroy' | 'teardown'> {
   let destroyFlushPromise: Promise<void> | null = null;
   const serviceWithDestroyFlush = service as unknown as {
@@ -177,7 +190,9 @@ function createRetryQueueDestroyLifecycle(
       destroyPromise = Promise.all([
         storageInitializationPromise,
         destroyFlushPromise ?? Promise.resolve(),
-      ]).then(() => undefined);
+      ]).then(() => undefined).finally(() => {
+        closeTrackedIdbConnections();
+      });
     }
     return destroyPromise;
   };
@@ -238,6 +253,7 @@ function createRetryQueueServiceSpecMocks(): RetryQueueServiceSpecMocks {
   };
   const authServiceMock = {
     currentUserId: vi.fn((): string | null => 'test-user'),
+    captureAuthIdentityFence: vi.fn(() => 'test-auth-fence'),
     peekPersistedOwnerHint: vi.fn((): string | null => null),
     peekPersistedSessionIdentity: vi.fn((): {
       userId: string;
@@ -297,6 +313,7 @@ function createRetryQueueSyncWriterLeaseMock(): Pick<
   const releaseLeaseMock = vi.fn(async () => undefined);
   const syncWriterLeaseMock = {
     isFeatureEnabled: vi.fn(() => false),
+    createNestedLeaseCapability: vi.fn(() => null),
     requestLease: vi.fn(async () => ({
       tabId: 'tab-test',
       lockName: 'nanoflow-sync:test:test-user:__global__',
@@ -313,10 +330,35 @@ function createRetryQueueStorageSpies(
 ): Pick<
   RetryQueueServiceSpecHarness,
   'initDbSpy' | 'loadFromStorageSpy'
-> {
+> & { closeTrackedIdbConnections: () => void } {
+  // Mocked initDb bypasses RetryQueueService.db ownership; track returned test
+  // connections so teardown closes them before cross-file database deletion.
+  const trackedConnections = new Set<IDBDatabase>();
+  let connectionsClosed = false;
+  const trackedInitDb = options.initDb
+    ? async (): Promise<IDBDatabase | null> => {
+      const db = await options.initDb!();
+      if (db && typeof db.close === 'function') {
+        if (connectionsClosed) db.close();
+        else trackedConnections.add(db);
+      }
+      return db;
+    }
+    : async () => null;
+  const closeTrackedIdbConnections = (): void => {
+    connectionsClosed = true;
+    for (const db of trackedConnections) {
+      try {
+        db.close();
+      } catch {
+        // Teardown must close every remaining test connection even if one is already unusable.
+      }
+    }
+    trackedConnections.clear();
+  };
   const initDbSpy = vi.spyOn(RetryQueueService.prototype as unknown as {
     initDb: () => Promise<IDBDatabase | null>;
-  }, 'initDb').mockImplementation(options.initDb ?? (async () => null));
+  }, 'initDb').mockImplementation(trackedInitDb);
   const loadFromStorageSpy = vi.spyOn(RetryQueueService.prototype as unknown as {
     loadFromStorage: () => Promise<void>;
   }, 'loadFromStorage');
@@ -324,7 +366,7 @@ function createRetryQueueStorageSpies(
     loadFromStorageSpy.mockImplementation(options.loadFromStorage ?? (async () => undefined));
   }
 
-  return { initDbSpy, loadFromStorageSpy };
+  return { initDbSpy, loadFromStorageSpy, closeTrackedIdbConnections };
 }
 
 function createRetryQueueServiceSpecInjector(
@@ -350,6 +392,7 @@ function createRetryQueueServiceSpecInjector(
         useValue: mocks.sentryLazyLoaderMock,
       },
       { provide: DestroyRef, useValue: mocks.destroyRefMock },
+      { provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry },
       ...extraProviders,
     ],
   });

@@ -24,29 +24,39 @@ export interface WorkspaceShellAndroidWidgetBootstrapControllerOptions {
   ) => Promise<WorkspaceShellAndroidWidgetBootstrapCompleteResult>;
   currentUserId: () => string | null;
   isSessionInitialized: () => boolean;
-  navigateToCallback: (callback: AndroidWidgetBootstrapCallbackResult) => void;
+  navigateToCallback: (callback: AndroidWidgetBootstrapCallbackResult) => boolean | void;
   readRuntimePlatform: () => Pick<RuntimePlatformSnapshot, 'isAndroid' | 'isTwa'>;
+  /** Live route source; when present, stale queued syncs never run query cleanup navigation. */
+  routeUrl?: () => string | null;
   warn: (message: string, context?: unknown) => void;
   warningToast: (title: string, message: string) => void;
   completionController?: Pick<
     WorkspaceShellAndroidWidgetBootstrapCompletionController,
     'complete' | 'isInFlight'
-  >;
-  captureController?: Pick<
-    WorkspaceShellAndroidWidgetBootstrapCaptureController,
-    'captureFromRoute' | 'clearCompletedBootstrapState'
-  >;
+  > & Partial<Pick<
+    WorkspaceShellAndroidWidgetBootstrapCompletionController,
+    'isAwaitingCallback' | 'clearAwaitingCallback'
+  >>;
+  captureController?: WorkspaceShellAndroidWidgetBootstrapCaptureSurface;
 }
 
+type WorkspaceShellAndroidWidgetBootstrapCaptureSurface = Pick<
+  WorkspaceShellAndroidWidgetBootstrapCaptureController,
+  'captureFromRoute' | 'clearCompletedBootstrapState'
+> & {
+  consumeCapturedStartupEntryIntent?: (currentRouteUrl?: string | null) => void;
+  isCapturedRouteCurrent?: (currentRouteUrl: string | null) => boolean;
+};
+
 export class WorkspaceShellAndroidWidgetBootstrapController {
-  private readonly captureController: Pick<
-    WorkspaceShellAndroidWidgetBootstrapCaptureController,
-    'captureFromRoute' | 'clearCompletedBootstrapState'
-  >;
+  private readonly captureController: WorkspaceShellAndroidWidgetBootstrapCaptureSurface;
   private readonly completionController: Pick<
     WorkspaceShellAndroidWidgetBootstrapCompletionController,
     'complete' | 'isInFlight'
-  >;
+  > & Partial<Pick<
+    WorkspaceShellAndroidWidgetBootstrapCompletionController,
+    'isAwaitingCallback' | 'clearAwaitingCallback'
+  >>;
 
   constructor(private readonly options: WorkspaceShellAndroidWidgetBootstrapControllerOptions) {
     this.captureController = options.captureController
@@ -76,8 +86,30 @@ export class WorkspaceShellAndroidWidgetBootstrapController {
     return this.completionController.isInFlight();
   }
 
+  /** True while a verified callback is waiting for its Android user gesture. */
+  isAwaitingCallback(bootstrapRequest: AndroidWidgetBootstrapRequest): boolean {
+    return this.completionController.isAwaitingCallback?.(bootstrapRequest) === true;
+  }
+
+  /** The user explicitly dismissed the pending callback: release the durable request. */
+  settleCallbackHandoff(): void {
+    this.completionController.clearAwaitingCallback?.();
+    this.captureController.clearCompletedBootstrapState();
+  }
+
   captureFromRoute(routeUrl: string | null): boolean {
     return this.captureController.captureFromRoute(routeUrl);
+  }
+
+  consumeCapturedStartupEntryIntent(): void {
+    this.captureController.consumeCapturedStartupEntryIntent?.(this.options.routeUrl?.());
+  }
+
+  /** Fail-open when no route source is wired: custom capture surfaces keep the previous behaviour. */
+  isCapturedRouteCurrent(): boolean {
+    const currentRouteUrl = this.options.routeUrl?.();
+    if (currentRouteUrl === undefined) return true;
+    return this.captureController.isCapturedRouteCurrent?.(currentRouteUrl) ?? true;
   }
 
   complete(bootstrapRequest: AndroidWidgetBootstrapRequest): Promise<void> {

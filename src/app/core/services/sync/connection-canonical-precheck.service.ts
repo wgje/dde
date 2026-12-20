@@ -96,7 +96,7 @@ export class ConnectionCanonicalPrecheckService {
       assertConnectionReplayFenceCurrent(replayFence);
       const response = await client
         .from('connections')
-        .select('id,deleted_at,updated_at,title,description,identity_version')
+        .select('id,deleted_at,updated_at,title,description,identity_version,relation_kind')
         .eq('project_id', projectId)
         .eq('source_id', connection.source)
         .eq('target_id', connection.target);

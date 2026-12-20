@@ -9,8 +9,8 @@
  * 设计原则：
  *   1. 权威源：只读 Project，不读 GoJS runtime 或派生 store
  *   2. 过滤：archived / deletedAt != null 的实体整体剔除
- *   3. 去重：父子关系只通过 tasks[].parentId 表达，connections 只含 cross_tree
- *   4. 预警：orphan_connections / cycle_detection / duplicate_parent_child 主动暴露脏数据
+ *   3. 父子关系由 tasks[].parentId 派生，持久化关联独立导出
+ *   4. 单独报告孤儿关联、环和重合端点
  *   5. 可测试：纯函数，不依赖 DI
  *
  * 不引入新的 YAML 依赖；手写安全输出器（JSON-style flow scalar + block scalar）
@@ -189,8 +189,10 @@ function prepareLogicExport(project: Project, options: LogicExportOptions): Logi
   const allConnections = canonicalizeConnections(project.connections.filter(c => !c.deletedAt));
   const orphanConnections = allConnections.filter(c => !retainedTaskIds.has(c.source) || !retainedTaskIds.has(c.target));
   const parentChildEdgeSet = buildParentChildEdgeSet(visibleTasks, taskIds);
-  const crossTreeConnections = filterCrossTreeConnections(allConnections, taskIds, parentChildEdgeSet);
-  const duplicateParentChildConnections = filterDuplicateParentChildConnections(allConnections, taskIds, parentChildEdgeSet);
+  const crossTreeConnections = filterVisibleConnections(allConnections, taskIds);
+  const duplicateParentChildConnections = crossTreeConnections.filter(connection =>
+    parentChildEdgeSet.has(edgeKey(connection.source, connection.target)),
+  );
   const derived = computeDerived(visibleTasks, crossTreeConnections, maxDepth);
   const { filteredTasks, filteredConnections } = applyModeFilter(visibleTasks, crossTreeConnections, options);
 
@@ -237,7 +239,7 @@ function buildExportWarnings(prepared: LogicExportPrepared): string[] {
     warnings.push(`发现 ${prepared.orphanConnections.length} 条孤儿连接（端点缺失）`);
   }
   if (prepared.mode === 'full' && prepared.duplicateParentChildConnections.length > 0) {
-    warnings.push(`发现 ${prepared.duplicateParentChildConnections.length} 条与 parentId 重复的历史父子边（数据污染，建议清理）`);
+    warnings.push(`发现 ${prepared.duplicateParentChildConnections.length} 条关联与 parentId 端点重合；语义未知，已完整保留，请逐条核对`);
   }
   return warnings;
 }
@@ -347,29 +349,12 @@ function buildParentChildEdgeSet(tasks: readonly Task[], taskIds: ReadonlySet<st
   return parentChildEdgeSet;
 }
 
-function filterCrossTreeConnections(
+function filterVisibleConnections(
   connections: readonly Connection[],
   taskIds: ReadonlySet<string>,
-  parentChildEdgeSet: ReadonlySet<string>,
 ): Connection[] {
   return connections.filter(
-    connection =>
-      taskIds.has(connection.source) &&
-      taskIds.has(connection.target) &&
-      !parentChildEdgeSet.has(edgeKey(connection.source, connection.target)),
-  );
-}
-
-function filterDuplicateParentChildConnections(
-  connections: readonly Connection[],
-  taskIds: ReadonlySet<string>,
-  parentChildEdgeSet: ReadonlySet<string>,
-): Connection[] {
-  return connections.filter(
-    connection =>
-      taskIds.has(connection.source) &&
-      taskIds.has(connection.target) &&
-      parentChildEdgeSet.has(edgeKey(connection.source, connection.target)),
+    connection => taskIds.has(connection.source) && taskIds.has(connection.target),
   );
 }
 

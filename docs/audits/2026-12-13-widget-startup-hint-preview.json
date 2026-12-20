@@ -1,0 +1,58 @@
+{
+  "date": "2026-12-13",
+  "scope": "workspace-startup-hint-overlay-development-preview",
+  "sourceBaseline": "d5f55462b5ac2e9bc30bbf78aff80ea91c269efe",
+  "sourceState": "WORKTREE_CANDIDATE",
+  "purpose": "Render the real Android widget manual-callback overlay in an isolated development fixture without executing navigation, network requests, or durable writes.",
+  "scenarios": [
+    "startup-hint/widget-callback-pending",
+    "startup-hint/widget-callback-navigation-result",
+    "startup-hint/widget-callback-dismissed"
+  ],
+  "urls": {
+    "pending": "http://localhost:3000/#/dev-preview/startup-hint/widget-callback-pending",
+    "navigationResult": "http://localhost:3000/#/dev-preview/startup-hint/widget-callback-navigation-result",
+    "dismissed": "http://localhost:3000/#/dev-preview/startup-hint/widget-callback-dismissed"
+  },
+  "change": {
+    "fixture": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.ts",
+    "fixtureSha256": "a3bc0a32bb9f1bbe1dbab4ede05e89c70ae1d5716af7757e6bebfdcfc4e8efbe",
+    "fixtureSpec": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.spec.ts",
+    "fixtureSpecSha256": "ca3e40cbdff3fa7e0fa1a1706d566ea87ddd372565792ff03da987a37b73fa4d",
+    "page": "src/app/dev-preview/demo-preview-page.component.ts",
+    "pageSha256": "C82166CE394B601B0FC27E5A87BE0166F43C4AFA05ABA63AEE114380297EDDB4",
+    "panel": "src/app/dev-preview/demo-preview-panel.component.ts",
+    "panelSha256": "370D7B65D05E881A7BC2B9DA739F5606AE290A05DDC0A8BECDD925CA5C76CC96",
+    "registry": "src/app/dev-preview/demo-preview-registry.ts",
+    "registrySha256": "7F0749A369BFC19BBDB785B1144E24A5D69B88A5D0657C644A4DD836F7B492A3",
+    "contract": "scripts/contracts/demo-preview-contract.json",
+    "contractSha256": "E1BD2DB11063319CE7CFCD8E7B235C26D9507E225724E6C4E11E68D5C4D42111",
+    "behavior": [
+      "First render mounts the real WorkspaceStartupHintOverlaysComponent with the pending callback card visible.",
+      "Primary, compatibility, and dismiss buttons update only local preview state; no external-scheme navigation is executed.",
+      "Result URLs show the post-action message directly and invoke no callback on load.",
+      "Changing the state input resets the fixture to its declared baseline."
+    ]
+  },
+  "verification": {
+    "focusedSpec": "7/7 passed",
+    "relatedPreviewSpecs": "16/16 passed across fixture, page, registry, and panel specs",
+    "demoPreviewGuard": "274 scenarios, 0 changed components",
+    "typecheck": "passed",
+    "aotBuild": "passed (npm run build:dev; only pre-existing SCSS budget warnings)",
+    "eslintChangedFiles": "passed",
+    "humanDocsCoupledGuard": "passed",
+    "gitDiffCheck": "passed",
+    "browserPreview": "Ego Lite rechecked current fixture on 2026-12-13: primary preserves callback card, compatibility remains available, explicit dismiss removes card. No real navigation or writes.",
+    "screenshots": {
+      "primaryRetry": "16809d08aa4954d5165ade8649138ed9c5885c8a8664b77a284af88f982363d9",
+      "fallbackRetry": "78b91082d9e7fa19b20318fec018376230692625e508ba3a0c29802a257aae4a"
+    },
+    "fixtureSpec": "8/8 passed after callback retry preservation",
+    "screenshotDirectory": "C:/Users/MI/ego/widget-security-resume-20261213"
+  },
+  "notYetProven": [
+    "Production deployment or production data behavior"
+  ],
+  "productionProof": false
+}

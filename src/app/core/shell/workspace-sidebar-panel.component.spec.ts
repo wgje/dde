@@ -142,6 +142,29 @@ describe('WorkspaceSidebarPanelComponent', () => {
     fixture.destroy();
   });
 
+  it('keeps the mobile sync summary outside the scroll support stack', () => {
+    const { fixture, raw } = createFixture();
+    raw.state.isMobile.set(true);
+    raw.state.isSidebarOpen.set(true);
+    fixture.detectChanges();
+
+    const host = fixture.nativeElement as HTMLElement;
+    const summary = host.querySelector('[data-testid="sidebar-sync-summary"]') as HTMLElement | null;
+    const support = host.querySelector('[data-testid="sidebar-support-stack"]') as HTMLElement | null;
+    const settings = host.querySelector('[data-testid="workspace-settings-button"]') as HTMLElement | null;
+    const account = host.querySelector('[data-testid="sidebar-account-row"]') as HTMLElement | null;
+
+    expect(summary).not.toBeNull();
+    expect(support).not.toBeNull();
+    expect(summary?.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
+    expect(summary?.classList.contains('shrink-0')).toBe(true);
+    expect(summary?.querySelector('.h-11')).not.toBeNull();
+    expect(account?.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
+    expect(support?.textContent).not.toContain('同步状态');
+    expect(settings?.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
+    fixture.destroy();
+  });
+
   it('shows loading then a clickable retry after mobile visibility load fails, without an automatic loop', async () => {
     const { fixture, raw } = createFixture();
     raw.state.isMobile.set(true);
@@ -220,7 +243,7 @@ describe('WorkspaceSidebarPanelComponent', () => {
     expect(raw.interaction.actions.selectProject).toHaveBeenCalledWith('p-1');
   });
 
-  it('会话过期时展示重新登录入口', () => {
+  it('会话过期时的重新登录打开登录入口', () => {
     const { fixture, raw } = createFixture();
     raw.state.sessionExpired.set(true);
     fixture.detectChanges();
@@ -228,6 +251,23 @@ describe('WorkspaceSidebarPanelComponent', () => {
 
     expect(host.textContent).toContain('登录已过期');
     expect(host.querySelector('[title="在线"]')).toBeNull();
+    const relogin = host.querySelector(
+      '[data-testid="session-expired-relogin-button"]',
+    ) as HTMLButtonElement;
+    expect(relogin).not.toBeNull();
+
+    relogin.click();
+
+    expect(raw.interaction.actions.startRelogin).toHaveBeenCalledTimes(1);
+    expect(raw.interaction.actions.openLoginModal).toHaveBeenCalledTimes(1);
+    const startOrder = (raw.interaction.actions.startRelogin as unknown as {
+      mock: { invocationCallOrder: number[] };
+    }).mock.invocationCallOrder[0];
+    const openOrder = (raw.interaction.actions.openLoginModal as unknown as {
+      mock: { invocationCallOrder: number[] };
+    }).mock.invocationCallOrder[0];
+    expect(startOrder).toBeLessThan(openOrder);
+    expect(host.textContent).toContain('登录已过期');
   });
 
   it('移动端背景遮罩点击后收起侧栏', () => {

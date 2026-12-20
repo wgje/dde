@@ -160,11 +160,15 @@ class NanoflowWidgetPackageReinflateWorker(
       },
     )
 
+    // MY_PACKAGE_REPLACED is the upgrade entry that runs with no widget, no launch and no network
+    // dependency, so the uninstall handoff hangs off it too.
+    val uninstallHandedOff = NanoflowWidgetUninstallRecovery.resumeIfNeeded(context)
     // RETRY may full-apply already successful widgets again; the repeated launcher animation is
     // preferable to leaving any upgraded host view structurally stale.
-    return when (orchestrator.run()) {
-      NanoflowWidgetPackageReinflateOutcome.SUCCESS -> Result.success()
-      NanoflowWidgetPackageReinflateOutcome.RETRY -> Result.retry()
+    val reinflated = orchestrator.run()
+    return when {
+      reinflated == NanoflowWidgetPackageReinflateOutcome.RETRY || !uninstallHandedOff -> Result.retry()
+      else -> Result.success()
     }
   }
 

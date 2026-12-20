@@ -4,6 +4,7 @@ import {
   ElementRef,
   HostListener,
   Input,
+  NgZone,
   AfterViewInit,
   OnChanges,
   OnDestroy,
@@ -27,13 +28,15 @@ import {
   rand,
 } from '../utils/dock-radar-layout';
 import { formatDockMinutes } from '../utils/dock-format';
+import { isWaitingEntry, waitingDeadlineMs, waitingRemainingMs, layoutConstellation, constellationCapacity, type ConstellationPoint } from '../utils/dock-constellation-layout';
+import { reconcileConstellationGroups, planExpiryPulses, type ExpiryTone } from '../utils/dock-constellation-groups';
 
 interface RadarProjectMeta {
   name: string;
   color: string | null;
 }
 
-const RADAR_COMPACT_COMBO_VISIBLE_LIMIT = 3;
+const RADAR_COMPACT_COMBO_VISIBLE_LIMIT = 2;
 const RADAR_COMPACT_BACKUP_VISIBLE_LIMIT = 2;
 const RADAR_VIEW_TRANSITION_MS = 240;
 
@@ -42,11 +45,12 @@ const RADAR_VIEW_TRANSITION_MS = 240;
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [],
-  styleUrl: './dock-radar-zone.component.scss',
+  styleUrls: ['./dock-desktop-layout.scss', './dock-radar-zone.component.scss', './dock-constellation.scss'],
   templateUrl: './dock-radar-zone.component.html',
 })
 export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestroy {
   private readonly engine = inject(DockEngineService);
+  private readonly zone = inject(NgZone);
   private readonly projectStore = inject(ProjectStore);
   private readonly hostElement = inject<ElementRef<HTMLElement>>(ElementRef);
   @Input() isMobile = false;
@@ -82,6 +86,29 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   private readonly enteringTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly radarReturnTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private promotionTimer: ReturnType<typeof setTimeout> | null = null;
+  private previewClickTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingClickId: string | null = null;
+  private flight: HTMLElement | null = null;
+  private flightAnimation: Animation | null = null;
+  private flightRaf: number | null = null;
+  private readonly returnFlights = new Map<HTMLElement,Animation>();
+  private returnFlightRaf: number|null=null;
+  private previousStatuses = new Map<string,DockEntry['status']>();
+  private readonly waitDepartureEffect=effect(()=>{
+    const entries=this.engine.orderedDockEntries();
+    const departing=entries.find(entry=>entry.status==='suspended_waiting'&&this.previousStatuses.get(entry.taskId)==='focusing');
+    this.previousStatuses=new Map(entries.map(entry=>[entry.taskId,entry.status]));
+    if(departing&&this.engine.focusMode())untracked(()=>this.startReturnFlight(departing,'waiting'));
+  });
+  readonly earlyWaitUndo = signal<{taskId:string;wait:{waitMinutes:number;waitStartedAt:string;status:'suspended_waiting'|'wait_finished'};previousFocusId:string|null}|null>(null);
+  readonly switchFailure = signal<string|null>(null);
+  private earlyWaitUndoTimer: ReturnType<typeof setTimeout> | null = null;
+  private selectionRevision=0;
+  private readonly undoValidityEffect = effect(()=>{
+    const undo=this.earlyWaitUndo();if(!undo)return;
+    const current=this.engine.orderedDockEntries().find(item=>item.taskId===undo.taskId);
+    if(!current||current.status!=='focusing'||current.waitStartedAt||current.waitMinutes)untracked(()=>this.clearEarlyWaitUndo());
+  });
   private overlayAvoidRefreshRaf: number | null = null;
 
   // 监听淘汰信号：engine 淘汰卡片回备选区时短暂标记 returning 状态
@@ -95,6 +122,8 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
         return next;
       });
       this.engine.lastRadarEvictedTaskId.set(null);
+      const returned=this.engine.orderedDockEntries().find(entry=>entry.taskId===evictedId);
+      if(returned && this.constellationActive())this.startReturnFlight(returned,'backup');
       // 入场动画结束后清除标记
       this.clearRadarReturnTimer(evictedId);
       const timer = setTimeout(() => {
@@ -148,6 +177,14 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
       this.showBackupOverflowPanel.set(false);
       if (this.mobileTaskDrawerOpen()) this.closeMobileTaskDrawer();
       this.closeTaskPreview(false);
+      this.cancelPendingPreview();
+      this.clearPromotionTimer();
+      this.clearFlight();
+      this.clearReturnFlights();
+      this.selectionRevision++;
+      this.clearEarlyWaitUndo();
+      this.promotionLockTaskId.set(null);
+      this.magnetSlidingIds.set(new Set());
     });
   });
   private readonly overlayAvoidEffect = effect(() => {
@@ -185,10 +222,18 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   readonly previewTaskId = signal<string | null>(null);
   readonly previewSource = signal<'radar-node' | 'overflow-stack' | 'mobile-rail' | 'task-drawer'>('radar-node');
   readonly mobileTaskDrawerOpen = signal(false);
+  readonly mobileDrawerExpanded = signal(false);
+  readonly mobileDrawerDragging = signal(false);
+  readonly mobileDrawerDragHeightPx = signal<number | null>(null);
   readonly announcement = signal('');
   private previewTriggerElement: HTMLElement | null = null;
   private mobileDrawerTriggerElement: HTMLElement | null = null;
   private mobileDrawerFocusRaf: number | null = null;
+  private mobileDrawerDragPointerId: number | null = null;
+  private mobileDrawerDragStartY = 0;
+  private mobileDrawerDragStartHeight = 0;
+  private mobileDrawerDragCurrentY = 0;
+  private mobileDrawerDragStartedExpanded = false;
   private mobileDrawerOriginalParent: Node | null = null;
   private mobileDrawerOriginalNextSibling: Node | null = null;
   private mobileBackdropOriginalParent: Node | null = null;
@@ -233,6 +278,143 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   });
 
   readonly comboEntries = computed(() => this.engine.comboSelectEntries());
+  private readonly starViewport = signal({width: typeof window === 'undefined' ? 1440 : window.innerWidth, height: typeof window === 'undefined' ? 900 : window.innerHeight});
+  private readonly starNow = signal(Date.now());
+  private readonly starClockEffect = effect(() => { this.engine.tick(); this.starNow.set(Date.now()); });
+  private readonly starSecondClock = effect(onCleanup => {
+    if (this.starViewport().width < 980) return;
+    const timer = this.zone.runOutsideAngular(() => setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'hidden') this.zone.run(() => this.starNow.set(Date.now()));
+    },1000));
+    onCleanup(() => clearInterval(timer));
+  });
+  readonly constellationActive = computed(() => this.starViewport().width >= 980 && !this.isMobile);
+  readonly waitingStars = computed(() => this.engine.orderedDockEntries().filter(entry => isWaitingEntry(entry)).sort((a,b) => {
+    // Absolute deadlines retain ordering without reading the clock every second.
+    const difference = (waitingDeadlineMs(a) ?? Infinity) - (waitingDeadlineMs(b) ?? Infinity);
+    return (Number.isNaN(difference) ? 0 : difference) || a.dockedOrder-b.dockedOrder || a.taskId.localeCompare(b.taskId);
+  }));
+  readonly backupStars = computed(() => {
+    const consoleIds = new Set(this.engine.consoleVisibleEntries().filter(entry=>!isWaitingEntry(entry)).map(entry=>entry.taskId));
+    return this.engine.orderedDockEntries().filter(entry => !consoleIds.has(entry.taskId) && !entry.isMain && entry.status !== 'focusing' && entry.status !== 'completed' && !isWaitingEntry(entry));
+  });
+  readonly starLimit = computed(() => constellationCapacity(this.starViewport()));
+  readonly waitingPage = signal(0);
+  readonly backupPage = signal(0);
+  private readonly groupEpoch = signal(0);
+  private waitingGroupsCache: string[][] = [];
+  private backupGroupsCache: string[][] = [];
+  private waitingPageAnchor: string[] = [];
+  private backupPageAnchor: string[] = [];
+  readonly waitingGroups = computed(() => {
+    this.groupEpoch();
+    const groups=reconcileConstellationGroups(this.waitingStars(),this.starLimit(),this.waitingGroupsCache);
+    return this.waitingGroupsCache=groups;
+  });
+  readonly backupGroups = computed(() => {
+    this.groupEpoch();
+    const groups=reconcileConstellationGroups(this.backupStars(),this.starLimit(),this.backupGroupsCache);
+    return this.backupGroupsCache=groups;
+  });
+  private readonly focusGroupResetEffect=effect(()=>{
+    if(!this.engine.focusMode())return;
+    untracked(()=>{
+      this.waitingGroupsCache=[];this.backupGroupsCache=[];
+      this.waitingPageAnchor=[];this.backupPageAnchor=[];
+      this.waitingPage.set(0);this.backupPage.set(0);
+      this.groupEpoch.update(value=>value+1);
+      this.expiryNotified.clear();
+    });
+  });
+  private readonly pageBoundsEffect = effect(()=>{
+    const waiting=this.waitingGroups();const backup=this.backupGroups();
+    untracked(()=>{
+      const wi=waiting.findIndex(group=>group.some(id=>this.waitingPageAnchor.includes(id)));
+      const bi=backup.findIndex(group=>group.some(id=>this.backupPageAnchor.includes(id)));
+      this.waitingPage.update(page=>wi>=0?wi:Math.max(0,Math.min(page,waiting.length-1)));
+      this.backupPage.update(page=>bi>=0?bi:Math.max(0,Math.min(page,backup.length-1)));
+      this.waitingPageAnchor=waiting[this.waitingPage()] ?? [];
+      this.backupPageAnchor=backup[this.backupPage()] ?? [];
+    });
+  });
+  readonly visibleWaitingStars = computed(() => {
+    const ids = new Set(this.waitingGroups()[Math.min(this.waitingPage(),Math.max(0,this.waitingGroups().length-1))] ?? []);
+    return this.waitingStars().filter(entry=>ids.has(entry.taskId));
+  });
+  readonly visibleBackupStars = computed(() => {
+    const ids = new Set(this.backupGroups()[Math.min(this.backupPage(),Math.max(0,this.backupGroups().length-1))] ?? []);
+    return this.backupStars().filter(entry=>ids.has(entry.taskId));
+  });
+  private previousWaitingStars: ConstellationPoint[] = [];
+  private previousBackupStars: ConstellationPoint[] = [];
+  readonly waitingStarPoints = computed(() => this.previousWaitingStars = layoutConstellation(this.visibleWaitingStars(),'waiting',this.starViewport(),this.starNow(),this.previousWaitingStars));
+  readonly backupStarPoints = computed(() => this.previousBackupStars = layoutConstellation(this.visibleBackupStars(),'backup',this.starViewport(),0,this.previousBackupStars));
+  readonly waitingStarOverflow = computed(() => this.waitingStars().slice(this.starLimit()));
+  readonly backupStarOverflow = computed(() => this.backupStars().slice(this.starLimit()));
+  readonly expiryPulses = signal<ReadonlyMap<string,ExpiryTone>>(new Map());
+  readonly waitingPageNotice = signal(false);
+  private expiryNotified = new Set<string>();
+  private expiryDeadlines = new Map<string,number|null>();
+  private expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  private readonly expiryEffect = effect(() => {
+    const now = this.starNow();
+    const entries = this.waitingStars();
+    if(!this.engine.focusMode() || typeof document === 'undefined' || document.hidden) return;
+    const activeIds=new Set(entries.map(entry=>entry.taskId));
+    for(const id of this.expiryDeadlines.keys())if(!activeIds.has(id)){this.expiryDeadlines.delete(id);this.expiryNotified.delete(id);}
+    for(const entry of entries){
+      const deadline=waitingDeadlineMs(entry);
+      if(this.expiryDeadlines.get(entry.taskId)!==deadline)this.expiryNotified.delete(entry.taskId);
+      this.expiryDeadlines.set(entry.taskId,deadline);
+    }
+    const pulses = planExpiryPulses(entries,now,this.expiryNotified);
+    if(!pulses.length) return;
+    untracked(()=>{
+      const visible = new Set(this.visibleWaitingStars().map(entry=>entry.taskId));
+      pulses.forEach(pulse=>this.expiryNotified.add(pulse.taskId));
+      this.expiryPulses.set(new Map(pulses.map(pulse=>[pulse.taskId,pulse.tone])));
+      this.waitingPageNotice.set(pulses.some(pulse=>!visible.has(pulse.taskId)));
+      this.announcement.set(pulses.length===1?'一项等待已结束':`${pulses.length} 项等待已结束`);
+      if(this.expiryTimer!==null)clearTimeout(this.expiryTimer);
+      this.expiryTimer=setTimeout(()=>{this.expiryTimer=null;this.expiryPulses.set(new Map());this.waitingPageNotice.set(false);},1100);
+    });
+  });
+  readonly constellationLinks = computed(() => {
+    const selected = this.previewTaskId();
+    const pulsing = this.expiryPulses();
+    const sides = [this.waitingStarPoints(),this.backupStarPoints()];
+    return sides.flatMap(points=>{
+      const active=points.filter(point=>pulsing.has(point.entry.taskId));
+      const source=points.find(point=>point.entry.taskId===selected);
+      const related=source ? [source,...points.filter(point=>point!==source).sort((a,b)=>Math.hypot(a.x-source.x,a.y-source.y)-Math.hypot(b.x-source.x,b.y-source.y)).slice(0,2)] : active;
+      return related.slice(1).map((point,index)=>({x1:related[index].x,y1:related[index].y,x2:point.x,y2:point.y}));
+    });
+  });
+  changeStarPage(side:'waiting'|'backup',delta:number):void {
+    this.cancelPendingPreview();this.closeTaskPreview(false);
+    const page=side==='waiting'?this.waitingPage:this.backupPage;
+    const count=(side==='waiting'?this.waitingGroups():this.backupGroups()).length;
+    page.set(Math.max(0,Math.min(count-1,page()+delta)));
+    if(side==='waiting')this.waitingPageAnchor=this.waitingGroups()[page()] ?? [];
+    else this.backupPageAnchor=this.backupGroups()[page()] ?? [];
+    if(side==='waiting')this.waitingPageNotice.set(false);
+  }
+  starTime(entry: DockEntry): string {
+    if (!isWaitingEntry(entry)) return entry.expectedMinutes ? this.formatTime(entry.expectedMinutes) : '待命';
+    const remaining = waitingRemainingMs(entry,this.starNow());
+    if (remaining === null) return '时间待确认';
+    if (remaining === 0) return '等待结束';
+    const seconds = Math.ceil(remaining / 1000);
+    const minutes = Math.floor(seconds / 60);
+    return seconds < 3600 ? `${minutes}:${String(seconds % 60).padStart(2,'0')}`
+      : `${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2,'0')}:${String(seconds % 60).padStart(2,'0')}`;
+  }
+  isWaiting(entry: DockEntry): boolean { return isWaitingEntry(entry); }
+  waitingNotReady(entry: DockEntry): boolean {
+    const remaining = waitingRemainingMs(entry,this.starNow());
+    // Unknown deadlines stay manual-only: never auto-promote, but let the user recover.
+    return isWaitingEntry(entry) && remaining !== null && remaining > 0;
+  }
   readonly backupEntries = computed(() => this.engine.backupEntries());
   readonly orderedComboEntries = computed(() => this.orderActionableEntries(this.comboEntries()));
   readonly orderedBackupEntries = computed(() => this.orderActionableEntries(this.backupEntries()));
@@ -257,7 +439,8 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   readonly previewEntry = computed(() => {
     const taskId = this.previewTaskId();
     if (!taskId) return null;
-    return this.comboEntries().find(entry => entry.taskId === taskId)
+    return this.engine.orderedDockEntries().find(entry => entry.taskId === taskId)
+      ?? this.comboEntries().find(entry => entry.taskId === taskId)
       ?? this.backupEntries().find(entry => entry.taskId === taskId)
       ?? null;
   });
@@ -281,6 +464,11 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   );
 
   ngOnDestroy(): void {
+    this.clearEarlyWaitUndo();
+    if(this.expiryTimer!==null)clearTimeout(this.expiryTimer);
+    this.cancelPendingPreview();
+    this.clearFlight();
+    this.clearReturnFlights();
     if (this.promotionTimer !== null) {
       clearTimeout(this.promotionTimer);
       this.promotionTimer = null;
@@ -330,6 +518,11 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
         this.cancelRadarControlsPortalRaf();
         this.restoreRadarControlsFromBody();
         this.scheduleMobileRailPortal();
+        if (this.previewTaskId()) {
+          this.mobileTaskDrawerOpen.set(true);
+          this.mobileDrawerTriggerElement ??= this.previewTriggerElement;
+          this.scheduleMobileDrawerFocus();
+        }
       }
       else {
         if (this.mobileTaskDrawerOpen()) this.closeMobileTaskDrawer();
@@ -348,6 +541,8 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
 
   @HostListener('window:resize')
   onViewportResize(): void {
+    this.cancelPendingPreview();this.clearFlight();this.clearReturnFlights();
+    this.starViewport.set({width:window.innerWidth,height:window.innerHeight});
     this.scheduleOverlayAvoidRectRefresh();
   }
 
@@ -424,12 +619,35 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
 
   onRadarItemClick(event: MouseEvent, taskId: string): void {
     event.stopPropagation();
-    this.openTaskPreview(taskId, 'radar-node', event.currentTarget as HTMLElement);
+    const trigger = event.currentTarget as HTMLElement;
+    if (this.isMobile || event.detail === 0) {
+      this.openTaskPreview(taskId, 'radar-node', trigger);
+      return;
+    }
+    if (event.detail >= 2 || this.pendingClickId === taskId) {
+      this.cancelPendingPreview();
+      this.closeTaskPreview(false);
+      this.promoteToConsole(taskId);
+      return;
+    }
+    this.cancelPendingPreview();
+    this.pendingClickId = taskId;
+    this.previewClickTimer = setTimeout(() => {
+      this.previewClickTimer = null;
+      this.pendingClickId = null;
+      if (trigger?.isConnected) this.openTaskPreview(taskId, 'radar-node', trigger);
+    },250);
+  }
+
+  private cancelPendingPreview(): void {
+    if (this.previewClickTimer !== null) clearTimeout(this.previewClickTimer);
+    this.previewClickTimer = null;
+    this.pendingClickId = null;
   }
 
   onOverflowEntryClick(event: MouseEvent, taskId: string): void {
     event.stopPropagation();
-    const lane = this.comboOverflowEntries().some(entry => entry.taskId === taskId) ? 'combo' : 'backup';
+    const lane = (this.constellationActive() ? this.waitingStarOverflow() : this.comboOverflowEntries()).some(entry => entry.taskId === taskId) ? 'combo' : 'backup';
     const trigger = this.hostElement.nativeElement.querySelector<HTMLElement>(
       `[data-testid="dock-v3-radar-${lane}-overflow-trigger"]`,
     );
@@ -473,7 +691,8 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
 
   confirmPreviewPromotion(): void {
     const taskId = this.previewTaskId();
-    if (!taskId || !this.canInteract() || this.promotionLockTaskId() !== null) return;
+    const entry = this.previewEntry();
+    if (!taskId || !entry || !this.canInteract()) return;
     if (this.isMobile && this.mobileTaskDrawerOpen()) {
       this.closeMobileTaskDrawer();
     } else {
@@ -482,13 +701,27 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
     this.promoteToConsole(taskId);
   }
 
+  previewPromotionLabel(entry: DockEntry, pending = false): string {
+    if (this.waitingNotReady(entry)) return '提前开始';
+    if (this.constellationActive()) return pending ? '正在切换…' : isWaitingEntry(entry) ? '恢复处理' : '切换到此任务';
+    if (isWaitingEntry(entry)) return pending ? '正在恢复…' : '恢复到 Focus 任务列';
+    if (this.engine.focusMode()) {
+      if (entry.lane === 'combo-select') return pending ? '正在加入…' : '加入 Focus 任务列';
+      return pending ? '正在恢复…' : '恢复到 Focus 任务列';
+    }
+    if (entry.lane === 'combo-select') return pending ? '正在切换…' : '设为当前任务';
+    return pending ? '正在恢复…' : '恢复为当前任务';
+  }
+
   togglePreviewLoad(): void {
+    this.clearEarlyWaitUndo();
     const entry = this.previewEntry();
     if (!entry || !this.canInteract()) return;
     this.engine.toggleLoad(entry.taskId, entry.load === 'low' ? 'up' : 'down');
   }
 
   commitPreviewMinutes(kind: 'expected' | 'wait', event: Event): void {
+    this.clearEarlyWaitUndo();
     const entry = this.previewEntry();
     if (!(event.target instanceof HTMLInputElement)) return;
     const value = event.target.value;
@@ -506,6 +739,8 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   openMobileTaskDrawer(event: MouseEvent): void {
     if (!this.canPresent()) return;
     this.mobileDrawerTriggerElement = event.currentTarget as HTMLElement;
+    this.mobileDrawerExpanded.set(false);
+    this.mobileDrawerDragHeightPx.set(null);
     this.mobileTaskDrawerOpen.set(true);
     this.scheduleMobileDrawerFocus();
   }
@@ -515,6 +750,10 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
     this.restoreMobileDrawerFromBody();
     const restoreTarget = this.mobileDrawerTriggerElement ?? this.previewTriggerElement;
     this.mobileTaskDrawerOpen.set(false);
+    this.mobileDrawerExpanded.set(false);
+    this.mobileDrawerDragging.set(false);
+    this.mobileDrawerDragHeightPx.set(null);
+    this.mobileDrawerDragPointerId = null;
     this.closeTaskPreview(false);
     if (restoreTarget?.isConnected) restoreTarget.focus();
     this.mobileDrawerTriggerElement = null;
@@ -545,6 +784,73 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
     }
   }
 
+  onMobileDrawerHandlePointerDown(event: PointerEvent): void {
+    if (!this.mobileTaskDrawerOpen() || (event.pointerType === 'mouse' && event.button !== 0)) return;
+    const handle = event.currentTarget as HTMLElement;
+    const drawer = handle.closest<HTMLElement>('[data-testid="dock-v3-mobile-task-drawer"]');
+    if (!drawer) return;
+    event.preventDefault();
+    handle.setPointerCapture?.(event.pointerId);
+    this.mobileDrawerDragPointerId = event.pointerId;
+    this.mobileDrawerDragStartY = event.clientY;
+    this.mobileDrawerDragCurrentY = event.clientY;
+    this.mobileDrawerDragStartHeight = drawer.getBoundingClientRect().height;
+    this.mobileDrawerDragStartedExpanded = this.mobileDrawerExpanded();
+    this.mobileDrawerDragHeightPx.set(this.mobileDrawerDragStartHeight);
+    this.mobileDrawerDragging.set(true);
+  }
+
+  onMobileDrawerHandlePointerMove(event: PointerEvent): void {
+    if (event.pointerId !== this.mobileDrawerDragPointerId) return;
+    this.mobileDrawerDragCurrentY = event.clientY;
+    const viewportHeight = window.innerHeight;
+    const deltaY = event.clientY - this.mobileDrawerDragStartY;
+    const nextHeight = Math.min(viewportHeight * 0.9, Math.max(viewportHeight * 0.4, this.mobileDrawerDragStartHeight - deltaY));
+    this.mobileDrawerDragHeightPx.set(nextHeight);
+  }
+
+  onMobileDrawerHandlePointerUp(event: PointerEvent): void {
+    this.finishMobileDrawerHandleDrag(event);
+  }
+
+  onMobileDrawerHandlePointerCancel(event: PointerEvent): void {
+    this.finishMobileDrawerHandleDrag(event);
+  }
+
+  onMobileDrawerHandleKeydown(event: KeyboardEvent): void {
+    if (event.key === 'ArrowUp' || event.key === 'Home') {
+      event.preventDefault();
+      this.mobileDrawerExpanded.set(true);
+    } else if (event.key === 'ArrowDown' || event.key === 'End') {
+      event.preventDefault();
+      this.mobileDrawerExpanded.set(false);
+    } else if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      this.mobileDrawerExpanded.update(expanded => !expanded);
+    }
+  }
+
+  private finishMobileDrawerHandleDrag(event: PointerEvent): void {
+    if (event.pointerId !== this.mobileDrawerDragPointerId) return;
+    const handle = event.currentTarget as HTMLElement;
+    handle.releasePointerCapture?.(event.pointerId);
+    const deltaY = this.mobileDrawerDragCurrentY - this.mobileDrawerDragStartY;
+    const draggedHeight = this.mobileDrawerDragHeightPx() ?? this.mobileDrawerDragStartHeight;
+    this.mobileDrawerDragging.set(false);
+    this.mobileDrawerDragPointerId = null;
+    this.mobileDrawerDragHeightPx.set(null);
+    if (this.mobileDrawerDragStartedExpanded && deltaY > 48) {
+      this.mobileDrawerExpanded.set(false);
+      return;
+    }
+    if (!this.mobileDrawerDragStartedExpanded && deltaY > window.innerHeight * 0.16) {
+      this.closeMobileTaskDrawer();
+      return;
+    }
+    const compactHeight = window.innerHeight * (this.previewEntry() ? 0.52 : 0.64);
+    this.mobileDrawerExpanded.set(draggedHeight > compactHeight + 54);
+  }
+
   @HostListener('document:keydown.escape', ['$event'])
   onDocumentEscape(event: KeyboardEvent): void {
     if (this.mobileTaskDrawerOpen()) return;
@@ -554,11 +860,32 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
       this.closeTaskPreview();
       return;
     }
-    if (this.showComboOverflowPanel()) this.showComboOverflowPanel.set(false);
-    if (this.showBackupOverflowPanel()) this.showBackupOverflowPanel.set(false);
+    const lane = this.showComboOverflowPanel() ? 'combo' : this.showBackupOverflowPanel() ? 'backup' : null;
+    if (!lane) return;
+    event.preventDefault();
+    event.stopPropagation();
+    this.showComboOverflowPanel.set(false);
+    this.showBackupOverflowPanel.set(false);
+    this.hostElement.nativeElement.querySelector<HTMLElement>(`[data-testid="dock-v3-radar-${lane}-overflow-trigger"]`)?.focus();
+  }
+
+  @HostListener('document:pointerdown', ['$event'])
+  onOverflowOutsidePointerDown(event: PointerEvent): void {
+    if (!(event.target instanceof Element)) return;
+    const target = event.target;
+    if(event.button===0 && !target.closest('.radar-task, .constellation-star, .radar-stack')) this.cancelPendingPreview();
+    if (event.button === 0 && event.isPrimary !== false && this.previewTaskId() && !this.isMobile && !this.mobileTaskDrawerOpen()
+      && !target.closest('[data-testid="dock-v3-task-preview"], .radar-task, .constellation-star, .radar-stack, button, a, input, textarea, select, label, summary, [role="button"], [contenteditable="true"]')) {
+      // Dismiss without returning focus to the star or interrupting the blank-area action.
+      this.closeTaskPreview(false);
+    }
+    if (target.closest('.radar-stack')) return;
+    this.showComboOverflowPanel.set(false);
+    this.showBackupOverflowPanel.set(false);
   }
 
   closeTaskPreview(restoreFocus = true): void {
+    this.cancelPendingPreview();
     const taskId = this.previewTaskId();
     this.previewTaskId.set(null);
     if (restoreFocus && !this.isMobile && this.previewTriggerElement?.isConnected) {
@@ -581,7 +908,7 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
 
   toggleComboOverflowPanel(): void {
     if (!this.canInteract()) return;
-    if (this.comboOverflowCount() <= 0) {
+    if ((this.constellationActive() ? this.waitingStarOverflow().length : this.comboOverflowCount()) <= 0) {
       this.showComboOverflowPanel.set(false);
       return;
     }
@@ -593,7 +920,7 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
 
   toggleBackupOverflowPanel(): void {
     if (!this.canInteract()) return;
-    if (this.backupOverflowCount() <= 0) {
+    if ((this.constellationActive() ? this.backupStarOverflow().length : this.backupOverflowCount()) <= 0) {
       this.showBackupOverflowPanel.set(false);
       return;
     }
@@ -604,8 +931,18 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   }
 
   promoteToConsole(taskId: string): void {
-    if (!this.canInteract()) return;
-    if (this.promotionLockTaskId() !== null) return;
+    const entry=this.engine.orderedDockEntries().find(item=>item.taskId===taskId);
+    if (!this.canInteract() || !entry || entry.status==='completed' || !this.isRadarTaskVisible(taskId)) return;
+    this.cancelPendingPreview();
+    this.clearEarlyWaitUndo();
+    this.switchFailure.set(null);
+    const revision=++this.selectionRevision;
+    const previousFocusId=this.engine.orderedDockEntries().find(item=>item.status==='focusing')?.taskId ?? null;
+    const earlyWait=isWaitingEntry(entry)&&waitingRemainingMs(entry,Date.now())! > 0 && entry.waitMinutes && entry.waitStartedAt
+      ? {taskId,wait:{waitMinutes:entry.waitMinutes,waitStartedAt:entry.waitStartedAt,status:entry.status as 'suspended_waiting'|'wait_finished'},previousFocusId} : null;
+    const source = Array.from(this.hostElement.nativeElement.querySelectorAll<HTMLElement>('.constellation-star, .radar-task'))
+      .find(node => node.dataset['taskId'] === taskId);
+    this.startFlight(source ?? null);
     this.showComboOverflowPanel.set(false);
     this.showBackupOverflowPanel.set(false);
     this.promotionLockTaskId.set(taskId);
@@ -615,36 +952,105 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
       return next;
     });
     this.clearPromotionTimer();
-    this.promotionTimer = setTimeout(() => {
-      this.promotionTimer = null;
-      if (!this.isRadarTaskVisible(taskId)) {
-        this.magnetSlidingIds.update(prev => {
-          if (!prev.has(taskId)) return prev;
-          const next = new Set(prev);
-          next.delete(taskId);
-          return next;
-        });
-        if (this.promotionLockTaskId() === taskId) {
-          this.promotionLockTaskId.set(null);
-        }
-        return;
-      }
-      this.magnetSlidingIds.update(prev => {
-        const next = new Set(prev);
-        next.delete(taskId);
-        return next;
-      });
-      // 专注模式下：插入到 C 位但不改变主任务，溢出卡片回到备选区
+    try {
       if (this.engine.focusMode()) {
-        this.engine.insertToConsoleFromRadar(taskId);
+        void this.engine.switchToTask(taskId).then(saved=>{
+          if(revision!==this.selectionRevision || saved)return;
+          this.clearFlight();this.clearEarlyWaitUndo();
+          this.switchFailure.set(taskId);
+          this.announcement.set('未能切换，请重试');
+        }).catch(()=>{
+          if(revision!==this.selectionRevision)return;
+          this.clearFlight();this.clearEarlyWaitUndo();this.announcement.set('未能切换，请重试');
+          this.switchFailure.set(taskId);
+        });
       } else {
         this.engine.setMainTask(taskId);
       }
-      this.announcement.set(this.engine.focusMode() ? '已移入当前 Focus 的候选任务' : '已设为主任务');
-      if (this.promotionLockTaskId() === taskId) {
-        this.promotionLockTaskId.set(null);
-      }
-    }, PARKING_CONFIG.CONSOLE_MAGNET_PULL_MS);
+      this.announcement.set(this.engine.focusMode() ? '已开始所选任务' : '已设为主任务');
+      if(earlyWait){this.earlyWaitUndo.set(earlyWait);this.earlyWaitUndoTimer=setTimeout(()=>this.clearEarlyWaitUndo(),5000);}
+    } catch {
+      this.clearFlight();
+      this.switchFailure.set(taskId);
+      this.announcement.set('未能切换，请重试');
+    }
+    this.promotionLockTaskId.set(null);
+    this.magnetSlidingIds.set(new Set());
+  }
+
+  private clearEarlyWaitUndo():void {
+    if(this.earlyWaitUndoTimer!==null)clearTimeout(this.earlyWaitUndoTimer);
+    this.earlyWaitUndoTimer=null;this.earlyWaitUndo.set(null);
+  }
+
+  async undoEarlyWait():Promise<void> {
+    const undo=this.earlyWaitUndo();if(!undo||!this.canInteract())return;
+    this.clearEarlyWaitUndo();this.clearFlight();
+    const restored=await this.engine.restoreRadarWait(undo.taskId,undo.wait,undo.previousFocusId);
+    this.announcement.set(restored?'已恢复原来的等待':'任务已变化，无法撤回');
+  }
+  retrySwitch():void { const taskId=this.switchFailure();if(taskId)this.promoteToConsole(taskId); }
+
+  private startFlight(source: HTMLElement | null): void {
+    const previous = this.flight?.getBoundingClientRect();
+    this.clearFlight();
+    if (!source || typeof matchMedia === 'undefined' || matchMedia('(prefers-reduced-motion: reduce)').matches || typeof source.animate !== 'function') return;
+    const from = previous ?? source.getBoundingClientRect();
+    const ghost = document.createElement('div');
+    ghost.className = 'dock-task-flight';
+    ghost.setAttribute('aria-hidden','true');
+    ghost.inert = true;
+    ghost.textContent = source.querySelector('strong')?.textContent ?? '';
+    Object.assign(ghost.style,{position:'fixed',left:`${from.x}px`,top:`${from.y}px`,width:`${from.width}px`,height:`${from.height}px`,pointerEvents:'none',zIndex:'1000',color:'#d4dec9',fontSize:'12px',display:'grid',alignItems:'center',padding:'10px',boxSizing:'border-box'});
+    document.body.appendChild(ghost);
+    this.flight = ghost;
+    this.flightRaf = requestAnimationFrame(() => {
+      this.flightRaf = null;
+      const target = document.querySelector<HTMLElement>('.console-card.is-focus')?.getBoundingClientRect();
+      if (!target || this.flight !== ghost) { this.clearFlight(); return; }
+      const dx = target.x + target.width / 2 - from.x - from.width / 2;
+      const dy = target.y + target.height / 2 - from.y - from.height / 2;
+      const animation = ghost.animate([{transform:'translate(0,0) scale(1)',opacity:.85},{transform:`translate(${dx}px,${dy}px) scale(1.25)`,opacity:0}],{duration:240,easing:'cubic-bezier(.2,.75,.2,1)',fill:'forwards'});
+      this.flightAnimation = animation;
+      animation.onfinish = () => { if(this.flight === ghost) this.clearFlight(); };
+    });
+  }
+
+  private clearFlight(): void {
+    if(this.flightRaf !== null) cancelAnimationFrame(this.flightRaf);
+    this.flightRaf = null;
+    if(this.flightAnimation) this.flightAnimation.onfinish = null;
+    this.flightAnimation?.cancel();
+    this.flightAnimation = null;
+    this.flight?.remove();
+    this.flight = null;
+  }
+
+  private startReturnFlight(entry:DockEntry,side:'waiting'|'backup'):void {
+    if(typeof document==='undefined'||typeof matchMedia==='undefined'||matchMedia('(prefers-reduced-motion: reduce)').matches)return;
+    const source=document.querySelector<HTMLElement>('.console-card.is-focus')?.getBoundingClientRect();
+    if(!source)return;
+    if(this.returnFlightRaf!==null)cancelAnimationFrame(this.returnFlightRaf);
+    this.returnFlightRaf=requestAnimationFrame(()=>{
+      this.returnFlightRaf=null;
+      const destination=Array.from(this.hostElement.nativeElement.querySelectorAll<HTMLElement>(`.constellation-star.${side}`)).find(node=>node.dataset['taskId']===entry.taskId)?.getBoundingClientRect()
+        ?? this.hostElement.nativeElement.querySelector<HTMLElement>(`.constellation-more.${side}`)?.getBoundingClientRect();
+      if(!destination)return;
+      const ghost=document.createElement('div');if(typeof ghost.animate!=='function')return;
+      ghost.className='dock-task-return-flight';ghost.inert=true;ghost.setAttribute('aria-hidden','true');ghost.textContent=entry.title;
+      const from={x:source.x+source.width/2-56,y:source.y+source.height/2-28};
+      Object.assign(ghost.style,{position:'fixed',left:`${from.x}px`,top:`${from.y}px`,width:'112px',height:'56px',display:'grid',alignItems:'center',overflow:'hidden',fontSize:'12px',color:side==='waiting'?'#d0ae76':'#a8b5a9',zIndex:'1000',pointerEvents:'none'});
+      document.body.appendChild(ghost);
+      const animation=ghost.animate([{transform:'translate(0,0) scale(1.15)',opacity:.7},{transform:`translate(${destination.x-from.x}px,${destination.y-from.y}px) scale(.8)`,opacity:0}],{duration:240,easing:'cubic-bezier(.2,.75,.2,1)',fill:'forwards'});
+      this.returnFlights.set(ghost,animation);
+      animation.onfinish=()=>{this.returnFlights.delete(ghost);ghost.remove();};
+    });
+  }
+
+  private clearReturnFlights():void {
+    if(this.returnFlightRaf!==null)cancelAnimationFrame(this.returnFlightRaf);this.returnFlightRaf=null;
+    for(const [ghost,animation] of this.returnFlights){animation.onfinish=null;animation.cancel();ghost.remove();}
+    this.returnFlights.clear();
   }
 
   formatTime(minutes: number): string {
@@ -690,14 +1096,14 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   }
 
   resolvePreviewReason(entry: DockEntry): string {
-    if (entry.status === 'wait_finished') return '等待窗口已结束，先确认下一步再移入前台。';
+    if (entry.status === 'wait_finished') return '等待窗口已结束，确认下一步后可恢复处理。';
     if (entry.status === 'stalled') return '任务处于停滞状态，先检查上下文再决定是否继续。';
     if (entry.status === 'suspended_waiting') return '任务仍在等待外部条件，可先检查等待时间。';
     const group = this.pendingEntryGroupByTaskId().get(entry.taskId);
     if (group === 'homologous-advancement') return '与当前工作同源，适合保持推进方向。';
     if (group === 'cognitive-downgrade') return '低负荷候选，适合作为恢复阶段的后续任务。';
     if (group === 'asynchronous-boot') return '任务可在等待其他工作时并行启动。';
-    return entry.lane === 'backup' ? '这是待命任务，检查后可明确移入前台。' : '这是当前可行动候选，检查后再决定是否移入前台。';
+    return entry.lane === 'backup' ? '这是等待中的任务，确认条件满足后可恢复处理。' : '这是可行动候选，检查任务说明后可开始下一步。';
   }
 
   private orderActionableEntries(entries: DockEntry[]): DockEntry[] {
@@ -852,7 +1258,8 @@ export class DockRadarZoneComponent implements AfterViewInit, OnChanges, OnDestr
   }
 
   private isRadarTaskVisible(taskId: string): boolean {
-    return this.comboEntries().some(item => item.taskId === taskId)
+    return this.engine.orderedDockEntries().some(item => item.taskId === taskId)
+      || this.comboEntries().some(item => item.taskId === taskId)
       || this.backupEntries().some(item => item.taskId === taskId);
   }
 

@@ -1,12 +1,18 @@
-import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
+import type {
+  LeaseHandle,
+  SyncWriterLeaseCapability,
+} from '../../../../services/sync-writer-lease.service';
 import type { TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
 import type {
   RetryQueueSupersessionReservation,
   TaskDeleteBaseUpdatedAtMap,
 } from '../../../../services/action-queue.types';
 import type { Task, Project, Connection, BlackBoxEntry } from '../../../../models';
+import type { RetryQueueBlockReason } from './retry-queue-processing';
 
 export type { TaskDeleteBaseUpdatedAtMap } from '../../../../services/action-queue.types';
+import type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
+export type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
 
 export interface RetryTaskDeleteData {
   id: string;
@@ -128,6 +134,109 @@ export interface LegacyRetryReviewItem {
   reason: string;
   quarantinedAt: string;
   ownerUserId: string;
+  /** 同一队列信封内保留的后续证据；导出/恢复/归档必须整体处理。 */
+  retainedVersions?: LegacyRetryReviewItem[];
+}
+
+/** 可操作视图：在原始隔离记录上附带内容指纹（不持久化）。 */
+export interface LegacyRetryReviewEntry extends LegacyRetryReviewItem {
+  /** 整个信封（含 retainedVersions）的规范化 SHA-256 指纹。 */
+  evidenceDigest: string;
+}
+
+/** 完整恢复包导出成功后登记的归档许可。 */
+export interface LegacyRetryReviewExportToken {
+  token: string;
+  ownerUserId: string;
+  exportedAt: string;
+  itemCount: number;
+  digests: string[];
+}
+
+export type LegacyReviewArchiveReason =
+  | 'archived'
+  | 'not-found'
+  | 'evidence-changed'
+  | 'not-exported'
+  | 'owner-mismatch'
+  | 'owner-changed'
+  | 'storage-unavailable'
+  | 'archive-corrupt'
+  | 'archive-capacity'
+  | 'archive-write-failed'
+  | 'review-write-failed';
+
+export interface LegacyReviewArchiveResult {
+  archived: boolean;
+  reason: LegacyReviewArchiveReason;
+  operationId: string;
+  archivedAt?: string;
+}
+
+/** 导出前快照：必须在构建恢复包 blob 之前捕获。 */
+export interface LegacyRetryReviewExportSnapshot {
+  ownerUserId: string;
+  capturedAt: string;
+  records: LegacyRetryReviewItem[];
+}
+
+/** 归档视图：overlay 标记 + 仍在原始存储中的完整记录字节。 */
+export interface LegacyRetryReviewArchiveRecord extends LegacyRetryReviewArchiveMark {
+  record: LegacyRetryReviewItem;
+}
+
+export interface LegacyTaskUpsertReviewReconcileInput {
+  item: RetryQueueItem;
+  ownerUserId: string;
+  operationId: string;
+  evidenceDigest: string;
+}
+
+export type LegacyTaskUpsertReviewReconcileResult =
+  | { status: 'settled'; reason?: string }
+  | { status: 'replay'; reason?: string }
+  | { status: 'unknown'; reason?: string };
+
+export interface LegacyTaskUpsertReviewRecoveryInput {
+  operationId: string;
+  evidenceDigest: string;
+}
+
+export type LegacyTaskUpsertReviewRecoveryStatus =
+  | 'settled'
+  | 'replay-queued'
+  | 'unknown'
+  | 'unsupported'
+  | 'not-found'
+  | 'evidence-changed'
+  | 'owner-mismatch'
+  | 'owner-changed'
+  | 'not-exported'
+  | 'lease-unavailable'
+  | 'persistence-failed'
+  | 'identity-conflict'
+  | 'already-queued'
+  | 'storage-unavailable'
+  | 'handler-unavailable'
+  | 'reconcile-failed';
+
+export type LegacyReviewQueueRestoreResult =
+  | 'queued'
+  | 'already-present'
+  | 'identity-conflict'
+  | 'persistence-failed'
+  | 'owner-changed'
+  | 'storage-unavailable';
+
+export interface LegacyTaskUpsertReviewRecoveryResult {
+  status: LegacyTaskUpsertReviewRecoveryStatus;
+  operationId: string;
+  evidenceDigest: string;
+  ownerUserId?: string;
+  taskId?: string;
+  queued?: boolean;
+  reviewMarked?: boolean;
+  reason?: string;
 }
 
 /**
@@ -156,6 +265,7 @@ export interface RetryOperationHandler {
     taskIdsToDelete?: string[],
     taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     operationId?: string,
+    writerLeaseCapability?: SyncWriterLeaseCapability,
   ): Promise<boolean>;
   pushConnection(connection: Connection, projectId: string, sourceUserId?: string, operationId?: string): Promise<boolean>;
   /** 推送黑匣子条目到服务器（专注模式数据同步） */
@@ -165,6 +275,13 @@ export interface RetryOperationHandler {
    * 判定服务端是否已包含该队列项承载的写入。缺省实现视为 `replay`（保持旧行为）。
    */
   reconcileUnknownOutcome?(item: RetryQueueItem): Promise<RetryQueueUnknownOutcomeReconcileResult>;
+  /**
+   * 显式的 legacy task-upsert 核对能力。只有实现此方法的 handler 才能让隔离的
+   * task upsert 进入恢复 API；不得用 reconcileUnknownOutcome 的默认 replay 代替能力证明。
+   */
+  reconcileLegacyTaskUpsertReview?(
+    input: LegacyTaskUpsertReviewReconcileInput,
+  ): Promise<LegacyTaskUpsertReviewReconcileResult>;
   isSessionExpired(): boolean;
   isOnline(): boolean;
   onProcessingStateChange(processing: boolean, pendingCount: number): void;
@@ -183,11 +300,44 @@ export interface RetryQueueSliceOptions {
   _forcedRecovery?: boolean;
 }
 
+export type RetryQueueEarlyReturnReason =
+  | RetryQueueBlockReason
+  | 'lifecycle-closed'
+  | 'write-guard-blocked'
+  | 'manual-window-closed'
+  | 'persistence-failed'
+  | 'lease-retry-later'
+  | 'lease-unavailable'
+  | 'reconciliation-pending'
+  | 'suspended-window'
+  | 'processing-error';
+
+export interface RetryQueueBlockedItem {
+  itemId: string;
+  reason: RetryQueueEarlyReturnReason;
+  entityType: RetryableEntityType;
+  operation: RetryableOperation;
+  retryCount: number;
+  remoteOutcome?: RetryQueueRemoteOutcome;
+}
+
+export interface RetryQueueBlockedSummary {
+  total: number;
+  byReason: Partial<Record<RetryQueueEarlyReturnReason, number>>;
+  items: RetryQueueBlockedItem[];
+}
+
 export interface RetryQueueSliceResult {
   processed: number;
   remaining: number;
   durationMs: number;
   completed: boolean;
+  /** Present when this pass returned before consuming the queue. */
+  earlyReturnReason?: RetryQueueEarlyReturnReason;
+  /** Pending items left by this pass, grouped by blocker. */
+  blocked?: RetryQueueBlockedSummary;
+  /** Remote writes confirmed and durably settled locally during this pass. */
+  remoteSuccessCount?: number;
 }
 
 export interface NormalizedQueueSliceOperationIds {

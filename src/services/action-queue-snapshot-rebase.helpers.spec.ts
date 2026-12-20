@@ -87,4 +87,16 @@ describe('rebaseQueueSnapshotAgainstDurable', () => {
       durable: [action('a', 'operation-a', 'a', 'syncing')],
     })).toEqual({ status: 'rebased', queue: [action('a', 'operation-a', 'a', 'syncing')] });
   });
+
+  it('propagates unprovable persisted payloads instead of rebasing them', () => {
+    const unprovable: QueuedAction = {
+      ...action('a', 'operation-a'),
+      payload: new Map([['a', 1]]) as never,
+    };
+    expect(() => rebaseQueueSnapshotAgainstDurable({
+      baseline: { recordFound: true, actions: [unprovable] },
+      candidate: [unprovable],
+      durable: [action('a', 'operation-a', 'remote title')],
+    })).toThrow(TypeError);
+  });
 });

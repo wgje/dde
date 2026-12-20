@@ -24,6 +24,7 @@ export function createWorkspaceShellRouteSyncController(
     navigateRootStartupToTextProject: options.navigateRootStartupToTextProject,
     navigate: (commands, routeOptions) =>
       options.router().navigate(commands, routeOptions),
+    isNavigationInProgress: options.isNavigationInProgress,
     warn: options.warn,
     subscribeToRouteEvents: (listener) =>
       options.router().events.subscribe(listener),

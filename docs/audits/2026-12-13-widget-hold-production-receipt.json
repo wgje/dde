@@ -1,0 +1,238 @@
+{
+  "format": "NANOFLOW_PRODUCTION_RELEASE_RECEIPT_V1",
+  "releaseId": "20261213-widget-hold",
+  "capturedAtUtc": "2026-12-13T11:22:57.2425505Z",
+  "targetProjectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "8579b58ee444417b138c449d7b12371f845e56ac",
+  "reviewHeadGitSha": "b8b1cbe877a72b8abea75b5d8e149489953d8171",
+  "productionProof": false,
+  "productionWrites": {
+    "migrationApplications": 5,
+    "edgeDeployments": 5,
+    "webDeployments": 1,
+    "note": "Counts are actual release operations, not SQL row mutations. Pre-release manifest productionWrites=0 is a historical planning snapshot."
+  },
+  "migrations": [
+    {
+      "sourceVersion": "20261213010000",
+      "name": "attachment_restore_hold_release",
+      "sha256": "D4E0119981A2310A490BDF5B9793DDBB526BE5386FFEDCC27A9D44740E9F6EDF",
+      "serverLedgerVersion": "20261213105334",
+      "status": "APPLIED_READ_BACK"
+    },
+    {
+      "sourceVersion": "20261213020000",
+      "name": "widget_register_owner_history_generation",
+      "sha256": "35B6179A9C1A4D8D13E5046FECFDBF8CF54F4909608350B256688CEF38902458",
+      "serverLedgerVersion": "20261213105403",
+      "status": "APPLIED_READ_BACK"
+    },
+    {
+      "sourceVersion": "20261213030000",
+      "name": "widget_rotate_receipts",
+      "sha256": "3481011F15387F568C9FC67B09CB2C9CFDACD4BEE9C3123457782190C9C637A2",
+      "serverLedgerVersion": "20261213105436",
+      "status": "APPLIED_READ_BACK"
+    },
+    {
+      "sourceVersion": "20261213040000",
+      "name": "widget_summary_dock_completion_filter",
+      "sha256": "5B1F890859971B6893E59526BE9D03B4875B6AA5A442D9721720282688E4E30D",
+      "serverLedgerVersion": "20261213105504",
+      "status": "APPLIED_READ_BACK"
+    },
+    {
+      "sourceVersion": "20261213050000",
+      "name": "widget_bootstrap_tickets",
+      "sha256": "2BBAAA01D17C00F8D2018756C8110A920FB6D2974C4F43166D57D9E62561EC68",
+      "serverLedgerVersion": "20261213105529",
+      "status": "APPLIED_READ_BACK"
+    }
+  ],
+  "edgeFunctions": [
+    {
+      "slug": "widget-bootstrap-ticket",
+      "version": 1,
+      "fileCount": 5,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    },
+    {
+      "slug": "widget-register",
+      "version": 12,
+      "fileCount": 5,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    },
+    {
+      "slug": "widget-summary",
+      "version": 20,
+      "fileCount": 5,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    },
+    {
+      "slug": "widget-focus-action",
+      "version": 12,
+      "fileCount": 5,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    },
+    {
+      "slug": "widget-black-box-action",
+      "version": 12,
+      "fileCount": 2,
+      "allSourceBytesEqual": true,
+      "verifyJwt": false
+    }
+  ],
+  "databaseReadback": {
+    "migrationCount": 253,
+    "widgetInstanceCount": 34,
+    "widgetIdDigest": "73e88d66d088ca5c89bd98ab6eeb834a",
+    "baselineIdsPreserved": true
+  },
+  "authBoundarySmoke": {
+    "passed": 5,
+    "failed": 0,
+    "businessBindingProven": false
+  },
+  "android": {
+    "serial": "a472af56",
+    "user": 0,
+    "apkSha256": "51D910FF357A4D8309FA3C1CBE68A89B27C63D319603E18B4C5BD8FE9B46812F",
+    "newAcceptanceAppWidgetId": 342,
+    "existingIdsPreserved": [
+      326,
+      327,
+      328,
+      329,
+      330,
+      331
+    ],
+    "helperVersionCode": 6,
+    "scrcpyVersion": "5.0.1",
+    "recording": "D:/Tools/artemis-local/widget342-toolchain-recording-20261213.mp4",
+    "binding": "PARTIAL: prior APK issued ticket in 5373ms and called TWA launch; redeem/callback/register/summary remain unproven; new protocol candidate installed user0 2026-12-14",
+    "actions": "NOT_RUN",
+    "offlineReplay": "NOT_RUN",
+    "unboundHorizontalResize": "OBSERVED: widget342 width expanded; screenshot and resize telemetry retained; bound layout and motion not proven",
+    "proObservation": "f54f7f83-c9e6-4ae9-a6f5-b8600e17e152 completed; export failed, constraints preserved; not binding PASS",
+    "candidateVerification": {
+      "androidTestsPassed": 360,
+      "androidTestsFailed": 0,
+      "apkBuild": "PASS",
+      "webParser": "26/26 PASS, independent root rerun",
+      "edgeHandlerTestsPassed": 23,
+      "candidatePublished": false,
+      "stableStorageTestsPassed": 190,
+      "focusArchiveRoundtripTestsPassed": 60
+    },
+    "recoveryExport": {
+      "traceId": "f54f7f83-c9e6-4ae9-a6f5-b8600e17e152",
+      "result": "FAIL",
+      "reason": "Root readonly console replay matched fixed RetryQueue export divergence; no raw logs, identifiers, queue rows or credentials output. Strict merge rejected conflicting evidence; exact identity/content unresolved.",
+      "taskConstraintChecksPassed": 10,
+      "pendingEvidencePreserved": true,
+      "rootVerifiedFrame": "D:/Tools/artemis-local/android-ticket-reason/export-toast-crop47.png"
+    }
+  },
+  "web": {
+    "status": "DEPLOYED_READ_BACK",
+    "workflowRun": "49108691225",
+    "workflowUrl": "https://github.com/wgje/dde/actions/runs/49108691225",
+    "observedCanonicalDeployment": "c16e512d-9d48-4250-9315-d7d5cc8d0a4b",
+    "observedCanonicalSourceGitSha": "2568618b61e1172ba63959220bba47d024c3b00f",
+    "versionUrl": "https://nanoflow.pages.dev/version.json",
+    "buildTime": "2026-12-13T12:34:48.806Z",
+    "ngswHash": "99fde4bc19d1fcc260fedb177b62261f62158bc289d2951e363a87e8d6756808",
+    "previousCanonicalDeployment": "5d1559df-73de-455d-b74d-a8ac3f976a32"
+  },
+  "remainingGates": [
+    "Identify and repair observed full-recovery export failure before protected page navigation",
+    "New widget342 authenticated ticket binding/callback/summary readback",
+    "Offline actions and bound resize acceptance",
+    "Final Android repair tests, review, merge and release",
+    "Physical phone and cross-device latency UNKNOWN"
+  ],
+  "rollback": {
+    "database": "Data-preserving forward correction only; no historical migration replay",
+    "edges": "Captured pre-images in evidenceDirectory",
+    "web": "Keep previous canonical deployment for rollback",
+    "data": "Do not clear browser, queues, existing widgets or instances"
+  },
+  "evidenceDirectory": "D:/Tools/artemis-local/selected-mcp-release-20261213/",
+  "securityAdvisorReadback": {
+    "status": "WARNINGS_RETAINED",
+    "authenticatedSecurityDefinerCount": 28,
+    "leakedPasswordProtection": "DISABLED",
+    "note": "Owner guards and fixed search_path observed on released hold read/release RPCs; advisor warning is not a blanket vulnerability proof or clean security assessment",
+    "remediationDocs": [
+      "https://supabase.com/docs/guides/database/database-linter?lint=0029_authenticated_security_definer_function_executable",
+      "https://supabase.com/docs/guides/auth/password-security#password-strength-and-leaked-password-protection"
+    ]
+  },
+  "ciTimeoutRepair": {
+    "scope": "test scheduling only; production timeout unchanged",
+    "originalFailure": "real WebCrypto completes after fake clock exhausted",
+    "red": "controlled 300ms digest delay + original helper failed with empty outcomes",
+    "green": "same delay + repaired helper passed",
+    "focusedMinimalSpecPassed": 52,
+    "focusedServicesSpecPassed": 52,
+    "typecheckExit": 0,
+    "evidence": "D:/Tools/artemis-local/offline-snapshot-ci-repair-20261213.md",
+    "remoteRerun": "SUCCESS: PR checks and production workflow 49108691225"
+  },
+  "followup20261214": {
+    "status": "PR122_CI_HOLD",
+    "published": false,
+    "storageReview": "THREE_BLOCKERS_RESOLVED",
+    "storageSha256": "97A208EE5397FEB81636C6ED5BB803E6728936D7EA591BE036CA97ED3B5F4C03",
+    "initialMatrix": {
+      "testsFailed": 13,
+      "filesFailed": 1,
+      "testsPassed": 8050,
+      "status": "HISTORICAL_RED_FIXTURE_REPAIRED_FOCUSED_60_PASS",
+      "filesPassed": 805,
+      "testsSkipped": 67
+    },
+    "toolchain": "READY_5_OF_5_HELPER_SCRCPY_FFMPEG",
+    "businessBinding": "NOT_PROVEN",
+    "productionProof": false,
+    "secondMatrix": {
+      "testsFailed": 1,
+      "testsPassed": 8641,
+      "status": "HISTORICAL_RED_FIXTURE_REPAIR_PENDING",
+      "filesFailed": 1,
+      "filesPassed": 853,
+      "testsSkipped": 67
+    },
+    "typecheck": "PASS",
+    "scopedEslint": {
+      "warnings": 19,
+      "errors": 0,
+      "files": 30
+    },
+    "finalLocalMatrix": {
+      "testsPassed": 13902,
+      "filesFailed": 0,
+      "log": "D:/Tools/artemis-local/android-ticket-reason/runtime-clean-matrix-final-20261214.log",
+      "filesPassed": 1279,
+      "testsFailed": 0,
+      "status": "PASS",
+      "testsSkipped": 69
+    },
+    "toolingPrerequisite": {
+      "mergedSha": "2fe7d04f727b9a5afc9a69e066496fef6846ca89",
+      "pullRequest": 121,
+      "checks": "3_SUCCESS"
+    },
+    "runtimePullRequest": {
+      "failedTest": "attachment-cleanup-quarantine-owner-validation.spec.ts",
+      "number": 122,
+      "head": "be460d893065caa2aa95e3de6ab46abd60016cf0",
+      "status": "CI_FAILURE_INVESTIGATING",
+      "reason": "NaN readback fail-closed assertion expected collision but received read-back verification failed"
+    }
+  }
+}

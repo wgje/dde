@@ -118,7 +118,7 @@ describe('C08/C09/C10 hierarchy and relation restore boundary', () => {
   it('refuses a cross-device restore whose manifest inverse would create a cycle, without changing rows or legacy relation bytes', () => {
     const root = deletedTask('root', { title: 'root edited after delete', content: 'root content' });
     const child = boundaryTask({ id: 'child', parentId: 'grandchild', stage: 2 });
-    const grandchild = boundaryTask({ id: 'grandchild', parentId: 'root', stage: 3 });
+    const grandchild = boundaryTask({ id: 'grandchild', parentId: null, stage: 3 });
     const connections = legacyConnections(root.id, child.id);
     const project = boundaryProject([root, child, grandchild], connections);
     const plan = boundaryRestorePlan(project, root.id, [
@@ -157,7 +157,7 @@ describe('C08/C09/C10 hierarchy and relation restore boundary', () => {
 
   it('does not reactivate a pre-existing legacy relation tombstone whose deletion predates the deleted root', () => {
     const root = deletedTask('legacy-root', { deletedAt: '2026-12-07T10:00:00.000Z' });
-    const child = boundaryTask({ id: 'legacy-child', parentId: 'legacy-root', stage: 2 });
+    const child = boundaryTask({ id: 'legacy-child', parentId: null, stage: 2 });
     const historicalTombstone = legacyHistoricalTombstone(root.id, child.id);
     const connections = [...legacyConnections(root.id, child.id), historicalTombstone];
     const project = boundaryProject([root, child], connections);
@@ -178,7 +178,7 @@ describe('C08/C09/C10 hierarchy and relation restore boundary', () => {
 
   it('restores a server-proven relation tombstone only when its full instant matches the manifest preimage', () => {
     const root = deletedTask('precise-root', { deletedAt: '2026-12-07T10:00:00.123100Z' });
-    const child = boundaryTask({ id: 'precise-child', parentId: 'precise-root', stage: 2 });
+    const child = boundaryTask({ id: 'precise-child', parentId: null, stage: 2 });
     const connection: Connection = {
       id: 'precise-relation',
       source: root.id,
@@ -223,7 +223,7 @@ describe('C08/C09/C10 hierarchy and relation restore boundary', () => {
 
   it('refuses a relation whose non-root endpoint is not visible after restore', () => {
     const root = deletedTask('hidden-endpoint-root');
-    const child = boundaryTask({ id: 'hidden-endpoint-child', parentId: root.id, stage: 2 });
+    const child = boundaryTask({ id: 'hidden-endpoint-child', parentId: null, stage: 2 });
     const hiddenSibling = boundaryTask({
       id: 'hidden-endpoint-sibling', parentId: root.id, stage: 2, deletedAt: '2026-12-07T09:00:00.000Z',
     });
@@ -248,7 +248,7 @@ describe('C08/C09/C10 hierarchy and relation restore boundary', () => {
   it('resolves case-equivalent parent IDs through normalized identity', () => {
     const parentId = 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA';
     const deletedRoot = deletedTask('case-root');
-    const parent = boundaryTask({ id: parentId, parentId: deletedRoot.id, stage: 2, displayId: '1,a' });
+    const parent = boundaryTask({ id: parentId, parentId: null, stage: 2, displayId: '1,a' });
     const child = boundaryTask({ id: 'case-child', parentId: parentId.toLowerCase(), stage: 3, displayId: '1,a,a' });
     const project = boundaryProject([deletedRoot, parent, child]);
     const plan = boundaryRestorePlan(project, deletedRoot.id, [
@@ -264,7 +264,7 @@ describe('C08/C09/C10 hierarchy and relation restore boundary', () => {
 
   it('does not let unrelated malformed tasks outside the inverse block an otherwise legal restore', () => {
     const root = deletedTask('unrelated-root');
-    const child = boundaryTask({ id: 'unrelated-child', parentId: root.id, stage: 2 });
+    const child = boundaryTask({ id: 'unrelated-child', parentId: null, stage: 2 });
     const unrelated = boundaryTask({ id: 'unrelated-cycle-a', parentId: 'unrelated-cycle-b', stage: 1 });
     const unrelatedPeer = boundaryTask({ id: 'unrelated-cycle-b', parentId: 'unrelated-cycle-a', stage: 1 });
     const project = boundaryProject([root, child, unrelated, unrelatedPeer]);

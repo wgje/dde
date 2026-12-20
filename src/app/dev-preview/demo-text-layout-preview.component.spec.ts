@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { TestBed } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -72,7 +73,7 @@ describe('real responsive text-area preview', () => {
     } finally { view.destroy(); }
   });
 
-  it.each(['default', 'mobile', 'mobile-collapsed', 'mobile-stage-open', 'tablet', 'editing', 'mobile-editing', 'more-open', 'filter-selected'])('initially mounts real text components for %s', async state => {
+  it.each(['default', 'mobile', 'mobile-collapsed', 'mobile-stage-open', 'mobile-reading', 'tablet', 'reading', 'editing', 'mobile-editing', 'more-open', 'long-editing', 'filter-selected'])('initially mounts real text components for %s', async state => {
     const view = await render(state);
     try {
       for (const component of [TextViewHeaderComponent, TextUnfinishedComponent, TextUnassignedComponent, TextStagesComponent]) {
@@ -80,10 +81,144 @@ describe('real responsive text-area preview', () => {
       }
       const expectedStages = state === 'filter-selected' ? 1 : 4;
       expect(view.debugElement.queryAll(By.directive(TextStageCardComponent))).toHaveLength(expectedStages);
-      if (['editing', 'mobile-editing', 'more-open'].includes(state)) {
+      if (['editing', 'mobile-editing', 'more-open', 'long-editing'].includes(state)) {
         expect(view.nativeElement.querySelector('[data-testid="task-content-editor"]')).not.toBeNull();
+      } else if (['reading', 'mobile-reading'].includes(state)) {
+        expect(view.nativeElement.querySelector('[data-testid="task-title-preview"]')).not.toBeNull();
+        expect(view.nativeElement.querySelector('[data-testid="task-content-editor"]')).toBeNull();
       }
     } finally { view.destroy(); }
+  });
+
+  it.each(['reading', 'mobile-reading'])('mounts selected reading state through the real editor without entering edit mode: %s', async state => {
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const view = await render(state);
+    try {
+      const task = view.componentInstance.memory.source.task();
+      const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+      expect(view.componentInstance.selectedTaskId()).toBe(task.id);
+      expect(view.componentInstance.isMobile).toBe(state === 'mobile-reading');
+      expect(editor.isPreview()).toBe(true);
+      expect(view.nativeElement.querySelector('[data-testid="task-title-preview"]')).not.toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="task-title-input"]')).toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="task-content-editor"]')).toBeNull();
+      expect(view.nativeElement.querySelector('.nf-outlined-field')).toBeNull();
+      expect(view.nativeElement.querySelector('.text-task-mode-toggle')?.textContent?.trim()).toBe('编辑');
+      expect(write).not.toHaveBeenCalled();
+    } finally { view.destroy(); }
+  });
+
+  it('preserves title selection when entering editing and updates memory only', async () => {
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const first = await render('reading');
+    const originalTitle = first.componentInstance.memory.source.task().title;
+    const originalContent = first.componentInstance.memory.source.task().content;
+    try {
+      (first.nativeElement.querySelector('[data-testid="task-title-preview"]') as HTMLButtonElement).click();
+      first.detectChanges();
+      await new Promise(resolve => setTimeout(resolve, 0));
+      first.detectChanges();
+
+      const titleInput = first.nativeElement.querySelector('[data-testid="task-title-input"]') as HTMLInputElement;
+      const contentEditor = first.nativeElement.querySelector('[data-testid="task-content-editor"]') as HTMLTextAreaElement;
+      const editor = first.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+      expect(editor.isPreview()).toBe(false);
+      expect(document.activeElement).toBe(titleInput);
+      expect(titleInput.selectionStart).toBe(0);
+      expect(titleInput.selectionEnd).toBe(titleInput.value.length);
+      expect(contentEditor.value).toContain('确认本周优先级');
+
+      const updated = contentEditor.value + '\n- [ ] 验证同一书写区域内的输入';
+      contentEditor.value = updated;
+      contentEditor.dispatchEvent(new Event('input', { bubbles: true }));
+      await first.whenStable();
+      first.detectChanges();
+      expect(first.componentInstance.memory.source.task().content).toBe(updated);
+      expect(write).not.toHaveBeenCalled();
+    } finally { first.destroy(); TestBed.resetTestingModule(); }
+
+    const second = await render('reading');
+    try {
+      expect(second.componentInstance.memory.source.task().title).toBe(originalTitle);
+      expect(second.componentInstance.memory.source.task().content).toBe(originalContent);
+      expect(write).not.toHaveBeenCalled();
+    } finally { second.destroy(); }
+  });
+
+  it.each(['editing', 'mobile-editing', 'long-editing'])('uses separate rounded outlined title and body fields with an explicit completion control: %s', async state => {
+    const view = await render(state);
+    try {
+      const editorHost = view.nativeElement.querySelector('app-text-task-editor') as HTMLElement;
+      const writingSurface = editorHost.querySelector('section.text-task-writing-surface') as HTMLElement | null;
+      const titleInput = editorHost.querySelector('[data-testid="task-title-input"]') as HTMLInputElement | null;
+      const contentEditor = editorHost.querySelector('[data-testid="task-content-editor"]') as HTMLTextAreaElement | null;
+      const titleField = titleInput?.closest('label.nf-outlined-field') as HTMLElement | null;
+      const contentField = contentEditor?.closest('label.nf-outlined-field') as HTMLElement | null;
+      const modeToggle = editorHost.querySelector('.text-task-mode-toggle') as HTMLButtonElement | null;
+
+      expect(writingSurface).not.toBeNull();
+      expect(titleField).not.toBeNull();
+      expect(contentField).not.toBeNull();
+      expect(titleField).not.toBe(contentField);
+      expect(titleField?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('任务名称');
+      expect(contentField?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('任务内容');
+      expect(titleInput?.classList.contains('nf-outlined-field-control')).toBe(true);
+      expect(contentEditor?.classList.contains('nf-outlined-field-control')).toBe(true);
+      expect(modeToggle?.textContent?.trim()).toBe('完成');
+      expect(modeToggle?.getAttribute('aria-label')).toBe('完成任务编辑');
+      expect(writingSurface?.querySelector('.text-task-preview-toggle, .text-task-writing-title, .text-task-writing-mark')).toBeNull();
+      expect(editorHost.querySelector('app-text-task-connections')).toBeNull();
+    } finally { view.destroy(); }
+  });
+  it('loads long-editing with long mixed-language Markdown and closed, mounted task options', async () => {
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const view = await render('long-editing');
+    try {
+      const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+      const contentEditor = view.nativeElement.querySelector('[data-testid="task-content-editor"]') as HTMLTextAreaElement;
+      const options = view.nativeElement.querySelector('details[data-testid="task-options"]') as HTMLDetailsElement | null;
+      expect(editor.isPreview()).toBe(false);
+      expect(contentEditor.value).toContain('## Pre-release checklist');
+      expect(contentEditor.value).toContain('The editor should feel like one continuous writing surface');
+      expect(contentEditor.value.split('\n').length).toBeGreaterThan(22);
+      expect(options).not.toBeNull();
+      expect(options?.open).toBe(false);
+      expect(options?.querySelector('[data-testid="task-attention-editor"]')).not.toBeNull();
+      expect(options?.querySelector('[data-testid="task-parking-planner"]')).not.toBeNull();
+      const quickTodoInput = options?.querySelector('input[placeholder^="输入待办内容"]') as HTMLInputElement | null;
+      const planner = options?.querySelector('[data-testid="task-parking-planner"]') as HTMLElement | null;
+      const attentionInput = options?.querySelector('[data-testid="task-attention-input"]') as HTMLInputElement | null;
+      expect(quickTodoInput?.closest('.text-task-quick-todo-row')).not.toBeNull();
+      expect(quickTodoInput?.closest('label.nf-outlined-field')).not.toBeNull();
+      expect(planner?.querySelector('.text-task-planning-grid')).not.toBeNull();
+      expect(planner?.querySelectorAll('label.nf-outlined-field')).toHaveLength(3);
+      if (attentionInput) {
+        expect(attentionInput.classList.contains('nf-outlined-input')).toBe(true);
+        expect(attentionInput.closest('.text-task-attention-row')).not.toBeNull();
+      }
+      expect(view.componentInstance.memory.allTasks()).toHaveLength(9);
+      expect(write).not.toHaveBeenCalled();
+    } finally { view.destroy(); }
+  });
+
+  it('uses rounded field tokens, scene focus colors, and narrow planner reflow in text editing styles', () => {
+    const css = readFileSync('src/app/features/text/components/text-task-editor.component.css', 'utf8');
+    expect(css).not.toContain('#0b57d0');
+    expect(css).not.toContain('#0842a0');
+    expect(css).toContain('border-radius: var(--nf-field-radius, 8px)');
+    expect(css).not.toContain('#5265d9');
+    expect(css).toContain('--nf-field-focus: #9d633e');
+    expect(css).toContain('--nf-field-focus: #c7ab8b');
+    expect(css).toContain('var(--nf-field-focus, #9d633e)');
+    expect(css).toContain('row-gap: 1.125rem');
+    expect(css).toContain('@container (max-width: 24rem)');
+    expect(css).toContain('--nf-field-control-height: 2.5rem');
+    expect(css).toContain('--nf-field-control-height: 5rem');
+    expect(css).toContain('--nf-field-control-height: 2.125rem');
+    expect(css).toContain('--nf-field-control-height: 2.625rem');
+    expect(css).toContain('--nf-field-control-height: 2.75rem');
+    expect(css).toContain('field-sizing: content');
+    expect(css).not.toContain('min-height: 9rem');
   });
 
   it('opens the compact mobile editor without invoking a business action or durable write', async () => {

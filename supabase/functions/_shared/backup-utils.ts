@@ -48,10 +48,28 @@ export interface BackupTableCounts {
   routineCompletions: number;
 }
 
+export type BackupPreferenceEvidenceField =
+  | 'theme'
+  | 'colorMode'
+  | 'autoResolveConflicts'
+  | 'focusPreferences';
+
+export type BackupPreferenceEvidenceReadStatus = 'present' | 'missing' | 'invalid' | 'unreadable';
+
+export interface BackupPreferenceEvidenceCoverage {
+  status: 'complete' | 'partial';
+  local: Record<BackupPreferenceEvidenceField, BackupPreferenceEvidenceReadStatus>;
+  remoteFallbackFields: BackupPreferenceEvidenceField[];
+  invalidFields: BackupPreferenceEvidenceField[];
+  unreadableFields: BackupPreferenceEvidenceField[];
+}
+
 export interface BackupCoverage {
   includesProjectData: boolean;
   includesCloudUserState: boolean;
   includesLocalState: boolean;
+  /** Evidence status for the user-preferences row; partial never claims confirmed local values. */
+  userPreferences?: BackupPreferenceEvidenceCoverage;
 }
 
 export interface BackupProject {
@@ -77,6 +95,67 @@ export interface BackupExternalSourceLink {
   deletedAt?: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * Structural recovery receipt carried by a trashed task. Declared locally so the
+ * Edge/shared layer never imports application code (src/models).
+ */
+export interface BackupTaskStructureRecoveryReceipt {
+  version: 1;
+  operationId: string;
+  kind: 'keep-children-recovery';
+  ownerUserId: string;
+  projectId: string;
+  projectGeneration: number;
+  deletedTaskId: string;
+  createdAt: string;
+  tasks: Array<{
+    taskId: string;
+    fields: Record<string, { before: unknown; after: unknown }>;
+  }>;
+  /** App Connection shape: no projectId (mirrors src/models TaskStructureRecoveryReceipt). */
+  connections: BackupRecoveryConnection[];
+  witness: {
+    auditUpdatedAt: Record<string, string | null>;
+    postStructureTokens?: Record<string, string>;
+    structuralRevision?: string | null;
+    taskIds: string[];
+  };
+}
+
+/** Projection of the app Connection model without the backup-only projectId. */
+export interface BackupRecoveryConnection {
+  id: string;
+  source: string;
+  target: string;
+  title?: string;
+  description?: string;
+  deletedAt?: string | null;
+  updatedAt?: string;
+  identityVersion?: 1 | 2;
+}
+
+/** Parking metadata stored on a trashed task, round-tripped verbatim. */
+export interface BackupParkingMeta {
+  state: 'focused' | 'parked';
+  parkedAt?: string | null;
+  lastVisitedAt?: string | null;
+  contextSnapshot?: unknown;
+  reminder?: unknown;
+  pinned?: boolean;
+}
+
+/** Client-only restore metadata for a trashed task, round-tripped verbatim. */
+export interface BackupTaskDeletedMeta {
+  parentId: string | null;
+  stage: number | null;
+  order: number;
+  rank: number;
+  x: number;
+  y: number;
+  parkingMeta?: BackupParkingMeta | null;
+  structureRecovery?: BackupTaskStructureRecoveryReceipt | null;
 }
 
 export interface BackupTask {
@@ -109,6 +188,10 @@ export interface BackupTask {
   updatedAt?: string;
   completedAt?: string | null;
   deletedAt?: string | null;
+  deletedMeta?: BackupTaskDeletedMeta;
+  deletedConnections?: BackupRecoveryConnection[];
+  /** Local structural identity; never a remote revision. */
+  structureToken?: string;
   externalSourceLinks?: BackupExternalSourceLink[];
 }
 
@@ -122,6 +205,8 @@ export interface BackupConnection {
   createdAt?: string;
   updatedAt?: string;
   deletedAt?: string | null;
+  relationKind?: 'dependency' | 'reference';
+  identityVersion?: 1 | 2;
 }
 
 export interface BackupAttachmentMeta {
@@ -234,8 +319,25 @@ export interface BackupLocalState {
   };
   /** Owner-scoped RetryQueue items carry pending unknown-outcome state in lastFailure. */
   retryQueue?: unknown[];
+  /**
+   * Non-restorable RetryQueue memory evidence sidecar. Kept structural at the Edge
+   * boundary; restore paths must continue to read only `retryQueue` and never merge
+   * these raw memory rows into executable queue state.
+   */
+  retryQueueMemoryEvidence?: unknown;
+  /** Explicit coverage for disk RetryQueue reads and the independent memory sidecar. */
+  retryQueueCoverage?: unknown;
+  /**
+   * Owner-proven per-key removal fence journal bytes kept as inspect evidence.
+   * Restore must preserve/append these fences and never merge them into `retryQueue`.
+   */
+  retryQueueRemovalFenceJournal?: unknown;
   /** Owner-scoped RetryQueue items quarantined for manual review, never replay. */
   legacyRetryReview?: unknown[];
+  /** Owner-scoped non-destructive archive marks for legacy review evidence (digest overlay). */
+  legacyRetryReviewArchive?: unknown[];
+  /** Device-only inspect-only unknown-owner RetryQueue bytes; never owner-assigned or replayed. */
+  legacyRetryReviewDevice?: unknown;
   /** Raw-bytes/key/owner receipt for legacy ActionQueue review evidence; inspect-only. */
   legacyActionReview?: unknown;
   actionQueue?: unknown;
@@ -255,6 +357,25 @@ export interface BackupLocalState {
    * Blob 必须编码成 JSON 可序列化数据，避免备份文件只保留附件元数据而丢失本体。
    */
   attachmentUploadOutbox?: BackupPendingAttachmentUpload[];
+  /** Owner-scoped cleanup intents and unverified legacy evidence; inspect-only, never replay-deleted on restore. */
+  attachmentCleanupOutbox?: BackupAttachmentCleanupEntry[];
+  /** Explicit cleanup-outbox read metadata; survives zero records and nextSequence-only evidence. */
+  attachmentCleanupMetadata?: BackupAttachmentCleanupMetadata;
+  /**
+   * Owner-scoped attachment restore hold registry evidence.
+   *
+   * Self-describing snapshot (`schemaVersion` + `format`) produced by
+   * `AttachmentRestoreHoldRegistryService.exportSnapshot`. Kept as `unknown`
+   * because this shared file must stay dependency-free for Edge Functions;
+   * consumers validate it before adopting anything. Inspect-only on import.
+   */
+  attachmentRestoreHoldRegistry?: unknown;
+  /**
+   * Owner-scoped raw local-mutation journal and snapshot-authority evidence.
+   * Inspect-only on restore; client restore paths validate binding and owner
+   * through the local-mutation bridge before admitting it.
+   */
+  localMutationRecovery?: unknown;
   /**
    * Personal data safety protocol snapshot.
    *
@@ -290,6 +411,40 @@ export interface BackupPendingAttachmentUpload {
   recovery?: { operationId: string; payload: unknown };
 }
 
+export interface BackupAttachmentCleanupRecord {
+  source: 'cleanup-outbox';
+  ownerUserId: string;
+  path: string;
+  operationId: string;
+  createdAt: string;
+  updatedAt: string;
+  sequence?: number;
+  attemptCount: number;
+  lastError?: string;
+  bucketName?: string;
+}
+
+/** Raw legacy evidence. The querying owner is not proof of the entry owner. */
+export interface BackupAttachmentCleanupLegacyEvidence {
+  source: 'unverified-legacy';
+  queryOwnerUserId: string;
+  ownerUserId: null;
+  storageKey: unknown;
+  raw: unknown;
+}
+
+export type BackupAttachmentCleanupEntry =
+  | BackupAttachmentCleanupRecord
+  | BackupAttachmentCleanupLegacyEvidence;
+
+export interface BackupAttachmentCleanupMetadata {
+  schemaVersion: 1;
+  ownerUserId: string;
+  nextSequence: number | null;
+  recordCount: number;
+  legacyEvidenceCount: number;
+  readWindow: { startedAt: string; finishedAt: string };
+}
 export interface BackupDataSafetySnapshot {
   schemaVersion: '1.0.0';
   exportedAt: string;
@@ -505,6 +660,130 @@ export async function calculateChecksum(data: string | Uint8Array): Promise<stri
 /**
  * 执行备份健康校验
  */
+function attachmentCleanupValidationError(cleanup: BackupAttachmentCleanupEntry): string | null {
+  if (!isRecord(cleanup)) return 'attachment cleanup outbox entry is not an object';
+  if (cleanup.source === 'unverified-legacy') {
+    if (typeof cleanup.queryOwnerUserId !== 'string' || cleanup.queryOwnerUserId.length === 0) {
+      return 'attachment cleanup legacy evidence has no queryOwnerUserId';
+    }
+    if (cleanup.ownerUserId !== null) return 'attachment cleanup legacy evidence must not claim an owner';
+    if (!Object.prototype.hasOwnProperty.call(cleanup, 'storageKey')) return 'attachment cleanup legacy evidence has no storageKey';
+    if (!Object.prototype.hasOwnProperty.call(cleanup, 'raw')) return 'attachment cleanup legacy evidence has no raw value';
+    return null;
+  }
+  if (cleanup.source !== 'cleanup-outbox') return 'attachment cleanup outbox entry has no source';
+  if (typeof cleanup.ownerUserId !== 'string' || cleanup.ownerUserId.length === 0) return 'attachment cleanup outbox entry has no ownerUserId';
+  if (typeof cleanup.path !== 'string' || cleanup.path.split('/', 1)[0] !== cleanup.ownerUserId) return 'attachment cleanup outbox entry has an invalid owner path';
+  if (typeof cleanup.operationId !== 'string' || cleanup.operationId.length === 0) return 'attachment cleanup outbox entry has no operationId';
+  if (typeof cleanup.createdAt !== 'string' || typeof cleanup.updatedAt !== 'string') return 'attachment cleanup outbox entry has invalid timestamps';
+  if (typeof cleanup.attemptCount !== 'number' || !Number.isInteger(cleanup.attemptCount) || cleanup.attemptCount < 0) return 'attachment cleanup outbox entry has an invalid attemptCount';
+  if (cleanup.sequence !== undefined && (!Number.isSafeInteger(cleanup.sequence) || cleanup.sequence <= 0)) return 'attachment cleanup outbox entry has an invalid sequence';
+  if (cleanup.lastError !== undefined && typeof cleanup.lastError !== 'string') return 'attachment cleanup outbox entry has an invalid lastError';
+  if (cleanup.bucketName !== undefined && (typeof cleanup.bucketName !== 'string' || cleanup.bucketName.length === 0)) return 'attachment cleanup outbox entry has an invalid bucketName';
+  return null;
+}
+function attachmentCleanupMetadataValidationError(
+  metadata: BackupAttachmentCleanupMetadata | undefined,
+  entries: BackupAttachmentCleanupEntry[] | undefined,
+): string | null {
+  if (metadata === undefined) return null;
+  if (!isRecord(metadata)) return 'attachment cleanup metadata is not an object';
+  if (metadata.schemaVersion !== 1) return 'attachment cleanup metadata has an unsupported schemaVersion';
+  if (typeof metadata.ownerUserId !== 'string' || metadata.ownerUserId.length === 0) {
+    return 'attachment cleanup metadata has no ownerUserId';
+  }
+  if (metadata.nextSequence !== null
+    && (!Number.isSafeInteger(metadata.nextSequence) || metadata.nextSequence < 0)) {
+    return 'attachment cleanup metadata has an invalid nextSequence';
+  }
+  if (!Number.isSafeInteger(metadata.recordCount) || metadata.recordCount < 0) {
+    return 'attachment cleanup metadata has an invalid recordCount';
+  }
+  if (!Number.isSafeInteger(metadata.legacyEvidenceCount) || metadata.legacyEvidenceCount < 0) {
+    return 'attachment cleanup metadata has an invalid legacyEvidenceCount';
+  }
+  if (!isRecord(metadata.readWindow)
+    || typeof metadata.readWindow['startedAt'] !== 'string'
+    || typeof metadata.readWindow['finishedAt'] !== 'string') {
+    return 'attachment cleanup metadata has an invalid readWindow';
+  }
+  const records = (entries ?? []).filter(entry => entry.source === 'cleanup-outbox').length;
+  const legacy = (entries ?? []).filter(entry => entry.source === 'unverified-legacy').length;
+  if (records !== metadata.recordCount || legacy !== metadata.legacyEvidenceCount) {
+    return 'attachment cleanup metadata counts do not match exported entries';
+  }
+  return null;
+}
+
+function connectionIdentityVersionError(connection: BackupConnection): string | null {
+  const identityVersion = (connection as { identityVersion?: unknown }).identityVersion;
+  return identityVersion === undefined || identityVersion === 1 || identityVersion === 2
+    ? null
+    : 'connection ' + connection.id + ' has invalid identityVersion ' + JSON.stringify(identityVersion);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function deletedMetaValidationError(taskId: string, value: unknown): string | null {
+  if (!isRecord(value)) return 'task ' + taskId + ' has invalid deletedMeta (not an object)';
+  const parentId = value['parentId'];
+  if (parentId !== null && typeof parentId !== 'string') {
+    return 'task ' + taskId + ' has invalid deletedMeta.parentId';
+  }
+  const stage = value['stage'];
+  if (stage !== null && !(typeof stage === 'number' && Number.isInteger(stage))) {
+    return 'task ' + taskId + ' has invalid deletedMeta.stage';
+  }
+  for (const field of ['order', 'rank', 'x', 'y']) {
+    if (!isFiniteNumber(value[field])) return 'task ' + taskId + ' has invalid deletedMeta.' + field;
+  }
+  const receipt = value['structureRecovery'];
+  if (receipt !== undefined && receipt !== null) {
+    if (!isRecord(receipt)) return 'task ' + taskId + ' has invalid deletedMeta.structureRecovery';
+    if (receipt['version'] !== 1 || receipt['kind'] !== 'keep-children-recovery') {
+      return 'task ' + taskId + ' has unsupported deletedMeta.structureRecovery';
+    }
+  }
+  return null;
+}
+
+function deletedConnectionsValidationError(taskId: string, value: unknown): string | null {
+  if (!Array.isArray(value)) return 'task ' + taskId + ' has invalid deletedConnections (not an array)';
+  for (const connection of value) {
+    if (!isRecord(connection) || typeof connection['id'] !== 'string' || connection['id'].length === 0) {
+      return 'task ' + taskId + ' has deletedConnections entry without a valid id';
+    }
+    if (typeof connection['source'] !== 'string' || typeof connection['target'] !== 'string') {
+      return 'task ' + taskId + ' has deletedConnections entry without source/target';
+    }
+    const identityError = connectionIdentityVersionError(connection as unknown as BackupConnection);
+    if (identityError) return identityError;
+  }
+  return null;
+}
+
+function taskRecoveryValidationErrors(task: BackupTask): string[] {
+  const errors: string[] = [];
+  if (task.deletedMeta !== undefined) {
+    const error = deletedMetaValidationError(task.id, task.deletedMeta);
+    if (error) errors.push(error);
+  }
+  if (task.deletedConnections !== undefined) {
+    const error = deletedConnectionsValidationError(task.id, task.deletedConnections);
+    if (error) errors.push(error);
+  }
+  if (task.structureToken !== undefined && typeof task.structureToken !== 'string') {
+    errors.push('task ' + task.id + ' has invalid structureToken');
+  }
+  return errors;
+}
+
 export function validateBackup(
   data: BackupData,
   previousMeta?: { taskCount: number; tableCounts?: Partial<BackupTableCounts> } | null
@@ -531,6 +810,30 @@ export function validateBackup(
   const projectCount = data.projects?.length ?? 0;
   const taskCount = data.tasks?.length ?? 0;
   const connectionCount = data.connections?.length ?? 0;
+
+  for (const cleanup of data.localState?.attachmentCleanupOutbox ?? []) {
+    const cleanupError = attachmentCleanupValidationError(cleanup);
+    if (cleanupError) errors.push(cleanupError);
+  }
+  const cleanupMetadataError = attachmentCleanupMetadataValidationError(
+    data.localState?.attachmentCleanupMetadata,
+    data.localState?.attachmentCleanupOutbox,
+  );
+  if (cleanupMetadataError) errors.push(cleanupMetadataError);
+  if ((data.localState?.attachmentCleanupOutbox ?? []).length > 0
+    || data.localState?.attachmentCleanupMetadata !== undefined) {
+    warnings.push('attachment cleanup outbox is inspect-only; restored only as isolated quarantine');
+  }
+  for (const connection of data.connections ?? []) {
+    const identityError = connectionIdentityVersionError(connection);
+    if (identityError) errors.push(identityError);
+  }
+
+  // Recovery evidence is only usable verbatim. Reject a malformed payload before
+  // any restore writes instead of silently dropping it downstream.
+  for (const task of data.tasks ?? []) {
+    errors.push(...taskRecoveryValidationErrors(task));
+  }
   
   // 2. 空备份检查
   if (!BACKUP_CONFIG.VALIDATION.ALLOW_EMPTY_BACKUP && taskCount === 0) {

@@ -190,13 +190,21 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
       return;
     }
 
-    this.saveToLocalStorage();
+    this.saveToLocalStorageForStoragePressure();
     if (!this.queuePressure()) {
       this.safeCapacityInfo('存储压力已恢复，重试队列重新开放入队', { pressureReason });
     }
   }
 
   protected recoverUnknownOutcomeStoragePressure(): void {}
+
+  protected saveToLocalStorageForStoragePressure(): boolean {
+    return this.saveToLocalStorage({
+      unresolvedIdbFallback: true,
+      applyLocallyRemoved: false,
+      pendingRemovalIds: this.capturePendingLocalRemovalIds(),
+    });
+  }
 
   protected isLocalStorageWritable(): boolean {
     const probeKey = `${this.STORAGE_KEY}.probe`;

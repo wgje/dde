@@ -24,6 +24,9 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
     override val generation: Long,
     override val fingerprint: String,
     val accepted: Boolean,
+    val appWidgetId: Int?,
+    val ownerSelected: Boolean = false,
+    val ownerRecoveryRequired: Boolean = false,
   ) : NanoflowWidgetBootstrapOutcome
 
   data class Failed(
@@ -31,6 +34,47 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
     override val fingerprint: String,
     val exceptionType: String,
   ) : NanoflowWidgetBootstrapOutcome
+}
+
+/** Exact host widget named by one accepted callback; never inferred from the current Activity intent. */
+internal data class NanoflowWidgetBootstrapConsumption(
+  val accepted: Boolean,
+  val appWidgetId: Int?,
+  val bindingGeneration: Int?,
+  val ownerSelected: Boolean = false,
+  val ownerRecoveryRequired: Boolean = false,
+) {
+  companion object {
+    fun accepted(appWidgetId: Int, bindingGeneration: Int): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(
+        accepted = true,
+        appWidgetId = appWidgetId,
+        bindingGeneration = bindingGeneration,
+      )
+
+    fun rejected(): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(
+        accepted = false,
+        appWidgetId = null,
+        bindingGeneration = null,
+      )
+
+    fun ownerSelected(appWidgetId: Int): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(
+        accepted = false,
+        appWidgetId = appWidgetId,
+        bindingGeneration = null,
+        ownerSelected = true,
+      )
+
+    fun ownerRecovery(appWidgetId: Int): NanoflowWidgetBootstrapConsumption =
+      NanoflowWidgetBootstrapConsumption(
+        accepted = false,
+        appWidgetId = appWidgetId,
+        bindingGeneration = null,
+        ownerRecoveryRequired = true,
+      )
+  }
 }
 
 /** Serializes process-local bootstrap persistence while Activity owners remain replaceable. */
@@ -41,7 +85,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
   private val maxPendingRequests: Int = DEFAULT_MAX_PENDING_REQUESTS,
   private val fingerprint: (Request) -> String,
   private val reportFailure: (NanoflowWidgetBootstrapOutcome.Failed) -> Unit = {},
-  private val consume: suspend (Request) -> Boolean,
+  private val consume: suspend (Request) -> NanoflowWidgetBootstrapConsumption,
 ) {
   private val lock = Any()
   private val pending = ArrayDeque<PendingRequest<Request>>()
@@ -234,7 +278,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
   )
 
   private sealed interface ConsumptionResult {
-    data class Completed(val accepted: Boolean) : ConsumptionResult
+    data class Completed(val consumption: NanoflowWidgetBootstrapConsumption) : ConsumptionResult
     data class Failed(val exceptionType: String) : ConsumptionResult
 
     fun toOutcome(generation: Long, fingerprint: String): NanoflowWidgetBootstrapOutcome {
@@ -242,7 +286,10 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
         is Completed -> NanoflowWidgetBootstrapOutcome.Completed(
           generation = generation,
           fingerprint = fingerprint,
-          accepted = accepted,
+          accepted = consumption.accepted,
+          appWidgetId = consumption.appWidgetId,
+          ownerSelected = consumption.ownerSelected,
+          ownerRecoveryRequired = consumption.ownerRecoveryRequired,
         )
         is Failed -> NanoflowWidgetBootstrapOutcome.Failed(
           generation = generation,
@@ -275,6 +322,9 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
 
 internal object NanoflowWidgetBootstrapProcessCoordinator {
   private val lock = Any()
+  private val recoveryLock = Any()
+  private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private var recoveryStarted = false
 
   @Volatile
   private var coordinator: NanoflowWidgetBootstrapCoordinator<Uri?>? = null
@@ -283,7 +333,28 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
     context: Context,
     deliver: (NanoflowWidgetBootstrapOutcome) -> Unit,
   ): NanoflowWidgetBootstrapOwner {
-    return coordinator(context).attach(deliver)
+    val current = coordinator(context)
+    startPendingRefreshRecovery(context.applicationContext)
+    return current.attach(deliver)
+  }
+
+  /** Re-arms a binding whose process died before its targeted refresh was enqueued. */
+  private fun startPendingRefreshRecovery(appContext: Context) {
+    synchronized(recoveryLock) {
+      if (recoveryStarted) return
+      recoveryStarted = true
+    }
+    recoveryScope.launch {
+      runCatching {
+        NanoflowWidgetTargetedRefresh.recoverPendingBootstrapRefreshes(appContext)
+      }.onFailure { error ->
+        NanoflowWidgetTelemetry.warn(
+          event = "widget_bootstrap_pending_recovery_failed",
+          fields = mapOf("source" to "activity-attach"),
+          error = error,
+        )
+      }
+    }
   }
 
   fun submit(owner: NanoflowWidgetBootstrapOwner, callbackUri: Uri?): Long? {
@@ -301,7 +372,8 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
   }
 
   private fun createCoordinator(context: Context): NanoflowWidgetBootstrapCoordinator<Uri?> {
-    val repository = NanoflowWidgetRepository(context)
+    val appContext = context.applicationContext
+    val repository = NanoflowWidgetRepository(appContext)
     return NanoflowWidgetBootstrapCoordinator(
       fingerprint = ::bootstrapRequestFingerprint,
       reportFailure = { failure ->
@@ -314,7 +386,19 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
           ),
         )
       },
-      consume = repository::consumeBootstrapUri,
+      consume = { uri ->
+        val consumption = repository.consumeBootstrapUri(uri)
+        // The binding is committed before delivery, so schedule the first refresh here instead
+        // of in the Activity; an Activity/process death must not drop it.
+        if (consumption.accepted) {
+          NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(
+            appContext,
+            consumption.appWidgetId,
+            consumption.bindingGeneration,
+          )
+        }
+        consumption
+      },
     )
   }
 

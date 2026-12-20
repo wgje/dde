@@ -614,4 +614,65 @@ describe('AppProjectCoordinatorService project switch ordering', () => {
     expect(userSession.switchActiveProject).toHaveBeenCalledTimes(1);
     expect(userSession.switchActiveProject).toHaveBeenCalledWith('project-b');
   });
+
+  it('confirmCreateProject navigates to the created project before publishing the active selection', async () => {
+    let createdProjectId = '';
+    const addProject = vi.fn(async (project: { id: string }) => {
+      createdProjectId = project.id;
+      return { success: true };
+    });
+    const closeByType = vi.fn();
+    const navigate = vi.fn().mockResolvedValue(true);
+    const modal = { closeByType };
+    const projectOps = { addProject };
+    const context = createContext({
+      projectOps,
+      modal,
+      router: { navigate },
+      uiState: { activeView: vi.fn(() => 'text'), isMobile: vi.fn(() => false) },
+      projectState: { activeProjectId: vi.fn(() => 'old-project'), getProject: vi.fn() },
+    });
+    Object.defineProperty(context, 'userSession', {
+      configurable: true,
+      value: { switchActiveProject: vi.fn() },
+    });
+
+    await AppProjectCoordinatorService.prototype.confirmCreateProject.call(context, '新项目', '');
+
+    expect(createdProjectId).not.toBe('');
+    expect(navigate).toHaveBeenCalledWith(['/projects', createdProjectId, 'text']);
+    expect((context as unknown as { userSession: { switchActiveProject: ReturnType<typeof vi.fn> } }).userSession.switchActiveProject)
+      .toHaveBeenCalledWith(createdProjectId);
+    expect(closeByType).toHaveBeenCalledWith('newProject', { name: '新项目', description: '' });
+  });
+
+  it('confirmCreateProject restores the previous active project when navigation is cancelled', async () => {
+    let activeProjectId = 'old-project';
+    const addProject = vi.fn(async (project: { id: string }) => {
+      activeProjectId = project.id;
+      return { success: true };
+    });
+    const navigate = vi.fn().mockResolvedValue(false);
+    const context = createContext({
+      projectOps: { addProject },
+      modal: { closeByType: vi.fn() },
+      router: { navigate },
+      uiState: { activeView: vi.fn(() => 'text'), isMobile: vi.fn(() => false) },
+      projectState: { activeProjectId: vi.fn(() => activeProjectId), getProject: vi.fn() },
+    });
+    const switchActiveProject = vi.fn((projectId: string | null) => {
+      activeProjectId = projectId ?? '';
+    });
+    Object.defineProperty(context, 'userSession', {
+      configurable: true,
+      value: { switchActiveProject },
+    });
+
+    await AppProjectCoordinatorService.prototype.confirmCreateProject.call(context, '新项目', '');
+
+    expect(navigate).toHaveBeenCalledWith(['/projects', expect.any(String), 'text']);
+    expect(switchActiveProject).toHaveBeenCalledWith('old-project');
+    expect((context as unknown as { expandedProjectId: { set: ReturnType<typeof vi.fn> } }).expandedProjectId.set)
+      .not.toHaveBeenCalled();
+  });
 });

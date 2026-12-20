@@ -1,7 +1,13 @@
-import { Component, computed, input, output, signal, ChangeDetectionStrategy } from '@angular/core';
+import { Component, computed, effect, HostBinding, input, output, signal, ChangeDetectionStrategy } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { Task } from '../../../models';
 import type { TaskResolutionRecommendation } from '../../../services/conflict-auto-resolver.service';
+import {
+  getConflictTaskContentDiffs,
+  getSelectableConflictTaskIds,
+} from '../../../services/conflict-content-diff.helpers';
+
+export { getSelectableConflictTaskIds };
 
 /** 单个字段的差异描述 */
 export interface FieldDiff {
@@ -30,6 +36,29 @@ export type TaskResolutionMap = Map<string, 'local' | 'remote'>;
 
 type FilterType = 'all' | 'modified' | 'local-only' | 'remote-only';
 
+function truncateConflictText(text: string, maxLen: number): string {
+  return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
+}
+
+function formatConflictStatus(status: string): string {
+  const map: Record<string, string> = { open: '待办', in_progress: '进行中', done: '已完成', closed: '关闭' };
+  return map[status] || status;
+}
+
+function formatConflictPriority(priority: string): string {
+  const map: Record<string, string> = { low: '低', medium: '中', high: '高', urgent: '紧急' };
+  return map[priority] || priority;
+}
+
+function compareConflictTaskFields(local: Task, remote: Task): FieldDiff[] {
+  return getConflictTaskContentDiffs(local, remote).map(diff => ({
+    field: diff.field,
+    label: diff.label,
+    localValue: diff.localDisplay,
+    remoteValue: diff.remoteDisplay,
+  }));
+}
+
 /**
  * 冲突任务差异对比组件
  * 展示字段级差异、支持逐任务展开详情和选择性保留
@@ -39,214 +68,395 @@ type FilterType = 'all' | 'modified' | 'local-only' | 'remote-only';
   standalone: true,
   imports: [CommonModule],
   changeDetection: ChangeDetectionStrategy.OnPush,
-  template: `
-    <!-- 过滤栏 + 统计 -->
-    <div class="flex flex-wrap items-center gap-1.5 mb-3">
-      @for (f of filters; track f.type) {
-        <button
-          (click)="activeFilter.set(f.type)"
-          class="px-2 py-1 rounded-md text-[10px] font-medium transition-colors border"
-          [ngClass]="{
-            'bg-indigo-50 dark:bg-indigo-900/40 border-indigo-300 dark:border-indigo-600 text-indigo-700 dark:text-indigo-300': activeFilter() === f.type,
-            'bg-white dark:bg-stone-800 border-stone-200 dark:border-stone-600 text-stone-500 dark:text-stone-400 hover:border-stone-300 dark:hover:border-stone-500': activeFilter() !== f.type
-          }">
-          {{ f.label }}
-          <span class="ml-1 px-1 py-0.5 rounded text-[9px]"
-                [ngClass]="{
-                  'bg-indigo-200 dark:bg-indigo-800 text-indigo-700 dark:text-indigo-200': activeFilter() === f.type,
-                  'bg-stone-100 dark:bg-stone-700 text-stone-500 dark:text-stone-400': activeFilter() !== f.type
-                }">
-            {{ f.type === 'all' ? allDiffs().length : countByStatus(f.type) }}
-          </span>
-        </button>
-      }
-    </div>
-
-    <!-- 差异列表 -->
-    <div class="space-y-1.5 max-h-80 overflow-y-auto custom-scrollbar pr-1">
-      @for (diff of filteredDiffs(); track diff.id) {
-        <div class="rounded-lg border transition-all"
-             [ngClass]="{
-               'border-green-200 dark:border-green-800/50 bg-green-50/50 dark:bg-green-900/10': diff.status === 'same',
-               'border-amber-200 dark:border-amber-800/50 bg-amber-50/50 dark:bg-amber-900/10': diff.status === 'modified',
-               'border-indigo-200 dark:border-indigo-800/50 bg-indigo-50/50 dark:bg-indigo-900/10': diff.status === 'local-only',
-               'border-teal-200 dark:border-teal-800/50 bg-teal-50/50 dark:bg-teal-900/10': diff.status === 'remote-only'
-             }">
-          <!-- 任务行（可点击展开） -->
-          <div class="flex items-center gap-2 px-3 py-2 cursor-pointer select-none"
-               (click)="toggleExpand(diff.id)">
-            <!-- 选择性保留 toggle（仅 modified 时可选） -->
-            @if (selectable() && diff.status !== 'same') {
-              <div class="flex gap-0.5 rounded-md overflow-hidden border border-stone-200 dark:border-stone-600 flex-shrink-0"
-                   (click)="$event.stopPropagation()">
-                <button
-                  (click)="setResolution(diff.id, 'local')"
-                  class="px-1.5 py-0.5 text-[9px] font-medium transition-colors"
-                  [ngClass]="{
-                    'bg-indigo-500 text-white': getResolution(diff.id) === 'local',
-                    'bg-white dark:bg-stone-800 text-stone-500 dark:text-stone-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/30': getResolution(diff.id) !== 'local'
-                  }">本地</button>
-                <button
-                  (click)="setResolution(diff.id, 'remote')"
-                  class="px-1.5 py-0.5 text-[9px] font-medium transition-colors"
-                  [ngClass]="{
-                    'bg-teal-500 text-white': getResolution(diff.id) === 'remote',
-                    'bg-white dark:bg-stone-800 text-stone-500 dark:text-stone-400 hover:bg-teal-50 dark:hover:bg-teal-900/30': getResolution(diff.id) !== 'remote'
-                  }">云端</button>
-              </div>
-            }
-
-            <!-- 状态标签 -->
-            <span class="px-1.5 py-0.5 rounded text-[9px] font-medium flex-shrink-0"
-                  [ngClass]="{
-                    'bg-green-200 dark:bg-green-800/60 text-green-700 dark:text-green-300': diff.status === 'same',
-                    'bg-amber-200 dark:bg-amber-800/60 text-amber-700 dark:text-amber-300': diff.status === 'modified',
-                    'bg-indigo-200 dark:bg-indigo-800/60 text-indigo-700 dark:text-indigo-300': diff.status === 'local-only',
-                    'bg-teal-200 dark:bg-teal-800/60 text-teal-700 dark:text-teal-300': diff.status === 'remote-only'
-                  }">
-              {{ getStatusLabel(diff.status) }}
-            </span>
-
-            <!-- 系统推荐标签 -->
-            @if (diff.recommendation && diff.status === 'modified') {
-              <span class="px-1.5 py-0.5 rounded text-[9px] font-medium flex-shrink-0"
-                    [ngClass]="{
-                      'bg-green-100 dark:bg-green-900/40 text-green-600 dark:text-green-400': diff.recommendation.confidence === 'auto',
-                      'bg-sky-100 dark:bg-sky-900/40 text-sky-600 dark:text-sky-400': diff.recommendation.confidence === 'suggest',
-                      'bg-orange-100 dark:bg-orange-900/40 text-orange-600 dark:text-orange-400': diff.recommendation.confidence === 'manual'
-                    }">
-                {{ getConfidenceLabel(diff.recommendation.confidence) }}
-                →
-                {{ diff.recommendation.recommendation === 'local' ? '本地' : '云端' }}
-              </span>
-            }
-
-            <!-- 任务标题 -->
-            <span class="flex-1 text-xs text-stone-700 dark:text-stone-200 truncate">
-              {{ diff.title }}
-            </span>
-
-            <!-- 变更字段数 -->
-            @if (diff.fieldDiffs.length > 0) {
-              <span class="text-[9px] text-amber-600 dark:text-amber-400 bg-amber-100 dark:bg-amber-900/40 px-1.5 py-0.5 rounded flex-shrink-0">
-                {{ diff.fieldDiffs.length }} 处变更
-              </span>
-            }
-
-            <!-- 展开/收起箭头 -->
-            <svg class="w-3.5 h-3.5 text-stone-400 dark:text-stone-500 transition-transform flex-shrink-0"
-                 [class.rotate-180]="isExpanded(diff.id)"
-                 fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
-              <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
-            </svg>
-          </div>
-
-          <!-- 系统推荐理由（展开时显示） -->
-          @if (isExpanded(diff.id) && diff.recommendation && diff.status !== 'same') {
-            <div class="mx-3 mb-2 p-2 rounded-lg text-[10px] border"
-                 [ngClass]="{
-                   'bg-green-50/50 dark:bg-green-900/10 border-green-100 dark:border-green-800/40': diff.recommendation.confidence === 'auto',
-                   'bg-sky-50/50 dark:bg-sky-900/10 border-sky-100 dark:border-sky-800/40': diff.recommendation.confidence === 'suggest',
-                   'bg-orange-50/50 dark:bg-orange-900/10 border-orange-100 dark:border-orange-800/40': diff.recommendation.confidence === 'manual'
-                 }">
-              <div class="flex items-center gap-1.5 mb-1">
-                <span class="font-medium text-stone-600 dark:text-stone-300">系统判断：</span>
-                <span class="text-stone-700 dark:text-stone-200">{{ diff.recommendation.reason }}</span>
-              </div>
-              <!-- 详细推理过程（可展开） -->
+  styles: [`
+    :host {
+      --paper: var(--theme-bg, #F9F8F6);
+      --surface: var(--theme-card-bg, #FFFFFF);
+      --surface-2: color-mix(in srgb, var(--theme-bg, #F9F8F6) 70%, var(--theme-card-bg, #FFFFFF));
+      --ink: var(--theme-text-dark, #292524);
+      --muted: var(--theme-text, #57534e);
+      --line: var(--theme-border, #e7e5e4);
+      --line-strong: color-mix(in srgb, var(--theme-border, #e7e5e4) 72%, var(--theme-text, #57534e));
+      --local: var(--theme-primary, #4f46e5);
+      --local-soft: var(--theme-primary-light, #eef2ff);
+      --remote: var(--theme-accent, #0d9488);
+      --remote-soft: color-mix(in srgb, var(--theme-accent, #0d9488) 12%, var(--theme-card-bg, #FFFFFF));
+      --accent: var(--theme-primary, #4f46e5);
+      --focus: var(--theme-primary, #4f46e5);
+      --control-h: 36px;
+      display: block;
+      min-height: 0;
+      flex: none;
+      color: var(--ink);
+      font-family: inherit;
+      line-height: 1.45;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    button, summary { font: inherit; }
+    button { min-height: var(--control-h); cursor: pointer; }
+    button:focus-visible, summary:focus-visible {
+      outline: 2px solid color-mix(in srgb, var(--focus) 44%, transparent);
+      outline-offset: 2px;
+    }
+    .conflict-task-first { display: block; width: 100%; }
+    .filter-rail { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 2px; }
+    .filter-button {
+      flex: none;
+      min-height: var(--control-h);
+      padding: 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 400;
+    }
+    .filter-button.is-active {
+      border-color: color-mix(in srgb, var(--accent) 44%, var(--line));
+      background: color-mix(in srgb, var(--accent) 7%, var(--surface));
+      color: var(--ink);
+      font-weight: 500;
+    }
+    .bulk-panel { border-block: 1px solid var(--line); background: transparent; }
+    .bulk-summary {
+      display: flex;
+      min-height: 38px;
+      cursor: pointer;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 400;
+      list-style: none;
+    }
+    .bulk-summary::-webkit-details-marker { display: none; }
+    .bulk-summary::after { content: '＋'; color: var(--muted); font-size: 16px; line-height: 1; }
+    .bulk-panel[open] > .bulk-summary::after { content: '−'; }
+    .bulk-content {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      padding: 0 0 10px;
+    }
+    .bulk-action {
+      min-height: var(--control-h);
+      padding: 5px 10px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: var(--surface);
+      color: var(--ink);
+      font-size: 13px;
+      font-weight: 500;
+    }
+    .bulk-action:hover { background: var(--surface-2); }
+    .tasks-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin: 8px 0 2px;
+    }
+    .tasks-head h3 { margin: 0; font-size: 14px; font-weight: 500; line-height: 1.35; }
+    .tasks-head span { color: var(--muted); font-size: 12px; }
+    .task-scroll { overflow: visible; }
+    .task-list { display: block; }
+    .task-card {
+      border: 0;
+      border-top: 1px solid var(--line);
+      border-radius: 0;
+      background: transparent;
+      overflow: visible;
+    }
+    .task-head {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 10px 0 6px;
+    }
+    .task-copy { min-width: 0; flex: 1; }
+    .task-title {
+      margin: 0;
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 500;
+      line-height: 1.45;
+      overflow-wrap: anywhere;
+    }
+    .task-state { margin: 2px 0 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
+    .expand-button {
+      flex: none;
+      display: grid;
+      place-items: center;
+      width: 36px;
+      min-width: 36px;
+      height: 36px;
+      padding: 0;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
+    }
+    .expand-button:hover { background: var(--surface-2); color: var(--ink); }
+    .expand-icon { width: 16px; height: 16px; transition: transform .15s ease; }
+    .expand-icon.is-expanded { transform: rotate(180deg); }
+    .choice-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 0 0 10px; }
+    .choice-button {
+      min-height: var(--control-h);
+      padding: 5px 10px;
+      border: 1px solid var(--line);
+      border-radius: 7px;
+      background: transparent;
+      color: var(--ink);
+      font-size: 13px;
+      font-weight: 500;
+      transition: background .15s ease, border-color .15s ease;
+    }
+    .choice-button:hover:not(:disabled) { background: var(--surface-2); }
+    .local-choice.is-selected {
+      border-color: color-mix(in srgb, var(--local) 62%, var(--line));
+      background: var(--local-soft);
+      color: var(--theme-text-dark, var(--ink));
+    }
+    .remote-choice.is-selected {
+      border-color: color-mix(in srgb, var(--remote) 62%, var(--line));
+      background: var(--remote-soft);
+      color: var(--theme-text-dark, var(--ink));
+    }
+    .choice-button:disabled { cursor: not-allowed; opacity: .55; }
+    .task-details {
+      display: grid;
+      gap: 10px;
+      border-top: 1px solid var(--line);
+      background: transparent;
+      padding: 9px 0 12px;
+    }
+    .recommendation-line { margin: 0; color: var(--muted); font-size: 13px; }
+    .reasoning { background: transparent; }
+    .reasoning summary {
+      display: flex;
+      min-height: 36px;
+      cursor: pointer;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 400;
+      list-style: none;
+    }
+    .reasoning summary::-webkit-details-marker { display: none; }
+    .reasoning summary::after { content: '＋'; color: var(--muted); font-size: 16px; line-height: 1; }
+    .reasoning[open] > summary::after { content: '−'; }
+    .reasoning ol { margin: 0; padding: 0 0 8px 20px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+    .field-diffs { display: grid; gap: 10px; }
+    .field-diff { display: grid; gap: 3px; }
+    .field-name { color: var(--muted); font-size: 13px; }
+    .value-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .value {
+      min-width: 0;
+      border-left: 2px solid var(--local);
+      padding: 2px 8px;
+      color: var(--ink);
+      font-size: 13px;
+      line-height: 1.5;
+      overflow-wrap: anywhere;
+    }
+    .value.remote { border-left-color: var(--remote); }
+    .value small { display: block; margin-bottom: 2px; color: var(--muted); font-size: 12px; font-weight: 500; }
+    .empty-state { padding: 24px 0; color: var(--muted); text-align: center; font-size: 13px; }
+    .conflict-footer {
+      border-top: 1px solid var(--line);
+      background: transparent;
+      padding: 10px 0 2px;
+    }
+    .selection-summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 6px;
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .selection-summary strong { color: var(--ink); font-weight: 500; }
+    .apply-button {
+      width: 100%;
+      min-height: 40px;
+      padding: 7px 12px;
+      border: 0;
+      border-radius: 8px;
+      background: color-mix(in srgb, var(--accent) 55%, #000);
+      color: #fff;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .apply-button:disabled {
+      cursor: not-allowed;
+      background: color-mix(in srgb, var(--muted) 28%, var(--surface));
+      color: var(--muted);
+    }
+    @media (max-width: 360px) {
+      .value-pair { grid-template-columns: 1fr; }
+    }
+  `],  template: `
+    <section class="conflict-task-first" aria-label="冲突任务">
+      @if (showFilters()) {
+        <div class="filter-rail" role="group" aria-label="筛选任务">
+          @for (f of filters; track f.type) {
+            @if (f.type === 'all' || countByStatus(f.type) > 0) {
               <button
-                (click)="toggleReasoningExpand(diff.id); $event.stopPropagation()"
-                class="text-[9px] text-stone-400 dark:text-stone-500 hover:text-stone-600 dark:hover:text-stone-300 underline">
-                {{ isReasoningExpanded(diff.id) ? '收起推理过程' : '查看推理过程' }}
+                type="button"
+                class="filter-button"
+                [class.is-active]="activeFilter() === f.type"
+                [attr.aria-pressed]="activeFilter() === f.type"
+                (click)="activeFilter.set(f.type)">
+                {{ f.label }} {{ f.type === 'all' ? allDiffs().length : countByStatus(f.type) }}
               </button>
-              @if (isReasoningExpanded(diff.id)) {
-                <ul class="mt-1 space-y-0.5 text-stone-500 dark:text-stone-400 pl-3">
-                  @for (step of diff.recommendation.reasoning; track $index) {
-                    <li class="flex items-start gap-1">
-                      <span class="text-[9px] mt-0.5 flex-shrink-0">{{ $index + 1 }}.</span>
-                      <span>{{ step }}</span>
-                    </li>
-                  }
-                </ul>
-              }
-            </div>
+            }
           }
+        </div>
+      }
 
-          <!-- 展开的字段级差异对比 -->
-          @if (isExpanded(diff.id) && diff.status === 'modified') {
-            <div class="px-3 pb-3 pt-1 border-t border-stone-100 dark:border-stone-700/50 space-y-2">
-              <!-- 列标题 -->
-              <div class="grid grid-cols-[80px_1fr_1fr] gap-2 text-[9px] font-bold text-stone-400 dark:text-stone-500 uppercase tracking-wider">
-                <span>字段</span>
-                <span class="flex items-center gap-1">
-                  <span class="w-1.5 h-1.5 rounded-full bg-indigo-400 inline-block"></span>
-                  本地
-                </span>
-                <span class="flex items-center gap-1">
-                  <span class="w-1.5 h-1.5 rounded-full bg-teal-400 inline-block"></span>
-                  云端
-                </span>
+      @if (showFilters() && selectable() && selectableDiffCount() > 1) {
+        <details class="bulk-panel">
+          <summary class="bulk-summary">批量选择</summary>
+          <div class="bulk-content">
+            <button type="button" class="bulk-action" (click)="setAllResolutions('local')">全部保留本地</button>
+            <button type="button" class="bulk-action" (click)="setAllResolutions('remote')">全部保留云端</button>
+          </div>
+        </details>
+      }
+
+      @if (showFilters() && filteredDiffs().length > 0) {
+        <div class="tasks-head">
+          <h3>选择保留的版本</h3>
+          <span>{{ filteredDiffs().length }} 个任务</span>
+        </div>
+      }
+
+      <div class="task-scroll">
+        <div class="task-list">
+          @for (diff of filteredDiffs(); track diff.id) {
+            <article class="task-card">
+              <div class="task-head">
+                <div class="task-copy">
+                  <h4 class="task-title">{{ diff.title }}</h4>
+                  <p class="task-state">{{ getStatusLabel(diff.status) }}</p>
+                </div>
+                <button
+                  type="button"
+                  class="expand-button"
+                  [attr.data-testid]="'conflict-task-expand-' + diff.id"
+                  [attr.aria-expanded]="isExpanded(diff.id)"
+                  [attr.aria-label]="(isExpanded(diff.id) ? '收起 ' : '展开 ') + diff.title + ' 的字段差异'"
+                  (click)="toggleExpand(diff.id)">
+                  <svg class="expand-icon" [class.is-expanded]="isExpanded(diff.id)" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M6 9l6 6 6-6"/></svg>
+                </button>
               </div>
 
-              @for (fd of diff.fieldDiffs; track fd.field) {
-                <div class="grid grid-cols-[80px_1fr_1fr] gap-2 items-start">
-                  <span class="text-[10px] font-medium text-stone-500 dark:text-stone-400 pt-1">{{ fd.label }}</span>
-                  <div class="p-1.5 rounded-md bg-indigo-50 dark:bg-indigo-900/30 border border-indigo-100 dark:border-indigo-800/50 text-[11px] text-indigo-700 dark:text-indigo-300 break-words min-h-[28px]">
-                    {{ fd.localValue || '(空)' }}
-                  </div>
-                  <div class="p-1.5 rounded-md bg-teal-50 dark:bg-teal-900/30 border border-teal-100 dark:border-teal-800/50 text-[11px] text-teal-700 dark:text-teal-300 break-words min-h-[28px]">
-                    {{ fd.remoteValue || '(空)' }}
-                  </div>
+              @if (selectable() && diff.status !== 'same') {
+                <div class="choice-row" role="group" [attr.aria-label]="diff.title + ' 保留哪个版本'">
+                  <button
+                    type="button"
+                    class="choice-button local-choice"
+                    [class.is-selected]="getResolution(diff.id) === 'local'"
+                    [attr.data-testid]="'conflict-task-resolution-' + diff.id + '-local'"
+                    [attr.aria-pressed]="getResolution(diff.id) === 'local'"
+                    (click)="setResolution(diff.id, 'local')">
+                    保留本地
+                  </button>
+                  <button
+                    type="button"
+                    class="choice-button remote-choice"
+                    [class.is-selected]="getResolution(diff.id) === 'remote'"
+                    [attr.data-testid]="'conflict-task-resolution-' + diff.id + '-remote'"
+                    [attr.aria-pressed]="getResolution(diff.id) === 'remote'"
+                    (click)="setResolution(diff.id, 'remote')">
+                    保留云端
+                  </button>
                 </div>
               }
-            </div>
+
+              @if (isExpanded(diff.id)) {
+                <div class="task-details">
+                  @if (diff.recommendation && diff.status !== 'same') {
+                    <p class="recommendation-line">系统倾向：保留{{ diff.recommendation.recommendation === 'local' ? '本地' : '云端' }} · {{ diff.recommendation.reason }}</p>
+                    @if (diff.recommendation.reasoning.length > 0) {
+                      <details class="reasoning">
+                        <summary>判断依据</summary>
+                        <ol>
+                          @for (step of diff.recommendation.reasoning; track $index) {
+                            <li>{{ step }}</li>
+                          }
+                        </ol>
+                      </details>
+                    }
+                  }
+
+                  @if (diff.status === 'modified') {
+                    <div class="field-diffs">
+                      @for (fd of diff.fieldDiffs; track fd.field) {
+                        <div class="field-diff">
+                          <div class="field-name">{{ fd.label }}</div>
+                          <div class="value-pair">
+                            <div class="value"><small>本地</small>{{ fd.localValue || '(空)' }}</div>
+                            <div class="value remote"><small>云端</small>{{ fd.remoteValue || '(空)' }}</div>
+                          </div>
+                        </div>
+                      }
+                    </div>
+                  }
+
+                  @if (diff.status === 'local-only' || diff.status === 'remote-only') {
+                    <div class="field-diffs">
+                      @for (fd of diff.fieldDiffs; track fd.field) {
+                        <div class="field-diff">
+                          <div class="field-name">{{ fd.label }}</div>
+                          <div class="value" [class.remote]="diff.status === 'remote-only'">
+                            <small>{{ diff.status === 'local-only' ? '本地' : '云端' }}</small>
+                            {{ (diff.status === 'local-only' ? fd.localValue : fd.remoteValue) || '(空)' }}
+                          </div>
+                        </div>
+                      }
+                    </div>
+                  }
+                </div>
+              }
+            </article>
           }
 
-          <!-- 仅本地/仅云端的展开视图：显示任务主要信息 -->
-          @if (isExpanded(diff.id) && (diff.status === 'local-only' || diff.status === 'remote-only')) {
-            <div class="px-3 pb-3 pt-1 border-t border-stone-100 dark:border-stone-700/50">
-              <div class="grid grid-cols-2 gap-2 text-[10px]">
-                @for (fd of diff.fieldDiffs; track fd.field) {
-                  <div class="flex items-start gap-1.5">
-                    <span class="font-medium text-stone-500 dark:text-stone-400 whitespace-nowrap">{{ fd.label }}:</span>
-                    <span class="text-stone-700 dark:text-stone-200 break-words">
-                      {{ (diff.status === 'local-only' ? fd.localValue : fd.remoteValue) || '(空)' }}
-                    </span>
-                  </div>
-                }
-              </div>
-            </div>
+          @if (filteredDiffs().length === 0) {
+            <div class="empty-state">{{ activeFilter() === 'all' ? '没有差异数据' : '没有匹配的任务' }}</div>
           }
-        </div>
-      }
-
-      @if (filteredDiffs().length === 0) {
-        <div class="text-center py-6 text-xs text-stone-400 dark:text-stone-500">
-          {{ activeFilter() === 'all' ? '没有差异数据' : '没有匹配的任务' }}
-        </div>
-      }
-    </div>
-
-    <!-- 选择性保留汇总（仅 selectable 模式） -->
-    @if (selectable() && selectableDiffCount() > 0) {
-      <div class="mt-3 px-3 py-2 bg-violet-50 dark:bg-violet-900/20 rounded-lg border border-violet-200 dark:border-violet-700 text-[10px] text-violet-700 dark:text-violet-300 flex items-center justify-between">
-        <span>
-          已选择: {{ resolvedCount() }} / {{ selectableDiffCount() }} 个差异任务
-        </span>
-        <div class="flex gap-2">
-          <button
-            (click)="setAllResolutions('local')"
-            class="px-2 py-0.5 rounded text-[9px] font-medium bg-indigo-100 dark:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-200 dark:hover:bg-indigo-800/50 transition-colors">
-            全选本地
-          </button>
-          <button
-            (click)="setAllResolutions('remote')"
-            class="px-2 py-0.5 rounded text-[9px] font-medium bg-teal-100 dark:bg-teal-900/40 text-teal-700 dark:text-teal-300 hover:bg-teal-200 dark:hover:bg-teal-800/50 transition-colors">
-            全选云端
-          </button>
         </div>
       </div>
-    }
+
+      @if (showFooter() && selectable() && (selectableDiffCount() > 0 || pendingSelectionCount() > 0 || applyEnabled())) {
+        <footer class="conflict-footer">
+          <div class="selection-summary" data-testid="conflict-selection-summary" aria-live="polite">
+            @if (totalChoiceCount() > 0) {
+              <span>已选择 <strong>{{ totalSelectedCount() }}</strong> / {{ totalChoiceCount() }} 项</span>
+            } @else {
+              <span>无需选择</span>
+            }
+            @if (pendingSelectionCount() > 0) {
+              <span class="sr-only">还有 {{ pendingSelectionCount() }} 项待选择</span>
+            }
+          </div>
+          <button
+            type="button"
+            class="apply-button"
+            data-testid="conflict-apply-selective"
+            (click)="requestApply()"
+            [disabled]="!canApply()"
+            [title]="canApply() ? '应用逐项选择' : '请先完成所有选择'">
+            应用选择
+          </button>
+        </footer>
+      }
+    </section>
   `
 })
 export class ConflictTaskDiffComponent {
@@ -258,9 +468,24 @@ export class ConflictTaskDiffComponent {
   selectable = input(false);
   /** 系统自动解决推荐列表 */
   recommendations = input<TaskResolutionRecommendation[]>([]);
+  /** 冲突身份；变化时清空旧选择，避免把上一次选择应用到新证据。 */
+  conflictKey = input('');
+  /** 是否已满足应用逐项选择的条件。 */
+  applyEnabled = input(false);
+  /** Dashboard phone layout can hide the filter rail when the task list is the primary action. */
+  showFilters = input(true);
+  /** Dashboard renders its own footer outside the scroll region. */
+  showFooter = input(true);
+  /** 仍需用户确认的高风险项数量。 */
+  pendingSelectionCount = input(0);
+  /** Additional explicit conflict groups owned by the parent modal, such as connections. */
+  additionalChoiceCount = input(0);
+  additionalSelectedCount = input(0);
 
   /** 当用户更改任务保留选择时触发 */
   selectionChange = output<TaskResolutionMap>();
+  /** 用户请求应用当前逐项选择。 */
+  applySelection = output<void>();
 
   readonly activeFilter = signal<FilterType>('all');
   /** 存储展开状态的任务 ID */
@@ -269,6 +494,33 @@ export class ConflictTaskDiffComponent {
   private readonly resolutions = signal<Map<string, 'local' | 'remote'>>(new Map());
   /** 存储展开推荐理由的任务 ID */
   private readonly expandedReasoningIds = signal<Set<string>>(new Set());
+  private lastConflictKey: string | null = null;
+
+  @HostBinding('class.footer-hidden')
+  get footerHidden(): boolean {
+    return !this.showFooter();
+  }
+
+  constructor() {
+    effect(() => {
+      const key = this.conflictKey();
+      if (this.lastConflictKey === null) {
+        this.lastConflictKey = key;
+        return;
+      }
+      if (key === this.lastConflictKey) return;
+      this.lastConflictKey = key;
+      this.resolutions.set(new Map());
+      this.expandedIds.set(new Set());
+      this.expandedReasoningIds.set(new Set());
+    });
+  }
+
+  readonly canApply = computed(() => this.applyEnabled() && (
+    this.selectableDiffCount() > 0
+      ? this.resolvedCount() === this.selectableDiffCount()
+      : this.pendingSelectionCount() === 0
+  ));
 
   /** 推荐映射（快速查找） */
   private readonly recommendationMap = computed(() => {
@@ -355,6 +607,8 @@ export class ConflictTaskDiffComponent {
   readonly modifiedCount = computed(() => this.allDiffs().filter(d => d.status === 'modified').length);
   readonly selectableDiffCount = computed(() => this.allDiffs().filter(d => d.status !== 'same').length);
   readonly resolvedCount = computed(() => this.resolutions().size);
+  readonly totalChoiceCount = computed(() => this.selectableDiffCount() + this.additionalChoiceCount());
+  readonly totalSelectedCount = computed(() => this.resolvedCount() + this.additionalSelectedCount());
 
   countByStatus(status: FilterType): number {
     return this.allDiffs().filter(d => d.status === status).length;
@@ -416,6 +670,11 @@ export class ConflictTaskDiffComponent {
     this.selectionChange.emit(this.resolutions());
   }
 
+  requestApply(): void {
+    if (!this.canApply()) return;
+    this.applySelection.emit();
+  }
+
   getStatusLabel(status: string): string {
     const labels: Record<string, string> = {
       'same': '一致',
@@ -428,42 +687,7 @@ export class ConflictTaskDiffComponent {
 
   /** 比较两个任务的具体字段差异 */
   private compareFields(local: Task, remote: Task): FieldDiff[] {
-    const diffs: FieldDiff[] = [];
-    const fields: { key: keyof Task; label: string; format?: (v: unknown) => string }[] = [
-      { key: 'title', label: '标题' },
-      { key: 'content', label: '内容', format: v => this.truncate(String(v || ''), 120) },
-      { key: 'status', label: '状态', format: v => this.formatStatus(String(v || '')) },
-      { key: 'priority', label: '优先级', format: v => this.formatPriority(String(v || '')) },
-      { key: 'dueDate', label: '截止日期' },
-      { key: 'tags', label: '标签', format: v => (v as string[] || []).join(', ') },
-      { key: 'expected_minutes', label: '预估耗时', format: v => v ? `${v} 分钟` : '' },
-      { key: 'cognitive_load', label: '认知负荷', format: v => v === 'high' ? '高' : v === 'low' ? '低' : '' },
-      { key: 'wait_minutes', label: '等待时间', format: v => v ? `${v} 分钟` : '' },
-      { key: 'attachments', label: '附件', format: v => this.formatAttachments(v) },
-      { key: 'parkingMeta', label: '停泊状态', format: v => this.formatJson(v) },
-      { key: 'attentionMeta', label: '任务僚机', format: v => this.formatJson(v) },
-      { key: 'stage', label: '阶段', format: v => String(v ?? '') },
-      { key: 'order', label: '排序', format: v => String(v ?? '') },
-      { key: 'parentId', label: '父任务', format: v => String(v ?? '') },
-      { key: 'rank', label: '层级排序', format: v => String(v ?? '') },
-      { key: 'x', label: 'X坐标', format: v => String(v ?? '') },
-      { key: 'y', label: 'Y坐标', format: v => String(v ?? '') },
-    ];
-
-    for (const f of fields) {
-      const lv = local[f.key];
-      const rv = remote[f.key];
-      if (!this.fieldEqual(lv, rv)) {
-        const fmt = f.format || (v => String(v ?? ''));
-        diffs.push({
-          field: f.key,
-          label: f.label,
-          localValue: fmt(lv),
-          remoteValue: fmt(rv),
-        });
-      }
-    }
-    return diffs;
+    return compareConflictTaskFields(local, remote);
   }
 
   /** 描述仅存在于一侧的任务主要字段 */
@@ -473,69 +697,15 @@ export class ConflictTaskDiffComponent {
       result.push({ field: 'title', label: '标题', localValue: task.title, remoteValue: task.title });
     }
     if (task.content) {
-      result.push({ field: 'content', label: '内容', localValue: this.truncate(task.content, 120), remoteValue: this.truncate(task.content, 120) });
+      result.push({ field: 'content', label: '内容', localValue: truncateConflictText(task.content, 120), remoteValue: truncateConflictText(task.content, 120) });
     }
     if (task.status) {
-      result.push({ field: 'status', label: '状态', localValue: this.formatStatus(task.status), remoteValue: this.formatStatus(task.status) });
+      result.push({ field: 'status', label: '状态', localValue: formatConflictStatus(task.status), remoteValue: formatConflictStatus(task.status) });
     }
     if (task.priority) {
-      result.push({ field: 'priority', label: '优先级', localValue: this.formatPriority(task.priority), remoteValue: this.formatPriority(task.priority) });
+      result.push({ field: 'priority', label: '优先级', localValue: formatConflictPriority(task.priority), remoteValue: formatConflictPriority(task.priority) });
     }
     return result;
   }
 
-  private fieldEqual(a: unknown, b: unknown): boolean {
-    if (a === b) return true;
-    if (a == null && b == null) return true;
-    if (Array.isArray(a) && Array.isArray(b)) {
-      return JSON.stringify(a) === JSON.stringify(b);
-    }
-    if (typeof a === 'object' && typeof b === 'object' && a !== null && b !== null) {
-      return JSON.stringify(a) === JSON.stringify(b);
-    }
-    return false;
-  }
-
-  private truncate(text: string, maxLen: number): string {
-    return text.length > maxLen ? text.slice(0, maxLen) + '…' : text;
-  }
-
-  private formatStatus(status: string): string {
-    const map: Record<string, string> = { open: '待办', in_progress: '进行中', done: '已完成', closed: '关闭' };
-    return map[status] || status;
-  }
-
-  private formatPriority(priority: string): string {
-    const map: Record<string, string> = { low: '低', medium: '中', high: '高', urgent: '紧急' };
-    return map[priority] || priority;
-  }
-
-  private formatJson(value: unknown): string {
-    if (value == null) {
-      return '';
-    }
-
-    try {
-      return this.truncate(JSON.stringify(value), 120);
-    } catch {
-      return String(value);
-    }
-  }
-
-  private formatAttachments(value: unknown): string {
-    if (!Array.isArray(value) || value.length === 0) {
-      return '';
-    }
-
-    return value
-      .map(item => {
-        if (typeof item !== 'object' || item === null) {
-          return String(item);
-        }
-
-        const attachment = item as { name?: string; id?: string; url?: string };
-        return attachment.name || attachment.id || attachment.url || '附件';
-      })
-      .join(', ');
-  }
 }

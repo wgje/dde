@@ -133,7 +133,7 @@ describe('DockConsoleStackComponent', () => {
         ]);
       }
     }),
-    switchToTask: vi.fn((taskId: string) => {
+    switchToTask: vi.fn(async (taskId: string) => {
       const current = entries();
       const target = current.find(entry => entry.taskId === taskId) ?? null;
       if (!target) return;
@@ -151,6 +151,7 @@ describe('DockConsoleStackComponent', () => {
         },
         ...others,
       ]);
+      return true;
     }),
     toggleLoad: vi.fn(),
   };
@@ -343,6 +344,17 @@ describe('DockConsoleStackComponent', () => {
     expect(component.isWaitPresetVisible('focus-task')).toBe(false);
   });
 
+  it('should close the wait menu when a touch pointer lands outside it', () => {
+    component.toggleWaitPresets('focus-task');
+    fixture.detectChanges();
+    expect(component.isWaitPresetVisible('focus-task')).toBe(true);
+
+    document.body.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+    fixture.detectChanges();
+
+    expect(component.isWaitPresetVisible('focus-task')).toBe(false);
+  });
+
   it('should derive stable card geometry from the shared pose table', () => {
     const backgroundEntry = entries()[1]!;
     const depth1Pose = resolveConsoleCardStablePoseKey(backgroundEntry as never, 1);
@@ -469,18 +481,94 @@ describe('DockConsoleStackComponent', () => {
     expect(backgroundCard.getAttribute('role')).toBe('button');
     expect(backgroundCard.getAttribute('tabindex')).toBe('0');
     expect(backgroundCard.getAttribute('aria-label')).toContain('切换到任务');
+    expect(backgroundCard.getAttribute('data-pose')).toBe('depth-1');
+    expect(fixture.nativeElement.querySelector('.console-card.is-depth[data-pose="depth-2"]')).not.toBeNull();
   });
 
-  it('should ignore repeated card switches while the motion window is active', async () => {
-    component.onCardClick(entries()[1] as never);
-    component.onCardClick(entries()[2] as never);
+  it('keeps memory-fixture entries live even when a radar insert marker is present', async () => {
+    const host = TestBed.createComponent(DockConsoleStackComponent);
+    const memoryEntries = signal<TestEntry[]>([
+      createEntry({ taskId: 'fixture-main', title: 'Fixture Main', status: 'focusing', dockedOrder: 0 }),
+      createEntry({ taskId: 'fixture-next', title: 'Fixture Next', status: 'pending_start', dockedOrder: 1 }),
+    ]);
+    host.componentRef.setInput('overrideEntries', memoryEntries());
+    host.detectChanges();
+    mockEngine.lastRadarInsertedTaskId.set('fixture-next');
+    memoryEntries.set([
+      createEntry({ taskId: 'fixture-next', title: 'Fixture Next', status: 'focusing', dockedOrder: 0 }),
+      createEntry({ taskId: 'fixture-main', title: 'Fixture Main', status: 'stalled', dockedOrder: 1 }),
+    ]);
+    host.componentRef.setInput('overrideEntries', memoryEntries());
+    host.detectChanges();
+    expect(host.componentInstance.renderCards()[0]?.entry.taskId).toBe('fixture-next');
+    host.destroy();
+  });
 
-    expect(mockEngine.switchToTask).toHaveBeenCalledTimes(1);
-
-    await vi.advanceTimersByTimeAsync(consoleMotion.durationMs.switch + 60);
+  it('should follow the latest card switch while the previous motion is still active', async () => {
     component.onCardClick(entries()[1] as never);
+    const second = entries().find(entry => entry.taskId === 'depth-2-task')!;
+    component.onCardClick(second as never);
 
     expect(mockEngine.switchToTask).toHaveBeenCalledTimes(2);
+    expect(entries().find(entry => entry.status === 'focusing')?.taskId).toBe('depth-2-task');
+
+    await vi.advanceTimersByTimeAsync(consoleMotion.durationMs.switch + 60);
+    fixture.detectChanges();
+    expect(entries()[0]?.taskId).toBe('depth-2-task');
+    expect(component.motionState('depth-2-task')).toBeNull();
+  });
+
+  it('should not run a stale settle callback after the card stack is destroyed', async () => {
+    mockEngine.pendingRadarEviction.set('depth-3-task');
+    mockEngine.lastRadarInsertedTaskId.set('incoming-task');
+    entries.set([
+      createEntry({ taskId: 'incoming-task', title: 'Incoming', status: 'focusing', dockedOrder: 0 }),
+      createEntry({ taskId: 'focus-task', title: 'Focus', status: 'stalled', dockedOrder: 1 }),
+      createEntry({ taskId: 'depth-1-task', title: 'Depth 1', status: 'pending_start', dockedOrder: 2 }),
+      createEntry({ taskId: 'depth-2-task', title: 'Depth 2', status: 'pending_start', dockedOrder: 3 }),
+    ]);
+    fixture.detectChanges();
+    fixture.destroy();
+    await vi.advanceTimersByTimeAsync(consoleMotion.durationMs.radar + 40);
+
+    expect(mockEngine.flushRadarEviction).not.toHaveBeenCalled();
+  });
+
+  it('retargets an active radar motion to the latest inserted task', () => {
+    mockEngine.lastRadarInsertedTaskId.set('incoming-task');
+    entries.set([
+      createEntry({ taskId: 'incoming-task', title: 'Incoming', status: 'focusing', dockedOrder: 0 }),
+      createEntry({ taskId: 'focus-task', title: 'Focus', status: 'stalled', dockedOrder: 1 }),
+    ]);
+    fixture.detectChanges();
+    expect(component.motionState('incoming-task')).not.toBeNull();
+    mockEngine.lastRadarInsertedTaskId.set('latest-task');
+    entries.set([
+      createEntry({ taskId: 'latest-task', title: 'Latest', status: 'focusing', dockedOrder: 0 }),
+      createEntry({ taskId: 'incoming-task', title: 'Incoming', status: 'stalled', dockedOrder: 1 }),
+    ]);
+    fixture.detectChanges();
+    expect(component.renderCards()[0]?.entry.taskId).toBe('latest-task');
+    expect(component.motionState('latest-task')).not.toBeNull();
+  });
+
+  it('restores the stable stack and shows retry feedback when the switch rejects', async () => {
+    mockEngine.switchToTask.mockImplementationOnce((async (taskId: string) => {
+      const before = entries();
+      const target = entries().find(entry => entry.taskId === taskId)!;
+      entries.set([
+        { ...target, status: 'focusing' },
+        ...entries().filter(entry => entry.taskId !== taskId).map(entry => ({ ...entry, status: entry.status === 'focusing' ? 'stalled' : entry.status })),
+      ]);
+      await Promise.resolve();
+      entries.set(before);
+      return false;
+    }) as never);
+    component.onCardClick(entries()[1] as never);
+    await vi.advanceTimersByTimeAsync(1); fixture.detectChanges();
+    expect(component.switchError()).toBe(true);
+    expect(component.motionStateMap()).toEqual({});
+    expect(component.renderCards()[0]?.entry.taskId).toBe('focus-task');
   });
 
   it('should clamp card size on narrow viewports', () => {

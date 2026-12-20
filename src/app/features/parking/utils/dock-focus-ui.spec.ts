@@ -20,9 +20,33 @@ import {
   isFocusSessionInteractive,
   isFocusSessionMounted,
   shouldPassThroughMinimalHud,
+  shouldPassThroughFocusConsole,
 } from './dock-focus-ui';
 
 describe('dock-focus-ui', () => {
+  describe('shouldPassThroughFocusConsole', () => {
+    it('lets a read-only follower card stay visible without owning hit testing', () => {
+      expect(shouldPassThroughFocusConsole({
+        focusSessionInteractive: true,
+        canMutateDock: false,
+      })).toBe(true);
+    });
+
+    it('passes through during entrance and exit transitions', () => {
+      expect(shouldPassThroughFocusConsole({
+        focusSessionInteractive: false,
+        canMutateDock: true,
+      })).toBe(true);
+    });
+
+    it('keeps the local leader card interactive', () => {
+      expect(shouldPassThroughFocusConsole({
+        focusSessionInteractive: true,
+        canMutateDock: true,
+      })).toBe(false);
+    });
+  });
+
   describe('resolveDockFocusSceneMode', () => {
     it('prioritizes zen, burnout, fragment, decision, then steady', () => {
       expect(resolveDockFocusSceneMode({

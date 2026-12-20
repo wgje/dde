@@ -1,5 +1,6 @@
 import type { Task } from '../../../../models';
 import type { SyncRpcResult, TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
+import type { RetryQueueItem } from './retry-queue.types';
 
 /** Tombstone 查询结果 */
 export interface TombstoneQueryResult {
@@ -44,8 +45,19 @@ export type TaskActionQueueReplayFence = TaskActionQueueReplayInput & {
   isCurrent: () => boolean;
 };
 
+export type TaskActionQueueReplayBlockReason =
+  | 'invalid-replay-identity'
+  | 'duplicate-retry-candidates'
+  | 'retry-identity-mismatch';
+
+export type TaskActionQueueReplayDeferredReason =
+  | 'remote-outcome-unknown'
+  | 'handoff-deferred';
+
 export type TaskActionQueueReplayResult =
-  | { outcome: 'applied' | 'handoff' | 'stale' | 'deferred' }
+  | { outcome: 'applied' | 'handoff' | 'stale' }
+  | { outcome: 'deferred'; reason?: TaskActionQueueReplayDeferredReason }
+  | { outcome: 'blocked'; reason: TaskActionQueueReplayBlockReason; retryCandidates?: RetryQueueItem[] }
   | { outcome: 'conflict'; error: unknown };
 
 export type TaskPushExecutionOutcome = 'pushed' | 'blocked-by-tombstone' | 'blocked-by-sync-rpc' | 'not-pushed';

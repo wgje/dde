@@ -48,10 +48,10 @@ import {
   verifyImportChecksum,
 } from './import-checksum.helpers';
 import {
-  IMPORT_DATA_VERSION_LIMITS,
   validateImportDataStructure,
   validateImportVersion,
 } from './import-data-validation.helpers';
+import { IMPORT_DATA_VERSION_LIMITS } from './import-version.constants';
 
 // ============================================
 // 导入配置
@@ -719,6 +719,8 @@ export class ImportService {
       description: exportConn.description,
       updatedAt: exportConn.updatedAt,
       deletedAt: exportConn.deletedAt,
+      ...(exportConn.relationKind === undefined ? {} : { relationKind: exportConn.relationKind }),
+      ...(exportConn.identityVersion === undefined ? {} : { identityVersion: exportConn.identityVersion }),
     };
   }
   

@@ -181,6 +181,15 @@ npm run docs:validate
 
 如果只是前端样式或小功能问题，回滚前端通常够用。如果涉及 schema 或同步，先导出数据再做回滚决策。
 
+## 只读恢复证据入口（2026-12-14）
+
+`npm run build` 和 `npm start` 会在读取环境配置后生成 `public/recovery-evidence.html` 与内容指纹命名的 `public/recovery-assets/recovery-evidence-<hash>.js`，并把恢复页使用的 auth canonical bootstrap 复制为 `public/recovery-assets/auth-canonical-storage-bootstrap-<hash>.js`。入口 HTML 使用 `no-store`，每次引用精确的指纹脚本，避免浏览器继续执行旧版静态入口。上线后可在同一浏览器打开 `/recovery-evidence.html?ngsw-bypass`，只读检查 RetryQueue 的 IndexedDB 与 localStorage 两处持久化面。
+
+恢复页只使用专用 `/recovery-assets/` 指纹文件；旧指纹文件只是本地构建残留，不作为跨部署保留承诺，已执行的旧页面不会被重写，跨发布后的延迟请求也不保证仍可取得旧文件。该页面不加载 `index.html`、`main.ts`、Angular 工作区，不启动 Service Worker，也不重放队列。`public/_headers` 对这个精确路径发送 `X-Frame-Options: DENY` 和 `Cache-Control: no-store`。它用现有已存会话执行一次 `/auth/v1/user` 校验，然后调用只读 raw evidence reader；导出件是 `restorable:false` 的检查材料，不是恢复包。
+
+检查材料可以为本账号无法投影的记录提供字段路径、类型、次数与截断原因，不包含该字段的值。单条记录超出节点、深度或路径上限时仍保留在原存储中，导出标为不完整；不会静默丢字段后冒充可恢复。其他账号或归属未知的记录只计数，不遍历其载荷。正常队列契约中已知的顶层可选字段若为 `undefined`，会在 `normalizedOptionalUndefinedPaths` 中列出，因为 JSON 下载会省略这些键；任务载荷和数组中的 `undefined` 仍会被标为不完整。`ownerItemCount` 是成功投影数，`unsupportedItemCount` 是本账号未能投影的记录数。独立恢复标签页的 sessionStorage 检查只代表该标签页，不能推断其他业务标签页的状态。
+
+预览用 `?preview=fixture&state=before` 或 `?preview=fixture&state=result`，只使用合成数据，不读取真实会话或队列。不要把导出件当作完整恢复包，也不要据此清空或合并任一侧队列。
 ## 下一步
 
 - 准备 Supabase：[Supabase 运维](02-supabase-operations.md)。
@@ -194,5 +203,7 @@ npm run docs:validate
 `NG_APP_DEMO_WORKSPACE=1` 只在本地开发目标生效；生产环境、严格构建或非本地部署目标不会启用 Demo 启动脚本。开发预览不提供生产验收证据。首次 SQL 初始化可用 `psql -f scripts/init-supabase-checked.sql`：先检查平台依赖，再按原字节加载初始化脚本；不要在已有生产库重复执行初始化来代替迁移。
 
 ## 2026-12-07 PWA 更新与刷新
+
+构建命令会生成 `dist/stats.json`，用于核对首页路由包、文本外壳及预加载依赖。发布前运行 `npm run build:strict` 和 `npm run perf:guard:startup`；必须使用本次构建的统计文件，旧文件或仅合成测试通过不能证明启动体积合格。主页外壳应被预加载，流程图仍保持按需加载，小组件轻量入口继续独立。
 
 版本更新先等待 Service Worker 激活，激活阶段有超时上限；超时不会阻塞页面，也不会删除离线缓存或本地队列。正常更新使用普通页面刷新，只有用户明确选择缓存修复时才走清缓存路径。部署验收应核对实际服务版本和更新后的页面状态，不能只凭按钮消失判断成功。

@@ -68,13 +68,16 @@ let loginModalInstanceCounter = 0;
               <button type="button" (click)="switchToLogin()" class="mt-4 px-4 py-2 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 rounded-lg text-sm">返回登录</button>
             </div>
           } @else {
-            <form (submit)="handleResetPassword($event)" class="space-y-4">
-              <input type="email" placeholder="邮箱" 
+            <form (submit)="handleResetPassword($event)" class="space-y-5">
+              <label class="nf-outlined-field">
+                <span class="nf-outlined-field-label">邮箱</span>
+                <input type="email" aria-label="邮箱"
                      id="reset-email"
                      [ngModel]="email()" (ngModelChange)="email.set($event)" 
                      [ngModelOptions]="{standalone: true}" name="resetEmail" 
-                     class="w-full border border-stone-200 dark:border-stone-600 rounded-lg px-4 py-3 text-sm text-stone-700 dark:text-stone-200 bg-white dark:bg-stone-800 focus:outline-none focus:ring-2 focus:ring-indigo-300 dark:focus:ring-indigo-500 transition-all" 
+                     class="nf-outlined-field-control"
                      autocomplete="email" required>
+              </label>
               
               @if (currentError) {
                 <div role="alert" data-testid="auth-error" class="text-xs text-red-500 dark:text-red-400 bg-red-50 dark:bg-red-900/30 border border-red-100 dark:border-red-800 rounded-lg px-3 py-2">{{ currentError }}</div>
@@ -91,26 +94,35 @@ let loginModalInstanceCounter = 0;
         }
         <!-- 注册表单 -->
         @else if (isSignupMode()) {
-          <form (submit)="handleSignup($event)" class="space-y-4">
-            <div class="space-y-3">
-              <input type="email" placeholder="邮箱" 
+          <form (submit)="handleSignup($event)" class="space-y-5">
+            <div class="grid gap-5 pt-1">
+              <label class="nf-outlined-field">
+                <span class="nf-outlined-field-label">邮箱</span>
+                <input type="email" aria-label="邮箱"
                      id="signup-email"
                      [ngModel]="email()" (ngModelChange)="email.set($event)" 
                      [ngModelOptions]="{standalone: true}" name="signupEmail" 
-                     class="w-full border border-stone-200 dark:border-stone-600 rounded-lg px-4 py-3 text-sm text-stone-700 dark:text-stone-200 bg-white dark:bg-stone-800 focus:outline-none focus:ring-2 focus:ring-indigo-300 dark:focus:ring-indigo-500 transition-all" 
+                     class="nf-outlined-field-control"
                      autocomplete="email" required>
-              <input type="password" placeholder="密码（至少8位）" 
+              </label>
+              <label class="nf-outlined-field">
+                <span class="nf-outlined-field-label">密码（至少8位）</span>
+                <input type="password" aria-label="密码（至少8位）"
                      id="signup-password"
                      [ngModel]="password()" (ngModelChange)="password.set($event)" 
                      [ngModelOptions]="{standalone: true}" name="signupPassword" 
-                     class="w-full border border-stone-200 dark:border-stone-600 rounded-lg px-4 py-3 text-sm text-stone-700 dark:text-stone-200 bg-white dark:bg-stone-800 focus:outline-none focus:ring-2 focus:ring-indigo-300 dark:focus:ring-indigo-500 transition-all" 
+                     class="nf-outlined-field-control"
                      autocomplete="new-password" required minlength="8">
-              <input type="password" placeholder="确认密码" 
+              </label>
+              <label class="nf-outlined-field">
+                <span class="nf-outlined-field-label">确认密码</span>
+                <input type="password" aria-label="确认密码"
                      id="signup-confirm-password"
                      [ngModel]="confirmPassword()" (ngModelChange)="confirmPassword.set($event)" 
                      [ngModelOptions]="{standalone: true}" name="signupConfirmPassword" 
-                     class="w-full border border-stone-200 dark:border-stone-600 rounded-lg px-4 py-3 text-sm text-stone-700 dark:text-stone-200 bg-white dark:bg-stone-800 focus:outline-none focus:ring-2 focus:ring-indigo-300 dark:focus:ring-indigo-500 transition-all" 
+                     class="nf-outlined-field-control"
                      autocomplete="new-password" required>
+              </label>
             </div>
             
             @if (currentError) {
@@ -132,20 +144,26 @@ let loginModalInstanceCounter = 0;
         }
         <!-- 登录表单 -->
         @else {
-          <form (submit)="handleLogin($event)" class="space-y-4">
-            <div class="space-y-3">
-              <input data-testid="email-input" type="email" placeholder="邮箱" 
+          <form (submit)="handleLogin($event)" class="space-y-5">
+            <div class="grid gap-5 pt-1">
+              <label class="nf-outlined-field">
+                <span class="nf-outlined-field-label">邮箱</span>
+                <input data-testid="email-input" type="email" aria-label="邮箱"
                      id="login-email"
                      [ngModel]="email()" (ngModelChange)="email.set($event)" 
                      [ngModelOptions]="{standalone: true}" name="authEmailModal" 
-                     class="w-full border border-stone-200 dark:border-stone-600 rounded-lg px-4 py-3 text-sm text-stone-700 dark:text-stone-200 bg-white dark:bg-stone-800 focus:outline-none focus:ring-2 focus:ring-indigo-300 dark:focus:ring-indigo-500 transition-all" 
+                     class="nf-outlined-field-control"
                      autocomplete="email" required>
-              <input data-testid="password-input" type="password" placeholder="密码" 
+              </label>
+              <label class="nf-outlined-field">
+                <span class="nf-outlined-field-label">密码</span>
+                <input data-testid="password-input" type="password" aria-label="密码"
                      id="login-password"
                      [ngModel]="password()" (ngModelChange)="password.set($event)" 
                      [ngModelOptions]="{standalone: true}" name="authPasswordModal" 
-                     class="w-full border border-stone-200 dark:border-stone-600 rounded-lg px-4 py-3 text-sm text-stone-700 dark:text-stone-200 bg-white dark:bg-stone-800 focus:outline-none focus:ring-2 focus:ring-indigo-300 dark:focus:ring-indigo-500 transition-all" 
+                     class="nf-outlined-field-control"
                      autocomplete="current-password" required>
+              </label>
             </div>
             
             @if (currentError) {

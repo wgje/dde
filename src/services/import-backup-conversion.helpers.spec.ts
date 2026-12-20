@@ -17,6 +17,7 @@ import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.service';
 import type { ConflictRecord } from './conflict-storage.service';
 import type { Task } from '../models';
+import { buildRetryQueueRemovalFenceStorageKey } from '../app/core/services/sync/retry-queue-fingerprint';
 
 describe('convertBackupDataToExportData', () => {
   function createBackup(overrides: Partial<BackupData> = {}): BackupData {
@@ -222,6 +223,8 @@ describe('convertBackupDataToExportData', () => {
         source: 'task-completed',
         target: 'task-2',
         updatedAt: '2026-06-08T06:00:00.000Z',
+        relationKind: 'reference',
+        identityVersion: 2,
       }],
     }));
 
@@ -233,6 +236,8 @@ describe('convertBackupDataToExportData', () => {
     expect(exportData?.projects[0].connections[0]).toEqual(expect.objectContaining({
       id: 'connection-lww',
       updatedAt: '2026-06-08T06:00:00.000Z',
+      relationKind: 'reference',
+      identityVersion: 2,
     }));
   });
 
@@ -642,6 +647,7 @@ describe('restoreRetryQueueFromBackup', () => {
       },
     });
     const retryQueue = {
+      classifyRetryQueueRestoreCandidate: vi.fn(() => 'unmatched' as const),
       restoreFromBackupItems: vi.fn(async () => 1),
     };
 
@@ -663,6 +669,7 @@ describe('restoreRetryQueueFromBackup', () => {
       resolveWrite = resolve;
     });
     const retryQueue = {
+      classifyRetryQueueRestoreCandidate: vi.fn(() => 'unmatched' as const),
       restoreFromBackupItems: vi.fn(async () => {
         order.push('write');
         return await writeCompletion;
@@ -681,6 +688,149 @@ describe('restoreRetryQueueFromBackup', () => {
     resolveWrite(1);
     await expect(pending).resolves.toBe(1);
     expect(order).toEqual(['checkpoint', 'write', 'checkpoint']);
+  });
+
+  function createRemovalFenceJournal() {
+    const record = {
+      schemaVersion: 1 as const,
+      ownerUserId: 'user-1',
+      queueId: 'queue-restore',
+      digest: '1'.repeat(64),
+      generation: 2,
+      state: 'settled' as const,
+      recordedAt: 77,
+    };
+    const storageKey = buildRetryQueueRemovalFenceStorageKey(record);
+    const raw = JSON.stringify(record, null, 2);
+    return {
+      journal: {
+        schemaVersion: 1 as const,
+        source: 'localStorage' as const,
+        storageKeyPrefix: 'nanoflow.retry-queue.removal-fences.v1.',
+        ownerUserId: 'user-1',
+        capturedAt: '2026-12-16T00:00:00.000Z',
+        entries: [{ source: 'per-key' as const, storageKey, raw, record }],
+        coverage: {
+          source: 'localStorage' as const,
+          storageKeyPrefix: 'nanoflow.retry-queue.removal-fences.v1.',
+          scanStatus: 'parsed' as const,
+          ownerScoped: true,
+          complete: true,
+          stable: true,
+          scannedKeyCount: 1,
+          ownerEntryCount: 1,
+          pendingOwnerEntryCount: 0,
+          settledOwnerEntryCount: 1,
+          foreignEntryCount: 0,
+          malformedEntryCount: 0,
+          readErrorCount: 0,
+          legacyGlobalPresent: false,
+        },
+      },
+      entry: { storageKey, raw },
+    };
+  }
+
+  it('restores journal evidence before refusing pending queue items that could bypass fences', async () => {
+    const restoredItem = createRetryQueueItem();
+    const { journal, entry } = createRemovalFenceJournal();
+    const restoreJournal = vi.fn(() => ({ restored: 1, alreadyPresent: 0 }));
+    const restoreFromBackupItems = vi.fn(async () => 1);
+    const retryQueue = {
+      restorePersistedRetryQueueRemovalFenceJournal: restoreJournal,
+      getOwnerRetryQueueRemovalFenceSnapshot: () => ({
+        records: [entry],
+        capacity: { malformedEntries: 0 },
+      }),
+      classifyRetryQueueRestoreCandidate: vi.fn(() => 'matched' as const),
+      restoreFromBackupItems,
+    };
+
+    await expect(restoreRetryQueueFromBackup({
+      localState: {
+        retryQueue: [restoredItem],
+        retryQueueRemovalFenceJournal: journal,
+      },
+    } as BackupData, 'user-1', retryQueue)).rejects.toMatchObject({
+      name: 'RetryQueueRestoreRemovalFenceBlockedError',
+      verdict: 'matched',
+    });
+
+    expect(restoreJournal).toHaveBeenCalledWith([entry], 'user-1');
+    expect(restoreFromBackupItems).not.toHaveBeenCalled();
+  });
+
+  it('allows unmatched new items despite unrelated settled fence history', async () => {
+    const restoredItem = createRetryQueueItem();
+    const { entry } = createRemovalFenceJournal();
+    const classify = vi.fn(() => 'unmatched' as const);
+    const restoreFromBackupItems = vi.fn(async () => 1);
+
+    await expect(restoreRetryQueueFromBackup({
+      localState: { retryQueue: [restoredItem] },
+    } as BackupData, 'user-1', {
+      getOwnerRetryQueueRemovalFenceSnapshot: () => ({
+        records: [entry],
+        capacity: { malformedEntries: 0 },
+      }),
+      classifyRetryQueueRestoreCandidate: classify,
+      restoreFromBackupItems,
+    })).resolves.toBe(1);
+
+    expect(classify).toHaveBeenCalledWith(restoredItem, 'user-1');
+    expect(restoreFromBackupItems).toHaveBeenCalledWith([restoredItem], 'user-1');
+  });
+
+  it('blocks the whole batch when any candidate or fence scan is unknown', async () => {
+    const restoredItems = [createRetryQueueItem(), createRetryQueueItem({ id: '33333333-3333-4333-8333-333333333333' })];
+    const { entry } = createRemovalFenceJournal();
+    const restoreFromBackupItems = vi.fn(async () => 1);
+    const classify = vi.fn()
+      .mockReturnValueOnce('unmatched')
+      .mockReturnValueOnce('unknown');
+
+    await expect(restoreRetryQueueFromBackup({
+      localState: { retryQueue: restoredItems },
+    } as BackupData, 'user-1', {
+      getOwnerRetryQueueRemovalFenceSnapshot: () => ({
+        records: [entry],
+        capacity: { malformedEntries: 0 },
+      }),
+      classifyRetryQueueRestoreCandidate: classify,
+      restoreFromBackupItems,
+    })).rejects.toMatchObject({
+      name: 'RetryQueueRestoreRemovalFenceBlockedError',
+      verdict: 'unknown',
+    });
+    expect(restoreFromBackupItems).not.toHaveBeenCalled();
+
+    await expect(restoreRetryQueueFromBackup({
+      localState: { retryQueue: [restoredItems[0]] },
+    } as BackupData, 'user-1', {
+      getOwnerRetryQueueRemovalFenceSnapshot: () => ({
+        records: [entry],
+        capacity: { malformedEntries: 1 },
+      }),
+      classifyRetryQueueRestoreCandidate: vi.fn(() => 'unmatched' as const),
+      restoreFromBackupItems,
+    })).rejects.toMatchObject({ verdict: 'unknown' });
+    expect(restoreFromBackupItems).not.toHaveBeenCalled();
+  });
+
+  it('restores a journal-only backup without writing executable queue items', async () => {
+    const { journal, entry } = createRemovalFenceJournal();
+    const restoreJournal = vi.fn(() => ({ restored: 1, alreadyPresent: 0 }));
+    const restoreFromBackupItems = vi.fn(async () => 1);
+
+    await expect(restoreRetryQueueFromBackup({
+      localState: { retryQueueRemovalFenceJournal: journal },
+    } as BackupData, 'user-1', {
+      restorePersistedRetryQueueRemovalFenceJournal: restoreJournal,
+      restoreFromBackupItems,
+    })).resolves.toBe(0);
+
+    expect(restoreJournal).toHaveBeenCalledWith([entry], 'user-1');
+    expect(restoreFromBackupItems).not.toHaveBeenCalled();
   });
 
   it('returns zero when backup retry queue is missing or invalid', async () => {

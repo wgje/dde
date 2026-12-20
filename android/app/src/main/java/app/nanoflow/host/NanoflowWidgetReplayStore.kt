@@ -12,10 +12,23 @@ import kotlinx.serialization.json.Json
 import java.util.UUID
 
 private val durableReplayEventsKey = stringPreferencesKey("replay.durableEvents")
+private val durableReplayArchiveKey = stringPreferencesKey("replay.durableArchive")
+
+internal const val NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER = "retired-owner"
+private const val RETIRED_OWNER_REASON = "owner or binding generation changed before replay"
+
+internal data class NanoflowWidgetReplayEvidenceSnapshot(
+  val live: List<NanoflowWidgetReplayEvent>,
+  val archive: List<NanoflowWidgetReplayEvent>,
+)
 
 internal object NanoflowWidgetReplayRuntime {
   val id: String = UUID.randomUUID().toString()
 }
+
+internal class NanoflowWidgetReplayCapacityExceededException : IllegalStateException(
+  "Widget replay queue is full; pending actions were preserved",
+)
 
 internal data class NanoflowWidgetGateNavigationCommit(
   val pageIndex: Int,
@@ -25,25 +38,110 @@ internal data class NanoflowWidgetGateNavigationCommit(
 internal class NanoflowWidgetReplayStore(
   private val context: Context,
 ) {
-  private val mutex = Mutex()
+  // Shared by every ReplayStore instance in this Android process. All live/archive
+  // operations acquire this lock before the ArchiveStore process lock.
+  private val mutex: Mutex get() = PROCESS_MUTEX
+  private val archiveStore = NanoflowWidgetReplayArchiveStore(context)
   private val json = Json { ignoreUnknownKeys = true; explicitNulls = false }
+  // Intentionally per-instance: every new instance rechecks legacy migration under PROCESS_MUTEX.
+  @Volatile private var legacyArchiveChecked = false
 
   suspend fun read(): List<NanoflowWidgetReplayEvent> = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    val live = readLocked(context.widgetDataStore.data.first())
+    mergeEvidence(live, archiveStore.readAll())
+  }
+
+  /**
+   * Inspectable live/archive projection. The two sources stay separate: a crash-window duplicate
+   * carrying the same eventId is reported on both sides, matching the paged export projection,
+   * while [read] keeps its merged business view.
+   */
+  suspend fun readEvidenceSnapshot(): NanoflowWidgetReplayEvidenceSnapshot = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    NanoflowWidgetReplayEvidenceSnapshot(
+      live = readLocked(context.widgetDataStore.data.first()),
+      archive = archiveStore.readAll(),
+    )
+  }
+
+  /** Prepare legacy archive bytes without scanning archive pages. */
+  internal suspend fun ensureLegacyArchiveReady() = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+  }
+
+  /**
+   * One live-journal read plus one archive snapshot traversal under the same replay-store fence.
+   * Every replay-store path (live journal and this store's archive reads/writes) is excluded while
+   * the page consumer runs, so a page stream is consistent with one replay-store state.
+   * Writing to NanoflowWidgetReplayArchiveStore directly bypasses this fence; the share and
+   * exporter paths do not, and they are the only snapshot consumers.
+   */
+  internal suspend fun readEvidencePagesSnapshot(
+    ownerDeviceId: String?,
+    bindingGeneration: Int?,
+    pageSize: Int,
+    consumeLive: (NanoflowWidgetReplayEvent) -> Unit,
+    consumePage: suspend (NanoflowWidgetReplayArchiveSnapshotPage) -> Boolean,
+  ): NanoflowWidgetReplayArchiveSummary = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    readLocked(context.widgetDataStore.data.first())
+      .sortedWith(compareBy({ it.createdAtMs }, { it.eventId }))
+      .forEach(consumeLive)
+    archiveStore.readPagesSnapshot(ownerDeviceId, bindingGeneration, pageSize, null, consumePage)
+  }
+  suspend fun readArchive(): List<NanoflowWidgetReplayEvent> = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    archiveStore.readAll()
+  }
+
+  /** Paged archive read; archived events are never replayed. */
+  suspend fun readArchivePage(
+    ownerDeviceId: String?,
+    bindingGeneration: Int?,
+    cursor: String? = null,
+    limit: Int = 100,
+  ): NanoflowWidgetReplayArchivePage = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    archiveStore.readPage(ownerDeviceId, bindingGeneration, cursor, limit)
+  }
+
+  /** Live journal only; archived evidence is intentionally excluded from replay scheduling. */
+  suspend fun readLive(): List<NanoflowWidgetReplayEvent> = mutex.withLock {
     readLocked(context.widgetDataStore.data.first())
   }
 
   suspend fun persist(event: NanoflowWidgetReplayEvent) = mutex.withLock {
-    var rejected = false
+    ensureLegacyArchiveMigratedLocked()
+    archiveInactiveAndNeedsReviewLocked(event.ownerDeviceId, event.bindingGeneration)
+
+    if (isPermanentEvidence(event.status)) {
+      // Archive append is idempotent by eventId; a crash-window duplicate stays out
+      // of the hot journal and is deduplicated by the archive index.
+      archiveStore.appendAll(listOf(event))
+      return@withLock
+    }
+
+    var capacityExceeded = false
     context.widgetDataStore.edit { prefs ->
       val current = readLocked(prefs)
       if (current.any { it.eventId == event.eventId }) return@edit
       if (isReplayable(event.status) && current.count { isReplayable(it.status) } >= MAX_PENDING_EVENTS) {
-        rejected = true
+        capacityExceeded = true
         return@edit
       }
       write(prefs, retainEvents(current + event))
     }
-    check(!rejected) { "Widget replay queue is full; unresolved events were preserved" }
+    if (capacityExceeded) throw NanoflowWidgetReplayCapacityExceededException()
+  }
+  /** Moves active events from another owner/generation out of the replay hot path without deleting them. */
+  suspend fun retireActiveEventsExcept(
+    ownerDeviceId: String,
+    bindingGeneration: Int,
+    reason: String = RETIRED_OWNER_REASON,
+  ): Int = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+    archiveInactiveAndNeedsReviewLocked(ownerDeviceId, bindingGeneration, reason)
   }
 
   suspend fun claim(event: NanoflowWidgetReplayEvent, runtimeId: String): NanoflowWidgetReplayEvent? = mutex.withLock {
@@ -95,13 +193,15 @@ internal class NanoflowWidgetReplayStore(
     ownerDeviceId: String,
     bindingGeneration: Int,
     runtimeId: String,
+    onlyEventId: String? = null,
   ): List<NanoflowWidgetReplayEvent> = mutex.withLock {
     var takenOver = emptyList<NanoflowWidgetReplayEvent>()
     context.widgetDataStore.edit { prefs ->
       val current = readLocked(prefs)
       val now = System.currentTimeMillis()
       val eligible = current.filter {
-        it.ownerDeviceId == ownerDeviceId && it.bindingGeneration == bindingGeneration &&
+        (onlyEventId == null || it.eventId == onlyEventId) &&
+          it.ownerDeviceId == ownerDeviceId && it.bindingGeneration == bindingGeneration &&
           (it.kind == "gate-navigation" || it.kind == "gate-action" || it.kind == "focus-action") &&
           (it.status == "pending" || it.status == "failed" ||
             (it.status == "processing" && it.processingRuntimeId != runtimeId))
@@ -155,21 +255,99 @@ internal class NanoflowWidgetReplayStore(
     left.operationId == right.operationId && left.kind == right.kind && left.appWidgetId == right.appWidgetId &&
       left.delta == right.delta && left.gateAction == right.gateAction && left.entryId == right.entryId &&
       left.focusAction == right.focusAction && left.taskId == right.taskId && left.waitMinutes == right.waitMinutes && left.targetIndex == right.targetIndex &&
-      left.ownerDeviceId == right.ownerDeviceId && left.bindingGeneration == right.bindingGeneration
+      left.ownerDeviceId == right.ownerDeviceId && left.bindingGeneration == right.bindingGeneration &&
+      left.appWidgetInstanceId == right.appWidgetInstanceId
 
   private fun isReplayable(status: String): Boolean = status == "pending" || status == "processing" || status == "failed"
 
+  private fun needsRetention(status: String): Boolean = isReplayable(status)
+
+  private suspend fun ensureLegacyArchiveMigrated() = mutex.withLock {
+    ensureLegacyArchiveMigratedLocked()
+  }
+
+
+  private suspend fun ensureLegacyArchiveMigratedLocked() {
+    if (legacyArchiveChecked) return
+    val snapshot = context.widgetDataStore.data.first()
+    val raw = snapshot[durableReplayArchiveKey]
+    if (raw != null) {
+      val legacy = runCatching {
+        json.decodeFromString(ListSerializer(NanoflowWidgetReplayEvent.serializer()), raw)
+      }.getOrElse { error ->
+        // Preserve the exact unreadable bytes before removing the DataStore source key.
+        archiveStore.quarantineLegacy(raw, "legacy-archive")
+        NanoflowWidgetTelemetry.warn(
+          "widget_replay_legacy_archive_quarantined",
+          mapOf("bytes" to raw.toByteArray(Charsets.UTF_8).size),
+          error,
+        )
+        emptyList()
+      }
+      if (legacy.isNotEmpty()) archiveStore.appendAll(legacy)
+      context.widgetDataStore.edit { prefs ->
+        // Only clear the legacy string after every event is durably present in the file ledger.
+        prefs.remove(durableReplayArchiveKey)
+      }
+    }
+    legacyArchiveChecked = true
+  }
+
+  private suspend fun archiveInactiveAndNeedsReviewLocked(
+    ownerDeviceId: String,
+    bindingGeneration: Int,
+    reason: String = RETIRED_OWNER_REASON,
+  ): Int {
+    val current = readLocked(context.widgetDataStore.data.first())
+    val now = System.currentTimeMillis()
+    val retired = current.filter {
+      isReplayable(it.status) &&
+        (it.ownerDeviceId != ownerDeviceId || it.bindingGeneration != bindingGeneration)
+    }.map {
+      it.copy(
+        status = NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER,
+        processingRuntimeId = null,
+        updatedAtMs = now,
+        lastError = reason,
+      )
+    }
+    val needsReview = current.filter { it.status == "needs-review" }
+    val candidates = retired + needsReview
+    if (candidates.isEmpty()) return 0
+    archiveStore.appendAll(candidates)
+    val ids = candidates.mapTo(HashSet()) { it.eventId }
+    context.widgetDataStore.edit { prefs ->
+      write(prefs, retainEvents(readLocked(prefs).filterNot { it.eventId in ids }))
+    }
+    return retired.size
+  }
+
+  private fun isPermanentEvidence(status: String): Boolean =
+    status == "needs-review" || status == NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER
+
+  private fun mergeEvidence(
+    live: List<NanoflowWidgetReplayEvent>,
+    archive: List<NanoflowWidgetReplayEvent>,
+  ): List<NanoflowWidgetReplayEvent> {
+    if (archive.isEmpty()) return live
+    val liveIds = live.mapTo(HashSet()) { it.eventId }
+    return live + archive.filterNot { it.eventId in liveIds }
+  }
+
   private fun retainEvents(events: List<NanoflowWidgetReplayEvent>): List<NanoflowWidgetReplayEvent> {
-    val terminalHistoryIds = events.filterNot { isReplayable(it.status) }
+    val terminalHistoryIds = events.filterNot { needsRetention(it.status) }
       .takeLast(MAX_TERMINAL_HISTORY)
       .mapTo(HashSet()) { it.eventId }
-    return events.filter { isReplayable(it.status) || it.eventId in terminalHistoryIds }
+    return events.filter { needsRetention(it.status) || it.eventId in terminalHistoryIds }
   }
 
   private fun readLocked(snapshot: Preferences): List<NanoflowWidgetReplayEvent> =
-    snapshot[durableReplayEventsKey]?.let { raw ->
-      runCatching { json.decodeFromString(ListSerializer(NanoflowWidgetReplayEvent.serializer()), raw) }
-        .getOrElse { throw IllegalStateException("Widget durable replay journal cannot be decoded", it) }
+    decode(snapshot[durableReplayEventsKey], "Widget durable replay journal cannot be decoded")
+
+  private fun decode(raw: String?, errorMessage: String): List<NanoflowWidgetReplayEvent> =
+    raw?.let {
+      runCatching { json.decodeFromString(ListSerializer(NanoflowWidgetReplayEvent.serializer()), it) }
+        .getOrElse { error -> throw IllegalStateException(errorMessage, error) }
     } ?: emptyList()
 
   private fun write(prefs: androidx.datastore.preferences.core.MutablePreferences, events: List<NanoflowWidgetReplayEvent>) {
@@ -179,11 +357,24 @@ internal class NanoflowWidgetReplayStore(
   private companion object {
     const val MAX_PENDING_EVENTS = 64
     const val MAX_TERMINAL_HISTORY = 64
+    val PROCESS_MUTEX = Mutex()
   }
 }
 
 internal suspend fun NanoflowWidgetStore.readDurableReplayEvents(): List<NanoflowWidgetReplayEvent> =
-  NanoflowWidgetReplayStore(context).read()
+  NanoflowWidgetReplayStore(context).readLive()
+
+internal suspend fun NanoflowWidgetStore.retireInactiveReplayEvents(
+  ownerDeviceId: String,
+  bindingGeneration: Int,
+  reason: String = "owner or binding generation changed before replay",
+): Int = withReplayOwner(ownerDeviceId, bindingGeneration) {
+  NanoflowWidgetReplayStore(context).retireActiveEventsExcept(
+    ownerDeviceId = ownerDeviceId,
+    bindingGeneration = bindingGeneration,
+    reason = reason,
+  )
+} ?: 0
 
 internal suspend fun NanoflowWidgetStore.persistDurableReplayEvent(event: NanoflowWidgetReplayEvent) {
   val persisted = withReplayOwner(event.ownerDeviceId, event.bindingGeneration) {
@@ -202,8 +393,9 @@ internal suspend fun NanoflowWidgetStore.updateDurableReplayEvent(
 internal suspend fun NanoflowWidgetStore.takeoverDurableReplayEvents(
   ownerDeviceId: String,
   bindingGeneration: Int,
+  onlyEventId: String? = null,
 ): List<NanoflowWidgetReplayEvent> = withReplayOwner(ownerDeviceId, bindingGeneration) {
-  NanoflowWidgetReplayStore(context).takeover(ownerDeviceId, bindingGeneration, NanoflowWidgetReplayRuntime.id)
+  NanoflowWidgetReplayStore(context).takeover(ownerDeviceId, bindingGeneration, NanoflowWidgetReplayRuntime.id, onlyEventId)
 } ?: emptyList()
 
 internal suspend fun NanoflowWidgetStore.claimDurableReplayEvent(

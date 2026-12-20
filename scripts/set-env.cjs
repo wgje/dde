@@ -5,6 +5,9 @@ const { writeTextFileIfChanged } = require('./write-file-if-changed.cjs');
 const {
   resolveSupabaseBrowserCredentials,
 } = require('./lib/supabase-browser-key-safety.cjs');
+const {
+  resolveCloudflareOriginGateEnv,
+} = require('./lib/cloudflare-origin-gate-env.cjs');
 
 const processSupabaseUrl = process.env.NG_APP_SUPABASE_URL;
 const processSupabaseAnonKey = process.env.NG_APP_SUPABASE_ANON_KEY;
@@ -93,13 +96,6 @@ function htmlScriptStringLiteral(value) {
     .replace(/&/g, '\\u0026')
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029');
-}
-
-function normalizeOriginGateMode(value) {
-  const normalized = String(value || '').trim();
-  return ['off', 'redirect', 'read-only', 'export-only'].includes(normalized)
-    ? normalized
-    : 'off';
 }
 
 // 启动阶段 Boot Flags（用于 index.html 预加载脚本）
@@ -216,17 +212,22 @@ const devAutoLoginPassword = process.env.NG_APP_DEV_AUTO_LOGIN_PASSWORD || local
 const hasDevAutoLogin = devAutoLoginEmail && devAutoLoginPassword;
 
 // === Cloudflare 迁移注入：环境/部署/Origin Gate 标识符（§16.7 / §16.18 / §16.24 / §16.26） ===
-// 这些值默认为空字符串/false，保持与 Vercel 当前部署行为兼容；GitHub Actions 通过显式 env 注入。
+// Preview targets default fail-closed (read-only/true); local and production keep their existing defaults.
 const sentryEnvironment = (process.env.NG_APP_SENTRY_ENVIRONMENT || localEnv.NG_APP_SENTRY_ENVIRONMENT || '').trim();
 const canonicalOrigin = (process.env.NG_APP_CANONICAL_ORIGIN || localEnv.NG_APP_CANONICAL_ORIGIN || '').trim();
-const originGateMode = normalizeOriginGateMode(
-  process.env.NG_APP_ORIGIN_GATE_MODE || localEnv.NG_APP_ORIGIN_GATE_MODE || 'off'
-);
-const readOnlyPreview = parseBooleanEnv(
-  process.env.NG_APP_READ_ONLY_PREVIEW || localEnv.NG_APP_READ_ONLY_PREVIEW,
-  false
-);
 const deploymentTarget = (process.env.NG_APP_DEPLOYMENT_TARGET || localEnv.NG_APP_DEPLOYMENT_TARGET || 'local').trim();
+let resolvedOriginGateEnv;
+try {
+  resolvedOriginGateEnv = resolveCloudflareOriginGateEnv({
+    deploymentTarget,
+    originGateMode: process.env.NG_APP_ORIGIN_GATE_MODE || localEnv.NG_APP_ORIGIN_GATE_MODE,
+    readOnlyPreview: process.env.NG_APP_READ_ONLY_PREVIEW || localEnv.NG_APP_READ_ONLY_PREVIEW,
+  });
+} catch (error) {
+  console.error(`❌ Cloudflare preview origin gate rejected: ${error.code || error.message}`);
+  process.exit(1);
+}
+const { originGateMode, readOnlyPreview } = resolvedOriginGateEnv;
 const supabaseProjectAlias = (process.env.NG_APP_SUPABASE_PROJECT_ALIAS || localEnv.NG_APP_SUPABASE_PROJECT_ALIAS || 'local').trim();
 const normalizeSentryReleaseInput = (value) => {
   const trimmed = (value || '').trim();

@@ -29,6 +29,16 @@ export interface StoredConflictSnapshot {
   operationConflicts?: OperationConflictRecord[];
 }
 
+export interface ConflictResolutionSnapshot extends StoredConflictSnapshot {
+  localProject: Project;
+  remoteProject?: Project;
+  remoteSnapshotFresh?: boolean;
+  reason: string;
+  decisionGeneration?: string;
+  conflictedFields?: string[];
+  fieldConflicts?: unknown[];
+}
+
 /** 当前活动冲突形态（local/remote 与 localProject/remoteProject 双命名兼容）。 */
 export interface ActiveConflictSnapshot {
   projectId?: string;
@@ -54,6 +64,24 @@ export interface ConflictFingerprint {
   operationConflictFingerprints?: string[];
 }
 
+/**
+ * Decision-basis identity used only by the conflict-center plan flow.
+ *
+ * Durable retirement still uses ConflictFingerprint (including conflictedAt and
+ * every operation attempt) as its compare-and-delete fence. A background retry
+ * can recapture the same conflict round with a new conflictedAt and operation
+ * attempt IDs without changing what the user is choosing between; that must not
+ * clear the user's selections. Project snapshots, freshness, pending deletes,
+ * and operation entity evidence remain decision-critical and invalidate a plan
+ * when they actually change.
+ */
+export interface ConflictResolutionFingerprint {
+  schemaVersion: 1;
+  projectId: string;
+  ownerUserId: string | null;
+  decisionBasis: string;
+}
+
 export function captureConflictFingerprint(
   storedConflict: StoredConflictSnapshot | null,
   activeConflict: ActiveConflictSnapshot | null,
@@ -63,6 +91,48 @@ export function captureConflictFingerprint(
   const storedFingerprint = storedConflictToFingerprint(storedConflict, ownerUserId);
   return pickConflictFingerprint(storedFingerprint, activeFingerprint)
     ?? emptyConflictFingerprint(activeConflict, ownerUserId);
+}
+
+export function captureConflictResolutionFingerprint(
+  record: ConflictResolutionSnapshot,
+  ownerUserId: string | null,
+): ConflictResolutionFingerprint {
+  const resolvedOwnerUserId = record.ownerUserId ?? ownerUserId;
+  const decisionBasis = stableStringify({
+    projectId: record.projectId,
+    ownerUserId: resolvedOwnerUserId,
+    localProject: normalizeResolutionProject(record.localProject),
+    remoteProject: normalizeResolutionProject(record.remoteProject),
+    remoteSnapshotFresh: record.remoteSnapshotFresh === true,
+    localVersion: record.localVersion,
+    remoteVersion: record.remoteVersion ?? 0,
+    reason: record.reason,
+    decisionGeneration: record.decisionGeneration ?? null,
+    conflictedFields: [...(record.conflictedFields ?? [])].sort(),
+    fieldConflicts: record.fieldConflicts ?? [],
+    pendingTaskDeleteIds: [...(record.pendingTaskDeleteIds ?? [])].sort(),
+    pendingTaskDeleteBaseUpdatedAtMap: normalizeTaskDeleteBaseUpdatedAtMap(
+      record.pendingTaskDeleteBaseUpdatedAtMap,
+    ),
+    operationConflictFingerprints: normalizeResolutionOperationConflicts(record.operationConflicts),
+  });
+  return {
+    schemaVersion: 1,
+    projectId: record.projectId,
+    ownerUserId: resolvedOwnerUserId,
+    decisionBasis,
+  };
+}
+
+export function doesStoredConflictMatchResolutionFingerprint(
+  currentConflict: ConflictResolutionSnapshot | null,
+  fingerprint: ConflictResolutionFingerprint,
+): boolean {
+  if (!currentConflict || fingerprint.schemaVersion !== 1) return false;
+  const current = captureConflictResolutionFingerprint(currentConflict, fingerprint.ownerUserId);
+  return current.projectId === fingerprint.projectId
+    && current.ownerUserId === fingerprint.ownerUserId
+    && current.decisionBasis === fingerprint.decisionBasis;
 }
 
 export function doesStoredConflictMatchFingerprint(
@@ -219,6 +289,37 @@ function areNormalizedTaskDeleteBaseUpdatedAtMapsEqual(
       const [rightTaskId, rightBaseUpdatedAt] = rightEntries[index] ?? [];
       return taskId === rightTaskId && (baseUpdatedAt ?? null) === (rightBaseUpdatedAt ?? null);
     });
+}
+
+function normalizeResolutionProject(project: Project | undefined): unknown {
+  if (!project) return null;
+  const compareIds = (
+    left: { id?: string } | null | undefined,
+    right: { id?: string } | null | undefined,
+  ): number => String(left?.id ?? '').localeCompare(String(right?.id ?? ''));
+  return {
+    ...project,
+    tasks: [...(project.tasks ?? [])].sort(compareIds),
+    connections: [...(project.connections ?? [])].sort(compareIds),
+  };
+}
+
+function normalizeResolutionOperationConflicts(
+  operationConflicts: OperationConflictRecord[] | undefined,
+): string[] {
+  const fingerprints = (operationConflicts ?? []).map(conflict => stableStringify({
+    actionType: conflict.actionType,
+    entityType: conflict.entityType,
+    entityId: conflict.entityId,
+    projectId: conflict.projectId,
+    localEntity: conflict.localEntity,
+    remoteEntity: conflict.remoteEntity ?? null,
+    code: conflict.code ?? null,
+    message: conflict.message,
+    details: conflict.details ?? null,
+    reason: conflict.reason,
+  }));
+  return [...new Set(fingerprints)].sort();
 }
 
 function normalizeOperationConflictFingerprints(

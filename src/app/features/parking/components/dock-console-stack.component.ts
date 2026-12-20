@@ -10,7 +10,7 @@ import {
   signal,
   untracked,
 } from '@angular/core';
-import { NgClass, NgStyle } from '@angular/common';
+import { NgStyle } from '@angular/common';
 import { PARKING_CONFIG } from '../../../../config/parking.config';
 import { WAIT_PRESETS, type DockEntry } from '../../../../models/parking-dock';
 import { DockEngineService } from '../../../../services/dock-engine.service';
@@ -48,7 +48,12 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
   selector: 'app-dock-console-stack',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [NgClass, NgStyle, KnowledgeAnchorComponent],
+  imports: [NgStyle, KnowledgeAnchorComponent],
+  styleUrls: ['./dock-desktop-layout.scss'],
+  host: {
+    '[class.spacious-mobile]': 'spaciousMobile',
+    '[class.quiet-presentation]': 'quietPresentation',
+  },
   styles: [`
     :host {
       display: block;
@@ -56,11 +61,19 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
     }
 
     .stack-perspective {
+      position: relative;
       perspective: 1000px;
       perspective-origin: center 60%;
     }
 
     .console-card {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      min-width: 0;
+      flex-direction: column;
+      overflow: hidden;
+      border-radius: 18px;
       transition:
         transform var(--console-stack-settle-ms) var(--console-motion-default-ease),
         opacity var(--console-stack-settle-ms) var(--console-motion-default-ease),
@@ -92,54 +105,225 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
       }
     }
 
-    .console-card.depth-card {
+    .console-card.is-focus {
+      border: 1px solid #354238;
+      background: #1b2620;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.2);
+    }
+
+    .console-card.is-depth {
+      border: 1px solid #354238;
+      background: #202e26;
+      box-shadow: none;
       cursor: pointer;
       pointer-events: auto;
       transform-origin: top right;
     }
 
-    .console-card.depth-card:hover,
-    .console-card.depth-card:focus-visible {
-      box-shadow:
-        0 12px 26px rgba(0, 0, 0, 0.24),
-        0 0 0 1px rgba(171, 181, 157, 0.14);
+    :host(.pointer-events-none) .console-card,
+    :host(.pointer-events-none) .console-card.is-depth,
+    :host(.pointer-events-none) .console-card * {
+      pointer-events: none;
     }
 
-    .console-card.depth-card:focus-visible {
-      outline: 2px solid rgba(183, 192, 167, 0.72);
+    .console-card.is-depth:hover,
+    .console-card.is-depth:focus-visible {
+      box-shadow:
+        0 12px 26px rgba(0, 0, 0, 0.16),
+        0 0 0 1px rgba(88, 105, 91, 0.32);
+    }
+
+    .console-card.is-depth:focus-visible {
+      outline: 2px solid rgba(195, 212, 178, 0.72);
       outline-offset: 3px;
     }
 
-    .glass-card {
-      background: rgba(34, 37, 34, 0.97);
-      border: 1px solid rgba(202, 207, 193, 0.14);
-      box-shadow:
-        0 12px 30px rgba(0, 0, 0, 0.32),
-        inset 0 1px 0 rgba(255, 255, 255, 0.035);
-    }
-
-    .glass-card-bg {
-      background: rgba(29, 32, 30, 0.93);
-      border: 1px solid rgba(196, 201, 188, 0.09);
-      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.22);
-    }
-
-    .load-bar {
+    .focus-rule {
       position: absolute;
-      left: 0;
-      top: 32px;
-      bottom: 32px;
+      top: 0;
+      left: 22px;
+      height: 2px;
+      width: 46px;
+      border-radius: 0 0 2px 2px;
+      background: #c3d4b2;
+      opacity: 0.82;
+    }
+
+    .task-heading {
+      display: grid;
+      gap: 9px;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    .task-heading.is-focus {
+      gap: 12px;
+    }
+
+    .task-eyebrow,
+    .task-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      color: #a8b5a9;
+      font-size: 12px;
+      font-weight: 500;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .current-task-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .current-task-label::before {
       width: 6px;
-      border-radius: 0 4px 4px 0;
-      transition: background-color 0.3s ease;
+      height: 6px;
+      border-radius: 50%;
+      background: #c3d4b2;
+      content: '';
     }
 
-    .load-high {
-      background-color: #b87868;
+    .task-title {
+      max-height: 4lh;
+      overflow: auto;
+      margin: 0;
+      color: #eef2e9;
+      font-size: clamp(25px, 3.3vw, 34px);
+      font-weight: 650;
+      line-height: 1.24;
+      letter-spacing: -0.025em;
+      overflow-wrap: anywhere;
+      scrollbar-width: none;
     }
 
-    .load-low {
-      background-color: #82927a;
+    .task-title.is-depth {
+      max-height: 2lh;
+      color: #c7d0c5;
+      font-size: 16px;
+      line-height: 1.35;
+      letter-spacing: -0.01em;
+    }
+
+    .task-detail {
+      min-height: 0;
+      display: flex;
+      flex: 1;
+      flex-direction: column;
+      gap: 14px;
+      margin-top: 18px;
+    }
+
+    .load-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .load-label {
+      color: #a8b5a9;
+      font-size: 12px;
+      font-weight: 500;
+    }
+
+    .load-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      border: 1px solid #354238;
+      border-radius: 10px;
+      background: #17231c;
+    }
+
+    .load-choice {
+      min-width: 72px;
+      min-height: 44px;
+      padding: 0 12px;
+      border: 1px solid transparent;
+      border-radius: 7px;
+      color: #a8b5a9;
+      background: transparent;
+      font: inherit;
+      font-size: 12px;
+      cursor: pointer;
+      transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+
+    .load-choice.is-active {
+      border-color: #58695b;
+      color: #eef2e9;
+      background: #293a2f;
+    }
+
+    .task-copy {
+      min-height: 0;
+      flex: 1;
+      margin: 0;
+      overflow: auto;
+      color: #c7d0c5;
+      font-size: 14px;
+      line-height: 1.8;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+      scrollbar-width: none;
+    }
+
+    .task-copy.is-empty {
+      color: #a8b5a9;
+    }
+
+    .task-knowledge {
+      display: block;
+    }
+
+    .task-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding-top: 14px;
+      border-top: 1px solid #354238;
+    }
+
+    .task-complete,
+    .task-wait {
+      min-height: 44px;
+      border-radius: 8px;
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: transform 140ms ease, background-color 140ms ease, border-color 140ms ease;
+    }
+
+    .task-complete {
+      flex: 1;
+      border: 1px solid transparent;
+      color: #1c281e;
+      background: #c3d4b2;
+    }
+
+    .task-complete:hover { background: #d2dfc3; }
+    .task-complete:active { transform: translateY(1px); }
+
+    .task-wait {
+      min-width: 46px;
+      padding: 0 14px;
+      border: 1px solid #58695b;
+      color: #c7d0c5;
+      background: transparent;
+    }
+
+    .task-wait:hover { background: #293a2f; color: #eef2e9; }
+
+    .wait-controls {
+      position: relative;
+      display: flex;
+      align-items: center;
+      gap: 8px;
     }
 
     @keyframes detailFadeIn {
@@ -157,13 +341,10 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
       animation: detailFadeIn 220ms ease-out both;
     }
 
-    .focus-glow {
-      box-shadow:
-        0 14px 32px rgba(0, 0, 0, 0.34),
-        0 0 0 1px rgba(171, 181, 157, 0.16);
-    }
-
     .wait-menu {
+      position: absolute;
+      right: 0;
+      bottom: calc(100% + 8px);
       display: flex;
       flex-direction: column;
       gap: 2px;
@@ -176,6 +357,12 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
         transform 140ms var(--pk-ease-enter, ease),
         visibility 0s linear 140ms;
       visibility: hidden;
+      min-width: 180px;
+      padding: 8px;
+      border: 1px solid #354238;
+      border-radius: 12px;
+      background: #1b2620;
+      box-shadow: 0 12px 28px rgba(0, 0, 0, 0.22);
     }
 
     .wait-menu.visible {
@@ -184,6 +371,154 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
       transform: translateY(0) scale(1);
       transition-delay: 0s;
       visibility: visible;
+    }
+
+    .wait-menu-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 0 4px 4px;
+    }
+
+    .wait-menu-title {
+      color: #eef2e9;
+      font-size: 11px;
+      font-weight: 600;
+    }
+
+    .wait-menu-close {
+      min-width: 44px;
+      min-height: 44px;
+      border: 0;
+      border-radius: 8px;
+      color: #a8b5a9;
+      background: transparent;
+      font: inherit;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .wait-menu-close:hover { background: #293a2f; color: #eef2e9; }
+
+    .wait-preset {
+      width: 100%;
+      min-height: 44px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 8px;
+      color: #c7d0c5;
+      background: transparent;
+      font: inherit;
+      font-size: 12px;
+      text-align: left;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+
+    .wait-preset:hover { background: #293a2f; color: #eef2e9; }
+
+    .depth-body {
+      display: grid;
+      gap: 4px;
+      margin-top: 8px;
+    }
+
+    .depth-meta {
+      color: #a8b5a9;
+      font-size: 11px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .empty-state {
+      position: absolute;
+      inset: 0;
+      display: grid;
+      place-content: center;
+      justify-items: center;
+      gap: 12px;
+      color: #a8b5a9;
+      font-size: 13px;
+    }
+
+    .empty-state svg { width: 32px; height: 32px; opacity: 0.35; }
+    .switch-error { position: absolute; top: -38px; left: 50%; translate: -50% 0; color: #d0ae76; font-size: 12px; white-space: nowrap; }
+
+    :host([hidden]) { display: none; }
+    :host(.quiet-presentation) .console-card { border-radius: 18px; }
+    :host(.quiet-presentation) .console-card.is-depth:not(.is-animating) { visibility: hidden; }
+    :host(.quiet-presentation) .task-detail { gap: 14px; }
+    :host(.quiet-presentation) .wait-menu { max-height: min(56dvh, 392px); overflow-y: auto; }
+    @media (min-width: 980px) {
+      :host(.quiet-presentation) .console-card.is-depth:not(.is-animating) {
+        visibility: visible;
+        opacity: .94 !important;
+        filter: none !important;
+        cursor: pointer;
+      }
+      :host(.quiet-presentation) .console-card.is-depth:not(.is-animating)[data-pose="depth-1"] { translate: 0 -31px; }
+      :host(.quiet-presentation) .console-card.is-depth:not(.is-animating)[data-pose="depth-2"] { translate: 0 -63px; }
+      :host(.quiet-presentation) .console-card.is-depth:not(.is-animating)[data-pose="depth-3"] { translate: 0 -95px; }
+      :host(.quiet-presentation) .console-card.is-depth .task-title {
+        max-height: 18px;
+        overflow: hidden;
+        color: #d9e2d7;
+        font-size: 14px;
+        line-height: 18px;
+        white-space: nowrap;
+        text-overflow: ellipsis;
+      }
+      :host(.quiet-presentation) .console-card.is-depth .task-meta { display: none; }
+      :host(.quiet-presentation) .stack-perspective {
+        width: var(--dock-desktop-main-width) !important;
+        height: var(--dock-desktop-main-height) !important;
+      }
+      :host(.quiet-presentation) .console-card.is-focus {
+        padding: 28px 32px 24px !important;
+        border-radius: 12px;
+        box-shadow: 0 12px 36px rgb(0 0 0 / .12);
+      }
+      :host(.quiet-presentation) .focus-rule { display: none; }
+      :host(.quiet-presentation) .task-heading.is-focus { gap: 18px; }
+      :host(.quiet-presentation) .task-title { font-size: 32px; max-height: 2lh; }
+      :host(.quiet-presentation) .task-detail { margin-top: 14px; gap: 10px; }
+      :host(.quiet-presentation) .task-copy { order: 0; }
+      :host(.quiet-presentation) .task-knowledge { order: 1; }
+      :host(.quiet-presentation) .load-row { order: 2; justify-content: flex-end; gap: 8px; }
+      :host(.quiet-presentation) .load-label { display: none; }
+      :host(.quiet-presentation) .load-switch { padding: 0; border: 0; background: transparent; gap: 2px; }
+      :host(.quiet-presentation) .load-choice { min-width: 64px; padding-inline: 9px; font-size: 12px; }
+      :host(.quiet-presentation) .load-choice.is-active { background: #26372c; border-color: #354238; }
+      :host(.quiet-presentation) .task-actions { order: 3; }
+    }
+    :host(.spacious-mobile) .stack-perspective {
+      width: var(--dock-focus-mobile-width, calc(100vw - 24px)) !important;
+      height: var(--dock-focus-mobile-height, max(212px, calc(100dvh - 136px - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)))) !important;
+    }
+    :host(.spacious-mobile) { transform: translateY(calc((env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) / 2)); }
+    :host(.spacious-mobile.quiet-presentation) .console-card.is-depth:not(.is-animating) {
+      visibility: visible;
+      opacity: .94 !important;
+      filter: none !important;
+      cursor: pointer;
+    }
+    :host(.spacious-mobile.quiet-presentation) .console-card.is-depth:not(.is-animating)[data-pose="depth-1"] { translate: 0 -33px; }
+    :host(.spacious-mobile.quiet-presentation) .console-card.is-depth:not(.is-animating)[data-pose="depth-2"] { translate: 0 -67px; }
+    :host(.spacious-mobile.quiet-presentation) .console-card.is-depth:not(.is-animating)[data-pose="depth-3"] { translate: 0 -101px; }
+    :host(.spacious-mobile.quiet-presentation) .console-card.is-depth .task-title {
+      max-height: 18px; overflow: hidden; color: #d9e2d7; font-size: 14px; line-height: 18px;
+      white-space: nowrap; text-overflow: ellipsis;
+    }
+    :host(.spacious-mobile.quiet-presentation) .console-card.is-depth .task-meta { display: none; }
+    @media (min-width: 980px) and (max-height: 700px) {
+      :host(.quiet-presentation) { translate: 0 18px; }
+    }
+    :host(.spacious-mobile) .console-card.is-focus { padding: 18px 16px 14px !important; }
+    :host(.spacious-mobile) .task-heading .task-title { font-size: clamp(23px, 7.4vw, 31px); max-height: 4lh; overflow-y: auto; scrollbar-width: none; }
+    :host(.spacious-mobile) .task-detail { margin-bottom: 0; }
+    @media (max-height: 410px) {
+      :host(.spacious-mobile) .task-detail { padding-top: 6px; gap: 4px; }
+      :host(.spacious-mobile) .task-heading .task-title { max-height: 2lh; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -198,7 +533,7 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
   `],
   template: `
     <div
-      class="relative stack-perspective"
+      class="stack-perspective"
       [style.width.px]="cardSize().width"
       [style.height.px]="cardSize().height"
       [ngStyle]="motionStyle">
@@ -209,18 +544,16 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
         @let showFocusChrome = isFocusChrome(card, motion);
         @let showFocusDetail = isFocusDetailVisible(card, motion);
         <div
-          class="console-card absolute inset-0 rounded-3xl flex flex-col justify-between shadow-2xl"
+          class="console-card"
           [class.is-animating]="isAnimating"
-          [class.depth-card]="card.interactionEnabled && !showFocusChrome"
-          [ngClass]="{
-            'glass-card focus-glow': showFocusChrome,
-            'glass-card-bg': !showFocusChrome
-          }"
+          [class.is-focus]="showFocusChrome"
+          [class.is-depth]="card.interactionEnabled && !showFocusChrome"
+          [attr.data-pose]="!showFocusChrome ? card.poseKey : null"
           [style.z-index]="getRenderCardZIndex(card, motion)"
           [style.opacity]="getRenderCardOpacity(card, motion)"
           [style.transform]="getRenderCardTransform(card, motion)"
           [style.filter]="getRenderCardFilter(card, motion)"
-          [style.padding]="showFocusChrome ? '24px' : '20px 24px'"
+          [style.padding]="showFocusChrome ? '24px' : '18px 20px'"
           [style.--console-motion-duration]="motion ? motion.durationMs + 'ms' : null"
           [style.--console-motion-ease]="motion ? motion.easing : null"
           [style.--console-motion-from-transform]="motion ? poseTransform(motion.fromPoseKey) : null"
@@ -229,53 +562,52 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
           [style.--console-motion-to-opacity]="motion ? poseOpacity(motion.toPoseKey) : null"
           [style.--console-motion-from-filter]="motion ? poseFilter(motion.fromPoseKey) : null"
           [style.--console-motion-to-filter]="motion ? poseFilter(motion.toPoseKey) : null"
-          (click)="card.interactionEnabled && canMutate && !isAnimating ? onCardClick(card.entry) : null"
-          (keydown.enter)="card.interactionEnabled && canMutate && !isAnimating ? onCardClick(card.entry) : null"
+          (click)="card.interactionEnabled && canMutate ? onCardClick(card.entry) : null"
+          (keydown.enter)="card.interactionEnabled && canMutate ? onCardClick(card.entry) : null"
           (keydown.space)="card.interactionEnabled && canMutate && !isAnimating ? onBackgroundCardSpace($event, card.entry) : null"
           [attr.role]="card.interactionEnabled && canMutate && !isAnimating ? 'button' : null"
           [attr.tabindex]="card.interactionEnabled && canMutate && !isAnimating ? 0 : null"
           [attr.aria-label]="card.interactionEnabled && canMutate ? ('切换到任务：' + card.entry.title) : null"
           data-testid="dock-v3-console-card">
 
-          <div
-            class="load-bar"
-            [class.load-high]="card.entry.load === 'high'"
-            [class.load-low]="card.entry.load === 'low'">
-          </div>
+          @if (showFocusChrome) {
+            <span class="focus-rule" aria-hidden="true"></span>
+          }
 
-          <div class="ml-3">
+          <div class="task-heading" [class.is-focus]="showFocusChrome">
+            @if (showFocusChrome && quietPresentation) {
+              <div class="task-eyebrow">
+                <span class="current-task-label">当前任务</span>
+                @if (card.entry.expectedMinutes) { <span>{{ formatTime(card.entry.expectedMinutes) }}</span> }
+              </div>
+            }
             <h2
-              class="font-bold leading-tight"
-              [class.text-2xl]="showFocusChrome"
-              [class.text-stone-100]="showFocusChrome"
-              [class.text-lg]="!showFocusChrome"
-              [class.text-stone-300]="!showFocusChrome">
+              class="task-title"
+              [class.is-depth]="!showFocusChrome">
               {{ card.entry.title }}
             </h2>
-            <div class="text-stone-400 text-xs mt-2 font-mono flex items-center gap-2">
+            @if (!showFocusChrome || !quietPresentation) {
+            <div class="task-meta">
               <span>{{ card.entry.expectedMinutes ? formatTime(card.entry.expectedMinutes) : '未设置时间' }}</span>
               @if (card.entry.waitMinutes && !showFocusChrome) {
-                <span class="text-amber-500/60">⏳ {{ formatTime(card.entry.waitMinutes) }}</span>
+                <span>等待 {{ formatTime(card.entry.waitMinutes) }}</span>
               }
             </div>
+            }
           </div>
 
           @if (showFocusDetail) {
-            <div class="detail-fade ml-3 mb-2 flex flex-col gap-4 flex-1 min-h-0">
-              <div class="flex items-center justify-between gap-3" data-testid="dock-v3-load-control">
-                <span class="text-xs font-medium text-stone-400">认知负荷</span>
-                <div class="inline-flex items-center gap-1" role="group" aria-label="设置认知负荷">
+            <div class="task-detail detail-fade">
+              <div class="load-row" data-testid="dock-v3-load-control">
+                <span class="load-label">认知负荷</span>
+                <div class="load-switch" role="group" aria-label="设置认知负荷">
                   <button
                     type="button"
                     (click)="setLoad(card.taskId, 'low')"
                     [attr.aria-pressed]="card.entry.load === 'low'"
                     [disabled]="!canMutate || interactionLocked()"
-                    class="rounded-lg px-3 text-xs font-medium transition-colors"
-                    [class.bg-stone-600]="card.entry.load === 'low'"
-                    [class.bg-stone-800]="card.entry.load !== 'low'"
-                    [class.text-white]="card.entry.load === 'low'"
-                    [class.text-stone-400]="card.entry.load !== 'low'"
-                    style="min-height: 44px; min-width: 72px;"
+                    class="load-choice"
+                    [class.is-active]="card.entry.load === 'low'"
                     data-testid="dock-v3-load-low">
                     低负荷
                   </button>
@@ -284,30 +616,24 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
                     (click)="setLoad(card.taskId, 'high')"
                     [attr.aria-pressed]="card.entry.load === 'high'"
                     [disabled]="!canMutate || interactionLocked()"
-                    class="rounded-lg px-3 text-xs font-medium transition-colors"
-                    [class.bg-stone-600]="card.entry.load === 'high'"
-                    [class.bg-stone-800]="card.entry.load !== 'high'"
-                    [class.text-white]="card.entry.load === 'high'"
-                    [class.text-stone-400]="card.entry.load !== 'high'"
-                    style="min-height: 44px; min-width: 72px;"
+                    class="load-choice"
+                    [class.is-active]="card.entry.load === 'high'"
                     data-testid="dock-v3-load-high">
                     高负荷
                   </button>
                 </div>
               </div>
 
-              <div class="flex-1 text-sm text-stone-300 leading-relaxed border-l-2 border-stone-700 pl-3 overflow-auto hide-scrollbar">
+              <div class="task-copy" [class.is-empty]="!card.entry.detail">
                 @if (card.entry.detail) {
                   {{ card.entry.detail }}
                 } @else {
-                  <span class="text-stone-500">
-                    把任务写成能马上开始的下一步动作。
-                  </span>
+                  把任务写成能马上开始的下一步动作。
                 }
               </div>
 
               <app-knowledge-anchor
-                class="ml-3 block"
+                class="task-knowledge"
                 [taskId]="card.taskId"
                 [isMobile]="viewportSize().width <= 640"
                 [editable]="false"
@@ -315,37 +641,36 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
                 previewMode="deep-link-only">
               </app-knowledge-anchor>
 
-              <div class="flex items-center justify-between pt-4 border-t border-stone-800">
+              <div class="task-actions">
                 <button
                   type="button"
                   (click)="onComplete(card.taskId)"
                   [disabled]="!canMutate || interactionLocked()"
-                  class="px-5 py-2.5 bg-emerald-800 hover:bg-emerald-700 text-white text-sm font-medium rounded-xl transition-colors shadow-sm shadow-black/10 active:scale-95"
-                  style="min-height: 44px;"
+                  class="task-complete"
                   data-testid="dock-v3-complete-btn">
                   完成任务
                 </button>
 
-                <div class="flex items-center gap-2 relative" (mouseleave)="closeWaitPresets()">
+                <div class="wait-controls">
                   <button
                     type="button"
                     (click)="toggleWaitPresets(card.taskId)"
                     [disabled]="!canMutate || interactionLocked()"
-                    class="px-3 py-2 rounded-xl bg-stone-800 hover:bg-stone-700 text-stone-400 hover:text-stone-300 transition-colors text-sm"
-                    style="min-height: 46px; min-width: 46px;"
+                    class="task-wait"
+                    [attr.aria-expanded]="isWaitPresetVisible(card.taskId)"
                     data-testid="dock-v3-wait-trigger">
-                    ⏱ 等待
+                    等待
                   </button>
 
                   <div
-                    class="wait-menu absolute bottom-full right-0 mb-2 min-w-[180px] rounded-2xl border border-stone-700 bg-stone-800/95 p-2 shadow-2xl backdrop-blur-sm"
+                    class="wait-menu"
                     [class.visible]="isWaitPresetVisible(card.taskId)"
                     data-testid="dock-v3-wait-menu">
-                    <div class="mb-2 flex items-center justify-between px-1">
-                      <span class="text-[10px] font-semibold tracking-wide text-stone-200">先挂起多久？</span>
+                    <div class="wait-menu-head">
+                      <span class="wait-menu-title">先挂起多久？</span>
                       <button
                         type="button"
-                        class="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-xl px-2 py-2 text-[10px] text-stone-400 hover:bg-stone-700 hover:text-stone-200"
+                        class="wait-menu-close"
                         (click)="closeWaitPresets()"
                         data-testid="dock-v3-wait-close">
                         关闭
@@ -356,8 +681,7 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
                         type="button"
                         (click)="onWait(card.taskId, preset.minutes)"
                         [disabled]="!canMutate || interactionLocked()"
-                        class="w-full rounded-xl px-3 py-2 text-left text-[11px] text-stone-300 transition-colors hover:bg-stone-700 whitespace-nowrap"
-                        style="min-height: 44px;"
+                        class="wait-preset"
                         data-testid="dock-v3-wait-preset">
                         {{ preset.label }}
                       </button>
@@ -372,18 +696,23 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
       }
 
       @if (renderCards().length === 0) {
-        <div class="absolute inset-0 flex flex-col items-center justify-center text-stone-500 text-sm gap-3">
-          <svg class="w-8 h-8 opacity-30" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+        <div class="empty-state">
+          <svg fill="none" viewBox="0 0 24 24" stroke="currentColor">
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5"
               d="M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10" />
           </svg>
           将任务拖入停泊坞开始专注
         </div>
       }
+      @if (switchError()) { <div class="switch-error" role="status">切换未完成，请重试</div> }
     </div>
   `,
 })
 export class DockConsoleStackComponent implements OnDestroy {
+  @Input() spaciousMobile = false;
+  private readonly quietState = signal(false);
+  @Input() set quietPresentation(value: boolean) { this.quietState.set(value); }
+  get quietPresentation(): boolean { return this.quietState(); }
   readonly engine = inject(DockEngineService);
   readonly motionStyle: Record<string, string> = {
     '--console-stack-settle-ms': `${Math.max(
@@ -400,7 +729,7 @@ export class DockConsoleStackComponent implements OnDestroy {
     const compact = viewport.width <= 640;
     const width = compact
       ? Math.min(PARKING_CONFIG.CONSOLE_CARD_WIDTH, Math.max(280, viewport.width - 40))
-      : PARKING_CONFIG.CONSOLE_CARD_WIDTH;
+      : this.quietState() && viewport.width >= 1150 ? 420 : PARKING_CONFIG.CONSOLE_CARD_WIDTH;
     const height = compact
       ? Math.min(PARKING_CONFIG.CONSOLE_CARD_HEIGHT, Math.max(336, viewport.height - 440))
       : PARKING_CONFIG.CONSOLE_CARD_HEIGHT;
@@ -410,6 +739,7 @@ export class DockConsoleStackComponent implements OnDestroy {
   readonly waitPresets = WAIT_PRESETS.filter(preset => preset.minutes !== null && preset.minutes > 0);
   readonly waitPresetTaskId = signal<string | null>(null);
   readonly interactionLocked = signal(false);
+  readonly switchError = signal(false);
   readonly renderCards = signal<ConsoleRenderCard[]>([]);
   readonly motionStateMap = signal<Record<string, ConsoleCardMotionState>>({});
   private readonly overrideEntriesState = signal<DockEntry[] | null>(null);
@@ -434,6 +764,8 @@ export class DockConsoleStackComponent implements OnDestroy {
    * key, and applyMotionBatch only needs its token to match at settle time.
    */
   private motionBatchCounter = 0;
+  private switchRequestCounter = 0;
+  private switchErrorTimer: ReturnType<typeof setTimeout> | null = null;
   private lastHandledRadarInsertId: string | null = null;
 
   @HostListener('window:resize')
@@ -446,11 +778,22 @@ export class DockConsoleStackComponent implements OnDestroy {
     this.closeWaitPresets();
   }
 
+  @HostListener('document:pointerdown', ['$event'])
+  onWaitOutside(event: PointerEvent): void {
+    if (this.waitPresetTaskId() && event.target instanceof Element && !event.target.closest('.wait-controls')) {
+      this.closeWaitPresets();
+    }
+  }
+
   readonly stackEntries = computed(() => this.overrideEntriesState() ?? this.engine.consoleVisibleEntries());
   readonly visibleStackEntries = this.stackEntries;
 
   private readonly stableRenderSyncEffect = effect(() => {
     const entries = this.stackEntries();
+    if (this.overrideEntriesState()) {
+      untracked(() => this.renderCards.set(createStableConsoleRenderCards(entries)));
+      return;
+    }
     const currentRadarInsertId = this.engine.lastRadarInsertedTaskId();
     const hasActiveMotion = Object.keys(this.motionStateMap()).length > 0;
     if (hasActiveMotion) return;
@@ -464,8 +807,7 @@ export class DockConsoleStackComponent implements OnDestroy {
     if (this.overrideEntriesState()) return;
     const insertedId = this.engine.lastRadarInsertedTaskId();
     const postEntries = this.stackEntries();
-    const hasActiveMotion = Object.keys(this.motionStateMap()).length > 0;
-    if (!insertedId || hasActiveMotion || insertedId === this.lastHandledRadarInsertId) return;
+    if (!insertedId || insertedId === this.lastHandledRadarInsertId) return;
 
     untracked(() => {
       // H-7 fix: 提前设置标记，防止动画中断后重复触发
@@ -492,6 +834,10 @@ export class DockConsoleStackComponent implements OnDestroy {
     if (this.interactionLockTimer !== null) {
       clearTimeout(this.interactionLockTimer);
       this.interactionLockTimer = null;
+    }
+    if (this.switchErrorTimer !== null) {
+      clearTimeout(this.switchErrorTimer);
+      this.switchErrorTimer = null;
     }
   }
 
@@ -595,11 +941,42 @@ export class DockConsoleStackComponent implements OnDestroy {
   }
 
   onCardClick(entry: DockEntry): void {
-    if (!this.canMutate || this.interactionLocked()) return;
-    const preEntries = this.snapshotStableEntries();
-    this.engine.switchToTask(entry.taskId);
+    if (!this.canMutate) return;
+    const current = this.stackEntries().find(item => item.status === 'focusing');
+    if (current?.taskId === entry.taskId) return;
+    const preEntries = this.stackEntries();
+    const requestToken = ++this.switchRequestCounter;
+    this.switchError.set(false);
+    if (this.switchErrorTimer !== null) {
+      clearTimeout(this.switchErrorTimer);
+      this.switchErrorTimer = null;
+    }
+    const pending = this.engine.switchToTask(entry.taskId) as Promise<boolean> | undefined;
+    if (!this.stackEntries().some(item => item.taskId === entry.taskId && item.status === 'focusing')) return;
     const batch = buildSwitchConsoleMotionBatch(preEntries, this.stackEntries(), entry.taskId);
     this.applyMotionBatch(batch);
+    if (pending && typeof pending.then === 'function') {
+      void pending.then(accepted => {
+        if (requestToken !== this.switchRequestCounter) return;
+        if (accepted) return;
+        this.showSwitchFailure();
+      }).catch(() => {
+        if (requestToken !== this.switchRequestCounter) return;
+        this.showSwitchFailure();
+      });
+    }
+  }
+
+  private showSwitchFailure(): void {
+    this.clearMotionTimer();
+    this.motionStateMap.set({});
+    this.renderCards.set(createStableConsoleRenderCards(this.stackEntries()));
+    this.switchError.set(true);
+    if (this.switchErrorTimer !== null) clearTimeout(this.switchErrorTimer);
+    this.switchErrorTimer = setTimeout(() => {
+      this.switchErrorTimer = null;
+      this.switchError.set(false);
+    }, 3200);
   }
 
   onBackgroundCardSpace(event: KeyboardEvent, entry: DockEntry): void {
@@ -642,8 +1019,10 @@ export class DockConsoleStackComponent implements OnDestroy {
     batch: ConsoleCardMotionBatch,
     afterSettle?: () => void,
   ): void {
-    if (batch.motions.length === 0) {
-      this.renderCards.set(batch.renderCards);
+    const skipMotion = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (batch.motions.length === 0 || skipMotion) {
+      if (skipMotion) this.clearMotionTimer();
+      this.renderCards.set(skipMotion ? createStableConsoleRenderCards(this.stackEntries()) : batch.renderCards);
       this.motionStateMap.set({});
       afterSettle?.();
       return;

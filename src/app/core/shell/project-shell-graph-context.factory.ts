@@ -7,6 +7,7 @@ import { ActivatedRoute, Router } from '@angular/router';
 
 import { FEATURE_FLAGS } from '../../../config/feature-flags.config';
 import { DockEngineService } from '../../../services/dock-engine.service';
+import { FocusDockLeaderService } from '../../../services/focus-dock-leader.service';
 import { HandoffCoordinatorService } from '../../../services/handoff-coordinator.service';
 import { LaunchSnapshotService } from '../../../services/launch-snapshot.service';
 import { LoggerService } from '../../../services/logger.service';
@@ -22,6 +23,7 @@ import { FlowCommandService } from '../../features/flow/services/flow-command.se
 export interface ProjectShellGraphContext {
   destroyRef: DestroyRef;
   dockEngine: DockEngineService;
+  focusLeader: FocusDockLeaderService;
   flowCommand: FlowCommandService;
   flowIntentLazyLoadEnabled: boolean;
   flowStateAwareRestoreEnabled: boolean;
@@ -47,6 +49,7 @@ export function createProjectShellGraphContext(): ProjectShellGraphContext {
   return {
     destroyRef: inject(DestroyRef),
     dockEngine: inject(DockEngineService),
+    focusLeader: inject(FocusDockLeaderService),
     flowCommand: inject(FlowCommandService),
     flowIntentLazyLoadEnabled: FEATURE_FLAGS.FLOW_INTENT_LAZYLOAD_V1,
     flowStateAwareRestoreEnabled: FEATURE_FLAGS.FLOW_STATE_AWARE_RESTORE_V2,

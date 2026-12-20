@@ -22,6 +22,8 @@ import {
   MergeResult,
 } from './conflict-resolution.types';
 import { collectKeepBothTasks } from './conflict-resolution-keep-both.helpers';
+import { ConnectionMergeBlockedError } from '../utils/connection-merge-blocked-error';
+import type { ConnectionMergeIssue } from '../utils/connection-merge';
 import {
   appendUnprocessedRemoteTasks as appendUnprocessedRemoteTasksPure,
   createTaskMergeState,
@@ -40,6 +42,17 @@ export type {
   ConflictResolutionStrategy,
   MergeResult
 } from './conflict-resolution.types';
+
+type ConnectionChoiceMap = NonNullable<ConflictResolutionPlan['connectionChoices']>;
+
+class InvalidConnectionResolutionPlanError extends Error {
+  readonly name = 'InvalidConnectionResolutionPlanError';
+  readonly code = 'INVALID_CONNECTION_RESOLUTION_PLAN';
+
+  constructor(readonly issues: Array<Record<string, unknown>>) {
+    super(issues.map(issue => String(issue['message'] ?? '连接选择无效')).join('; '));
+  }
+}
 
 type ProjectMergeCollections = {
   localTasks: Task[];
@@ -108,7 +121,7 @@ export class ConflictResolutionService {
 
     switch (strategy) {
       case 'local':
-        return success(this.resolveWithLocalVersion(localProject, remoteProject));
+        return await this.resolveWithLocalVersionGuarded(projectId, localProject, remoteProject);
 
       case 'remote':
         return this.resolveWithRemoteVersion(remoteProject);
@@ -118,8 +131,61 @@ export class ConflictResolutionService {
 
       default:
         this.logger.warn('[LWW] 未知策略，默认使用本地', { strategy });
-        return success(this.resolveWithLocalVersion(localProject, remoteProject));
+        return await this.resolveWithLocalVersionGuarded(projectId, localProject, remoteProject);
     }
+  }
+
+  private async resolveWithLocalVersionGuarded(
+    projectId: string,
+    localProject: Project,
+    remoteProject?: Project,
+  ): Promise<Result<Project, OperationError>> {
+    const tombstones = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+    const taskIds = this.localTombstonedTaskIds(localProject, tombstones.ids);
+    if (taskIds.length > 0) return this.remoteTombstoneFailure(projectId, 'local', taskIds);
+    return success(this.resolveWithLocalVersion(localProject, remoteProject));
+  }
+
+  private localTombstonedTaskIds(
+    project: Project | undefined,
+    tombstoneIds: ReadonlySet<string>,
+  ): string[] {
+    return [...new Set((project?.tasks ?? [])
+      .map(task => task.id)
+      .filter(id => tombstoneIds.has(id)))]
+      .sort();
+  }
+
+  private planBlockedTombstoneIds(
+    localProject: Project,
+    tombstoneIds: ReadonlySet<string>,
+    plan: ConflictResolutionPlan,
+  ): string[] {
+    const localTaskIds = new Set(localProject.tasks.map(task => task.id));
+    return [...new Set([...tombstoneIds]
+      .filter(id => localTaskIds.has(id) && plan.taskChoices?.[id] !== 'remote'))]
+      .sort();
+  }
+
+  private remoteTombstoneFailure(
+    projectId: string,
+    action: 'local' | 'merge' | 'plan',
+    taskIds: string[],
+  ): Result<Project, OperationError> {
+    return failure(
+      ErrorCodes.SYNC_CONFLICT,
+      '云端任务已永久删除，不能以原 ID 保留本地版本。请选择云端删除，或先导出本地版本。',
+      {
+        failureKind: 'remote-tombstone-blocked',
+        uiCode: 'TASK_REMOTE_TOMBSTONE_BLOCKED',
+        projectId,
+        action,
+        taskIds,
+        originalEvidenceRetained: true,
+        requiredDecision: 'choose-cloud-deletion-or-export-local',
+        actions: ['use-remote', 'export-conflict-evidence'],
+      },
+    );
   }
 
   private resolveWithLocalVersion(
@@ -154,14 +220,53 @@ export class ConflictResolutionService {
     }
 
     const tombstoneResult = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
-    const mergeResult = this.smartMerge(
-      localProject,
-      remoteProject,
-      createTaskTombstoneSnapshot(tombstoneResult.ids, tombstoneResult.deletedAtByTaskId),
-      tombstoneResult.localCacheOnly,
-    );
-    this.notifySmartMergeResult(mergeResult, tombstoneResult.localCacheOnly, tombstoneResult.ids.size);
-    return success(this.prepareResolutionWrite(mergeResult.project, remoteProject, true));
+    const tombstoneTaskIds = [...new Set([
+      ...this.localTombstonedTaskIds(localProject, tombstoneResult.ids),
+      ...this.localTombstonedTaskIds(remoteProject, tombstoneResult.ids),
+    ])].sort();
+    if (tombstoneTaskIds.length > 0) {
+      return this.remoteTombstoneFailure(projectId, 'merge', tombstoneTaskIds);
+    }
+    try {
+      const mergeResult = this.smartMerge(
+        localProject,
+        remoteProject,
+        createTaskTombstoneSnapshot(tombstoneResult.ids, tombstoneResult.deletedAtByTaskId),
+        tombstoneResult.localCacheOnly,
+      );
+      this.notifySmartMergeResult(mergeResult, tombstoneResult.localCacheOnly, tombstoneResult.ids.size);
+      return success(this.prepareResolutionWrite(mergeResult.project, remoteProject, true));
+    } catch (error) {
+      return this.toStructuredMergeFailure(error, projectId, 'merge');
+    }
+  }
+
+  private toStructuredMergeFailure(
+    error: unknown,
+    projectId: string,
+    action: 'merge' | 'plan',
+  ): Result<Project, OperationError> {
+    if (error instanceof InvalidConnectionResolutionPlanError) {
+      this.logger.warn('连接解决计划无效，保留双边原始证据', { projectId, action, issues: error.issues });
+      return failure(ErrorCodes.SYNC_CONFLICT, '连接选择无效，未写入任何一侧', {
+        failureKind: 'invalid-connection-resolution-plan',
+        projectId,
+        action,
+        issues: error.issues,
+        originalEvidenceRetained: true,
+        requiredDecision: 'retry-with-valid-connection-choice',
+      });
+    }
+    if (!(error instanceof ConnectionMergeBlockedError)) throw error;
+    this.logger.warn('严格连接合并被阻止，保留双边原始证据', { projectId, action, issues: error.issues });
+    return failure(ErrorCodes.SYNC_CONFLICT, '连接身份无法安全自动合并', {
+      failureKind: 'strict-connection-merge-blocked',
+      projectId,
+      action,
+      issues: error.issues,
+      originalEvidenceRetained: true,
+      requiredDecision: 'local-remote-or-export',
+    });
   }
 
   private notifySmartMergeResult(mergeResult: MergeResult, localCacheOnly: boolean, tombstoneCount: number): void {
@@ -199,13 +304,20 @@ export class ConflictResolutionService {
     }
 
     const tombstoneResult = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
-    const mergeResult = this.mergeWithResolutionPlan(
-      localProject,
-      remoteProject,
-      createTaskTombstoneSnapshot(tombstoneResult.ids, tombstoneResult.deletedAtByTaskId),
-      plan,
-      tombstoneResult.localCacheOnly,
-    );
+    const blockedTaskIds = this.planBlockedTombstoneIds(localProject, tombstoneResult.ids, plan);
+    if (blockedTaskIds.length > 0) return this.remoteTombstoneFailure(projectId, 'plan', blockedTaskIds);
+    let mergeResult: MergeResult;
+    try {
+      mergeResult = this.mergeWithResolutionPlan(
+        localProject,
+        remoteProject,
+        createTaskTombstoneSnapshot(tombstoneResult.ids, tombstoneResult.deletedAtByTaskId),
+        plan,
+        tombstoneResult.localCacheOnly,
+      );
+    } catch (error) {
+      return this.toStructuredMergeFailure(error, projectId, 'plan');
+    }
 
     const resolvedProject = this.prepareResolutionWrite(mergeResult.project, remoteProject, true);
     if (mergeResult.issues.length > 0) {
@@ -238,6 +350,13 @@ export class ConflictResolutionService {
     remoteProject?: Project
   ): Promise<Result<Project, OperationError>> {
     this.logger.info('[KeepBoth] 保留两者', { projectId });
+
+    const tombstones = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+    const taskIds = [...new Set([
+      ...this.localTombstonedTaskIds(localProject, tombstones.ids),
+      ...this.localTombstonedTaskIds(remoteProject, tombstones.ids),
+    ])].sort();
+    if (taskIds.length > 0) return this.remoteTombstoneFailure(projectId, 'merge', taskIds);
     
     if (!remoteProject) {
       // 没有远程版本，直接使用本地
@@ -255,15 +374,19 @@ export class ConflictResolutionService {
     // 合并 connections（Tombstone Wins 策略，确保删除状态不被逆转）
     const localConnections = Array.isArray(localProject.connections) ? localProject.connections : [];
     const remoteConnections = Array.isArray(remoteProject.connections) ? remoteProject.connections : [];
-    const resolvedProject = this.buildKeepBothProject(
-      localProject,
-      remoteProject,
-      mergedTasks,
-      localConnections,
-      remoteConnections,
-    );
+    try {
+      const resolvedProject = this.buildKeepBothProject(
+        localProject,
+        remoteProject,
+        mergedTasks,
+        localConnections,
+        remoteConnections,
+      );
 
-    return success(this.prepareResolutionWrite(resolvedProject, remoteProject, true));
+      return success(this.prepareResolutionWrite(resolvedProject, remoteProject, true));
+    } catch (error) {
+      return this.toStructuredMergeFailure(error, projectId, 'merge');
+    }
   }
 
   private buildKeepBothProject(
@@ -412,6 +535,10 @@ export class ConflictResolutionService {
     this.mergeSharedSmartTask(localTask, remoteTask, projectId, state);
   }
 
+  private hasPermanentTombstone(taskId: string, tombstones: TaskTombstones): boolean {
+    return 'ids' in tombstones ? tombstones.ids.has(taskId) : tombstones.has(taskId);
+  }
+
   private skipTombstoneTask(
     task: Task,
     tombstoneIds: TaskTombstones,
@@ -528,6 +655,175 @@ export class ConflictResolutionService {
     });
   }
 
+  private validateConnectionChoices(
+    local: Project['connections'],
+    remote: Project['connections'],
+    choices: ConnectionChoiceMap | undefined,
+  ): Map<string, 'local' | 'remote'> {
+    if (choices === undefined) return new Map();
+    if (!choices || typeof choices !== 'object' || Array.isArray(choices)) {
+      this.invalidConnectionPlan('connectionChoices 必须是 connection.id -> local/remote 的对象');
+    }
+
+    const localIds = new Set(local.map(connection => connection.id));
+    const remoteIds = new Set(remote.map(connection => connection.id));
+    const validated = new Map<string, 'local' | 'remote'>();
+    for (const [id, side] of Object.entries(choices)) {
+      if (!id) this.invalidConnectionPlan('connectionChoices 包含空 connection.id');
+      if (side !== 'local' && side !== 'remote') {
+        this.invalidConnectionPlan(`连接 ${id} 的选择必须是 local 或 remote`, { id, side });
+      }
+      if (side === 'local' && !localIds.has(id)) {
+        this.invalidConnectionPlan(`连接 ${id} 不存在于本地，不能选择 local`, { id, side });
+      }
+      if (side === 'remote' && !remoteIds.has(id)) {
+        this.invalidConnectionPlan(`连接 ${id} 不存在于云端，不能选择 remote`, { id, side });
+      }
+      validated.set(id, side);
+    }
+    return validated;
+  }
+
+  private invalidConnectionPlan(message: string, details: Record<string, unknown> = {}): never {
+    throw new InvalidConnectionResolutionPlanError([{
+      code: 'connection-resolution-choice-invalid',
+      message,
+      ...details,
+    }]);
+  }
+
+  private mergePlannedConnections(
+    local: Project['connections'],
+    remote: Project['connections'],
+    choices: ConnectionChoiceMap | undefined,
+    issues: string[],
+  ): Project['connections'] {
+    const explicit = this.validateConnectionChoices(local, remote, choices);
+    let nextLocal = [...local];
+    let nextRemote = [...remote];
+
+    for (const [id, side] of explicit) {
+      const chosenConnections = side === 'local' ? nextLocal : nextRemote;
+      const oppositeConnections = side === 'local' ? nextRemote : nextLocal;
+      if (chosenConnections.some(connection => connection.id === id && !connection.deletedAt)
+        && oppositeConnections.some(connection => connection.id === id && connection.deletedAt)) {
+        this.invalidConnectionPlan(
+          `连接 ${id} 在另一侧已有删除标记，不能用活跃记录覆盖 tombstone`,
+          { id, side },
+        );
+      }
+      if (side === 'local') {
+        const before = nextRemote.length;
+        nextRemote = nextRemote.filter(connection => connection.id !== id);
+        if (before !== nextRemote.length) {
+          issues.push(`连接 ${id} 按计划保留本地；云端同名记录仍保留在冲突原件`);
+        }
+      } else {
+        const before = nextLocal.length;
+        nextLocal = nextLocal.filter(connection => connection.id !== id);
+        if (before !== nextLocal.length) {
+          issues.push(`连接 ${id} 按计划保留云端；本地同名记录仍保留在冲突原件`);
+        }
+      }
+    }
+
+    try {
+      return this.conflictDetection.mergeConnections(nextLocal, nextRemote);
+    } catch (error) {
+      if (!(error instanceof ConnectionMergeBlockedError)) throw error;
+      const endpointResolved = this.applyEndpointConnectionChoices(
+        nextLocal,
+        nextRemote,
+        explicit,
+        error.issues,
+        issues,
+      );
+      if (!endpointResolved) throw error;
+      return this.conflictDetection.mergeConnections(endpointResolved.local, endpointResolved.remote);
+    }
+  }
+
+  private selectEndpointConnectionSide(
+    local: Project['connections'],
+    remote: Project['connections'],
+    choices: Map<string, 'local' | 'remote'>,
+    issue: Extract<ConnectionMergeIssue, { code: 'connection-endpoint-identity-conflict' }>,
+  ): { side: 'local' | 'remote'; keepId: string } | null {
+    const candidateIds = new Set(issue.candidateIds);
+    const selectedSides = new Set<'local' | 'remote'>();
+    for (const id of candidateIds) {
+      const side = choices.get(id);
+      if (!side) continue;
+      const matches = (side === 'local' ? local : remote).some(connection =>
+        connection.id === id && !connection.deletedAt
+        && connection.source === issue.source && connection.target === issue.target,
+      );
+      if (matches) selectedSides.add(side);
+    }
+    if (selectedSides.size === 0) return null;
+    if (selectedSides.size > 1) {
+      this.invalidConnectionPlan(
+        `连接 ${issue.source} → ${issue.target} 不能同时选择本地和云端`,
+        { source: issue.source, target: issue.target, candidateIds: issue.candidateIds },
+      );
+    }
+
+    const side = [...selectedSides][0];
+    const sideRecords = (side === 'local' ? local : remote).filter(connection =>
+      candidateIds.has(connection.id) && !connection.deletedAt
+      && connection.source === issue.source && connection.target === issue.target,
+    );
+    if (sideRecords.length !== 1) {
+      this.invalidConnectionPlan(
+        `连接 ${issue.source} → ${issue.target} 的${side === 'local' ? '本地' : '云端'}候选不唯一`,
+        { source: issue.source, target: issue.target, candidateIds: issue.candidateIds, side },
+      );
+    }
+    return { side, keepId: sideRecords[0].id };
+  }
+
+  private dropEndpointCandidates(
+    connections: Project['connections'],
+    issue: Extract<ConnectionMergeIssue, { code: 'connection-endpoint-identity-conflict' }>,
+    droppedIds: Set<string>,
+  ): Project['connections'] {
+    const candidateIds = new Set(issue.candidateIds);
+    return connections.filter(connection => {
+      const remove = candidateIds.has(connection.id) && !connection.deletedAt
+        && connection.source === issue.source && connection.target === issue.target;
+      if (remove) droppedIds.add(connection.id);
+      return !remove;
+    });
+  }
+
+  private applyEndpointConnectionChoices(
+    local: Project['connections'],
+    remote: Project['connections'],
+    choices: Map<string, 'local' | 'remote'>,
+    mergeIssues: readonly ConnectionMergeIssue[],
+    issues: string[],
+  ): { local: Project['connections']; remote: Project['connections'] } | null {
+    let nextLocal = local;
+    let nextRemote = remote;
+    let changed = false;
+
+    for (const issue of mergeIssues) {
+      if (issue.code !== 'connection-endpoint-identity-conflict') continue;
+      const selected = this.selectEndpointConnectionSide(nextLocal, nextRemote, choices, issue);
+      if (!selected) continue;
+      const droppedIds = new Set<string>();
+      if (selected.side === 'local') nextRemote = this.dropEndpointCandidates(nextRemote, issue, droppedIds);
+      else nextLocal = this.dropEndpointCandidates(nextLocal, issue, droppedIds);
+      issues.push(
+        `连接 ${issue.source} → ${issue.target} 按计划保留${selected.side === 'local' ? '本地' : '云端'} ${selected.keepId}`
+        + `；未选候选 ${[...droppedIds].join(', ') || '无'} 仍保留在冲突原件`,
+      );
+      changed = true;
+    }
+
+    return changed ? { local: nextLocal, remote: nextRemote } : null;
+  }
+
   private buildValidatedMergedProject(
     local: Project,
     remote: Project,
@@ -535,8 +831,11 @@ export class ConflictResolutionService {
     localConnections: Project['connections'],
     remoteConnections: Project['connections'],
     issues: string[],
+    connectionChoices?: ConnectionChoiceMap,
   ): Project {
-    const mergedConnections = this.conflictDetection.mergeConnections(localConnections, remoteConnections);
+    const mergedConnections = connectionChoices === undefined
+      ? this.conflictDetection.mergeConnections(localConnections, remoteConnections)
+      : this.mergePlannedConnections(localConnections, remoteConnections, connectionChoices, issues);
     const mergedProject: Project = {
       ...local,
       tasks: mergedTasks,
@@ -583,6 +882,7 @@ export class ConflictResolutionService {
       collections.localConnections,
       collections.remoteConnections,
       state.issues,
+      plan.connectionChoices,
     );
 
     return {
@@ -602,11 +902,17 @@ export class ConflictResolutionService {
     state: TaskMergeState,
   ): void {
     state.processedIds.add(localTask.id);
+    const choice = taskChoices[localTask.id];
+
+    // An explicit remote choice must exclude a permanent tombstone even when
+    // the local row was edited after the tombstone. The same ID is not
+    // restorable; never let a newer local timestamp turn this into a silent
+    // local retention path.
+    if (choice === 'remote' && this.hasPermanentTombstone(localTask.id, tombstoneIds)) return;
 
     if (this.skipTombstoneTask(localTask, tombstoneIds, state)) return;
 
     const remoteTask = remoteTaskMap.get(localTask.id);
-    const choice = taskChoices[localTask.id];
     if (!remoteTask && choice === 'remote') return;
     if (this.keepConservativePlannedTask(localTask, remoteTask, tombstoneIds, tombstoneQueryFailed, state)) return;
     if (this.keepSoftDeletedLocalTask(localTask, remoteTask, state, 'selectiveMerge')) return;

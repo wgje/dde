@@ -85,6 +85,7 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     const resultBackdrop = result.nativeElement.querySelector('[data-testid="dock-v3-focus-backdrop"]') as HTMLElement;
     expect(resultScene.getAttribute('data-scrim')).toBe('off');
     expect(resultBackdrop.style.pointerEvents).toBe('none');
+    expect((result.nativeElement.querySelector('app-dock-focus-scene') as HTMLElement).classList.contains('quiet-presentation')).toBe(true);
     result.destroy();
   });
 
@@ -118,7 +119,16 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     await fixture.whenStable();
     fixture.detectChanges();
     expect(memory.deletedTasks()).toHaveLength(1);
-    expect(fixture.nativeElement.textContent).toContain('恢复失败');
+    await vi.waitFor(() => {
+      fixture.detectChanges();
+      expect(fixture.nativeElement.textContent).toContain('任务连线已变化，请重新打开恢复计划核对。');
+    });
+  });
+  it('shows the connection refusal on initial mount and retains the deleted task', () => {
+    const fixture = render('recovery', 'restore-connection-changed');
+    expect(fixture.nativeElement.querySelector('app-trash-modal')).not.toBeNull();
+    expect(fixture.nativeElement.textContent).toContain('任务连线已变化，请重新打开恢复计划核对。');
+    expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(1);
   });
   it('renders real daily-slot actions and changes only local progress', async () => {
     const fixture = render('focus', 'daily');
@@ -127,6 +137,18 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     expect(complete).not.toBeNull();
     complete.click(); await fixture.whenStable(); fixture.detectChanges();
     expect(fixture.componentInstance.memory.availableDailySlots()[0].todayCompletedCount).toBe(2);
+  });
+  it('opens the real daily-slot add form directly from the ready state', () => {
+    const fixture = render('focus', 'daily-add');
+    const title = fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-title-input"]') as HTMLInputElement;
+    const count = fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-count-input"]') as HTMLInputElement;
+    expect(title).toBeTruthy();
+    expect(count).toBeTruthy();
+    expect(title.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('日常任务');
+    expect(title.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(count.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('每日');
+    expect(count.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(count.parentElement?.querySelector('.daily-count-unit')?.textContent?.trim()).toBe('次');
   });
   it('shows daily-completed result without issuing a completion action', () => {
     const fixture = render('focus', 'daily-completed');
@@ -143,6 +165,15 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     const toggle = fixture.nativeElement.querySelector('[data-testid="settings-gate-toggle"]') as HTMLButtonElement;
     toggle.click(); fixture.detectChanges();
     expect(fixture.componentInstance.focusPreferences().gateEnabled).toBe(false);
+  });
+  it('renders outlined routine title and count fields on first render', () => {
+    const fixture = render('settings', 'routines');
+    const title = fixture.nativeElement.querySelector('.settings-routine-title') as HTMLElement;
+    const count = fixture.nativeElement.querySelector('.settings-routine-count') as HTMLElement;
+    expect(title.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('日常任务');
+    expect(title.querySelector('input')?.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(count.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('次数');
+    expect(count.querySelector('input')?.classList.contains('nf-outlined-field-control')).toBe(true);
   });
   it('uses extracted real routine controls with local progress', async () => {
     const fixture = render('settings', 'routines');
@@ -214,7 +245,7 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
         }
       }
     }
-    expect(fixture.nativeElement.querySelectorAll('.settings-transfer-actions')).toHaveLength(3);
+    expect(fixture.nativeElement.querySelectorAll('.settings-transfer-actions')).toHaveLength(4);
     expect(fixture.nativeElement.querySelector('.settings-routines-add-row')).not.toBeNull();
     expect(read).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
@@ -237,10 +268,94 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     const fixture = render('settings', 'data');
     const fileRead = vi.spyOn(HTMLInputElement.prototype, 'click');
     const button = fixture.nativeElement.querySelector('[data-testid="settings-data-safety-restore"]') as HTMLButtonElement;
+    const deviceOriginal = fixture.nativeElement.querySelector('[data-testid="settings-device-local-original-export"]') as HTMLButtonElement;
+    expect(deviceOriginal).not.toBeNull();
+    expect(deviceOriginal.disabled).toBe(false);
+    expect(deviceOriginal.textContent).toContain('设备原件');
     button.click(); fixture.detectChanges(); TestBed.flushEffects(); fixture.detectChanges();
     expect(fixture.componentInstance.restoreStep()).toBe('preview');
     expect(fileRead).not.toHaveBeenCalled();
     fileRead.mockRestore();
+  });
+  it('walks the real dual-source evidence hold preview without file or storage access', () => {
+    const fixture = render('settings', 'retry-hold-preview');
+    const fileRead = vi.spyOn(HTMLInputElement.prototype, 'click');
+    const summary = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-summary"]') as HTMLElement;
+    const changed = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-changed"]') as HTMLElement;
+    const details = fixture.nativeElement.querySelector('details') as HTMLElement;
+    const exportButton = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-export"]') as HTMLButtonElement;
+    expect(summary.textContent).toContain('两个来源均已读取');
+    expect(summary.textContent).toContain('待核对差异 2 项');
+    expect(details.textContent).toContain('IDB 2');
+    expect(details.textContent).toContain('共同 1');
+    expect(details.textContent).toContain('同操作 1');
+    expect(changed.textContent).toContain('actionQueueSupersessions');
+    expect(exportButton.classList.contains('min-h-11')).toBe(true);
+    expect(exportButton.classList.contains('min-w-11')).toBe(true);
+    (fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-import"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(fileRead).not.toHaveBeenCalled();
+    expect(fixture.componentInstance.retryHoldStep()).toBe('preview');
+    (fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-confirm"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    const result = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-result"]') as HTMLElement;
+    expect(result.textContent).toContain('未写回待同步队列');
+    expect(fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-reexport"]')).not.toBeNull();
+    fileRead.mockRestore();
+    fixture.destroy();
+  });
+  it('shows the dual-source hold result directly without performing restore', () => {
+    const fixture = render('settings', 'retry-hold-done');
+    const result = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-result"]') as HTMLElement;
+    expect(result.textContent).toContain('未写回待同步队列');
+    expect(fixture.componentInstance.retryHoldStep()).toBe('done');
+    expect(fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-confirm"]')).toBeNull();
+    fixture.destroy();
+  });
+  it('walks the saved dual-source hold list from the collapsed entry to checked export', () => {
+    const fixture = render('settings', 'retry-hold-saved-before');
+    const fileRead = vi.spyOn(HTMLInputElement.prototype, 'click');
+    const toggle = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-toggle"]') as HTMLButtonElement;
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    expect(toggle.classList.contains('min-h-11')).toBe(true);
+    expect(toggle.classList.contains('min-w-11')).toBe(true);
+    expect(fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-panel"]')).toBeNull();
+
+    toggle.click(); fixture.detectChanges(); TestBed.flushEffects(); fixture.detectChanges();
+    const panel = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-panel"]') as HTMLElement;
+    expect(panel).not.toBeNull();
+    expect(panel.querySelectorAll('[data-testid="settings-retry-hold-saved-item"]')).toHaveLength(2);
+    expect(panel.textContent).toContain(`sha256:${'1'.repeat(12)}…`);
+    expect(panel.textContent).not.toContain('IDB ');
+    expect(panel.textContent).not.toContain('差异');
+
+    (panel.querySelector('[data-testid="settings-retry-hold-saved-export"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(panel.querySelector('[data-testid="settings-retry-hold-saved-notice"]')?.textContent).toContain('已核对并导出原包（虚拟）');
+    (panel.querySelector('[data-testid="settings-retry-hold-saved-load-more"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(panel.querySelectorAll('[data-testid="settings-retry-hold-saved-item"]')).toHaveLength(4);
+    expect(panel.querySelector('[data-testid="settings-retry-hold-saved-load-more"]')).toBeNull();
+    (panel.querySelector('[data-testid="settings-retry-hold-saved-close"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-panel"]')).toBeNull();
+    expect(fileRead).not.toHaveBeenCalled();
+    fileRead.mockRestore();
+    fixture.destroy();
+  });
+  it('shows the saved dual-source hold list directly without performing export', () => {
+    const fixture = render('settings', 'retry-hold-saved-result');
+    const panel = fixture.nativeElement.querySelector('[data-testid="settings-retry-hold-saved-panel"]') as HTMLElement;
+    expect(panel).not.toBeNull();
+    expect(panel.querySelectorAll('[data-testid="settings-retry-hold-saved-item"]')).toHaveLength(2);
+    expect(panel.querySelector('[data-testid="settings-retry-hold-saved-notice"]')).toBeNull();
+    expect(fixture.componentInstance.retryHoldSaved()).toMatchObject({
+      open: true,
+      items: [expect.stringContaining('sha256:'), expect.stringContaining('sha256:')],
+      nextCursor: expect.stringContaining('sha256:'),
+      notice: '',
+    });
+    fixture.destroy();
   });
   it('walks the real backup section using virtual list and restore state', () => {
     const fixture = render('settings', 'backup-list');
@@ -254,10 +369,91 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
   });
   it('renders all real SiYuan connection modes without a network request', () => {
     const fixture = render('settings', 'siyuan-cache');
+    const mode = fixture.nativeElement.querySelector('[data-testid="siyuan-runtime-mode-select"]') as HTMLSelectElement;
+    expect(mode.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('连接方式');
+    expect(mode.classList.contains('nf-outlined-field-control')).toBe(true);
     expect(fixture.nativeElement.querySelector('[data-testid="siyuan-base-url-input"]').disabled).toBe(true);
     fixture.componentInstance.siyuanAction('test'); fixture.detectChanges();
     expect(fixture.nativeElement.textContent).toContain('没有网络请求');
   });
+  it('mounts the real trash and leaves the example unchanged until the reviewed structure is confirmed', async () => {
+    const fixture = render('recovery', 'structure-before');
+    const component = fixture.nativeElement.querySelector('app-trash-modal') as HTMLElement;
+    const start = component.querySelector('button[title="恢复任务"]') as HTMLButtonElement;
+    expect(start).not.toBeNull();
+    start.click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const plan = await vi.waitFor(() => {
+      fixture.detectChanges();
+      const renderedPlan = component.querySelector('[data-testid="trash-structure-plan"]') as HTMLElement;
+      expect(renderedPlan).not.toBeNull();
+      return renderedPlan;
+    });
+    expect(plan.textContent).toContain('保留的演示子任务');
+    expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(1);
+    (plan.querySelector('button') as HTMLButtonElement).click();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const memory = fixture.componentInstance.memory;
+    await vi.waitFor(() => expect(memory.deletedTasks()).toHaveLength(0));
+    const child = memory.tasks().find(task => task.title === '保留的演示子任务')!;
+    const root = memory.tasks().find(task => task.title === '待恢复的演示任务')!;
+    expect(child).toMatchObject({ parentId: root.id, stage: 2 });
+    expect(memory.activeProject().connections).toMatchObject([{ source: root.id, target: child.id }]);
+  });
+
+  it('mounts the full restore result without performing a recovery action', () => {
+    const fixture = render('recovery', 'structure-restored');
+    const memory = fixture.componentInstance.memory;
+    const root = memory.tasks().find(task => task.title === '待恢复的演示任务')!;
+    const child = memory.tasks().find(task => task.parentId === root.id)!;
+    expect(fixture.nativeElement.querySelector('app-trash-modal')).not.toBeNull();
+    expect(memory.deletedTasks()).toHaveLength(0);
+    expect(memory.activeProject().connections).toMatchObject([{ source: root.id, target: child.id }]);
+  });
+
+  it('offers an isolated task recovery when the historic structure is missing', async () => {
+    const fixture = render('recovery', 'standalone-before');
+    const root = fixture.componentInstance.memory.deletedTasks()[0];
+    const start = fixture.nativeElement.querySelector('button[title="恢复任务"]') as HTMLButtonElement;
+    start.click();
+    const confirm = await vi.waitFor(() => {
+      fixture.detectChanges();
+      const button = fixture.nativeElement.querySelector('[data-testid="trash-standalone-plan"] button') as HTMLButtonElement;
+      expect(button.textContent?.trim()).toBe('仅恢复任务');
+      return button;
+    });
+    confirm.click();
+    await vi.waitFor(() => expect(fixture.componentInstance.memory.tasks().find(task => task.id === root.id))
+      .toMatchObject({ deletedAt: null, parentId: null, stage: null }));
+  });
+
+  it('restores just the root after a child moved and leaves the child at its new parent', async () => {
+    const fixture = render('recovery', 'structure-changed');
+    const memory = fixture.componentInstance.memory;
+    const root = memory.deletedTasks()[0];
+    const child = memory.tasks().find(task => task.parentId !== null)!;
+    (fixture.nativeElement.querySelector('button[title="恢复任务"]') as HTMLButtonElement).click();
+    const plan = await vi.waitFor(() => {
+      fixture.detectChanges();
+      const plan = fixture.nativeElement.querySelector('[data-testid="trash-standalone-plan"]') as HTMLElement;
+      expect(plan?.textContent).toContain('子任务保留当前位置');
+      return plan;
+    });
+    (plan.querySelector('button') as HTMLButtonElement).click();
+    await vi.waitFor(() => expect(memory.tasks().find(task => task.id === root.id))
+      .toMatchObject({ deletedAt: null, stage: null }));
+    expect(memory.tasks().find(task => task.id === child.id)).toBe(child);
+  });
+
+  it('shows the root-only result on initial mount without replaying the action', () => {
+    const fixture = render('recovery', 'standalone-restored');
+    expect(fixture.nativeElement.querySelector('app-trash-modal')).not.toBeNull();
+    expect(fixture.componentInstance.memory.deletedTasks()).toHaveLength(0);
+    expect(fixture.componentInstance.memory.tasks().some(task => task.parentId !== null)).toBe(true);
+  });
+
   it('starts a new component with a new baseline and does not retain previous edits', async () => {
     const first = render('recovery');
     await first.componentInstance.memory.restoreTask(first.componentInstance.memory.deletedTasks()[0].id);

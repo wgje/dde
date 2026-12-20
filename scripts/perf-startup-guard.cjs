@@ -25,6 +25,19 @@ const STARTUP_MAIN_MAX_KB = Number(process.env.STARTUP_MAIN_MAX_KB || 260);
 const STARTUP_MODULEPRELOAD_MAX = Number(process.env.STARTUP_MODULEPRELOAD_MAX || 8);
 const STARTUP_INITIAL_STATIC_JS_MAX_KB = Number(process.env.STARTUP_INITIAL_STATIC_JS_MAX_KB || 340);
 const STARTUP_WORKSPACE_CHUNK_MAX_KB = Number(process.env.STARTUP_WORKSPACE_CHUNK_MAX_KB || 124);
+const STARTUP_EAGER_HOME_ROUTE_CHUNK_MAX_KB = Number(
+  process.env.STARTUP_EAGER_HOME_ROUTE_CHUNK_MAX_KB || 220,
+);
+const EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS = [
+  /text-view-component|text-view\.component/i,
+  /flow-view-component|flow-view\.component/i,
+  /parking-dock/i,
+  /focus-mode/i,
+  /gojs/i,
+  /sentry/i,
+  /supabase/i,
+  /angular[\\/]compiler/i,
+];
 const STARTUP_MAIN_STATIC_IMPORT_MAX = Number(process.env.STARTUP_MAIN_STATIC_IMPORT_MAX || 10);
 const STARTUP_LAUNCH_DISCOVERY_MAX_BYTES = Number(process.env.STARTUP_LAUNCH_DISCOVERY_MAX_BYTES || 16384);
 const HOTPATH_CONFIG_BARREL_BAN_ENABLED = String(
@@ -142,6 +155,7 @@ function detectWorkspaceChunk(outputs, mainKey, polyfillsKey) {
       if (key.includes('workspace-shell')) return true;
 
       const inputs = Object.keys(output?.inputs || {});
+      if (inputs.some((input) => input.endsWith('src/app.routes.ts'))) return false;
       return inputs.some((input) => input.includes('workspace-shell.component.ts'));
     })
     .map(([key, output]) => ({
@@ -151,6 +165,32 @@ function detectWorkspaceChunk(outputs, mainKey, polyfillsKey) {
     .sort((left, right) => right.bytes - left.bytes);
 
   return candidates[0] || null;
+}
+
+function detectEagerHomeRouteChunk(outputs, mainKey, polyfillsKey) {
+  return Object.entries(outputs)
+    .filter(([key, output]) => {
+      if (!/\.js$/.test(key) || key === mainKey || key === polyfillsKey) return false;
+      const inputs = Object.keys(output?.inputs || {});
+      return inputs.some((input) => input.endsWith('src/app.routes.ts'))
+        && inputs.some((input) => input.includes('workspace-shell.component.ts'))
+        && inputs.some((input) => input.includes('project-shell.component.ts'))
+        && !inputs.some(input => EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS.some(pattern => pattern.test(input)));
+    })
+    .map(([key, output]) => ({ key, bytes: Number(output?.bytes || 0) }))
+    .sort((left, right) => right.bytes - left.bytes)[0] || null;
+}
+
+function readEagerHomeRouteChunkFiles(distDir) {
+  const statsPath = path.join(distDir, '..', 'stats.json');
+  if (!fs.existsSync(statsPath)) return [];
+  try {
+    const outputs = JSON.parse(fs.readFileSync(statsPath, 'utf8')).outputs || {};
+    const eager = detectEagerHomeRouteChunk(outputs, null, null);
+    return eager ? [eager.key] : [];
+  } catch {
+    return [];
+  }
 }
 
 function findHotpathConfigBarrelViolations(projectRoot = PROJECT_ROOT) {
@@ -193,11 +233,15 @@ function findForbiddenModulepreloadFiles(options) {
     patterns = FORBIDDEN_MODULEPRELOAD_PATTERNS,
     markers = FORBIDDEN_MODULEPRELOAD_MARKERS,
     ignoreFiles = [],
+    allowedFiles = [],
   } = options;
 
   const matches = [];
   for (const href of extractModulepreloadHrefs(indexHtml)) {
     if (ignoreFiles.includes(href)) {
+      continue;
+    }
+    if (allowedFiles.includes(href)) {
       continue;
     }
     if (patterns.some((pattern) => pattern.test(href))) {
@@ -273,6 +317,7 @@ function evaluateLaunchBootstrapAlias(options) {
       polyfillsKey,
       launchDiscoveryMaxBytes,
       checkDiscovery: true,
+      allowedFiles: readEagerHomeRouteChunkFiles(distDir),
     }),
   );
 
@@ -288,6 +333,7 @@ function evaluateShellPreloads(options) {
     polyfillsKey,
     launchDiscoveryMaxBytes = STARTUP_LAUNCH_DISCOVERY_MAX_BYTES,
     checkDiscovery = false,
+    allowedFiles = [],
   } = options;
   const violations = [];
   const hrefs = extractModulepreloadHrefs(html);
@@ -304,6 +350,7 @@ function evaluateShellPreloads(options) {
     indexHtml: html,
     distDir,
     ignoreFiles: ignoredEntries,
+    allowedFiles,
   });
   if (forbiddenModulepreloads.length > 0) {
     violations.push(`${shellName} 含路由组件 chunk: ${forbiddenModulepreloads.join(', ')}`);
@@ -368,6 +415,8 @@ function evaluateStartupGuard(options = {}) {
   const initialStaticKB = toKB(initialStaticBytes);
   const workspaceChunk = detectWorkspaceChunk(outputs, mainKey, polyfillsKey);
   const workspaceChunkKB = toKB(workspaceChunk?.bytes || 0);
+  const eagerHomeRouteChunk = detectEagerHomeRouteChunk(outputs, mainKey, polyfillsKey);
+  const eagerHomeRouteChunkKB = toKB(eagerHomeRouteChunk?.bytes || 0);
   const topStaticChunks = getTopChunks(outputs, staticClosure, 12);
   const initialInputs = collectInitialInputs(outputs, staticClosure);
   const topInitialInputs = getTopInputs(initialInputs, 12);
@@ -392,7 +441,12 @@ function evaluateStartupGuard(options = {}) {
       `initial static 闭包超限: ${formatKB(initialStaticKB)} > ${STARTUP_INITIAL_STATIC_JS_MAX_KB}KB`,
     );
   }
-  if (!workspaceChunk) {
+  if (eagerHomeRouteChunkKB > STARTUP_EAGER_HOME_ROUTE_CHUNK_MAX_KB) {
+    violations.push(
+      `首页 eager route chunk 超限: ${formatKB(eagerHomeRouteChunkKB)} > ${STARTUP_EAGER_HOME_ROUTE_CHUNK_MAX_KB}KB (${eagerHomeRouteChunk.key})`,
+    );
+  }
+  if (!workspaceChunk && !eagerHomeRouteChunk) {
     violations.push('未检测到 workspace shell chunk（无法执行 workspace chunk 门禁）');
   } else if (workspaceChunkKB > STARTUP_WORKSPACE_CHUNK_MAX_KB) {
     violations.push(
@@ -425,6 +479,7 @@ function evaluateStartupGuard(options = {}) {
       distDir,
       mainKey,
       polyfillsKey,
+      allowedFiles: readEagerHomeRouteChunkFiles(distDir),
     }),
   );
 
@@ -436,6 +491,7 @@ function evaluateStartupGuard(options = {}) {
       mainKey,
       polyfillsKey,
       launchDiscoveryMaxBytes: launchHtmlMaxDiscoveryBytes,
+      allowedFiles: readEagerHomeRouteChunkFiles(distDir),
     }));
   } else {
     violations.push(`未找到构建后的 launch.html: ${launchHtmlPath}`);
@@ -449,6 +505,8 @@ function evaluateStartupGuard(options = {}) {
     mainKB,
     mainStaticImportCount,
     initialStaticKB,
+    eagerHomeRouteChunk,
+    eagerHomeRouteChunkKB,
     workspaceChunk,
     workspaceChunkKB,
     modulepreloadCount,
@@ -496,9 +554,14 @@ function main() {
       `[perf-startup-guard] workspace chunk: ${result.workspaceChunk.key} (${formatKB(result.workspaceChunkKB)})`,
     );
   }
+  if (result.eagerHomeRouteChunk) {
+    console.log(
+      `[perf-startup-guard] eager home route chunk: ${result.eagerHomeRouteChunk.key} (${formatKB(result.eagerHomeRouteChunkKB)})`,
+    );
+  }
 
   console.log(
-    `[perf-startup-guard] ✅ 通过: main=${formatKB(result.mainKB)}, mainStaticImports=${result.mainStaticImportCount}, initialStatic=${formatKB(result.initialStaticKB)}, workspaceChunk=${result.workspaceChunk ? formatKB(result.workspaceChunkKB) : 'n/a'}, modulepreload=${result.modulepreloadCount}, strictModulepreload=${result.strictModulepreload}, no-jit=true`,
+    `[perf-startup-guard] ✅ 通过: main=${formatKB(result.mainKB)}, mainStaticImports=${result.mainStaticImportCount}, initialStatic=${formatKB(result.initialStaticKB)}, homeRouteChunk=${result.eagerHomeRouteChunk ? formatKB(result.eagerHomeRouteChunkKB) : 'n/a'}, workspaceChunk=${result.workspaceChunk ? formatKB(result.workspaceChunkKB) : 'n/a'}, modulepreload=${result.modulepreloadCount}, strictModulepreload=${result.strictModulepreload}, no-jit=true`,
   );
 }
 
@@ -514,6 +577,7 @@ module.exports = {
   extractModulepreloadHrefs,
   findEntryDiscoveryByteOffset,
   findForbiddenModulepreloadFiles,
+  detectEagerHomeRouteChunk,
   findStatsPath,
   main,
 };

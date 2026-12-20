@@ -67,7 +67,7 @@ export function registerSyncCoordinatorOwnerHandoffSpecs(context: SyncCoordinato
       mockProjectStateService.activeProject.set(project);
       mockProjectStateService.projects.set([project]);
       mockSyncService.saveProjectSmart.mockResolvedValueOnce({ success: false });
-      mockChangeTrackerService.getProjectChanges.mockReturnValueOnce({
+      mockChangeTrackerService.getProjectChanges.mockReturnValue({
         projectId: 'proj-owner-delete-handoff',
         tasksToCreate: [],
         tasksToUpdate: [],

@@ -597,8 +597,8 @@ export class SimpleSyncService {
     );
   }
 
-  clearRetryQueue(): void {
-    this.retryEnqueue.clearRetryQueue();
+  async clearRetryQueue(): Promise<void> {
+    await this.retryEnqueue.clearRetryQueue();
   }
 
   // ==================== Realtime / 轮询 ====================
@@ -760,9 +760,9 @@ export class SimpleSyncService {
     return project ?? undefined;
   }
 
-  clearOfflineCache(): void {
+  async clearOfflineCache(): Promise<void> {
+    await this.retryQueueService.clear();
     this.projectDataService.clearOfflineSnapshot();
-    this.retryQueueService.clear();
     this.syncStateService.update({ pendingCount: 0 });
     this.logger.info('离线缓存已清除');
   }

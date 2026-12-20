@@ -13,10 +13,12 @@ import {
 } from './action-queue-retry-serialization';
 import {
   createFailedActionSettlement,
+  isRecoverableTaskAuthPendingError,
   type FailedActionSettlement,
 } from './action-queue-owner-storage-failed-settlement.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
+import { preserveTaskConflictEvidenceErrorMessage } from './action-queue-task-conflict-evidence.helpers';
 
 export type ActionQueueDurableRetrySettlementResult =
   | 'retry'
@@ -73,7 +75,10 @@ export class ActionQueueRetrySettlementController {
    */
   handleRetry(action: QueuedAction, error: string | QueueRetryError): 'retry' | 'dead-letter' {
     const normalizedError = normalizeRetryError(error);
-    const errorMessage = formatRetryError(normalizedError);
+    const errorMessage = preserveTaskConflictEvidenceErrorMessage(
+      action.lastError,
+      formatRetryError(normalizedError),
+    );
     const errorType = classifyQueueRetryError(normalizedError);
 
     if (errorType === 'business' || errorType === 'permission') {
@@ -303,7 +308,10 @@ export class ActionQueueRetrySettlementController {
       actionId: action.id,
       error: errorMessage,
     });
-    this.options.moveToDeadLetter(action, `${errorType === 'business' ? '业务' : '权限'}错误: ${errorMessage}`);
+    this.options.moveToDeadLetter(
+      { ...action, lastError: errorMessage },
+      `${errorType === 'business' ? '业务' : '权限'}错误: ${errorMessage}`,
+    );
     return 'dead-letter';
   }
 
@@ -315,7 +323,10 @@ export class ActionQueueRetrySettlementController {
     const delay = resolveDeferredRetryDelay(normalizedError);
     const errorType = 'deferred';
     const deferredReason = describeDeferredRetryReason(normalizedError);
-    const syncState = deferredReason === 'auth-pending' ? 'blocked_by_auth' : 'retry_scheduled';
+    const syncState = deferredReason === 'auth-pending'
+      && !isRecoverableTaskAuthPendingError(action, normalizedError)
+      ? 'blocked_by_auth'
+      : 'retry_scheduled';
     this.options.updatePendingActions(queue =>
       queue.map(a => a.id === action.id
         ? bindSyncReplayReconciliationRetry<QueuedAction>(
@@ -344,7 +355,10 @@ export class ActionQueueRetrySettlementController {
       actionId: action.id, type: action.type,
       entityType: action.entityType, entityId: action.entityId, error: errorMessage
     });
-    this.options.moveToDeadLetter(action, `超过最大重试次数 (${LOCAL_QUEUE_CONFIG.MAX_RETRIES}): ${errorMessage}`);
+    this.options.moveToDeadLetter(
+      { ...action, lastError: errorMessage },
+      `超过最大重试次数 (${LOCAL_QUEUE_CONFIG.MAX_RETRIES}): ${errorMessage}`,
+    );
 
     if (action.priority === 'critical') {
       this.options.toast.error('重要操作失败', `${this.options.getActionLabel(action)} 失败，请检查网络后重试`);

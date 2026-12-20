@@ -18,9 +18,7 @@ import { AuthService } from './auth.service';
 import { LoggerService } from './logger.service';
 import { focusPreferences } from '../state/focus-stores';
 import { FOCUS_CONFIG } from '../config/focus.config';
-
-/** LocalStorage 键：专注模式偏好 */
-const FOCUS_PREFERENCES_KEY = 'focus_preferences';
+import { FOCUS_PREFERENCES_STORAGE_KEY as FOCUS_PREFERENCES_KEY } from './preference-storage-keys';
 
 @Injectable({
   providedIn: 'root'

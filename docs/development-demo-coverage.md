@@ -8,30 +8,31 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 
 | Widget | Registered states | Real UI covered |
 |---|---|---|
-| controls | login-ready, login-complete, project-create, delete-confirm, config-help, gate-actions | new-project/delete-confirm/config-help dialogs and gate action buttons |
+| controls | login-ready, login-complete, signup-ready, reset-email, reset-password, project-create, delete-confirm, config-help, gate-actions, gate-quick-input, gate-transcription | real login/signup/password-reset forms, new-project/delete-confirm/config-help dialogs and outlined gate quick-input/transcription controls; all callbacks are memory-only |
 | knowledge | bound, preview, unbound | actual knowledge chip, binding form and standalone content popover with virtual text/children |
 | task | active, completed, archived, sidecar, sidecar-summary, sidecar-expanded, parking-only, parking-planning, combined-expanded, combined-parked, combined-mobile, combined-mobile-parked, combined-save-result, combined-attention-result, siyuan | actual task card/editor, independent parking planning and task-attention groups, bound virtual knowledge block |
 | filters | top, top-search, top-selected, top-empty, top-mobile, stage, stage-selected, root, root-selected, mobile, mobile-scope, mobile-selected, mobile-stage, mobile-stage-selected, mobile-root, mobile-root-selected | actual searchable Text header and inline stage/root controls; combined 390×844 mobile fixture, 48 virtual roots, local-only selection and fresh instances |
-| sidebar | default, tablet, mobile, expired, mobile-exception-stack, long-name | real workspace sidebar with virtual projects; exception stack combines mobile, expired identity, configuration help, lazy tool fallbacks and deferred sync placeholder |
+| sidebar | default, tablet, mobile, rename, rename-mobile, description-edit, description-edit-mobile, expired, relogin-result, mobile-exception-stack, mobile-sync-review, mobile-sync-review-dark, desktop-sync-review, desktop-sync-review-dark, long-name | real workspace sidebar with virtual projects; outlined rename/description editors operate on virtual projects only; expired and relogin-result mount the real login modal wired to in-memory callbacks only; exception stack combines mobile, expired identity, configuration help, lazy tool fallbacks and deferred sync placeholder; desktop/mobile sync fixtures keep only one compact status entry and route recovery work to the center |
+| text-layout | default, mobile, tablet, editing, mobile-editing, reading, mobile-reading, long-editing, more-open, filter-selected, delete-pending, mobile-collapsed, mobile-stage-open | real Text layout and task editor, outlined desktop/mobile editing, reading and long-content states, filter and delete results, collapsed sections and expanded mobile actions |
 | task-tree | expanded, collapsed, mobile, connections, connections-incoming, connections-both, connections-collapsed | actual stage card and incoming/outgoing task connection controls |
 | desktop-dock | console, main, backup, waiting, planner, planner-complete, low-load, no-detail, wait-presets, radar-preview, radar-panorama, radar-overflow, radar-groups | actual console stack, radar and planner quick-edit panel |
 | dock | create, created, mobile-entry, mobile-open | inline task form, transparent collapsed mobile entry, and directly mounted result drawer; real component fixture tested in demo-dock-preview.component.spec.ts |
 | flow | normal, sidecar, parked, focused, search, detail, detail-completed, detail-edit, detail-edit-mobile, detail-parked, detail-parked-mobile, detail-save-result, detail-attention-result, legend, overview, overview-collapsed, overview-mobile | real GoJS model/canvas and SVG minimap; formal body/sidecar/port helpers; actual detail editor and completion result; minimap legend |
 | inbox | panel, mobile, recorder, recording, transcription, strata | actual Black Box panel/date groups/entry/text input/recorder, mobile inbox, historical strata |
 | black-box | unread, read, completed | actual individual entry actions/result states |
-| focus | full, minimal, gate, daily, daily-completed, fragment, scene, zen, burnout | actual status HUD, gate card, daily slot and normal focus-scene/zen leaves |
+| focus | full, minimal, gate, daily, daily-add, daily-completed, fragment, scene, zen, burnout | actual status HUD, gate card, daily slot including its add form, and normal focus-scene/zen leaves |
 | focus-decision | decision, countdown | actual pending-decision and fragment-countdown leaves |
 | status | normal, focusing, waiting, queued, waiting-done, stalled, minimal | actual task status machine normal rows |
 | settings | appearance, light, dark, system, focus, focus-off, routines, routines-completed, all | actual appearance/focus/routines sections |
 | settings | data, data-preview, data-done, safety-preview, safety-done, attachment, attachment-done, siyuan-relay, siyuan-direct, siyuan-cache, backup-setup, backup-resume, backup-enabled, backup-list, backup-preview, backup-done | actual transfer, SiYuan and backup sections with virtual import/restore/directory data; no real permissions/files/network |
-| recovery | before, restored | actual trash dialog and virtual restoration result |
-| dashboard | status, queue | actual dashboard normal local status and pending-queue/retry result |
+| recovery | before, structure-before, restored | actual trash dialog, operation preview and virtual restoration result |
+| dashboard | status, queue, legacy-device-before, legacy-device-before-dark, legacy-device-result, failures, failures-focus, failures-focus-dark, failures-focus-result, failures-task-replay, failures-task-replay-dark, failures-task-replay-result, conflicts-aligned, conflicts-aligned-result, conflicts-design, conflicts-design-result, conflicts-design-dark, conflicts-metadata-only, conflicts-metadata-only-result, conflicts-connection-only, conflicts-connection-only-result, conflicts-queue-blocked, conflicts-queue-blocked-result | actual dashboard normal local status and pending-queue/retry result; legacy-device-before/result cover inspect-only unknown-owner export with no sync/archive and no action on result links; failure fixtures mount flat Focus and task-replay recovery decisions backed by memory-only recovery stubs, with direct result states that perform no action; review/review-archived and conflicts-tombstone light/dark fixtures cover retained evidence and explicit cloud deletion; conflicts-aligned/conflicts-aligned-result mount the real zero-difference alignment footer and memory-only confirmation failure without clearing history; conflicts-design/conflicts-design-result/conflicts-design-dark mount the real Dashboard and task diff in light before, retained result and dark states without network or storage writes; conflicts-metadata-only/connection-only cover zero-choice whole-project differences, while conflicts-queue-blocked/result cover exact queue blockers and memory-only recovery with direct result links that perform no action or cloud/storage write |
 
 | flow-controls | batch-toolbar, batch-toolbar-mobile, batch-delete, cascade-assign, delete-confirm, link-type, link-action, link-action-parent, link-delete-hint, connection-preview, connection-edit, connection-parent, toolbar, toolbar-mobile, toolbar-link | actual ready Flow menus, dialogs, toolbar and editable connection |
 | flow-panels | palette, palette-unassigned, palette-blackbox, palette-history, right-panel | actual Palette and project panel with explicitly scoped inbox data |
 | text-lists | unassigned, unassigned-mobile, unassigned-edit, unfinished, unfinished-mobile, mobile-todo, mobile-todo-collapsed, delete-single, delete-children | actual normal Text helper lists, drawer and delete controls |
-| focus-shell | trigger, gate-overlay, gate-complete | real entry button and full gate overlay with isolated actions |
-| feedback | sync, sync-compact, sync-upgrade-required, toast-success, toast-info, update-ready, update-applied, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking/version-update feedback |
+| focus-shell | trigger, gate-overlay, gate-recovery-export-before, gate-recovery-export-result, gate-complete | real entry button, full gate overlay, and memory-only recovery export before/result |
+| feedback | sync, sync-compact, mobile-sync-review, sync-upgrade-required, toast-success, toast-info, update-ready, update-applied, pwa, parking-reminder, parking-eviction | real ready sync/toast/install/parking/version-update feedback |
 ## What “covered” means here
 
 - **Fixture leaf**: a registered example mounts the real component or its actual extracted UI leaf. This proves source reuse, not every combination.
@@ -49,7 +50,7 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 - Flow screenshots were disrupted by live HMR navigation; actual Canvas export and diagram/model/minimap geometry were nonempty. A stable no-live-reload acceptance port is used for final screen verification. Do not infer screen visibility from mock tests.
 ## Scope exclusions, not missing implementation
 
-- Login, account consent, auth callback, password reset, bootstrap failure/loading hints, generic error boundary/page/not-found and migration/error/storage escape recovery dialogs.
+- Real login or password-reset submission, account consent, auth callback, bootstrap failure/loading hints, generic error boundary/page/not-found and migration/error/storage escape recovery dialogs.
 - Offline banners, conflict difference/choice panels and failed-operation/dead-letter states are exceptional/recovery states, not the chosen normal-state fixture matrix.
 - Real file/directory permission prompts, network synchronization, credential use, actual backup transaction and external application launching remain deliberately absent from virtual examples. Their labels/buttons may be real; their effect is safely replaced.
 
@@ -65,6 +66,7 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 ## Current integration checkpoint
 
 - Direct links: `/#/dev-preview/<widget>/<state>`; changing scenario remounts the fixture, refresh restores its in-memory baseline.
+- Aligned-conflict direct links: `/#/dev-preview/dashboard/conflicts-aligned` shows one task with no substantive differences plus retained historical operation evidence and the normal “确认一致并归档” action; clicking it only reports that the memory-only preview did not claim cloud settlement. `/#/dev-preview/dashboard/conflicts-aligned-result` opens the retained-evidence result directly and never performs the action on load.
 - Unknown scenario renders explicit not-found and never loads a workspace.
 - Dev-only lightweight bootstrap bypasses normal workspace/auth/telemetry initialization; production route table excludes previews.
 - Ego tested real task card archived badge, Dock creation result, Black Box entry, recovery before/result and Dashboard queue clear then reload baseline.
@@ -85,7 +87,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-workspace-shell-core` | `src/app/core/shell/workspace-shell-core.component.ts` | ordinary Demo structural shell |
 | `app-workspace-sidebar-panel` | `src/app/core/shell/workspace-sidebar-panel.component.ts` | ordinary Demo structural shell |
 | `app-workspace-sidebar` | `src/app/core/shell/workspace-sidebar.component.ts` | ordinary Demo structural shell |
-| `app-workspace-startup-hint-overlays` | `src/app/core/shell/workspace-startup-hint-overlays.component.ts` | out of agreed normal-state scope |
+| `app-workspace-startup-hint-overlays` | `src/app/core/shell/workspace-startup-hint-overlays.component.ts` | fixture leaf: startup-hint/* |
 | `app-flow-batch-delete-dialog` | `src/app/features/flow/components/flow-batch-delete-dialog.component.ts` | fixture leaf: flow-controls/* |
 | `app-flow-batch-toolbar` | `src/app/features/flow/components/flow-batch-toolbar.component.ts` | fixture leaf: flow-controls/* |
 | `app-flow-cascade-assign-dialog` | `src/app/features/flow/components/flow-cascade-assign-dialog.component.ts` | fixture leaf: flow-controls/* |
@@ -135,9 +137,9 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-text-delete-dialog` | `src/app/features/text/components/text-delete-dialog.component.ts` | fixture leaf: text-lists/* |
 | `app-text-stage-card` | `src/app/features/text/components/text-stage-card.component.ts` | fixture leaf: task-tree/* |
 | `app-text-stages` | `src/app/features/text/components/text-stages.component.ts` | ordinary Demo structural shell |
-| `app-text-task-card` | `src/app/features/text/components/text-task-card.component.ts` | fixture leaf: task/* |
+| `app-text-task-card` | `src/app/features/text/components/text-task-card.component.ts` | fixture leaf: text-layout/reading |
 | `app-text-task-connections` | `src/app/features/text/components/text-task-connections.component.ts` | fixture leaf: task-tree/* |
-| `app-text-task-editor` | `src/app/features/text/components/text-task-editor.component.ts` | fixture leaf: task/* |
+| `app-text-task-editor` | `src/app/features/text/components/text-task-editor.component.ts` | fixture leaf: text-layout/long-editing |
 | `app-text-unassigned` | `src/app/features/text/components/text-unassigned.component.ts` | fixture leaf: text-lists/* |
 | `app-text-unfinished` | `src/app/features/text/components/text-unfinished.component.ts` | fixture leaf: text-lists/* |
 | `app-text-view-loading` | `src/app/features/text/components/text-view-loading.component.ts` | out of agreed normal-state scope |
@@ -151,7 +153,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-not-found` | `src/app/shared/components/not-found.component.ts` | out of agreed normal-state scope |
 | `app-offline-banner` | `src/app/shared/components/offline-banner.component.ts` | out of agreed normal-state scope |
 | `app-pwa-install-prompt-banner` | `src/app/shared/components/pwa-install-prompt-banner.component.ts` | fixture leaf: feedback/pwa |
-| `app-reset-password` | `src/app/shared/components/reset-password.component.ts` | out of agreed normal-state scope |
+| `app-reset-password` | `src/app/shared/components/reset-password.component.ts` | fixture leaf: controls/reset-password |
 | `app-sync-status` | `src/app/shared/components/sync-status.component.ts` | fixture leaf: feedback/sync* |
 | `app-toast-container` | `src/app/shared/components/toast-container.component.ts` | fixture leaf: feedback/toast*, feedback/update-* |
 | `app-knowledge-anchor-popover` | `src/app/shared/components/knowledge-anchor/knowledge-anchor-popover.component.ts` | fixture leaf: knowledge/* and task/siyuan |
@@ -161,7 +163,7 @@ The earlier source scan listed 96 production selector files under src/app (dev-p
 | `app-dashboard-modal` | `src/app/shared/modals/dashboard-modal.component.ts` | fixture leaf: dashboard/* |
 | `app-delete-confirm-modal` | `src/app/shared/modals/delete-confirm-modal.component.ts` | fixture leaf: controls/* |
 | `app-error-recovery-modal` | `src/app/shared/modals/error-recovery-modal.component.ts` | out of agreed normal-state scope |
-| `app-login-modal` | `src/app/shared/modals/login-modal.component.ts` | out of agreed normal-state scope |
+| `app-login-modal` | `src/app/shared/modals/login-modal.component.ts` | fixture leaf: sidebar/relogin-result |
 | `app-migration-modal` | `src/app/shared/modals/migration-modal.component.ts` | out of agreed normal-state scope |
 | `app-new-project-modal` | `src/app/shared/modals/new-project-modal.component.ts` | fixture leaf: controls/* |
 | `app-settings-modal-appearance` | `src/app/shared/modals/settings-modal-appearance.component.ts` | fixture leaf: settings/* |
@@ -205,7 +207,7 @@ The source-accounting table above is an inventory, **not** proof that every list
 
 ### Honest remaining coverage boundary
 
-There are still separate integration surfaces without an isolated normal-state fixture: full Flow/Text/Focus workspace containers, legacy dock planner/zen wrappers, workspace/sidebar/startup overlays, and authentication/error/recovery wrappers. Their leaf examples or ordinary unit tests are not equivalent to rendering those containers. The guard intentionally exposes such a gap when that component is changed; it must not be silenced with a fictitious mapping.
+There are still separate integration surfaces without an isolated normal-state fixture: full Flow/Text/Focus workspace containers, legacy dock planner/zen wrappers, workspace/sidebar containers, and authentication/error/recovery wrappers. The startup-hint overlay now has its own real-component leaf fixture. Their leaf examples or ordinary unit tests are not equivalent to rendering those containers. The guard intentionally exposes such a gap when that component is changed; it must not be silenced with a fictitious mapping.
 
 This gate is a source/fixture-test contract, not pixel-perfect browser verification, HMR verification or proof of every possible UI state. New state branches in an existing component still need representative fixture states and human review. Flow screenshot acceptance remains unresolved as recorded above. No browser was replaced or connected to Chrome by this follow-up.
 
@@ -216,6 +218,14 @@ GitHub merge enforcement additionally requires an administrator to mark `demo-pr
 - `npm run quality:guard:demo-preview`: GREEN, 141 scenarios, 22 changed components, `baseline: working-tree` (staged/unstaged/untracked changes included).
 - `npx vitest run src/app/dev-preview src/tests/scripts/demo-preview-coverage.spec.ts`: 19 files / 159 tests passed, including 18 gate regression tests. Flow detail tests emitted Angular sanitization warnings; they did not fail.
 - `npm run typecheck`, scoped ESLint and `git diff --check`: passed (Git emitted a workflow line-ending normalization warning).
+
+### 2026-12-12 mobile Focus and desktop wall preview
+
+- New `dock/mobile-focus`, `dock/mobile-focus-open`, and `dock/mobile-focus-preview` scenarios mount the real `DockConsoleStackComponent` and `DockMobileDrawerComponent`; the preview state replaces the main card with the transparent wall preview and restores it after the drawer close transition.
+- Desktop `desktop-dock/main` and `desktop-dock/radar-preview` now render the quiet main card and left-wall candidate preview inside one full-width 660px stage.
+- `npm run quality:guard:demo-preview`: GREEN, 262 scenarios, 5 changed components, `baseline: working-tree`.
+- Focused preview suite: 6 files / 65 tests passed. Ego Lite checked desktop at 1440x900 and mobile at 390x844, including drawer geometry and wall-preview replacement.
+- Full `app-parking-dock` Focus chrome remains covered by its component regression suite, not an isolated full-workspace fixture; the existing exception remains explicit.
 - Workflow YAML parsed successfully; all four test shards depend on the preview job; test environment preparation precedes preview tests. The manual-dispatch `fullSHA~1` baseline has a passing regression test.
 - No remote CI run, production build, full-repository test run or browser/HMR re-verification was performed by this follow-up. No commit, push or release was made.
 
@@ -239,3 +249,51 @@ the real SIGNED_IN-before-signIn-result race and stale-owner safety.
 - These leaf fixtures do not mount the full FlowView orchestrator. Production owner/selection/async deletion orchestration is separately verified by its real-view integration regression, not claimed by the leaf fixture.
 
 - Batch deletion modal keyboard/close result: `flow-controls/batch-delete` and `flow-controls/batch-delete-result` use a real modal with a memory-only dismissal result; direct result does not perform a deletion.
+
+- Text association selection: `task-tree/connections` mounts two same-target rows. `task-tree/connections-located` opens directly on the memory-only result.
+## 2026-12-14 独立只读恢复证据入口（非 Angular）
+
+- 入口：`/recovery-evidence.html?ngsw-bypass`。它是不经过 `index.html`、`main.ts`、Angular Workspace、AuthService、RetryQueueService、SimpleSyncService 或 Service Worker 注册的独立静态页。
+- 预览：`/recovery-evidence.html?preview=fixture&state=before` 与 `/recovery-evidence.html?preview=fixture&state=result`。两个状态都使用真实 DOM renderer 与纯合成数据；零 auth、零 fetch、零 storage 读取、零 raw reader 调用；result 只展示，不下载。
+- 例外原因：该入口必须保持非 Angular 才能证明“不加载业务 bootstrap”。它无法挂到 `/#/dev-preview/` 的真实组件 fixture 中；standalone fixture 就是真实 DOM 入口的合成数据状态。
+- 验收范围：入口合约、zero business storage writes、no SW registration、no replay、foreign owner isolation、auth timeout、显式下载和 Blob URL cleanup 均由 `src/recovery-evidence/*.spec.ts` 与 `src/tests/recovery-evidence-entry-contract.spec.ts` 覆盖。
+- 边界：raw evidence 是 `restorable:false`、`selection:'none'` 的 inspect-only 文件；不选 winner、不合并两侧、不写回队列。partial/覆盖不完整会显式标注，不能当作完整恢复包。
+- CSP/适配：viewport 允许用户缩放；CSP 的 `style-src 'unsafe-inline'` 仅服务于入口自身注入的样式，没有内联脚本。
+
+## 2026-12-15 手工更新暂缓反馈
+
+`feedback/update-ready` 的真实 Toast 按钮只调用内存暂缓样例；`feedback/update-deferred` 展示真实警告 Toast；`feedback/update-deferred-result` 直接展示结果，不会自动执行更新。用例映射在 `demo-feedback-preview.component.spec.ts`，不接触 SW、缓存、真实队列或云端。
+
+## 2026-12-15 Gate callback layering
+
+- `startup-hint/gate-callback-layer-before` and `startup-hint/gate-callback-layer-result` mount the real Gate overlay together with the real startup hint overlay.
+- Callback overlay is `z-[10010]`: above Gate `9999` and Gate completion `10000`; Toast uses `10005` so its actions remain above Gate and completion, while the callback remains above Toast.
+- The preview result banner uses a dev-only layer above Gate and `pointer-events:none`; it is positioned away from the return button.
+- The fixture uses memory-only Gate providers and memory-only callback actions; it does not read storage, write files, call the network, or perform an external jump.
+- Root can verify the real callback button with browser `elementFromPoint`; the focused spec also checks the real Gate and callback overlay, the `z-[10010]` class, and the in-memory result.
+
+## 2026-12-15 Gate update action hit coverage
+
+The startup-hint/gate-toast-update-before and startup-hint/gate-toast-update-result scenarios mount the real Toast before the real Gate, matching production order. The before action only writes an in-memory result; direct result entry performs no action. Root Ego reproduced HEADER interception at the original Toast layer 9999 and BUTTON hit at 10005; a real click produced the isolated result. The fixture does not call reload, auth, queue or cloud services.
+## 2026-12-15 Gate 未登录可达性候选
+
+`focus-shell/gate-auth-modal-before` mounts the real Gate with an expired-session login entry. Clicking it opens the real LoginModal in a fixed layer at zIndex 10050 while the Gate stays mounted at 9999; the modal is memory-only and performs no authentication.
+
+`focus-shell/gate-auth-modal-result` mounts the same real LoginModal directly, without executing login. Gate read/complete state is untouched in both fixtures, and keyboard shortcuts are suppressed while any modal is open.
+
+Ego real-browser development preview acceptance passed: clicking the Gate login entry opens the real modal and the modal input is hit-testable; key 1/2 while the modal is open does not write Gate state; cancel keeps the Gate with no status change; the result URL mounts the modal without executing login. This is development acceptance only, not production or physical-device acceptance.
+
+## 2026-12-17 Sync diagnostics merge guards
+
+The real Dashboard queue center now has `dashboard/queue-storage`, `queue-storage-dark`, `queue-storage-failed` and `queue-storage-result` fixtures. The before links initially show storage protection and the local recheck action; clicking only changes fixture memory and leaves pending actions intact. The direct result link performs no recheck or cloud write and explicitly distinguishes local writability from cloud confirmation. `demo-dashboard-preview.component.spec.ts` verifies initial mounting, failure retention, interaction, reset and direct result entry. Focus recovery rows reuse the existing `failures-focus*` fixtures; original errors remain in collapsed diagnostics.
+`dashboard/failures-focus-identity` initially mounts the real explicit Focus recovery actions for an operation/payload mismatch, without treating the isolated evidence as an ordinary retryable failure. No cloud call or durable write runs on entry.
+
+- `dashboard/failures-*` and the queue spec keep the actionable failed-operation heading separate from `deadLetterCount`: preserved remote Focus and task-replay identity conflicts remain visible for recovery but are excluded from the actionable failure count.
+- `sidebar/desktop-sync-review` and `desktop-sync-review-dark` mount the real compact sync entry; the sidebar preview provider must set `mountSyncStatus` for both mobile and desktop review states while applying mobile layout only to `mobile-sync-review*`.
+- `settings/retry-hold-*` and `widget-bootstrap/*` registry assertions, plus the memory-only `sidebar/relogin-result` LoginModal fixture, remain required merge-guard coverage.
+
+## 2026-12-17 Conflict projection and queue recovery previews
+
+`dashboard/conflicts-metadata-only`, `conflicts-metadata-only-result`, `conflicts-connection-only` and `conflicts-connection-only-result` mount the real Dashboard and `app-conflict-task-diff`: task choices stay at zero, project/connection differences render explicitly, and the whole-project footer exposes local/remote/merge choices.
+
+`dashboard/conflicts-queue-blocked` mounts an aligned conflict whose matching ActionQueue and project RetryQueue entries list their exact blockers. Clicking the footer recovery action clears only preview memory and reveals the aligned confirmation footer. `conflicts-queue-blocked-result` seeds the post-recovery state directly without calling queue, settlement or storage APIs. None of these fixtures reads durable user storage or calls the network.

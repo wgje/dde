@@ -45,8 +45,12 @@ describe('DockRadarZoneComponent', () => {
   const projects = signal<any[]>([
     { id: 'proj-1', name: '项目一', color: '#ff5722' },
   ]);
+  const originalWidth=window.innerWidth;
 
   const mockEngine = {
+    tick: signal(0),
+    orderedDockEntries: computed(() => [...comboEntries(),...backupEntries()]),
+    consoleVisibleEntries: computed(() => []),
     comboSelectEntries: computed(() => comboEntries()),
     backupEntries: computed(() => backupEntries()),
     highlightedIds,
@@ -64,10 +68,13 @@ describe('DockRadarZoneComponent', () => {
     setWaitTime: vi.fn().mockResolvedValue(true),
     setMainTask: vi.fn(),
     insertToConsoleFromRadar: vi.fn(),
+    switchToTask: vi.fn().mockResolvedValue(true),
+    restoreRadarWait: vi.fn().mockResolvedValue(true),
     createInDock: vi.fn(),
   };
 
   beforeEach(async () => {
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:800});
     vi.useFakeTimers();
     vi.clearAllMocks();
     comboEntries.set([
@@ -117,8 +124,32 @@ describe('DockRadarZoneComponent', () => {
   });
 
   afterEach(() => {
+    fixture.destroy();
     vi.runOnlyPendingTimers();
     vi.useRealTimers();
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:originalWidth});
+  });
+
+  it('desktop projects waiting left and all other non-main tasks right regardless of lane', () => {
+    fixture.componentRef.setInput('isMobile',false);
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:1440});
+    component.onViewportResize();
+    const started=new Date().toISOString();
+    comboEntries.set([{...comboEntries()[0],status:'suspended_waiting',waitMinutes:2,waitStartedAt:started}]);
+    backupEntries.set([{...backupEntries()[0],status:'pending_start'}]);fixture.detectChanges();
+    expect(component.waitingStars().map(e=>e.taskId)).toEqual(['S1']);
+    expect(component.backupStars().map(e=>e.taskId)).toEqual(['W1']);
+    expect(fixture.nativeElement.querySelectorAll('[data-testid="dock-waiting-star"]')).toHaveLength(1);
+    component.openTaskPreview('S1');fixture.detectChanges();
+    expect((fixture.nativeElement.querySelector('[data-testid="dock-v3-preview-promote"]') as HTMLButtonElement).textContent).toContain('提前开始');
+    component.confirmPreviewPromotion();expect(mockEngine.setMainTask).toHaveBeenCalledWith('S1');
+    vi.setSystemTime(Date.now()+121_000);mockEngine.tick.update(v=>v+1);fixture.detectChanges();
+    expect(component.starTime(comboEntries()[0])).toBe('等待结束');
+    expect(component.waitingNotReady(comboEntries()[0])).toBe(false);
+    const invalid={...comboEntries()[0],status:'suspended_waiting' as const,waitMinutes:5,waitStartedAt:'bad'};
+    expect(component.starTime(invalid)).toBe('时间待确认');
+    expect(component.waitingNotReady(invalid)).toBe(false);
+    Object.defineProperty(window,'innerWidth',{configurable:true,value:800});
   });
 
   it('should distribute combo/backup entries in upper region', () => {
@@ -154,6 +185,7 @@ describe('DockRadarZoneComponent', () => {
   });
 
   it('should map grouped combo entries to deterministic sectors', () => {
+    component.setViewMode('panorama');
     comboEntries.set([
       { taskId: 'H1', title: 'H1', lane: 'combo-select', load: 'low', expectedMinutes: 20, status: 'pending_start', isMain: false },
       { taskId: 'D1', title: 'D1', lane: 'combo-select', load: 'low', expectedMinutes: 20, status: 'pending_start', isMain: false },
@@ -201,7 +233,7 @@ describe('DockRadarZoneComponent', () => {
   });
 
   it('activating a radar task opens a preview and does not promote it', () => {
-    const event = { stopPropagation: vi.fn() } as unknown as MouseEvent;
+    const event = { stopPropagation: vi.fn(), detail:0 } as unknown as MouseEvent;
     component.onRadarItemClick(event, 'S1');
 
     expect(component.previewTaskId()).toBe('S1');
@@ -209,13 +241,11 @@ describe('DockRadarZoneComponent', () => {
     expect(mockEngine.insertToConsoleFromRadar).not.toHaveBeenCalled();
   });
 
-  it('promoteToConsole should trigger magnet animation then set main task', async () => {
+  it('accepts the selected task immediately without waiting for decorative motion', async () => {
     component.promoteToConsole('S1');
     fixture.detectChanges();
-    expect(mockEngine.setMainTask).not.toHaveBeenCalled();
-    expect(component.isMagnetSliding('S1')).toBe(true);
-    expect(component.promotionLockTaskId()).toBe('S1');
-    expect(fixture.nativeElement.querySelector('.dock-radar')?.classList.contains('radar-promotion-active')).toBe(true);
+    expect(mockEngine.setMainTask).toHaveBeenCalledWith('S1');
+    expect(component.promotionLockTaskId()).toBeNull();
 
     await vi.advanceTimersByTimeAsync(PARKING_CONFIG.CONSOLE_MAGNET_PULL_MS + 10);
     fixture.detectChanges();
@@ -243,7 +273,48 @@ describe('DockRadarZoneComponent', () => {
     expect(mockEngine.setMainTask).toHaveBeenCalledWith('S1');
   });
 
-  it('compact radar exposes 3 candidates and 2 backups before overflow', () => {
+  it('renders desktop preview as left wall text with an attached task action', () => {
+    component.openTaskPreview('S1', 'radar-node');
+    fixture.detectChanges();
+
+    const radar = fixture.nativeElement.querySelector('.dock-radar') as HTMLElement;
+    const preview = fixture.nativeElement.querySelector('.radar-preview-wall') as HTMLElement | null;
+    expect(radar.classList.contains('radar-preview-active')).toBe(true);
+    expect(preview?.textContent).toContain('可行动候选');
+    expect(preview?.querySelector('[data-testid="dock-v3-preview-promote"]')?.textContent)
+      .toContain('设为当前任务');
+    expect(preview?.textContent).not.toContain('移入前台');
+    expect(preview?.querySelector('.radar-preview-note')).toBeNull();
+    const settings=preview?.querySelector('details') as HTMLDetailsElement;
+    expect(settings.open).toBe(false);
+    expect(preview?.querySelector('input[aria-label="预计分钟"]')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('.radar-task-candidate')?.hasAttribute('inert')).toBe(true);
+    expect(fixture.nativeElement.querySelector('.radar-task-backup')?.hasAttribute('inert')).toBe(false);
+  });
+
+  it('names the preview action according to focus and non-focus behavior', () => {
+    const candidate = comboEntries()[0];
+    const backup = backupEntries()[0];
+    expect(component.previewPromotionLabel(candidate!)).toBe('设为当前任务');
+    expect(component.previewPromotionLabel(backup!)).toBe('恢复为当前任务');
+    expect(component.previewPromotionLabel(candidate!, true)).toBe('正在切换…');
+
+    focusMode.set(true);
+    expect(component.previewPromotionLabel(candidate!)).toBe('加入 Focus 任务列');
+    expect(component.previewPromotionLabel(backup!)).toBe('恢复到 Focus 任务列');
+    expect(component.previewPromotionLabel(candidate!, true)).toBe('正在加入…');
+  });
+
+  it('labels the backup lane broadly without hiding its actionable row status', () => {
+    fixture.detectChanges();
+
+    const laneLabel = fixture.nativeElement.querySelector('.radar-label-backup') as HTMLElement | null;
+    const backupRow = fixture.nativeElement.querySelector('.radar-task-backup') as HTMLElement | null;
+    expect(laneLabel?.textContent?.trim()).toBe('备选 / 待命');
+    expect(backupRow?.textContent).toContain('可行动');
+  });
+
+  it('compact radar exposes 2 candidates and 2 backups before overflow', () => {
     comboEntries.set(Array.from({ length: 5 }, (_, index) => ({
       taskId: `compact-c-${index}`,
       title: `Candidate ${index}`,
@@ -266,10 +337,72 @@ describe('DockRadarZoneComponent', () => {
     })));
     fixture.detectChanges();
 
-    expect(component.comboItems()).toHaveLength(3);
+    expect(component.comboItems()).toHaveLength(2);
     expect(component.backupItems()).toHaveLength(2);
-    expect(component.comboOverflowCount()).toBe(2);
+    expect(component.comboOverflowCount()).toBe(3);
     expect(component.backupOverflowCount()).toBe(2);
+    const candidates = fixture.nativeElement.querySelectorAll('.radar-task-candidate');
+    expect(candidates).toHaveLength(2);
+    expect(candidates[0]?.getAttribute('data-rail-index')).toBe('0');
+    expect(candidates[1]?.getAttribute('data-rail-index')).toBe('1');
+  });
+
+  it('supports expanding and collapsing the mobile drawer by dragging its handle', () => {
+    const drawer = document.createElement('section');
+    const handle = document.createElement('button');
+    handle.closest = vi.fn().mockReturnValue(drawer);
+    handle.setPointerCapture = vi.fn();
+    handle.releasePointerCapture = vi.fn();
+    vi.spyOn(drawer, 'getBoundingClientRect').mockReturnValue({
+      ...document.createElement('div').getBoundingClientRect(),
+      height: 400,
+    });
+    component.mobileTaskDrawerOpen.set(true);
+
+    component.onMobileDrawerHandlePointerDown({
+      currentTarget: handle,
+      pointerId: 7,
+      pointerType: 'touch',
+      button: 0,
+      clientY: 500,
+      preventDefault: vi.fn(),
+    } as unknown as PointerEvent);
+    component.onMobileDrawerHandlePointerMove({ pointerId: 7, clientY: 300 } as PointerEvent);
+    component.onMobileDrawerHandlePointerUp({ currentTarget: handle, pointerId: 7 } as unknown as PointerEvent);
+
+    expect(component.mobileDrawerExpanded()).toBe(true);
+    expect(component.mobileDrawerDragging()).toBe(false);
+    expect(handle.setPointerCapture).toHaveBeenCalledWith(7);
+    expect(handle.releasePointerCapture).toHaveBeenCalledWith(7);
+
+    component.onMobileDrawerHandlePointerDown({
+      currentTarget: handle,
+      pointerId: 8,
+      pointerType: 'touch',
+      button: 0,
+      clientY: 400,
+      preventDefault: vi.fn(),
+    } as unknown as PointerEvent);
+    component.onMobileDrawerHandlePointerMove({ pointerId: 8, clientY: 460 } as PointerEvent);
+    component.onMobileDrawerHandlePointerUp({ currentTarget: handle, pointerId: 8 } as unknown as PointerEvent);
+
+    expect(component.mobileDrawerExpanded()).toBe(false);
+    expect(component.mobileTaskDrawerOpen()).toBe(true);
+  });
+
+  it('closes an overflow with Escape or outside pointer and restores its trigger focus', () => {
+    const first=comboEntries()[0];
+    comboEntries.set(Array.from({length:6},(_,index)=>({...first,taskId:`overflow-${index}`})));
+    fixture.detectChanges();
+    const trigger=fixture.nativeElement.querySelector('[data-testid="dock-v3-radar-combo-overflow-trigger"]') as HTMLButtonElement;
+    const focus=vi.spyOn(trigger,'focus');
+    trigger.click();fixture.detectChanges();expect(component.showComboOverflowPanel()).toBe(true);
+    const escape=new KeyboardEvent('keydown',{key:'Escape',cancelable:true});component.onDocumentEscape(escape);
+    expect(escape.defaultPrevented).toBe(true);expect(focus).toHaveBeenCalled();
+    expect(component.showComboOverflowPanel()).toBe(false);
+    trigger.click();fixture.detectChanges();
+    document.body.dispatchEvent(new Event('pointerdown',{bubbles:true}));
+    expect(component.showComboOverflowPanel()).toBe(false);
   });
 
   it('panorama keeps the existing 8/10 task limits', () => {
@@ -397,6 +530,13 @@ describe('DockRadarZoneComponent', () => {
     fixture.detectChanges();
     component.togglePreviewLoad();
     const expected = fixture.nativeElement.querySelector('[data-testid="dock-v3-task-preview"] .radar-preview-edit input[min="1"]') as HTMLInputElement;
+    const wait = fixture.nativeElement.querySelector('[data-testid="dock-v3-task-preview"] .radar-preview-edit input[min="0"]') as HTMLInputElement;
+    expect(expected.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('预计');
+    expect(expected.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(expected.parentElement?.querySelector('.radar-number-unit')?.textContent?.trim()).toBe('分钟');
+    expect(wait.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('等待');
+    expect(wait.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(wait.parentElement?.querySelector('.radar-number-unit')?.textContent?.trim()).toBe('分钟');
     expected.value = '35';
     expected.dispatchEvent(new Event('change', { bubbles: true }));
     await Promise.resolve();
@@ -415,13 +555,13 @@ describe('DockRadarZoneComponent', () => {
     expect(component.activeGroup()).toBe('cognitive-downgrade');
   });
 
-  it('promoteToConsole should route to insertToConsoleFromRadar in focus mode', async () => {
+  it('routes focus selections through the immediate durable switch command', async () => {
     focusMode.set(true);
 
     component.promoteToConsole('S1');
     await vi.advanceTimersByTimeAsync(PARKING_CONFIG.CONSOLE_MAGNET_PULL_MS + 10);
 
-    expect(mockEngine.insertToConsoleFromRadar).toHaveBeenCalledWith('S1');
+    expect(mockEngine.switchToTask).toHaveBeenCalledWith('S1');
     expect(mockEngine.setMainTask).not.toHaveBeenCalled();
   });
 
@@ -432,17 +572,17 @@ describe('DockRadarZoneComponent', () => {
     component.promoteToConsole('S1');
     await vi.advanceTimersByTimeAsync(PARKING_CONFIG.CONSOLE_MAGNET_PULL_MS + 10);
 
-    expect(mockEngine.insertToConsoleFromRadar).toHaveBeenCalledWith('S1');
+    expect(mockEngine.switchToTask).toHaveBeenCalledWith('S1');
   });
 
-  it('promoteToConsole should ignore a late promotion after the task leaves radar', async () => {
+  it('does not defer a second mutation after the accepted task leaves radar', async () => {
     component.promoteToConsole('S1');
     comboEntries.set([]);
     fixture.detectChanges();
 
     await vi.advanceTimersByTimeAsync(PARKING_CONFIG.CONSOLE_MAGNET_PULL_MS + 10);
 
-    expect(mockEngine.setMainTask).not.toHaveBeenCalled();
+    expect(mockEngine.setMainTask).toHaveBeenCalledTimes(1);
     expect(mockEngine.insertToConsoleFromRadar).not.toHaveBeenCalled();
     expect(component.isMagnetSliding('S1')).toBe(false);
     expect(component.promotionLockTaskId()).toBeNull();
@@ -493,17 +633,17 @@ describe('DockRadarZoneComponent', () => {
     }
   });
 
-  it('promotion lock should ignore later radar promotions while the first is in flight', async () => {
+  it('accepts the latest selection while a previous flight is in progress', async () => {
     component.promoteToConsole('S1');
     component.promoteToConsole('W1');
 
-    expect(component.promotionLockTaskId()).toBe('S1');
+    expect(component.promotionLockTaskId()).toBeNull();
     expect(component.isMagnetSliding('W1')).toBe(false);
 
     await vi.advanceTimersByTimeAsync(PARKING_CONFIG.CONSOLE_MAGNET_PULL_MS + 10);
 
-    expect(mockEngine.setMainTask).toHaveBeenCalledTimes(1);
-    expect(mockEngine.setMainTask).toHaveBeenCalledWith('S1');
+    expect(mockEngine.setMainTask).toHaveBeenCalledTimes(2);
+    expect(mockEngine.setMainTask).toHaveBeenLastCalledWith('W1');
   });
 
   it('should push radar points out of overlay avoidance rects', () => {
@@ -731,6 +871,69 @@ describe('DockRadarZoneComponent', () => {
     component.toggleComboOverflowPanel();
     fixture.detectChanges();
     expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-radar-combo-overflow-panel"]')).toBeTruthy();
+  });
+  it('dismisses desktop preview on blank pointerdown without stealing focus', () => {
+    component.openTaskPreview('S1');fixture.detectChanges();
+    const close=vi.spyOn(component,'closeTaskPreview');
+    document.body.dispatchEvent(new MouseEvent('pointerdown',{bubbles:true,button:0}));fixture.detectChanges();
+    expect(component.previewTaskId()).toBeNull();
+    expect(close).toHaveBeenCalledWith(false);
+  });
+  it('distinguishes a single click from double click without flashing the preview', async()=>{
+    const trigger=document.createElement('button');document.body.append(trigger);
+    const click=(detail:number)=>({detail,currentTarget:trigger,stopPropagation:vi.fn()}) as unknown as MouseEvent;
+    try{
+      component.onRadarItemClick(click(1),'S1');
+      expect(component.previewTaskId()).toBeNull();
+      await vi.advanceTimersByTimeAsync(100);
+      component.onRadarItemClick(click(2),'S1');
+      expect(mockEngine.setMainTask).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(component.previewTaskId()).toBeNull();
+      component.onRadarItemClick(click(1),'W1');
+      await vi.advanceTimersByTimeAsync(251);
+      expect(component.previewTaskId()).toBe('W1');
+    }finally{trigger.remove();}
+  });
+  it('cancels a pending single-click preview on blank click and focus exit',async()=>{
+    const trigger=document.createElement('button');document.body.append(trigger);
+    try{
+      component.onRadarItemClick({detail:1,currentTarget:trigger,stopPropagation:vi.fn()} as unknown as MouseEvent,'S1');
+      document.body.dispatchEvent(new MouseEvent('pointerdown',{bubbles:true,button:0}));
+      await vi.advanceTimersByTimeAsync(300);expect(component.previewTaskId()).toBeNull();
+      focusMode.set(true);fixture.detectChanges();
+      component.promoteToConsole('S1');focusMode.set(false);fixture.detectChanges();
+      await vi.advanceTimersByTimeAsync(300);
+      expect(mockEngine.switchToTask).toHaveBeenCalledTimes(1);
+      expect(mockEngine.setMainTask).not.toHaveBeenCalled();
+    }finally{trigger.remove();}
+  });
+  it('shows a retry for local switch failure and ignores an older failed receipt',async()=>{
+    focusMode.set(true);fixture.detectChanges();
+    let failFirst!:(value:boolean)=>void;
+    mockEngine.switchToTask.mockImplementationOnce(()=>new Promise<boolean>(resolve=>{failFirst=resolve;}));
+    component.promoteToConsole('S1');component.promoteToConsole('W1');
+    failFirst(false);await Promise.resolve();
+    expect(component.switchFailure()).toBeNull();
+    mockEngine.switchToTask.mockResolvedValueOnce(false);
+    component.promoteToConsole('S1');await Promise.resolve();fixture.detectChanges();
+    expect(component.switchFailure()).toBe('S1');
+    expect(fixture.nativeElement.querySelector('[role="alert"]')?.textContent).toContain('重试');
+    component.retrySwitch();await Promise.resolve();
+    expect(component.switchFailure()).toBeNull();
+  });
+  it('keeps preview open for internal editing, controls, secondary pointers and mobile drawers', () => {
+    component.openTaskPreview('S1');fixture.detectChanges();
+    const preview=fixture.nativeElement.querySelector('[data-testid="dock-v3-task-preview"]') as HTMLElement;
+    preview.dispatchEvent(new MouseEvent('pointerdown',{bubbles:true}));
+    expect(component.previewTaskId()).toBe('S1');
+    document.body.dispatchEvent(new MouseEvent('pointerdown',{bubbles:true,button:2}));
+    expect(component.previewTaskId()).toBe('S1');
+    const button=document.createElement('button');document.body.append(button);
+    try{button.dispatchEvent(new MouseEvent('pointerdown',{bubbles:true}));expect(component.previewTaskId()).toBe('S1');}finally{button.remove();}
+    fixture.componentRef.setInput('isMobile',true);fixture.detectChanges();
+    document.body.dispatchEvent(new MouseEvent('pointerdown',{bubbles:true}));
+    expect(component.previewTaskId()).toBe('S1');
   });
 });
 

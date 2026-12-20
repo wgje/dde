@@ -58,7 +58,7 @@
   <div class="sidebar-search-wrap px-4 pb-3" [ngClass]="{'px-3 pb-2': template().state.isMobile()}">
     <div class="relative">
       <input
-        type="text"
+        type="search"
         [value]="template().state.unifiedSearchQuery()"
         (input)="template().interaction.actions.onUnifiedSearchInput($event)"
         placeholder="搜索项目或任务..."
@@ -141,7 +141,8 @@
               <!-- 重命名输入框 -->
               <input
                 type="text"
-                class="flex-1 min-w-0 text-sm font-medium bg-white dark:bg-stone-700 border border-indigo-300 dark:border-indigo-500 rounded-md px-2 py-1 focus:outline-none focus:ring-2 focus:ring-indigo-400/50 dark:focus:ring-indigo-500/50 dark:text-stone-100"
+                data-testid="project-rename-input"
+                class="nf-outlined-input flex-1 min-w-0 text-sm font-medium"
                 [value]="template().state.projectCoord.renameProjectName()"
                 (input)="template().interaction.actions.onRenameProjectNameInput($event)"
                 (keydown)="template().interaction.actions.onRenameKeydown($event)"
@@ -203,17 +204,20 @@
                 <!-- 简介编辑 -->
                 @if (template().state.projectCoord.isEditingDescription()) {
                   <div class="animate-fade-in space-y-1.5" (click)="$event.stopPropagation()" (touchstart)="$event.stopPropagation()">
-                    <textarea
-                      [rows]="3"
-                      class="w-full border border-stone-200 dark:border-stone-600 rounded-md text-xs text-stone-600 dark:text-stone-300 bg-transparent dark:bg-stone-700/50 focus:outline-none focus:ring-2 focus:ring-indigo-300/50 dark:focus:ring-indigo-500/50 resize-none touch-manipulation px-2.5 py-1.5 dark:placeholder-stone-500"
-                      [value]="draft.description"
-                      (input)="template().interaction.actions.onProjectDescriptionInput(proj.id, $event)"
-                      (click)="$event.stopPropagation()"
-                      (touchstart)="$event.stopPropagation()"
-                      (focus)="$event.stopPropagation()"
-                      spellcheck="false"
-                      placeholder="添加项目简介..."
-                      aria-label="项目简介"></textarea>
+                    <label class="nf-outlined-field nf-outlined-field--compact nf-outlined-field--multiline" style="--nf-field-textarea-height: 5rem">
+                      <span class="nf-outlined-field-label">项目简介</span>
+                      <textarea
+                        data-testid="project-description-input"
+                        class="nf-outlined-field-control resize-none touch-manipulation"
+                        [rows]="3"
+                        [value]="draft.description"
+                        (input)="template().interaction.actions.onProjectDescriptionInput(proj.id, $event)"
+                        (click)="$event.stopPropagation()"
+                        (touchstart)="$event.stopPropagation()"
+                        (focus)="$event.stopPropagation()"
+                        spellcheck="false"
+                        aria-label="项目简介"></textarea>
+                    </label>
                     <div class="flex justify-end">
                       <button
                         type="button"
@@ -274,7 +278,7 @@
         <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
       </svg>
       <span class="flex-1">登录已过期</span>
-      <button data-testid="session-expired-relogin-button" (click)="template().interaction.actions.startRelogin()" class="shrink-0 text-xs text-red-700 dark:text-red-300 font-medium hover:underline">重新登录</button>
+      <button data-testid="session-expired-relogin-button" (click)="template().interaction.actions.startRelogin(); template().interaction.actions.openLoginModal()" class="shrink-0 text-xs text-red-700 dark:text-red-300 font-medium hover:underline">重新登录</button>
     </div>
   }
   <div data-testid="sidebar-support-stack" class="min-h-0 overflow-y-auto overscroll-contain" [style.max-height]="template().state.sessionExpired() ? 'calc(min(34dvh, 280px) - 42px)' : 'min(34dvh, 280px)'">
@@ -378,25 +382,29 @@
     }
   </div>
 
-  <!-- 同步状态 -->
-  <div class="px-3 py-1" [ngClass]="{'px-2': template().state.isMobile()}">
+  </div>
+
+  <!-- 桌面与手机只保留一行同步摘要；恢复说明与归档动作留在中心面板。 -->
+  @if (!template().state.isMobile()) {
+  <div data-testid="sidebar-desktop-sync" class="shrink-0 px-2">
     @defer (when template().state.focusSyncControllers.mountState.shouldMountDeferredSyncStatus()) {
-      <app-sync-status data-testid="sync-status" [embedded]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()"></app-sync-status>
+      <app-sync-status data-testid="sync-status" [embedded]="true" [sidebarSummary]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()" (openQueueCenter)="template().interaction.actions.openDashboardAtQueue()"></app-sync-status>
     } @placeholder {
-      <div class="h-7 rounded-md bg-stone-100/60 dark:bg-stone-700/40 flex items-center gap-2 px-2">
-        <div class="w-2 h-2 rounded-full bg-stone-300 dark:bg-stone-500 animate-pulse"></div>
-        <span class="text-[11px] leading-4 text-stone-500 dark:text-stone-400">检查状态...</span>
+      <div class="flex h-11 items-center gap-2 px-2" style="height: 2.75rem; border: 0; background: transparent; color: var(--theme-text);">
+        <div class="h-2 w-2 animate-pulse rounded-full" style="background: color-mix(in srgb, var(--theme-text) 38%, transparent);"></div>
+        <span class="text-[13px] font-medium">检查状态...</span>
       </div>
     } @error {
       <!-- 同步状态组件加载失败，显示离线占位 -->
-      <div class="h-7 rounded-md bg-amber-50/60 dark:bg-amber-900/20 flex items-center gap-2 px-2">
-        <div class="w-2 h-2 rounded-full bg-amber-400 dark:bg-amber-500"></div>
-        <span class="text-[11px] leading-4 text-amber-600 dark:text-amber-400">状态不可用</span>
+      <div class="flex h-11 items-center gap-2 px-2" style="height: 2.75rem; border: 0; background: transparent; color: var(--theme-text-dark);">
+        <div class="h-2 w-2 rounded-full bg-amber-500"></div>
+        <span class="text-[13px] font-medium">状态不可用</span>
       </div>
     }
   </div>
+  }
 
-  <!-- 访客/用户动作随异常信息一起滚动；底部主操作单独固定。 -->
+  <div data-testid="sidebar-account-row" class="shrink-0 px-2 py-1">
     <!-- 登录/用户状态 -->
     @if (template().state.currentUserId()) {
       <button data-testid="user-menu" (click)="template().interaction.actions.openSettings()" class="w-full py-2 px-2.5 rounded-lg text-xs font-medium transition-all flex items-center gap-2 text-stone-600 dark:text-stone-300 hover:bg-stone-100/80 dark:hover:bg-stone-700/40" [attr.aria-label]="template().state.sessionExpired() ? '会话已过期，账号信息保留' : '账号设置'">
@@ -424,6 +432,24 @@
     }
 
   </div>
+
+  @if (template().state.isMobile()) {
+    <div data-testid="sidebar-sync-summary" class="shrink-0 px-2">
+      @defer (when template().state.focusSyncControllers.mountState.shouldMountDeferredSyncStatus()) {
+        <app-sync-status data-testid="sync-status" [embedded]="true" [sidebarSummary]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()" (openQueueCenter)="template().interaction.actions.openDashboardAtQueue()"></app-sync-status>
+      } @placeholder {
+        <div data-testid="sidebar-sync-summary-placeholder" class="flex h-11 items-center gap-2 px-2" style="height: 2.75rem; border: 0; background: transparent; color: var(--theme-text);">
+          <div class="h-2.5 w-2.5 flex-shrink-0 animate-pulse rounded-full" style="background: color-mix(in srgb, var(--theme-text) 38%, transparent);"></div>
+          <span class="min-w-0 flex-1 truncate text-[13px] font-medium">同步状态</span>
+        </div>
+      } @error {
+        <div data-testid="sidebar-sync-summary-error" class="flex h-11 items-center gap-2 px-2" style="height: 2.75rem; border: 0; background: transparent; color: var(--theme-text-dark);">
+          <div class="h-2.5 w-2.5 flex-shrink-0 rounded-full bg-amber-400 dark:bg-amber-500"></div>
+          <span class="min-w-0 flex-1 truncate text-[13px] font-medium">状态不可用</span>
+        </div>
+      }
+    </div>
+  }
 
   <!-- 设置与回收站保持固定可达 -->
   <div class="shrink-0 px-3 pb-3 pt-1 space-y-1" [ngClass]="{'px-2 pb-2': template().state.isMobile()}">

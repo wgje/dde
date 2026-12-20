@@ -136,6 +136,10 @@ describe('task structure restore application', () => {
     }],
     ['non-record localStructureRevisions', plan => ({ ...plan, localStructureRevisions: [] })],
     ['non-record connections', plan => ({ ...plan, connections: {} })],
+    ['connection snapshot missing its post-delete state', plan => ({
+      ...plan,
+      connections: [{ ...plan.connections![0], pre: {} }],
+    })],
     ...missingValueCases,
   ];
 
@@ -310,7 +314,7 @@ describe('task structure restore application', () => {
       x: 0, y: 0, deletedAt,
     });
     const children = Array.from({ length: 400 }, (_, index) => createTask({
-      id: crypto.randomUUID(), parentId: rootId, stage: 2, order: index, rank: index,
+      id: crypto.randomUUID(), parentId: null, stage: 1, order: index, rank: index,
       x: index, y: index,
     }));
     const connections: Connection[] = children.map(child => createConnection({
@@ -382,5 +386,79 @@ describe('task structure restore application', () => {
     const withoutChild = { ...project, tasks: project.tasks.filter(task => task.id !== childId) };
     const result = applyTaskStructureRestorePlanToProject({ project: withoutChild, plan, now: deletedAt });
     expect(result).toMatchObject({ ok: false, reason: 'missing-plan-member', taskIds: [childId] });
+  });
+
+  it('refuses an active child added under the deleted root after the delete', () => {
+    const { project, plan, rootId } = fixture();
+    const externalChild = createTask({
+      id: crypto.randomUUID(), parentId: rootId, stage: 2, order: 5, rank: 5, x: 5, y: 5,
+    });
+    const withExternal = { ...project, tasks: [...project.tasks, externalChild] };
+    const before = JSON.stringify(withExternal);
+
+    const result = applyTaskStructureRestorePlanToProject({ project: withExternal, plan, now: deletedAt });
+
+    expect(result).toMatchObject({
+      ok: false, reason: 'external-child-under-deleted-root', taskIds: [externalChild.id],
+    });
+    expect(JSON.stringify(withExternal)).toBe(before);
+  });
+
+  it('refuses when a planned connection is already active but the manifest records a tombstone', () => {
+    const { project, plan, connectionId } = fixture();
+    const reactivated = { ...project, connections: [{ ...project.connections[0], deletedAt: null }] };
+
+    const result = applyTaskStructureRestorePlanToProject({ project: reactivated, plan, now: deletedAt });
+
+    expect(result).toMatchObject({ ok: false, reason: 'ambiguous-connection-tombstone', connectionIds: [connectionId] });
+  });
+
+  it('refuses an active incident connection added to the deleted root after the delete', () => {
+    const { project, plan, rootId, childId } = fixture();
+    const externalConnection = createConnection({
+      id: crypto.randomUUID(), source: rootId, target: childId, updatedAt: deletedAt,
+    });
+    const withExternal = { ...project, connections: [...project.connections, externalConnection] };
+    const before = JSON.stringify(withExternal);
+
+    const result = applyTaskStructureRestorePlanToProject({ project: withExternal, plan, now: deletedAt });
+
+    expect(result).toMatchObject({
+      ok: false, reason: 'external-connection-on-deleted-root', connectionIds: [externalConnection.id],
+    });
+    expect(JSON.stringify(withExternal)).toBe(before);
+  });
+
+  it('keeps a historical pre-delete tombstone tombstoned on restore', () => {
+    const { project, plan, rootId, childId, connectionId } = fixture();
+    const historical = '2026-12-06T00:00:00.000Z';
+    const v3Plan: TaskStructureRestorePlan = {
+      ...plan,
+      connections: [{
+        id: connectionId,
+        deletedAt,
+        post: { projectId: project.id, source: rootId, target: childId, title: 'keep me', description: 'keep this description', updatedAt: deletedAt, deletedAt, identityVersion: null },
+        pre: { projectId: project.id, source: rootId, target: childId, title: 'keep me', description: 'keep this description', updatedAt: historical, deletedAt: historical, identityVersion: null },
+      }],
+    };
+    const result = applyTaskStructureRestorePlanToProject({ project, plan: v3Plan, now: '2026-12-07T11:00:00.000Z' });
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.project.connections.find(connection => connection.id === connectionId)?.deletedAt).toBe(historical);
+  });
+
+  it('refuses a restore when the local connection postimage diverged from the server snapshot', () => {
+    const { project, plan, rootId, childId, connectionId } = fixture();
+    const v3Plan: TaskStructureRestorePlan = {
+      ...plan,
+      connections: [{
+        id: connectionId,
+        deletedAt,
+        post: { projectId: project.id, source: rootId, target: childId, title: 'server title', description: 'keep this description', updatedAt: deletedAt, deletedAt, identityVersion: null },
+        pre: { projectId: project.id, source: rootId, target: childId, title: 'keep me', description: 'keep this description', updatedAt: '2026-12-06T00:00:00.000Z', deletedAt: null, identityVersion: null },
+      }],
+    };
+    const result = applyTaskStructureRestorePlanToProject({ project, plan: v3Plan, now: '2026-12-07T11:00:00.000Z' });
+    expect(result).toMatchObject({ ok: false, reason: 'connection-postimage-mismatch', connectionIds: [connectionId] });
   });
 });

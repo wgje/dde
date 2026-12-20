@@ -35,12 +35,33 @@ export function buildService(
     name: string,
     payload: unknown,
   ) => Promise<{ data: unknown; error: { message: string } | null }>,
+  session = { user: { id: 'owner-a' }, access_token: 'test-token' },
+  setHeader = vi.fn(),
 ): SyncRpcClientService {
   const mockSupabase = {
     clientAsync: vi.fn(async () => ({
       // 直接透传 rpcImpl 返回值：既支持 Promise，也支持带 abortSignal() 的 builder mock
-      rpc: vi.fn((name: string, args: { payload: unknown }) =>
-        rpcImpl(name, args?.payload)),
+      auth: { getSession: async () => ({ data: { session }, error: null }) },
+      rpc: vi.fn((name: string, args: { payload: unknown }) => {
+        const request = rpcImpl(name, args?.payload);
+        if (name === 'sync_check_protocol') {
+          const source = request as unknown as { abortSignal?: (signal: AbortSignal) => unknown };
+          const builder = {
+            abortSignal: vi.fn((signal: AbortSignal) => {
+              if (typeof source.abortSignal === 'function') source.abortSignal(signal);
+              return builder;
+            }),
+            then: (
+              resolve?: (value: { data: unknown; error: { message: string } | null }) => unknown,
+              reject?: (reason: unknown) => unknown,
+            ) => Promise.resolve(request).then(resolve, reject),
+          };
+          return builder;
+        }
+        return name === 'sync_pull_offline_projections'
+          ? { setHeader: (key: string, value: string) => { setHeader(key, value); return request; } }
+          : request;
+      }),
     })),
   } as unknown as SupabaseClientService;
 

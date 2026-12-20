@@ -886,6 +886,7 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
       }, 10000);
 
       it('saveOfflineSnapshotAndWait 在 IndexedDB open 无事件且 localStorage 失败时应超时拒绝', async () => {
+        const realSetTimeout = globalThis.setTimeout;
         vi.useFakeTimers();
         const localStorageSetItemSpy = mockOfflineSnapshotStorageQuota('user-1');
         const request: FakeOpenRequest = {
@@ -900,39 +901,40 @@ export function registerProjectDataOfflineSnapshotSpecs(): void {
           open: vi.fn(() => request as unknown as IDBOpenDBRequest),
         } as unknown as IDBFactory);
 
-        const saves: Promise<void>[] = [];
+        const outcomes: string[] = [];
+        const record = (save: Promise<void>) => {
+          void save.then(
+            () => { outcomes.push('resolved'); },
+            () => { outcomes.push('rejected'); },
+          );
+        };
         try {
           const service = createProjectDataOfflineSnapshotService();
-          const firstSave = service.saveOfflineSnapshotAndWait(createSnapshotProject('open-timeout'));
-          saves.push(firstSave);
-          const outcomePromise = observeSnapshotSave(
-            firstSave,
-            6000,
-          );
-          const pendingSave = service.saveOfflineSnapshotAndWait(createSnapshotProject('open-pending'));
-          saves.push(pendingSave);
-          const pendingOutcomePromise = observeSnapshotSave(
-            pendingSave,
-            50,
-          );
-          await vi.advanceTimersByTimeAsync(50);
-          const pendingOutcome = await pendingOutcomePromise;
+          record(service.saveOfflineSnapshotAndWait(createSnapshotProject('open-timeout')));
+          record(service.saveOfflineSnapshotAndWait(createSnapshotProject('open-pending')));
 
-          expect(pendingOutcome.status).toBe('pending');
+          await vi.advanceTimersByTimeAsync(50);
+          expect(outcomes).toEqual([]);
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);
 
-          await vi.advanceTimersByTimeAsync(6000);
-          const outcome = await outcomePromise;
-
-          // No-event open = durable authority unavailable; never ACK, both saves defer.
-          expect(outcome.status).toBe('rejected');
-          await vi.advanceTimersByTimeAsync(5000);
-          await expect(pendingSave).rejects.toBeDefined();
+          // A writer can arm its next timeout after the previous deadline's promise settles.
+          // Step the clock in bounded rounds so an unsettled save fails the assertion, not the runner timeout.
+          // The save path first awaits a real Web Crypto digest before it arms the 5s IndexedDB
+          // timeout. On a slow CI runner virtual time can exhaust this budget before that digest
+          // resolves, leaving no timer to advance. Yield to the real loop until the timeout is armed.
+          const flushRealAsyncWork = async (): Promise<void> => {
+            for (let wait = 0; wait < 50 && vi.getTimerCount() === 0; wait++) {
+              await new Promise<void>(resolve => realSetTimeout(resolve, 20));
+            }
+          };
+          for (let round = 0; round < 5 && outcomes.length < 2; round++) {
+            await flushRealAsyncWork();
+            await vi.advanceTimersByTimeAsync(5_000);
+          }
+          expect(outcomes).toEqual(['rejected', 'rejected']);
           expectNoDataSafetyAudit(AUTH_CONFIG.LOCAL_MODE_USER_ID);
         } finally {
-          // The second serialized open has its own timeout; drain both writers before resetting globals.
-          await vi.advanceTimersByTimeAsync(11000);
-          await Promise.allSettled(saves);
+          await vi.advanceTimersByTimeAsync(5_000);
           localStorageSetItemSpy.mockRestore();
           vi.useRealTimers();
           vi.unstubAllGlobals();

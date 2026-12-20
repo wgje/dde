@@ -3,8 +3,6 @@ package app.nanoflow.host
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.widget.Toast
-import androidx.datastore.preferences.core.longPreferencesKey
-import androidx.datastore.preferences.core.stringPreferencesKey
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
@@ -15,8 +13,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 
-internal fun pendingFocusMutationActionKey(id: Int) = stringPreferencesKey("instance.$id.pendingFocusMutationAction")
-internal fun pendingFocusMutationIssuedAtKey(id: Int) = longPreferencesKey("instance.$id.pendingFocusMutationIssuedAtMs")
 private fun WidgetOptimisticResult<*>.isRejected() = this === WidgetOptimisticResult.RejectedStale
 
 internal fun NanoflowWidgetAuthoritativeRefreshAttemptRegistry.invalidateWidgetBinding() {
@@ -224,21 +220,8 @@ internal class NanoflowWidgetFocusMutationCoordinator<Result>(
   }
 }
 
-private sealed interface NanoflowWidgetFocusMutationDelivery {
-  data object NoPublication : NanoflowWidgetFocusMutationDelivery
-  data class ToastOnly(val messageRes: Int) : NanoflowWidgetFocusMutationDelivery
-
-  data class Refresh(
-    val messageRes: Int,
-    val reason: String,
-    val waitReminderMinutes: Int? = null,
-  ) : NanoflowWidgetFocusMutationDelivery
-
-  data class OpenApp(val taskIndex: Int) : NanoflowWidgetFocusMutationDelivery
-}
-
 internal object NanoflowWidgetFocusMutationProcessCoordinator {
-  private val noPublication = NanoflowWidgetFocusMutationDelivery.NoPublication
+  private val noPublication = NanoflowWidgetFocusMutationDelivery.NoPublication()
   private val coordinator = NanoflowWidgetFocusMutationCoordinator<NanoflowWidgetFocusMutationDelivery>(
     reportFailure = { error ->
       NanoflowWidgetTelemetry.warn(
@@ -268,7 +251,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     targetIndex: Int? = null,
     event: NanoflowWidgetReplayEvent,
     finish: () -> Unit,
-    onResult: (Boolean) -> Unit,
+    onResult: (NanoflowWidgetFocusReplayDisposition) -> Unit,
   ) {
     val appContext = context.applicationContext
     coordinator.submit(
@@ -287,7 +270,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
         )
       },
       afterPersist = { delivery ->
-        onResult(delivery !is NanoflowWidgetFocusMutationDelivery.Refresh || !delivery.reason.endsWith("-retry"))
+        onResult(delivery.toReplayDisposition())
         runPostPersistence(appContext, appWidgetId, delivery)
       },
       deliver = { delivery -> deliverCurrent(appContext, appWidgetId, delivery) },
@@ -317,7 +300,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     if (focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT) {
       NanoflowWidgetStore(context).persistFocusWaitMenuOpen(appWidgetId, true)
       renderCurrentWidget(context, repository, appWidgetId, generation, partialUpdate = true)
-      return NanoflowWidgetFocusMutationDelivery.ToastOnly(R.string.nanoflow_widget_focus_wait_menu_toast)
+      return NanoflowWidgetFocusMutationDelivery.ToastOnly(R.string.nanoflow_widget_focus_wait_menu_toast, NanoflowWidgetFocusReplayDisposition.CONFIRMED)
     }
 
     if (focusAction == "promote-secondary") {
@@ -446,7 +429,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
           "taskIndex" to targetIndex,
         ),
       )
-      return NanoflowWidgetFocusMutationDelivery.OpenApp(targetIndex)
+      return NanoflowWidgetFocusMutationDelivery.OpenApp(taskId, targetIndex)
     }
 
     val optimisticResult = runCatching {
@@ -630,7 +613,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     delivery: NanoflowWidgetFocusMutationDelivery,
   ) {
     when (delivery) {
-      NanoflowWidgetFocusMutationDelivery.NoPublication -> Unit
+      is NanoflowWidgetFocusMutationDelivery.NoPublication -> Unit
       is NanoflowWidgetFocusMutationDelivery.ToastOnly -> showToast(context, delivery.messageRes)
       is NanoflowWidgetFocusMutationDelivery.Refresh -> showToast(context, delivery.messageRes)
       is NanoflowWidgetFocusMutationDelivery.OpenApp -> {
@@ -646,7 +629,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
             context = context,
             appWidgetId = appWidgetId,
             launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
-            taskIndex = delivery.taskIndex,
+            taskIndex = delivery.taskIndex, taskId = delivery.taskId,
           ),
         )
       }

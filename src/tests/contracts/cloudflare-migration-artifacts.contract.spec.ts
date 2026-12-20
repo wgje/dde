@@ -23,6 +23,50 @@ const extractWorkflowStep = (workflow: string, stepName: string): string => {
   return workflow.slice(start, nextStep < 0 ? undefined : nextStep);
 };
 
+interface HeaderExactAssertion {
+  path: string;
+  allowedPattern: string;
+  forbiddenPattern: string;
+  description: string;
+}
+
+const extractHeaderRuleValues = (
+  headersText: string,
+  rulePattern: string,
+  headerName: string,
+): string[] => {
+  const lines = headersText.replace(/\r\n/g, '\n').split('\n');
+  const start = lines.indexOf(rulePattern);
+  if (start < 0) return [];
+
+  const values: string[] = [];
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index] ?? '';
+    if (!/^[ \t]/.test(line)) break;
+    const match = line.match(/^[ \t]+([^:]+):[ \t]*(.*?)[ \t]*$/);
+    if (match && match[1]?.toLowerCase() === headerName.toLowerCase()) {
+      values.push(match[2] ?? '');
+    }
+  }
+  return values;
+};
+
+const extractHeaderExactAssertion = (smoke: string): HeaderExactAssertion | null => {
+  const match = smoke.match(
+    /^\s*assert_header_exact\s+"([^"]+)"\s+"([^"]+)"\s+"([^"]+)"\s+"([^"]+)"\s*$/m,
+  );
+  if (!match) return null;
+  return {
+    path: match[1] ?? '',
+    allowedPattern: match[2] ?? '',
+    forbiddenPattern: match[3] ?? '',
+    description: match[4] ?? '',
+  };
+};
+
+const headerLineMatches = (pattern: string, lines: string[]): boolean =>
+  lines.some((line) => new RegExp(pattern, 'i').test(line));
+
 const readAllMigrations = (): string =>
   fs.readdirSync(path.join(root, 'supabase', 'migrations'))
     .filter((file) => file.endsWith('.sql'))
@@ -195,6 +239,22 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(workflow).not.toContain('SENTRY_AUTH_TOKEN');
   });
 
+  it('keeps native Pages preview fail-closed while dry-run remains explicitly controlled', () => {
+    const deployWorkflow = read('.github/workflows/deploy-cloudflare-pages.yml');
+    const dryRunWorkflow = read('.github/workflows/deploy-cloudflare-pages-dry-run.yml');
+    const versionIdentity = read('docs/cloudflare-version-identity.md');
+    const migrationPlan = read('docs/cloudflare-migration-plan.md');
+
+    expect(deployWorkflow).toContain("NG_APP_ORIGIN_GATE_MODE: ${{ env.DEPLOYMENT_TARGET == 'production' && 'redirect' || 'read-only' }}");
+    expect(deployWorkflow).toContain("NG_APP_READ_ONLY_PREVIEW: ${{ env.DEPLOYMENT_TARGET == 'preview' && env.READ_ONLY_PREVIEW || 'false' }}");
+    expect(dryRunWorkflow).toContain("NG_APP_DEPLOYMENT_TARGET: 'preview-dryrun'");
+    expect(dryRunWorkflow).toContain("NG_APP_ORIGIN_GATE_MODE: 'off'");
+    expect(dryRunWorkflow).toContain("NG_APP_READ_ONLY_PREVIEW: 'true'");
+    expect(versionIdentity).toContain('preview-*');
+    expect(versionIdentity).toContain('NG_APP_ORIGIN_GATE_MODE');
+    expect(migrationPlan).toContain('preview/preview-*');
+  });
+
   it('passes the dry-run workflow browser credentials through the actual build validator', () => {
     const workflow = read('.github/workflows/deploy-cloudflare-pages-dry-run.yml');
     const step = extractWorkflowStep(workflow, 'Deterministic build guard');
@@ -343,6 +403,29 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(pkg.scripts['build:strict:clean']).toContain('node scripts/run-ng.cjs build --stats-json');
   });
 
+  it('keeps widget-bootstrap Angular specs in the deploy gate without widening minimal lanes', () => {
+    const pkg = JSON.parse(read('package.json')) as { scripts: Record<string, string> };
+    const deployWorkflow = read('.github/workflows/deploy-cloudflare-pages.yml');
+    const testJobStep = extractWorkflowStep(deployWorkflow, 'Run contracts and local matrix');
+
+    expect(pkg.scripts['test:widget-bootstrap']).toBe(
+      'vitest run --config vitest.config.mts src/widget-bootstrap'
+    );
+    expect(pkg.scripts['test:run:deploy']).toBe(
+      'npm run test:contracts && npm run test:widget-bootstrap && node scripts/run-test-matrix.cjs --mode=local --max-procs=auto --lane=lane_node_minimal,lane_browser_minimal --quarantine=scripts/test-quarantine.json --lpt --exclude-codegraph'
+    );
+    expect(pkg.scripts['test:run']).not.toContain('test:widget-bootstrap');
+    expect(testJobStep).toContain('run: npm run test:run:deploy');
+
+    for (const spec of [
+      'widget-bootstrap-entry.spec.ts',
+      'widget-bootstrap-protocol.client.spec.ts',
+      'widget-bootstrap-runtime.spec.ts',
+    ]) {
+      expect(fs.existsSync(path.join(root, 'src/widget-bootstrap', spec))).toBe(true);
+    }
+  });
+
   it('runs the canonical origin gate before resource hints and cleans stale SW caches once', () => {
     const indexHtml = read('index.html');
     const gateIndex = indexHtml.indexOf('id="canonical-origin-gate"');
@@ -372,6 +455,33 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(wildcardBlock).not.toMatch(/Cache-Control:/i);
     expect(guard).toContain('Cloudflare Pages serves the app shell at /');
     expect(guard).toContain('suppresses automatic Link/modulepreload headers');
+  });
+
+  it('keeps header smoke strictly aligned with the declared DENY framing policy', () => {
+    const headers = read('public/_headers');
+    const smoke = read('scripts/smoke/cloudflare-header-smoke.sh');
+    const declaredXFrameOptions = extractHeaderRuleValues(headers, '/*', 'X-Frame-Options')[0] ?? '';
+    const assertion = extractHeaderExactAssertion(smoke);
+
+    expect(declaredXFrameOptions).toBe('DENY');
+    expect(headers).not.toContain('SAMEORIGIN');
+    expect(assertion).not.toBeNull();
+    if (!assertion) return;
+
+    expect(assertion.path).toBe('/');
+    expect(assertion.description).toContain('X-Frame-Options');
+    expect(assertion.allowedPattern).toContain(declaredXFrameOptions);
+
+    const smokePasses = (lines: string[]): boolean =>
+      headerLineMatches(assertion.allowedPattern, lines)
+      && !headerLineMatches(assertion.forbiddenPattern, lines);
+
+    expect(smokePasses([`X-Frame-Options: ${declaredXFrameOptions}`])).toBe(true);
+    expect(smokePasses([])).toBe(false);
+    expect(smokePasses(['X-Frame-Options: DENY-extra'])).toBe(false);
+    expect(smokePasses(['X-Frame-Options: DENY, SAMEORIGIN'])).toBe(false);
+    expect(smokePasses(['X-Frame-Options: DENY', 'X-Frame-Options: SAMEORIGIN'])).toBe(false);
+    expect(smokePasses(['X-Frame-Options: sameorigin'])).toBe(false);
   });
 
   it('header smoke follows clean URL redirects and checks the final launch response', () => {

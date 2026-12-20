@@ -15,7 +15,7 @@ import { ActionQueueService } from './action-queue.service';
 import { AuthService } from './auth.service';
 import { Project, Task, Connection } from '../models';
 import { AUTH_CONFIG } from '../config/auth.config';
-import type { EnqueueParams } from './action-queue.types';
+import type { EnqueueParams, TaskStructureTaskOnlyRestoreBinding } from './action-queue.types';
 import { localBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
 import {
   collectTaskRecordTrackingOutboxActions,
@@ -61,6 +61,8 @@ type RecordAndUpdateDurablyOptions = {
   structureRecoveryConsumption?: StructureRecoveryBinding;
   /** Server-manifest inverse when a fresh device has no local receipt. */
   structureRestore?: TaskStructureRestorePlan;
+  /** Explicit root-only recovery when the original tree is no longer safely invertible. */
+  structureTaskOnlyRestore?: TaskStructureTaskOnlyRestoreBinding;
 };
 type RecordUpdateContext = {
   projectId: string;
@@ -389,7 +391,7 @@ export class TaskRecordTrackingService {
       if (!afterProject) return false;
       const outboxActions = this.collectOutboxActions(
         afterProject, beforeTaskMap, beforeConnectionMap,
-        context.ownerUserId, options.structureRestore,
+        context.ownerUserId, options.structureRestore, options.structureTaskOnlyRestore,
       );
       const preCommit = await this.prepareDurableCommit({
         afterProject,
@@ -706,12 +708,14 @@ export class TaskRecordTrackingService {
     beforeConnectionMap: Map<string, Connection>,
     ownerUserId: string | null,
     structureRestore?: TaskStructureRestorePlan,
+    structureTaskOnlyRestore?: TaskStructureTaskOnlyRestoreBinding,
   ): EnqueueParams[] {
     return collectTaskRecordTrackingOutboxActions({
       project: afterProject,
       beforeTaskMap,
       beforeConnectionMap,
       structureRestore,
+      structureTaskOnlyRestore,
       ...this.createOutboxContext(ownerUserId),
     });
   }

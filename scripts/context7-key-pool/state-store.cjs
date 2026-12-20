@@ -16,6 +16,8 @@ const PRIMARY_NAME = 'state.json';
 const BACKUP_NAME = 'state.backup.json';
 const LOCK_NAME = 'state.lock';
 const GUARD_NAME = 'state.lock.guard';
+const GUARD_CANDIDATE_PREFIX = '.state.lock.guard.candidate-';
+const GUARD_TOMBSTONE_PREFIX = '.state.lock.guard.tombstone-';
 const OWNER_NAME = 'owner.json';
 const EVENT_NAME = 'events.jsonl';
 
@@ -467,44 +469,259 @@ function createLockManager({ stateDir, lockWaitMs, staleLockMs, sleep, processEx
     return candidatePath;
   }
 
-  async function acquireGuard() {
-    const deadline = Date.now() + lockWaitMs;
-    while (true) {
+  function guardCandidatePathFor(ownerId) {
+    return path.join(stateDir, `${GUARD_CANDIDATE_PREFIX}${ownerId}`);
+  }
+
+  function guardTombstonePathFor(ownerId) {
+    return path.join(stateDir, `${GUARD_TOMBSTONE_PREFIX}${ownerId}`);
+  }
+
+  function isGuardRenameContention(error) {
+    return Boolean(error && [
+      'EEXIST',
+      'ENOTEMPTY',
+      'EPERM',
+      'EACCES',
+      'EBUSY',
+    ].includes(error.code));
+  }
+
+  async function readGuardOwnerMetadata(guardDir) {
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
       try {
-        await fs.mkdir(guardPath);
-        return;
+        const ownerStat = await fs.lstat(path.join(guardDir, OWNER_NAME));
+        if (!ownerStat.isFile()) return null;
+        return await readOwnerMetadata(guardDir);
       } catch (error) {
-        const contention = error && [
-          'EEXIST',
-          'ENOTEMPTY',
-          'EPERM',
-          'EACCES',
-          'EBUSY',
-        ].includes(error.code);
-        if (!contention) fail('state-lock-guard-acquire-failed');
+        if (error && error.code === 'ENOENT') return null;
+        const transient = error && (
+          ['EPERM', 'EACCES', 'EBUSY'].includes(error.code)
+          || (error instanceof StateStoreFailure && error.code === 'state-lock-read-failed')
+        );
+        if (transient && attempt < 3) {
+          await sleep(attempt);
+          continue;
+        }
+        if (error instanceof StateStoreFailure) throw error;
+        fail('state-lock-read-failed');
       }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) fail('state-lock-guard-timeout');
-      await sleep(Math.min(25, remaining));
+    }
+    fail('state-lock-read-failed');
+  }
+
+  async function guardPathState() {
+    for (let attempt = 1; attempt <= 4; attempt += 1) {
+      let guardStat;
+      try {
+        guardStat = await fs.lstat(guardPath);
+      } catch (error) {
+        if (error && error.code === 'ENOENT') return { kind: 'missing' };
+        if (error && ['EPERM', 'EACCES', 'EBUSY'].includes(error.code) && attempt < 4) {
+          await sleep(attempt);
+          continue;
+        }
+        fail('state-lock-read-failed');
+      }
+      if (!guardStat.isDirectory()) return { kind: 'invalid' };
+      const owner = await readGuardOwnerMetadata(guardPath);
+      if (owner !== null) return { kind: 'owned', owner };
+      // A guard may be renamed and replaced between lstat and owner read. Re-read
+      // the whole state before declaring it invalid/legacy.
+      if (attempt === 4) return { kind: 'invalid' };
+      await sleep(1);
+    }
+    return { kind: 'invalid' };
+  }
+
+  async function guardEntryExists(targetPath) {
+    try {
+      await fs.lstat(targetPath);
+      return true;
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return false;
+      fail('state-lock-read-failed');
     }
   }
 
-  async function releaseGuard() {
-    for (let attempt = 1; attempt <= 5; attempt += 1) {
+  async function createGuardCandidate(owner) {
+    const candidatePath = guardCandidatePathFor(owner.ownerId);
+    try {
+      await fs.mkdir(candidatePath);
+    } catch {
+      fail('state-lock-guard-candidate-failed');
+    }
+    try {
+      await writeSyncedFile(path.join(candidatePath, OWNER_NAME), canonicalJson(owner));
+      const writtenOwner = await readGuardOwnerMetadata(candidatePath);
+      if (!ownersEqual(writtenOwner, owner)) fail('state-lock-guard-candidate-failed');
+    } catch (error) {
+      await removeQuarantinedDirectory(candidatePath, sleep).catch(() => {});
+      if (error instanceof StateStoreFailure) throw error;
+      fail('state-lock-guard-candidate-failed');
+    }
+    return candidatePath;
+  }
+
+  async function removeOwnedGuardCandidate(candidatePath, owner) {
+    try {
+      const candidateOwner = await readGuardOwnerMetadata(candidatePath);
+      if (ownersEqual(candidateOwner, owner)) {
+        await removeQuarantinedDirectory(candidatePath, sleep);
+      }
+    } catch {
+      // Preserve any candidate whose ownership or cleanup cannot be proven.
+    }
+  }
+
+  async function tryReclaimStaleGuard(observedOwner) {
+    if (!await ownerIsProvenDead(observedOwner)) return false;
+    const tombstonePath = guardTombstonePathFor(observedOwner.ownerId);
+    if (await guardEntryExists(tombstonePath)) return false;
+    try {
+      await fs.rename(guardPath, tombstonePath);
+    } catch (error) {
+      if (error && error.code === 'ENOENT') return false;
+      if (isGuardRenameContention(error)) return false;
+      fail('state-lock-guard-quarantine-failed');
+    }
+    const movedOwner = await readGuardOwnerMetadata(tombstonePath);
+    if (!ownersEqual(movedOwner, observedOwner)) {
+      // Keep the fixed tombstone as a fail-closed fence; never delete unknown bytes.
+      fail('state-lock-guard-owner-mismatch');
+    }
+    // Stale reclaim tombstones are retained permanently to block late reclaimers.
+    return true;
+  }
+
+  async function cleanStaleGuardCandidates() {
+    let entries;
+    try {
+      entries = await fs.readdir(stateDir, { withFileTypes: true });
+    } catch {
+      fail('state-lock-read-failed');
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(GUARD_CANDIDATE_PREFIX)) continue;
+      const ownerId = entry.name.slice(GUARD_CANDIDATE_PREFIX.length);
+      if (!UUID.test(ownerId)) continue;
+      const candidatePath = guardCandidatePathFor(ownerId);
+      const owner = await readGuardOwnerMetadata(candidatePath);
+      if (owner === null || owner.ownerId !== ownerId || !await ownerIsProvenDead(owner)) continue;
+      const quarantinePath = path.join(
+        stateDir,
+        `.state.lock.guard.quarantine-candidate-${owner.ownerId}-${crypto.randomUUID()}`,
+      );
+      if (!await renamePathToQuarantine(
+        candidatePath,
+        quarantinePath,
+        'state-lock-guard-quarantine-failed',
+      )) continue;
+      const quarantinedOwner = await readGuardOwnerMetadata(quarantinePath);
+      if (!ownersEqual(quarantinedOwner, owner)) {
+        try {
+          await fs.rename(quarantinePath, candidatePath);
+        } catch {
+          fail('state-lock-guard-quarantine-failed');
+        }
+        continue;
+      }
+      await removeQuarantinedDirectory(quarantinePath, sleep);
+    }
+  }
+
+  async function acquireGuard() {
+    const deadline = Date.now() + lockWaitMs;
+    const owner = {
+      ownerId: crypto.randomUUID(),
+      pid: process.pid,
+      claimedAt: new Date().toISOString(),
+    };
+    let candidatePath = null;
+    let waitSequence = 0;
+    try {
+      while (true) {
+        const observed = await guardPathState();
+        if (observed.kind === 'missing') {
+          if (candidatePath === null) candidatePath = await createGuardCandidate(owner);
+          // Re-check immediately before publication. An observed legacy empty guard
+          // is refused rather than replaced; compliant concurrent publishers are
+          // non-empty, so a POSIX rename to their guard path cannot overwrite them.
+          const beforePublish = await guardPathState();
+          if (beforePublish.kind === 'missing') {
+            try {
+              await fs.rename(candidatePath, guardPath);
+              candidatePath = null;
+              const published = await guardPathState();
+              if (published.kind !== 'owned' || !ownersEqual(published.owner, owner)) {
+                fail('state-lock-guard-owner-mismatch');
+              }
+              return owner;
+            } catch (error) {
+              if (error instanceof StateStoreFailure) throw error;
+              if (error && error.code === 'ENOENT') {
+                candidatePath = null;
+              } else if (isGuardRenameContention(error)) {
+                await removeOwnedGuardCandidate(candidatePath, owner);
+                candidatePath = null;
+              } else {
+                fail('state-lock-guard-publish-failed');
+              }
+            }
+          }
+        } else if (observed.kind === 'owned') {
+          if (await tryReclaimStaleGuard(observed.owner)) continue;
+        } else {
+          // Legacy empty, malformed, or non-directory guards are preserved as-is.
+          fail('state-lock-guard-owner-invalid');
+        }
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) fail('state-lock-guard-timeout');
+        const waitMs = remaining <= 1
+          ? remaining
+          : Math.min(remaining, 8 + ((process.pid + waitSequence++) % 18));
+        await sleep(waitMs);
+      }
+    } finally {
+      if (candidatePath !== null) await removeOwnedGuardCandidate(candidatePath, owner);
+    }
+  }
+
+  async function releaseGuard(owner) {
+    const observed = await guardPathState();
+    if (observed.kind === 'missing') return;
+    if (observed.kind !== 'owned') fail('state-lock-guard-owner-invalid');
+    if (!ownersEqual(observed.owner, owner)) return;
+
+    const tombstonePath = guardTombstonePathFor(owner.ownerId);
+    if (await guardEntryExists(tombstonePath)) fail('state-lock-guard-release-failed');
+    const releaseDeadline = Date.now() + Math.max(250, Math.min(lockWaitMs, 2_000));
+    while (true) {
       try {
-        await fs.rmdir(guardPath);
+        await fs.rename(guardPath, tombstonePath);
+        const movedOwner = await readGuardOwnerMetadata(tombstonePath);
+        if (!ownersEqual(movedOwner, owner)) fail('state-lock-guard-owner-mismatch');
+        // The owner was live for its entire guard tenure, so no compliant
+        // reclaimer can hold a stale claim for this ownerId. Clean only this
+        // verified tombstone; stale-reclaim tombstones remain permanent.
+        await removeQuarantinedDirectory(tombstonePath, sleep);
         return;
       } catch (error) {
-        const retryable = error && RETRYABLE_REPLACE_CODES.has(error.code);
-        if (!retryable || attempt === 5) fail('state-lock-guard-release-failed');
-        await sleep(Math.min(25, attempt * 5));
+        if (error instanceof StateStoreFailure) throw error;
+        if (error && error.code === 'ENOENT') return;
+        const remaining = releaseDeadline - Date.now();
+        if (!isGuardRenameContention(error) || remaining <= 0) {
+          fail('state-lock-guard-release-failed');
+        }
+        // Windows can reject renaming the guard directory while another process
+        // briefly holds owner.json open. Retry with jitter across that reader burst.
+        await sleep(Math.max(1, Math.min(remaining, 4 + crypto.randomInt(0, 12))));
       }
     }
-    fail('state-lock-guard-release-failed');
   }
 
   async function withGuard(callback) {
-    await acquireGuard();
+    const guardOwner = await acquireGuard();
     let result;
     let operationError;
     try {
@@ -513,7 +730,7 @@ function createLockManager({ stateDir, lockWaitMs, staleLockMs, sleep, processEx
       operationError = error;
     }
     try {
-      await releaseGuard();
+      await releaseGuard(guardOwner);
     } catch (releaseError) {
       if (!operationError) operationError = releaseError;
     }
@@ -523,6 +740,7 @@ function createLockManager({ stateDir, lockWaitMs, staleLockMs, sleep, processEx
 
   async function tryAcquireUnderGuard(owner) {
     await cleanStaleCandidates();
+    await cleanStaleGuardCandidates();
     const candidatePath = await createCandidate(owner);
     let publishError;
     try {

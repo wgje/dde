@@ -1,16 +1,42 @@
-<div class="dock-radar" [class.dock-radar-mobile]="isMobile" [class.radar-promotion-active]="promotionLockTaskId() !== null" [attr.data-view-mode]="viewMode()" [style.--combo-r.px]="comboLayoutRadius()" [style.--backup-r.px]="backupLayoutRadius()" [style.--radar-view-transition]="viewTransition">
-  <div class="radar-orbit radar-orbit-candidate" aria-hidden="true"></div>
-  <div class="radar-orbit radar-orbit-backup" aria-hidden="true"></div>
-
+<div class="dock-radar" [attr.data-constellation]="constellationActive() ? 'true' : null" [class.dock-radar-mobile]="isMobile" [class.radar-promotion-active]="promotionLockTaskId() !== null" [class.radar-preview-active]="previewEntry() !== null" [attr.data-view-mode]="viewMode()" [style.--combo-r.px]="comboLayoutRadius()" [style.--backup-r.px]="backupLayoutRadius()" [style.--radar-view-transition]="viewTransition">
+  @if (earlyWaitUndo()) { <div class="early-wait-undo" role="status">已提前开始 <button type="button" (click)="undoEarlyWait()">撤回</button></div> }
+  @if (switchFailure()) { <div class="early-wait-undo" role="alert">未能切换 <button type="button" (click)="retrySwitch()">重试</button><button type="button" aria-label="关闭切换提示" (click)="switchFailure.set(null)">×</button></div> }
+  @if (constellationActive()) {
+    <svg class="constellation-links" aria-hidden="true">
+      @for (line of constellationLinks(); track $index) { <line [attr.x1]="line.x1" [attr.y1]="line.y1" [attr.x2]="line.x2" [attr.y2]="line.y2" /> }
+    </svg>
+    <span class="constellation-label waiting">等待 · {{ waitingStars().length }}</span>
+    <span class="constellation-label backup">备选 · {{ backupStars().length }}</span>
+    @if (!waitingStars().length && !previewEntry()) { <span class="constellation-empty">暂无等待任务</span> }
+    @for (point of waitingStarPoints(); track point.entry.taskId) {
+      <button type="button" class="constellation-star waiting" [attr.data-task-id]="point.entry.taskId" [attr.data-pulse]="expiryPulses().get(point.entry.taskId) ?? null" [class.ready]="point.remainingMs === 0" [style.left.px]="point.x" [style.top.px]="point.y" [attr.inert]="previewEntry() ? '' : null" [attr.aria-label]="'预览等待任务：' + point.entry.title + '，' + starTime(point.entry)" [attr.title]="point.entry.title" (click)="onRadarItemClick($event,point.entry.taskId)" data-testid="dock-waiting-star"><i aria-hidden="true"></i><strong>{{ point.entry.title }}</strong><small>{{ starTime(point.entry) }}</small></button>
+    }
+    @for (point of backupStarPoints(); track point.entry.taskId) {
+      <button type="button" class="constellation-star backup" [attr.data-task-id]="point.entry.taskId" [class.radar-returning]="isRadarReturning(point.entry.taskId)" [style.left.px]="point.x" [style.top.px]="point.y" [attr.aria-label]="'预览备选任务：' + point.entry.title" [attr.title]="point.entry.title" (click)="onRadarItemClick($event,point.entry.taskId)" data-testid="dock-backup-star"><i aria-hidden="true"></i><strong>{{ point.entry.title }}</strong><small>{{ starTime(point.entry) }}</small></button>
+    }
+    @if (waitingStarOverflow().length) {
+      <div class="constellation-more waiting radar-stack" [attr.inert]="previewEntry() ? '' : null">
+        <nav class="constellation-pages" aria-label="等待星群分组" [class.expiry-notice]="waitingPageNotice()">
+          <button type="button" aria-label="上一组等待任务" [disabled]="waitingPage() === 0" (click)="changeStarPage('waiting',-1)">‹</button>
+          <span aria-live="polite">{{ waitingPage() + 1 }} / {{ waitingGroups().length }}</span>
+          <button type="button" aria-label="下一组等待任务" [disabled]="waitingPage() >= waitingGroups().length-1" (click)="changeStarPage('waiting',1)">›</button>
+        </nav>
+      </div>
+    }
+    @if (backupStarOverflow().length) {
+      <div class="constellation-more backup radar-stack">
+        <nav class="constellation-pages" aria-label="备选星群分组">
+          <button type="button" aria-label="上一组备选任务" [disabled]="backupPage() === 0" (click)="changeStarPage('backup',-1)">‹</button>
+          <span aria-live="polite">{{ backupPage() + 1 }} / {{ backupGroups().length }}</span>
+          <button type="button" aria-label="下一组备选任务" [disabled]="backupPage() >= backupGroups().length-1" (click)="changeStarPage('backup',1)">›</button>
+        </nav>
+      </div>
+    }
+  } @else {
   @if (!isMobile) {
     <div class="radar-label radar-label-candidate">可行动候选</div>
-    <div class="radar-label radar-label-backup">待命任务</div>
-    <div class="radar-edge-controls" data-testid="dock-v3-radar-edge-controls" data-radar-controls-portal="true">
-      <div class="radar-view-toggle" role="group" aria-label="雷达视图">
-        <button type="button" [class.active]="viewMode() === 'compact'" [attr.aria-pressed]="viewMode() === 'compact'" (click)="setViewMode('compact')">紧凑</button>
-        <button type="button" [class.active]="viewMode() === 'panorama'" [attr.aria-pressed]="viewMode() === 'panorama'" (click)="setViewMode('panorama')">全景</button>
-      </div>
-
+    <div class="radar-label radar-label-backup">备选 / 待命</div>
+    <div class="radar-edge-controls" [style.display]="previewEntry() ? 'none' : null" data-testid="dock-v3-radar-edge-controls" data-radar-controls-portal="true">
       @if (groupSwitchEnabled()) {
         <div class="radar-group-switch" role="group" aria-label="候选推荐分组">
           @for (group of groupOrder; track group) {
@@ -27,6 +53,8 @@
     <button
       type="button"
       class="radar-task radar-task-candidate"
+      [attr.title]="item.entry.title"
+      [attr.inert]="!isMobile && previewEntry() ? '' : null"
       [class.radar-entering]="isEntering(item.entry.taskId)"
       [class.radar-returning]="isRadarReturning(item.entry.taskId)"
       [class.radar-float]="shouldAnimate(item.entry.taskId)"
@@ -44,6 +72,7 @@
       [attr.aria-expanded]="previewTaskId() === item.entry.taskId"
       [attr.aria-controls]="previewTaskId() === item.entry.taskId ? 'dock-radar-task-preview' : null"
       [attr.data-task-id]="item.entry.taskId"
+      [attr.data-rail-index]="$index"
       (click)="onRadarItemClick($event, item.entry.taskId)"
       (mouseenter)="onRadarItemEnter(item.entry.taskId)"
       (mouseleave)="onRadarItemLeave(item.entry.taskId)"
@@ -61,6 +90,7 @@
     <button
       type="button"
       class="radar-task radar-task-backup"
+      [attr.title]="item.entry.title"
       [class.radar-entering]="isEntering(item.entry.taskId)"
       [class.radar-returning]="isRadarReturning(item.entry.taskId)"
       [class.radar-float]="shouldAnimate(item.entry.taskId)"
@@ -73,11 +103,12 @@
       [style.--appear-delay]="getAppearDelay(item.entry.taskId, 'backup')"
       [style.--magnet-dx.px]="-item.x"
       [style.--magnet-dy.px]="-item.y"
-      [attr.aria-label]="'预览待命任务：' + item.entry.title + '，状态：' + resolveStatusLabel(item.entry.status) + '，来源项目：' + resolveProjectName(item.entry)"
+      [attr.aria-label]="'预览备选任务：' + item.entry.title + '，状态：' + resolveStatusLabel(item.entry.status) + '，来源项目：' + resolveProjectName(item.entry)"
       [attr.aria-describedby]="previewTaskId() === item.entry.taskId ? 'dock-radar-task-preview' : null"
       [attr.aria-expanded]="previewTaskId() === item.entry.taskId"
       [attr.aria-controls]="previewTaskId() === item.entry.taskId ? 'dock-radar-task-preview' : null"
       [attr.data-task-id]="item.entry.taskId"
+      [attr.data-rail-index]="$index"
       (click)="onRadarItemClick($event, item.entry.taskId)"
       (mouseenter)="onRadarItemEnter(item.entry.taskId)"
       (mouseleave)="onRadarItemLeave(item.entry.taskId)"
@@ -113,7 +144,7 @@
           @for (entry of comboOverflowEntries(); track entry.taskId) {
             <button type="button" class="radar-overflow-item" (click)="onOverflowEntryClick($event, entry.taskId)" [attr.data-task-id]="entry.taskId" data-testid="dock-v3-radar-overflow-item">
               <span class="radar-project-mark" [style.background-color]="resolveProjectColor(entry)" aria-hidden="true"></span>
-              <span class="radar-task-copy"><strong>{{ entry.title }}</strong><small>{{ resolveStatusLabel(entry.status) }} · {{ resolveProjectName(entry) }}</small></span>
+              <span class="radar-task-copy" [attr.title]="entry.title"><strong>{{ entry.title }}</strong><small>{{ resolveStatusLabel(entry.status) }} · {{ resolveProjectName(entry) }}</small></span>
             </button>
           }
         </div>
@@ -126,25 +157,25 @@
       <button
         type="button"
         class="radar-stack-trigger"
-        [attr.aria-label]="'查看另有 ' + backupOverflowCount() + ' 个待命任务'"
+        [attr.aria-label]="'查看另有 ' + backupOverflowCount() + ' 个备选任务'"
         aria-describedby="dock-radar-backup-stack-summary"
         [attr.aria-expanded]="showBackupOverflowPanel()"
         aria-controls="dock-radar-backup-overflow"
         (click)="onBackupOverflowTriggerClick($event)"
         data-testid="dock-v3-radar-backup-overflow-trigger">
         <span class="radar-stack-sheets" aria-hidden="true"><i></i><i></i></span>
-        <span class="radar-stack-copy"><strong>另有 {{ backupOverflowCount() }} 个待命</strong><small>{{ backupOverflowEntries()[0]?.title }}</small></span>
+        <span class="radar-stack-copy"><strong>另有 {{ backupOverflowCount() }} 个备选</strong><small>{{ backupOverflowEntries()[0]?.title }}</small></span>
         <span class="radar-stack-hover-summary" id="dock-radar-backup-stack-summary">
           @for (entry of backupOverflowEntries().slice(0, 3); track entry.taskId) { <span>{{ resolveStatusLabel(entry.status) }} · {{ entry.title }}</span> }
         </span>
       </button>
       @if (showBackupOverflowPanel()) {
         <div id="dock-radar-backup-overflow" class="radar-overflow-list" data-testid="dock-v3-radar-backup-overflow-panel">
-          <h3>待命任务</h3>
+          <h3>备选任务</h3>
           @for (entry of backupOverflowEntries(); track entry.taskId) {
             <button type="button" class="radar-overflow-item" (click)="onOverflowEntryClick($event, entry.taskId)" [attr.data-task-id]="entry.taskId" data-testid="dock-v3-radar-overflow-item">
               <span class="radar-project-mark" [style.background-color]="resolveProjectColor(entry)" aria-hidden="true"></span>
-              <span class="radar-task-copy"><strong>{{ entry.title }}</strong><small>{{ resolveStatusLabel(entry.status) }} · {{ resolveProjectName(entry) }}</small></span>
+              <span class="radar-task-copy" [attr.title]="entry.title"><strong>{{ entry.title }}</strong><small>{{ resolveStatusLabel(entry.status) }} · {{ resolveProjectName(entry) }}</small></span>
             </button>
           }
         </div>
@@ -162,20 +193,52 @@
     </section>
   }
 
+  }
   @if (previewEntry(); as entry) {
     @if (!isMobile) {
-      <section id="dock-radar-task-preview" class="radar-task-preview" role="region" aria-label="任务预览" data-testid="dock-v3-task-preview">
-        <header><span>任务预览</span><button type="button" class="radar-icon-close" aria-label="关闭任务预览" (click)="closeTaskPreview()">×</button></header>
+      <section id="dock-radar-task-preview" class="radar-task-preview radar-preview-wall" role="region" aria-label="任务预览" data-testid="dock-v3-task-preview">
+        <header>
+          <span class="radar-preview-origin"><i aria-hidden="true"></i>{{ constellationActive() ? (isWaiting(entry) ? '等待任务' : '备选任务') : (entry.lane === 'combo-select' ? '可行动候选' : '备选 / 待命') }}</span>
+          <button type="button" class="radar-icon-close" aria-label="关闭任务预览" (click)="closeTaskPreview()">×</button>
+        </header>
+        @if (entry.sourceProjectId) { <p class="radar-preview-project">{{ resolveProjectName(entry) }}</p> }
         <h2>{{ entry.title }}</h2>
-        <p>{{ resolveProjectName(entry) }} · {{ entry.lane === 'combo-select' ? '候选任务' : '待命任务' }}</p>
-        <div class="radar-preview-reason"><strong>{{ resolveStatusLabel(entry.status) }}</strong><span>{{ resolvePreviewReason(entry) }}</span></div>
-        <dl><div><dt>负荷</dt><dd>{{ entry.load === 'high' ? '高' : '低' }}</dd></div><div><dt>预计</dt><dd>{{ entry.expectedMinutes ? formatTime(entry.expectedMinutes) : '未设置' }}</dd></div><div><dt>等待</dt><dd>{{ entry.waitMinutes ? formatTime(entry.waitMinutes) : '无' }}</dd></div></dl>
+        <p class="radar-preview-detail">{{ entry.detail || resolvePreviewReason(entry) }}</p>
+        <p class="radar-preview-facts">@if (isWaiting(entry)) { {{ starTime(entry) }} } @else { 预计 {{ entry.expectedMinutes ? formatTime(entry.expectedMinutes) : '未设置' }} }</p>
         @if (canMutate) {
-          <div class="radar-preview-actions"><button type="button" [disabled]="promotionLockTaskId() !== null" (click)="togglePreviewLoad()">调整为{{ entry.load === 'low' ? '高' : '低' }}负荷</button><button type="button" class="radar-promote-button" [disabled]="promotionLockTaskId() !== null" (click)="confirmPreviewPromotion()" data-testid="dock-v3-preview-promote">{{ promotionLockTaskId() === entry.taskId ? '正在移入…' : '移入前台' }}</button></div>
-          <div class="radar-preview-edit">
-            <label>预计分钟<input type="number" min="1" [value]="entry.expectedMinutes ?? ''" (change)="commitPreviewMinutes('expected', $event)" /></label>
-            <label>等待分钟<input type="number" min="0" [value]="entry.waitMinutes ?? ''" (change)="commitPreviewMinutes('wait', $event)" /></label>
+          <div class="radar-preview-actions">
+            <button type="button" class="radar-promote-button" (click)="confirmPreviewPromotion()" data-testid="dock-v3-preview-promote">{{ previewPromotionLabel(entry) }}</button>
           </div>
+          <details class="radar-wall-settings">
+            <summary>任务设置</summary>
+            <button type="button" [disabled]="promotionLockTaskId() !== null" (click)="togglePreviewLoad()">调整为{{ entry.load === 'low' ? '高' : '低' }}负荷</button>
+            <div class="radar-preview-edit">
+              <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+                <span class="nf-outlined-field-label">预计</span>
+                <input
+                  class="nf-outlined-field-control radar-number-input"
+                  data-testid="dock-v3-preview-expected-input"
+                  type="number"
+                  min="1"
+                  [value]="entry.expectedMinutes ?? ''"
+                  (change)="commitPreviewMinutes('expected', $event)"
+                  aria-label="预计分钟" />
+                <span class="radar-number-unit" aria-hidden="true">分钟</span>
+              </label>
+              <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+                <span class="nf-outlined-field-label">等待</span>
+                <input
+                  class="nf-outlined-field-control radar-number-input"
+                  data-testid="dock-v3-preview-wait-input"
+                  type="number"
+                  min="0"
+                  [value]="entry.waitMinutes ?? ''"
+                  (change)="commitPreviewMinutes('wait', $event)"
+                  aria-label="等待分钟" />
+                <span class="radar-number-unit" aria-hidden="true">分钟</span>
+              </label>
+            </div>
+          </details>
         } @else { <p class="radar-readonly-note">只读跟随中，任务操作由主控端执行。</p> }
       </section>
     }
@@ -183,13 +246,57 @@
 
   @if (isMobile && mobileTaskDrawerOpen()) {
     <div class="radar-mobile-backdrop open" (click)="closeMobileTaskDrawer()" data-testid="dock-v3-mobile-drawer-backdrop" data-mobile-drawer-portal="true"></div>
-    <section class="radar-mobile-drawer" role="dialog" aria-modal="true" aria-labelledby="dock-radar-drawer-title" data-testid="dock-v3-mobile-task-drawer" data-mobile-drawer-portal="true" (keydown)="onMobileDrawerKeydown($event)">
-      <div class="radar-drawer-handle" aria-hidden="true"></div>
+    <section id="dock-radar-mobile-drawer" class="radar-mobile-drawer" [class.has-preview]="previewEntry() !== null" [class.drawer-expanded]="mobileDrawerExpanded()" [class.drawer-dragging]="mobileDrawerDragging()" [style.height.px]="mobileDrawerDragHeightPx()" role="dialog" aria-modal="true" aria-labelledby="dock-radar-drawer-title" data-testid="dock-v3-mobile-task-drawer" data-mobile-drawer-portal="true" (keydown)="onMobileDrawerKeydown($event)">
+      <button type="button" class="radar-drawer-handle" aria-label="拖动调整停泊坞高度" [attr.aria-expanded]="mobileDrawerExpanded()" aria-controls="dock-radar-mobile-drawer" (pointerdown)="onMobileDrawerHandlePointerDown($event)" (pointermove)="onMobileDrawerHandlePointerMove($event)" (pointerup)="onMobileDrawerHandlePointerUp($event)" (pointercancel)="onMobileDrawerHandlePointerCancel($event)" (keydown)="onMobileDrawerHandleKeydown($event)" data-testid="dock-v3-mobile-drawer-handle"></button>
       <header><div><span class="radar-mobile-drawer-kicker">任务切换</span><h2 id="dock-radar-drawer-title">停泊坞 <small>{{ orderedComboEntries().length + orderedBackupEntries().length }}</small></h2></div><button type="button" class="radar-icon-close" aria-label="关闭全部任务" data-testid="dock-v3-mobile-task-drawer-close" (click)="closeMobileTaskDrawer()"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" /></svg></button></header>
       @if (previewEntry(); as entry) {
         <section class="radar-drawer-preview" id="dock-radar-task-preview" aria-label="任务预览" data-testid="dock-v3-task-preview">
-          <span>任务预览 · {{ resolveStatusLabel(entry.status) }}</span><h3>{{ entry.title }}</h3><p>{{ resolvePreviewReason(entry) }}</p>
-          @if (canMutate) { <div class="radar-preview-actions"><button type="button" [disabled]="promotionLockTaskId() !== null" (click)="togglePreviewLoad()">调整为{{ entry.load === 'low' ? '高' : '低' }}负荷</button><button type="button" class="radar-promote-button" [disabled]="promotionLockTaskId() !== null" (click)="confirmPreviewPromotion()" data-testid="dock-v3-preview-promote">{{ promotionLockTaskId() === entry.taskId ? '正在移入…' : '移入前台' }}</button><button type="button" (click)="closeTaskPreview(false)">返回任务列表</button></div><div class="radar-preview-edit"><label>预计分钟<input type="number" min="1" [value]="entry.expectedMinutes ?? ''" (change)="commitPreviewMinutes('expected', $event)" /></label><label>等待分钟<input type="number" min="0" [value]="entry.waitMinutes ?? ''" (change)="commitPreviewMinutes('wait', $event)" /></label></div> } @else { <p class="radar-readonly-note">只读跟随中，任务操作由主控端执行。</p> }
+          <div class="radar-drawer-preview-copy">
+            <div class="radar-drawer-preview-heading">
+              <span class="radar-drawer-preview-state">任务预览 · {{ resolveStatusLabel(entry.status) }}</span>
+              <button type="button" class="radar-preview-back" (click)="closeTaskPreview(false)">返回</button>
+            </div>
+            <h3>{{ entry.title }}</h3>
+            <p>{{ resolvePreviewReason(entry) }}</p>
+            @if (!canMutate) { <p class="radar-readonly-note">只读跟随中，任务操作由主控端执行。</p> }
+          </div>
+          @if (canMutate) {
+            <div class="radar-drawer-preview-controls">
+              <div class="radar-preview-actions">
+                <button type="button" class="radar-promote-button" [disabled]="promotionLockTaskId() !== null" (click)="confirmPreviewPromotion()" data-testid="dock-v3-preview-promote">{{ previewPromotionLabel(entry, promotionLockTaskId() === entry.taskId) }}</button>
+              </div>
+              <details class="radar-preview-edit">
+                <summary>更多设置</summary>
+                <button type="button" class="radar-preview-load" (click)="togglePreviewLoad()" [disabled]="promotionLockTaskId() !== null">调为{{ entry.load === 'low' ? '高' : '低' }}负荷</button>
+                <div class="radar-preview-edit-fields">
+                  <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+                    <span class="nf-outlined-field-label">预计</span>
+                    <input
+                      class="nf-outlined-field-control radar-number-input"
+                      data-testid="dock-v3-preview-expected-input"
+                      type="number"
+                      min="1"
+                      [value]="entry.expectedMinutes ?? ''"
+                      (change)="commitPreviewMinutes('expected', $event)"
+                      aria-label="预计分钟" />
+                    <span class="radar-number-unit" aria-hidden="true">分钟</span>
+                  </label>
+                  <label class="nf-outlined-field nf-outlined-field--compact radar-number-field">
+                    <span class="nf-outlined-field-label">等待</span>
+                    <input
+                      class="nf-outlined-field-control radar-number-input"
+                      data-testid="dock-v3-preview-wait-input"
+                      type="number"
+                      min="0"
+                      [value]="entry.waitMinutes ?? ''"
+                      (change)="commitPreviewMinutes('wait', $event)"
+                      aria-label="等待分钟" />
+                    <span class="radar-number-unit" aria-hidden="true">分钟</span>
+                  </label>
+                </div>
+              </details>
+            </div>
+          }
         </section>
       }
       <div class="radar-drawer-list">
@@ -208,7 +315,7 @@
             <span class="radar-status-mark" [attr.data-status]="entry.status" aria-hidden="true"></span><span class="radar-task-copy"><strong>{{ entry.title }}</strong><small>{{ resolveStatusLabel(entry.status) }} · {{ resolveProjectName(entry) }}</small></span>
           </button>
         }
-        <h3 class="radar-drawer-section-title"><span>等待中 / 待命</span><small>{{ orderedBackupEntries().length }}</small></h3>
+        <h3 class="radar-drawer-section-title"><span>备选 / 待命</span><small>{{ orderedBackupEntries().length }}</small></h3>
         @for (entry of orderedBackupEntries(); track entry.taskId) {
           <button type="button" class="radar-drawer-task" [attr.aria-expanded]="previewTaskId() === entry.taskId" (click)="openTaskPreview(entry.taskId, 'task-drawer', $event.currentTarget)" [attr.data-task-id]="entry.taskId">
             <span class="radar-status-mark" [attr.data-status]="entry.status" aria-hidden="true"></span><span class="radar-task-copy"><strong>{{ entry.title }}</strong><small>{{ resolveStatusLabel(entry.status) }} · {{ resolveProjectName(entry) }}</small></span>

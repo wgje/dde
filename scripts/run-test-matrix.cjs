@@ -15,6 +15,7 @@ const perfTestDir = 'src/tests/perf/';
 const moduleRegistryMutationPattern = /\bvi\.resetModules\s*\(/;
 const domPattern = /\b(window|document|navigator|HTMLElement|HTML[A-Za-z]+Element|matchMedia|requestAnimationFrame|cancelAnimationFrame|ResizeObserver|MutationObserver|IntersectionObserver|CustomEvent|EventTarget|MouseEvent|PointerEvent|KeyboardEvent|FocusEvent|DragEvent|TouchEvent|WheelEvent|InputEvent|ClipboardEvent)\b/;
 const componentPathPattern = /\/components\/|\.component\.(spec|test)\.ts$/;
+const angularApplicationBootstrapExports = new Set(['createApplication', 'bootstrapApplication']);
 
 const explicitTestBedServiceFiles = new Set([
   'src/services/dock-cloud-sync.service.spec.ts',
@@ -639,7 +640,7 @@ function loadQuarantine(quarantinePath) {
   return result;
 }
 
-function classifyFile(file, content, overrides, testBedEvidence) {
+function classifyFile(file, content, overrides, angularEvidence) {
   if (overrides[file]) {
     return overrides[file];
   }
@@ -648,10 +649,10 @@ function classifyFile(file, content, overrides, testBedEvidence) {
     return LANE_NAMES.testbedService;
   }
 
-  if (testBedEvidence.usesTestBed) {
+  if (angularEvidence.usesTestBed || angularEvidence.usesAngularApplicationBootstrap) {
     if (
       componentPathPattern.test(file)
-      || testBedEvidence.createsComponent
+      || angularEvidence.createsComponent
       || file.endsWith('src/app.component.spec.ts')
       || file.endsWith('src/workspace-shell.component.spec.ts')
       || file.endsWith('src/app.routes.spec.ts')
@@ -672,30 +673,80 @@ function classifyFile(file, content, overrides, testBedEvidence) {
   return LANE_NAMES.nodeMinimal;
 }
 
-/** Resolve Angular testing imports, never fixture source literals or comments. */
-function readRuntimeTestBedFlags(ts, source) {
-  const bindings = new Set();
-  const namespaces = new Set();
+/** Resolve Angular testing and application-bootstrap imports, never fixture literals or comments. */
+function readRuntimeAngularFlags(ts, source) {
+  const testBedBindings = new Set();
+  const testBedNamespaces = new Set();
+  const applicationBootstrapBindings = new Set();
+  const applicationBootstrapNamespaces = new Set();
+  const flags = {
+    usesTestBed: false,
+    createsComponent: false,
+    usesAngularApplicationBootstrap: false,
+  };
+
   for (const node of source.statements) {
+    if (ts.isExportDeclaration(node) && !node.isTypeOnly && node.moduleSpecifier
+      && ts.isStringLiteral(node.moduleSpecifier)
+      && node.moduleSpecifier.text === '@angular/platform-browser'
+      && node.exportClause && ts.isNamedExports(node.exportClause)) {
+      if (node.exportClause.elements.some(element => !element.isTypeOnly
+        && angularApplicationBootstrapExports.has((element.propertyName ?? element.name).text))) {
+        flags.usesAngularApplicationBootstrap = true;
+      }
+      continue;
+    }
     if (!ts.isImportDeclaration(node) || node.importClause?.isTypeOnly
-      || !ts.isStringLiteral(node.moduleSpecifier) || node.moduleSpecifier.text !== '@angular/core/testing') continue;
+      || !ts.isStringLiteral(node.moduleSpecifier)) continue;
     const named = node.importClause?.namedBindings;
-    if (named && ts.isNamespaceImport(named)) namespaces.add(named.name.text);
+    if (node.moduleSpecifier.text === '@angular/core/testing') {
+      if (named && ts.isNamespaceImport(named)) testBedNamespaces.add(named.name.text);
+      if (named && ts.isNamedImports(named)) for (const element of named.elements) {
+        if (!element.isTypeOnly && (element.propertyName ?? element.name).text === 'TestBed') {
+          testBedBindings.add(element.name.text);
+        }
+      }
+      continue;
+    }
+    if (node.moduleSpecifier.text !== '@angular/platform-browser') continue;
+    if (named && ts.isNamespaceImport(named)) applicationBootstrapNamespaces.add(named.name.text);
     if (named && ts.isNamedImports(named)) for (const element of named.elements) {
-      if (!element.isTypeOnly && (element.propertyName ?? element.name).text === 'TestBed') bindings.add(element.name.text);
+      if (element.isTypeOnly) continue;
+      if (angularApplicationBootstrapExports.has((element.propertyName ?? element.name).text)) {
+        applicationBootstrapBindings.add(element.name.text);
+      }
     }
   }
-  const flags = { usesTestBed: false, createsComponent: false };
-  const isTestBed = expression => (ts.isIdentifier(expression) && bindings.has(expression.text))
+
+  const isTestBed = expression => (ts.isIdentifier(expression) && testBedBindings.has(expression.text))
     || (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)
-      && namespaces.has(expression.expression.text) && expression.name.text === 'TestBed');
+      && testBedNamespaces.has(expression.expression.text) && expression.name.text === 'TestBed');
+  const isApplicationBootstrap = expression => (ts.isIdentifier(expression)
+      && applicationBootstrapBindings.has(expression.text))
+    || (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)
+      && applicationBootstrapNamespaces.has(expression.expression.text)
+      && angularApplicationBootstrapExports.has(expression.name.text));
+
   function visit(node) {
-    if (ts.isTypeNode(node) || ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) return;
+    if (ts.isTypeNode(node) || ts.isImportDeclaration(node)) return;
+    if (ts.isExportDeclaration(node)) {
+      if (!node.isTypeOnly && !node.moduleSpecifier && node.exportClause && ts.isNamedExports(node.exportClause)) {
+        for (const element of node.exportClause.elements) {
+          if (element.isTypeOnly) continue;
+          const localName = (element.propertyName ?? element.name).text;
+          if (applicationBootstrapBindings.has(localName) || applicationBootstrapNamespaces.has(localName)) {
+            flags.usesAngularApplicationBootstrap = true;
+          }
+        }
+      }
+      return;
+    }
     if (isTestBed(node)) flags.usesTestBed = true;
     if (ts.isPropertyAccessExpression(node) && isTestBed(node.expression)) {
       flags.usesTestBed = true;
       if (node.name.text === 'createComponent' && ts.isCallExpression(node.parent) && node.parent.expression === node) flags.createsComponent = true;
     }
+    if (isApplicationBootstrap(node)) flags.usesAngularApplicationBootstrap = true;
     ts.forEachChild(node, visit);
   }
   visit(source);
@@ -734,14 +785,18 @@ function createClassificationReader(root) {
       ts.forEachChild(node, visit);
     }
     visit(source);
-    const entry = { content, imports, ...readRuntimeTestBedFlags(ts, source) };
+    const entry = { content, imports, ...readRuntimeAngularFlags(ts, source) };
     graph.set(file, entry);
     return entry;
   }
   return (file) => {
     const visited = new Set();
     const pending = [path.resolve(root, file)];
-    const evidence = { usesTestBed: false, createsComponent: false };
+    const evidence = {
+      usesTestBed: false,
+      createsComponent: false,
+      usesAngularApplicationBootstrap: false,
+    };
     while (pending.length > 0) {
       const current = pending.pop();
       if (visited.has(current)) continue;
@@ -749,6 +804,7 @@ function createClassificationReader(root) {
       const entry = readNode(current);
       evidence.usesTestBed ||= entry.usesTestBed;
       evidence.createsComponent ||= entry.createsComponent;
+      evidence.usesAngularApplicationBootstrap ||= entry.usesAngularApplicationBootstrap;
       pending.push(...entry.imports);
     }
     return evidence;

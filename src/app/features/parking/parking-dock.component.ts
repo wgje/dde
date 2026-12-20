@@ -151,6 +151,10 @@ export class ParkingDockComponent implements OnDestroy {
   readonly focusSceneTransitionPhase = computed<DockFocusTransitionPhase | null>(() =>
     DockFocusUi.resolveFocusSceneTransitionPhase(this.focusSessionPhase()),
   );
+  readonly focusConsolePassThrough = computed(() => DockFocusUi.shouldPassThroughFocusConsole({
+    focusSessionInteractive: this.focusSessionInteractive(),
+    canMutateDock: this.canMutateDock(),
+  }));
   readonly focusConsoleStageMounted = computed(() => DockFocusUi.shouldMountFocusConsoleStage({
     focusSessionMounted: this.focusSessionMounted(),
     focusSessionPhase: this.focusSessionPhase(),
@@ -175,6 +179,14 @@ export class ParkingDockComponent implements OnDestroy {
   readonly mobileDockProjects = this.projectStore.projects;
   private readonly mobileDrawer = viewChild(DockMobileDrawerComponent);
   readonly mobileDockPreviewTaskId = computed(() => this.mobileDrawer()?.previewTaskId() ?? null);
+  readonly mobileDockOpen = computed(() => this.mobileDrawer()?.opened() ?? false);
+  readonly focusStatusExpanded = signal(false);
+  private readonly resetFocusStatus = effect(() => {
+    if (!this.focusSessionMounted() || this.mobileDockOpen()) this.focusStatusExpanded.set(false);
+  });
+  readonly focusStatusLabel = computed(() => this.engine.statusMachineEntries().find(entry => entry.uiStatus === 'focusing')
+    ? '专注中'
+    : this.engine.pendingDecision() ? '等待选择' : 'Focus');
   private readonly mobileFlowDockCollapseEffect = effect(() => {
     if (!this.uiState.isMobile() || this.uiState.activeView() !== 'flow' || !this.dockExpanded()) return;
     untracked(() => {
@@ -190,12 +202,12 @@ export class ParkingDockComponent implements OnDestroy {
   );
   readonly gateActive = computed(() => this.gateService.isActive());
   readonly canMutateDock = computed(() => !this.gateActive() && !this.focusLeader.isReadOnlyFollower());
-  readonly canUseInlineDockCreate = computed(() => DockFocusUi.canUseInlineDockCreate({
+  readonly canUseInlineDockCreate = computed(() => this.isMobile() ? this.canMutateDock() : DockFocusUi.canUseInlineDockCreate({
     canMutateDock: this.canMutateDock(),
     focusSessionMounted: this.focusSessionMounted(),
     focusScrimOn: this.engine.focusScrimOn(),
   }));
-  readonly showInlineDockCreate = computed(() => DockFocusUi.shouldShowInlineDockCreate({
+  readonly showInlineDockCreate = computed(() => this.isMobile() || DockFocusUi.shouldShowInlineDockCreate({
     focusSessionMounted: this.focusSessionMounted(),
     focusScrimOn: this.engine.focusScrimOn(),
   }));
@@ -245,7 +257,7 @@ export class ParkingDockComponent implements OnDestroy {
     supported: this.focusHudWindow.isSupported(),
   }));
   readonly focusStageTransform = computed(() =>
-    DockFocusUi.resolveFocusStageTransform(this.uiState.isMobile(), this.dockExpanded()),
+    !this.isMobile() && this.dockExpanded() ? 'translateY(-80px)' : 'none',
   );
   private readonly hudDrag = new ParkingDockHudDragController({
     minimalMode: this.hudMinimalMode,

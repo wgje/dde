@@ -29,6 +29,8 @@ source_paths:
 
 # 生产排障
 
+发布前对比生产 `version.json` 的提交与 main；两者不一致时，候选修复必须保留已上线改动，避免把生产回退。首页启动产物现在包含工作区及文本外壳的预加载；验证时应同时确认首页可进入、恢复上次项目不重复挂载、Flow 仍按需加载。构建成功只证明产物生成，不能代替具体队列的同步恢复验证。
+
 这页只写当前仓库里已经能从源码或相邻手册核对到的生产排障路径。目标不是给出“理论上也许能行”的建议，而是明确三件事：
 
 1. 先保住现场和数据。
@@ -516,7 +518,13 @@ source_paths:
 
 若启动 trace 已出现 `app.bootstrap_complete` 与 `user_session.snapshot_prehydrate`（或 `user_session.offline_snapshot_prehydrate`），但没有工作区 handoff，应检查首次路由是否被守卫取消，不要直接归因于缓存。项目守卫需要在同步快照预填充确认初始身份后捕获异步会话上下文。空身份到已验证快照身份的同代初始化可继续；预填充中的账号或代次切换，以及后续等待中的切换仍必须拒绝。使用 `src/services/guards/project.guard.spec.ts` 回归冷启动和隔离场景，不要靠清除本地存储或移除恢复围栏绕过。
 
+### 发布后关联列表读取失败
+
+在数据库确认 `public.connections.relation_kind` 已就位，再检查 API 是否已刷新 schema 缓存。仅恢复任务无法同步时，核对 `sync_restore_task_only_v1` 和认证角色权限，并按队列中的操作 ID 检查回执。保留原队列记录以便重试和排查。
+
 ## 下一步
+
+发布后的普通页面若仍显示旧入口，应同时核对网络 manifest、入口文件与该版本缓存中的入口 hash。候选构建对固定版本 Angular worker 增加入口完整性验证：缓存命中和跨版本复制均检查 `/index.html` 的 SHA-1，损坏入口仅使用校验通过的网络响应修复，不清理业务存储。worker 上游字节改变时构建会停止，需复核补丁兼容性。离线无法修复损坏入口时保留原缓存并报告未恢复；不能把部署 SHA 或绕过缓存页面当作普通页面更新成功。
 
 小地图定位与缩放改动可在开发构建的 `/#/dev-preview/flow/overview-dense` 验证；
 运行 `npm run quality:guard:demo-preview` 检查真实组件和场景映射。生产包不开放开发预览路由，
@@ -526,3 +534,9 @@ source_paths:
 - 继续处理 PWA、离线、队列冻结和逃生导出：读 [应用安装、离线与错误恢复](../01-get-started/06-pwa-offline-and-error-recovery.md)。
 - 继续处理待同步、死信、冲突和重同步：读 [同步诊断与冲突中心](../03-data-sync-safety/05-sync-diagnostics-and-conflict-center.md)。
 - 需要恢复材料和恢复后验收顺序：读 [备份与恢复](../03-data-sync-safety/03-backup-and-restore.md)。
+
+## 登录窗口被沉积之门遮挡
+
+当前候选把登录窗口放在沉积之门之上（认证模态层级高于门），会话过期时不再被门遮住；打开登录不会结束、已读或改写门里的任务。该行为尚未上线，属于待验收候选。
+
+遇到旧版本中登录窗口被遮挡时，不需要手工调整 z-index、注入样式或清除站点数据；保留现场，先用既有导出/恢复入口核对，等待包含该候选的版本发布。

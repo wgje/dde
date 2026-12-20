@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 
 import type { RetryQueueCapacityAndSliceSpecContext } from './retry-queue-capacity-and-slice.spec-helpers';
+import type { RetryQueueItem } from './retry-queue.types';
 
 type MockFn = ReturnType<typeof vi.fn>;
 
@@ -90,7 +91,7 @@ export function registerRetryQueueCapacitySpecs(
     const { service, loggerCategory, setOnline, createTask } = getContext();
     (service as unknown as { maxQueueSize: number }).maxQueueSize = 1;
     setOnline(true);
-    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue(undefined);
+    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue({ processed: 0, remaining: 0, durationMs: 0, completed: true });
     expect(service.add('task', 'upsert', createTask('soft-limit-warn-1'), 'p-pressure')).toBe(true);
     loggerCategory.warn.mockImplementationOnce(() => {
       throw new Error('warn failed');
@@ -112,7 +113,7 @@ export function registerRetryQueueCapacitySpecs(
     const { service, loggerCategory, setOnline, createTask } = getContext();
     (service as unknown as { maxQueueSize: number }).maxQueueSize = 1;
     setOnline(true);
-    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue(undefined);
+    const processQueueSpy = vi.spyOn(service, 'processQueue').mockResolvedValue({ processed: 0, remaining: 0, durationMs: 0, completed: true });
     expect(service.add('task', 'upsert', createTask('pressure-warn-1'), 'p-pressure')).toBe(true);
     expect(service.add('task', 'upsert', createTask('pressure-warn-2'), 'p-pressure')).toBe(true);
     processQueueSpy.mockClear();
@@ -216,6 +217,83 @@ export function registerRetryQueueCapacitySpecs(
 
     expect(service.queuePressure()).toBe(false);
     expect(service.queuePressureReason()).toBeNull();
+  });
+
+  it('storage 压力恢复只携带当前 owner 尚未结算的 pending removal，不携带已确认 tombstone', async () => {
+    const { service, createTask } = getContext();
+    const settledTask = createTask('pressure-settled-tombstone');
+    const taskA = createTask('pressure-pending-a');
+    const taskB = createTask('pressure-pending-b');
+    service.add('task', 'upsert', settledTask, 'p-pressure');
+    service.add('task', 'upsert', taskA, 'p-pressure');
+    service.add('task', 'upsert', taskB, 'p-pressure');
+    const items = service.getItems();
+    const settled = items.find(item => item.data.id === settledTask.id);
+    const removed = items.find(item => item.data.id === taskB.id);
+    expect(settled).toBeDefined();
+    expect(removed).toBeDefined();
+
+    service.removeByEntityId(settledTask.id);
+    await expect(service.persistNow(new Set([settled!.id]))).resolves.toBe(true);
+    const internals = service as unknown as {
+      enterPressureMode(reason: string): void;
+      tryRecoverQueueFullPressure(force?: boolean): void;
+      locallyRemovedRetryItemIds: Set<string>;
+      pendingLocallyRemovedRetryItemIds?: Map<string, number>;
+    };
+    expect(internals.locallyRemovedRetryItemIds).toContain(`test-user\u0000${settled!.id}`);
+    expect(internals.pendingLocallyRemovedRetryItemIds?.size ?? 0).toBe(0);
+
+    service.removeByEntityId(taskB.id);
+    internals.pendingLocallyRemovedRetryItemIds?.set('other-user\u0000foreign-removal', 1);
+    const saveToLocalStorageSpy = vi.spyOn(
+      service as unknown as { saveToLocalStorage: (options?: unknown) => boolean },
+      'saveToLocalStorage',
+    ).mockReturnValue(false);
+    internals.enterPressureMode('storage_quota_exceeded');
+    internals.tryRecoverQueueFullPressure(true);
+
+    expect(saveToLocalStorageSpy).toHaveBeenCalledWith({
+      unresolvedIdbFallback: true,
+      applyLocallyRemoved: false,
+      pendingRemovalIds: new Set([removed!.id]),
+    });
+    expect(service.queuePressure()).toBe(true);
+    expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
+  });
+
+  it('延迟 rollback 只清除捕获的 removal generation，不删除同 key 新 tombstone', () => {
+    const { service, createTask } = getContext();
+    const task = createTask('pending-generation-rollback');
+    service.add('task', 'upsert', task, 'p-pressure');
+    const internals = service as unknown as {
+      queue: RetryQueueItem[];
+      locallyRemovedRetryItemIds: Set<string>;
+      pendingLocallyRemovedRetryItemIds: Map<string, number>;
+      removeRetryQueueRowsByReference(rows: readonly RetryQueueItem[]): ReadonlyMap<string, number>;
+      clearLocallyRemovedRetryItemIds(
+        ids: Set<string>,
+        ownerUserId?: string,
+        capturedPendingTokens?: ReadonlyMap<string, number>,
+      ): void;
+    };
+    const row = internals.queue.find(item => item.data.id === task.id);
+    expect(row).toBeDefined();
+    const key = `test-user\u0000${row!.id}`;
+
+    const firstCapture = internals.removeRetryQueueRowsByReference([row!]);
+    internals.queue.push(row!);
+    const secondCapture = internals.removeRetryQueueRowsByReference([row!]);
+    expect(internals.locallyRemovedRetryItemIds).toContain(key);
+    expect(internals.pendingLocallyRemovedRetryItemIds.get(key)).toBe(secondCapture.get(key));
+
+    internals.clearLocallyRemovedRetryItemIds(new Set([row!.id]), undefined, firstCapture);
+    expect(internals.locallyRemovedRetryItemIds).toContain(key);
+    expect(internals.pendingLocallyRemovedRetryItemIds.get(key)).toBe(secondCapture.get(key));
+
+    internals.clearLocallyRemovedRetryItemIds(new Set([row!.id]), undefined, secondCapture);
+    expect(internals.locallyRemovedRetryItemIds).not.toContain(key);
+    expect(internals.pendingLocallyRemovedRetryItemIds.has(key)).toBe(false);
   });
 
   it('getCapacityPercent 应返回正确的容量百分比', () => {

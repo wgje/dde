@@ -82,18 +82,21 @@ function loadPopoverModule(): Promise<typeof import('./knowledge-anchor-popover.
       }
 
       @if (showEditorForm()) {
-        <form class="mt-1 flex gap-1" (submit)="bind($event)" (click)="$event.stopPropagation()">
-          <input
-            name="siyuanLink"
-            [(ngModel)]="pendingInput"
-            data-testid="knowledge-anchor-input"
-            class="min-w-0 flex-1 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] text-slate-600 outline-none focus:border-indigo-400 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200"
-            [placeholder]="isReplacing() ? '粘贴新思源块链接，替换当前关联' : (firstLink() ? '粘贴思源块链接，新增关联' : '粘贴思源块链接')" />
-          <button type="submit" class="rounded-md bg-indigo-600 px-2 py-1 text-[10px] font-bold text-white hover:bg-indigo-500">
+        <form class="mt-1 flex flex-wrap items-stretch gap-1" (submit)="bind($event)" (click)="$event.stopPropagation()">
+          <label class="nf-outlined-field nf-outlined-field--compact knowledge-anchor-field">
+            <span class="nf-outlined-field-label">思源链接</span>
+            <input
+              name="siyuanLink"
+              [(ngModel)]="pendingInput"
+              data-testid="knowledge-anchor-input"
+              class="nf-outlined-field-control"
+              [placeholder]="isReplacing() ? '粘贴新思源块链接，替换当前关联' : (firstLink() ? '粘贴思源块链接，新增关联' : '粘贴思源块链接')" />
+          </label>
+          <button type="submit" class="shrink-0 rounded-full bg-indigo-600 px-2.5 py-1 text-[10px] font-bold text-white hover:bg-indigo-500">
             {{ isReplacing() ? '替换' : (firstLink() ? '新增' : '关联') }}
           </button>
           @if (isReplacing()) {
-            <button type="button" class="rounded-md border border-slate-200 px-2 py-1 text-[10px] font-bold text-slate-500 hover:bg-slate-50 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800" (click)="cancelEdit($event)">取消</button>
+            <button type="button" class="shrink-0 rounded-full border border-slate-200 px-2.5 py-1 text-[10px] font-bold text-slate-500 hover:bg-slate-50 dark:border-stone-700 dark:text-stone-300 dark:hover:bg-stone-800" (click)="cancelEdit($event)">取消</button>
           }
         </form>
       }
@@ -166,6 +169,28 @@ function loadPopoverModule(): Promise<typeof import('./knowledge-anchor-popover.
     </div>
   `,
   styles: [`
+    .knowledge-anchor {
+      --nf-field-surface: #fbfbff;
+      --nf-field-text: #2f2b45;
+      --nf-field-muted: #726d88;
+      --nf-field-border: #8b849f;
+      --nf-field-hover: #8e88a8;
+      --nf-field-focus: #6366f1;
+      --nf-field-error: #b3261e;
+      --nf-field-disabled: #f1f0f6;
+    }
+    :host-context(.dark) .knowledge-anchor,
+    :host-context([data-color-mode="dark"]) .knowledge-anchor {
+      --nf-field-surface: #1e1c2b;
+      --nf-field-text: #e6e3f5;
+      --nf-field-muted: #aaa5c2;
+      --nf-field-border: #79728f;
+      --nf-field-hover: #928daa;
+      --nf-field-focus: #a5b4fc;
+      --nf-field-error: #f2b8b5;
+      --nf-field-disabled: #292637;
+    }
+    .knowledge-anchor-field { flex: 1 1 12rem; min-width: min(12rem, 100%); }
     .knowledge-anchor-list { display: flex; min-width: 0; max-width: 100%; flex-direction: column; align-items: flex-start; gap: .25rem; }
     .knowledge-anchor-row { display: flex; min-width: 0; max-width: 100%; flex-wrap: wrap; align-items: center; gap: .25rem; }
     .knowledge-anchor-chip { display: inline-flex; max-width: 100%; align-items: center; gap: 0.25rem; border-radius: 999px; border: 1px solid rgba(99,102,241,.18); background: rgba(99,102,241,.06); padding: .18rem .45rem; font-size: 10px; color: rgb(79 70 229); transition: box-shadow .15s ease, border-color .15s ease, background .15s ease; }

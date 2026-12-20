@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -30,7 +31,6 @@ import kotlin.concurrent.write
 
 internal fun selectedTaskIndexKey(id: Int) = intPreferencesKey("instance.$id.selectedTaskIndex")
 internal fun focusWaitMenuOpenKey(id: Int) = booleanPreferencesKey("instance.$id.focusWaitMenuOpen")
-
 internal data class WidgetFocusOptimisticSnapshot(
   val source: NanoflowWidgetOptimisticSummarySnapshot,
   val selectedTaskIndex: Int,
@@ -94,10 +94,11 @@ internal data class NanoflowWidgetAuthoritativeRefreshTicket(
   internal val bindingSerial: Long,
   private val registry: NanoflowWidgetAuthoritativeRefreshAttemptRegistryCore,
 ) {
+  var completionQuality = NanoflowWidgetTargetSettlementQuality.DEGRADED // fallback/cache only
+  var retryRequired = false
   fun isCurrent(): Boolean = registry.isCurrent(this)
   fun commitIfCurrent(block: () -> Unit): Boolean = registry.commitIfCurrent(this, block)
 }
-
 internal open class NanoflowWidgetAuthoritativeRefreshAttemptRegistryCore {
   private class WidgetState(var attempt: Long = 0L)
   private val bindingFence = ReentrantReadWriteLock(true)
@@ -211,15 +212,6 @@ internal fun clearExpectedAuthoritativeFocusState(
     }
   }
 }
-
-internal fun stripSensitiveWidgetSummary(summary: WidgetSummaryResponse) = summary.copy(
-  focus = summary.focus.copy(title = null, projectTitle = null),
-  blackBox = summary.blackBox.copy(
-    previews = summary.blackBox.previews.map { it.copy(content = null, projectTitle = null) },
-    gatePreview = summary.blackBox.gatePreview.copy(content = null, projectTitle = null),
-  ),
-  dock = summary.dock.copy(items = summary.dock.items.map { it.copy(title = null, projectTitle = null) }),
-)
 
 private const val FOCUS_HINT_GRACE_MS = 30_000L
 private const val FOCUS_MUTATION_GRACE_MS = 30_000L
@@ -412,7 +404,40 @@ private data class VisibleCommandCenterTask(
   val valid: Boolean,
 )
 
-class NanoflowWidgetRepository(private val context: Context) {
+internal data class NanoflowWidgetRefreshTelemetryState(
+  val bindingState: String,
+  val summaryCode: String,
+)
+
+private val refreshSummaryCodePattern = Regex("^[A-Z0-9][A-Z0-9_-]{0,63}$")
+
+internal fun resolveWidgetRefreshTelemetryState(
+  recoveryRequired: Boolean,
+  bindingPresent: Boolean,
+  bindingExpired: Boolean,
+  summaryCode: String?,
+): NanoflowWidgetRefreshTelemetryState {
+  val bindingState = when {
+    recoveryRequired -> "recovery-required"
+    !bindingPresent -> "unbound"
+    bindingExpired -> "expired"
+    else -> "bound"
+  }
+  val normalizedSummaryCode = summaryCode?.trim()?.takeIf { refreshSummaryCodePattern.matches(it) }
+  val effectiveSummaryCode = when {
+    bindingState == "recovery-required" -> "WIDGET_BOOTSTRAP_REQUIRED"
+    normalizedSummaryCode != null -> normalizedSummaryCode
+    summaryCode == null && (bindingState == "unbound" || bindingState == "expired") -> "WIDGET_BOOTSTRAP_REQUIRED"
+    else -> "UNKNOWN"
+  }
+  return NanoflowWidgetRefreshTelemetryState(bindingState, effectiveSummaryCode)
+}
+
+class NanoflowWidgetRepository internal constructor(
+  private val context: Context,
+  private val store: NanoflowWidgetStore,
+) {
+  constructor(context: Context) : this(context, NanoflowWidgetStore(context))
   private val clockFormatter = DateTimeFormatter.ofPattern("HH:mm")
   private val shortDateFormatter = DateTimeFormatter.ofPattern("MM-dd")
   private val bootstrapTtlMs = 15 * 60 * 1000L
@@ -446,13 +471,13 @@ class NanoflowWidgetRepository(private val context: Context) {
     ignoreUnknownKeys = true
     explicitNulls = false
   }
-  private val store = NanoflowWidgetStore(context)
 
   suspend fun buildLaunchUri(
     appWidgetId: Int,
     preferredEntrySource: NanoFlowEntrySource,
     launchIntent: NanoFlowLaunchIntent,
     requestedTaskIndex: Int = -1,
+    requestedTaskId: String? = null,
     gateEntryId: String? = null,
   ): Uri {
     val bridgeContext = if (shouldBootstrap(appWidgetId)) {
@@ -462,7 +487,7 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
     val entrySource = if (bridgeContext != null) NanoFlowEntrySource.TWA else preferredEntrySource
     val summary = store.readSummary(appWidgetId)
-    val contextualEntryUrl = resolveSelectedTaskEntryUrl(summary, requestedTaskIndex)
+    val contextualEntryUrl = resolveSelectedTaskEntryUrl(summary, requestedTaskId, requestedTaskIndex)
       ?: summary?.entryUrl
     val contextualLaunchUri = resolveSummaryLaunchUri(contextualEntryUrl)
 
@@ -495,39 +520,30 @@ class NanoflowWidgetRepository(private val context: Context) {
 
   suspend fun buildBridgeContext(appWidgetId: Int): WidgetBridgeContext {
     val identity = store.ensureDeviceIdentity()
-    val instanceId = store.ensureInstanceId(appWidgetId)
-    val existingPendingBootstrap = store.readPendingBootstrap(appWidgetId)
+    val storedInstanceId = store.ensureInstanceId(appWidgetId)
     val pendingPushToken = store.readPendingPushToken()
-    val bootstrapNonce = if (
-      existingPendingBootstrap != null
-      && System.currentTimeMillis() - existingPendingBootstrap.issuedAtMs <= bootstrapTtlMs
-      && existingPendingBootstrap.requestedPushToken == pendingPushToken
-    ) {
-      NanoflowWidgetTelemetry.info(
-        "widget_bootstrap_nonce_reused",
-        mapOf(
-          "appWidgetId" to appWidgetId,
-          "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
-        ),
-      )
-      existingPendingBootstrap.nonce
+    val ownerPreparation = store.ownerBinding.prepare(appWidgetId, identity, pendingPushToken)
+    val ownerState = when (ownerPreparation) {
+      is NanoflowWidgetOwnerPreparation.Ready -> ownerPreparation.state
+      is NanoflowWidgetOwnerPreparation.RecoveryRequired ->
+        throw NanoflowWidgetOwnerRecoveryRequiredException(ownerPreparation.evidence)
+    }
+    val pending = checkNotNull(ownerState.pending) { "Widget owner bootstrap attempt missing" }
+    // Context phase keeps the stored UUID so a legacy web that ignores the phase behaves exactly
+    // as before; the register phase carries the owner-selected UUID.
+    val instanceId = pending.instanceId ?: storedInstanceId
+    val bootstrapNonce = pending.nonce
+    val phase = if (pending.stage == NanoflowWidgetOwnerStage.OWNER_CONTEXT_PENDING) {
+      NanoflowBootstrapContract.PHASE_OWNER_CONTEXT
     } else {
-      store.issueBootstrapNonce(appWidgetId, pendingPushToken)
+      NanoflowBootstrapContract.PHASE_REGISTER
     }
     val sizeBucket = store.readSizeBucket(appWidgetId) ?: resolveSizeBucket(appWidgetId)
-    if (existingPendingBootstrap == null || bootstrapNonce != existingPendingBootstrap.nonce) {
-      NanoflowWidgetTelemetry.info(
-        "widget_bootstrap_nonce_issued",
-        mapOf(
-          "appWidgetId" to appWidgetId,
-          "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
-          "installationId" to NanoflowWidgetTelemetry.redactId(identity.installationId),
-          "pendingPushToken" to !pendingPushToken.isNullOrBlank(),
-          "sizeBucket" to sizeBucket,
-        ),
-      )
-    }
-    return WidgetBridgeContext(
+    NanoflowWidgetTelemetry.info("widget_bootstrap_nonce_issued", mapOf(
+      "appWidgetId" to appWidgetId, "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
+      "installationId" to NanoflowWidgetTelemetry.redactId(identity.installationId),
+      "pendingPushToken" to !pendingPushToken.isNullOrBlank(), "sizeBucket" to sizeBucket, "phase" to phase))
+    val captured = WidgetBridgeContext(
       installationId = identity.installationId,
       deviceId = identity.deviceId,
       deviceSecret = identity.deviceSecret,
@@ -537,7 +553,12 @@ class NanoflowWidgetRepository(private val context: Context) {
       bootstrapNonce = bootstrapNonce,
       sizeBucket = sizeBucket,
       pendingPushToken = pendingPushToken,
+      bootstrapPhase = phase,
+      originOwnerUserId = pending.ownerUserId,
     )
+    // Never expose the device secret in a URL: exchange it for a short-lived v3 ticket first.
+    return NanoflowWidgetBootstrapTickets.runtime.attach(captured) { store.ensureDeviceIdentity() == identity &&
+      store.readPendingBootstrap(appWidgetId)?.nonce == captured.bootstrapNonce && store.readSizeBucket(appWidgetId) == captured.sizeBucket }
   }
 
   suspend fun resolveDisplayedGateEntries(
@@ -548,32 +569,28 @@ class NanoflowWidgetRepository(private val context: Context) {
     return resolveDisplayedGateEntries(appWidgetId, summary, privacyMode)
   }
 
-  suspend fun consumeBootstrapUri(uri: Uri?): Boolean {
+  internal suspend fun consumeBootstrapUri(uri: Uri?): NanoflowWidgetBootstrapConsumption {
+    val callbackPhase = NanoflowBootstrapContract.callbackTelemetryPhase(uri)
+    consumeOwnerContextBootstrapUri(context, store, uri, callbackPhase)?.let { return it }
+    if (callbackPhase == NanoflowBootstrapContract.PHASE_OWNER_CONTEXT) {
+      emitBootstrapCallbackReceived(callbackPhase)
+    }
     val payload = NanoflowBootstrapContract.parseBootstrapPayload(uri)
     if (payload == null) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf("reason" to "invalid-payload"),
-      )
-      return false
+      emitBootstrapCallbackRejected(callbackPhase, "invalid-payload")
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     val hostWidgetId = payload.hostInstanceId.toIntOrNull()
     if (hostWidgetId == null) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "reason" to "invalid-host-instance-id",
-          "hostInstanceId" to payload.hostInstanceId,
-        ),
-      )
-      return false
+      emitBootstrapCallbackRejected(callbackPhase, "invalid-host-instance-id")
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
-    NanoflowWidgetTelemetry.info(
-      "widget_bootstrap_callback_received",
+    emitBootstrapCallbackReceived(
+      callbackPhase,
+      hostWidgetId,
       mapOf(
-        "appWidgetId" to hostWidgetId,
         "bindingGeneration" to payload.bindingGeneration,
         "instanceId" to NanoflowWidgetTelemetry.redactId(payload.instanceId),
         "installationId" to NanoflowWidgetTelemetry.redactId(payload.installationId),
@@ -582,107 +599,62 @@ class NanoflowWidgetRepository(private val context: Context) {
 
     if (!NanoflowWidgetReceiver.hasInstalledWidgets(context, hostWidgetId)) {
       store.clearPendingBootstrap(hostWidgetId)
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "appWidgetId" to hostWidgetId,
-          "reason" to "widget-not-installed",
-        ),
-      )
-      return false
+      emitBootstrapCallbackRejected(callbackPhase, "widget-not-installed", hostWidgetId)
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     val pendingBootstrap = store.readPendingBootstrap(hostWidgetId)
     if (pendingBootstrap == null) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "appWidgetId" to hostWidgetId,
-          "reason" to "pending-bootstrap-missing",
-        ),
-      )
-      return false
+      emitBootstrapCallbackRejected(callbackPhase, "pending-bootstrap-missing", hostWidgetId)
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     if (System.currentTimeMillis() - pendingBootstrap.issuedAtMs > bootstrapTtlMs) {
-      store.clearPendingBootstrap(hostWidgetId)
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "appWidgetId" to hostWidgetId,
-          "reason" to "pending-bootstrap-expired",
-        ),
-      )
-      return false
+      store.clearPendingBootstrapIfMatches(hostWidgetId, pendingBootstrap.nonce)
+      emitBootstrapCallbackRejected(callbackPhase, "pending-bootstrap-expired", hostWidgetId)
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     val identity = store.ensureDeviceIdentity()
     if (payload.installationId != identity.installationId) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "appWidgetId" to hostWidgetId,
-          "reason" to "installation-mismatch",
-        ),
-      )
-      return false
+      emitBootstrapCallbackRejected(callbackPhase, "installation-mismatch", hostWidgetId)
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
     if (payload.deviceId != identity.deviceId) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "appWidgetId" to hostWidgetId,
-          "reason" to "device-mismatch",
-        ),
-      )
-      return false
+      emitBootstrapCallbackRejected(callbackPhase, "device-mismatch", hostWidgetId)
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
     if (payload.bootstrapNonce != pendingBootstrap.nonce) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "appWidgetId" to hostWidgetId,
-          "reason" to "nonce-mismatch",
-        ),
-      )
-      return false
+      emitBootstrapCallbackRejected(callbackPhase, "nonce-mismatch", hostWidgetId)
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
     val localInstanceId = store.readInstanceId(hostWidgetId)
     if (localInstanceId == null) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "appWidgetId" to hostWidgetId,
-          "reason" to "instance-missing",
-        ),
-      )
-      return false
+      emitBootstrapCallbackRejected(callbackPhase, "instance-missing", hostWidgetId)
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
     if (payload.instanceId != localInstanceId) {
-      NanoflowWidgetTelemetry.warn(
-        "widget_bootstrap_callback_rejected",
-        mapOf(
-          "appWidgetId" to hostWidgetId,
-          "reason" to "instance-mismatch",
-          "instanceId" to NanoflowWidgetTelemetry.redactId(localInstanceId),
-        ),
+      emitBootstrapCallbackRejected(
+        callbackPhase,
+        "instance-mismatch",
+        hostWidgetId,
+        mapOf("instanceId" to NanoflowWidgetTelemetry.redactId(localInstanceId)),
       )
-      return false
+      return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
-    store.applyBootstrapPayload(payload, pendingBootstrap.requestedPushToken)
-    store.clearPendingBootstrap(hostWidgetId)
-    NanoflowWidgetTelemetry.info(
-      "widget_bootstrap_callback_accepted",
+    store.finalizeBootstrapPayload(payload, pendingBootstrap.requestedPushToken)
+    emitBootstrapCallbackAccepted(
+      callbackPhase,
+      hostWidgetId,
       mapOf(
-        "appWidgetId" to hostWidgetId,
         "bindingGeneration" to payload.bindingGeneration,
         "expiresAt" to payload.expiresAt,
         "instanceId" to NanoflowWidgetTelemetry.redactId(localInstanceId),
       ),
     )
-    return true
+    return NanoflowWidgetBootstrapConsumption.accepted(hostWidgetId, payload.bindingGeneration)
   }
 
   suspend fun rememberPushToken(pushToken: String) {
@@ -742,28 +714,40 @@ class NanoflowWidgetRepository(private val context: Context) {
     publish: () -> Unit,
   ): Boolean = ticket.commitIfCurrent { runCatching(publish) }
 
-  internal suspend fun refreshInstalledWidgets(): List<NanoflowWidgetAuthoritativeRefreshTicket> {
+  internal fun refreshInstalledWidgets(excludedAppWidgetId: Int? = null) = flow {
     val appWidgetManager = AppWidgetManager.getInstance(context)
     val componentName = ComponentName(context, NanoflowWidgetReceiver::class.java)
-    val appWidgetIds = appWidgetManager.getAppWidgetIds(componentName)
-    val committed = mutableListOf<NanoflowWidgetAuthoritativeRefreshTicket>()
-
-    for (appWidgetId in appWidgetIds) {
-      refreshSummary(appWidgetId) { committed += it }
+    for (appWidgetId in appWidgetManager.getAppWidgetIds(componentName)) {
+      if (appWidgetId == excludedAppWidgetId) continue
+      refreshWidget(appWidgetId)?.let { emit(it) }
     }
-    return committed
+  }
+
+  internal suspend fun beginOwnerRecoveryRebind(appWidgetId: Int): NanoflowWidgetOwnerIdentityState =
+    store.beginOwnerRecoveryRebind(appWidgetId)
+
+  internal suspend fun refreshWidget(appWidgetId: Int): NanoflowWidgetAuthoritativeRefreshTicket? {
+    if (store.ownerRecoveryRequired(appWidgetId)) return store.beginAuthoritativeRefresh(appWidgetId).ticket
+    var committed: NanoflowWidgetAuthoritativeRefreshTicket? = null
+    refreshSummary(appWidgetId) { committed = it }
+    return committed ?: store.beginAuthoritativeRefresh(appWidgetId).ticket
+  }
+
+  internal suspend fun readRefreshTelemetryState(appWidgetId: Int): NanoflowWidgetRefreshTelemetryState {
+    val recoveryRequired = store.ownerRecoveryRequired(appWidgetId)
+    val binding = store.readBinding()
+    return resolveWidgetRefreshTelemetryState(
+      recoveryRequired = recoveryRequired,
+      bindingPresent = binding != null,
+      bindingExpired = binding != null && isBindingExpired(binding),
+      summaryCode = store.readSummary(appWidgetId)?.code,
+    )
   }
 
   /**
-   * 大门 1-tap 已读 / 完成：直接调用 widget-black-box-action 边缘函数把 black_box_entries
+   * 大门已读与完成通过 widget-black-box-action 写入 black_box_entries
    * 对应行的 is_read / is_completed 置为 true，而不启动 TWA。
    * `read` 只启动 30 分钟缄默，不代表完成；冷却到期后未完成条目会再次出现。
-   *
-   * 返回值 == true 表示服务端成功 PATCH；本地乐观缓存由调用方在提交前处理。
-   *
-   * 设计口径：
-   * - 本方法只负责远端提交；调用方负责在提交前先做本地乐观补丁并立即重绘。
-   * - 不触发 refreshSummary：让调用方决定（避免一次点击触发两轮 HTTP 放大服务端压力）。
    */
   internal suspend fun applyOptimisticBlackBoxAction(
     appWidgetId: Int,
@@ -881,6 +865,7 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
 
   suspend fun isVisibleCommandCenterTaskPromotable(appWidgetId: Int, taskId: String): Boolean {
+    if (store.ownerRecoveryRequired(appWidgetId)) return false
     val cached = store.readSummary(appWidgetId) ?: return false
     return resolveVisibleCommandCenterTasks(cached).any { visibleTask ->
       visibleTask.taskId == taskId && visibleTask.valid
@@ -983,6 +968,7 @@ class NanoflowWidgetRepository(private val context: Context) {
   }
 
   suspend fun promoteFocusSecondaryTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null): Boolean {
+    if (store.ownerRecoveryRequired(appWidgetId)) return false
     val cached = store.readSummary(appWidgetId)
     val target = cached?.let { summary ->
       resolveVisibleCommandCenterTasks(summary).firstOrNull { visibleTask -> visibleTask.taskId == taskId }
@@ -1096,6 +1082,7 @@ class NanoflowWidgetRepository(private val context: Context) {
     operationId: String? = null,
     originBindingGeneration: Int? = null,
   ): Boolean {
+    if (store.ownerRecoveryRequired(appWidgetId)) return false
     val binding = store.readBinding()
     if (binding == null) {
       NanoflowWidgetTelemetry.warn(
@@ -1162,10 +1149,11 @@ class NanoflowWidgetRepository(private val context: Context) {
     return true
   }
 
-  suspend fun markBlackBoxEntry(
+  internal suspend fun markBlackBoxEntry(
     appWidgetId: Int, entryId: String, action: BlackBoxEntryAction,
     ownerDeviceId: String, operationId: String, originBindingGeneration: Int,
-  ): Boolean {
+  ): WidgetGateDelivery {
+    if (store.ownerRecoveryRequired(appWidgetId)) return WidgetGateDelivery.REJECTED
     val binding = store.readBinding()
     if (binding == null) {
       NanoflowWidgetTelemetry.warn(
@@ -1176,7 +1164,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "action" to action.wireValue,
         ),
       )
-      return false
+      return WidgetGateDelivery.REJECTED
     }
 
     if (binding.deviceId != ownerDeviceId || binding.bindingGeneration != originBindingGeneration) {
@@ -1184,7 +1172,7 @@ class NanoflowWidgetRepository(private val context: Context) {
         "widget_black_box_action_failure",
         mapOf("appWidgetId" to appWidgetId, "reason" to "binding-changed", "action" to action.wireValue),
       )
-      return false
+      return WidgetGateDelivery.REJECTED
     }
 
     val requestBody = json.encodeToString(
@@ -1203,6 +1191,7 @@ class NanoflowWidgetRepository(private val context: Context) {
         body = requestBody,
       )
     }.getOrElse { error ->
+      if (error is CancellationException) throw error
       NanoflowWidgetTelemetry.warn(
         "widget_black_box_action_failure",
         mapOf(
@@ -1213,10 +1202,11 @@ class NanoflowWidgetRepository(private val context: Context) {
         ),
         error,
       )
-      return false
+      return WidgetGateDelivery.RETRY
     }
 
-    if (response.statusCode !in 200..299) {
+    val delivery = classifyWidgetGateDelivery(response.statusCode, response.body, entryId, action)
+    if (delivery != WidgetGateDelivery.CONFIRMED) {
       NanoflowWidgetTelemetry.warn(
         "widget_black_box_action_failure",
         mapOf(
@@ -1226,7 +1216,7 @@ class NanoflowWidgetRepository(private val context: Context) {
           "reason" to "http-${response.statusCode}",
         ),
       )
-      return false
+      return delivery
     }
 
     NanoflowWidgetTelemetry.info(
@@ -1237,13 +1227,20 @@ class NanoflowWidgetRepository(private val context: Context) {
         "action" to action.wireValue,
       ),
     )
-    return true
+    return WidgetGateDelivery.CONFIRMED
   }
-
   internal suspend fun refreshSummary(
     appWidgetId: Int,
     onCommitted: ((NanoflowWidgetAuthoritativeRefreshTicket) -> Unit)? = null,
   ): WidgetSummaryResponse {
+    if (store.ownerRecoveryRequired(appWidgetId)) {
+      return WidgetSummaryResponse(
+        trustState = "auth-required",
+        error = "Widget 绑定需要显式恢复",
+        code = "WIDGET_BOOTSTRAP_REQUIRED",
+        degradedReasons = listOf("owner-recovery-required"),
+      )
+    }
     val attempt = store.beginAuthoritativeRefresh(appWidgetId)
     val binding = attempt.binding
     if (binding == null) {
@@ -1316,7 +1313,7 @@ class NanoflowWidgetRepository(private val context: Context) {
       )
     } catch (error: Throwable) {
       error.rethrowWidgetRefreshCancellation()
-      val fallback = buildTransportFallback(cachedSummary, error)
+      val fallback = buildTransportFallback(cachedSummary, error).also { attempt.ticket.retryRequired = true }
       val committedTicket = store.commitAuthoritativeRefresh(
         attempt.ticket,
         NanoflowWidgetAuthoritativeRefreshCommit(summary = fallback),
@@ -1376,6 +1373,7 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
     val shouldClearBackoff = backoffSeconds == null && reconciledSummary.code !in transientContextPreservingCodes
     val shouldRepairPushToken = reconciledSummary.degradedReasons.contains(pushTokenRepairDegradedReason)
+    attempt.ticket.completionQuality = NanoflowWidgetTargetedRefresh.targetSettlementQuality(reconciledSummary)
     val committedTicket = store.commitAuthoritativeRefresh(
       attempt.ticket,
       NanoflowWidgetAuthoritativeRefreshCommit(
@@ -1554,13 +1552,25 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
     // 兼容旧字段：仅 SMALL 视为 compact，避免大尺寸误用紧凑布局
     val compact = sizeTier == WidgetSizeTier.SMALL
+    if (store.ownerRecoveryRequired(appWidgetId)) {
+      return buildWidgetStateRenderModel(
+        context, title = context.getString(R.string.nanoflow_widget_recovery_title),
+        supportingLine = context.getString(R.string.nanoflow_widget_recovery_detail),
+        statusLine = context.getString(R.string.nanoflow_widget_recovery_status),
+        compact = compact,
+        sizeTier = sizeTier,
+        tone = WidgetVisualTone.SETUP,
+        statusBadge = context.getString(R.string.nanoflow_widget_badge_setup),
+        showSetup = true,
+      )
+    }
     val binding = store.readBinding()
     val storedSummary = if (preparation == null) store.readSummary(appWidgetId)
       else store.readSummaryForAuthoritativeRender(appWidgetId)
     if (storedSummary == null) {
       return if (binding != null && !isBindingExpired(binding)) {
-        buildStateRenderModel(
-          title = context.getString(R.string.nanoflow_widget_sync_ready_title),
+        buildWidgetStateRenderModel(
+          context, title = context.getString(R.string.nanoflow_widget_sync_ready_title),
           supportingLine = context.getString(R.string.nanoflow_widget_sync_ready_detail),
           statusLine = context.getString(R.string.nanoflow_widget_syncing),
           compact = compact,
@@ -1569,8 +1579,8 @@ class NanoflowWidgetRepository(private val context: Context) {
           statusBadge = context.getString(R.string.nanoflow_widget_badge_syncing),
         )
       } else {
-        buildStateRenderModel(
-          title = context.getString(R.string.nanoflow_widget_setup_title),
+        buildWidgetStateRenderModel(
+          context, title = context.getString(R.string.nanoflow_widget_setup_title),
           supportingLine = context.getString(R.string.nanoflow_widget_setup_detail),
           statusLine = context.getString(R.string.nanoflow_widget_setup_required),
           compact = compact,
@@ -1581,15 +1591,16 @@ class NanoflowWidgetRepository(private val context: Context) {
         )
       }
     }
-    val summary = effectiveSummaryWithFocusHint(appWidgetId, storedSummary, preparation)
+    val displaySummary = effectiveSummaryWithFocusHint(appWidgetId, storedSummary, preparation)
+    val summary = if (binding == null) displaySummary else store.projectPendingWidgetGateActions(displaySummary, appWidgetId, binding)
 
     val showAuthRequired = summary.trustState == "auth-required"
     val showSetup = summary.code in bootstrapRequiredCodes
     val showUntrusted = summary.trustState == "untrusted"
 
     if (showSetup) {
-      return buildStateRenderModel(
-        title = context.getString(R.string.nanoflow_widget_setup_title),
+      return buildWidgetStateRenderModel(
+        context, title = context.getString(R.string.nanoflow_widget_setup_title),
         supportingLine = buildSetupSupportingLine(summary.code),
         statusLine = buildSetupStatusLine(summary),
         compact = compact,
@@ -1601,8 +1612,8 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
 
     if (showAuthRequired) {
-      return buildStateRenderModel(
-        title = context.getString(R.string.nanoflow_widget_auth_required),
+      return buildWidgetStateRenderModel(
+        context, title = context.getString(R.string.nanoflow_widget_auth_required),
         supportingLine = context.getString(R.string.nanoflow_widget_auth_detail),
         statusLine = buildStatusLine(summary),
         compact = compact,
@@ -1614,8 +1625,8 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
 
     if (summary.code == "WIDGET_REFRESH_DISABLED") {
-      return buildStateRenderModel(
-        title = context.getString(R.string.nanoflow_widget_refresh_disabled_title),
+      return buildWidgetStateRenderModel(
+        context, title = context.getString(R.string.nanoflow_widget_refresh_disabled_title),
         supportingLine = context.getString(R.string.nanoflow_widget_refresh_disabled_detail),
         statusLine = buildStatusLine(summary),
         compact = compact,
@@ -1626,8 +1637,8 @@ class NanoflowWidgetRepository(private val context: Context) {
     }
 
     if (showUntrusted) {
-      return buildStateRenderModel(
-        title = context.getString(R.string.nanoflow_widget_untrusted_title),
+      return buildWidgetStateRenderModel(
+        context, title = context.getString(R.string.nanoflow_widget_untrusted_title),
         supportingLine = context.getString(R.string.nanoflow_widget_untrusted_detail),
         statusLine = buildStatusLine(summary),
         compact = compact,
@@ -1958,52 +1969,8 @@ class NanoflowWidgetRepository(private val context: Context) {
     return sizeBucket
   }
 
-  private fun buildStateRenderModel(
-    title: String,
-    supportingLine: String?,
-    statusLine: String,
-    compact: Boolean,
-    sizeTier: WidgetSizeTier,
-    tone: WidgetVisualTone,
-    statusBadge: String,
-    showSetup: Boolean = false,
-    showAuthRequired: Boolean = false,
-    showUntrusted: Boolean = false,
-  ): WidgetRenderModel {
-    return WidgetRenderModel(
-      modeLabel = context.getString(R.string.nanoflow_widget_label),
-      statusBadge = statusBadge,
-      title = title,
-      supportingLine = supportingLine,
-      metricsLine = null,
-      statusLine = statusLine,
-      primaryActionLabel = context.getString(R.string.nanoflow_widget_open_app),
-      primaryAction = WidgetPrimaryAction.OPEN_WORKSPACE,
-      tone = tone,
-      dockCount = 0,
-      blackBoxCount = 0,
-      showStatCards = false,
-      isGateMode = false,
-      showGatePager = false,
-      gatePageIndicator = null,
-      canPageBackward = false,
-      canPageForward = false,
-      compact = compact,
-      sizeTier = sizeTier,
-      showSetup = showSetup,
-      showAuthRequired = showAuthRequired,
-      showUntrusted = showUntrusted,
-      contentCards = listOf(
-        WidgetContentCard(
-          eyebrow = context.getString(R.string.nanoflow_widget_label),
-          title = title,
-          subtitle = supportingLine ?: statusLine.takeIf { it != title },
-        )
-      ),
-    )
-  }
-
   suspend fun shiftGatePage(event: NanoflowWidgetReplayEvent): Int? {
+    if (store.ownerRecoveryRequired(event.appWidgetId)) return null
     val summary = store.readSummary(event.appWidgetId) ?: return null
     val entryIds = if (summary.focus.active == true) emptyList() else {
       resolveRenderableGateEntries(summary, store.isPrivacyModeEnabled())
@@ -2012,18 +1979,18 @@ class NanoflowWidgetRepository(private val context: Context) {
     return store.commitDurableGateNavigation(event, entryIds)?.pageIndex
   }
 
-  private fun buildSetupSupportingLine(code: String?): String {
+  internal fun buildSetupSupportingLine(code: String?): String {
     return when (code) {
       "INSTANCE_CONTEXT_REQUIRED", "INSTANCE_CONTEXT_INVALID" -> context.getString(R.string.nanoflow_widget_setup_context_fixing)
-      "INSTANCE_NOT_ACTIVE", "INSTANCE_BINDING_MISMATCH" -> context.getString(R.string.nanoflow_widget_setup_instance_changed)
+      "INSTANCE_BINDING_MISMATCH" -> context.getString(R.string.nanoflow_widget_setup_instance_changed)
       else -> context.getString(R.string.nanoflow_widget_setup_detail)
     }
   }
 
-  private fun buildSetupStatusLine(summary: WidgetSummaryResponse): String {
+  internal fun buildSetupStatusLine(summary: WidgetSummaryResponse): String {
     return when (summary.code) {
       "INSTANCE_CONTEXT_REQUIRED", "INSTANCE_CONTEXT_INVALID" -> context.getString(R.string.nanoflow_widget_syncing)
-      "INSTANCE_NOT_ACTIVE", "INSTANCE_BINDING_MISMATCH" -> context.getString(R.string.nanoflow_widget_target_changed)
+      "INSTANCE_BINDING_MISMATCH" -> context.getString(R.string.nanoflow_widget_target_changed)
       else -> context.getString(R.string.nanoflow_widget_setup_required)
     }
   }
@@ -2420,7 +2387,10 @@ class NanoflowWidgetRepository(private val context: Context) {
     return buildFreshnessLabel(summary.cloudUpdatedAt)
   }
 
-  private suspend fun shouldBootstrap(appWidgetId: Int): Boolean {
+  internal suspend fun shouldBootstrap(appWidgetId: Int): Boolean {
+    // Corrupt or out-of-scope owner identity must route through buildBridgeContext so the
+    // launcher receives the typed recovery exception instead of reusing a stale binding.
+    if (store.ownerRecoveryRequired(appWidgetId)) return true
     val binding = store.readBinding() ?: return true
     if (isBindingExpired(binding)) {
       return true
@@ -2449,10 +2419,8 @@ class NanoflowWidgetRepository(private val context: Context) {
     return summary.trustState == "auth-required"
   }
 
-  private fun resolveWidgetSupabaseUrl(): String {
-    return store.readRuntimeSupabaseUrl()
-      ?: BuildConfig.NANOFLOW_SUPABASE_URL.trimEnd('/')
-  }
+  private fun resolveWidgetSupabaseUrl(): String =
+    NanoflowWidgetEndpointPolicy.requireRequestOrigin(store.readRuntimeSupabaseUrl())
 
   private fun isBindingExpired(binding: StoredWidgetBinding): Boolean {
     val expiresAt = runCatching { Instant.parse(binding.expiresAt) }.getOrNull()
@@ -2506,6 +2474,7 @@ class NanoflowWidgetRepository(private val context: Context) {
     return withContext(Dispatchers.IO) {
       val connection = (URL(url).openConnection() as HttpURLConnection).apply {
         requestMethod = "POST"
+        instanceFollowRedirects = false
         connectTimeout = 10_000
         readTimeout = 10_000
         doOutput = true
@@ -2520,8 +2489,9 @@ class NanoflowWidgetRepository(private val context: Context) {
       }
 
       connection.outputStream.bufferedWriter().use { it.write(body) }
-      val bodyText = readBody(connection)
-      HttpResponse(statusCode = connection.responseCode, body = bodyText)
+      val statusCode = connection.responseCode
+      val bodyText = if (statusCode in 300..399) "" else readBody(connection)
+      HttpResponse(statusCode = statusCode, body = bodyText)
     }
   }
 
@@ -2532,20 +2502,18 @@ class NanoflowWidgetRepository(private val context: Context) {
     return BufferedReader(InputStreamReader(stream)).use { it.readText() }
   }
 
-  private fun resolveSelectedTaskEntryUrl(
+  internal fun resolveSelectedTaskEntryUrl(
     summary: WidgetSummaryResponse?,
+    requestedTaskId: String?,
     requestedTaskIndex: Int,
   ): String? {
-    if (summary == null || requestedTaskIndex < 0) {
-      return null
-    }
-
-    val targetTask = resolveVisibleCommandCenterTasks(summary).getOrNull(requestedTaskIndex)
-      ?: return null
-    if (!targetTask.valid) {
-      return buildWorkspaceEntryUrl()
-    }
-
+    val stableTaskId = requestedTaskId?.takeIf { it.isNotBlank() }
+    if (summary == null) return stableTaskId?.let { buildWorkspaceEntryUrl() }
+    val visibleTasks = resolveVisibleCommandCenterTasks(summary)
+    val targetTask = stableTaskId?.let { id -> visibleTasks.firstOrNull { it.taskId == id } }
+      ?: if (stableTaskId == null && requestedTaskIndex >= 0) visibleTasks.getOrNull(requestedTaskIndex) else null
+    if (targetTask == null) return stableTaskId?.let { buildWorkspaceEntryUrl() }
+    if (!targetTask.valid) return buildWorkspaceEntryUrl()
     val taskId = targetTask.taskId?.takeIf { it.isNotBlank() }
     val projectId = targetTask.projectId?.takeIf { it.isNotBlank() }
     return when {

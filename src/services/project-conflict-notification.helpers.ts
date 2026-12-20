@@ -1,7 +1,14 @@
-import type { ConflictRecord } from './conflict-storage.helpers';
+import type {
+  ConflictPendingTaskDeleteIntent,
+  ConflictRecord,
+} from './conflict-storage.helpers';
+
+export interface ConflictNotificationSaveOptions {
+  pendingTaskDeleteIntent?: ConflictPendingTaskDeleteIntent;
+}
 
 export interface ConflictNotificationStorage {
-  saveConflict: (record: ConflictRecord) => Promise<boolean>;
+  saveConflict: (record: ConflictRecord, options?: ConflictNotificationSaveOptions) => Promise<boolean>;
   getConflict?: (projectId: string) => Promise<ConflictRecord | null>;
 }
 
@@ -18,6 +25,7 @@ export async function saveConflictWithNotification(
   storage: ConflictNotificationStorage,
   warn: ConflictWarning | undefined,
   isCurrent: () => boolean = () => true,
+  options?: ConflictNotificationSaveOptions,
 ): Promise<boolean> {
   let lifecycle = lifecycles.get(storage);
   if (!lifecycle) {
@@ -34,7 +42,9 @@ export async function saveConflictWithNotification(
       : null;
     if (existing === null || existing?.acknowledged === true) state.notified.delete(key);
     if (!isCurrent()) return false;
-    const saved = await storage.saveConflict(record);
+    const saved = options
+      ? await storage.saveConflict(record, options)
+      : await storage.saveConflict(record);
     if (saved && warn && isCurrent() && !record.acknowledged && !state.notified.has(key)) {
       warn('检测到数据冲突', `项目「${record.localProject.name || record.projectId}」的本地修改已保留，请到冲突中心处理`);
       state.notified.add(key);

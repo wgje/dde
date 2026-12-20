@@ -1,11 +1,22 @@
-import { ChangeDetectionStrategy, Component, ViewChild, computed, input, signal } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Injectable, ViewChild, computed, inject, input, signal } from '@angular/core';
 import type { DockEntry } from '../../models/parking-dock';
 import { DockMobileDrawerComponent } from '../features/parking/components/dock-mobile-drawer.component';
+import { DockEngineService } from '../../services/dock-engine.service';
+
+@Injectable()
+class DemoDockEntryEngine {
+  handler: ((taskId: string) => void) | null = null;
+  async switchToTask(taskId: string): Promise<boolean> {
+    this.handler?.(taskId);
+    return true;
+  }
+}
 
 @Component({
   selector: 'app-demo-dock-entry-preview',
   standalone: true,
   imports: [DockMobileDrawerComponent],
+  providers: [DemoDockEntryEngine, { provide: DockEngineService, useExisting: DemoDockEntryEngine }],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="dock-preview">
@@ -29,6 +40,7 @@ import { DockMobileDrawerComponent } from '../features/parking/components/dock-m
   `],
 })
 export class DemoDockEntryPreviewComponent {
+  private readonly engine = inject(DemoDockEntryEngine);
   readonly state = input('mobile-entry');
   readonly taskIds = { current: crypto.randomUUID(), candidate: crypto.randomUUID(), waiting: crypto.randomUUID() };
   readonly currentTaskId = signal<string>(this.taskIds.current);
@@ -38,6 +50,10 @@ export class DemoDockEntryPreviewComponent {
     this.entry(this.taskIds.candidate, '核对待回复的内容', 'pending_start', 'combo-select'),
     this.entry(this.taskIds.waiting, '等对方确认时间', 'suspended_waiting', 'backup', 20),
   ].map(entry => ({ ...entry, status: entry.taskId === this.currentTaskId() ? 'focusing' : entry.status === 'focusing' ? 'pending_start' : entry.status, isMain: entry.taskId === this.currentTaskId() })));
+
+  constructor() {
+    this.engine.handler = taskId => this.selectTask(taskId);
+  }
 
   @ViewChild(DockMobileDrawerComponent)
   set drawer(drawer: DockMobileDrawerComponent | undefined) {

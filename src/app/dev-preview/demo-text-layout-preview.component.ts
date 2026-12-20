@@ -15,6 +15,40 @@ import { SyncCoordinatorService } from '../../services/sync-coordinator.service'
 import type { Task, TaskAttentionDraftItem } from '../../models';
 import type { StageData } from '../features/text/components/text-view.types';
 
+const LONG_TASK_TITLE = '梳理发布前的中英文检查清单';
+const LONG_TASK_CONTENT = [
+  '先确认最重要的目标，再把接下来的发布步骤逐项写清楚。',
+  '',
+  '## Pre-release checklist',
+  '- [ ] 确认桌面端标题与正文共享同一块连续书写区域',
+  '- [ ] 检查 Windows / macOS 上的中英文混排与 IME composition',
+  '- [ ] 验证 Enter、Shift+Enter 和粘贴 Markdown 后的自然换行',
+  '- [ ] 对比阅读模式与编辑模式的字重、行高和留白是否一致',
+  '',
+  '## 信息层级',
+  '1. Keep the task title clear and scannable before the first paragraph.',
+  '2. 说明当前目标、上下文和预期结果，避免把重要信息藏在末尾。',
+  '3. 把需要单独确认的动作写成 todo，让进度可以快速浏览。',
+  '4. 为风险、依赖和待确认事项保留简短记录。',
+  '',
+  '## 跨设备体验',
+  '- [ ] 桌面端保持舒适的阅读宽度，同时允许正文自然增高。',
+  '- [ ] 手机端减少装饰性边框，把注意力留给正在输入的文字。',
+  '- [ ] Tablet 上检查触控目标间距和长按选择文本的行为。',
+  '- [ ] 验证窗口缩放时工具栏不会遮挡最后一行。',
+  '',
+  '## 发布前复核',
+  '- [ ] 新建任务、修改正文和再次打开后都能看到一致的内容。',
+  '- [ ] 断网时继续编辑，联网后再完成同步。',
+  '- [ ] 检查深色主题下的对比度和焦点提示。',
+  '- [ ] 确认空内容、超长标题以及连续空格不会破坏布局。',
+  '',
+  '## Notes',
+  '这是一段用于验证自动增高和滚动边界的示例内容。',
+  'The editor should feel like one continuous writing surface: the caret stays visible, the text wraps naturally, and secondary task options remain out of the way until needed.',
+  '完成后退出编辑模式，再检查阅读视图是否保持同样的节奏和清晰度。',
+].join('\n');
+
 @Injectable()
 class TextLayoutPreviewMemory {
   readonly source = inject(DemoTaskPreviewMemory);
@@ -135,12 +169,16 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
   readonly scopeLabel = computed(() => this.memory.roots().find(task => task.id === this.memory.scopeFilter())?.title ?? '全部任务');
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly changeDetector = inject(ChangeDetectorRef);
-  get isMobile(): boolean { return ['mobile', 'mobile-collapsed', 'mobile-stage-open', 'mobile-editing', 'more-open'].includes(this.state); }
+  get isMobile(): boolean { return ['mobile', 'mobile-collapsed', 'mobile-stage-open', 'mobile-editing', 'mobile-reading', 'more-open'].includes(this.state); }
   ngOnChanges(): void {
     this.memory.unassignedOpen.set(!['mobile-collapsed', 'mobile-stage-open'].includes(this.state));
     this.memory.unfinishedOpen.set(!['mobile-collapsed', 'mobile-stage-open'].includes(this.state));
     this.memory.stageFilter.set(this.state === 'filter-selected' ? 2 : 'all');
-    this.selectedTaskId.set(['editing', 'mobile-editing', 'more-open'].includes(this.state) ? this.memory.source.task().id : null);
+    if (this.state === 'long-editing') {
+      const task = this.memory.source.task();
+      void this.memory.source.patch(task.id, { title: LONG_TASK_TITLE, content: LONG_TASK_CONTENT });
+    }
+    this.selectedTaskId.set(['reading', 'mobile-reading', 'editing', 'mobile-editing', 'more-open', 'long-editing'].includes(this.state) ? this.memory.source.task().id : null);
     this.pendingDelete.set(this.state === 'delete-pending' ? this.memory.source.task() : null);
     this.deletePending.set(this.state === 'delete-pending');
   }
@@ -148,7 +186,7 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
     queueMicrotask(() => {
       this.stages?.collapsedStages.set(new Set(this.state === 'mobile-collapsed' ? [1, 2, 3, 4] : this.state === 'mobile-stage-open' ? [2, 3, 4] : []));
       this.changeDetector.detectChanges();
-      if (!['editing', 'mobile-editing', 'more-open'].includes(this.state)) return;
+      if (!['editing', 'mobile-editing', 'more-open', 'long-editing'].includes(this.state)) return;
       // Only prepares presentation state; no task or persistence action is invoked.
       this.element.nativeElement.querySelector<HTMLButtonElement>('[data-testid="task-title-preview"]')?.click();
       this.changeDetector.detectChanges();

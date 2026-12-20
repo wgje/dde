@@ -116,9 +116,11 @@ describe('GateActionsComponent', () => {
     fixture.detectChanges();
 
     const panel = fixture.nativeElement.querySelector('[data-testid="gate-quick-capture-panel"]');
-    const input = fixture.nativeElement.querySelector('[data-testid="gate-quick-input-editor"]');
+    const input = fixture.nativeElement.querySelector('[data-testid="gate-quick-input-editor"]') as HTMLTextAreaElement;
     expect(panel).toBeTruthy();
     expect(input).toBeTruthy();
+    expect(input.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(input.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('快速记录');
   });
 
   it('confirmPendingTranscription should keep draft open when durable save fails', async () => {
@@ -146,7 +148,11 @@ describe('GateActionsComponent', () => {
     fixture.detectChanges();
 
     const panel = fixture.nativeElement.querySelector('[data-testid="gate-quick-capture-panel"]');
+    const editor = fixture.nativeElement.querySelector('[data-testid="gate-transcription-editor"]') as HTMLTextAreaElement;
     expect(panel).toBeTruthy();
+    expect(editor).toBeTruthy();
+    expect(editor.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(editor.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('转写内容');
   });
 
   it('submitQuickInput should durably create black box entry', async () => {

@@ -320,7 +320,7 @@ RESET ROLE;
 SELECT set_config('request.jwt.claim.sub', '3b2f70ed-1111-4f67-9c58-0f44f39f2101', true);
 SELECT set_config('request.jwt.claims', jsonb_build_object(
   'sub', '3b2f70ed-1111-4f67-9c58-0f44f39f2101', 'role', 'authenticated')::text, true);
-SET LOCAL ROLE authenticated;
+SET LOCAL ROLE authenticator;
 DO $hard_gate$
 BEGIN
   PERFORM set_config('request.headers', '{}', true);
@@ -374,8 +374,12 @@ BEGIN
     p.proowner, p.prosecdef, p.proconfig, p.proacl
     INTO v_body, v_hash, v_owner, v_secdef, v_config, v_acl
     FROM pg_catalog.pg_proc p WHERE p.oid = v_oid;
-  IF v_hash <> 'ff79a3724c4e11a28b387837b8c82413' THEN
-    RAISE EXCEPTION '090 helper is not the reviewed final body: %', v_hash;
+  IF v_hash <> 'b6baaad032e7d3a55a5c3ceaa397b804' THEN
+    RAISE EXCEPTION 'relation-kind helper is not the reviewed final body: %', v_hash;
+  END IF;
+  IF position('v_relation_kind TEXT' IN v_body) = 0
+     OR position('relation_kind = CASE WHEN v_relation_kind IS NOT NULL AND NOT v_is_stale' IN v_body) = 0 THEN
+    RAISE EXCEPTION 'relation-kind RPC semantics missing';
   END IF;
   IF v_owner IS DISTINCT FROM 'postgres'::regrole
      OR v_secdef IS DISTINCT FROM true
@@ -400,6 +404,15 @@ BEGIN
      OR position('v_identity_version' IN v_wrapper_body) > 0 THEN
     RAISE EXCEPTION '090 wrapper was patched instead of delegating to the reviewed helper';
   END IF;
+  IF has_function_privilege('anon', 'public.enforce_connection_identity_request()', 'EXECUTE')
+     OR has_function_privilege('authenticated', 'public.enforce_connection_identity_request()', 'EXECUTE')
+     OR has_function_privilege('service_role', 'public.enforce_connection_identity_request()', 'EXECUTE') THEN
+    RAISE EXCEPTION '090 pre-request gate is exposed as a direct RPC';
+  END IF;
+  IF NOT has_function_privilege('authenticator', 'public.enforce_connection_identity_request()', 'EXECUTE') THEN
+    RAISE EXCEPTION '090 pre-request gate is not executable by authenticator';
+  END IF;
+  RAISE NOTICE 'PASS: 090 pre-request gate ACL is authenticator-only';
   RAISE NOTICE 'PASS: 090 exact helper body/metadata and unchanged wrapper delegation';
 END;
 $forward_state$;

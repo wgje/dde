@@ -98,3 +98,10 @@ export function pickTaskDeleteBaseUpdatedAtMap(
 
   return Object.keys(picked).length > 0 ? picked : undefined;
 }
+
+/**
+ * Authoritative conflict settlement delegates to the same single analysis
+ * projection used by the conflict UI. This keeps parity claims and visible
+ * differences on one comparator and one identity-blocking rule.
+ */
+export { isConflictProjectContentAligned } from './conflict-content-diff.helpers';

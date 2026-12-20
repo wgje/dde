@@ -25,9 +25,14 @@ import {
   type LegacyActionReviewOwnerEnvelope,
 } from './legacy-action-review-backup.helpers';
 import {
+  captureLegacyRetryReviewDeviceRecovery,
+  type LegacyRetryReviewDeviceEnvelope,
+} from './legacy-retry-review-backup.helpers';
+import {
   buildOfflineCommandDataSafetyPackage,
   extractOfflineCommandStoreExportForRestore,
   hasEmbeddedOfflineCommandStoreExport,
+  preflightOfflineCommandStoreRestoreFromPackage,
   restoreOfflineCommandStoreFromPackage,
 } from './sync/offline-command-data-safety-bridge';
 import {
@@ -94,6 +99,7 @@ export interface IndexedDbDataSafetyExportOptions {
   app: DataSafetyAppSnapshot;
   retryQueue?: DataSafetyRetryQueueItem[];
   legacyRetryReview?: NonNullable<DataSafetyLocalStateSnapshot['legacyRetryReview']>;
+  legacyRetryReviewDevice?: LegacyRetryReviewDeviceEnvelope;
   /**
    * Owner-bound ActionQueue review envelope already captured by the caller. When omitted the
    * exporter captures it internally after all async IndexedDB reads, so export can never silently
@@ -170,6 +176,76 @@ function startDataSafetyRestoreMarkerHeartbeat(
   };
 }
 
+async function readDataSafetyPrimarySnapshotRows(
+  db: IDBDatabase,
+): Promise<IndexedDbDataSafetySnapshotRows> {
+  const missingStores = DATA_SAFETY_STORE_NAMES.filter(
+    storeName => !db.objectStoreNames.contains(storeName),
+  );
+  if (missingStores.length > 0) {
+    throw new Error(
+      `data-safety primary snapshot is missing required object stores: ${missingStores.join(', ')}`,
+    );
+  }
+
+  const transaction = db.transaction([...DATA_SAFETY_STORE_NAMES], 'readonly');
+  const completion = waitForDataSafetyPrimaryTransaction(transaction);
+  try {
+    const [[projects, tasks, connections, syncCursors, meta]] = await Promise.all([
+      Promise.all([
+        readDataSafetyStoreRows(transaction, DB_CONFIG.stores.projects),
+        readDataSafetyStoreRows(transaction, DB_CONFIG.stores.tasks),
+        readDataSafetyStoreRows(transaction, DB_CONFIG.stores.connections),
+        readDataSafetyStoreRows(transaction, DB_CONFIG.stores.syncCursors),
+        readDataSafetyMetaRow(transaction),
+      ]),
+      completion,
+    ]);
+    return { projects, tasks, connections, syncCursors, meta };
+  } catch (error) {
+    try {
+      transaction.abort();
+    } catch {
+      // A failed request may already have moved the transaction into aborting.
+    }
+    throw error;
+  }
+}
+
+function waitForDataSafetyPrimaryTransaction(transaction: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(
+      transaction.error ?? new Error('data-safety primary snapshot transaction failed'),
+    );
+    transaction.onabort = () => reject(
+      transaction.error ?? new Error('data-safety primary snapshot transaction aborted'),
+    );
+  });
+}
+
+function readDataSafetyStoreRows(
+  transaction: IDBTransaction,
+  storeName: string,
+): Promise<UnknownRecord[]> {
+  return new Promise((resolve, reject) => {
+    const request = transaction.objectStore(storeName).getAll();
+    request.onsuccess = () => resolve((request.result ?? []) as UnknownRecord[]);
+    request.onerror = () => reject(
+      request.error ?? new Error(`data-safety primary snapshot request failed for store ${storeName}`),
+    );
+  });
+}
+
+function readDataSafetyMetaRow(transaction: IDBTransaction): Promise<UnknownRecord | null> {
+  return new Promise((resolve, reject) => {
+    const request = transaction.objectStore(DB_CONFIG.stores.meta).get('meta');
+    request.onsuccess = () => resolve((request.result ?? null) as UnknownRecord | null);
+    request.onerror = () => reject(
+      request.error ?? new Error('data-safety primary snapshot request failed for meta store'),
+    );
+  });
+}
 export async function exportDataSafetyPackageFromIndexedDb(
   db: IDBDatabase,
   options: IndexedDbDataSafetyExportOptions,
@@ -185,13 +261,7 @@ export async function exportDataSafetyPackageFromIndexedDb(
     pendingWrites,
     durableJournal,
   );
-  const [projects, tasks, connections, syncCursors, meta] = await Promise.all([
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.projects),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.tasks),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.connections),
-    getAllFromStore<UnknownRecord>(db, DB_CONFIG.stores.syncCursors),
-    getFromStore<UnknownRecord>(db, DB_CONFIG.stores.meta, 'meta'),
-  ]);
+  const primaryRows = await readDataSafetyPrimarySnapshotRows(db);
   const retryQueue = options.retryQueue ?? [];
   const localMutationRecovery = await exportLocalMutationRecoveryEvidence(options.ownerUserId);
   const focusConflictArchives = await readFocusConflictArchiveBackupRecord(options.ownerUserId);
@@ -211,7 +281,7 @@ export async function exportDataSafetyPackageFromIndexedDb(
     ?? captureLegacyActionReviewForOwner(options.ownerUserId);
 
   return buildDataSafetyExportPackageFromRows(
-    { projects, tasks, connections, syncCursors, meta },
+    primaryRows,
     { retryQueue, actionQueue, deadLetters, focusConflictArchives, localMutationRecovery },
     { ...options, offlineSnapshots, legacyActionReview },
     offlineCommandStoreExport,
@@ -271,9 +341,11 @@ function buildDataSafetyExportPackageFromRows(
     syncCursors,
     meta: rows.meta,
   };
+  const legacyRetryReviewDevice = options.legacyRetryReviewDevice ?? captureLegacyRetryReviewDeviceRecovery();
   const localState = {
     retryQueue: queues.retryQueue,
     legacyRetryReview: options.legacyRetryReview ?? [],
+    ...(legacyRetryReviewDevice.snapshots.length > 0 ? { legacyRetryReviewDevice } : {}),
     ...(options.legacyActionReview === undefined
       ? {}
       : { legacyActionReview: options.legacyActionReview }),
@@ -307,8 +379,9 @@ function buildDataSafetyExportPackageFromRows(
       ? offlineCommandStoreExport.commands
       : [];
     const pendingOfflineCommands = commands.filter(command => isPendingOfflineCommand(command.status)).length;
+    // Legacy queue counters must mirror the arrays restored into localState.
+    // Pending offline commands remain in their embedded lossless store.
     syncSnapshot.syncState.pendingCount += pendingOfflineCommands;
-    syncSnapshot.queueCounts.retryQueue += pendingOfflineCommands;
     return buildOfflineCommandDataSafetyPackage({
       storeExport: offlineCommandStoreExport,
       exportedAt: options.exportedAt,
@@ -348,6 +421,7 @@ export async function restoreDataSafetyPackageToIndexedDb(
   const validationFailure = validateRestorePackage(pkg);
   if (validationFailure) return validationFailure;
   try {
+    await preflightOfflineCommandStoreRestoreFromPackage(pkg);
     await preflightFocusArchiveActionQueue(pkg.ownerUserId, pkg.localState.focusConflictArchives, pkg.localState.actionQueue);
   } catch (error) {
     const errors = [formatRestoreError(error)];
@@ -458,7 +532,10 @@ async function readRestoreRollbackSnapshots(
   const localStateRollbackSnapshot = await readLocalStateRestoreSnapshot(
     pkg.ownerUserId,
     pkg.localState.retryQueue,
-    { captureOfflineCommandStore: hasEmbeddedOfflineCommandStoreExport(pkg) },
+    {
+      captureOfflineCommandStore: hasEmbeddedOfflineCommandStoreExport(pkg),
+      localMutationRecovery: pkg.localState.localMutationRecovery,
+    },
   );
   return { rollbackSnapshot, localStateRollbackSnapshot };
 }

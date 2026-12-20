@@ -325,6 +325,175 @@ describe('RetryQueueService', () => {
     expect(service.getOwnerItemsSnapshot('test-user')).toEqual({ status: 'unknown' });
   });
 
+  it('getOwnerRawEvidenceSnapshot preserves owner duplicates while strict execution snapshots stay fail-closed', async () => {
+    const duplicateId = stableUUID('raw-evidence-duplicate-row');
+    const ownerTaskA = createTask(crypto.randomUUID());
+    const ownerTaskB = createTask(crypto.randomUUID());
+    const ownerRowA: RetryQueueItem = {
+      id: duplicateId,
+      type: 'task',
+      operation: 'upsert',
+      data: ownerTaskA,
+      projectId: 'p-raw-evidence',
+      retryCount: 0,
+      createdAt: 1,
+      sourceUserId: 'test-user',
+      operationId: stableUUID('raw-evidence-owner-a'),
+    };
+    const ownerRowB: RetryQueueItem = {
+      ...ownerRowA,
+      data: ownerTaskB,
+      operationId: stableUUID('raw-evidence-owner-b'),
+    };
+    const queueViews = service as unknown as {
+      hiddenQueueItems: RetryQueueItem[];
+      queue: RetryQueueItem[];
+    };
+    queueViews.hiddenQueueItems.push(ownerRowA);
+    service.clearCurrentView();
+
+    expect(service.getOwnerRawEvidenceSnapshot('test-user')).toEqual({
+      status: 'unknown',
+      items: [ownerRowA],
+    });
+    expect(service.getOwnerItemsSnapshot('test-user')).toEqual({ status: 'unknown' });
+
+    loadFromStorageSpy.mockRestore();
+    initDbSpy.mockResolvedValue(null);
+    await service.reloadFromStorageForCurrentOwner();
+    queueViews.hiddenQueueItems.push(ownerRowA, ownerRowB, {
+      ...ownerRowA,
+      sourceUserId: 'other-user',
+      operationId: stableUUID('raw-evidence-foreign-row'),
+    });
+
+    const rawSnapshot = service.getOwnerRawEvidenceSnapshot('test-user');
+    expect(rawSnapshot.status).toBe('partial');
+    if (rawSnapshot.status === 'partial') {
+      expect(rawSnapshot.items).toEqual([ownerRowA, ownerRowB]);
+      expect(rawSnapshot.items.map(item => item.id)).toEqual([duplicateId, duplicateId]);
+      expect(rawSnapshot.foreignItemCount).toBe(1);
+      expect(rawSnapshot.unknownOwnerItemCount).toBe(0);
+    }
+    expect(service.getOwnerRawEvidenceSnapshot('other-user')).toEqual({ status: 'unknown' });
+    expect(service.getOwnerItemsSnapshot('test-user')).toEqual({ status: 'unknown' });
+  });
+
+  it('registers the read-only export snapshot provider and unregisters it on destroy', async () => {
+    const readMemorySnapshot = harness.memorySnapshotRegistry.peek(harness.injector);
+    expect(readMemorySnapshot).not.toBeNull();
+    expect(readMemorySnapshot!('test-user')).toEqual(service.getOwnerRawEvidenceSnapshot('test-user'));
+
+    await harness.destroy();
+
+    expect(harness.memorySnapshotRegistry.peek(harness.injector)).toBeNull();
+    expect(readMemorySnapshot!('test-user')).toEqual({ status: 'unknown' });
+    expect(service.getOwnerRawEvidenceSnapshot('test-user')).toEqual({ status: 'unknown' });
+  });
+
+  it('getOwnerRawEvidenceSnapshot uses explicit own data owners without invoking accessors', async () => {
+    loadFromStorageSpy.mockRestore();
+    initDbSpy.mockResolvedValue(null);
+    await service.reloadFromStorageForCurrentOwner();
+    const ownerRow: RetryQueueItem = {
+      id: stableUUID('raw-snapshot-owner'),
+      type: 'task',
+      operation: 'upsert',
+      data: createTask(crypto.randomUUID()),
+      retryCount: 0,
+      createdAt: 1,
+      sourceUserId: 'test-user',
+      operationId: stableUUID('raw-snapshot-owner-operation'),
+    };
+    let accessorCalls = 0;
+    const accessorRow = {
+      ...ownerRow,
+      id: stableUUID('raw-snapshot-accessor'),
+      operationId: stableUUID('raw-snapshot-accessor-operation'),
+    };
+    Object.defineProperty(accessorRow, 'sourceUserId', {
+      enumerable: true,
+      configurable: true,
+      get() {
+        accessorCalls += 1;
+        authServiceMock.currentUserId.mockReturnValue('other-user');
+        return 'test-user';
+      },
+    });
+    const inheritedRow = Object.assign(
+      Object.create({ sourceUserId: 'test-user' }) as RetryQueueItem,
+      {
+        ...ownerRow,
+        id: stableUUID('raw-snapshot-inherited'),
+        operationId: stableUUID('raw-snapshot-inherited-operation'),
+      },
+    );
+    delete (inheritedRow as Partial<RetryQueueItem>).sourceUserId;
+    const missingOwnerRow = {
+      ...ownerRow,
+      id: stableUUID('raw-snapshot-missing-owner'),
+      operationId: stableUUID('raw-snapshot-missing-owner-operation'),
+    };
+    delete (missingOwnerRow as Partial<RetryQueueItem>).sourceUserId;
+    const foreignRow = {
+      ...ownerRow,
+      id: stableUUID('raw-snapshot-foreign'),
+      sourceUserId: 'other-user',
+      operationId: stableUUID('raw-snapshot-foreign-operation'),
+    };
+    (service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems.push(
+      accessorRow,
+      inheritedRow,
+      missingOwnerRow,
+      foreignRow,
+      ownerRow,
+    );
+
+    expect(service.getOwnerRawEvidenceSnapshot('test-user')).toEqual({
+      status: 'partial',
+      items: [ownerRow],
+      foreignItemCount: 1,
+      unknownOwnerItemCount: 3,
+    });
+    expect(accessorCalls).toBe(0);
+    const readCurrentUserId = authServiceMock.currentUserId as unknown as () => string | null;
+    expect(readCurrentUserId()).toBe('test-user');
+  });
+
+  it('getOwnerRawEvidenceSnapshot does not infer local-user from a missing source owner', async () => {
+    loadFromStorageSpy.mockRestore();
+    initDbSpy.mockResolvedValue(null);
+    authServiceMock.currentUserId.mockReturnValue('local-user');
+    await service.reloadFromStorageForCurrentOwner();
+    const ownerRow: RetryQueueItem = {
+      id: stableUUID('raw-snapshot-local-owner'),
+      type: 'task',
+      operation: 'upsert',
+      data: createTask(crypto.randomUUID()),
+      retryCount: 0,
+      createdAt: 1,
+      sourceUserId: 'local-user',
+      operationId: stableUUID('raw-snapshot-local-owner-operation'),
+    };
+    const missingOwnerRow = {
+      ...ownerRow,
+      id: stableUUID('raw-snapshot-local-missing-owner'),
+      operationId: stableUUID('raw-snapshot-local-missing-owner-operation'),
+    };
+    delete (missingOwnerRow as Partial<RetryQueueItem>).sourceUserId;
+    (service as unknown as { hiddenQueueItems: RetryQueueItem[] }).hiddenQueueItems.push(
+      missingOwnerRow,
+      ownerRow,
+    );
+
+    expect(service.getOwnerRawEvidenceSnapshot('local-user')).toEqual({
+      status: 'partial',
+      items: [ownerRow],
+      foreignItemCount: 0,
+      unknownOwnerItemCount: 1,
+    });
+  });
+
   it('显式传入来源用户时应优先使用捕获 owner，避免晚到失败被当前 auth 污染', () => {
     authServiceMock.currentUserId.mockReturnValue('new-user');
 
@@ -619,7 +788,7 @@ describe('RetryQueueService', () => {
     );
   });
 
-  it('persistNow 写入 IndexedDB 合并已有项时应按 owner/type/entity 去重，避免同一实体重复重放', async () => {
+  it('persistNow 对同 entity 不同 queue identity 应 fail closed，并保留当前内存与旧存储证据', async () => {
     saveToStorageSpy.mockRestore();
     const task = createTask('retry-idb-duplicate-entity');
     const staleStoredItem: RetryQueueItem = {
@@ -677,19 +846,14 @@ describe('RetryQueueService', () => {
     getAllRequest.onsuccess?.();
     transaction.oncomplete?.();
 
-    await expect(persisted).resolves.toBe(true);
-    const matchingItems = Array.from(persistedItems.values()).filter(item => item.data.id === task.id);
-    expect(matchingItems).toEqual([
-      expect.objectContaining({
-        id: currentItem?.id,
-        operation: 'upsert',
-        projectId: 'p-idb-duplicate-new',
-        operationId: currentItem?.operationId,
-      }),
+    await expect(persisted).rejects.toThrow(/storage identity conflict/);
+    expect(service.getItems()).toEqual([
+      expect.objectContaining({ id: currentItem?.id, operationId: currentItem?.operationId }),
     ]);
+    expect(Array.from(persistedItems.values())).toEqual([staleStoredItem]);
   });
 
-  it('persistNow 写入 IndexedDB 合并同实体项时应优先当前内存队列，避免旧存储项覆盖最新本地操作', async () => {
+  it('persistNow 不得让旧存储 winner 覆盖不同 queue identity 的当前操作', async () => {
     saveToStorageSpy.mockRestore();
     const task = createTask('retry-idb-current-wins-over-stored-created-at');
     const staleStoredItem: RetryQueueItem = {
@@ -747,19 +911,14 @@ describe('RetryQueueService', () => {
     getAllRequest.onsuccess?.();
     transaction.oncomplete?.();
 
-    await expect(persisted).resolves.toBe(true);
-    const matchingItems = Array.from(persistedItems.values()).filter(item => item.data.id === task.id);
-    expect(matchingItems).toEqual([
-      expect.objectContaining({
-        id: currentItem?.id,
-        operation: 'upsert',
-        projectId: 'p-idb-current-wins-new',
-        operationId: currentItem?.operationId,
-      }),
+    await expect(persisted).rejects.toThrow(/storage identity conflict/);
+    expect(service.getItems()).toEqual([
+      expect.objectContaining({ id: currentItem?.id, operationId: currentItem?.operationId }),
     ]);
+    expect(Array.from(persistedItems.values())).toEqual([staleStoredItem]);
   });
 
-  it('旧实例延后 persistNow 不应覆盖 IndexedDB 中同实体的更新业务快照', async () => {
+  it('旧实例延后 persistNow 遇到同 entity 不同 queue identity 时应 fail closed 并保留两份证据', async () => {
     saveToStorageSpy.mockRestore();
     const staleTask = {
       ...createTask('retry-idb-stale-writer'),
@@ -817,7 +976,7 @@ describe('RetryQueueService', () => {
     getAllRequest.onsuccess?.();
     transaction.oncomplete?.();
 
-    await expect(persisted).resolves.toBe(true);
+    await expect(persisted).rejects.toThrow(/storage identity conflict/);
     const matchingItems = Array.from(persistedItems.values())
       .filter(item => item.data.id === staleTask.id);
     expect(matchingItems).toHaveLength(1);
@@ -825,7 +984,9 @@ describe('RetryQueueService', () => {
       id: storedNewerItem.id,
       data: expect.objectContaining({ title: 'Stored newer task' }),
     }));
-    expect(matchingItems[0]?.operationId).not.toBe(staleCurrentItem.operationId);
+    expect(service.getItems()).toEqual([
+      expect.objectContaining({ id: staleCurrentItem.id, operationId: staleCurrentItem.operationId }),
+    ]);
   });
 
   registerRetryQueueBackupRestoreSpecs(getBackupRestoreSpecContext);
@@ -843,4 +1004,36 @@ describe('RetryQueueService', () => {
   registerRetryQueueOwnerIsolationSpecs(getOwnerIsolationSpecContext);
 
   registerRetryQueueCapacityAndSliceSpecs(getCapacityAndSliceSpecContext);
+});
+
+describe('RetryQueueService constructor background initialization', () => {
+  it('logs writer ownership loss instead of leaking an unhandled rejection', async () => {
+    let signalInitStarted!: () => void;
+    const initStarted = new Promise<void>(resolve => { signalInitStarted = resolve; });
+    let releaseInit!: () => void;
+    const initGate = new Promise<void>(resolve => { releaseInit = resolve; });
+    const failingHarness = createRetryQueueServiceSpecHarness({
+      initDb: async () => {
+        signalInitStarted();
+        await initGate;
+        return null;
+      },
+    });
+
+    await initStarted;
+    expect(readActiveLocalBackupUiRestoreWriters('test-user')).toHaveLength(1);
+    localStorage.clear();
+    releaseInit();
+
+    await vi.waitFor(() => {
+      const logged = failingHarness.loggerCategory.warn.mock.calls.some(([message, error]) => (
+        message === 'RetryQueue 初始化加载异步任务失败，已跳过本次启动加载'
+        && error instanceof Error
+        && error.message === 'local backup UI restore writer ownership lost'
+      ));
+      expect(logged).toBe(true);
+    }, { timeout: 1000, interval: 10 });
+
+    await failingHarness.teardown().catch(() => undefined);
+  });
 });

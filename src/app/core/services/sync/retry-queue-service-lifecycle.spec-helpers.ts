@@ -1,8 +1,15 @@
 import { expect, it, vi } from 'vitest';
 
-import type { Task } from '../../../../models';
-import type { RetryOperationHandler, RetryQueueItem, RetryQueueService } from './retry-queue.service';
+import type { Project, Task } from '../../../../models';
+import type { SyncWriterLeaseCapability } from '../../../../services/sync-writer-lease.service';
+import type {
+  RetryOperationHandler,
+  RetryQueueItem,
+  RetryQueueService,
+} from './retry-queue.service';
+import type { RetryQueueSliceRuntime } from './retry-queue.types';
 import { asTimeoutHandle } from './retry-queue-indexeddb.spec-helpers';
+import { TIMEOUT_CONFIG } from '../../../../config';
 
 type MockFn = ReturnType<typeof vi.fn>;
 type SpyInstance = ReturnType<typeof vi.spyOn>;
@@ -23,6 +30,7 @@ export interface RetryQueueServiceLifecycleSpecContext {
   syncWriterLeaseMock: {
     isFeatureEnabled: MockFn;
     requestLease: MockFn;
+    createNestedLeaseCapability: MockFn;
   };
   destroy(): void;
   setOnline(value: boolean): void;
@@ -68,6 +76,59 @@ export function registerRetryQueueServiceLifecycleSpecs(
       expect.stringMatching(SYNC_OPERATION_ID_PATTERN),
     );
     expect(releaseLeaseMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('replayQueueSliceItem 在项目 handoff 时创建并透传显式 lease capability', async () => {
+    const { service, handler, releaseLeaseMock, syncWriterLeaseMock } = getContext();
+    const leaseController = new AbortController();
+    const lease = {
+      tabId: 'tab-test',
+      lockName: 'nanoflow-sync:test:test-user:__global__',
+      mode: 'idb-lease' as const,
+      signal: leaseController.signal,
+      release: releaseLeaseMock,
+    };
+    const capability = {
+      lockName: lease.lockName,
+      signal: lease.signal,
+    } as SyncWriterLeaseCapability;
+    syncWriterLeaseMock.createNestedLeaseCapability.mockReturnValueOnce(capability);
+    const project = {
+      id: 'project-lease-capability', name: 'Lease capability project', description: '',
+      createdDate: '2026-12-17T00:00:00.000Z', tasks: [], connections: [],
+    } as Project;
+    const item = {
+      id: 'project-lease-capability-item',
+      type: 'project' as const,
+      operation: 'upsert' as const,
+      data: project,
+      sourceUserId: 'test-user',
+      operationId: 'project-lease-capability-operation',
+      retryCount: 0,
+      createdAt: 1,
+    } satisfies RetryQueueItem;
+    const runtime = {
+      operationHandler: handler,
+      leaseHandle: lease,
+    } as unknown as RetryQueueSliceRuntime;
+
+    const result = await (service as unknown as {
+      replayQueueSliceItem: (
+        runtime: RetryQueueSliceRuntime,
+        item: RetryQueueItem,
+      ) => Promise<{ success?: boolean } | 'break' | 'continue'>;
+    }).replayQueueSliceItem(runtime, item);
+
+    expect(result).toMatchObject({ success: true });
+    expect(syncWriterLeaseMock.createNestedLeaseCapability).toHaveBeenCalledWith(lease);
+    expect(handler.pushProject).toHaveBeenCalledWith(
+      project,
+      'test-user',
+      undefined,
+      undefined,
+      'project-lease-capability-operation',
+      capability,
+    );
   });
 
   it('processQueueSlice 在 sync writer lease 退化为 memory-only 时应延后且不重放云写', async () => {
@@ -370,5 +431,85 @@ export function registerRetryQueueServiceLifecycleSpecs(
       '忽略过期的重试队列加载结果',
       expect.objectContaining({ stage: 'loadFromStorage:init-db' }),
     );
+  });
+
+  it('flushStorageOnDestroy 真实等待 in-flight mutation tail 后再 flush', async () => {
+    const { service } = getContext();
+    const persistNow = vi.spyOn(service as unknown as { persistNow: () => Promise<void> }, 'persistNow').mockResolvedValue(undefined);
+    const close = vi.spyOn(service, 'closeStorageConnections').mockResolvedValue(undefined);
+    let releaseMutation!: () => void;
+    const gate = new Promise<void>(resolve => { releaseMutation = resolve; });
+    const mutation = (service as unknown as { runQueueMutation: <T>(mutation: () => Promise<T>) => Promise<T> })
+      .runQueueMutation(async () => { await gate; });
+    const flush = (service as unknown as { flushStorageOnDestroy: () => Promise<void> }).flushStorageOnDestroy();
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(persistNow).not.toHaveBeenCalled();
+
+    releaseMutation();
+    await mutation;
+    await flush;
+
+    expect(persistNow).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('whenQueueMutationsSettled 在 tail 结算后清除 timer', async () => {
+    const { service } = getContext();
+    vi.useFakeTimers();
+    try {
+      let releaseMutation!: () => void;
+      const gate = new Promise<void>(resolve => { releaseMutation = resolve; });
+      const mutation = (service as unknown as { runQueueMutation: <T>(mutation: () => Promise<T>) => Promise<T> })
+        .runQueueMutation(async () => { await gate; });
+      const settled = (service as unknown as { whenQueueMutationsSettled: (ms: number) => Promise<boolean> })
+        .whenQueueMutationsSettled(TIMEOUT_CONFIG.QUICK);
+
+      expect(vi.getTimerCount()).toBe(1);
+      releaseMutation();
+      await mutation;
+      expect(await settled).toBe(true);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('flushStorageOnDestroy 真实超时跳过 flush、告警并关闭连接', async () => {
+    const { service, loggerCategory } = getContext();
+    loggerCategory.warn.mockClear();
+    vi.useFakeTimers();
+    try {
+      const persistNow = vi.spyOn(service as unknown as { persistNow: () => Promise<void> }, 'persistNow').mockResolvedValue(undefined);
+      const close = vi.spyOn(service, 'closeStorageConnections').mockResolvedValue(undefined);
+      let releaseMutation!: () => void;
+      const never = new Promise<void>(resolve => { releaseMutation = resolve; });
+      const mutation = (service as unknown as { runQueueMutation: <T>(mutation: () => Promise<T>) => Promise<T> })
+        .runQueueMutation(async () => { await never; });
+      const flush = (service as unknown as { flushStorageOnDestroy: () => Promise<void> }).flushStorageOnDestroy();
+
+      await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.QUICK);
+      await flush;
+
+      expect(persistNow).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(loggerCategory.warn).toHaveBeenCalledWith(expect.stringContaining('超时'));
+      releaseMutation();
+      await mutation;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('flushStorageOnDestroy 无待处理 mutation 时正常 flush', async () => {
+    const { service } = getContext();
+    const persistNow = vi.spyOn(service as unknown as { persistNow: () => Promise<void> }, 'persistNow').mockResolvedValue(undefined);
+    const close = vi.spyOn(service, 'closeStorageConnections').mockResolvedValue(undefined);
+
+    await (service as unknown as { flushStorageOnDestroy: () => Promise<void> }).flushStorageOnDestroy();
+
+    expect(persistNow).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
   });
 }

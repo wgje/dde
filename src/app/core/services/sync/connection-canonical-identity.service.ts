@@ -16,6 +16,7 @@ export interface EndpointConnectionMatch {
   title?: string | null;
   description?: string | null;
   identity_version?: 1 | 2;
+  relation_kind?: 'dependency' | 'reference' | null;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -212,6 +213,9 @@ export class ConnectionCanonicalIdentityService {
           description: Object.prototype.hasOwnProperty.call(canonicalMatch, 'description')
             ? canonicalMatch.description ?? undefined
             : connection.description,
+          ...(canonicalMatch.relation_kind === 'dependency' || canonicalMatch.relation_kind === 'reference'
+            ? { relationKind: canonicalMatch.relation_kind }
+            : {}),
           deletedAt: canonicalMatch.deleted_at ?? undefined,
           updatedAt: canonicalMatch.updated_at ?? connection.updatedAt,
         };
@@ -237,6 +241,9 @@ export class ConnectionCanonicalIdentityService {
     connection.description = Object.prototype.hasOwnProperty.call(canonicalMatch, 'description')
       ? canonicalMatch.description ?? undefined
       : fallbackConnection?.description ?? connection.description;
+    if (canonicalMatch.relation_kind === 'dependency' || canonicalMatch.relation_kind === 'reference') {
+      connection.relationKind = canonicalMatch.relation_kind;
+    }
     connection.deletedAt = canonicalMatch.deleted_at ?? undefined;
     connection.updatedAt = canonicalMatch.updated_at ?? fallbackConnection?.updatedAt ?? connection.updatedAt;
   }

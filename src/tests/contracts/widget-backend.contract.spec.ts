@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
+import { buildSupabaseCorsAllowHeaders } from '../../../supabase/functions/_shared/cors-headers.ts';
 import {
   normalizeSql,
   type SchemaCoverageModule,
@@ -72,6 +73,10 @@ function loadWidgetSummaryFocusHelpers(): {
   const sourceText = readText('supabase/functions/widget-summary/index.ts');
   const functionNames = [
     'isPlainObject',
+    'normalizeIsoTimestamp',
+    'resolveWaitEndAt',
+    'buildEntryStatusAuthority',
+    'reconcileSlotWithEntryAuthority',
     'toSlotList',
     'isMasterSlot',
     'toStringArray',
@@ -475,7 +480,9 @@ describe('Widget backend foundation contract', () => {
 
     expect(summaryFn).toContain('readWidgetRequestText(req)');
     expect(notifyFn).toContain('readWidgetRequestText(req)');
-    expect(focusActionFn).toContain('readWidgetRequestJson<RequestBody>(req)');
+    expect(focusActionFn).toContain('readWidgetRequestJson<unknown>(req)');
+    expect(focusActionFn).toContain("if (typeof parsedBody !== 'object' || parsedBody === null || Array.isArray(parsedBody))");
+    expect(focusActionFn).toContain('body = parsedBody as RequestBody;');
 
     expect(blackBoxActionFn).not.toContain('await req.json()');
     expect(blackBoxActionFn).toContain('MAX_WIDGET_REQUEST_BODY_BYTES');
@@ -501,6 +508,55 @@ describe('Widget backend foundation contract', () => {
     expect(registerFn).toContain("code: 'INVALID_BINDING_GENERATION'");
     expect(registerFn).toContain(".eq('binding_generation',");
     expect(registerFn).toContain('buildStaleBindingGenerationPayload(');
+  });
+
+  it('widget register rejects unkeyed explicit rotate before any database access', () => {
+    const registerFn = readText('supabase/functions/widget-register/index.ts');
+    const actionParse = registerFn.indexOf("const action: WidgetRegisterAction = body.action ?? 'register'");
+    const rejection = registerFn.indexOf("code: 'WIDGET_ROTATE_OPERATION_REQUIRED'");
+    const rpc = registerFn.indexOf("client.rpc('apply_widget_register_binding'");
+
+    expect(actionParse).toBeGreaterThanOrEqual(0);
+    expect(rejection).toBeGreaterThan(actionParse);
+    expect(rejection).toBeLessThan(rpc);
+    expect(registerFn.slice(rejection - 200, rejection + 200)).toContain("action === 'rotate'");
+    const firstDatabaseAccess = registerFn.indexOf('await loadWidgetCapabilities(client)');
+    expect(firstDatabaseAccess).toBeGreaterThan(rejection);
+    // Implicit renewal for normal register is server-derived and must stay intact.
+    expect(registerFn).toContain("const effectiveAction = action === 'rotate' || needsRotation ? 'rotate' : 'register'");
+    expect(registerFn).toContain("client.rpc('apply_widget_rotate_with_receipt'");
+    expect(registerFn).toContain('p_operation_id: operationId');
+    expect(registerFn).toContain('p_request_digest: rotateRequestDigest');
+    const bindingService = readText('src/services/widget-binding.service.ts');
+    const bootstrapProtocol = readText('src/widget-bootstrap/widget-bootstrap-protocol.client.ts');
+    expect(bindingService).toContain('return this.androidWidgetBootstrapProtocol().registerDevice(params);');
+    expect(bindingService).not.toContain("action: 'rotate'");
+    expect(bootstrapProtocol).toContain("action: 'register'");
+    expect(bootstrapProtocol).not.toContain("action: 'rotate'");
+  });
+
+  it('preserves the deployed CORS headers used by Web widget registration', () => {
+    const shared = readText('supabase/functions/_shared/widget-common.ts');
+    expect(shared).toContain("'Access-Control-Allow-Headers': buildSupabaseCorsAllowHeaders()");
+    expect(buildSupabaseCorsAllowHeaders().split(', ')).toEqual([
+      'authorization', 'x-client-info', 'apikey', 'content-type',
+      'x-retry-count', 'x-nanoflow-connection-identity',
+    ]);
+  });
+
+  it('register and rotate commit device and instance before issuing a binding token', () => {
+    const source = readText('supabase/functions/widget-register/index.ts');
+    const registration = source.slice(source.indexOf('const needsRotation = tokenNeedsRotation'));
+
+    expect(registration.match(/\.rpc\('apply_widget_register_binding'/g)).toHaveLength(1);
+    expect(registration).toContain('p_observed_device: observedDevice');
+    expect(registration).toContain('p_instance: instancePatch');
+    expect(registration).toContain('canonicalDeviceIdResult !== canonicalDeviceId');
+    expect(registration).toContain("action !== 'rotate' && canonicalBindingGeneration !== bindingGeneration");
+    expect(registration).toContain('canonicalInstanceId === instance.id');
+    expect(registration).toContain('|| !validInstanceResult');
+    expect(registration.indexOf("code: 'REGISTER_FAILED'")).toBeLessThan(registration.indexOf('widgetToken: responseWidgetToken'));
+    expect(registration).not.toMatch(/\.from\('widget_(?:devices|instances)'\)/);
   });
 
   it('widget edge functions must preserve auth split, binding generation checks, and private no-store responses', () => {
@@ -561,7 +617,7 @@ describe('Widget backend foundation contract', () => {
     expect(summaryFn).toContain('function isMasterSlot(slot: FocusTaskSlotLike | null | undefined): boolean');
     expect(summaryFn).toContain('function applyMainTaskHint(slots: FocusTaskSlotLike[], mainTaskId: string | null): FocusTaskSlotLike[]');
     expect(summaryFn).toContain('item.isMaster === true || item.isMain === true');
-    expect(summaryFn).toContain('const commandCenterTasksWithMain = !hasMainSlot && derivedMainSlot');
+    expect(summaryFn).toContain('const commandCenterTasksWithMain = !hasMainSlot && reconciledMainSlot');
     expect(summaryFn).toContain('const commandCenterOrderIds = (state.commandCenterOrderIds?.length ?? 0) > 0');
     expect(summaryFn).toContain('mainTaskId');
     expect(summaryFn).toContain("explicitMainEntry?.taskId ?? sessionMainTaskId");
@@ -589,7 +645,7 @@ describe('Widget backend foundation contract', () => {
     expect(summaryFn).toContain('dockTasksWatermark');
     expect(summaryFn).toContain('const cloudUpdatedAt = summaryVersionCursor;');
     expect(summaryFn).toContain('const summarySignature = await sha256Hex(JSON.stringify');
-    expect(summaryFn).toContain("failed to update instance last_seen_at");
+    expect(summaryFn).toContain("client.rpc('finalize_widget_summary_binding'");
     expect(summaryFn).toContain('const todayIsoDate = nowIso.slice(0, 10);');
     expect(summaryFn).toContain('projectTitle: focusProject?.title ?? null');
     expect(summaryFn).toContain('gatePreview: {');
@@ -684,8 +740,10 @@ describe('Widget backend foundation contract', () => {
     expect(shared).toContain('notifyIpPerMinute');
     expect(shared).toContain('normalizeWidgetLimitNumber(value.notifyUserPerMinute');
     expect(shared).toContain('normalizeWidgetLimitNumber(value.notifyIpPerMinute');
-    expect(shared).toContain('function createOpaqueWidgetTokenSeed(): string {');
-    expect(shared).toContain('return base64UrlEncode(createOpaqueWidgetTokenSeed());');
+    expect(shared).toContain('const signingKey = readWidgetTokenSigningKey();');
+    expect(shared).toContain("'HMAC', hash: 'SHA-256'");
+    expect(shared).toContain("'nanoflow/widget-bearer/v1', payload.userId, payload.deviceId");
+    expect(shared).toContain('payload.deviceSecretHash');
     expect(shared).toContain('clientVersionPrefixes');
     expect(shared).toContain('evaluateWidgetCapabilities(');
     expect(shared).toContain('buildWidgetClientCapabilitiesPatch');
@@ -697,6 +755,90 @@ describe('Widget backend foundation contract', () => {
     expect(bindingService).not.toContain('navigator.locks?.request');
     expect(bindingService).not.toContain('uninstallWidgetInstance');
     expect(bindingService).not.toContain('writeWidgetTokenToDb');
+  });
+
+  it('finalizes widget summary binding through one fail-closed atomic RPC', () => {
+    const summaryFn = readText('supabase/functions/widget-summary/index.ts');
+    const finalizeMigration = readText(
+      'supabase/migrations/20261216010000_widget_summary_binding_finalize.sql',
+    );
+    const initSql = readText('scripts/init-supabase.sql');
+
+    const rpcCall = "client.rpc('finalize_widget_summary_binding'";
+    const rpcStart = summaryFn.indexOf(rpcCall);
+    expect(rpcStart).toBeGreaterThanOrEqual(0);
+    const rpcEnd = summaryFn.indexOf('const bindingFinalize =', rpcStart);
+    expect(rpcEnd).toBeGreaterThan(rpcStart);
+    const rpcArgs = summaryFn.slice(rpcStart, rpcEnd);
+    for (const expectedArg of [
+      'p_device_id: device.id',
+      'p_user_id: device.user_id',
+      'p_platform: body.platform',
+      'p_installation_id: device.installation_id',
+      'p_secret_hash: device.secret_hash',
+      'p_token_hash: parsedToken ? null : tokenHash',
+      'p_require_null_token_hash: Boolean(parsedToken)',
+      'p_binding_generation: device.binding_generation',
+      'p_capabilities: nextDeviceCapabilities',
+      'p_instance_id: instance.id',
+      'p_host_instance_id: body.hostInstanceId',
+    ]) {
+      expect(rpcArgs).toContain(expectedArg);
+    }
+
+    const interpreter = extractFunctionSource(summaryFn, 'interpretWidgetBindingFinalizeResult');
+    expect(interpreter).toContain(
+      "status === 'matched' || status === 'device_mismatch' || status === 'instance_mismatch'",
+    );
+    expect(interpreter).toMatch(
+      /status: 'error',\n\s+errorMessage: 'finalize_widget_summary_binding returned an invalid status'/,
+    );
+    expect(summaryFn).not.toMatch(/\.from\('widget_instances'\)\s*\.update\(/);
+    expect(summaryFn.match(/touchWidgetDeviceBinding\(client,/g)).toHaveLength(1);
+
+    const touchFailure = summaryFn.indexOf(
+      'return summaryTouchFailedResponse(responseHeaders, publicCapabilities);',
+      rpcEnd,
+    );
+    const mismatchFailure = summaryFn.indexOf('return summaryBindingMismatchResponse(', rpcEnd);
+    const successLog = summaryFn.indexOf("logWidgetEvent('widget_summary_fetch_success'", rpcEnd);
+    expect(touchFailure).toBeGreaterThan(rpcEnd);
+    expect(mismatchFailure).toBeGreaterThan(touchFailure);
+    expect(successLog).toBeGreaterThan(mismatchFailure);
+    expect(summaryFn).toContain(
+      "bindingFinalize.status === 'device_mismatch' ? 'device' : 'instance'",
+    );
+
+    expect(finalizeMigration).toContain('SECURITY DEFINER');
+    expect(finalizeMigration).toContain("SET search_path = ''");
+    const deviceLock = finalizeMigration.indexOf('FROM public.widget_devices AS device');
+    const instanceLock = finalizeMigration.indexOf('FROM public.widget_instances AS instance');
+    const expiryRecheck = finalizeMigration.indexOf(
+      '-- Row-lock waits can cross the token expiry boundary.',
+    );
+    const deviceTouch = finalizeMigration.indexOf('UPDATE public.widget_devices');
+    const instanceTouch = finalizeMigration.indexOf('UPDATE public.widget_instances');
+    expect(deviceLock).toBeGreaterThanOrEqual(0);
+    expect(instanceLock).toBeGreaterThan(deviceLock);
+    expect(expiryRecheck).toBeGreaterThan(instanceLock);
+    expect(deviceTouch).toBeGreaterThan(expiryRecheck);
+    expect(instanceTouch).toBeGreaterThan(deviceTouch);
+    expect(finalizeMigration).toContain('WHERE instance.id = p_instance_id\n      AND instance.device_id = p_device_id\n    FOR UPDATE;');
+    expect(finalizeMigration).toContain('OR v_instance.host_instance_id IS DISTINCT FROM p_host_instance_id');
+    expect(finalizeMigration).toContain('OR v_instance.binding_generation IS DISTINCT FROM p_binding_generation');
+    expect(finalizeMigration).toContain('OR v_instance.uninstalled_at IS NOT NULL');
+    expect(finalizeMigration).toContain('IF v_device.revoked_at IS NOT NULL OR v_device.expires_at <= v_now THEN');
+    expect(finalizeMigration).toContain('(p_require_null_token_hash AND v_device.token_hash IS NOT NULL)');
+    expect(finalizeMigration).toContain('OR v_device.token_hash IS DISTINCT FROM p_token_hash');
+    expect(finalizeMigration.match(/UPDATE public\.widget_devices/g)).toHaveLength(1);
+    expect(finalizeMigration.match(/UPDATE public\.widget_instances/g)).toHaveLength(1);
+    expect(finalizeMigration).toContain('REVOKE ALL ON FUNCTION public.finalize_widget_summary_binding');
+    expect(finalizeMigration).toContain('FROM PUBLIC, anon, authenticated, service_role;');
+    expect(finalizeMigration).toContain('GRANT EXECUTE ON FUNCTION public.finalize_widget_summary_binding');
+    expect(finalizeMigration).toContain('TO service_role;');
+    expect(initSql).toContain(
+      `-- BEGIN 20261216010000_widget_summary_binding_finalize.sql\n${finalizeMigration}-- END 20261216010000_widget_summary_binding_finalize.sql`,
+    );
   });
 
   it('widget summary focus repair should keep the hinted main slot ahead of stale commandCenterOrderIds', () => {

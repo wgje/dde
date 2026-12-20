@@ -32,6 +32,10 @@ export function registerActionQueueConnectionProcessorSpecs(): void {
       mockConflictStorageService.getConflict.mockResolvedValue({ acknowledged: false });
     }
     expect(mockConflictStorageService.saveConflict).toHaveBeenCalledTimes(2);
+    expect(mockConflictStorageService.saveConflict).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: 'project-1' }),
+      { pendingTaskDeleteIntent: 'preserve' },
+    );
     expect(mockToastService.warning).toHaveBeenCalledExactlyOnceWith('检测到数据冲突', expect.stringContaining('project-1'));
     expect(mockActionQueueService.markActionResolvedWithoutRemote).toHaveBeenCalledTimes(2);
     expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();

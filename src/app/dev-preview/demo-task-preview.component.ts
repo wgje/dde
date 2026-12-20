@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, effect, inject, input, signal } from '@angular/core';
+import { AfterViewChecked, ChangeDetectionStrategy, Component, ElementRef, effect, inject, input, signal } from '@angular/core';
 import { DemoKnowledgePreviewComponent } from './demo-knowledge-preview.component';
 import { TextTaskEditorComponent } from '../features/text/components/text-task-editor.component';
 import { TextTaskCardComponent } from '../features/text/components/text-task-card.component';
@@ -38,7 +38,9 @@ import { DEMO_TASK_PREVIEW_PROVIDERS, DemoTaskPreviewMemory } from './demo-task-
   `,
   styles: [`.demo-task-preview { max-width: 900px; padding: 16px; } .demo-task-preview-actions { display:flex; gap:12px; margin-top:12px; } .demo-task-preview-actions button { border:1px solid #a8a29e; border-radius:8px; padding:8px 12px; }`],
 })
-export class DemoTaskPreviewComponent {
+export class DemoTaskPreviewComponent implements AfterViewChecked {
+  private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
+  private preparedOptionsState: string | null = null;
   readonly state = input('active');
   readonly memory = inject(DemoTaskPreviewMemory);
   readonly selected = signal(false);
@@ -46,6 +48,13 @@ export class DemoTaskPreviewComponent {
   readonly additionalSelectedId = signal<string | null>(null);
   constructor() {
     effect(() => { this.memory.reset(this.state()); this.selected.set(this.state() === 'sidecar'); this.removed.set(false); this.additionalSelectedId.set(null); });
+  }
+  ngAfterViewChecked(): void {
+    const state = this.state();
+    if (this.preparedOptionsState === state) return;
+    this.preparedOptionsState = state;
+    const options = this.element.nativeElement.querySelector<HTMLDetailsElement>('[data-testid="task-options"]');
+    if (options) options.open = true;
   }
   deletePrimary(): void { this.memory.remove(this.memory.task().id); this.removed.set(true); }
   toggleCompleted(): void {

@@ -18,6 +18,7 @@ import {
   type LocalStateRestoreSnapshot,
 } from './data-safety-indexeddb-local-state';
 import type { DataSafetyMetadataRestoreState } from './import-backup-data-safety-metadata.helpers';
+import type { DataSafetyLocalMutationRecovery } from './local-mutation-data-safety-bridge';
 import { normalizeLocalBackupUiRestoreRetryQueueFootprint } from './local-backup-ui-restore-stage-snapshots';
 import type {
   LocalBackupUiRestoreJsonValue,
@@ -29,11 +30,12 @@ export interface CaptureLocalBackupUiRestorePreImageInput {
   touchedProjectIds: readonly string[];
   retryQueueRestoreItems: readonly unknown[];
   captureOfflineCommandStore?: boolean;
+  localMutationRecovery?: DataSafetyLocalMutationRecovery;
 }
 
 export interface LocalBackupUiRestorePreImageReaders {
   readCurrentProjects(ownerUserId: string): Project[] | Promise<Project[]>;
-  readLocalStateSnapshot(ownerUserId: string): Promise<LocalStateRestoreSnapshot>;
+  readLocalStateSnapshot: typeof readLocalStateRestoreSnapshot;
   readMetadata(
     ownerUserId: string,
     touchedProjectIds: ReadonlySet<string>,
@@ -63,7 +65,7 @@ export class LocalBackupUiRestorePreImageService {
         this.assertCurrentOwner(ownerUserId);
         return projects;
       },
-      readLocalStateSnapshot: ownerUserId => readLocalStateRestoreSnapshot(ownerUserId),
+      readLocalStateSnapshot: readLocalStateRestoreSnapshot,
       readMetadata: (ownerUserId, touchedProjectIds, checkpoint, options) => (
         this.metadata.readCurrent(ownerUserId, touchedProjectIds, checkpoint, options)
       ),
@@ -139,7 +141,13 @@ async function readPreImageSources(
     attachmentUploads,
   ] = await Promise.all([
     readers.readCurrentProjects(input.ownerUserId),
-    readers.readLocalStateSnapshot(input.ownerUserId),
+    readers.readLocalStateSnapshot(
+      input.ownerUserId,
+      [],
+      input.localMutationRecovery === undefined
+        ? undefined
+        : { localMutationRecovery: input.localMutationRecovery },
+    ),
     readers.readMetadata(
       input.ownerUserId,
       touchedProjectIdSet,
@@ -204,12 +212,17 @@ function buildPreImageCandidate(
     actionQueue: {
       indexedDb: localState.actionQueueBackupRecord,
       localStorage: localState.actionQueueLocalStorageValue,
+      ...(localState.localMutationRecoveryStoreSnapshot === undefined
+        ? {}
+        : { localMutationRecoveryStoreSnapshot: localState.localMutationRecoveryStoreSnapshot }),
     },
     retryQueue: {
-      schemaVersion: 3,
+      schemaVersion: 4,
       indexedDb: localState.retryQueueIndexedDbItems,
       localStorage: localState.retryQueueLocalStorageValue,
       legacyReviewLocalStorageValue: localState.legacyRetryReviewLocalStorageValue ?? null,
+      legacyReviewArchiveLocalStorageValue: localState.legacyRetryReviewArchiveLocalStorageValue ?? null,
+      legacyReviewDeviceArchiveLocalStorageValue: localState.legacyRetryReviewDeviceArchiveLocalStorageValue ?? null,
       ...(localState.legacyActionReviewLocalStorageValue === undefined
         ? {}
         : { legacyActionReview: localState.legacyActionReviewLocalStorageValue }),

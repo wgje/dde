@@ -9,6 +9,8 @@ import { AuthService } from './auth.service';
 import { ActionQueueService } from './action-queue.service';
 import { BackupDataSafetyMetadataRestoreService } from './backup-data-safety-metadata-restore.service';
 import { DisasterBackupService } from './disaster-backup.service';
+import { AttachmentRestoreHoldService } from './attachment-restore-hold.service';
+import { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-registry.service';
 import { LocalBackupUiRestoreTransactionService } from './local-backup-ui-restore-transaction.service';
 import { LocalBackupUiRestoreStageService } from './local-backup-ui-restore-stage.service';
 import { convertBackupDataToExportData } from './import-backup-conversion.helpers';
@@ -294,6 +296,12 @@ export function registerFocusArchiveRestoreBoundarySpecs(context: BoundaryContex
     const runtime = context.harness(); const dependencies = archiveTransactionDependencies(owner, context.getBackup());
     const stageCreate = vi.spyOn(runtime.stages, 'createOperations');
     const logger = { error: vi.fn(), warn: vi.fn(), info: vi.fn(), debug: vi.fn() };
+    const attachmentHoldAcquire = vi.fn(async () => ({ kind: 'not-required' as const }));
+    const attachmentHoldRegistry = {
+      importEvidence: vi.fn(async () => ({ imported: 0, rejected: 0, conflicts: 0 })),
+      begin: vi.fn(async () => ({})), recordAcquire: vi.fn(async () => ({})),
+      markRestoreRunning: vi.fn(async () => ({})), recordRestoreOutcome: vi.fn(async () => ({})),
+    };
     const ui = Injector.create({ providers: [LocalBackupUIService,
       { provide: LocalBackupService, useValue: {} },
       { provide: ImportService, useValue: {
@@ -312,6 +320,8 @@ export function registerFocusArchiveRestoreBoundarySpecs(context: BoundaryContex
         prepare: (input: Parameters<typeof prepareLocalBackupUiRestoreTransaction>[0]) => prepareLocalBackupUiRestoreTransaction(input, dependencies),
       } },
       { provide: LocalBackupUiRestoreStageService, useValue: runtime.stages },
+      { provide: AttachmentRestoreHoldService, useValue: { acquireBatchedRun: attachmentHoldAcquire } },
+      { provide: AttachmentRestoreHoldRegistryService, useValue: attachmentHoldRegistry },
     ] }).get(LocalBackupUIService);
     await ui.loadRestorePreviewFromFile(new File([JSON.stringify(fileBackup)], 'tampered-focus.json', { type: 'application/json' }), []);
     expect(ui.restoreStep(), `${ui.restoreError()} ${JSON.stringify(logger.error.mock.calls)}`).toBe('preview');
@@ -320,6 +330,7 @@ export function registerFocusArchiveRestoreBoundarySpecs(context: BoundaryContex
       await ui.confirmRestore([]);
       expect(ui.restoreStep()).toBe('error'); expect(guard.writes).toEqual([]);
       expect(dependencies.prepareQuiescence).not.toHaveBeenCalled(); expect(stageCreate).not.toHaveBeenCalled();
+      expect(attachmentHoldAcquire).not.toHaveBeenCalled();
     } finally { guard.stop(); }
   });
 

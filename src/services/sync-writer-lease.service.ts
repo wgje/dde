@@ -53,6 +53,17 @@ export interface LeaseRequestOptions {
   ttlMs?: number;
 }
 
+/**
+ * Opaque, explicit capability for a nested local operation that must share the
+ * exact lease already held by the outer caller. It is issued only by this
+ * service and validated against the live holding handle; a plain boolean or a
+ * caller-constructed object must never be enough to borrow the lease.
+ */
+export interface SyncWriterLeaseCapability {
+  readonly lockName: string;
+  readonly signal?: AbortSignal;
+}
+
 /** IndexedDB lease record. */
 interface LeaseRecord {
   ownerTabId: string;
@@ -86,6 +97,8 @@ export class SyncWriterLeaseService {
 
   /** 当前是否持有 lease（仅本服务 instance 内可信，跨标签需走 lockName）。 */
   private readonly holding = signal<LeaseHandle | null>(null);
+  /** Capabilities are bound to the exact live outer handle and never to a global flag. */
+  private readonly borrowCapabilities = new WeakMap<SyncWriterLeaseCapability, LeaseHandle>();
 
   /** Web Locks API 是否可用。 */
   private readonly webLocksAvailable = signal<boolean>(
@@ -153,6 +166,51 @@ export class SyncWriterLeaseService {
       });
       return noop;
     }
+  }
+
+  /**
+   * Issue an explicit capability for a nested local mutation (for example
+   * RetryQueue -> ActionQueue handoff). The capability is bound to this exact
+   * live handle; callers must pass it through the durable handoff call chain.
+   */
+  createNestedLeaseCapability(lease: LeaseHandle): SyncWriterLeaseCapability | null {
+    const held = this.holding();
+    if (!held || held !== lease || held.mode === 'memory-only'
+      || !held.signal || held.signal.aborted) return null;
+    const capability: SyncWriterLeaseCapability = Object.freeze({
+      lockName: held.lockName,
+      signal: held.signal,
+    });
+    this.borrowCapabilities.set(capability, held);
+    return capability;
+  }
+
+  /**
+   * Explicitly lend the exact lock already held by this instance to a nested
+   * caller that presents a capability issued for the live handle. The borrowed
+   * view shares the live abort signal, but release is a no-op so only the outer
+   * owner can release the cross-tab lease. No capability means no borrow.
+   */
+  borrowHeldLease(
+    options: LeaseRequestOptions,
+    capability: SyncWriterLeaseCapability,
+  ): LeaseHandle | null {
+    if (options.signal?.aborted) return null;
+    const held = this.holding();
+    const boundHandle = this.borrowCapabilities.get(capability);
+    if (!held || !boundHandle || held !== boundHandle
+      || held.signal?.aborted || held.mode === 'memory-only'
+      || capability.lockName !== held.lockName
+      || capability.signal !== held.signal) return null;
+    const lockName = this.buildLockName(options.userId, options.projectId);
+    if (held.lockName !== lockName) return null;
+    return {
+      tabId: held.tabId,
+      lockName: held.lockName,
+      mode: held.mode,
+      signal: held.signal,
+      release: async () => { /* borrowed view: the outer holder releases */ },
+    };
   }
 
   // ---------------- Web Locks 路径 ----------------

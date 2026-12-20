@@ -4,6 +4,7 @@ import type {
   LinkDataRef,
   LinkDeleteHint,
 } from '../../../../models/flow-view-state';
+import { isSavedFlowConnectionLink } from './flow-link-delete.helpers';
 
 const LINK_DELETE_HINT_AUTO_HIDE_MS = 3000;
 const LINK_ACTION_MENU_AUTO_HIDE_MS = 5000;
@@ -25,7 +26,7 @@ export class FlowLinkTransientUiController {
       link: { data: linkData },
       x,
       y,
-      isCrossTree: !!linkData['isCrossTree'],
+      isCrossTree: isSavedFlowConnectionLink(linkData),
     });
 
     this.armDeleteHintAutoHide(linkData);
@@ -42,7 +43,7 @@ export class FlowLinkTransientUiController {
       link: { data: linkData },
       x,
       y,
-      isCrossTree: !!linkData['isCrossTree'],
+      isCrossTree: isSavedFlowConnectionLink(linkData),
     });
 
     this.armActionMenuAutoHide(linkData);

@@ -5,6 +5,7 @@ internal suspend fun NanoflowWidgetStore.readOptimisticSummary(
   expectedOwnerDeviceId: String? = null,
   expectedBindingGeneration: Int? = null,
 ): WidgetOptimisticSummaryResult {
+  if (ownerRecoveryRequired(appWidgetId)) return WidgetOptimisticResult.RejectedStale
   val start = beginAuthoritativeRefresh(appWidgetId)
   if (expectedOwnerDeviceId != null &&
     (start.binding?.deviceId != expectedOwnerDeviceId || start.binding.bindingGeneration != expectedBindingGeneration)) {

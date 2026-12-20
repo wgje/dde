@@ -49,6 +49,10 @@ export function redactSupabaseRequestUrl(url: RequestInfo | URL): string {
   return queryIndex >= 0 ? raw.slice(0, queryIndex) : raw;
 }
 
+export function isLegacyOwnerBoundProjectionRequest(url: RequestInfo | URL): boolean {
+  return extractRpcFunctionName(url) === 'sync_pull_offline_projections';
+}
+
 function isReadOnlyRpcRequest(url: RequestInfo | URL, options: RequestInit, httpMethod: string): boolean {
   if (httpMethod !== 'POST') {
     return false;

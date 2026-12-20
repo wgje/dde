@@ -118,13 +118,14 @@ describe('ActionQueueService', () => {
   }
 
   function createTestTaskAction(): EnqueueParams {
+    const taskId = crypto.randomUUID();
     return {
       type: 'update',
       entityType: 'task',
-      entityId: `task-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      entityId: taskId,
       payload: {
         task: createMockTask({
-          id: `task-${Date.now()}`,
+          id: taskId,
         }),
         projectId: 'proj-1',
       },
@@ -584,6 +585,44 @@ describe('ActionQueueService', () => {
       
       expect(onStart).toHaveBeenCalledTimes(1);
       expect(onEnd).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('同步触发意图', () => {
+    it('forwards explicit manual intent and keeps omitted callers automatic', async () => {
+      const processQueue = vi.fn(
+        async (_options?: { trigger?: 'automatic' | 'manual' }) => ({
+          processed: 0,
+          failed: 0,
+          movedToDeadLetter: 0,
+        }),
+      );
+      const controller = (service as unknown as {
+        processingController: { processQueue: typeof processQueue };
+      }).processingController;
+      vi.spyOn(controller, 'processQueue').mockImplementation(processQueue);
+
+      await service.processQueue();
+      await service.processQueue({ trigger: 'manual' });
+
+      expect(processQueue).toHaveBeenNthCalledWith(1, {});
+      expect(processQueue).toHaveBeenNthCalledWith(2, { trigger: 'manual' });
+    });
+  });
+
+  describe('清空队列与重试定时器', () => {
+    it('clearQueue cancels the real scheduler retry timer', () => {
+      vi.useFakeTimers();
+      setNetworkStatus(false);
+      service.enqueue(createTestProjectAction());
+      const retryWakeup = vi.spyOn(service.storage, 'requestQueueProcessing')
+        .mockImplementation(() => undefined);
+      service.storage.scheduleRetry(1_000);
+
+      service.clearQueue();
+      vi.advanceTimersByTime(1_000);
+
+      expect(retryWakeup).not.toHaveBeenCalled();
     });
   });
 

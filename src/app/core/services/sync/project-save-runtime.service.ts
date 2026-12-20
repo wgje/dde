@@ -50,7 +50,10 @@ export class ProjectSaveRuntimeService {
       return { result: this.circuitBlockedResult(context) };
     }
 
-    const client = this.getSupabaseClient();
+    const client = await this.getSupabaseClient(context);
+    if (!context.isSessionCurrent()) {
+      return { result: await this.projectSaveSessionChangedResult(context) };
+    }
     if (!client) {
       return { result: await this.clientUnavailableResult(context) };
     }
@@ -59,7 +62,7 @@ export class ProjectSaveRuntimeService {
     return sessionResult ? { result: sessionResult } : { client };
   }
 
-  private getSupabaseClient(): SupabaseClient | null {
+  private async getSupabaseClient(context: ProjectSaveRuntimeContext): Promise<SupabaseClient | null> {
     if (!this.supabase.isConfigured) {
       const failure = classifySupabaseClientFailure(false);
       this.logger.warn('无法获取 Supabase 客户端', failure);
@@ -67,9 +70,12 @@ export class ProjectSaveRuntimeService {
       return null;
     }
     try {
-      return this.supabase.client();
+      return await this.supabase.clientAsync();
     } catch (error) {
       const failure = classifySupabaseClientFailure(true, error);
+      if (!context.isSessionCurrent()) {
+        return null;
+      }
       this.logger.warn('无法获取 Supabase 客户端', {
         category: failure.category,
         message: failure.message
@@ -104,6 +110,7 @@ export class ProjectSaveRuntimeService {
     await context.retryTracker.enqueueProjectRetry();
     return {
       success: false,
+      deferred: true,
       failedTaskIds: context.state.failedTaskIds,
       failedConnectionIds: context.state.failedConnectionIds,
       retryEnqueued: context.state.retryEnqueued,
@@ -132,6 +139,7 @@ export class ProjectSaveRuntimeService {
     await context.retryTracker.enqueueProjectRetry();
     return {
       success: false,
+      ...(this.supabase.isConfigured ? { deferred: true } : {}),
       failedTaskIds: context.state.failedTaskIds,
       failedConnectionIds: context.state.failedConnectionIds,
       retryEnqueued: context.state.retryEnqueued,

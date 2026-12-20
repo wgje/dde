@@ -94,7 +94,7 @@ describe('ConnectionAdapterService', () => {
     it('添加连接成功后才显示成功提示', async () => {
       await expect(service.addCrossTreeConnection('src-1', 'tgt-1')).resolves.toBe(true);
 
-      expect(taskOps.addCrossTreeConnectionDurably).toHaveBeenCalledWith('src-1', 'tgt-1');
+      expect(taskOps.addCrossTreeConnectionDurably).toHaveBeenCalledWith('src-1', 'tgt-1', 'reference');
       expect(taskOps.addCrossTreeConnection).not.toHaveBeenCalled();
       expect(toastService.success).toHaveBeenCalledWith('已添加关联', undefined, { duration: 3000 });
     });
@@ -191,6 +191,7 @@ describe('ConnectionAdapterService', () => {
         'New Title',
         'New desc',
         undefined,
+        undefined,
       );
       expect(taskOps.updateConnectionContent).not.toHaveBeenCalled();
       expect(uiState.markEditing).toHaveBeenCalled();
@@ -207,8 +208,25 @@ describe('ConnectionAdapterService', () => {
         'New Title',
         'New desc',
         'relation-a',
+        undefined,
       );
       expect(taskOps.updateConnectionContent).not.toHaveBeenCalled();
+      expect(uiState.markEditing).toHaveBeenCalled();
+    });
+
+    it('显式关联类型应原样转发', async () => {
+      await expect(
+        service.updateConnectionContent('src-1', 'tgt-1', 'New Title', 'New desc', 'relation-a', 'dependency'),
+      ).resolves.toBe(true);
+
+      expect(taskOps.updateConnectionContentDurably).toHaveBeenCalledWith(
+        'src-1',
+        'tgt-1',
+        'New Title',
+        'New desc',
+        'relation-a',
+        'dependency',
+      );
       expect(uiState.markEditing).toHaveBeenCalled();
     });
 

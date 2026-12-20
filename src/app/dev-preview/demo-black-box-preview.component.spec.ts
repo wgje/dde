@@ -25,6 +25,29 @@ describe('complete inbox preview', () => {
     const fixture=TestBed.createComponent(DemoBlackBoxPreviewComponent);fixture.componentRef.setInput('state',state);fixture.detectChanges();await fixture.whenStable();fixture.detectChanges();return fixture;
   }
   it.each(['panel','mobile','recorder','recording','transcription','strata'])('renders real components for %s',async state=>{const view=await render(state);expect(view.nativeElement.textContent.length).toBeGreaterThan(20);view.destroy();});
+  it('renders outlined editors in the ready panel and transcription states', async () => {
+    const panel = await render('panel');
+    const textInput = panel.nativeElement.querySelector('[data-testid="black-box-text-input"]') as HTMLTextAreaElement;
+    expect(textInput.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(textInput.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('想法');
+    expect(textInput.closest('.nf-outlined-dark')).not.toBeNull();
+    panel.destroy();
+    TestBed.resetTestingModule();
+
+    const transcription = await render('transcription');
+    const editor = transcription.nativeElement.querySelector('[data-testid="transcription-editor"]') as HTMLTextAreaElement;
+    expect(editor).toBeTruthy();
+    expect(editor.value).toBe('这是待保存的虚拟录音文字。');
+    expect(editor.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(editor.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('转写内容');
+    expect(editor.closest('.nf-outlined-dark')).not.toBeNull();
+    transcription.destroy();
+  });
+  it('keeps the default mobile inbox editor on warm amber paper', async () => {
+    const view = await render('mobile');
+    expect(view.nativeElement.querySelector('app-black-box-text-input .nf-outlined-warm')).not.toBeNull();
+    view.destroy();
+  });
   it('creates entries in the scoped inbox without network or storage',async()=>{
     const write=vi.spyOn(Storage.prototype,'setItem');const network=vi.spyOn(globalThis,'fetch');
     const view=await render('panel');const memory=view.debugElement.injector.get(DemoInboxMemory);

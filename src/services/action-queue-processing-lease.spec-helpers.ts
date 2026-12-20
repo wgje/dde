@@ -242,7 +242,10 @@ export function registerActionQueueProcessingLeaseSpecs({
     const result = await service.processQueue();
 
     expect(processor).toHaveBeenCalledTimes(1);
-    expect(result.processed).toBe(1);
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0, remaining: 2 });
+    expect(result.blocked?.actions).toEqual([
+      expect.objectContaining({ reason: 'lease-lost', detail: 'settlement-lease-lost' }),
+    ]);
     expect(service.queueSize()).toBe(2);
     expect(mockLeaseRelease).toHaveBeenCalledTimes(1);
   });
@@ -341,7 +344,7 @@ export function registerActionQueueProcessingLeaseSpecs({
     setNetworkStatus(true);
     const result = await service.processQueue();
 
-    expect(result).toEqual({ processed: 0, failed: 0, movedToDeadLetter: 0 });
+    expect(result).toMatchObject({ processed: 0, failed: 0, movedToDeadLetter: 0 });
     expect(processor).not.toHaveBeenCalled();
     expect(service.queueSize()).toBe(1);
     expect(mockLeaseRelease).toHaveBeenCalledTimes(1);
@@ -364,7 +367,7 @@ export function registerActionQueueProcessingLeaseSpecs({
     service.enqueue(createTestProjectAction());
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 0,
       failed: 0,
       movedToDeadLetter: 0,
@@ -393,7 +396,7 @@ export function registerActionQueueProcessingLeaseSpecs({
       service.enqueue(createTestProjectAction());
 
       setNetworkStatus(true);
-      await expect(service.processQueue()).resolves.toEqual({
+      await expect(service.processQueue()).resolves.toMatchObject({
         processed: 0,
         failed: 0,
         movedToDeadLetter: 0,
@@ -442,7 +445,7 @@ export function registerActionQueueProcessingLeaseSpecs({
       service.enqueue(createTestProjectAction());
 
       setNetworkStatus(true);
-      await expect(service.processQueue()).resolves.toEqual({
+      await expect(service.processQueue()).resolves.toMatchObject({
         processed: 0,
         failed: 0,
         movedToDeadLetter: 0,
@@ -493,7 +496,7 @@ export function registerActionQueueProcessingLeaseSpecs({
       service.enqueue(createTestProjectAction());
 
       setNetworkStatus(true);
-      await expect(service.processQueue()).resolves.toEqual({
+      await expect(service.processQueue()).resolves.toMatchObject({
         processed: 0,
         failed: 0,
         movedToDeadLetter: 0,
@@ -536,7 +539,7 @@ export function registerActionQueueProcessingLeaseSpecs({
 
     try {
       setNetworkStatus(true);
-      await expect(service.processQueue()).resolves.toEqual({
+      await expect(service.processQueue()).resolves.toMatchObject({
         processed: 0,
         failed: 0,
         movedToDeadLetter: 0,
@@ -636,7 +639,7 @@ export function registerActionQueueProcessingLeaseSpecs({
     service.enqueue(createTestProjectAction());
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 1,
       failed: 0,
       movedToDeadLetter: 0,
@@ -671,7 +674,7 @@ export function registerActionQueueProcessingLeaseSpecs({
     service.enqueue(createTestProjectAction());
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 1,
       failed: 0,
       movedToDeadLetter: 0,
@@ -702,7 +705,7 @@ export function registerActionQueueProcessingLeaseSpecs({
     service.enqueue(createTestProjectAction());
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 1,
       failed: 0,
       movedToDeadLetter: 0,
@@ -738,7 +741,7 @@ export function registerActionQueueProcessingLeaseSpecs({
     service.enqueue(createTestProjectAction());
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 1,
       failed: 0,
       movedToDeadLetter: 0,
@@ -770,7 +773,7 @@ export function registerActionQueueProcessingLeaseSpecs({
     });
 
     setNetworkStatus(true);
-    await expect(service.processQueue()).resolves.toEqual({
+    await expect(service.processQueue()).resolves.toMatchObject({
       processed: 1,
       failed: 0,
       movedToDeadLetter: 0,

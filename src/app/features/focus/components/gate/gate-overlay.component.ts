@@ -20,7 +20,11 @@ import {
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { GateService } from '../../../../../services/gate.service';
+import { FullRecoveryDownloadService } from '../../../../../services/full-recovery-download.service';
 import { StrataService } from '../../../../../services/strata.service';
+import { AuthService } from '../../../../../services/auth.service';
+import { DynamicModalService } from '../../../../../services/dynamic-modal.service';
+import { ModalService } from '../../../../../services/modal.service';
 import { GateCardComponent } from './gate-card.component';
 import { GateActionsComponent } from './gate-actions.component';
 
@@ -57,6 +61,36 @@ import { GateActionsComponent } from './gate-actions.component';
         </main>
 
         <footer class="gate-footer">
+          <div class="gate-recovery-controls">
+          @if (showLoginEntry()) {
+            <button
+              type="button"
+              class="gate-recovery-export"
+              data-testid="gate-login-entry"
+              (click)="requestLogin()">
+              登录
+            </button>
+          }
+          <button
+            type="button"
+            class="gate-recovery-export"
+            data-testid="gate-recovery-export"
+            [disabled]="recoveryDownload.exporting()"
+            [attr.data-exporting]="recoveryDownload.exporting()"
+            (click)="requestRecoveryExport()">
+            {{ recoveryDownload.exporting() ? '正在生成恢复包…' : '导出恢复包' }}
+          </button>
+          @if (recoveryDownload.rawEvidenceAvailable()) {
+            <button
+              type="button"
+              class="gate-recovery-export"
+              data-testid="gate-raw-evidence-export"
+              [disabled]="recoveryDownload.exporting()"
+              (click)="requestRawEvidenceExport()">
+              导出原始证据
+            </button>
+          }
+          </div>
           <app-gate-actions />
         </footer>
 
@@ -122,6 +156,30 @@ import { GateActionsComponent } from './gate-actions.component';
       width: min(980px, 100%);
     }
 
+    .gate-recovery-export {
+      display: block;
+      margin: 0;
+      min-height: 44px;
+      white-space: nowrap;
+      padding: 0.45rem 0.9rem;
+      border: 1px solid rgba(255, 255, 255, 0.24);
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      color: rgba(255, 255, 255, 0.82);
+      font-size: 0.75rem;
+      letter-spacing: 0.08em;
+      cursor: pointer;
+    }
+
+    .gate-recovery-export:disabled {
+      cursor: wait;
+      opacity: 0.55;
+    }
+
+    .gate-recovery-export:hover:not(:disabled) {
+      background: rgba(255, 255, 255, 0.12);
+    }
+
     .gate-header {
       text-align: center;
       color: rgba(255, 255, 255, 0.9);
@@ -181,7 +239,20 @@ import { GateActionsComponent } from './gate-actions.component';
     .gate-footer {
       margin-top: 0.35rem;
       display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .gate-recovery-controls {
+      display: flex;
+      flex-wrap: wrap;
       justify-content: center;
+      gap: 0.5rem;
+    }
+
+    .gate-footer > app-gate-actions {
+      width: 100%;
     }
 
     .strata-preview {
@@ -314,8 +385,29 @@ export class GateOverlayComponent implements OnDestroy {
   @Input() lockBodyScroll = true;
   private previousBodyOverflow: string | null = null;
   readonly gateService = inject(GateService);
+  readonly recoveryDownload = inject(FullRecoveryDownloadService);
   private readonly strataService = inject(StrataService);
+  private readonly authService = inject(AuthService);
+  private readonly dynamicModal = inject(DynamicModalService);
+  private readonly modalService = inject(ModalService);
 
+  readonly showLoginEntry = computed(() =>
+    this.authService.sessionExpired() || !this.authService.currentUserId(),
+  );
+
+  /** Opens the existing login flow without touching Gate read/complete state. */
+  requestLogin(): void {
+    this.modalService.show('login');
+  }
+
+  /** Export recovery evidence without acknowledging or completing any Gate entry. */
+  requestRecoveryExport(): void {
+    void this.recoveryDownload.export().catch(() => undefined);
+  }
+  /** Keep divergent queue sources inspectable without replaying either candidate. */
+  requestRawEvidenceExport(): void {
+    void this.recoveryDownload.exportRawEvidence().catch(() => undefined);
+  }
   /** 大门关闭事件 */
   readonly closed = output<void>();
 
@@ -362,6 +454,9 @@ export class GateOverlayComponent implements OnDestroy {
    */
   @HostListener('document:keydown', ['$event'])
   handleKeydown(event: KeyboardEvent): void {
+    if (event.defaultPrevented) return;
+    if (this.modalService.stackDepth() > 0) return;
+    if (this.dynamicModal.stackDepth() > 0) return;
     if (!this.gateService.isActive()) return;
 
     if (event.ctrlKey || event.metaKey || event.altKey) return;

@@ -1,3 +1,4 @@
+import { createRetryDeferredError } from '../utils/retry-deferred-error';
 import { DataSafetyAuditLog } from './data-safety-audit-log';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import type { BuildLastWriteExplainInput, DataSafetyLastWriteExplain } from './data-safety-package';
@@ -17,6 +18,10 @@ export type DataSafetyWriteAuditInput = BuildLastWriteExplainInput & {
   ownerUserId: string | null | undefined;
 };
 
+export interface DataSafetyWriteAuditRecordOptions {
+  requireDurable?: boolean;
+}
+
 export class DataSafetyWriteAuditService {
   private readonly persistence: DataSafetyAuditPersistence;
   private readonly maxEntries: number;
@@ -32,15 +37,40 @@ export class DataSafetyWriteAuditService {
     });
   }
 
-  recordWrite(input: DataSafetyWriteAuditInput): DataSafetyLastWriteExplain {
+  recordWrite(
+    input: DataSafetyWriteAuditInput,
+    options: DataSafetyWriteAuditRecordOptions = {},
+  ): DataSafetyLastWriteExplain {
+    const requireDurable = options.requireDurable === true;
+    if (requireDurable && !input.ownerUserId) {
+      throw createRetryDeferredError(
+        'Data safety reconciliation audit requires an owner for durable persistence.',
+      );
+    }
+
     const log = new DataSafetyAuditLog({ maxEntries: this.maxEntries });
     if (input.ownerUserId) {
-      log.hydrate(this.persistence.load(input.ownerUserId));
+      try {
+        log.hydrate(this.persistence.load(input.ownerUserId));
+      } catch (error) {
+        if (requireDurable) {
+          throw createRetryDeferredError(
+            'Data safety reconciliation audit could not load durable owner state.',
+          );
+        }
+        throw error;
+      }
     }
 
     const explain = log.recordWrite(input);
     if (input.ownerUserId) {
-      const persisted = this.persistence.save(input.ownerUserId, log.snapshot());
+      let persisted = false;
+      try {
+        persisted = this.persistence.save(input.ownerUserId, log.snapshot());
+      } catch (error) {
+        if (!requireDurable) throw error;
+        persisted = false;
+      }
       if (!persisted) {
         try {
           this.onPersistenceFailure({
@@ -49,6 +79,11 @@ export class DataSafetyWriteAuditService {
           });
         } catch {
           // Audit observability failures must not affect the completed data write.
+        }
+        if (requireDurable) {
+          throw createRetryDeferredError(
+            'Data safety reconciliation audit was not durably persisted; retaining the original operation.',
+          );
         }
       }
     }

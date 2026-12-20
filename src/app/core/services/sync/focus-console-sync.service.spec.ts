@@ -1,6 +1,11 @@
 import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FocusConsoleSyncService } from './focus-console-sync.service';
+import {
+  FOCUS_REPLAY_IDENTITY_CONFLICT_MARKER,
+  createFocusReplayIdentityConflictEvidence,
+  readFocusReplayIdentityConflictEvidence,
+} from '../../../../services/focus-replay-identity-conflict.helpers';
 import { SupabaseClientService } from '../../../../services/supabase-client.service';
 import { AuthService } from '../../../../services/auth.service';
 import { LoggerService } from '../../../../services/logger.service';
@@ -753,6 +758,88 @@ describe('FocusConsoleSyncService', () => {
     if (!result.ok) {
       expect(result.error.code).toBe('FOCUS_CONSOLE_SAVE_FAILED');
       expect(result.error.details?.['reason']).toBe('stale-payload-preserved-remotely');
+    }
+    expect(mockClient.from).not.toHaveBeenCalled();
+  });
+
+  it('saveFocusSession preserves exact operation/payload mismatch evidence for terminal reconciliation', async () => {
+    const operationId = '11111111-1111-4111-8111-111111111111';
+    const entityId = '22222222-2222-4222-8222-222222222222';
+    const payloadDigest = '1111111111111111111111111111111111111111111111111111111111111111';
+    const existingPayloadDigest = '2222222222222222222222222222222222222222222222222222222222222222';
+    const replayPayloadDigest = 'c'.repeat(64);
+    mockSyncRpc.upsertFocusSession.mockResolvedValueOnce({
+      status: 'unauthorized',
+      reason: 'operation_id_payload_mismatch',
+      operationId,
+      payloadDigest,
+      existingPayloadDigest,
+      replayPayloadDigest,
+      raw: {
+        status: 'unauthorized', reason: 'operation_id_payload_mismatch', operation_id: operationId,
+        payload_digest: payloadDigest, existing_payload_digest: existingPayloadDigest,
+        privatePayload: 'must-not-be-exposed',
+      },
+    });
+    const record = {
+      id: entityId, userId: 'user-1', startedAt: '2026-12-13T12:08:11.282Z',
+      endedAt: '2026-02-03T04:05:06.789Z', updatedAt: '2026-02-03T04:05:06.789Z',
+      snapshot: { version: 7, savedAt: '2026-02-03T04:05:06.789Z', entries: [] },
+    } as never;
+    const original = JSON.stringify(record);
+
+    const result = await service.saveFocusSession(record, operationId);
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.code).toBe('FOCUS_CONSOLE_SAVE_FAILED');
+      expect(result.error.details).toMatchObject({
+        reason: 'operation_id_payload_mismatch',
+        rpcReason: 'operation_id_payload_mismatch',
+        rpcStatus: 'unauthorized',
+        retryable: false,
+        deferred: false,
+        operationId,
+        serverOperationId: operationId,
+        entityId,
+        payloadDigest,
+        existingPayloadDigest,
+        replayPayloadDigest,
+        baseUpdatedAt: '2026-02-03T04:05:06.789Z',
+        conflictEvidenceEncoding: 'uri-json-v1',
+      });
+      const expectedEvidence = createFocusReplayIdentityConflictEvidence({
+        operationId, serverOperationId: operationId, entityId, rpcStatus: 'unauthorized',
+        rpcReason: 'operation_id_payload_mismatch', payloadDigest, existingPayloadDigest,
+        replayPayloadDigest, baseUpdatedAt: '2026-02-03T04:05:06.789Z',
+      });
+      expect(readFocusReplayIdentityConflictEvidence(result.error.message)).toEqual({
+        status: 'valid', evidence: expectedEvidence,
+      });
+      expect(result.error.message).toContain(FOCUS_REPLAY_IDENTITY_CONFLICT_MARKER);
+      expect(JSON.stringify(result.error)).not.toContain('must-not-be-exposed');
+    }
+    expect(JSON.stringify(record)).toBe(original);
+    expect(mockClient.from).not.toHaveBeenCalled();
+  });
+
+  it('saveFocusSession keeps other unauthorized reasons distinct from replay payload mismatch', async () => {
+    mockSyncRpc.upsertFocusSession.mockResolvedValueOnce({
+      status: 'unauthorized',
+      reason: 'operation_id owned by other user',
+      raw: {},
+    });
+    const record = {
+      id: 'session-auth', userId: 'user-1', startedAt: '2026-03-03T00:00:00.000Z',
+      endedAt: null, updatedAt: '2026-03-03T01:00:00.000Z', snapshot: {},
+    } as never;
+
+    const result = await service.saveFocusSession(record, 'op-focus-auth');
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.error.details).toBeUndefined();
+      expect(result.error.message).not.toContain(FOCUS_REPLAY_IDENTITY_CONFLICT_MARKER);
     }
     expect(mockClient.from).not.toHaveBeenCalled();
   });

@@ -7,19 +7,30 @@ import type {
   BackupLocalState,
   BackupPendingAttachmentUpload,
 } from '../../supabase/functions/_shared/backup-utils';
-import type { AttachmentUploadOutboxService } from './attachment-upload-outbox.service';
+import {
+  AttachmentUploadOutboxSnapshotError,
+  type AttachmentUploadOutboxService,
+  type PendingAttachmentUploadExportSnapshot,
+  type PendingAttachmentUploadLegacyEvidence,
+} from './attachment-upload-outbox.service';
+import type { AttachmentCleanupOutboxService } from './attachment-cleanup-outbox.service';
 import { blobToBase64 } from './disaster-backup-blob.helpers';
 import {
   getAllFromStore,
   getByKey,
   openExistingDb,
+  openExistingDbWithStatus,
   safeGetLocalStorage,
   safeParseJson,
 } from './disaster-backup-browser-storage.helpers';
 import { buildDisasterBackupDataSafetySnapshot } from './disaster-backup-data-safety.helpers';
 import {
+  captureLegacyRetryReviewDeviceRecovery,
+  parseLegacyRetryReviewArchiveStorageValue,
   parseLegacyRetryReviewStorageValue,
+  ownerScopedLegacyRetryReviewArchiveStorageKey,
   ownerScopedLegacyRetryReviewStorageKey,
+  type LegacyRetryReviewArchiveMark,
 } from './legacy-retry-review-backup.helpers';
 import { captureLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
 import {
@@ -31,9 +42,50 @@ import {
 } from './disaster-backup-local-state.helpers';
 import type { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { createOfflineCommandStore, type OfflineCommandStoreExport } from './sync/offline-command-store';
+import { exportLocalMutationRecoveryEvidence } from './local-mutation-data-safety-bridge';
+import type { AttachmentRestoreHoldRegistryService } from './attachment-restore-hold-registry.service';
+import type { AttachmentRestoreHoldRegistrySnapshot } from './attachment-restore-hold-registry.types';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import type { ConflictStorageService } from './conflict-storage.service';
 import type { ExternalSourceCacheService } from '../app/core/external-sources/external-source-cache.service';
+import {
+  buildRetryQueueMemoryEvidence,
+  RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE,
+  RETRY_QUEUE_EXPORT_DIVERGENCE_CODE,
+  RETRY_QUEUE_FENCE_UNREADABLE_CODE,
+  RETRY_QUEUE_FENCE_UNRESOLVED_CODE,
+  RETRY_QUEUE_ITEM_INVALID_CODE,
+  RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+  RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE,
+  RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE,
+  RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE,
+  RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE,
+  RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE,
+  RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE,
+  RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE,
+  buildRetryQueueForeignEvidenceCoverage,
+  countRetryQueueForeignRows,
+  assertRetryQueueRowFatalSafe,
+  readRetryQueueRemovalFenceJournal,
+  RETRY_QUEUE_ROW_BUDGET,
+  createRetryQueueRawInspectError,
+  createRetryQueueRowFatalError,
+  normalizeRetryQueueMemoryProviderEvidence,
+  normalizeRetryQueueMemoryProviderObservation,
+  normalizeRetryQueueMemorySnapshot,
+  resolveRetryQueueRowOwner,
+  type RetryQueueExportCoverage,
+  type RetryQueueDiskCoverage,
+  type RetryQueueIndexedDbReadStatus,
+  type RetryQueueMemoryProviderEvidence,
+  type RetryQueueMemoryProviderObservation,
+  type RetryQueueMemorySnapshot,
+  type RetryQueueMemorySnapshotReadResult,
+  type RetryQueueRawMemoryCoverage,
+  type RetryQueueRawMemorySourceEvidence,
+  type RetryQueueRawInspectField,
+  type RetryQueueRemovalFenceJournalEvidence,
+} from './retry-queue-raw-evidence';
 
 const DOCK_SNAPSHOT_IDB_DB_NAME = 'keyval-store';
 const DOCK_SNAPSHOT_IDB_STORE_NAME = 'keyval';
@@ -85,13 +137,27 @@ interface RetryQueueUnknownOutcomeBackupFence {
 export interface DisasterBackupLocalStateReaderDeps {
   conflictStorage: Pick<ConflictStorageService, 'getAllConflicts'>;
   externalSourceCache: Pick<ExternalSourceCacheService, 'loadPendingLinks'>;
-  attachmentUploadOutbox: Pick<AttachmentUploadOutboxService, 'listPendingUploads'> | null;
+  attachmentUploadOutbox: {
+    snapshotPendingUploadsForExport?: (ownerUserId: string) => Promise<PendingAttachmentUploadExportSnapshot>;
+    listPendingUploads?: AttachmentUploadOutboxService['listPendingUploads'];
+  } | null;
+  attachmentCleanupOutbox?: Pick<AttachmentCleanupOutboxService, 'snapshotPendingCleanups'> | null;
+  attachmentRestoreHoldRegistry?: Pick<AttachmentRestoreHoldRegistryService, 'exportSnapshot'> | null;
   dataSafetyAuditPersistence: DataSafetyAuditPersistence;
   readSyncState?: () => {
     lastSyncTime: string | null;
     pendingCount: number;
   };
+  /** Direct RetryQueueService snapshot; unavailable when no service instance exists. */
+  retryQueueMemorySnapshot?: (
+    ownerUserId: string,
+  ) => RetryQueueMemorySnapshot | RetryQueueMemorySnapshotReadResult
+    | Promise<RetryQueueMemorySnapshot | RetryQueueMemorySnapshotReadResult>;
 }
+
+type DisasterBackupLocalStateWithAttachmentEvidence = BackupLocalState & {
+  attachmentUploadLegacyEvidence?: PendingAttachmentUploadLegacyEvidence[];
+};
 
 interface DisasterBackupLocalStateParts {
   indexedSnapshot: string | null;
@@ -99,16 +165,38 @@ interface DisasterBackupLocalStateParts {
   launchSnapshot: BackupLocalState['launchSnapshot'];
   parkedTaskCache: BackupLocalState['parkedTaskCache'];
   retryQueue: unknown[];
+  retryQueueMemoryEvidence?: RetryQueueRawMemorySourceEvidence;
+  retryQueueRemovalFenceJournal?: RetryQueueRemovalFenceJournalEvidence;
+  retryQueueCoverage: RetryQueueExportCoverage;
   legacyRetryReview: unknown[];
+  legacyRetryReviewArchive: LegacyRetryReviewArchiveMark[];
+  legacyRetryReviewDevice: BackupLocalState['legacyRetryReviewDevice'];
   legacyActionReview: BackupLocalState['legacyActionReview'];
   actionQueue: unknown;
   deadLetters: unknown[];
   focusConflictArchives: BackupLocalState['focusConflictArchives'];
   conflicts: BackupLocalState['conflicts'];
   externalSourcePendingLinks: BackupLocalState['externalSourcePendingLinks'];
-  attachmentUploadOutbox: BackupPendingAttachmentUpload[];
+  attachmentUploadOutbox: {
+    records: BackupPendingAttachmentUpload[];
+    legacyEvidence: PendingAttachmentUploadLegacyEvidence[];
+  };
+  attachmentCleanupOutbox: {
+    snapshot: boolean;
+    entries: NonNullable<BackupLocalState['attachmentCleanupOutbox']>;
+    metadata?: NonNullable<BackupLocalState['attachmentCleanupMetadata']>;
+  };
   projectCursorRead: DisasterBackupProjectCursorReadReceipt | null;
   offlineCommandStoreExport?: OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown>;
+  attachmentRestoreHoldRegistry?: AttachmentRestoreHoldRegistrySnapshot;
+  localMutationRecovery?: BackupLocalState['localMutationRecovery'];
+}
+
+interface RetryQueueReadResult {
+  items: unknown[];
+  memoryEvidence?: RetryQueueRawMemorySourceEvidence;
+  removalFenceJournal?: RetryQueueRemovalFenceJournalEvidence;
+  coverage: RetryQueueExportCoverage;
 }
 
 export interface DisasterBackupProjectCursorReadReceipt {
@@ -125,11 +213,16 @@ export class DisasterBackupLocalStateReader {
     ownerUserId: string | null,
     visibleProjectIds: Set<string>,
     snapshotOwnerUserId: string | null = ownerUserId,
+    options: { requireRestorableMemoryCoverage?: boolean } = {},
   ): Promise<BackupLocalState> {
     const parts = await this.readLocalStateParts(
       ownerUserId,
       visibleProjectIds,
       snapshotOwnerUserId,
+      true,
+      true,
+      options.requireRestorableMemoryCoverage === true,
+      true,
     );
     return this.buildLocalState(
       ownerUserId,
@@ -143,13 +236,28 @@ export class DisasterBackupLocalStateReader {
     ownerUserId: string,
     visibleProjectIds: Set<string>,
   ): Promise<{
-    localState: BackupLocalState;
+    localState: Pick<BackupLocalState, 'offlineSnapshot' | 'retryQueue'>;
     projectCursorRead: DisasterBackupProjectCursorReadReceipt | null;
   }> {
-    const parts = await this.readLocalStateParts(ownerUserId, visibleProjectIds, ownerUserId);
+    // Reload proofs require only durable snapshot, RetryQueue and cursor evidence.
+    // Optional full-export readers can claim writer-quiescence leases and must not
+    // run inside the reload barrier.
+    const [indexedSnapshot, retryQueueRead, projectCursorRead] = await Promise.all([
+      this.readSnapshotFromIndexedDb(ownerUserId),
+      this.readRetryQueue(ownerUserId, false),
+      this.readProjectCursors(ownerUserId, visibleProjectIds),
+    ]);
+    const pendingWrites = offlineSnapshotWriteOrder.exportOwner(ownerUserId);
     return {
-      localState: this.buildLocalState(ownerUserId, visibleProjectIds, parts, ownerUserId),
-      projectCursorRead: parts.projectCursorRead,
+      localState: {
+        offlineSnapshot: {
+          localStorage: this.readOfflineSnapshotFromLocalStorage(ownerUserId),
+          indexedDb: indexedSnapshot,
+          ...(pendingWrites.length ? { pendingWrites } : {}),
+        },
+        retryQueue: retryQueueRead.items,
+      },
+      projectCursorRead,
     };
   }
 
@@ -157,38 +265,56 @@ export class DisasterBackupLocalStateReader {
     ownerUserId: string | null,
     visibleProjectIds: Set<string>,
     snapshotOwnerUserId: string | null,
+    includeAttachmentRestoreHoldRegistry = false,
+    strictAttachmentExport = false,
+    requireRestorableMemoryCoverage = false,
+    includeLocalMutationRecovery = false,
   ): Promise<DisasterBackupLocalStateParts> {
     const [
       indexedSnapshot,
       dockSnapshot,
       launchSnapshot,
       parkedTaskCache,
-      retryQueue,
+      retryQueueRead,
       legacyRetryReview,
+      legacyRetryReviewArchive,
+      legacyRetryReviewDevice,
       legacyActionReview,
       deadLetterState,
       conflicts,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
+      attachmentCleanupOutbox,
       projectCursorRead,
       offlineCommandStoreExport,
+      attachmentRestoreHoldRegistry,
+      localMutationRecovery,
     ] = await Promise.all([
       this.readSnapshotFromIndexedDb(snapshotOwnerUserId),
       this.readDockSnapshot(snapshotOwnerUserId),
       this.readLaunchSnapshot(snapshotOwnerUserId),
       this.readParkedTaskCache(ownerUserId, visibleProjectIds),
-      this.readRetryQueue(ownerUserId),
+      this.readRetryQueue(ownerUserId, requireRestorableMemoryCoverage),
       this.readLegacyRetryReview(ownerUserId),
+      this.readLegacyRetryReviewArchive(ownerUserId),
+      Promise.resolve(this.readLegacyRetryReviewDevice()),
       this.readLegacyActionReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
         : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
       this.deps.conflictStorage.getAllConflicts({ includeResolved: true }),
       this.deps.externalSourceCache.loadPendingLinks(),
-      this.readAttachmentUploadOutbox(ownerUserId),
+      this.readAttachmentUploadOutbox(ownerUserId, strictAttachmentExport),
+      this.readAttachmentCleanupOutbox(ownerUserId),
       this.readProjectCursors(ownerUserId, visibleProjectIds),
       ownerUserId
         ? createOfflineCommandStore().exportOwner<OfflineSyncCommandEnvelope, unknown>(ownerUserId)
         : Promise.resolve<OfflineCommandStoreExport<OfflineSyncCommandEnvelope, unknown> | undefined>(undefined),
+      includeAttachmentRestoreHoldRegistry
+        ? this.readAttachmentRestoreHoldRegistry(ownerUserId)
+        : Promise.resolve<AttachmentRestoreHoldRegistrySnapshot | undefined>(undefined),
+      includeLocalMutationRecovery && ownerUserId
+        ? exportLocalMutationRecoveryEvidence(ownerUserId)
+        : Promise.resolve<BackupLocalState['localMutationRecovery']>(undefined),
     ]);
 
     const { deadLetters, focusConflictArchives, actionQueue } = deadLetterState;
@@ -197,8 +323,15 @@ export class DisasterBackupLocalStateReader {
       dockSnapshot,
       launchSnapshot,
       parkedTaskCache,
-      retryQueue,
+      retryQueue: retryQueueRead.items,
+      retryQueueMemoryEvidence: retryQueueRead.memoryEvidence,
+      ...(retryQueueRead.removalFenceJournal
+        ? { retryQueueRemovalFenceJournal: retryQueueRead.removalFenceJournal }
+        : {}),
+      retryQueueCoverage: retryQueueRead.coverage,
       legacyRetryReview,
+      legacyRetryReviewArchive,
+      legacyRetryReviewDevice,
       legacyActionReview,
       actionQueue,
       deadLetters,
@@ -206,8 +339,11 @@ export class DisasterBackupLocalStateReader {
       conflicts,
       externalSourcePendingLinks,
       attachmentUploadOutbox,
+      attachmentCleanupOutbox,
       projectCursorRead,
       offlineCommandStoreExport,
+      attachmentRestoreHoldRegistry,
+      ...(localMutationRecovery === undefined ? {} : { localMutationRecovery }),
     };
   }
 
@@ -216,7 +352,7 @@ export class DisasterBackupLocalStateReader {
     visibleProjectIds: Set<string>,
     parts: DisasterBackupLocalStateParts,
     snapshotOwnerUserId: string | null,
-  ): BackupLocalState {
+  ): DisasterBackupLocalStateWithAttachmentEvidence {
     const pendingWrites = snapshotOwnerUserId ? offlineSnapshotWriteOrder.exportOwner(snapshotOwnerUserId) : [];
     return {
       offlineSnapshot: {
@@ -228,7 +364,18 @@ export class DisasterBackupLocalStateReader {
       launchSnapshot: parts.launchSnapshot,
       parkedTaskCache: parts.parkedTaskCache,
       retryQueue: parts.retryQueue,
+      ...(parts.retryQueueMemoryEvidence
+        ? { retryQueueMemoryEvidence: parts.retryQueueMemoryEvidence }
+        : {}),
+      ...(parts.retryQueueRemovalFenceJournal
+        ? { retryQueueRemovalFenceJournal: parts.retryQueueRemovalFenceJournal }
+        : {}),
+      retryQueueCoverage: parts.retryQueueCoverage,
       legacyRetryReview: parts.legacyRetryReview,
+      legacyRetryReviewArchive: parts.legacyRetryReviewArchive,
+      ...(parts.legacyRetryReviewDevice === undefined
+        ? {}
+        : { legacyRetryReviewDevice: parts.legacyRetryReviewDevice }),
       legacyActionReview: parts.legacyActionReview,
       actionQueue: parts.actionQueue,
       deadLetters: parts.deadLetters,
@@ -237,7 +384,22 @@ export class DisasterBackupLocalStateReader {
       taskTombstones: this.readTaskTombstones(visibleProjectIds),
       connectionTombstones: this.readConnectionTombstones(visibleProjectIds),
       externalSourcePendingLinks: parts.externalSourcePendingLinks,
-      attachmentUploadOutbox: parts.attachmentUploadOutbox,
+      attachmentUploadOutbox: parts.attachmentUploadOutbox.records,
+      ...(parts.attachmentUploadOutbox.legacyEvidence.length > 0
+        ? { attachmentUploadLegacyEvidence: parts.attachmentUploadOutbox.legacyEvidence }
+        : {}),
+      ...(parts.attachmentCleanupOutbox.snapshot
+        ? {
+            attachmentCleanupOutbox: parts.attachmentCleanupOutbox.entries,
+            attachmentCleanupMetadata: parts.attachmentCleanupOutbox.metadata,
+          }
+        : {}),
+      ...(parts.attachmentRestoreHoldRegistry
+        ? { attachmentRestoreHoldRegistry: parts.attachmentRestoreHoldRegistry }
+        : {}),
+      ...(parts.localMutationRecovery === undefined
+        ? {}
+        : { localMutationRecovery: parts.localMutationRecovery }),
       dataSafety: buildDisasterBackupDataSafetySnapshot({
         ownerUserId,
         retryQueue: parts.retryQueue,
@@ -249,6 +411,21 @@ export class DisasterBackupLocalStateReader {
         offlineCommandStoreExport: parts.offlineCommandStoreExport,
       }),
     };
+  }
+
+  /**
+   * Export-only read. The reload checkpoint path must not open the registry DB so
+   * startup stays independent of attachment restore hold evidence.
+   */
+  private async readAttachmentRestoreHoldRegistry(
+    ownerUserId: string | null,
+  ): Promise<AttachmentRestoreHoldRegistrySnapshot | undefined> {
+    if (!this.deps.attachmentRestoreHoldRegistry || !ownerUserId) return undefined;
+    try {
+      return await this.deps.attachmentRestoreHoldRegistry.exportSnapshot(ownerUserId);
+    } catch (error) {
+      throw new Error('attachment restore hold registry export failed', { cause: error });
+    }
   }
 
   private async readProjectCursors(
@@ -288,12 +465,37 @@ export class DisasterBackupLocalStateReader {
 
   private async readAttachmentUploadOutbox(
     ownerUserId: string | null,
-  ): Promise<BackupPendingAttachmentUpload[]> {
-    if (!this.deps.attachmentUploadOutbox || !ownerUserId) {
-      return [];
+    strictAttachmentExport: boolean,
+  ): Promise<{
+    records: BackupPendingAttachmentUpload[];
+    legacyEvidence: PendingAttachmentUploadLegacyEvidence[];
+  }> {
+    if (!strictAttachmentExport) {
+      if (!ownerUserId || !this.deps.attachmentUploadOutbox?.listPendingUploads) {
+        return { records: [], legacyEvidence: [] };
+      }
+      const pendingUploads = await this.deps.attachmentUploadOutbox.listPendingUploads(ownerUserId);
+      return { records: await this.toBackupAttachmentUploads(pendingUploads), legacyEvidence: [] };
     }
 
-    const pendingUploads = await this.deps.attachmentUploadOutbox.listPendingUploads(ownerUserId);
+    if (!ownerUserId) {
+      throw new AttachmentUploadOutboxSnapshotError('owner-required');
+    }
+    const outbox = this.deps.attachmentUploadOutbox;
+    if (!outbox?.snapshotPendingUploadsForExport) {
+      throw new AttachmentUploadOutboxSnapshotError('strict-read-unavailable');
+    }
+
+    const snapshot = await outbox.snapshotPendingUploadsForExport(ownerUserId);
+    return {
+      records: await this.toBackupAttachmentUploads(snapshot.records),
+      legacyEvidence: snapshot.legacyEvidence,
+    };
+  }
+
+  private async toBackupAttachmentUploads(
+    pendingUploads: Awaited<ReturnType<AttachmentUploadOutboxService['listPendingUploads']>>,
+  ): Promise<BackupPendingAttachmentUpload[]> {
     return Promise.all(pendingUploads.map(async (upload) => ({
       ownerUserId: upload.ownerUserId,
       operationId: upload.operationId,
@@ -307,6 +509,38 @@ export class DisasterBackupLocalStateReader {
       encoding: 'base64' as const,
       blobBase64: await blobToBase64(upload.blob),
     })));
+  }
+
+  private async readAttachmentCleanupOutbox(
+    ownerUserId: string | null,
+  ): Promise<{
+    snapshot: boolean;
+    entries: NonNullable<BackupLocalState['attachmentCleanupOutbox']>;
+    metadata?: NonNullable<BackupLocalState['attachmentCleanupMetadata']>;
+  }> {
+    if (!this.deps.attachmentCleanupOutbox || !ownerUserId) {
+      return { snapshot: false, entries: [] };
+    }
+    const snapshot = await this.deps.attachmentCleanupOutbox.snapshotPendingCleanups(ownerUserId);
+    const records = snapshot.records.map(record => ({
+      ...record,
+      source: 'cleanup-outbox' as const,
+    }));
+    // Owner restores carry only owner-proven records. Unverified legacy bytes stay
+    // on the device and in the separate device-original export; only their count
+    // remains here as evidence, so a restore cannot adopt foreign bytes.
+    return {
+      snapshot: true,
+      entries: records,
+      metadata: {
+        schemaVersion: snapshot.schemaVersion,
+        ownerUserId: snapshot.ownerUserId,
+        nextSequence: snapshot.nextSequence,
+        recordCount: snapshot.records.length,
+        legacyEvidenceCount: snapshot.legacyRecords.length,
+        readWindow: snapshot.readWindow,
+      },
+    };
   }
 
   private readTaskTombstones(visibleProjectIds: Set<string>): Record<string, unknown> {
@@ -467,32 +701,203 @@ export class DisasterBackupLocalStateReader {
     }
   }
 
-  private async readRetryQueue(ownerUserId: string | null): Promise<unknown[]> {
+  private async readRetryQueue(
+    ownerUserId: string | null,
+    requireRestorableMemoryCoverage: boolean,
+  ): Promise<RetryQueueReadResult> {
     if (!ownerUserId) {
+      return {
+        items: [],
+        coverage: unavailableRetryQueueCoverage(null),
+      };
+    }
+
+    let fallbackRaw: string | null;
+    try {
+      fallbackRaw = readRetryQueueLocalStorageValue();
+    } catch (error) {
+      if (requireRestorableMemoryCoverage) {
+        throw createRetryQueueRawInspectError(RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE);
+      }
+      throw error;
+    }
+    const fallbackItems = parseRetryQueueLocalStorageItems(fallbackRaw);
+    const indexedDbRead = await readRetryQueueIndexedDbItems();
+    const diskCoverage: RetryQueueDiskCoverage = {
+      indexedDB: indexedDbRead.status,
+      localStorage: fallbackRaw === null ? 'missing' : 'parsed',
+    };
+    if (requireRestorableMemoryCoverage && !isRestorableRetryQueueDiskCoverage(diskCoverage)) {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_DISK_READ_UNAVAILABLE_CODE);
+    }
+    const removalFenceJournal = readRetryQueueRemovalFenceJournal(ownerUserId);
+    if (requireRestorableMemoryCoverage && !removalFenceJournal.coverage.complete) {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE);
+    }
+
+    const items = mergeRetryQueueExportItems(indexedDbRead.items, fallbackItems, ownerUserId);
+    const retryQueue = applyRetryQueueUnknownOutcomeFences(items, ownerUserId);
+    const memoryRead = await this.readRetryQueueMemorySnapshot(ownerUserId);
+    const memorySnapshot = memoryRead.snapshot;
+    let provider = memoryRead.provider;
+    const diskOwnerQueueIds = new Set(
+      retryQueue
+        .map(item => nonEmptyString(item['id']))
+        .filter((id): id is string => id !== null),
+    );
+    let memory = await buildRetryQueueMemoryEvidence({
+      ownerUserId,
+      snapshot: memorySnapshot,
+      ...(provider ? { provider } : {}),
+      diskOwnerQueueIds,
+    });
+    const memoryObservation = memoryRead.observation;
+    if (memoryObservation) {
+      const observationCurrent = memoryObservation.isCurrent();
+      const currentProvider = observationCurrent
+        ? provider
+        : memoryObservation.currentProvider();
+      memoryObservation.cancel();
+      if (!observationCurrent) {
+        provider = currentProvider;
+        memory = await buildRetryQueueMemoryEvidence({
+          ownerUserId,
+          snapshot: { status: 'unknown' },
+          ...(provider ? { provider } : {}),
+          diskOwnerQueueIds,
+        });
+      }
+    }
+    const diskSourcesComplete = isRestorableRetryQueueDiskCoverage(diskCoverage);
+    let memoryCoverage = evaluateRetryQueueMemoryAgainstDisk(
+      retryQueue,
+      memory,
+      diskSourcesComplete,
+    );
+    if (!diskSourcesComplete) {
+      memoryCoverage = {
+        ...memoryCoverage,
+        ownerComplete: false,
+        fullRecoveryEligible: false,
+      };
+    }
+    if (requireRestorableMemoryCoverage) {
+      const providerStatusCode = memoryProviderErrorCode(provider);
+      if (providerStatusCode) {
+        throw createRetryQueueRawInspectError(providerStatusCode);
+      }
+      if (memoryCoverage.status === 'unavailable'
+        || memoryCoverage.status === 'read-error'
+        || memoryCoverage.status === 'unknown') {
+        throw createRetryQueueRawInspectError(
+          RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE,
+        );
+      }
+      if (!memoryCoverage.ownerComplete) {
+        throw createRetryQueueRawInspectError(
+          RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE,
+        );
+      }
+      if (!memoryCoverage.fullRecoveryEligible) {
+        throw createRetryQueueRawInspectError(
+          RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE,
+          'item',
+        );
+      }
+    }
+    return {
+      items: retryQueue,
+      memoryEvidence: memory.source,
+      removalFenceJournal,
+      coverage: {
+        schemaVersion: 2,
+        ownerUserId,
+        retryQueueContainsMemoryRows: false,
+        ownerComplete: memoryCoverage.ownerComplete === true
+          && removalFenceJournal.coverage.complete,
+        disk: diskCoverage,
+        memory: memoryCoverage,
+        foreign: buildRetryQueueForeignEvidenceCoverage({
+          memoryItemCount: memory.source.foreignItemCount,
+          indexedDBItemCount: countRetryQueueForeignRows(indexedDbRead.items, ownerUserId),
+          localStorageItemCount: countRetryQueueForeignRows(fallbackItems, ownerUserId),
+          memoryExpected: provider?.status !== 'not-instantiated',
+          memoryKnown: memory.source.ownerComplete === true,
+          indexedDBKnown: indexedDbRead.status === 'parsed' || indexedDbRead.status === 'missing',
+          localStorageKnown: diskCoverage.localStorage === 'parsed'
+            || diskCoverage.localStorage === 'missing',
+        }),
+        removalFences: removalFenceJournal.coverage,
+      },
+    };
+  }
+
+  private async readRetryQueueMemorySnapshot(
+    ownerUserId: string,
+  ): Promise<{
+    snapshot: RetryQueueMemorySnapshot;
+    provider?: RetryQueueMemoryProviderEvidence;
+    observation?: RetryQueueMemoryProviderObservation;
+  }> {
+    const reader = this.deps.retryQueueMemorySnapshot;
+    if (!reader) return { snapshot: { status: 'unavailable' } };
+    try {
+      const value: unknown = await reader(ownerUserId);
+      if (isUnknownRecord(value)) {
+        const providerRead = readRetryQueueOwnDataProperty(value, 'provider');
+        const snapshotRead = readRetryQueueOwnDataProperty(value, 'snapshot');
+        if (providerRead.accessible && providerRead.present
+          && snapshotRead.accessible && snapshotRead.present) {
+          const provider = normalizeRetryQueueMemoryProviderEvidence(providerRead.value);
+          if (!provider) return { snapshot: { status: 'unknown' } };
+          const observationRead = readRetryQueueOwnDataProperty(value, 'observation');
+          if (observationRead.present) {
+            const observation = observationRead.accessible
+              ? normalizeRetryQueueMemoryProviderObservation(observationRead.value, provider)
+              : null;
+            if (!observation) return { snapshot: { status: 'unknown' }, provider };
+            return {
+              snapshot: normalizeRetryQueueMemorySnapshot(snapshotRead.value),
+              provider,
+              observation,
+            };
+          }
+          return {
+            snapshot: normalizeRetryQueueMemorySnapshot(snapshotRead.value),
+            provider,
+          };
+        }
+      }
+      return { snapshot: normalizeRetryQueueMemorySnapshot(value) };
+    } catch {
+      return { snapshot: { status: 'read-error' } };
+    }
+  }
+
+  private readLegacyRetryReviewArchive(ownerUserId: string | null): LegacyRetryReviewArchiveMark[] {
+    if (!ownerUserId || typeof localStorage === 'undefined') {
       return [];
     }
 
-    const fallbackItems = parseRetryQueueLocalStorageItems(
-      readRetryQueueLocalStorageValue(),
-    );
-    const db = await openExistingDb(RETRY_QUEUE_DB_NAME);
-    const indexedDbItems = db
-      ? await (async () => {
-          try {
-            return await getAllFromStore(db, RETRY_QUEUE_STORE_NAME);
-          } finally {
-            db.close();
-          }
-        })()
-      : [];
-
-    const items = mergeRetryQueueExportItems(indexedDbItems, fallbackItems, ownerUserId);
-    return applyRetryQueueUnknownOutcomeFences(items, ownerUserId);
+    const key = ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId);
+    let raw: string | null;
+    try {
+      raw = localStorage.getItem(key);
+    } catch (error) {
+      throw new Error(`Legacy Retry Review archive read failed for ${key}: ${formatError(error)}`);
+    }
+    return parseLegacyRetryReviewArchiveStorageValue(raw, ownerUserId);
   }
-
   private readLegacyActionReview(ownerUserId: string | null): unknown {
     if (!ownerUserId || typeof localStorage === 'undefined') return undefined;
     return captureLegacyActionReviewForOwner(ownerUserId);
+  }
+
+  /** Device evidence is independent of the signed-in owner and only exported when bytes exist. */
+  private readLegacyRetryReviewDevice(): BackupLocalState['legacyRetryReviewDevice'] {
+    if (typeof localStorage === 'undefined') return undefined;
+    const envelope = captureLegacyRetryReviewDeviceRecovery();
+    return envelope.snapshots.length > 0 ? envelope : undefined;
   }
 
   private readLegacyRetryReview(ownerUserId: string | null): unknown[] {
@@ -512,6 +917,145 @@ export class DisasterBackupLocalStateReader {
 
 
 
+}
+
+function evaluateRetryQueueMemoryAgainstDisk(
+  diskItems: UnknownRecord[],
+  memory: Awaited<ReturnType<typeof buildRetryQueueMemoryEvidence>>,
+  diskSourcesComplete: boolean,
+): RetryQueueRawMemoryCoverage {
+  if (memory.source.itemCount === null) return memory.coverage;
+  const diskById = new Map<string, UnknownRecord>();
+  for (const disk of diskItems) {
+    const id = nonEmptyString(disk['id']);
+    if (id && !diskById.has(id)) diskById.set(id, disk);
+  }
+
+  const seenMemoryIds = new Set<string>();
+  let conflictCount = 0;
+  let unprovableItemCount = 0;
+  for (const row of memory.ownerRows) {
+    const id = nonEmptyString(row['id']);
+    if (!id || seenMemoryIds.has(id)) {
+      unprovableItemCount += 1;
+      continue;
+    }
+    seenMemoryIds.add(id);
+    try {
+      assertRetryQueueRowFatalSafe(row);
+    } catch {
+      unprovableItemCount += 1;
+      continue;
+    }
+    const disk = diskById.get(id);
+    if (!disk) continue;
+    try {
+      if (canonicalRetryQueueExportItem(row) !== canonicalRetryQueueExportItem(disk)) {
+        conflictCount += 1;
+      }
+    } catch {
+      unprovableItemCount += 1;
+    }
+  }
+  for (const diskId of diskById.keys()) {
+    if (!seenMemoryIds.has(diskId)) conflictCount += 1;
+  }
+
+  const memoryOnlyItemCount = memory.coverage.memoryOnlyItemCount;
+  const ownerComplete = diskSourcesComplete && memory.coverage.ownerComplete === true;
+  return {
+    ...memory.coverage,
+    ownerComplete,
+    memoryOnlyItemCount,
+    conflictCount,
+    unprovableItemCount,
+    fullRecoveryEligible: ownerComplete
+      && memoryOnlyItemCount === 0
+      && conflictCount === 0
+      && unprovableItemCount === 0,
+  };
+}
+
+function unavailableRetryQueueCoverage(ownerUserId: string | null): RetryQueueExportCoverage {
+  return {
+    schemaVersion: 2,
+    ownerUserId,
+    retryQueueContainsMemoryRows: false,
+    ownerComplete: false,
+    memory: {
+      source: 'memory',
+      status: 'unavailable',
+      ownerScoped: false,
+      complete: false,
+      ownerComplete: false,
+      restorable: false,
+      mergedIntoRestorableQueue: false,
+      itemCount: null,
+      ownerItemCount: null,
+      foreignItemCount: null,
+      unknownOwnerItemCount: null,
+      unsupportedItemCount: null,
+      memoryOnlyItemCount: null,
+      conflictCount: null,
+      unprovableItemCount: null,
+      fullRecoveryEligible: false,
+      preservationFailure: null,
+    },
+    foreign: buildRetryQueueForeignEvidenceCoverage({
+      memoryItemCount: null,
+      indexedDBItemCount: null,
+      localStorageItemCount: null,
+    }),
+  };
+}
+
+function memoryProviderErrorCode(provider: RetryQueueMemoryProviderEvidence | undefined):
+  | typeof RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE
+  | typeof RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE
+  | typeof RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE
+  | typeof RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE
+  | null {
+  switch (provider?.status) {
+    case undefined:
+    case 'active':
+      return null;
+    case 'not-instantiated':
+      return RETRY_QUEUE_MEMORY_PROVIDER_NOT_INSTANTIATED_CODE;
+    case 'scope-mismatch':
+      return RETRY_QUEUE_MEMORY_PROVIDER_SCOPE_MISMATCH_CODE;
+    case 'ambiguous':
+      return RETRY_QUEUE_MEMORY_PROVIDER_AMBIGUOUS_CODE;
+    case 'destroyed':
+      return RETRY_QUEUE_MEMORY_PROVIDER_DESTROYED_CODE;
+  }
+}
+
+async function readRetryQueueIndexedDbItems(): Promise<{
+  status: RetryQueueIndexedDbReadStatus;
+  items: unknown[];
+}> {
+  const opened = await openExistingDbWithStatus(RETRY_QUEUE_DB_NAME);
+  if (opened.status === 'missing') return { status: 'missing', items: [] };
+  if (opened.status !== 'opened') return { status: opened.status, items: [] };
+
+  try {
+    if (!opened.db.objectStoreNames.contains(RETRY_QUEUE_STORE_NAME)) {
+      return { status: 'store-missing', items: [] };
+    }
+    return {
+      status: 'parsed',
+      items: await getAllFromStore(opened.db, RETRY_QUEUE_STORE_NAME),
+    };
+  } catch {
+    return { status: 'read-error', items: [] };
+  } finally {
+    opened.db.close();
+  }
+}
+
+function isRestorableRetryQueueDiskCoverage(disk: RetryQueueDiskCoverage): boolean {
+  return (disk.indexedDB === 'parsed' || disk.indexedDB === 'missing')
+    && (disk.localStorage === 'parsed' || disk.localStorage === 'missing');
 }
 
 function readRetryQueueLocalStorageValue(): string | null {
@@ -562,7 +1106,7 @@ function parseRetryQueueLocalStorageItems(raw: string | null): UnknownRecord[] {
     throw new Error('RetryQueue localStorage has invalid shape');
   }
   if (items.some(item => !isUnknownRecord(item))) {
-    throw new Error('RetryQueue localStorage contains invalid item(s)');
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'item');
   }
   return items as UnknownRecord[];
 }
@@ -578,7 +1122,7 @@ function applyRetryQueueUnknownOutcomeFences(
   for (const fence of fences) {
     const item = exportItems.find(candidate => matchesRetryQueueUnknownOutcomeBackupFence(candidate, fence));
     if (!item) {
-      throw new Error('RetryQueue pending unknown-outcome fence has no matching owner-scoped backup item');
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNRESOLVED_CODE);
     }
     item['lastFailure'] = { ...fence.lastFailure };
   }
@@ -597,28 +1141,28 @@ function readRetryQueueUnknownOutcomeBackupFences(
       storage = storageKind === 'local'
         ? globalThis.localStorage
         : globalThis.sessionStorage;
-    } catch (error) {
-      throw new Error(`RetryQueue pending unknown-outcome ${storageKind}Storage access failed: ${formatError(error)}`);
+    } catch {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
     }
     if (typeof storage === 'undefined') continue;
 
     let raw: string | null;
     try {
       raw = storage.getItem(key);
-    } catch (error) {
-      throw new Error(`RetryQueue pending unknown-outcome ${storageKind}Storage read failed: ${formatError(error)}`);
+    } catch {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
     }
     if (raw === null) continue;
 
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw) as unknown;
-    } catch (error) {
-      throw new Error(`RetryQueue pending unknown-outcome ${storageKind}Storage has invalid JSON: ${formatError(error)}`);
+    } catch {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
     }
     if (!isRetryQueueUnknownOutcomeBackupFence(parsed)
       || parsed.ownerUserId !== ownerUserId) {
-      throw new Error(`RetryQueue pending unknown-outcome ${storageKind}Storage has an invalid fence`);
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_FENCE_UNREADABLE_CODE);
     }
 
     const identity = JSON.stringify([parsed.queueItemId, parsed.operationId]);
@@ -686,6 +1230,7 @@ function mergeRetryQueueExportItems(
     byEntity,
     indexedDbItems,
     'IndexedDB',
+    ownerUserId,
   );
   appendRetryQueueExportItems(
     merged,
@@ -694,6 +1239,7 @@ function mergeRetryQueueExportItems(
     byEntity,
     fallbackItems,
     'localStorage',
+    ownerUserId,
   );
 
   return merged
@@ -709,11 +1255,25 @@ function appendRetryQueueExportItems(
   byEntity: Map<string, RetryQueueExportEntry>,
   items: unknown[],
   source: RetryQueueExportSource,
+  ownerUserId: string,
 ): void {
   for (const item of items) {
     if (!isUnknownRecord(item)) {
-      throw new Error(`RetryQueue ${source} contains invalid item(s)`);
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'item');
     }
+    const ownerRead = readRetryQueueOwnDataProperty(item, 'sourceUserId');
+    if (!ownerRead.accessible || !ownerRead.present) {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'sourceUserId');
+    }
+    const ownerKind = resolveRetryQueueRowOwner(ownerRead.value, ownerUserId);
+    if (ownerKind === 'unknown') {
+      throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'sourceUserId');
+    }
+    // Owner-first: a foreign row is skipped before any payload scan; never rewrite the owner.
+    if (ownerKind === 'foreign') continue;
+    assertRetryQueueRowFatalSafe(item);
+    // A single-source row never reaches winner comparison, so apply the canonical budget here too.
+    canonicalRetryQueueExportItem(item);
     const identity = readRetryQueueExportIdentity(item, source);
     const idMatch = byId.get(identity.id);
     const operationIdMatch = byOperationId.get(identity.operationId);
@@ -744,25 +1304,52 @@ function appendRetryQueueExportItems(
   }
 }
 
+/**
+ * Malformed legacy rows are classified with a typed code and field name only.
+ * The invalid value itself never enters the message, so a complete-package
+ * failure can reach the raw-inspect exit without logging queue payloads.
+ */
+function readRetryQueueOwnDataProperty(
+  record: UnknownRecord,
+  key: string,
+):
+  | { accessible: true; present: true; value: unknown }
+  | { accessible: true; present: false; value: undefined }
+  | { accessible: false; present: boolean; value: undefined } {
+  try {
+    const descriptor = Object.getOwnPropertyDescriptor(record, key);
+    if (!descriptor) return { accessible: true, present: false, value: undefined };
+    if (!descriptor.enumerable || !('value' in descriptor)) {
+      return { accessible: false, present: true, value: undefined };
+    }
+    return { accessible: true, present: true, value: descriptor.value };
+  } catch {
+    return { accessible: false, present: true, value: undefined };
+  }
+}
+
 function readRetryQueueExportIdentity(
   item: UnknownRecord,
-  source: RetryQueueExportSource,
+  _source: RetryQueueExportSource,
 ): RetryQueueExportIdentity {
-  const id = requireRetryQueueString(item, 'id', source);
-  const operationId = requireRetryQueueString(item, 'operationId', source);
-  const ownerUserId = requireRetryQueueString(item, 'sourceUserId', source);
-  const type = requireRetryQueueString(item, 'type', source);
-  requireRetryQueueString(item, 'operation', source);
+  const id = requireRetryQueueString(item, 'id');
+  const operationId = requireRetryQueueString(item, 'operationId');
+  const ownerUserId = requireRetryQueueString(item, 'sourceUserId');
+  const type = requireRetryQueueString(item, 'type');
+  requireRetryQueueString(item, 'operation');
   const data = item['data'];
   if (!isUnknownRecord(data)) {
-    throw new Error(`RetryQueue ${source} item ${id} has invalid data`);
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'data');
   }
-  const entityId = requireRetryQueueString(data, 'id', source, `item ${id} data`);
+  const entityId = nonEmptyString(data['id']);
+  if (!entityId) {
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'data');
+  }
   if (!Number.isInteger(item['retryCount']) || (item['retryCount'] as number) < 0) {
-    throw new Error(`RetryQueue ${source} item ${id} has invalid retryCount`);
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'retryCount');
   }
   if (typeof item['createdAt'] !== 'number' || !Number.isFinite(item['createdAt'])) {
-    throw new Error(`RetryQueue ${source} item ${id} has invalid createdAt`);
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, 'createdAt');
   }
   return {
     id,
@@ -774,13 +1361,11 @@ function readRetryQueueExportIdentity(
 
 function requireRetryQueueString(
   item: UnknownRecord,
-  field: string,
-  source: RetryQueueExportSource,
-  label = 'item',
+  field: Extract<RetryQueueRawInspectField, 'id' | 'operationId' | 'sourceUserId' | 'type' | 'operation'>,
 ): string {
   const value = nonEmptyString(item[field]);
   if (!value) {
-    throw new Error(`RetryQueue ${source} ${label} requires non-empty ${field}`);
+    throw createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE, field);
   }
   return value;
 }
@@ -799,10 +1384,9 @@ function selectRetryQueueExportWinner(
   existing: UnknownRecord,
   incoming: UnknownRecord,
 ): UnknownRecord | null {
-  if (canonicalRetryQueueExportItem(existing) === canonicalRetryQueueExportItem(incoming)) {
-    return existing;
-  }
-  if (canonicalRetryQueueExportItem(existing, true) !== canonicalRetryQueueExportItem(incoming, true)) {
+  const samePayload = canonicalRetryQueueExportItem(existing, true)
+    === canonicalRetryQueueExportItem(incoming, true);
+  if (!samePayload) {
     return null;
   }
 
@@ -816,7 +1400,14 @@ function selectRetryQueueExportWinner(
   if (existingFailureAt !== incomingFailureAt) {
     return incomingFailureAt > existingFailureAt ? incoming : existing;
   }
-  return null;
+  const existingCreatedAt = numericSortValue(existing['createdAt']);
+  const incomingCreatedAt = numericSortValue(incoming['createdAt']);
+  if (existingCreatedAt !== incomingCreatedAt) {
+    return incomingCreatedAt > existingCreatedAt ? incoming : existing;
+  }
+  return canonicalRetryQueueExportItem(existing) === canonicalRetryQueueExportItem(incoming)
+    ? existing
+    : null;
 }
 
 function retryQueueFailureRecordedAt(item: UnknownRecord): number {
@@ -849,6 +1440,10 @@ function isCanonicalProjectCursorRecord(
 
 function canonicalRetryQueueExportItem(item: UnknownRecord, omitRetryState = false): string {
   const comparable: UnknownRecord = { ...item };
+  // createdAt is a persistence lifecycle field. Refresh/rewrite can update it
+  // while the durable operation payload remains identical, so it must not
+  // turn an otherwise recoverable mirror into content divergence.
+  delete comparable['createdAt'];
   if (omitRetryState) {
     delete comparable['retryCount'];
     delete comparable['lastFailure'];
@@ -862,15 +1457,15 @@ function canonicalRetryQueueExportItem(item: UnknownRecord, omitRetryState = fal
 }
 
 function throwRetryQueueExportDivergence(
-  item: UnknownRecord,
-  existing: RetryQueueExportEntry,
-  source: RetryQueueExportSource,
+  _item: UnknownRecord,
+  _existing: RetryQueueExportEntry,
+  _source: RetryQueueExportSource,
 ): never {
-  const id = nonEmptyString(item['id']) ?? 'missing-id';
-  const operationId = nonEmptyString(item['operationId']) ?? 'missing-operationId';
-  throw new Error(
-    `RetryQueue export divergence for id ${id}, operationId ${operationId} between ${existing.source} and ${source}`,
-  );
+  const error = new Error('RetryQueue export divergence between persisted sources') as Error & {
+    code: typeof RETRY_QUEUE_EXPORT_DIVERGENCE_CODE;
+  };
+  error.code = RETRY_QUEUE_EXPORT_DIVERGENCE_CODE;
+  throw error;
 }
 
 function compareRetryQueueItems(left: UnknownRecord, right: UnknownRecord): number {
@@ -907,18 +1502,122 @@ function isUnknownRecord(value: unknown): value is UnknownRecord {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function stableStringify(value: unknown): string {
-  if (Array.isArray(value)) {
-    return `[${value.map(item => stableStringify(item)).join(',')}]`;
+/**
+ * Iterative canonical JSON for export winner selection.
+ *
+ * Output keeps the previous recursive contract (sorted object keys, undefined object keys dropped,
+ * array holes rendered as empty slots, JSON.stringify primitives) and adds:
+ * - Date uses Date.prototype.getTime/toISOString via .call (valid -> ISO string, invalid -> null);
+ *   own toJSON/toISOString overrides are never invoked.
+ * - Every emitted node, including repeated shared references, counts against the row scan budget.
+ *   Overrun throws the existing typed fatal verdict instead of expanding without bound.
+ */
+export function stableStringify(value: unknown): string {
+  type ValueFrame = { kind: 'value'; value: unknown; depth: number; pathLength: number };
+  type ArrayFrame = {
+    kind: 'array'; value: unknown[]; depth: number; pathLength: number; index: number; parts: string[];
+  };
+  type ObjectFrame = {
+    kind: 'object'; value: Record<string, unknown>; depth: number; pathLength: number; index: number;
+    keys: string[]; parts: string[]; pendingKey: string | null;
+  };
+  const stack: Array<ValueFrame | ArrayFrame | ObjectFrame> = [];
+  let nodes = 0;
+  let output = '';
+
+  const deliver = (text: string): void => {
+    const parent = stack[stack.length - 1];
+    if (!parent) {
+      output = text;
+      return;
+    }
+    if (parent.kind === 'array') {
+      parent.parts.push(text);
+      return;
+    }
+    if (parent.kind !== 'object') return;
+    const key = parent.pendingKey ?? '';
+    parent.pendingKey = null;
+    parent.parts.push(`${JSON.stringify(key)}:${text}`);
+  };
+
+  const enter = (frame: ValueFrame): void => {
+    nodes += 1;
+    if (nodes > RETRY_QUEUE_ROW_BUDGET.maxNodes) throw createRetryQueueRowFatalError('nodes-limit');
+    if (frame.depth > RETRY_QUEUE_ROW_BUDGET.maxDepth) throw createRetryQueueRowFatalError('depth-limit');
+    if (frame.pathLength > RETRY_QUEUE_ROW_BUDGET.maxPathLength) throw createRetryQueueRowFatalError('path-length');
+    const current = frame.value;
+    if (current instanceof Date) {
+      // Native prototype calls only: an own toJSON/toISOString override is never invoked.
+      const time = Date.prototype.getTime.call(current);
+      deliver(Number.isFinite(time) ? JSON.stringify(Date.prototype.toISOString.call(current)) : 'null');
+      return;
+    }
+    if (current === null || typeof current !== 'object') {
+      deliver(JSON.stringify(current) ?? 'undefined');
+      return;
+    }
+    if (Array.isArray(current)) {
+      if (current.length === 0) {
+        deliver('[]');
+        return;
+      }
+      stack.push({
+        kind: 'array', value: current, depth: frame.depth, pathLength: frame.pathLength, index: 0, parts: [],
+      });
+      return;
+    }
+    const record = current as Record<string, unknown>;
+    const keys = Object.keys(record).filter(key => record[key] !== undefined).sort();
+    if (keys.length === 0) {
+      deliver('{}');
+      return;
+    }
+    stack.push({
+      kind: 'object', value: record, depth: frame.depth, pathLength: frame.pathLength, index: 0, keys, parts: [], pendingKey: null,
+    });
+  };
+
+  stack.push({ kind: 'value', value, depth: 0, pathLength: 1 });
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    if (frame.kind === 'value') {
+      stack.pop();
+      enter(frame);
+      continue;
+    }
+    if (frame.kind === 'array') {
+      if (frame.index < frame.value.length) {
+        const index = frame.index;
+        frame.index += 1;
+        // JSON turns holes and explicit undefined elements into null; routing through a value
+        // frame keeps node/depth/path budget checks in one place.
+        const element = frame.value[index];
+        stack.push({
+          kind: 'value',
+          value: element === undefined ? null : element,
+          depth: frame.depth + 1,
+          pathLength: frame.pathLength + 2 + String(index).length,
+        });
+        continue;
+      }
+      stack.pop();
+      deliver(`[${frame.parts.join(',')}]`);
+      continue;
+    }
+    if (frame.index < frame.keys.length) {
+      const key = frame.keys[frame.index];
+      frame.index += 1;
+      frame.pendingKey = key;
+      stack.push({
+        kind: 'value', value: frame.value[key], depth: frame.depth + 1, pathLength: frame.pathLength + 1 + key.length,
+      });
+      continue;
+    }
+    stack.pop();
+    deliver(`{${frame.parts.join(',')}}`);
   }
-  if (isUnknownRecord(value)) {
-    return `{${Object.keys(value)
-      .filter(key => value[key] !== undefined)
-      .sort()
-      .map(key => `${JSON.stringify(key)}:${stableStringify(value[key])}`)
-      .join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'undefined';
+  return output;
 }
 
 function formatError(error: unknown): string {

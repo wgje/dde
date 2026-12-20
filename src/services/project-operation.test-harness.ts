@@ -7,6 +7,7 @@ import {
   ProjectSaveFlightCoordinatorService,
   RetryQueueService,
   TaskSyncOperationsService,
+  type RetryQueueItem,
   type SyncConflictData,
 } from '../core-bridge';
 import type { Project } from '../models';
@@ -86,11 +87,18 @@ export interface ProjectOperationServiceSpecContext {
     enqueueDurably: MockFn;
     enqueueForOwner: MockFn;
     discardActions: MockFn;
+    getPendingActionsForProject: MockFn;
+    getCurrentOwnerStorageLoadState: Mock<() => 'loading' | 'loaded' | 'unknown'>;
+    getProjectPendingWriteState: Mock<(projectId: string, ownerUserId: string) => 'pending' | 'clear' | 'unknown'>;
+    invalidateProjectMutationView: MockFn;
     settleProjectDeleteSuccessForOwner: MockFn;
   };
   mockRetryQueue: {
     removeByProjectIdForOwner: MockFn;
     removeByProjectId: MockFn;
+    hasProjectRetryForOwner: MockFn;
+    getProjectPendingWriteState: Mock<(projectId: string, ownerUserId: string) => 'pending' | 'clear' | 'unknown'>;
+    getOwnerItemsSnapshot: Mock<(ownerUserId: string) => { status: 'unknown' } | { status: 'ready'; items: RetryQueueItem[] }>;
   };
   mockConflictStorage: {
     getConflict: MockFn;
@@ -245,11 +253,18 @@ function createProjectOperationMocks(): ProjectOperationMocks {
       enqueueDurably: vi.fn().mockResolvedValue('queued-action-id'),
       enqueueForOwner: vi.fn().mockResolvedValue('queued-old-owner'),
       discardActions: vi.fn(),
+      getPendingActionsForProject: vi.fn(() => []),
+      getCurrentOwnerStorageLoadState: vi.fn(() => 'loaded' as const),
+      getProjectPendingWriteState: vi.fn(() => 'clear' as const),
+      invalidateProjectMutationView: vi.fn(),
       settleProjectDeleteSuccessForOwner: vi.fn().mockResolvedValue(1),
     },
     mockRetryQueue: {
       removeByProjectIdForOwner: vi.fn(),
       removeByProjectId: vi.fn(),
+      hasProjectRetryForOwner: vi.fn(() => false),
+      getProjectPendingWriteState: vi.fn(() => 'clear' as const),
+      getOwnerItemsSnapshot: vi.fn(() => ({ status: 'ready' as const, items: [] as RetryQueueItem[] })),
     },
     mockConflictStorage: {
       getConflict: vi.fn().mockResolvedValue(null),

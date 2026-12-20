@@ -1,0 +1,339 @@
+{
+  "format": "NANOFLOW_PRODUCTION_RELEASE_RECEIPT_V1",
+  "releaseId": "20261216-widget-summary-binding-finalize",
+  "generatedAtUtc": "2026-12-16T10:46:12.233Z",
+  "targetProjectRef": "fkhihclpghmmtbbywvoj",
+  "sourceGitSha": "d2651474abb66eb20b3c06c89bb76f854d927256",
+  "reviewHeadGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
+  "preReleaseManifest": {
+    "path": "scripts/release-manifests/20261216-widget-summary-binding-finalize.json",
+    "sha256": "ab242e392d0d15ca7a8a2db162cd247761377e2c45bebc6e0ed80475d2134cfa",
+    "bytes": 17477,
+    "frozenBeforeApply": true,
+    "modifiedByThisReceipt": false
+  },
+  "execution": {
+    "method": "direct-supabase-mcp-apply_migration",
+    "migrationName": "widget_summary_binding_finalize",
+    "sourcePath": "supabase/migrations/20261216010000_widget_summary_binding_finalize.sql",
+    "sourceBytes": 4435,
+    "sourceSha256": "40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607",
+    "sourceSqlMd5": "e18563931d25fecfe660bd8de9e2a04f",
+    "applyMigrationReturnedLedgerIdentity": false,
+    "identitySource": "post-apply read-only execute_sql readback matched by migration name, post-baseline version, statement count, and joined-LF SHA-256"
+  },
+  "migration": {
+    "sourceVersion": "20261216010000",
+    "serverLedgerVersion": "20261216104035",
+    "serverLedgerName": "widget_summary_binding_finalize",
+    "statementCount": 1,
+    "statementsTextMd5": "8c30eda00e2bb0e5f6f349b1d5de568a",
+    "joinedLfMd5": "e18563931d25fecfe660bd8de9e2a04f",
+    "joinedLfSha256": "40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607",
+    "statementsPgArraySha256": "6f3515e967235a0dc32aff2add927b685262f6c31f91b280433e891a775340a9",
+    "sourceBytesExactlyMatchRemoteJoinedLf": true
+  },
+  "ledgerReadback": {
+    "capturedAtUtc": "2026-12-16T10:41:44.972018+00:00",
+    "sourceTool": "mcp__supabase.execute_sql",
+    "resultBoundaryId": "f6d3f9b4-507f-45e8-946e-81a472ecb80e",
+    "beforeRows": 253,
+    "afterRows": 254,
+    "maxVersion": "20261216104035",
+    "prefixRowCount": 253,
+    "prefixLedgerContentMd5": "e6faeb4e757d2b54bf3c0fe52a7220d8",
+    "ledgerContentMd5": "f9759cbd09f29a95d18ea007f22d8ce8",
+    "canonicalRowsSha256": "4816675C1B5A535658B5B4771F71E9C339C827981E605DC8061C2398C2163742",
+    "productionWritesByReadback": 0
+  },
+  "rpcReadback": {
+    "signature": "public.finalize_widget_summary_binding(uuid,uuid,text,text,text,text,boolean,integer,jsonb,uuid,text)",
+    "owner": "postgres",
+    "securityDefiner": true,
+    "config": [
+      "search_path=\"\""
+    ],
+    "acl": "{postgres=X/postgres,service_role=X/postgres}",
+    "aclGrants": [
+      {
+        "grantee": "postgres",
+        "privilege": "EXECUTE"
+      },
+      {
+        "grantee": "service_role",
+        "privilege": "EXECUTE"
+      }
+    ],
+    "serviceRoleExecute": true,
+    "anonExecute": false,
+    "authenticatedExecute": false,
+    "definitionSha256": "3e29f4a287778fa357cf9ff2012e3e36409b50ed14d07a6cc241ab1da7bb6733",
+    "prosrcMd5": "4e19ac3755fc026493c03a08d2cefa28"
+  },
+  "postgrestSchemaCacheProbe": {
+    "status": "PASS",
+    "localEvidencePath": "D:/Tools/artemis-local/selected-widget-finalize-release-20261216/postgrest-cache-probe.json",
+    "localEvidenceSha256": "400fc8b5348a70e658ffa59f91185b1a8a6d4cfb5dbcd4df9743e33c4b5cea6a",
+    "startedAtUtc": "2026-12-16T10:43:54.939Z",
+    "finishedAtUtc": "2026-12-16T10:43:56.997Z",
+    "requestMethod": "POST",
+    "rpcName": "finalize_widget_summary_binding",
+    "requestParameterNames": [
+      "p_device_id",
+      "p_user_id",
+      "p_platform",
+      "p_installation_id",
+      "p_secret_hash",
+      "p_token_hash",
+      "p_require_null_token_hash",
+      "p_binding_generation",
+      "p_capabilities",
+      "p_instance_id",
+      "p_host_instance_id"
+    ],
+    "allRequestValuesNull": true,
+    "credentialMetadata": {
+      "source": "existing SUPABASE_ACCESS_TOKEN -> Management API api-keys reveal, in memory only",
+      "type": "legacy",
+      "name": "service_role",
+      "valuePersisted": false
+    },
+    "httpStatus": 200,
+    "observedResponseStatus": "device_mismatch",
+    "responseBodySha256": "85fa339d856061fc3f1374cd47e94008f7e509cc4509b2e5ada174a9e1582a53",
+    "schemaCacheMissPgrst202": false,
+    "productionWritesByProbe": 0
+  },
+  "identityPreservation": {
+    "preApply": {
+      "capturedAtUtc": "2026-12-16T10:38:07.102Z",
+      "widgetDeviceCount": 16,
+      "widgetDeviceIdDigest": "54099e5e805b9a3de66594db361d3547",
+      "widgetInstanceCount": 34,
+      "widgetInstanceIdDigest": "73e88d66d088ca5c89bd98ab6eeb834a"
+    },
+    "postApplyAndProbe": {
+      "capturedAtUtc": "2026-12-16T10:44:32.489438+00:00",
+      "sourceTool": "mcp__supabase.execute_sql",
+      "resultBoundaryId": "c00d5620-31a8-470d-a406-10363b61c5f3",
+      "widgetDeviceCount": 16,
+      "widgetDeviceIdDigest": "54099e5e805b9a3de66594db361d3547",
+      "widgetInstanceCount": 34,
+      "widgetInstanceIdDigest": "73e88d66d088ca5c89bd98ab6eeb834a"
+    },
+    "unchanged": true
+  },
+  "edgeStateAfterProbe": {
+    "deployedByThisReceipt": false,
+    "widgetSummary": {
+      "status": "ACTIVE",
+      "version": 20,
+      "verify_jwt": false,
+      "ezbr_sha256": "315565c8dd6d54cafe22c299f9e74c17163158fe1bb8ec3f0424d85340c54f35"
+    },
+    "widgetBootstrapTicket": {
+      "status": "ACTIVE",
+      "version": 1,
+      "verify_jwt": false,
+      "ezbr_sha256": "9414ada860c7d1a2d3139f7fb8dbcb99c649db8b7e3b146cbc83d62f7673be35"
+    },
+    "note": "Historical state at cache-probe time before root direct-MCP deployment; no Edge deployment was performed by this readback agent."
+  },
+  "productionWrites": {
+    "migrationApplications": 1,
+    "edgeDeployments": 2,
+    "webDeployments": 0,
+    "readbackWritesByAgent": 0,
+    "postgrestProbeWrites": 0,
+    "postDeploySmokeBusinessWrites": 0,
+    "note": "Root applied the migration and deployed both Edge functions by direct Supabase MCP after cache PASS. Agent actions were read-only except the missing-auth summary smoke may increment the operational IP rate-limit counter; no business entity, widget binding, or instance data was written."
+  },
+  "productionProof": false,
+  "remainingReleaseGates": [
+    "Authenticated Android widget binding/summary acceptance has not been completed; missing-auth smoke is not business proof.",
+    "Preserve productionProof=false until deployment, readback, smoke, and owner acceptance evidence are complete."
+  ],
+  "updatedAtUtc": "2026-12-16T11:00:35.524Z",
+  "edgeDeploymentReadback": {
+    "executedBy": "root via DIRECT_MCP after cache PASS",
+    "localEvidencePath": "D:/Tools/artemis-local/selected-widget-finalize-release-20261216/edge-direct-deploy-readback.json",
+    "localEvidenceSha256": "d9185aa1dd7bd49f133983ed19676de04dfd08d983c47847b2e9b91e7d70d3d1",
+    "evidenceFileMtimeUtc": "2026-12-16T10:54:46.906Z",
+    "targetProjectRef": "fkhihclpghmmtbbywvoj",
+    "sourceGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
+    "method": "DIRECT_MCP",
+    "edgeDeployments": 2,
+    "sourceParity": {
+      "totalFiles": 10,
+      "matchedFiles": 10,
+      "allMatched": true,
+      "files": [
+        {
+          "slug": "widget-summary",
+          "name": "supabase/functions/widget-summary/index.ts",
+          "deployedName": "functions/widget-summary/index.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-summary",
+          "name": "supabase/functions/_shared/widget-common.ts",
+          "deployedName": "functions/_shared/widget-common.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-summary",
+          "name": "supabase/functions/_shared/cors-headers.ts",
+          "deployedName": "functions/_shared/cors-headers.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-summary",
+          "name": "supabase/functions/_shared/widget-normalization.ts",
+          "deployedName": "functions/_shared/widget-normalization.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-summary",
+          "name": "supabase/functions/widget-summary/summary-version.ts",
+          "deployedName": "functions/widget-summary/summary-version.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-bootstrap-ticket",
+          "name": "supabase/functions/widget-bootstrap-ticket/index.ts",
+          "deployedName": "functions/widget-bootstrap-ticket/index.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-bootstrap-ticket",
+          "name": "supabase/functions/_shared/widget-common.ts",
+          "deployedName": "functions/_shared/widget-common.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-bootstrap-ticket",
+          "name": "supabase/functions/_shared/cors-headers.ts",
+          "deployedName": "functions/_shared/cors-headers.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-bootstrap-ticket",
+          "name": "supabase/functions/_shared/widget-normalization.ts",
+          "deployedName": "functions/_shared/widget-normalization.ts",
+          "matches": true
+        },
+        {
+          "slug": "widget-bootstrap-ticket",
+          "name": "supabase/functions/widget-bootstrap-ticket/bootstrap-ticket-codec.ts",
+          "deployedName": "functions/widget-bootstrap-ticket/bootstrap-ticket-codec.ts",
+          "matches": true
+        }
+      ]
+    },
+    "functions": [
+      {
+        "slug": "widget-summary",
+        "id": "9b990dac-0fb0-490f-b746-5f96db2dd981",
+        "status": "ACTIVE",
+        "version": 21,
+        "verify_jwt": false,
+        "ezbr_sha256": "5b9a0332091065c083c253bab783641334949792169ac85b03dcfc048cb788e6",
+        "candidateRootSha256": "ada942477c464fea2432f5a12f1e15b203edc787c775491d16b41216dae30555"
+      },
+      {
+        "slug": "widget-bootstrap-ticket",
+        "id": "961ca4bf-0cad-4db9-8071-ad2628d58526",
+        "status": "ACTIVE",
+        "version": 2,
+        "verify_jwt": false,
+        "ezbr_sha256": "6496db31b901672ee15ccded7c2ab10834a3d96c40221f7a8e3e3e853a4d288f",
+        "candidateRootSha256": "700253780b613d4cbcf2e96fd93b13947db68dae6e2e3238d7129d516596f9c8"
+      }
+    ],
+    "productionBusinessWorkflowAcceptance": "PENDING"
+  },
+  "postDeployReadOnlyHttpSmoke": {
+    "status": "PASS",
+    "localEvidencePath": "D:/Tools/artemis-local/selected-widget-finalize-release-20261216/postdeploy-http-smoke.json",
+    "localEvidenceSha256": "f8ee4777b34c7500a8ac7760204d0392aeacffc06a6748ec446acc635098653a",
+    "startedAtUtc": "2026-12-16T10:59:19.436Z",
+    "finishedAtUtc": "2026-12-16T10:59:22.841Z",
+    "canonicalOrigin": "https://nanoflow.pages.dev",
+    "credentialsUsed": false,
+    "productionBusinessWritesBySmoke": 0,
+    "checks": [
+      {
+        "slug": "widget-summary",
+        "options": {
+          "httpStatus": 200,
+          "canonicalOriginEchoed": true,
+          "preflightAccepted": true
+        },
+        "missingCredentials": {
+          "httpStatus": 401,
+          "responseCode": "WIDGET_TOKEN_REQUIRED",
+          "rejected": true,
+          "expectedCodeMatched": true,
+          "operationalRateLimitCounterMayIncrement": true
+        },
+        "allPassed": true
+      },
+      {
+        "slug": "widget-bootstrap-ticket",
+        "options": {
+          "httpStatus": 200,
+          "canonicalOriginEchoed": true,
+          "preflightAccepted": true
+        },
+        "missingCredentials": {
+          "httpStatus": 401,
+          "responseCode": "AUTH_REQUIRED",
+          "rejected": true,
+          "expectedCodeMatched": true,
+          "operationalRateLimitCounterMayIncrement": false
+        },
+        "allPassed": true
+      }
+    ],
+    "noBusinessWriteVerification": {
+      "preSmokeWidgetDeviceCount": 16,
+      "postSmokeWidgetDeviceCount": 16,
+      "preSmokeWidgetDeviceIdDigest": "54099e5e805b9a3de66594db361d3547",
+      "postSmokeWidgetDeviceIdDigest": "54099e5e805b9a3de66594db361d3547",
+      "preSmokeWidgetInstanceCount": 34,
+      "postSmokeWidgetInstanceCount": 34,
+      "preSmokeWidgetInstanceIdDigest": "73e88d66d088ca5c89bd98ab6eeb834a",
+      "postSmokeWidgetInstanceIdDigest": "73e88d66d088ca5c89bd98ab6eeb834a",
+      "allBusinessIdentityDigestsUnchanged": true,
+      "note": "The widget-summary missing-auth request may increment its operational IP rate-limit counter before bearer-token validation; no business entity or widget state was written."
+    },
+    "authenticatedBusinessAcceptanceProven": false,
+    "note": "OPTIONS and missing-auth 401 responses prove only CORS/auth-boundary behavior. They do not prove authenticated widget binding, summary retrieval, actions, or any business workflow."
+  },
+  "postDeployDatabaseReadback": {
+    "capturedAtUtc": "2026-12-16T10:59:36.143922+00:00",
+    "sourceTool": "mcp__supabase.execute_sql",
+    "resultBoundaryId": "0312f851-5298-418a-a0e4-b4d3f881a058",
+    "ledgerRowCount": 254,
+    "ledgerMaxVersion": "20261216104035",
+    "widgetDeviceCount": 16,
+    "widgetDeviceIdDigest": "54099e5e805b9a3de66594db361d3547",
+    "widgetInstanceCount": 34,
+    "widgetInstanceIdDigest": "73e88d66d088ca5c89bd98ab6eeb834a",
+    "businessIdentityDigestsUnchanged": true,
+    "rpcAclEvidence": {
+      "resultBoundaryId": "7c2e39c5-7371-4492-b601-e80c8be5bb25",
+      "owner": "postgres",
+      "securityDefiner": true,
+      "config": [
+        "search_path=\"\""
+      ],
+      "acl": "{postgres=X/postgres,service_role=X/postgres}",
+      "serviceRoleExecute": true,
+      "anonExecute": false,
+      "authenticatedExecute": false,
+      "definitionSha256": "3e29f4a287778fa357cf9ff2012e3e36409b50ed14d07a6cc241ab1da7bb6733",
+      "prosrcMd5": "4e19ac3755fc026493c03a08d2cefa28"
+    }
+  }
+}

@@ -52,14 +52,29 @@ describe('resolveStartupEntryIntent', () => {
     });
   });
 
-  it('should keep widget gate entry ids scoped to gate mutation intents', () => {
-    expect(resolveStartupEntryIntent(`/projects?entry=widget&intent=mark-gate-read&widgetGateEntryId=${gateEntryId}`)).toEqual({
-      entry: 'widget',
-      intent: 'mark-gate-read',
-      rawIntent: 'mark-gate-read',
-      widgetGateEntryId: gateEntryId,
-    });
+  it('degrades widget gate mutation intents to read-only navigation for every entry source', () => {
+    for (const entry of ['shortcut', 'widget', 'twa'] as const) {
+      expect(resolveStartupEntryIntent(
+        `/projects?entry=${entry}&intent=mark-gate-read&widgetGateEntryId=${gateEntryId}`,
+      )).toEqual({
+        entry,
+        intent: 'open-focus-tools',
+        rawIntent: 'mark-gate-read',
+        widgetGateEntryId: null,
+      });
 
+      expect(resolveStartupEntryIntent(
+        `/projects?entry=${entry}&intent=mark-gate-complete&widgetGateEntryId=${gateEntryId}`,
+      )).toEqual({
+        entry,
+        intent: 'open-focus-tools',
+        rawIntent: 'mark-gate-complete',
+        widgetGateEntryId: null,
+      });
+    }
+  });
+
+  it('should never attach a widget gate entry id to a non-mutation intent', () => {
     expect(resolveStartupEntryIntent(`/projects?entry=widget&intent=open-workspace&widgetGateEntryId=${gateEntryId}`)).toEqual({
       entry: 'widget',
       intent: 'open-workspace',
@@ -107,7 +122,7 @@ describe('normalizeStartupEntryIntent', () => {
     });
   });
 
-  it('should keep persisted widget gate entry ids scoped to gate mutation intents', () => {
+  it('normalizes persisted legacy widget gate mutation intents to read-only navigation', () => {
     expect(normalizeStartupEntryIntent({
       entry: 'widget',
       intent: 'mark-gate-complete',
@@ -115,9 +130,9 @@ describe('normalizeStartupEntryIntent', () => {
       widgetGateEntryId: gateEntryId,
     })).toEqual({
       entry: 'widget',
-      intent: 'mark-gate-complete',
+      intent: 'open-focus-tools',
       rawIntent: 'mark-gate-complete',
-      widgetGateEntryId: gateEntryId,
+      widgetGateEntryId: null,
     });
 
     expect(normalizeStartupEntryIntent({
@@ -199,6 +214,21 @@ describe('hasAndroidWidgetBootstrapFlag', () => {
   it('should detect Android widget bootstrap markers', () => {
     expect(hasAndroidWidgetBootstrapFlag('/projects?entry=twa&widgetBootstrap=1')).toBe(true);
     expect(hasAndroidWidgetBootstrapFlag('/projects?entry=twa')).toBe(false);
+    expect(hasAndroidWidgetBootstrapFlag(
+      '/projects?entry=twa&widgetBootstrap=1&widgetBootstrap=0',
+    )).toBe(true);
+    expect(hasAndroidWidgetBootstrapFlag(
+      '/projects?entry=twa&widgetBootstrap=0&widgetBootstrap=1',
+    )).toBe(true);
+    expect(hasAndroidWidgetBootstrapFlag(
+      '/projects?entry=twa&widgetBootstrap=0&widgetBootstrap=0',
+    )).toBe(false);
+    expect(hasAndroidWidgetBootstrapFlag(
+      'https://nanoflow.test/?entry=twa&widgetBootstrap=1#/projects?entry=twa&widgetBootstrap=0',
+    )).toBe(false);
+    expect(hasAndroidWidgetBootstrapFlag(
+      'https://nanoflow.test/?entry=twa&widgetBootstrap=1#/projects',
+    )).toBe(true);
   });
 });
 
@@ -227,5 +257,134 @@ describe('normalizeAndroidWidgetBootstrapRequest', () => {
       bootstrapNonce: '44444444-4444-4444-8444-444444444444',
       pendingPushToken: 'fcm-token',
     });
+  });
+});
+
+
+describe('Android widget bootstrap ticket envelope', () => {
+  const ticketId = '66666666-6666-4666-8666-666666666666';
+  const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const ticket = `v1.${'a'.repeat(16)}.${'b'.repeat(48)}`;
+
+  function ticketRoute(overrides: Record<string, string | null> = {}): string {
+    const params = new URLSearchParams({
+      entry: 'twa',
+      intent: 'open-workspace',
+      widgetBootstrap: '1',
+      widgetBootstrapReturnUri: 'nanoflow-widget://bootstrap',
+      widgetInstallationId: '11111111-1111-4111-8111-111111111111',
+      widgetDeviceId: '22222222-2222-4222-8222-222222222222',
+      widgetClientVersion: 'android-widget/0.1.3',
+      widgetInstanceId: '33333333-3333-4333-8333-333333333333',
+      widgetHostInstanceId: '42',
+      widgetSizeBucket: '4x2',
+      widgetBootstrapNonce: '44444444-4444-4444-8444-444444444444',
+      widgetBootstrapPhase: 'register',
+      widgetOriginOwnerUserId: ownerId,
+      widgetBootstrapTicket: ticket,
+      widgetBootstrapTicketId: ticketId,
+    });
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === null) params.delete(key);
+      else params.set(key, value);
+    }
+    return `/projects?${params.toString()}`;
+  }
+
+  function fullUrlRoute(hashPrefix: '#/' | '#!/'): string {
+    const route = ticketRoute();
+    return `https://nanoflow.pages.dev/?ts=cache-bust&ngsw-bypass=${hashPrefix}${route.slice(1)}`;
+  }
+
+  it('parses a ticket request without any raw device secret or push token', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute())).toEqual({
+      callbackUri: 'nanoflow-widget://bootstrap',
+      installationId: '11111111-1111-4111-8111-111111111111',
+      deviceId: '22222222-2222-4222-8222-222222222222',
+      deviceSecret: null,
+      clientVersion: 'android-widget/0.1.3',
+      instanceId: '33333333-3333-4333-8333-333333333333',
+      hostInstanceId: '42',
+      sizeBucket: '4x2',
+      bootstrapNonce: '44444444-4444-4444-8444-444444444444',
+      pendingPushToken: null,
+      originOwnerUserId: ownerId,
+      bootstrapPhase: 'register',
+      bootstrapTicket: ticket,
+      bootstrapTicketId: ticketId,
+    });
+  });
+
+  it('allows owner-context without a pinned owner', () => {
+    const request = resolveAndroidWidgetBootstrapRequest(ticketRoute({
+      widgetBootstrapPhase: 'owner-context',
+      widgetOriginOwnerUserId: null,
+    }));
+    expect(request?.bootstrapPhase).toBe('owner-context');
+    expect(request?.originOwnerUserId).toBeUndefined();
+    expect(request?.bootstrapTicket).toBe(ticket);
+  });
+
+  it('rejects mixed ticket plus secret or push token', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetDeviceSecret: 'legacy-secret' }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetPendingPushToken: 'push-token' }))).toBeNull();
+  });
+
+  it('rejects incomplete, malformed, and duplicate ticket fields', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(`${ticketRoute()}&widgetBootstrap=0`)).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(`${ticketRoute()}&widgetBootstrap=1`)).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicketId: null }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicket: null }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapPhase: null }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicketId: 'ABCDEF12-3456-4789-8ABC-DEF123456789' }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetDeviceId: 'AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA' }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapTicket: 'v1.bad.bad' }))).toBeNull();
+    expect(resolveAndroidWidgetBootstrapRequest(`${ticketRoute()}&widgetBootstrapTicket=${encodeURIComponent(ticket)}`)).toBeNull();
+  });
+
+  it('reads bootstrap params from a full URL hash without treating top-level cache params as the route query', () => {
+    for (const hashPrefix of ['#/', '#!/'] as const) {
+      const route = fullUrlRoute(hashPrefix);
+      expect(resolveStartupEntryIntent(route)?.androidWidgetBootstrap).toBe(true);
+      expect(resolveAndroidWidgetBootstrapRequest(route)).toMatchObject({
+        installationId: '11111111-1111-4111-8111-111111111111',
+        bootstrapPhase: 'register',
+        originOwnerUserId: ownerId,
+        bootstrapTicket: ticket,
+      });
+    }
+  });
+
+  it('accepts the legacy widgetOwnerUserId input for register bootstrap', () => {
+    const request = resolveAndroidWidgetBootstrapRequest(ticketRoute({
+      widgetOriginOwnerUserId: null,
+      widgetOwnerUserId: ownerId,
+    }));
+
+    expect(request?.bootstrapPhase).toBe('register');
+    expect(request?.originOwnerUserId).toBe(ownerId);
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({
+      widgetOwnerUserId: ownerId,
+    }))?.originOwnerUserId).toBe(ownerId);
+  });
+
+  it('rejects conflicting canonical and legacy owner parameters', () => {
+    expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({
+      widgetOwnerUserId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+    }))).toBeNull();
+  });
+
+  it('rejects duplicate legacy owner parameters', () => {
+    const route = `${ticketRoute({ widgetOriginOwnerUserId: null })}&widgetOwnerUserId=${ownerId}&widgetOwnerUserId=${ownerId}`;
+    expect(resolveAndroidWidgetBootstrapRequest(route)).toBeNull();
+  });
+
+  it('normalizes the persisted ticket request without changing its identity', () => {
+    const request = resolveAndroidWidgetBootstrapRequest(ticketRoute());
+    expect(normalizeAndroidWidgetBootstrapRequest({ ...request })).toEqual(request);
+    expect(normalizeAndroidWidgetBootstrapRequest({
+      ...request,
+      deviceSecret: 'legacy-secret',
+    })).toBeNull();
   });
 });

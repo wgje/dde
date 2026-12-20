@@ -1,7 +1,9 @@
 import { inject, Injector, runInInjectionContext } from '@angular/core';
-import { CanActivateFn, CanDeactivateFn, Routes } from '@angular/router';
+import { CanActivateFn, CanDeactivateFn, Routes, UrlMatcher } from '@angular/router';
 import { firstValueFrom, isObservable } from 'rxjs';
 import { environment } from './environments/environment';
+import { ProjectShellComponent } from './app/core/shell/project-shell.component';
+import { WorkspaceShellComponent } from './workspace-shell.component';
 
 import { developmentPreviewRoutes } from './app/dev-preview/demo-preview-routes';
 export { developmentPreviewRoutes } from './app/dev-preview/demo-preview-routes';
@@ -131,6 +133,10 @@ export const projectExistsGuardLazy: CanActivateFn = async (route, state) => {
     return false;
   }
 };
+export const projectExistsGuardWhenPresentLazy: CanActivateFn = (route, state) => {
+  if (!route.params['projectId']) return true;
+  return projectExistsGuardLazy(route, state);
+};
 
 export const unsavedChangesGuardLazy: CanDeactivateFn<unknown> = async (
   component,
@@ -154,7 +160,7 @@ export const unsavedChangesGuardLazy: CanDeactivateFn<unknown> = async (
  * 支持项目深度链接和视图状态保持
  * 
  * 路由结构：
- * - /projects - 项目列表（AppComponent）
+ * - /projects - 项目列表（WorkspaceShell + ProjectShell）
  * - /projects/:projectId - 项目视图外壳（ProjectShellComponent）
  *   - /projects/:projectId/text - 文本视图模式（子路由）
  *   - /projects/:projectId/flow - 流程图模式（子路由）
@@ -176,42 +182,57 @@ export const unsavedChangesGuardLazy: CanDeactivateFn<unknown> = async (
  * 2. 避免「幽灵数据」问题 - 无需处理匿名数据到正式账户的迁移
  * 3. 保障数据安全 - 防止未授权访问和垃圾数据注入
  */
+const matchProjectShellPath: UrlMatcher = (segments) => {
+  const projectSegment = segments[0];
+  if (!projectSegment) {
+    return { consumed: [] };
+  }
+  return {
+    consumed: [projectSegment],
+    posParams: { projectId: projectSegment },
+  };
+};
+
+const workspaceShellChildren: Routes = [
+  // 根/列表与项目路径共用同一个 ProjectShell 路由身份；仅项目参数存在时运行项目守卫。
+  {
+    matcher: matchProjectShellPath,
+    canActivate: [projectExistsGuardWhenPresentLazy],
+    canDeactivate: [unsavedChangesGuardLazy],
+    component: ProjectShellComponent,
+    children: [
+      // 默认视图（无后缀路径）
+      {
+        path: '',
+        pathMatch: 'full',
+        children: [],
+      },
+      // 文本视图模式
+      { path: 'text', children: [] },
+      // 流程图模式
+      { path: 'flow', children: [] },
+      // 定位到特定任务（深度链接）
+      { path: 'task/:taskId', children: [] },
+    ],
+  },
+];
+const matchWorkspacePath: UrlMatcher = (segments) => {
+  if (segments.length === 0) {
+    return { consumed: [] };
+  }
+  if (segments[0]?.path === 'projects') {
+    return { consumed: [segments[0]] };
+  }
+  return null;
+};
+
 export const routes: Routes = [
   ...developmentPreviewRoutes(environment.production),
-  // 默认重定向到项目列表
-  { path: '', redirectTo: '/projects', pathMatch: 'full' },
-  
-  // 项目列表/主视图 - WorkspaceShell 懒加载承载重型工作区
-  { 
-    path: 'projects', 
-    canActivate: [requireAuthThenRestoreFenceGuardLazy],
-    loadComponent: () => import('./workspace-shell.component').then(m => m.WorkspaceShellComponent),
-    children: [
-      // 项目列表首页（无选中项目）
-      { 
-        path: '', 
-        pathMatch: 'full',
-        loadComponent: () => import('./app/core/shell/project-shell.component').then(m => m.ProjectShellComponent)
-      },
-      // 特定项目视图 - ProjectShellComponent 管理 text/flow 视图切换
-      // 使用父子路由避免 text/flow 切换时组件重建
-      { 
-        path: ':projectId', 
-        canActivate: [projectExistsGuardLazy],
-        canDeactivate: [unsavedChangesGuardLazy],
-        loadComponent: () => import('./app/core/shell/project-shell.component').then(m => m.ProjectShellComponent),
-        children: [
-          // 默认视图（无后缀路径）
-          { path: '', pathMatch: 'full', children: [] },
-          // 文本视图模式
-          { path: 'text', children: [] },
-          // 流程图模式
-          { path: 'flow', children: [] },
-          // 定位到特定任务（深度链接）
-          { path: 'task/:taskId', children: [] }
-        ]
-      }
-    ]
+  // 根路径和兼容路径共享同一壳实例，启动时导航不会重建工作区。
+  {
+    matcher: matchWorkspacePath,
+    component: WorkspaceShellComponent,
+    children: workspaceShellChildren,
   },
   
   // 密码重置回调页面 - 使用专门的组件处理 token

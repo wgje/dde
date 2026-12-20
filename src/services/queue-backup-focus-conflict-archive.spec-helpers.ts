@@ -2,6 +2,13 @@ import { describe, expect, it, vi } from 'vitest';
 import type { DeadLetterItem, FocusSessionPayload } from './action-queue.types';
 import type { FocusSessionRecord } from '../models/parking-dock';
 import { QueueBackupService, QUEUE_BACKUP_DB_NAME, QUEUE_BACKUP_STORE_NAME } from './queue-backup.service';
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import {
+  focusRecoveryComparisonSignature,
+  isEquivalentFocusConflictRecoveryAction,
+  isValidFocusConflictLocalReplacement,
+  payloadBoundFocusConflictReplacementOperationId,
+} from './focus-conflict-archive.helpers';
 
 export function focusConflictItem(owner = 'user-1', suffix = 'one'): DeadLetterItem {
   const record: FocusSessionRecord = {
@@ -26,6 +33,58 @@ export function focusRemoteEvidence(item: DeadLetterItem) {
   record.updatedAt = '2026-01-01T00:02:00.000Z';
   record.snapshot.savedAt = record.updatedAt;
   return { record, readAt: '2026-01-01T00:03:00.000Z' };
+}
+
+type DockEntry = FocusSessionRecord['snapshot']['entries'][number];
+
+function comparisonDockEntry(taskId: string, dockedOrder: number): DockEntry {
+  return {
+    taskId,
+    title: `Task ${taskId}`,
+    sourceProjectId: null,
+    status: 'pending_start',
+    load: 'high',
+    expectedMinutes: null,
+    waitMinutes: null,
+    waitStartedAt: null,
+    lane: 'combo-select',
+    zoneSource: 'auto',
+    isMain: dockedOrder === 1,
+    dockedOrder,
+    detail: '',
+    sourceKind: 'project-task',
+    systemSelected: false,
+    recommendedScore: null,
+  };
+}
+
+function comparisonFocusItem(): DeadLetterItem {
+  const item = focusConflictItem('user-1', 'comparison');
+  item.action.id = crypto.randomUUID();
+  item.action.operationId = crypto.randomUUID();
+  const payload = item.action.payload as FocusSessionPayload;
+  payload.record.snapshot.entries = [
+    comparisonDockEntry('task-1', 1),
+    comparisonDockEntry('task-2', 2),
+  ];
+  return item;
+}
+
+function replacementPayload(
+  item: DeadLetterItem,
+  withOptionalUndefinedFields: boolean,
+): FocusSessionPayload {
+  const payload = structuredClone(item.action.payload as FocusSessionPayload);
+  payload.record.updatedAt = '2026-01-01T00:02:00.001Z';
+  payload.record.snapshot.savedAt = payload.record.updatedAt;
+  payload.record.endedAt = null;
+  if (withOptionalUndefinedFields) {
+    const entries = payload.record.snapshot.entries as unknown as Array<Record<string, unknown>>;
+    entries[0]!.manualOrder = undefined;
+    entries[0]!.inlineArchiveStatus = undefined;
+    entries[1]!.manualOrder = undefined;
+  }
+  return payload;
 }
 
 async function rawRecord(id: string): Promise<unknown> {
@@ -136,6 +195,147 @@ export function registerQueueBackupFocusConflictArchiveSpecs(getService: () => Q
         .toEqual({ status: 'rejected', reason: 'identity-conflict' });
       expect(await rawRecord(service.getFocusConflictArchiveRecordId('user-1'))).toEqual(archiveBefore);
       expect(changed).toEqual(incoming);
+    });
+
+    describe('Focus recovery comparison normalization', () => {
+      it('omits object undefined fields for wire comparison without changing exact canonicalization', () => {
+        const omitted = { entries: [{ taskId: 'task-1' }, { taskId: 'task-2' }] };
+        const explicit = {
+          entries: [
+            { taskId: 'task-1', manualOrder: undefined, inlineArchiveStatus: undefined },
+            { taskId: 'task-2', manualOrder: undefined },
+          ],
+        };
+        const before = structuredClone(explicit);
+
+        expect(focusRecoveryComparisonSignature(explicit))
+          .toBe(focusRecoveryComparisonSignature(omitted));
+        expect(canonicalizePersistedValue(explicit))
+          .not.toBe(canonicalizePersistedValue(omitted));
+        expect(focusRecoveryComparisonSignature({ optional: null }))
+          .not.toBe(focusRecoveryComparisonSignature({ optional: undefined }));
+        expect(explicit).toEqual(before);
+      });
+
+      it('matches full Focus action metadata variants without weakening exact persisted identity', () => {
+        const item = comparisonFocusItem();
+        const durableAction = item.action;
+        const memoryAction = {
+          ...structuredClone(durableAction),
+          retryQueueSupersessions: undefined,
+          payload: replacementPayload(item, true),
+        };
+        const before = structuredClone(memoryAction);
+
+        expect(focusRecoveryComparisonSignature(memoryAction))
+          .toBe(focusRecoveryComparisonSignature({
+            ...durableAction,
+            payload: replacementPayload(item, false),
+          }));
+        expect(canonicalizePersistedValue(memoryAction))
+          .not.toBe(canonicalizePersistedValue({
+            ...durableAction,
+            payload: replacementPayload(item, false),
+          }));
+        expect(memoryAction).toEqual(before);
+      });
+
+      it('accepts wire-equivalent optional snapshot omissions in replacement and recovery equivalence checks', () => {
+        const item = comparisonFocusItem();
+        const before = structuredClone(item);
+        const remote = focusRemoteEvidence(item);
+        const payload = replacementPayload(item, true);
+        const replacement = {
+          kind: 'apply-local-as-new-operation' as const,
+          operationId: payloadBoundFocusConflictReplacementOperationId(item, payload),
+          payload,
+          createdAt: '2026-01-01T00:02:01.000Z',
+        };
+        const equivalentAction = {
+          ...item.action,
+          id: crypto.randomUUID(),
+          operationId: crypto.randomUUID(),
+          payload,
+        };
+
+        expect(isValidFocusConflictLocalReplacement('user-1', item, remote, replacement)).toBe(true);
+        expect(isEquivalentFocusConflictRecoveryAction('user-1', item, equivalentAction)).toBe(true);
+        expect(item).toEqual(before);
+      });
+
+      it('rejects actual snapshot content and explicit-null differences', () => {
+        const item = comparisonFocusItem();
+        const remote = focusRemoteEvidence(item);
+        const payload = replacementPayload(item, true);
+        const changedContent = structuredClone(payload);
+        changedContent.record.snapshot.entries[0]!.title = 'Changed content';
+        const explicitNull = structuredClone(payload);
+        (explicitNull.record.snapshot.entries[0] as unknown as Record<string, unknown>).manualOrder = null;
+
+        expect(isEquivalentFocusConflictRecoveryAction('user-1', item, {
+          ...item.action,
+          id: crypto.randomUUID(),
+          operationId: crypto.randomUUID(),
+          payload: changedContent,
+        })).toBe(false);
+        expect(isEquivalentFocusConflictRecoveryAction('user-1', item, {
+          ...item.action,
+          id: crypto.randomUUID(),
+          operationId: crypto.randomUUID(),
+          payload: explicitNull,
+        })).toBe(false);
+        expect(isValidFocusConflictLocalReplacement('user-1', item, remote, {
+          kind: 'apply-local-as-new-operation',
+          operationId: payloadBoundFocusConflictReplacementOperationId(item, explicitNull),
+          payload: explicitNull,
+          createdAt: '2026-01-01T00:02:01.000Z',
+        })).toBe(false);
+      });
+
+      it('keeps payload-bound operation IDs on exact canonical provenance', () => {
+        const item = comparisonFocusItem();
+        const withoutUndefined = replacementPayload(item, false);
+        const withUndefined = replacementPayload(item, true);
+
+        expect(payloadBoundFocusConflictReplacementOperationId(item, withUndefined))
+          .not.toBe(payloadBoundFocusConflictReplacementOperationId(item, withoutUndefined));
+      });
+
+      it('rejects unsupported arrays, non-finite numbers, cycles, objects and excess depth', () => {
+        const sparse: unknown[] = new Array(2);
+        sparse[0] = 'value';
+        const withUndefinedElement: unknown[] = ['value', undefined];
+        const withExtraProperty = Object.assign(['value'], { extra: true });
+        const cyclic: Record<string, unknown> = {};
+        cyclic['self'] = cyclic;
+        const accessor = Object.defineProperty({}, 'value', {
+          enumerable: true,
+          get: () => 'value',
+        });
+        const withSymbol = [] as unknown[];
+        (withSymbol as unknown as Record<PropertyKey, unknown>)[Symbol('extra')] = true;
+
+        for (const value of [
+          sparse,
+          withUndefinedElement,
+          withExtraProperty,
+          Number.NaN,
+          Number.POSITIVE_INFINITY,
+          cyclic,
+          new Date('2026-01-01T00:00:00.000Z'),
+          new Map([['key', 'value']]),
+          accessor,
+          withSymbol,
+          new (class Unsupported { value = 1; })(),
+        ]) {
+          expect(focusRecoveryComparisonSignature(value)).toBeNull();
+        }
+
+        let atDepthLimit: Record<string, unknown> = { leaf: true };
+        for (let depth = 0; depth < 99; depth += 1) atDepthLimit = { next: atDepthLimit };
+        expect(focusRecoveryComparisonSignature(atDepthLimit)).not.toBeNull();
+        expect(focusRecoveryComparisonSignature({ next: atDepthLimit })).toBeNull();
+      });
     });
   });
 }

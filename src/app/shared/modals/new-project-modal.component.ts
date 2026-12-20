@@ -20,37 +20,43 @@ import { UI_FEEDBACK_DELAY } from '../../../config/timeout.config';
   template: `
     <div class="fixed inset-0 bg-black/30 z-50 flex items-center justify-center backdrop-blur-sm animate-fade-in p-4" (click)="close.emit()">
       <div data-testid="new-project-modal" class="bg-white dark:bg-stone-900 rounded-xl shadow-2xl w-full max-w-md p-6 animate-scale-in" (click)="$event.stopPropagation()">
-        <h2 class="text-xl font-bold mb-4 text-stone-800 dark:text-stone-200">新建项目</h2>
-        <form class="contents" (submit)="onSubmit($event)">
+        <h2 class="text-xl font-bold mb-6 text-stone-800 dark:text-stone-200">新建项目</h2>
+        <form class="grid gap-6" (submit)="onSubmit($event)">
+          <label class="nf-outlined-field">
+          <span class="nf-outlined-field-label">项目名称</span>
           <input
             #projName
             data-testid="project-name-input"
-            placeholder="项目名称"
-            class="w-full border border-stone-200 dark:border-stone-600 p-3 rounded-lg mb-4 focus:outline-none focus:ring-2 focus:ring-indigo-300 dark:focus:ring-indigo-500 text-stone-700 dark:text-stone-200 bg-white dark:bg-stone-800"
+            aria-label="项目名称"
+            class="nf-outlined-field-control"
             maxlength="50"
             spellcheck="false"
             [value]="projectName()"
             (input)="onNameInput($event)">
+          </label>
+          <label class="nf-outlined-field nf-outlined-field--multiline" style="--nf-field-textarea-height: 7rem">
+          <span class="nf-outlined-field-label">项目描述（可选）</span>
           <textarea
             #projDesc
-            placeholder="项目描述（可选）"
-            class="w-full border border-stone-200 dark:border-stone-600 p-3 rounded-lg mb-4 h-24 resize-none focus:outline-none focus:ring-2 focus:ring-indigo-300 dark:focus:ring-indigo-500 text-stone-600 dark:text-stone-300 bg-white dark:bg-stone-800"
+            aria-label="项目描述（可选）"
+            class="nf-outlined-field-control resize-none"
             maxlength="500"
             spellcheck="false"
             [value]="projectDescription()"
             (input)="onDescriptionInput($event)"></textarea>
+          </label>
           <div class="flex justify-end gap-2">
             <button
               type="button"
               (click)="close.emit()"
-              class="px-4 py-2 text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-700 rounded-lg transition-colors">
+              class="min-h-11 px-5 py-2 text-stone-600 dark:text-stone-400 hover:bg-stone-100 dark:hover:bg-stone-700 rounded-full transition-colors">
               取消
             </button>
             <button
               type="submit"
               data-testid="create-project-confirm"
               [disabled]="!canSubmit()"
-              class="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
+              class="min-h-11 px-6 py-2 bg-indigo-600 text-white rounded-full hover:bg-indigo-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed">
               创建
             </button>
           </div>

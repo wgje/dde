@@ -45,6 +45,9 @@ function makeFreshMcpProject(): string {
     path.join('contracts', 'codegraph-overlay-generation-v1.json'),
     path.join('contracts', 'codegraph-overlay-current-schema.json'),
     path.join('contracts', 'codegraph-overlay-current-generation.json'),
+    path.join('contracts', 'codegraph-overlay-current-capacity.json'),
+    path.join('contracts', 'codegraph-overlay-current-legacy-schema.json'),
+    path.join('contracts', 'codegraph-overlay-current-legacy-generation.json'),
     path.join('contracts', 'codegraph-overlay-metadata-v1-schema.json'),
     path.join('contracts', 'codegraph-overlay-metadata-v1-generation.json'),
     path.join('lib', 'codegraph-context-outcome.cjs'),
@@ -61,6 +64,9 @@ function makeFreshMcpProject(): string {
     path.join('lib', 'codegraph-nanoflow-overlay-current-graph.cjs'),
     path.join('lib', 'codegraph-nanoflow-overlay-current-supabase-android.cjs'),
     path.join('lib', 'codegraph-nanoflow-overlay-current-typescript.cjs'),
+    path.join('lib', 'codegraph-nanoflow-overlay-current-legacy-graph.cjs'),
+    path.join('lib', 'codegraph-nanoflow-overlay-current-legacy-supabase-android.cjs'),
+    path.join('lib', 'codegraph-nanoflow-overlay-current-legacy-typescript.cjs'),
     path.join('lib', 'codegraph-nanoflow-overlay-metadata-v1-graph.cjs'),
     path.join('lib', 'codegraph-overlay-generation-format.cjs'),
     path.join('lib', 'codegraph-overlay-native-codeblock-evidence.mjs'),
@@ -814,7 +820,7 @@ describe('smoke-codegraph-mcp-wrapper', () => {
     expect(logText).toContain('"failureClass":"child-spawn-missing-target"');
   }, 15_000);
 
-  it('copies current schema runtime closure into smoke roots and rejects unknown selector digests', () => {
+  it('copies current and historical schema runtime closure into smoke roots and rejects unknown selector digests', () => {
     const projectRoot = makeFreshMcpProject();
     const reader = path.join(projectRoot, 'scripts/lib/codegraph-overlay-current-receipt.cjs');
     const read = () => spawnSync(process.execPath, ['-e',
@@ -823,6 +829,16 @@ describe('smoke-codegraph-mcp-wrapper', () => {
     const first = read();
     expect(first.status, first.stderr).toBe(0);
     expect(JSON.parse(first.stdout)).toMatchObject({ ok: true });
+    const historicalDigest = '10de5b7e89f344a19ef5df869765128aa254e641b2e4b4fac5c9eeef9bf17c58';
+    const selector = path.join(projectRoot, 'scripts/lib/codegraph-overlay-current-schema.cjs');
+    const historical = spawnSync(process.execPath, ['-e',
+      'const s=require(process.argv[1]).selectOverlaySchemaProfile(process.argv[2]);' +
+      'const v=s.schema.createOverlayV1Validator({expectedProjectRoot:process.argv[3],expectedSourcePolicyDigest:s.contract.sourcePolicyDigest});' +
+      'console.log(JSON.stringify({contract:s.contract.overlaySchemaDigest,schema:s.schema.OVERLAY_V1_SCHEMA_DIGEST,validator:typeof v.write}));',
+      selector, historicalDigest, projectRoot.replaceAll('\\', '/'),
+    ], { cwd: repoRoot, encoding: 'utf8' });
+    expect(historical.status, historical.stderr).toBe(0);
+    expect(JSON.parse(historical.stdout)).toEqual({ contract: historicalDigest, schema: historicalDigest, validator: 'function' });
     const currentPath = path.join(projectRoot, '.codegraph/nanoflow-generations/CURRENT.json');
     const current = JSON.parse(fs.readFileSync(currentPath, 'utf8'));
     current.overlaySchemaDigest = 'f'.repeat(64);

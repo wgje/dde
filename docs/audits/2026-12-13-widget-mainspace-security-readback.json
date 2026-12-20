@@ -1,0 +1,83 @@
+{
+  "date": "2026-12-13",
+  "sourceBaseline": "d5f55462b5ac2e9bc30bbf78aff80ea91c269efe",
+  "sourceState": "WORKTREE_CANDIDATE",
+  "device": "a472af56",
+  "androidUser": 0,
+  "environment": {
+    "requiredChecksPassed": 5,
+    "requiredChecksTotal": 5,
+    "helper": "1.2.0",
+    "videoToolchain": "ready",
+    "proTrace": "fb15da85-fef8-4146-ac23-01ed8a20ae68",
+    "proChecks": {
+      "passed": 6,
+      "failed": 0,
+      "inconclusive": 0
+    },
+    "visibleWidgets": 5,
+    "connectedWidgets": 0
+  },
+  "nativeTests": {
+    "suites": 39,
+    "tests": 312,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0
+  },
+  "broadcastTest": {
+    "caller": "app.nanoflow.widgetlab",
+    "callerUid": 10313,
+    "delivery": "SKIPPED_PERMISSION_DENIAL",
+    "requiredPermission": "android.permission.BIND_APPWIDGET"
+  },
+  "productionProof": false,
+  "notYetProven": [
+    "physicalExactCandidateCallback",
+    "physicalAllowedWidgetMutation",
+    "phoneAdaptation",
+    "crossDeviceLatency"
+  ],
+  "sourceSha256": {
+    "android/app/src/main/AndroidManifest.xml": "de3f8e506094f5a164320c3665590cdd90b516170dde25a4370b7b726ffb14b8",
+    "android/app/src/main/java/app/nanoflow/host/NanoflowWidgetEndpointPolicy.kt": "0d6891603c901d586a1c6d99085348c2429162366a6ce136023cce27f50bdb45",
+    "android/app/src/main/java/app/nanoflow/host/NanoflowWidgetUninstallTransport.kt": "6ceac7740e48512b2fd383ebf47e7a2dd38058a5ee689b5ec3329b69fd8eb771"
+  },
+  "video": {
+    "frames": 25,
+    "codec": "h264",
+    "height": 852,
+    "path": "D:/Tools/artemis-local/widget-security-C9F6199C/mainspace-environment.mp4",
+    "seconds": 5.288256,
+    "width": 1280
+  },
+  "priorApk": {
+    "sha256": "C9F6199CD994BFC5EDEF9A791D2FD695E9BF5FFD087C4B50800669E7460A3E09",
+    "install": "Success",
+    "readbackMatches": true,
+    "supabasePin": "https://fkhihclpghmmtbbywvoj.supabase.co",
+    "webOrigin": "https://nanoflow.pages.dev",
+    "rollbackLocalPath": "D:/Tools/artemis-local/widget-security-C9F6199C/rollback-base.apk"
+  },
+  "apk": {
+    "sha256": "B67E9378E383F881C01A87B72B630BA4F6345380135158EC1C5828F6ED3A5B3D",
+    "install": "Success",
+    "readbackMatches": true,
+    "supabasePin": "https://fkhihclpghmmtbbywvoj.supabase.co",
+    "webOrigin": "https://nanoflow.pages.dev",
+    "rollbackLocalPath": "D:/Tools/artemis-local/widget-security-C9F6199C/rollback-base.apk",
+    "readbackLocalPath": "D:/Tools/artemis-local/widget-security-B67E9378/installed-base.apk"
+  },
+  "priorApkNativeTests": 307,
+  "nativeTestHistory": "One intermediate WorkManager targeted refresh timing failure retained; isolated rerun and final full rerun both passed.",
+  "deployTestMatrix": {
+    "exitCode": 0,
+    "reports": 54,
+    "totalTests": 13473,
+    "passedTests": 13404,
+    "failedTests": 0,
+    "pendingTests": 69,
+    "log": "D:/Tools/artemis-local/pr114-security-deploy-tests-r2.log",
+    "scope": "contracts plus deploy matrix; native final boundary changes separately tested"
+  }
+}

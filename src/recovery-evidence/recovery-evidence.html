@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' __NANOFLOW_SUPABASE_CONNECT_SRC__; base-uri 'none'; form-action 'none'">
+  <!-- style-src allows the entry's own injected style only; there are no inline scripts. -->
+  <title>恢复证据 · NanoFlow</title>
+</head>
+<body>
+  <div id="recovery-evidence-root" aria-busy="true"></div>
+  <noscript>此页面需要 JavaScript 才能只读检查本地队列。</noscript>
+  <script src="__NANOFLOW_RECOVERY_AUTH_BOOTSTRAP_SCRIPT_URL__"></script>
+  <script type="module" src="__NANOFLOW_RECOVERY_EVIDENCE_SCRIPT_URL__"></script>
+</body>
+</html>

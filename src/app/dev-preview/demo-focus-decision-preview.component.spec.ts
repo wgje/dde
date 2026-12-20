@@ -18,7 +18,10 @@ describe('real Focus decision/countdown preview leaves', () => {
     try {
       expect(view.debugElement.query(By.directive(DockPendingDecisionComponent))).not.toBeNull();
       const button: HTMLButtonElement = view.nativeElement.querySelector('[data-testid="dock-v3-pending-choice-0"]');
-      expect(button.textContent).toContain('整理下一步'); button.click(); view.detectChanges();
+      expect(button.textContent).toContain('整理下一步');
+      expect(button.classList).toContain('decision-tone-wait');
+      expect(view.nativeElement.querySelector('.decision-signal')).not.toBeNull();
+      button.click(); view.detectChanges();
       expect(view.nativeElement.textContent).toContain('已选择：整理下一步');
       expect(view.nativeElement.querySelector('[data-testid="dock-v3-pending-decision"]')).toBeNull();
     } finally { view.destroy(); }

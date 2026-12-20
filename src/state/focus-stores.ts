@@ -21,10 +21,12 @@ import {
   BlackBoxEntry, 
   BlackBoxDateGroup, 
   GateState, 
-  FocusPreferences, 
   DEFAULT_FOCUS_PREFERENCES,
   StrataLayer
 } from '../models/focus';
+import { focusPreferences } from './focus-preferences.state';
+
+export { focusPreferences } from './focus-preferences.state';
 import { FOCUS_CONFIG } from '../config/focus.config';
 
 // StrataItem 类型已从 focus 模型导出，供外部模块使用
@@ -312,11 +314,6 @@ export const todayCompletedCount = computed(() => {
 // ============================================
 // 用户偏好
 // ============================================
-
-/**
- * 专注模式偏好设置
- */
-export const focusPreferences = signal<FocusPreferences>(DEFAULT_FOCUS_PREFERENCES);
 
 // ============================================
 // 录音状态

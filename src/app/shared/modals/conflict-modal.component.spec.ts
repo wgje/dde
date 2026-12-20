@@ -1,7 +1,7 @@
 import { Component, EventEmitter, Input, Output, ViewChild } from '@angular/core';
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { describe, expect, it, beforeEach, vi } from 'vitest';
-import type { Project, Task } from '../../../models';
+import type { Connection, Project, Task } from '../../../models';
 import {
   ConflictAutoResolverService,
   type AutoResolutionReport,
@@ -22,14 +22,22 @@ type ConflictModalTestData = {
 @Component({
   selector: 'app-conflict-task-diff',
   standalone: true,
-  template: '',
+  template: '<div data-testid="conflict-task-diff-stub" [attr.data-selectable]="selectable" [attr.data-additional-choices]="additionalChoiceCount" [attr.data-additional-selected]="additionalSelectedCount"></div>',
 })
 class ConflictTaskDiffStubComponent {
   @Input() localTasks: Task[] = [];
   @Input() remoteTasks: Task[] = [];
   @Input() selectable = false;
   @Input() recommendations = [];
+  @Input() conflictKey = '';
+  @Input() applyEnabled = false;
+  @Input() pendingSelectionCount = 0;
+  @Input() showFilters = true;
+  @Input() showFooter = true;
+  @Input() additionalChoiceCount = 0;
+  @Input() additionalSelectedCount = 0;
   @Output() selectionChange = new EventEmitter<Map<string, 'local' | 'remote'>>();
+  @Output() applySelection = new EventEmitter<void>();
 }
 
 function createTask(overrides: Partial<Task> = {}): Task {
@@ -52,14 +60,20 @@ function createTask(overrides: Partial<Task> = {}): Task {
   };
 }
 
-function createProject(id: string, name: string, updatedAt: string, tasks: Task[]): Project {
+function createProject(
+  id: string,
+  name: string,
+  updatedAt: string,
+  tasks: Task[],
+  connections: Connection[] = [],
+): Project {
   return {
     id,
     name,
     description: '',
     createdDate: '2026-05-13T09:00:00.000Z',
     tasks,
-    connections: [],
+    connections,
     updatedAt,
     version: 1,
   };
@@ -154,7 +168,28 @@ describe('ConflictModalComponent', () => {
     expect(fixture.nativeElement.querySelector('[aria-describedby="conflict-modal-description"]')).not.toBeNull();
   });
 
-  it('should toggle selective mode and emit primary action outputs on click', () => {
+  it('uses actual conflict fields for its identity and resets choices when the snapshot identity changes', () => {
+    const firstIdentity = host.modal.conflictModalIdentity();
+    expect(firstIdentity).toContain('project-1:');
+    expect(firstIdentity).not.toContain('undefined');
+
+    const remoteTask = host.conflictData!.remoteProject.tasks[0];
+    host.conflictData = {
+      ...host.conflictData!,
+      remoteProject: {
+        ...host.conflictData!.remoteProject,
+        updatedAt: '2026-05-13T10:30:00.000Z',
+        tasks: [{ ...remoteTask, updatedAt: '2026-05-13T10:30:00.000Z' }],
+      },
+    };
+    fixture.detectChanges();
+
+    expect(host.modal.conflictModalIdentity()).not.toBe(firstIdentity);
+    expect(host.modal.taskResolutions().size).toBe(0);
+    expect(host.modal.selectiveMode()).toBe(true);
+  });
+
+  it('starts with task selection and keeps project-level actions secondary', () => {
     const resolveLocalSpy = vi.fn();
     const resolveRemoteSpy = vi.fn();
     const resolveMergeSpy = vi.fn();
@@ -165,11 +200,18 @@ describe('ConflictModalComponent', () => {
     host.resolveMerge.subscribe(resolveMergeSpy);
     host.cancel.subscribe(cancelSpy);
 
-    getByTestId<HTMLButtonElement>(fixture, 'conflict-selective-toggle').click();
-    fixture.detectChanges();
-
     expect(host.modal.selectiveMode()).toBe(true);
-    expect(getByTestId<HTMLButtonElement>(fixture, 'conflict-selective-toggle').textContent).toContain('逐任务选择模式');
+    expect(getByTestId<HTMLElement>(fixture, 'conflict-task-diff-stub').dataset.selectable).toBe('true');
+    const toggle = getByTestId<HTMLButtonElement>(fixture, 'conflict-selective-toggle');
+    expect(toggle.textContent).toContain('改为整项目处理');
+
+    toggle.click();
+    fixture.detectChanges();
+    expect(host.modal.selectiveMode()).toBe(false);
+    expect(toggle.textContent).toContain('改为逐项选择');
+    toggle.click();
+    fixture.detectChanges();
+    expect(host.modal.selectiveMode()).toBe(true);
 
     getByTestId<HTMLButtonElement>(fixture, 'conflict-resolve-local').click();
     getByTestId<HTMLButtonElement>(fixture, 'conflict-resolve-remote').click();
@@ -182,15 +224,82 @@ describe('ConflictModalComponent', () => {
     expect(cancelSpy).toHaveBeenCalledOnce();
   });
 
-  it('should emit a resolution plan when applying suggested resolution', () => {
+  it('requires an explicit task choice before applying a system recommendation', () => {
     const applyPlanSpy = vi.fn();
     host.applyPlan.subscribe(applyPlanSpy);
 
+    expect(fixture.nativeElement.querySelector('[data-testid="conflict-apply-suggested"]')).toBeNull();
+    host.modal.onSelectionChange(new Map([['task-1', 'local']]));
+    fixture.detectChanges();
     getByTestId<HTMLButtonElement>(fixture, 'conflict-apply-suggested').click();
 
     expect(applyPlanSpy).toHaveBeenCalledWith({
       taskChoices: { 'task-1': 'local' },
-      appliedBy: 'system',
+      connectionChoices: {},
+      appliedBy: 'mixed',
+    });
+  });
+
+  it('keeps apply disabled while any selectable task is undecided', () => {
+    const extraLocal = createTask({ id: 'task-2', title: '第二个任务', content: '本地二' });
+    const extraRemote = createTask({ id: 'task-2', title: '第二个任务', content: '云端二' });
+    host.conflictData = {
+      ...host.conflictData!,
+      localProject: {
+        ...host.conflictData!.localProject,
+        tasks: [...host.conflictData!.localProject.tasks, extraLocal],
+      },
+      remoteProject: {
+        ...host.conflictData!.remoteProject,
+        tasks: [...host.conflictData!.remoteProject.tasks, extraRemote],
+      },
+    };
+    fixture.detectChanges();
+    host.modal.onSelectionChange(new Map([['task-1', 'local']]));
+    fixture.detectChanges();
+
+    expect(host.modal.canApplySuggestedResolution()).toBe(false);
+    expect(fixture.nativeElement.querySelector('[data-testid="conflict-apply-suggested"]')).toBeNull();
+
+    host.modal.onSelectionChange(new Map([['task-1', 'local'], ['task-2', 'remote']]));
+    fixture.detectChanges();
+    expect(host.modal.canApplySuggestedResolution()).toBe(true);
+  });
+
+  it('should show connection identity evidence and emit explicit local/remote choices', () => {
+    const localConnection: Connection = {
+      id: 'conn-local', source: 'task-a', target: 'task-b', title: '本地连接', identityVersion: 1,
+    };
+    const remoteConnection: Connection = {
+      id: 'conn-remote', source: 'task-a', target: 'task-b', title: '云端连接', identityVersion: 1,
+    };
+    host.conflictData = {
+      projectId: 'project-1',
+      localProject: createProject('project-1', 'Local', '2026-05-13T10:22:00.000Z', [], [localConnection]),
+      remoteProject: createProject('project-1', 'Remote', '2026-05-13T10:23:00.000Z', [], [remoteConnection]),
+      remoteSnapshotFresh: true,
+    };
+    const applyPlanSpy = vi.fn();
+    host.applyPlan.subscribe(applyPlanSpy);
+    fixture.detectChanges();
+    const choices = getByTestId<HTMLElement>(fixture, 'conflict-connection-choices');
+    expect(choices.textContent).toContain('#conn-local · 端点唯一 · v1');
+    expect(choices.textContent).toContain('#conn-remote · 端点唯一 · v1');
+    expect(getByTestId<HTMLButtonElement>(fixture, 'conflict-merge').disabled).toBe(true);
+
+    const localButton = Array.from(choices.querySelectorAll('button'))
+      .find(button => button.textContent?.includes('保留本地') && button.textContent.includes('conn-local'));
+    expect(localButton).toBeDefined();
+    localButton!.click();
+    fixture.detectChanges();
+
+    host.modal.onSelectionChange(new Map([['task-1', 'local']]));
+    fixture.detectChanges();
+    getByTestId<HTMLButtonElement>(fixture, 'conflict-apply-suggested').click();
+    expect(applyPlanSpy).toHaveBeenCalledWith({
+      taskChoices: { 'task-1': 'local' },
+      connectionChoices: { 'conn-local': 'local' },
+      appliedBy: 'mixed',
     });
   });
 
@@ -246,12 +355,22 @@ describe('ConflictModalComponent', () => {
     } as unknown as HostComponent['conflictData'];
     fixture.detectChanges();
 
-    expect(fixture.nativeElement.textContent).toContain('操作级冲突证据');
+    expect(fixture.nativeElement.textContent).toContain('查看处理依据 · 1 项');
     expect(fixture.nativeElement.textContent).toContain('更新关联');
-    expect(fixture.nativeElement.textContent).toContain('task-a -> task-b · 本地关联');
-    expect(fixture.nativeElement.textContent).toContain('当前云端：task-a -> task-d · 当前云端关联');
-    expect(fixture.nativeElement.textContent).toContain('历史操作时记录：task-a -> task-c · 云端关联');
+    expect(fixture.nativeElement.textContent).toContain('#conn-1 · 端点唯一 · v1 · task-a -> task-b · 本地关联');
+    expect(fixture.nativeElement.textContent).toContain('当前云端：#conn-1 · 端点唯一 · v1 · task-a -> task-d · 当前云端关联');
+    expect(fixture.nativeElement.textContent).toContain('历史操作时记录：#conn-1 · 端点唯一 · v1 · task-a -> task-c · 云端关联');
     expect(fixture.nativeElement.textContent).toContain('云端关联更新较新');
+  });
+
+
+  it('does not use 9–11px text or undersized primary controls', () => {
+    const elements = Array.from(fixture.nativeElement.querySelectorAll('*')) as HTMLElement[];
+    expect(elements.some(element => /(?:text-\[(?:9|10|11)px\]|text-xs)/.test(element.className))).toBe(false);
+    const actionIds = ['conflict-cancel', 'conflict-selective-toggle', 'conflict-resolve-local', 'conflict-resolve-remote', 'conflict-merge'];
+    for (const actionId of actionIds) {
+      expect(getByTestId<HTMLButtonElement>(fixture, actionId).className).toMatch(/min-h-(?:11|12|14)/);
+    }
   });
 
   it('should use only the current fresh remote snapshot for diff and auto resolution', () => {

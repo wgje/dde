@@ -304,6 +304,38 @@ describe('RetryQueue unknown-outcome 对账', () => {
     expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue') ?? '{}').items).toEqual([]);
   });
 
+  it('unknown-outcome recovery 不得用裸 LS 写裁切未确认 pending removal', async () => {
+    const keptTaskId = enqueueTaskUpsert('unknown-pressure-kept');
+    const removedTaskId = enqueueTaskUpsert('unknown-pressure-removed');
+    const storage = harness.service as unknown as {
+      saveToStorageImmediate(): Promise<boolean>;
+      tryRecoverQueueFullPressure(force?: boolean): void;
+    };
+    await expect(storage.saveToStorageImmediate()).resolves.toBe(true);
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+    expect(JSON.parse(rawBefore ?? '{}').items.map((item: { data: { id: string } }) => item.data.id))
+      .toEqual(expect.arrayContaining([keptTaskId, removedTaskId]));
+
+    let localStorageWritable = false;
+    vi.spyOn(harness.service as unknown as { isLocalStorageWritable(): boolean }, 'isLocalStorageWritable')
+      .mockImplementation(() => localStorageWritable);
+    vi.spyOn(storage, 'saveToStorageImmediate').mockResolvedValue(false);
+    harness.service.removeByEntityId(removedTaskId);
+    (harness.handler.pushTask as ReturnType<typeof vi.fn>)
+      .mockRejectedValueOnce(createTimeoutEnhancedError());
+    await harness.service.processQueueSlice({ maxItems: 1, maxDurationMs: 1_000 });
+    expect(harness.service.queuePressureReason()).toBe('storage_unknown_outcome');
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+
+    localStorageWritable = true;
+    setReconcileMock('settled');
+    storage.tryRecoverQueueFullPressure(true);
+
+    expect(harness.service.queuePressure()).toBe(true);
+    expect(harness.service.queuePressureReason()).toBe('storage_unknown_outcome');
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+  });
+
   it('刷新重建服务后应读取 fence 并在 marker 持久化前阻止远端重放', async () => {
     const taskId = enqueueTaskUpsert('unknown-fence-reload');
     const persistBeforeFailure = harness.service as unknown as {

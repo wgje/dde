@@ -31,7 +31,7 @@ class NanoflowWidgetRefreshWorkerContractTest {
 
   @Test
   fun `bootstrap phase A invalidates attempts and owner state before secure commit`() {
-    val bootstrap = blockAfter(store, "suspend fun applyBootstrapPayload")
+    val bootstrap = blockAfter(store, "suspend fun finalizeBootstrapPayload")
     val invalidate = bootstrap.indexOf("invalidateWidgetBinding()")
     val clearOwnerState = bootstrap.indexOf("authoritativeState.clearMismatched")
     val secureCommit = bootstrap.indexOf("secureTransitionFence.commit")
@@ -174,12 +174,17 @@ class NanoflowWidgetRefreshWorkerContractTest {
     val postPersistence = blockAfter(focusCoordinator, "private fun runPostPersistence")
     assertTrue(postPersistence.contains("delivery !is NanoflowWidgetFocusMutationDelivery.Refresh"))
     val delivery = blockAfter(focusCoordinator, "private fun deliverCurrent")
-    assertTrue(delivery.contains("NanoflowWidgetFocusMutationDelivery.NoPublication -> Unit"))
+    assertTrue(delivery.contains("is NanoflowWidgetFocusMutationDelivery.NoPublication -> Unit"))
   }
 
   @Test
-  fun `binding rebind and clear invalidate Focus generation before suspension`() {
-    listOf("applyBootstrapPayload", "clearBindingState", "clearAllWidgetState").forEach { method ->
+  fun `verified bootstrap and clear invalidate Focus generation before binding mutations`() {
+    val bootstrap = blockAfter(store, "suspend fun finalizeBootstrapPayload")
+    val validation = bootstrap.indexOf("check(snapshot[instanceKey]")
+    val invalidateBootstrap = bootstrap.indexOf("invalidateWidgetBinding()")
+    assertTrue(validation in 0 until invalidateBootstrap)
+    assertTrue(invalidateBootstrap < bootstrap.indexOf("writeBindingMirror(prefs, pending)"))
+    listOf("clearBindingState", "clearAllWidgetState").forEach { method ->
       val transition = blockAfter(store, "suspend fun $method")
       val invalidate = transition.indexOf("invalidateWidgetBinding()")
       assertTrue(invalidate in 0 until transition.indexOf("bindingMutex.withLock"), method)
@@ -227,6 +232,10 @@ class NanoflowWidgetRefreshWorkerContractTest {
     assertTrue(render.contains("commitIfCurrent"))
     assertTrue(render.contains("widget_refresh_succeeded"))
     assertTrue(render.contains("appWidgetId"))
+    assertTrue(render.contains("readRefreshTelemetryState"))
+    assertTrue(render.contains("\"bindingState\" to telemetryState.bindingState"))
+    assertTrue(render.contains("\"summaryCode\" to telemetryState.summaryCode"))
+    assertFalse(render.contains("\"bindingState\" to \"active\""))
   }
 
   @Test
@@ -244,10 +253,20 @@ class NanoflowWidgetRefreshWorkerContractTest {
   }
 
   @Test
+  fun `credential transports refuse redirects`() {
+    assertTrue(blockAfter(repository, "private suspend fun postJson").contains("instanceFollowRedirects = false"))
+    assertTrue(readSource("NanoflowWidgetUninstallTransport.kt").contains("instanceFollowRedirects = false"))
+  }
+
+  @Test
   fun `exact-nine files retain approved caps`() {
-    assertTrue(worker.trimEnd().lineSequence().count() <= 412)
+    // Uninstall outbox recovery wake adds one line to the refresh worker.
+    // Bootstrap follow-up sweep state owns the claim settle/release decision.
+    assertTrue(worker.trimEnd().lineSequence().count() <= 414)
     assertTrue(receiver.trimEnd().lineSequence().count() <= 750)
-    assertTrue(store.trimEnd().lineSequence().count() <= 779)
+    // The binding commit marker and nonce recovery share one bounded write path.
+    // Uninstall retirement adds guarded per-instance and whole-state clears inside the binding lock.
+    assertTrue(store.trimEnd().lineSequence().count() <= 856)
     assertTrue(repository.trimEnd().lineSequence().count() <= 2_703)
     assertTrue(gateHandler.trimEnd().lineSequence().count() <= 320)
     assertTrue(focusCoordinator.trimEnd().lineSequence().count() <= 650)

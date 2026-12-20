@@ -37,6 +37,11 @@ describe('FlowLinkTransientUiController', () => {
     controller.showDeleteHint(linkData, 20, 40);
 
     expect(linkDeleteHint()).toMatchObject({ x: 20, y: 40, isCrossTree: true });
+
+    controller.showDeleteHint({
+      from: 'parent', to: 'child', isCrossTree: true, linkSource: 'hierarchy',
+    }, 20, 40);
+    expect(linkDeleteHint()).toMatchObject({ isCrossTree: false });
     vi.advanceTimersByTime(3000);
     expect(linkDeleteHint()).toBeNull();
   });

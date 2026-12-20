@@ -57,12 +57,41 @@ export class DemoTaskTreePreviewComponent implements OnChanges, AfterViewInit{
   selectTask(task: Task): void { if (task?.id) this.selectedId.set(task.id); }
   setParentArchived(archived: boolean): void { this.memory.patch(this.memory.task().id,{status:archived?'archived':'active'}); }
   readonly stage=computed<StageData>(()=>({stageNumber:1,tasks:[...(this.removed()?[]:[this.memory.task()]),...this.memory.additionalTasks()]}));
-  readonly connections=computed(()=>({outgoing:this.state === 'connections-incoming' ? [] : this.memory.additionalTasks().map(task=>({targetId:task.id,targetTask:task,description:'接下来要做的任务'})),incoming:this.state === 'connections-incoming' || this.state === 'connections-both' ? [{sourceId:this.memory.task().id,sourceTask:this.memory.task(),description:'来自上级的关联'}] : []}));
+  private readonly firstOutgoingId = crypto.randomUUID();
+  private readonly secondOutgoingId = crypto.randomUUID();
+  private readonly incomingId = crypto.randomUUID();
+  readonly connections = computed(() => {
+    const target = this.memory.additionalTasks()[0];
+    const source = this.memory.task();
+    return {
+      outgoing: this.state === 'connections-incoming' || !target ? [] : [
+        { connectionId: this.firstOutgoingId, targetId: target.id, targetTask: target, description: '接下来要做的任务' },
+        { connectionId: this.secondOutgoingId, targetId: target.id, targetTask: target, description: '验收时一并核对' },
+      ],
+      incoming: this.state === 'connections-incoming' || this.state === 'connections-both' ? [
+        { connectionId: this.incomingId, sourceId: source.id, sourceTask: source, description: '来自上级的关联' },
+      ] : [],
+    };
+  });
   readonly selectedTitle=signal('点击关联可定位虚拟任务');
   constructor(){this.reset();}
   ngAfterViewInit():void { queueMicrotask(() => { if(this.state === 'connections-collapsed') this.connectionPanel?.isCollapsed.set(true); }); }
   ngOnChanges():void{this.reset();}
-  private reset():void{this.memory.reset('sidecar');this.memory.addRelative(this.memory.task(),true);if(this.state.startsWith('archive-')){this.memory.patch(this.memory.task().id,{x:120,y:100});const child=this.memory.additionalTasks()[0];if(child)this.memory.patch(child.id,{x:380,y:200});}if(this.state==='archive-after')this.setParentArchived(true);this.expanded.set(this.state!=='collapsed');this.selectedId.set(null);this.removed.set(false);}
+  private reset():void{
+    this.memory.reset('sidecar');
+    this.memory.addRelative(this.memory.task(), true);
+    const linked = this.memory.additionalTasks()[0];
+    this.selectedTitle.set(this.state === 'connections-located' && linked
+      ? `已定位：${linked.title}` : '点击关联可定位虚拟任务');
+    if (this.state.startsWith('archive-')) {
+      this.memory.patch(this.memory.task().id, { x: 120, y: 100 });
+      if (linked) this.memory.patch(linked.id, { x: 380, y: 200 });
+    }
+    if (this.state === 'archive-after') this.setParentArchived(true);
+    this.expanded.set(this.state !== 'collapsed');
+    this.selectedId.set(null);
+    this.removed.set(false);
+  }
   selectLinked(id:string):void{const task=this.memory.getTask(id);if(task)this.selectedTitle.set(`已定位：${task.title}`);}
   remove(id:string):void{if(id===this.memory.task().id)this.removed.set(true);this.memory.remove(id);}
 }

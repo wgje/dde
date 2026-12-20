@@ -30,6 +30,7 @@ import { blockTaskMutation, type TaskMutationBlockOptions } from './task-operati
 import { runTaskDurableFieldMutation } from './task-operation-durable-field.helpers';
 import {
   type PermanentDeleteOutcome,
+  type TaskRestoreOutcome,
   TaskOperationTrashAdapterController,
   type TaskOperationUiOwner,
 } from './task-operation-trash-adapter.controller';
@@ -713,8 +714,20 @@ export class TaskOperationAdapterService {
   }
 
   /** 恢复已删除的任务 */
-  async restoreTask(taskId: string): Promise<boolean> {
-    return this.trashAdapter.restoreTask(taskId);
+  previewRestoreTask(taskId: string) {
+    return this.core.previewRestoreTask(taskId);
+  }
+
+  restoreStandaloneTask(taskId: string, operationId?: string): Promise<boolean> {
+    return this.trashAdapter.restoreStandaloneTask(taskId, operationId);
+  }
+
+  async restoreTask(taskId: string, expectedOperationId?: string | null): Promise<boolean> {
+    return this.trashAdapter.restoreTask(taskId, expectedOperationId);
+  }
+
+  restoreTaskWithOutcome(taskId: string, expectedOperationId?: string | null): Promise<TaskRestoreOutcome> {
+    return this.trashAdapter.restoreTaskWithOutcome(taskId, expectedOperationId);
   }
 
   /** 清空回收站 */

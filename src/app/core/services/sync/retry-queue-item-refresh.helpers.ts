@@ -1,4 +1,4 @@
-import { buildRefreshFingerprint as buildRefreshFingerprintPure } from './retry-queue-fingerprint';
+import { areStrictRefreshIdentitiesEqual } from './retry-queue-fingerprint';
 import type {
   RefreshedRetryQueueItemDraft,
   RetryQueueItem,
@@ -138,5 +138,7 @@ function isSameLogicalRetryOperation(
     operationId: existing.operationId,
   };
 
-  return buildRefreshFingerprintPure(candidate) === buildRefreshFingerprintPure(existing);
+  // Unprovable payloads (null identity) never count as the same operation: a new
+  // enqueue must not reuse an operationId whose predecessor cannot be proven.
+  return areStrictRefreshIdentitiesEqual(candidate, existing);
 }

@@ -1,4 +1,7 @@
+import { computed } from '@angular/core';
+
 import { DemoWorkspaceService } from '../../../services/demo-workspace.service';
+import { resolveLocalDockFocusChromePhase } from '../../../utils/dock-focus-phase';
 import { ProjectShellCacheReloadController } from './project-shell-cache-reload.controller';
 import { ProjectShellContentResizeController } from './project-shell-content-resize.controller';
 import { createProjectShellDockTakeoverViewModel } from './project-shell-dock-takeover-view-model';
@@ -15,9 +18,16 @@ import { ProjectShellUiActionsController } from './project-shell-ui-actions.cont
 import { ProjectShellViewActionsController } from './project-shell-view-actions.controller';
 
 function createProjectShellBaseControllers(context: ProjectShellGraphContext) {
+  const localChromePhase = computed(() => resolveLocalDockFocusChromePhase(
+    context.dockEngine.focusChromePhase(),
+    context.focusLeader.isReadOnlyFollower(),
+  ));
+  const localFocusMode = computed(
+    () => !context.focusLeader.isReadOnlyFollower() && context.dockEngine.focusMode(),
+  );
   const dockTakeover = createProjectShellDockTakeoverViewModel({
-    focusMode: context.dockEngine.focusMode,
-    phase: context.dockEngine.focusChromePhase,
+    focusMode: localFocusMode,
+    phase: localChromePhase,
     scrimOn: context.dockEngine.focusScrimOn,
   });
   const cacheReload = new ProjectShellCacheReloadController({

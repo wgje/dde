@@ -14,9 +14,10 @@ export function mergeConflictStorageSources(
   fallbackRecord: ConflictRecord | null,
 ): ConflictRecord | null {
   const preferredRecord = selectPreferredConflictRecord(indexedRecord, fallbackRecord);
-  if (!indexedRecord || !fallbackRecord || !preferredRecord) {
-    return preferredRecord;
+  if (!indexedRecord || !fallbackRecord) {
+    return preferredRecord ? mergeConflictRecords(null, preferredRecord) : null;
   }
+  if (!preferredRecord) return null;
   const secondaryRecord = preferredRecord === indexedRecord ? fallbackRecord : indexedRecord;
   return mergeConflictOperationEvidence(
     mergeConflictRecords(secondaryRecord, preferredRecord),

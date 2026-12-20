@@ -50,4 +50,14 @@ describe('WorkspaceStartupHintOverlaysComponent', () => {
     expect(raw.startup.androidWidgetLazyLoad.useIntentFallback).toHaveBeenCalledTimes(1);
     expect(raw.startup.androidWidgetLazyLoad.dismissManualCallback).toHaveBeenCalledTimes(1);
   });
+  it('manual callback overlay sits above the Gate completion layer', () => {
+    const { fixture, raw } = createFixture();
+    raw.startup.pendingAndroidWidgetManualCallback.set(true);
+    fixture.detectChanges();
+
+    const overlay = (fixture.nativeElement as HTMLElement)
+      .querySelector('[data-testid="android-widget-callback-overlay"]') as HTMLElement | null;
+    expect(overlay).not.toBeNull();
+    expect(overlay!.className).toContain('z-[10010]');
+  });
 });

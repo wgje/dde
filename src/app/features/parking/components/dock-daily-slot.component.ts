@@ -30,6 +30,14 @@ import { getWaitRemainingSeconds } from '../../../../services/dock-engine.utils'
   styles: [`
     :host {
       display: block;
+      --nf-field-surface: #131724;
+      --nf-field-text: #e4e7f1;
+      --nf-field-muted: #a7afc2;
+      --nf-field-border: #6e7892;
+      --nf-field-hover: #8791ad;
+      --nf-field-focus: #8190ff;
+      --nf-field-error: #f2b8b5;
+      --nf-field-disabled: #1a1f2d;
     }
 
     .glass-card {
@@ -113,6 +121,90 @@ import { getWaitRemainingSeconds } from '../../../../services/dock-engine.utils'
       animation: formIn var(--pk-notice-enter) var(--pk-ease-enter);
     }
 
+    .daily-add-form {
+      display: grid;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+      padding-bottom: 0.875rem;
+      border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+    }
+
+    .daily-add-title {
+      min-width: 0;
+    }
+
+    .daily-add-controls {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 0.5rem;
+    }
+
+    .daily-count-field {
+      width: 8rem;
+      min-width: 0;
+    }
+
+    .daily-count-field > .daily-count-input {
+      padding-right: 2rem !important;
+      appearance: textfield;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .daily-count-input::-webkit-inner-spin-button,
+    .daily-count-input::-webkit-outer-spin-button {
+      margin: 0;
+      -webkit-appearance: none;
+    }
+
+    .daily-count-unit {
+      position: absolute;
+      top: 50%;
+      right: 0.75rem;
+      transform: translateY(-50%);
+      color: var(--nf-field-muted);
+      font-size: 0.75rem;
+      line-height: 1;
+      pointer-events: none;
+    }
+
+    .daily-count-field:focus-within .daily-count-unit {
+      color: var(--nf-field-focus);
+    }
+
+    .daily-add-submit {
+      display: inline-flex;
+      min-height: 2.5rem;
+      align-items: center;
+      justify-content: center;
+      padding: 0 1rem;
+      border: 0;
+      border-radius: 999px;
+      background: #b98224;
+      color: #ffffff;
+      font-size: 0.75rem;
+      font-weight: 600;
+      line-height: 1;
+      box-shadow: 0 8px 22px rgba(185, 130, 36, 0.24);
+      cursor: pointer;
+      transition: background-color 140ms ease, transform 140ms ease;
+    }
+
+    .daily-add-submit:hover {
+      background: #d59a35;
+      transform: translateY(-1px);
+    }
+
+    .daily-add-submit:active {
+      transform: translateY(0);
+    }
+
+    @media (pointer: coarse) {
+      .daily-add-submit {
+        min-height: 2.75rem;
+      }
+    }
+
     @media (prefers-reduced-motion: reduce) {
       .drop-on-top, .slot-item, .complete-flash, .countdown-breathe, .form-appear {
         animation: none;
@@ -154,31 +246,39 @@ import { getWaitRemainingSeconds } from '../../../../services/dock-engine.utils'
 
       <!-- 新建表单 -->
       @if (showAddForm()) {
-        <div class="form-appear flex items-center gap-2 mb-4 pb-3.5 border-b border-slate-700/25">
-          <input
-            type="text"
-            [(ngModel)]="newTitle"
-            (keydown.enter)="addSlot()"
-            class="flex-1 text-xs py-2.5 px-3 rounded-lg bg-slate-800/90 border border-slate-700
-                   text-slate-200 placeholder:text-slate-500 focus:border-indigo-500/70
-                   outline-none transition-colors"
-            placeholder="日常任务名称…" />
-          <input
-            type="number"
-            [(ngModel)]="newMaxCount"
-            min="1"
-            max="10"
-            class="w-14 text-xs py-2.5 px-2 rounded-lg bg-slate-800/90 border border-slate-700
-                   text-slate-200 outline-none text-center focus:border-indigo-500/70 transition-colors"
-            placeholder="次" />
-          <button
-            type="button"
-            (click)="addSlot()"
-            class="px-3.5 py-2.5 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-500
-                   text-white font-medium transition-colors shadow-lg shadow-indigo-600/20"
-            style="min-height: 44px;">
-            确定
-          </button>
+        <div class="form-appear daily-add-form">
+          <label class="nf-outlined-field nf-outlined-field--compact daily-add-title">
+            <span class="nf-outlined-field-label">日常任务</span>
+            <input
+              type="text"
+              data-testid="dock-v3-daily-title-input"
+              [(ngModel)]="newTitle"
+              (keydown.enter)="addSlot()"
+              class="nf-outlined-field-control"
+              aria-label="日常任务名称" />
+          </label>
+
+          <div class="daily-add-controls">
+            <label class="nf-outlined-field nf-outlined-field--compact daily-count-field">
+              <span class="nf-outlined-field-label">每日</span>
+              <input
+                type="number"
+                data-testid="dock-v3-daily-count-input"
+                [(ngModel)]="newMaxCount"
+                min="1"
+                max="10"
+                class="nf-outlined-field-control daily-count-input"
+                aria-label="每日次数" />
+              <span class="daily-count-unit" aria-hidden="true">次</span>
+            </label>
+
+            <button
+              type="button"
+              (click)="addSlot()"
+              class="daily-add-submit">
+              确定
+            </button>
+          </div>
         </div>
       }
 

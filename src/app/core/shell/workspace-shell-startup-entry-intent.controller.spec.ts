@@ -3,7 +3,6 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   blackBoxRecorderIntent,
   createStartupEntryIntentController as createController,
-  expectGateReadApplied,
   focusToolsIntent,
   markGateReadIntent,
   startupIntent,
@@ -63,81 +62,39 @@ describe('WorkspaceShellStartupEntryIntentController', () => {
     expect(loadBlackBoxRecorder).not.toHaveBeenCalled();
   });
 
-  it('routes widget gate mutations through the mutation controller callback', () => {
-    const { applyWidgetGateMutation, controller } = createController();
+  it('never routes crafted widget gate mutation intents to the mutation controller', () => {
+    const {
+      applyWidgetGateMutation,
+      controller,
+      loadBlackBoxRecorder,
+      preloadSidebarTools,
+      setSidebarOpen,
+    } = createController();
 
     controller.apply(markGateReadIntent('entry-1'));
 
-    expectGateReadApplied(applyWidgetGateMutation, 'entry-1');
+    expect(applyWidgetGateMutation).not.toHaveBeenCalled();
+    expect(setSidebarOpen).toHaveBeenCalledWith(true);
+    expect(preloadSidebarTools).toHaveBeenCalledWith('intent');
+    expect(loadBlackBoxRecorder).not.toHaveBeenCalled();
   });
 
-  it('isolates widget gate mutation rejections from direct apply calls', async () => {
-    const { applyWidgetGateMutation, controller, warn } = createController();
-    const mutationError = new Error('gate mutation chunk load failed');
-    applyWidgetGateMutation.mockRejectedValue(mutationError);
-
-    controller.apply(markGateReadIntent('entry-9'));
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(warn).toHaveBeenCalledWith('Startup entry widget gate mutation failed', mutationError);
-  });
-
-  it('clears the deferred widget gate mutation intent only after the async mutation succeeds', async () => {
+  it('clears a normalized legacy deferred gate intent without applying a mutation', () => {
     const {
       applyWidgetGateMutation,
       clearDeferredStartupEntryIntent,
       controller,
       setApplicationReady,
       setDeferredStartupEntryIntent,
+      setSidebarOpen,
     } = createController();
-    let resolveMutation!: () => void;
-    applyWidgetGateMutation.mockImplementation(() => new Promise<void>(resolve => {
-      resolveMutation = resolve;
-    }));
     setApplicationReady(true);
     setDeferredStartupEntryIntent(markGateReadIntent('gate-entry-1'));
 
     controller.sync();
 
-    expectGateReadApplied(applyWidgetGateMutation, 'gate-entry-1');
-    expect(clearDeferredStartupEntryIntent).not.toHaveBeenCalled();
-
-    resolveMutation();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(clearDeferredStartupEntryIntent).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps the deferred widget gate mutation intent replayable when the async mutation fails', async () => {
-    const {
-      applyWidgetGateMutation,
-      clearDeferredStartupEntryIntent,
-      controller,
-      setApplicationReady,
-      setDeferredStartupEntryIntent,
-      warn,
-    } = createController();
-    const mutationError = new Error('gate mutation persist failed');
-    applyWidgetGateMutation
-      .mockRejectedValueOnce(mutationError)
-      .mockResolvedValueOnce(undefined);
-    setApplicationReady(true);
-    setDeferredStartupEntryIntent(markGateReadIntent('gate-entry-2'));
-
-    controller.sync();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(warn).toHaveBeenCalledWith('Startup entry widget gate mutation failed', mutationError);
-    expect(clearDeferredStartupEntryIntent).not.toHaveBeenCalled();
-
-    controller.sync();
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(applyWidgetGateMutation).toHaveBeenCalledTimes(2);
+    expect(applyWidgetGateMutation).not.toHaveBeenCalled();
+    expect(setSidebarOpen).toHaveBeenCalledWith(true);
     expect(clearDeferredStartupEntryIntent).toHaveBeenCalledTimes(1);
   });
 
@@ -597,17 +554,19 @@ describe('WorkspaceShellStartupEntryIntentController', () => {
     expect(preloadSidebarTools).toHaveBeenCalledTimes(1);
   });
 
-  it('keeps a different deferred startup intent while retrying failed current query cleanup', async () => {
+  it('degrades a deferred legacy gate intent to read-only tools while retrying failed current query cleanup', async () => {
     const {
       applyWidgetGateMutation,
       clearDeferredStartupEntryIntent,
       controller,
+      loadBlackBoxRecorder,
       navigate,
       preloadSidebarTools,
       setApplicationReady,
       setCurrentStartupEntryIntent,
       setDeferredStartupEntryIntent,
       setRouteUrl,
+      setSidebarOpen,
       warn,
     } = createController();
     setApplicationReady(true);
@@ -630,9 +589,10 @@ describe('WorkspaceShellStartupEntryIntentController', () => {
     setRouteUrl('/projects/project-root/text');
     controller.sync();
 
-    expectGateReadApplied(applyWidgetGateMutation, 'gate-1');
-    // deferred 网关变更改为成功后再清除（异步 settle），避免失败时静默丢失重放
-    await vi.waitFor(() => expect(clearDeferredStartupEntryIntent).toHaveBeenCalledTimes(1));
+    expect(applyWidgetGateMutation).not.toHaveBeenCalled();
+    expect(setSidebarOpen).toHaveBeenCalledWith(true);
+    expect(loadBlackBoxRecorder).not.toHaveBeenCalled();
+    expect(clearDeferredStartupEntryIntent).toHaveBeenCalledTimes(1);
     expect(navigate).toHaveBeenCalledTimes(1);
   });
 });

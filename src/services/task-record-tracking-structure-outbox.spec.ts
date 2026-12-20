@@ -100,6 +100,86 @@ describe('task structural outbox settlement', () => {
     });
   });
 
+  it('emits a root-only recovery action when the original tree is stale, without restoring connections', () => {
+    const { before: active, after: deleted, parentId, childId, connectionId } = fixture();
+    const receipt = deleted.tasks.find(task => task.id === parentId)!.deletedMeta!.structureRecovery!;
+    const restoredRoot = {
+      ...deleted.tasks.find(task => task.id === parentId)!,
+      parentId: null,
+      stage: null,
+      deletedAt: null,
+      deletedMeta: undefined,
+    };
+    const restored: Project = {
+      ...deleted,
+      tasks: [active.tasks[0], restoredRoot, deleted.tasks.find(task => task.id === childId)!],
+    };
+    const binding = {
+      operationId: receipt.operationId,
+      deletedTaskId: parentId,
+      expectedDeletedAt: receipt.createdAt,
+    };
+    const actions = collectTaskRecordTrackingOutboxActions({
+      project: restored,
+      beforeTaskMap: new Map(deleted.tasks.map(task => [task.id, task])),
+      beforeConnectionMap: new Map(deleted.connections.map(connection => [connection.id, connection])),
+      sourceUserId: crypto.randomUUID(),
+      logger: { warn: vi.fn(), debug: vi.fn() },
+      structureTaskOnlyRestore: binding,
+    });
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({
+      type: 'update', entityType: 'task', entityId: parentId,
+      payload: {
+        writeIntent: 'task_soft_delete',
+        structureTaskOnlyRestore: binding,
+      },
+    });
+    expect((actions[0].payload as { structureRestore?: unknown }).structureRestore).toBeUndefined();
+    expect(actions.some(action => action.entityType === 'connection')).toBe(false);
+  });
+  it('does not queue a task-only recovery for a local-only project', () => {
+    const { before: active, after: deleted, parentId, childId } = fixture();
+    const receipt = deleted.tasks.find(task => task.id === parentId)!.deletedMeta!.structureRecovery!;
+    const restoredRoot = { ...deleted.tasks.find(task => task.id === parentId)!, deletedAt: null, parentId: null, stage: null, deletedMeta: undefined };
+    const restored: Project = {
+      ...deleted,
+      syncSource: 'local-only',
+      tasks: [active.tasks[0], restoredRoot, deleted.tasks.find(task => task.id === childId)!],
+    };
+    const actions = collectTaskRecordTrackingOutboxActions({
+      project: restored,
+      beforeTaskMap: new Map(deleted.tasks.map(task => [task.id, task])),
+      beforeConnectionMap: new Map(deleted.connections.map(connection => [connection.id, connection])),
+      sourceUserId: 'local-user',
+      logger: { warn: vi.fn(), debug: vi.fn() },
+      structureTaskOnlyRestore: {
+        operationId: receipt.operationId,
+        deletedTaskId: parentId,
+        expectedDeletedAt: receipt.createdAt,
+      },
+    });
+    expect(actions).toEqual([]);
+  });
+  it('rejects a task-only binding whose deletion time no longer matches', () => {
+    const { before: active, after: deleted, parentId } = fixture();
+    const receipt = deleted.tasks.find(task => task.id === parentId)!.deletedMeta!.structureRecovery!;
+    const restoredRoot = { ...deleted.tasks.find(task => task.id === parentId)!, deletedAt: null, parentId: null, stage: null, deletedMeta: undefined };
+    const restored: Project = { ...deleted, tasks: deleted.tasks.map(task => task.id === parentId ? restoredRoot : task) };
+    expect(() => collectTaskRecordTrackingOutboxActions({
+      project: restored,
+      beforeTaskMap: new Map(deleted.tasks.map(task => [task.id, task])),
+      beforeConnectionMap: new Map(deleted.connections.map(connection => [connection.id, connection])),
+      sourceUserId: crypto.randomUUID(),
+      logger: { warn: vi.fn(), debug: vi.fn() },
+      structureTaskOnlyRestore: {
+        operationId: receipt.operationId,
+        deletedTaskId: parentId,
+        expectedDeletedAt: '2026-12-07T12:00:01.000Z',
+      },
+    })).toThrow('task-only restore binding does not match');
+    expect(active.tasks.length).toBe(3);
+  });
   it('emits one exact restore action after the local receipt is consumed', () => {
     const { before: active, after: deleted, parentId, childId, connectionId } = fixture();
     const receipt = deleted.tasks.find(task => task.id === parentId)!.deletedMeta!.structureRecovery!;

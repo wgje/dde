@@ -70,6 +70,21 @@ describe('DockDailySlotComponent', () => {
     expect(component.soonestWaitLabel()).toContain('5min');
   });
 
+  it('uses a floating task label and a compact outlined count input', () => {
+    component.showAddForm.set(true);
+    fixture.detectChanges();
+
+    const title = fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-title-input"]') as HTMLInputElement;
+    const count = fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-count-input"]') as HTMLInputElement;
+
+    expect(title.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('日常任务');
+    expect(title.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(count.closest('label.nf-outlined-field--compact')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('每日');
+    expect(count.classList.contains('nf-outlined-field-control')).toBe(true);
+    expect(count.parentElement?.querySelector('.daily-count-unit')?.textContent?.trim()).toBe('次');
+    expect(fixture.nativeElement.querySelector('.daily-add-submit')).not.toBeNull();
+  });
+
   it('addSlot should call engine.addDailySlot and reset form after persistence succeeds', async () => {
     component.newTitle = '喝水';
     component.newMaxCount = 2;

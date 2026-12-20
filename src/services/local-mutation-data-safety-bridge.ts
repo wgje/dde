@@ -1,5 +1,7 @@
 import { mergeQueueBackupLocalMutationJournalRows, queueBackupLocalMutationEntryRow, queueBackupLocalMutationEntryRowPrefix } from './queue-backup-local-mutation-entry-store';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { projectArchiveJsonValue, projectArchiveUndefinedPaths, restoreProjectArchiveUndefined } from './project-conflict-archive-json.helpers';
+import { localMutationPersistedTypes, restoreLocalMutationPersistedTypes, type LocalMutationPersistedType } from './local-mutation-recovery-json.helpers';
 import { SnapshotDurableAuthority, type SnapshotOwnerExport } from './offline-snapshot-durable-authority';
 import { isQueueBackupLocalMutationJournal, validateQueueBackupLocalMutationJournalEntry } from './queue-backup-local-mutation-journal';
 import { QUEUE_BACKUP_DB_NAME, QUEUE_BACKUP_DB_VERSION, QUEUE_BACKUP_STORE_NAME } from './queue-backup.service';
@@ -7,6 +9,9 @@ import { QUEUE_BACKUP_DB_NAME, QUEUE_BACKUP_DB_VERSION, QUEUE_BACKUP_STORE_NAME 
 export interface LocalMutationRecoveryEvidence {
   /** Content binding of inspect-only metadata; not a business entity ID. */
   binding: string;
+  /** Own undefined properties omitted by JSON; preserve exact original identity on download. */
+  undefinedPaths?: string[][];
+  persistedTypes?: LocalMutationPersistedType[];
   journal: unknown;
   snapshotAuthority: SnapshotOwnerExport | null;
   /** Exact hot header and per-entry rows, retained even when malformed or divergent. */
@@ -19,8 +24,61 @@ export interface DataSafetyLocalMutationRecovery {
   /** Unreadable imported metadata is retained for export, never admitted for execution. */
   unreadableImports?: unknown[];
 }
+export interface LocalMutationRecoveryStoreSnapshot {
+  schemaVersion: 1;
+  ownerUserId: string;
+  /** Exact owner-scoped historical rows, including corrupt bytes, for atomic rollback. */
+  rows: unknown[];
+  /** Rows this restore may insert; rollback deletes only these CAS-matching rows and preserves concurrent writes. */
+  expectedWrites?: unknown[];
+}
 const prefix = (owner: string): string => `__local-mutation-inspect:${encodeURIComponent(owner)}:`;
 const isRecord = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value);
+function localMutationRecoveryInspectRow(
+  owner: string,
+  evidence: LocalMutationRecoveryEvidence,
+): { id: string; kind: 'local-mutation-inspect'; schemaVersion: 1; ownerUserId: string; evidence: LocalMutationRecoveryEvidence } {
+  return {
+    id: `${prefix(owner)}${evidence.binding}`,
+    kind: 'local-mutation-inspect',
+    schemaVersion: 1,
+    ownerUserId: owner,
+    evidence,
+  };
+}
+function hasUniqueOwnerScopedRows(rows: unknown[], owner: string): boolean {
+  const scope = prefix(owner);
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!isRecord(row) || typeof row['id'] !== 'string' || !row['id'].startsWith(scope) || seen.has(row['id'])) {
+      return false;
+    }
+    seen.add(row['id']);
+  }
+  return true;
+}
+function isExpectedRecoveryWriteRow(row: unknown, owner: string): row is { id: string } {
+  if (!isRecord(row) || !isRecord(row['evidence']) || typeof row['evidence']['binding'] !== 'string') {
+    return false;
+  }
+  const expected = localMutationRecoveryInspectRow(owner, row['evidence'] as unknown as LocalMutationRecoveryEvidence);
+  return canonicalizePersistedValue(row) === canonicalizePersistedValue(expected);
+}
+export function isLocalMutationRecoveryStoreSnapshotForOwner(
+  value: unknown,
+  owner: string,
+): value is LocalMutationRecoveryStoreSnapshot {
+  if (!isRecord(value) || value['schemaVersion'] !== 1 || value['ownerUserId'] !== owner || !Array.isArray(value['rows'])) {
+    return false;
+  }
+  if (!hasUniqueOwnerScopedRows(value['rows'], owner)) return false;
+  const expectedWrites = value['expectedWrites'];
+  return expectedWrites === undefined || (
+    Array.isArray(expectedWrites)
+    && expectedWrites.every(row => isExpectedRecoveryWriteRow(row, owner))
+    && new Set(expectedWrites.map(row => (row as { id: string }).id)).size === expectedWrites.length
+  );
+}
 async function digest(value: unknown): Promise<string> {
   const bytes = new TextEncoder().encode(canonicalizePersistedValue(value));
   const result = await crypto.subtle.digest('SHA-256', bytes);
@@ -29,6 +87,10 @@ async function digest(value: unknown): Promise<string> {
 function evidencePayload(value: { journal: unknown; snapshotAuthority: unknown; sourceJournal?: unknown }) {
   return { journal: value.journal, snapshotAuthority: value.snapshotAuthority,
     ...(value.sourceJournal !== undefined ? { sourceJournal: value.sourceJournal } : {}) };
+}
+function decodeEvidencePayload(value: LocalMutationRecoveryEvidence) {
+  return restoreLocalMutationPersistedTypes(
+    restoreProjectArchiveUndefined(evidencePayload(value), value.undefinedPaths), value.persistedTypes);
 }
 function assertOwner(owner: string): void {
   if (typeof owner !== 'string' || !owner.trim() || owner.length > 256) throw new Error('Invalid local mutation recovery owner');
@@ -48,12 +110,16 @@ function open(): Promise<IDBDatabase> {
 async function collectImportedEvidence(imported: unknown[], owner: string,
   evidence: Map<string, LocalMutationRecoveryEvidence>, unreadableImports: unknown[]): Promise<void> {
   for (const row of imported) {
+    try {
     if (isRecord(row) && row['ownerUserId'] === owner && row['kind'] === 'local-mutation-inspect' && isRecord(row['evidence'])) {
       const value = row['evidence'] as unknown as LocalMutationRecoveryEvidence;
       if (typeof value.binding === 'string' && row['id'] === `${prefix(owner)}${value.binding}`
-        && await digest(evidencePayload(value)) === value.binding) {
+        && await digest(decodeEvidencePayload(value)) === value.binding) {
         evidence.set(value.binding, value); continue;
       }
+    }
+    } catch {
+      // Preserve malformed imported evidence in the export envelope for diagnosis.
     }
     unreadableImports.push(row);
   }
@@ -86,7 +152,12 @@ export async function exportLocalMutationRecoveryEvidence(owner: string): Promis
         snapshotAuthority: await authority.exportOwner(owner),
         ...(entryRows.length > 0 ? { sourceJournal: { inline: inline ?? null, entryRows } } : {}) };
 
-      const binding = await digest(value); evidence.set(binding, { binding, ...value });
+      const binding = await digest(value);
+      const undefinedPaths = projectArchiveUndefinedPaths(value);
+      const persistedTypes = localMutationPersistedTypes(value);
+      evidence.set(binding, { binding, ...projectArchiveJsonValue(value),
+        ...(undefinedPaths.length ? { undefinedPaths } : {}),
+        ...(persistedTypes.length ? { persistedTypes } : {}) });
     } finally { authority.close(); }
   }
   await collectImportedEvidence(imported, owner, evidence, unreadableImports);
@@ -135,12 +206,14 @@ function validateSourceJournal(source: unknown, owner: string, journal: unknown)
   return true;
 }
 async function validateRecoveryEvidence(raw: unknown, owner: string): Promise<boolean> {
-  if (!isRecord(raw) || typeof raw['binding'] !== 'string' || !isQueueBackupLocalMutationJournal(raw['journal'])) return false;
+  if (!isRecord(raw) || typeof raw['binding'] !== 'string') return false;
+  const decoded = decodeEvidencePayload(raw as unknown as LocalMutationRecoveryEvidence);
+  if (!isQueueBackupLocalMutationJournal(decoded.journal)) return false;
   if (!isSnapshotEvidenceForOwner(raw['snapshotAuthority'], owner)) return false;
-  const source = raw['sourceJournal'];
-  if (!validateSourceJournal(source, owner, raw['journal'])) return false;
-  if (await digest(evidencePayload({ journal: raw['journal'], snapshotAuthority: raw['snapshotAuthority'], sourceJournal: source })) !== raw['binding']) return false;
-  for (const entry of raw['journal'].entries) {
+  const source = decoded.sourceJournal;
+  if (!validateSourceJournal(source, owner, decoded.journal)) return false;
+  if (await digest(decoded) !== raw['binding']) return false;
+  for (const entry of decoded.journal.entries) {
     if (entry.intent.ownerUserId !== owner || !await validateQueueBackupLocalMutationJournalEntry(entry)) return false;
   }
   return true;
@@ -160,6 +233,128 @@ export async function collectLocalMutationRecoveryValidationErrors(value: unknow
   return [];
 }
 
+/** Exact owner-scoped historical row cut used by the full-restore marker rollback. */
+export async function captureLocalMutationRecoveryStoreSnapshot(
+  owner: string,
+  pendingRecovery?: DataSafetyLocalMutationRecovery,
+): Promise<LocalMutationRecoveryStoreSnapshot> {
+  assertOwner(owner);
+  const pendingEvidence = Array.isArray(pendingRecovery?.evidence) ? pendingRecovery.evidence : [];
+  const expectedCandidates = pendingEvidence.map(evidence => localMutationRecoveryInspectRow(owner, evidence));
+  if (typeof indexedDB === 'undefined') {
+    return {
+      schemaVersion: 1,
+      ownerUserId: owner,
+      rows: [],
+      ...(expectedCandidates.length ? { expectedWrites: expectedCandidates } : {}),
+    };
+  }
+  const db = await open();
+  try {
+    const rows = await new Promise<unknown[]>((resolve, reject) => {
+      const tx = db.transaction(QUEUE_BACKUP_STORE_NAME, 'readonly');
+      const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
+      const scope = prefix(owner);
+      const request = store.getAll(IDBKeyRange.bound(scope, `${scope}\uffff`));
+      let captured: unknown[] = [];
+      request.onsuccess = () => { captured = Array.isArray(request.result) ? request.result : []; };
+      request.onerror = () => reject(request.error ?? new Error('Mutation evidence snapshot read failed'));
+      tx.oncomplete = () => resolve(captured);
+      tx.onabort = () => reject(tx.error ?? new Error('Mutation evidence snapshot read aborted'));
+      tx.onerror = () => reject(tx.error);
+    });
+    const existingIds = new Set(rows.flatMap(row => (
+      isRecord(row) && typeof row['id'] === 'string' ? [row['id']] : []
+    )));
+    const expectedWrites = [...new Map(
+      expectedCandidates
+        .filter(row => !existingIds.has(row.id))
+        .map(row => [row.id, row] as const),
+    ).values()];
+    return {
+      schemaVersion: 1,
+      ownerUserId: owner,
+      rows,
+      ...(expectedWrites.length ? { expectedWrites } : {}),
+    };
+  } finally { db.close(); }
+}
+
+function buildMutationRecoveryRollbackPlan(
+  currentRows: unknown[],
+  snapshotRows: unknown[],
+  expectedWrites: unknown[],
+): { puts: unknown[]; deletes: string[] } {
+  const snapshotById = new Map(snapshotRows.map(row => [(row as { id: string }).id, row] as const));
+  const expectedById = new Map(expectedWrites.map(row => [(row as { id: string }).id, row] as const));
+  const currentById = new Map(currentRows.map(row => [(row as { id: string }).id, row] as const));
+  for (const [id, snapshotRow] of snapshotById) {
+    const current = currentById.get(id);
+    if (current !== undefined
+      && canonicalizePersistedValue(current) !== canonicalizePersistedValue(snapshotRow)) {
+      throw new Error('Concurrent mutation recovery evidence changed during rollback');
+    }
+  }
+  const deletes: string[] = [];
+  for (const [id, expectedRow] of expectedById) {
+    if (snapshotById.has(id)) continue;
+    const current = currentById.get(id);
+    if (current === undefined) continue;
+    if (canonicalizePersistedValue(current) !== canonicalizePersistedValue(expectedRow)) {
+      throw new Error('Concurrent mutation recovery evidence changed during rollback');
+    }
+    deletes.push(id);
+  }
+  const puts = [...snapshotById]
+    .filter(([id]) => !currentById.has(id))
+    .map(([, row]) => row);
+  return { puts, deletes };
+}
+
+/** Restore the pre-marker snapshot with expected-write CAS; concurrent new evidence is preserved. */
+export async function restoreLocalMutationRecoveryStoreSnapshot(
+  owner: string,
+  snapshot: LocalMutationRecoveryStoreSnapshot,
+): Promise<void> {
+  assertOwner(owner);
+  if (!isLocalMutationRecoveryStoreSnapshotForOwner(snapshot, owner)) {
+    throw new Error('Invalid local mutation recovery store snapshot');
+  }
+  const snapshotRows = structuredClone(snapshot.rows);
+  const expectedWrites = structuredClone(snapshot.expectedWrites ?? []);
+  const db = await open();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(QUEUE_BACKUP_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME);
+      const scope = prefix(owner);
+      const request = store.getAll(IDBKeyRange.bound(scope, `${scope}\uffff`));
+      let failure: Error | undefined;
+      request.onsuccess = () => {
+        try {
+          const plan = buildMutationRecoveryRollbackPlan(
+            Array.isArray(request.result) ? request.result : [],
+            snapshotRows,
+            expectedWrites,
+          );
+          for (const row of plan.puts) store.put(row);
+          for (const id of plan.deletes) store.delete(id);
+        } catch (error) {
+          failure = error instanceof Error ? error : new Error('Mutation evidence rollback plan failed');
+          tx.abort();
+        }
+      };
+      request.onerror = () => {
+        failure = request.error ?? new Error('Mutation evidence snapshot read failed');
+        tx.abort();
+      };
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(failure ?? tx.error ?? new Error('Mutation evidence snapshot restore aborted'));
+      tx.onerror = () => reject(failure ?? tx.error);
+    });
+  } finally { db.close(); }
+}
+
 /** Immutable inspect-only import, in one queue-DB transaction; never touches active queue/snapshot. */
 export async function restoreLocalMutationRecoveryEvidence(owner: string, supplied: unknown): Promise<void> {
   assertOwner(owner);
@@ -173,9 +368,9 @@ export async function restoreLocalMutationRecoveryEvidence(owner: string, suppli
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(QUEUE_BACKUP_STORE_NAME, 'readwrite'); const store = tx.objectStore(QUEUE_BACKUP_STORE_NAME); let failure: Error | undefined;
       for (const evidence of recovery.evidence) {
-        const id = `${prefix(owner)}${evidence.binding}`; const request = store.get(id);
+        const next = localMutationRecoveryInspectRow(owner, evidence);
+        const id = next.id; const request = store.get(id);
         request.onsuccess = () => {
-          const next = { id, kind: 'local-mutation-inspect', schemaVersion: 1, ownerUserId: owner, evidence };
           if (request.result !== undefined && canonicalizePersistedValue(request.result) !== canonicalizePersistedValue(next)) {
             failure = new Error('Existing mutation recovery evidence cannot be rebound'); tx.abort(); return;
           }

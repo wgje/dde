@@ -1,3 +1,4 @@
+import { resolveWidgetOwnerContext } from './widget-owner-context.ts';
 import {
   buildWidgetClientCapabilitiesPatch,
   buildWidgetToken,
@@ -9,6 +10,7 @@ import {
   getClientIp,
   getCorsHeaders,
   hasServiceRoleConfig,
+  hasWidgetTokenSigningKey,
   jsonResponse,
   loadWidgetCapabilities,
   loadWidgetLimits,
@@ -28,7 +30,7 @@ import {
   type WidgetPlatform,
 } from '../_shared/widget-common.ts';
 
-type WidgetRegisterAction = 'register' | 'rotate' | 'revoke' | 'revoke-all' | 'uninstall-instance';
+type WidgetRegisterAction = 'register' | 'rotate' | 'revoke' | 'revoke-all' | 'uninstall-instance' | 'resolve-instance';
 
 interface WidgetInstancePayload {
   id: string;
@@ -46,6 +48,7 @@ interface WidgetRegisterRequest {
   platform?: WidgetPlatform;
   pushToken?: string | null;
   expectedBindingGeneration?: number | null;
+  operationId?: string;
   capabilities?: Json;
   instance?: WidgetInstancePayload | null;
 }
@@ -90,6 +93,30 @@ function normalizeExpectedBindingGeneration(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
 }
 
+function buildRotateRequestDigest(input: {
+  userId: string;
+  deviceId: string;
+  installationId: string;
+  platform: WidgetPlatform;
+  expectedGeneration: number;
+  secretHash: string;
+  instance: WidgetInstancePayload | null;
+}): Promise<string> {
+  return sha256Hex(JSON.stringify([
+    'nanoflow/widget-rotate-request/v1',
+    input.userId,
+    input.deviceId,
+    input.installationId,
+    input.platform,
+    input.expectedGeneration,
+    input.secretHash,
+    input.instance
+      ? [input.instance.id, input.instance.hostInstanceId, input.instance.sizeBucket,
+          input.instance.configScope, input.instance.privacyMode]
+      : null,
+  ]));
+}
+
 function normalizeInstancePayload(value: unknown): WidgetInstancePayload | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
 
@@ -99,7 +126,7 @@ function normalizeInstancePayload(value: unknown): WidgetInstancePayload | null 
   if (!isNonEmptyText(record.sizeBucket, 32)) return null;
 
   return {
-    id: record.id,
+    id: record.id.toLowerCase(),
     hostInstanceId: record.hostInstanceId.trim(),
     sizeBucket: record.sizeBucket.trim(),
     configScope: record.configScope === 'global-summary' ? 'global-summary' : 'global-summary',
@@ -172,43 +199,6 @@ async function findDeviceById(
   return (data as WidgetDeviceRow | null) ?? null;
 }
 
-async function upsertWidgetInstance(
-  client: ReturnType<typeof createServiceRoleClient>,
-  userId: string,
-  platform: WidgetPlatform,
-  deviceId: string,
-  bindingGeneration: number,
-  instance: WidgetInstancePayload,
-): Promise<WidgetInstanceRow> {
-  const now = new Date().toISOString();
-
-  const { data, error } = await client
-    .from('widget_instances')
-    .upsert({
-      id: instance.id,
-      device_id: deviceId,
-      user_id: userId,
-      platform,
-      host_instance_id: instance.hostInstanceId,
-      size_bucket: instance.sizeBucket,
-      config_scope: instance.configScope ?? 'global-summary',
-      privacy_mode: instance.privacyMode ?? 'minimal',
-      binding_generation: bindingGeneration,
-      installed_at: now,
-      last_seen_at: now,
-      uninstalled_at: null,
-      updated_at: now,
-    }, { onConflict: 'device_id,host_instance_id' })
-    .select('id')
-    .single();
-
-  if (error) {
-    throw new Error(`upsert widget instance failed: ${error.message}`);
-  }
-
-  return data as WidgetInstanceRow;
-}
-
 Deno.serve(async (req: Request) => {
   const origin = req.headers.get('Origin');
   const corsHeaders = getCorsHeaders(origin, 'POST, OPTIONS');
@@ -265,13 +255,57 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Invalid JSON body', code: 'INVALID_JSON' }, responseHeaders, 400);
   }
 
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return jsonResponse({ error: 'Invalid JSON body', code: 'INVALID_JSON_BODY' }, responseHeaders, 400);
+  }
+
   const action: WidgetRegisterAction = body.action ?? 'register';
-  if (action !== 'register' && action !== 'rotate' && action !== 'revoke' && action !== 'revoke-all' && action !== 'uninstall-instance') {
+  if (action !== 'register' && action !== 'rotate' && action !== 'revoke' && action !== 'revoke-all' && action !== 'uninstall-instance' && action !== 'resolve-instance') {
     return jsonResponse({ error: 'Unsupported action', code: 'INVALID_ACTION' }, responseHeaders, 400);
   }
+  // Identity negotiation may read the authenticated owner's retired UUID, but
+  // must return before capabilities, signing, registration or retirement writes.
+  if (action === 'resolve-instance') {
+    if (body.platform !== 'android-widget') {
+      return jsonResponse({ error: 'Invalid platform', code: 'INVALID_PLATFORM' }, responseHeaders, 400);
+    }
+    const resolved = await resolveWidgetOwnerContext({
+      client, userId: auth.userId, deviceId: body.deviceId,
+      installationId: body.installationId, deviceSecret: body.deviceSecret,
+      hostInstanceId: body.instance?.hostInstanceId,
+    });
+    return jsonResponse(resolved.body, responseHeaders, resolved.status);
+  }
+
   const expectedBindingGeneration = normalizeExpectedBindingGeneration(body.expectedBindingGeneration);
   if (isExpectedBindingGenerationProvided(body.expectedBindingGeneration) && expectedBindingGeneration === null) {
     return jsonResponse({ error: 'expectedBindingGeneration must be a positive integer', code: 'INVALID_BINDING_GENERATION' }, responseHeaders, 400);
+  }
+
+  const operationId = typeof body.operationId === 'string' ? body.operationId.trim() : null;
+  if (action === 'rotate') {
+    if (!operationId) {
+      return jsonResponse({ error: 'operationId is required for rotate', code: 'WIDGET_ROTATE_OPERATION_REQUIRED' }, responseHeaders, 400);
+    }
+    if (!isUuidLike(operationId)) {
+      return jsonResponse({ error: 'operationId must be a UUID', code: 'INVALID_OPERATION_ID' }, responseHeaders, 400);
+    }
+    if (expectedBindingGeneration === null) {
+      return jsonResponse({ error: 'expectedBindingGeneration is required for rotate', code: 'EXPECTED_BINDING_GENERATION_REQUIRED' }, responseHeaders, 400);
+    }
+  }
+
+  if ((action === 'register' || action === 'rotate') && !hasWidgetTokenSigningKey()) {
+    logWidgetEvent('widget_register_failure', {
+      userId: auth.userId,
+      action,
+      code: 'WIDGET_TOKEN_SIGNING_UNAVAILABLE',
+      status: 503,
+    });
+    return jsonResponse({
+      error: 'Widget token signing is unavailable',
+      code: 'WIDGET_TOKEN_SIGNING_UNAVAILABLE',
+    }, responseHeaders, 503);
   }
 
   const capabilities = await loadWidgetCapabilities(client);
@@ -332,7 +366,7 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'deviceId does not match installationId', code: 'DEVICE_INSTALLATION_MISMATCH' }, responseHeaders, 409);
   }
 
-  if (!existingByInstallation && existingById && existingById.user_id !== auth.userId) {
+  if (action !== 'rotate' && !existingByInstallation && existingById && existingById.user_id !== auth.userId) {
     return jsonResponse({ error: 'deviceId is already bound to another account', code: 'DEVICE_ALREADY_BOUND' }, responseHeaders, 409);
   }
 
@@ -349,9 +383,15 @@ Deno.serve(async (req: Request) => {
   if (body.instance && !instance) {
     return jsonResponse({ error: 'instance payload is invalid', code: 'INVALID_INSTANCE' }, responseHeaders, 400);
   }
+  if (action === 'rotate' && !existing) {
+    return jsonResponse({ error: 'Widget device is not registered', code: 'WIDGET_ROTATE_DEVICE_NOT_FOUND' }, responseHeaders, 409);
+  }
+  // Explicit rotate must reach the receipt RPC before any stale decision:
+  // a retry of an already-committed operation carries the pre-rotate generation.
   if (
     expectedBindingGeneration !== null
     && existing
+    && action === 'register'
     && existing.user_id === auth.userId
     && existing.binding_generation !== expectedBindingGeneration
   ) {
@@ -470,7 +510,7 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'deviceSecret is required', code: 'DEVICE_SECRET_REQUIRED' }, responseHeaders, 400);
   }
 
-  const deviceId = body.deviceId;
+  const deviceId = body.deviceId.toLowerCase();
   const deviceSecret = body.deviceSecret.trim();
   if (deviceSecret.length < 16) {
     return jsonResponse({ error: 'deviceSecret must be at least 16 characters', code: 'DEVICE_SECRET_TOO_SHORT' }, responseHeaders, 400);
@@ -543,10 +583,24 @@ Deno.serve(async (req: Request) => {
     : 1;
   const expiresAt = new Date(now.getTime() + (limits.tokenTtlDays * 24 * 60 * 60 * 1000)).toISOString();
   const canonicalDeviceId = existing?.id ?? deviceId;
-  const widgetToken = buildWidgetToken({
+  const rotateRequestDigest = action === 'rotate'
+    ? await buildRotateRequestDigest({
+        userId: auth.userId,
+        deviceId: canonicalDeviceId,
+        installationId,
+        platform,
+        expectedGeneration: expectedBindingGeneration as number,
+        secretHash,
+        instance,
+      })
+    : null;
+  const widgetToken = await buildWidgetToken({
+    userId: auth.userId,
+    installationId,
+    platform,
     deviceId: canonicalDeviceId,
     bindingGeneration,
-    secret: deviceSecret,
+    deviceSecretHash: secretHash,
   });
   const tokenHash = await sha256Hex(widgetToken);
   const trimmedPushToken = typeof body.pushToken === 'string' ? body.pushToken.trim() : null;
@@ -559,45 +613,75 @@ Deno.serve(async (req: Request) => {
     token_hash: tokenHash,
     capabilities: mergeJsonObjects(existing?.capabilities, requestedCapabilities),
     binding_generation: bindingGeneration,
-    last_seen_at: nowIso,
-    revoked_at: null,
-    revoke_reason: null,
     expires_at: expiresAt,
     last_bound_user_hash: userHash,
-    updated_at: nowIso,
   };
 
   if (body.pushToken !== undefined) {
     deviceUpsert.push_token = trimmedPushToken;
-    deviceUpsert.push_token_updated_at = nowIso;
   }
 
-  let upsertError: { message: string } | null = null;
-  if (existing) {
-    const { data, error } = await client
-      .from('widget_devices')
-      .update(deviceUpsert)
-      .eq('id', canonicalDeviceId)
-      .eq('binding_generation', existing.binding_generation)
-      .select('id,binding_generation')
-      .maybeSingle();
-    upsertError = error;
-    if (!error && !data) {
-      return jsonResponse(buildStaleBindingGenerationPayload(existing, capabilities), responseHeaders, 409);
+  const effectiveAction = action === 'rotate' || needsRotation ? 'rotate' : 'register';
+  const observedDevice = existing
+    ? {
+        id: existing.id,
+        user_id: existing.user_id,
+        platform: existing.platform,
+        installation_id: existing.installation_id,
+        binding_generation: existing.binding_generation,
+        token_hash: existing.token_hash ?? null,
+        secret_hash: existing.secret_hash,
+        revoked_at: existing.revoked_at,
+        expires_at: existing.expires_at,
+      }
+    : null;
+  const devicePatch = {
+    ...deviceUpsert,
+    action: effectiveAction,
+    binding_generation: bindingGeneration,
+  };
+  const instancePatch = instance
+    ? {
+        id: instance.id,
+        host_instance_id: instance.hostInstanceId,
+        size_bucket: instance.sizeBucket,
+        config_scope: instance.configScope ?? 'global-summary',
+        privacy_mode: instance.privacyMode ?? 'minimal',
+        binding_generation: bindingGeneration,
+      }
+    : null;
+  const bindingResult = action === 'rotate'
+    ? await client.rpc('apply_widget_rotate_with_receipt', {
+        p_user_id: auth.userId,
+        p_operation_id: operationId,
+        p_request_digest: rotateRequestDigest,
+        p_expected_generation: expectedBindingGeneration,
+        p_device_patch: devicePatch,
+        p_observed_device: observedDevice,
+        p_instance: instancePatch,
+        p_binding_expires_at: expiresAt,
+      })
+    : await client.rpc('apply_widget_register_binding', {
+        p_user_id: auth.userId,
+        p_device_patch: devicePatch,
+        p_observed_device: observedDevice,
+        p_instance: instancePatch,
+      });
+  if (bindingResult.error) {
+    const errorMessage = bindingResult.error.message ?? '';
+    const conflict = bindingResult.error.code === '23505'
+      || /WIDGET_REGISTER|WIDGET_ROTATE|WIDGET_DEVICE|WIDGET_INSTANCE|duplicate|unique/i.test(errorMessage);
+    if (conflict) {
+      return jsonResponse({
+        error: 'Widget registration identity conflict',
+        code: 'WIDGET_REGISTER_IDENTITY_CONFLICT',
+      }, responseHeaders, 409);
     }
-  } else {
-    const { error } = await client
-      .from('widget_devices')
-      .upsert(deviceUpsert, { onConflict: 'id' });
-    upsertError = error;
-  }
-
-  if (upsertError) {
-    console.error('[WidgetRegister] upsert failed', {
+    console.error('[WidgetRegister] atomic binding failed', {
       userId: redactId(auth.userId),
       platform,
       installationId: redactId(installationId),
-      message: upsertError.message,
+      message: errorMessage,
     });
     logWidgetEvent('widget_register_failure', {
       userId: auth.userId,
@@ -610,34 +694,166 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: 'Failed to register widget device', code: 'REGISTER_FAILED' }, responseHeaders, 500);
   }
 
-  const instanceRow = instance
-    ? await upsertWidgetInstance(client, auth.userId, platform, canonicalDeviceId, bindingGeneration, instance)
-    : null;
+  const invalidBindingResult = () => jsonResponse({
+    error: 'Widget registration returned an invalid result',
+    code: 'REGISTER_RESULT_INVALID',
+  }, responseHeaders, 500);
+  const bindingPayload = bindingResult.data;
+  if (!bindingPayload || typeof bindingPayload !== 'object' || Array.isArray(bindingPayload)) {
+    logWidgetEvent('widget_register_failure', {
+      userId: auth.userId, deviceId: canonicalDeviceId, platform, action,
+      code: 'REGISTER_RESULT_INVALID', status: 500,
+    });
+    return invalidBindingResult();
+  }
+  const bindingRecord = bindingPayload as Record<string, unknown>;
+  if (bindingRecord.ok === false) {
+    const status = bindingRecord.status;
+    const code = bindingRecord.code;
+    const error = bindingRecord.error;
+    if (
+      !Number.isInteger(status) || (status as number) < 400 || (status as number) > 499
+      || typeof code !== 'string' || !/^[A-Z][A-Z0-9_]{2,95}$/.test(code)
+      || typeof error !== 'string' || !error || error.length > 512
+    ) {
+      logWidgetEvent('widget_register_failure', {
+        userId: auth.userId, deviceId: canonicalDeviceId, platform, action,
+        code: 'REGISTER_RESULT_INVALID', status: 500,
+      });
+      return invalidBindingResult();
+    }
+    if (
+      code === 'STALE_BINDING_GENERATION'
+      && typeof bindingRecord.binding_generation === 'number'
+      && Number.isInteger(bindingRecord.binding_generation)
+      && bindingRecord.binding_generation >= 1
+    ) {
+      return jsonResponse({
+        error,
+        code,
+        deviceId: canonicalDeviceId,
+        bindingGeneration: bindingRecord.binding_generation,
+        capabilities,
+      }, responseHeaders, status as number);
+    }
+    return jsonResponse({ error, code }, responseHeaders, status as number);
+  }
+  if (bindingRecord.ok !== true) {
+    logWidgetEvent('widget_register_failure', {
+      userId: auth.userId, deviceId: canonicalDeviceId, platform, action,
+      code: 'REGISTER_RESULT_INVALID', status: 500,
+    });
+    return invalidBindingResult();
+  }
 
+  const canonicalBindingGeneration = bindingRecord.binding_generation;
+  const canonicalDeviceIdResult = bindingRecord.device_id;
+  const canonicalInstanceId = bindingRecord.instance_id;
+  const validInstanceResult = instance
+    ? canonicalInstanceId === instance.id
+    : canonicalInstanceId === null || canonicalInstanceId === undefined;
+  if (
+    canonicalDeviceIdResult !== canonicalDeviceId
+    || typeof canonicalBindingGeneration !== 'number'
+    || !Number.isInteger(canonicalBindingGeneration) || canonicalBindingGeneration < 1
+    || (action !== 'rotate' && canonicalBindingGeneration !== bindingGeneration)
+    || !validInstanceResult
+  ) {
+    logWidgetEvent('widget_register_failure', {
+      userId: auth.userId, deviceId: canonicalDeviceId, platform, action,
+      code: 'REGISTER_RESULT_INVALID', status: 500,
+    });
+    return invalidBindingResult();
+  }
+
+  let responseExpiresAt = expiresAt;
+  let responseWidgetToken = widgetToken;
+  let rotateReplayed = false;
+  if (action === 'rotate') {
+    const replayed = bindingRecord.replayed;
+    const receiptTokenHash = bindingRecord.token_hash;
+    const receiptExpiresAt = bindingRecord.binding_expires_at;
+    if (
+      typeof replayed !== 'boolean'
+      || typeof receiptTokenHash !== 'string'
+      || !/^[0-9a-f]{64}$/.test(receiptTokenHash)
+      || typeof receiptExpiresAt !== 'string'
+      || !Number.isFinite(Date.parse(receiptExpiresAt))
+    ) {
+      logWidgetEvent('widget_register_failure', {
+        userId: auth.userId, deviceId: canonicalDeviceId, platform, action,
+        code: 'REGISTER_RESULT_INVALID', status: 500,
+      });
+      return invalidBindingResult();
+    }
+    if (
+      (replayed && canonicalBindingGeneration < 2)
+      || (!replayed && canonicalBindingGeneration !== (expectedBindingGeneration as number) + 1)
+    ) {
+      logWidgetEvent('widget_register_failure', {
+        userId: auth.userId, deviceId: canonicalDeviceId, platform, action,
+        code: 'REGISTER_RESULT_INVALID', status: 500,
+      });
+      return invalidBindingResult();
+    }
+    // The pre-RPC mint targets the locally observed next generation. A replay
+    // must instead reproduce the receipt's canonical generation and token hash.
+    const canonicalWidgetToken = await buildWidgetToken({
+      userId: auth.userId,
+      installationId,
+      platform,
+      deviceId: canonicalDeviceId,
+      bindingGeneration: canonicalBindingGeneration,
+      deviceSecretHash: secretHash,
+    });
+    const canonicalTokenHash = await sha256Hex(canonicalWidgetToken);
+    if (canonicalTokenHash !== receiptTokenHash) {
+      if (replayed) {
+        logWidgetEvent('widget_register_failure', {
+          userId: auth.userId, deviceId: canonicalDeviceId, platform, action,
+          code: 'WIDGET_ROTATE_REPLAY_SIGNER_CHANGED', status: 409,
+        });
+        return jsonResponse({
+          error: 'Widget rotate replay cannot be reproduced with the current signing key',
+          code: 'WIDGET_ROTATE_REPLAY_SIGNER_CHANGED',
+          deviceId: canonicalDeviceId,
+          bindingGeneration: canonicalBindingGeneration,
+          operationId,
+        }, responseHeaders, 409);
+      }
+      return invalidBindingResult();
+    }
+    responseWidgetToken = canonicalWidgetToken;
+    rotateReplayed = replayed;
+    responseExpiresAt = receiptExpiresAt;
+  }
+
+  const instanceRow = instance ? { id: instance.id } : null;
   logWidgetEvent('widget_register_success', {
     userId: auth.userId,
-    deviceId: canonicalDeviceId,
+    deviceId: canonicalDeviceIdResult,
     platform,
     action,
-    bindingGeneration,
+    bindingGeneration: canonicalBindingGeneration,
   });
   if (instance && instanceRow) {
     logWidgetEvent('widget_instance_install', {
       userId: auth.userId,
-      deviceId: canonicalDeviceId,
+      deviceId: canonicalDeviceIdResult,
       instanceId: instanceRow.id,
       platform,
-      bindingGeneration,
+      bindingGeneration: canonicalBindingGeneration,
     });
   }
 
   return jsonResponse({
-    deviceId: canonicalDeviceId,
-    bindingGeneration,
-    expiresAt,
-    widgetToken,
+    deviceId: canonicalDeviceIdResult,
+    bindingGeneration: canonicalBindingGeneration,
+    expiresAt: responseExpiresAt,
+    widgetToken: responseWidgetToken,
     summaryPath: '/functions/v1/widget-summary',
     capabilities: publicCapabilities,
     instance: instanceRow ? { id: instanceRow.id } : null,
+    ...(action === 'rotate' ? { operationId, replayed: rotateReplayed } : {}),
   }, responseHeaders, 200);
 });

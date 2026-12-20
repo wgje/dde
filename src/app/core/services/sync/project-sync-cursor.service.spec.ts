@@ -518,5 +518,6 @@ function connectionRow(index: number): ConnectionRow {
     updated_at: new Date(Date.UTC(2026, 5, 9, 0, 2, index)).toISOString(),
     deleted_at: null,
     identity_version: 1,
+    relation_kind: null,
   };
 }

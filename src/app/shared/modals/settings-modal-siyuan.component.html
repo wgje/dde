@@ -1,15 +1,16 @@
       <!-- 思源知识锚点 -->
       <section class="settings-section space-y-1 border-t border-slate-200/70 pt-4 pb-3 dark:border-stone-700">
         <h3 class="text-[11px] leading-4 font-bold text-slate-800 dark:text-stone-200 px-3">思源知识锚点</h3>
-        <div class="settings-section-body px-3 py-2 space-y-2">
+        <div class="settings-section-body px-3 py-3 space-y-4">
           <div>
             <app-settings-help-label class="text-xs font-semibold text-slate-700 dark:text-stone-200" label="只读预览配置" help="token 与预览缓存仅保存当前设备，不进入云端同步。HTTPS PWA 默认不直连 127.0.0.1；桌面实时预览优先通过 NanoFlow 扩展 Relay，未安装扩展时自动降级为缓存预览与 siyuan:// 深链。锚点 ID 会云端同步，路径/标签只用于跨设备显示。" />
           </div>
-          <label class="block space-y-1">
-            <span class="text-[11px] leading-4 font-semibold text-slate-600 dark:text-stone-300">连接方式</span>
+          <label class="nf-outlined-field nf-outlined-field--compact">
+            <span class="nf-outlined-field-label">连接方式</span>
             <select
               data-testid="siyuan-runtime-mode-select"
-              class="w-full rounded-lg border border-slate-200 dark:border-stone-600 bg-slate-50 dark:bg-stone-700 px-2 py-1.5 text-xs text-slate-700 dark:text-stone-200"
+              class="nf-outlined-field-control"
+              aria-label="连接方式"
               [value]="runtimeMode"
               (change)="runtimeModeChange.emit($event)">
               <option value="extension-relay">浏览器扩展 Relay（推荐）</option>
@@ -25,25 +26,25 @@
               {{ extensionStatusMessage }}
             </div>
           }
-          <form class="space-y-3" (submit)="submit.emit($event)">
-            <label class="block space-y-1">
-              <span class="text-[11px] leading-4 font-semibold text-slate-600 dark:text-stone-300">本地思源地址</span>
+          <form class="space-y-5" (submit)="submit.emit($event)">
+            <label class="nf-outlined-field nf-outlined-field--compact">
+              <span class="nf-outlined-field-label">本地思源地址</span>
               <input
                 type="url"
                 data-testid="siyuan-base-url-input"
-                class="w-full rounded-lg border border-slate-200 dark:border-stone-600 bg-slate-50 dark:bg-stone-700 px-2 py-1.5 text-xs text-slate-700 dark:text-stone-200 disabled:opacity-50"
+                class="nf-outlined-field-control disabled:opacity-50"
                 [value]="baseUrl"
                 [disabled]="runtimeMode === 'cache-only'"
                 (change)="baseUrlChange.emit($event)"
                 [placeholder]="defaultSiyuanBaseUrl" />
             </label>
-            <label class="block space-y-1">
-              <span class="text-[11px] leading-4 font-semibold text-slate-600 dark:text-stone-300">{{ tokenLabel }}</span>
+            <label class="nf-outlined-field nf-outlined-field--compact">
+              <span class="nf-outlined-field-label">{{ tokenLabel }}</span>
               <input
                 type="password"
                 autocomplete="off"
                 data-testid="siyuan-token-input"
-                class="w-full rounded-lg border border-slate-200 dark:border-stone-600 bg-slate-50 dark:bg-stone-700 px-2 py-1.5 text-xs text-slate-700 dark:text-stone-200 disabled:opacity-50"
+                class="nf-outlined-field-control disabled:opacity-50"
                 [value]="tokenMask"
                 [disabled]="runtimeMode === 'cache-only'"
                 (change)="tokenChange.emit($event)"

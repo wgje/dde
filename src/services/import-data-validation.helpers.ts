@@ -1,11 +1,8 @@
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 import type { ExportData } from './export.service';
 import { convertBackupDataToExportData } from './import-backup-conversion.helpers';
-
-export const IMPORT_DATA_VERSION_LIMITS = {
-  MIN_SUPPORTED_VERSION: '1.0',
-  MAX_SUPPORTED_VERSION: '2.1',
-} as const;
+export { IMPORT_DATA_VERSION_LIMITS } from './import-version.constants';
+import { IMPORT_DATA_VERSION_LIMITS } from './import-version.constants';
 
 export interface ImportDataValidationResult {
   valid: boolean;

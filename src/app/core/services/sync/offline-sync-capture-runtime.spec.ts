@@ -48,6 +48,18 @@ describe('offline-sync-capture-runtime', () => {
     return { runtime, store };
   }
 
+  it.each(['structureKeepChildren', 'structureRestore', 'structureTaskOnlyRestore'])(
+    'leaves %s in the dedicated queue instead of writing a generic command', async marker => {
+      const { store } = install('owner-structure');
+      const queued = action('owner-structure');
+      queued.payload = { ...queued.payload, [marker]: { operationId: queued.operationId } };
+      const original = JSON.stringify(queued);
+      await getOfflineSyncActionCaptureHooks()!.captureQueuedAction('owner-structure', queued);
+      expect(await store.listCommands('owner-structure')).toEqual([]);
+      expect(JSON.stringify(queued)).toBe(original);
+    },
+  );
+
   it('keeps the default legacy mode inert', () => {
     const { runtime } = install('owner-1', false);
     expect(runtime.mode).toBe('legacy');

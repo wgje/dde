@@ -1,3 +1,4 @@
+import { captureRemoteTombstonePreimage } from './remote-tombstone-preimage.helpers';
 import { Injectable, inject } from '@angular/core';
 import { ProjectStateService } from './project-state.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
@@ -5,10 +6,12 @@ import {
   ProjectDataService,
   RetryQueueService,
   TaskSyncOperationsService,
+  TombstoneService,
+  type RetryQueueItem,
 } from '../core-bridge';
 import { UserSessionService } from './user-session.service';
 import { ActionQueueService } from './action-queue.service';
-import { ConflictStorageService, type ConflictRecord } from './conflict-storage.service';
+import { ConflictStorageService, createProjectConflictRecordFingerprint, type ConflictRecord } from './conflict-storage.service';
 import { AuthService } from './auth.service';
 import { UndoService } from './undo.service';
 import { ToastService } from './toast.service';
@@ -28,10 +31,12 @@ import {
   captureConflictFingerprint,
   doesStoredConflictMatchFingerprint,
   doesActiveConflictMatchSnapshot,
+  doesStoredConflictMatchResolutionFingerprint,
 } from './project-operation-conflict-fingerprint';
 import {
   canSettleStaleProjectLocally,
   createProjectSessionContext,
+  isConflictProjectContentAligned,
   mergeResolvedProjectState,
   normalizeProjectForConflictComparison,
   pickTaskDeleteBaseUpdatedAtMap,
@@ -44,18 +49,21 @@ import {
 } from './project-operation-conflict-pending-task-deletes';
 import { isProjectMutationForProject } from './project-operation-conflict-queue.helpers';
 import { type ConflictResolutionPlan } from './conflict-resolution.types';
-import { isFailure } from '../utils/result';
+import { ErrorCodes, failure, isFailure, success, type OperationError, type Result } from '../utils/result';
 import { AUTH_CONFIG } from '../config/auth.config';
-import { EnqueueParams, TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
+import { EnqueueParams, type QueuedAction, TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
 import { replayPendingTaskDeletes as replayPendingTaskDeletesForConflict } from './project-operation-conflict-pending-task-delete-replay';
 import type {
   ConflictResolutionContext,
+  ConflictResolutionFailureView,
   ProjectConflictFingerprint,
   ProjectConflictSnapshot,
   ProjectSessionContext,
+  RemoteTombstoneResolutionRequest,
   ResolveConflictInternalOptions,
   ResolvedConflictSaveContext,
 } from './project-operation-conflict.types';
+import { ConflictResolutionFailureRegistry } from './conflict-resolution-failure-registry';
 type RemoteAwareConflictContext = ConflictResolutionContext & { remoteOriginalConflict?: ConflictRecord };
 type PendingTaskDeleteHandoffResult = { ok: boolean; actionId?: string };
 @Injectable({ providedIn: 'root' })
@@ -66,6 +74,7 @@ export class ProjectOperationConflictService {
   private readonly syncCoordinator = inject(SyncCoordinatorService);
   private readonly projectData = inject(ProjectDataService);
   private readonly taskSyncOps = inject(TaskSyncOperationsService);
+  private readonly tombstoneService = inject(TombstoneService, { optional: true });
   private readonly userSession = inject(UserSessionService);
   private readonly actionQueue = inject(ActionQueueService);
   private readonly conflictStorage = inject(ConflictStorageService);
@@ -76,6 +85,16 @@ export class ProjectOperationConflictService {
   private readonly conflictCapture = inject(ProjectConflictCaptureService);
   private readonly auth = inject(AuthService);
   private readonly directConflictSync = inject(ProjectConflictDirectSyncService);
+  /**
+   * 结构化合并失败的 volatile 注册表（按 owner+project，绑定 fence/session/全量指纹）。
+   * 从不写入 ConflictRecord，也不跨 owner 复用。
+   */
+  private readonly conflictFailures = new ConflictResolutionFailureRegistry({
+    currentOwnerUserId: () => this.userSession.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
+    sessionGeneration: () => this.userSession.getCurrentSessionGeneration(),
+    authFence: () => this.auth.captureAuthIdentityFence(),
+  });
+  private readonly activeTombstoneResolutions = new Set<string>();
   private readonly resumeStoredConflictHandoff = createStoredConflictHandoffResume({
     isSessionCurrent: context => this.isProjectSessionContextCurrent(context, 'resumeStoredConflictHandoff', 'stored-conflict'),
     getActionQueue: () => this.actionQueue,
@@ -130,6 +149,52 @@ export class ProjectOperationConflictService {
     });
     return false;
   }
+  private recordConflictFailure(
+    options: ResolveConflictInternalOptions,
+    context: RemoteAwareConflictContext,
+    error: OperationError,
+  ): void {
+    const details = error.details;
+    const failureKind = details?.['failureKind'];
+    if (failureKind !== 'strict-connection-merge-blocked'
+      && failureKind !== 'remote-tombstone-blocked'
+      && failureKind !== 'remote-tombstone-verification-failed') return;
+    const taskIds = Array.isArray(details?.['taskIds'])
+      ? details['taskIds'].filter((taskId): taskId is string => typeof taskId === 'string' && taskId.length > 0)
+      : undefined;
+    const action = details?.['action'];
+    this.conflictFailures.record({
+      projectId: options.projectId,
+      action: action === 'plan' || action === 'local' || action === 'remote' ? action : 'merge',
+      code: details?.['uiCode'] === 'TASK_REMOTE_TOMBSTONE_BLOCKED'
+        ? 'TASK_REMOTE_TOMBSTONE_BLOCKED' : 'CONNECTION_MERGE_BLOCKED',
+      failureKind,
+      actions: failureKind === 'remote-tombstone-blocked' || failureKind === 'remote-tombstone-verification-failed'
+        ? ['use-remote', 'export-conflict-evidence'] : undefined,
+      taskIds,
+      ownerUserId: context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
+      sessionGeneration: context.sessionContext.sessionGeneration,
+      authFence: context.sessionContext.authFence,
+      conflictRecord: context.conflictRecord,
+      message: error.message,
+      issues: Array.isArray(details?.['issues']) ? details['issues'] as Array<Record<string, unknown>> : [],
+      createdAt: new Date().toISOString(),
+    });
+  }
+
+  getConflictResolutionFailure(projectId: string): ConflictResolutionFailureView | null {
+    return this.conflictFailures.read(projectId);
+  }
+
+  /** 存储记录推进/被替换后，全量指纹不一致即视为过期。 */
+  doesFailureMatchStoredConflict(
+    failure: ConflictResolutionFailureView,
+    storedConflict: ConflictRecord | null,
+  ): boolean {
+    return this.conflictFailures.matchesStoredConflict(failure, storedConflict);
+  }
+
+
   private async settleStaleProjectCrudFailure(
     context: ProjectSessionContext,
     action: EnqueueParams,
@@ -227,6 +292,82 @@ export class ProjectOperationConflictService {
     return this.isProjectSessionContextCurrent(sessionContext, stage, projectId)
       || canSettleStaleProjectLocally(sessionContext, this.userSession.currentUserId());
   }
+  private getRemoteSettlementQueueState(
+    projectId: string,
+    ownerUserId: string | null | undefined,
+  ): 'clear' | 'pending' | 'unknown' {
+    if (!projectId || !ownerUserId) return 'unknown';
+    try {
+      if (this.actionQueue.getCurrentOwnerStorageLoadState() !== 'loaded') return 'unknown';
+      const actionState = this.actionQueue.getProjectPendingWriteState(projectId, ownerUserId);
+      if (actionState !== 'clear' && actionState !== 'pending') return 'unknown';
+      const retryState = this.getRetryQueueProjectState(projectId, ownerUserId);
+      if (retryState === 'unknown') return 'unknown';
+      return actionState === 'pending' || retryState === 'pending' ? 'pending' : 'clear';
+    } catch {
+      return 'unknown';
+    }
+  }
+  private getRetryQueueProjectState(
+    projectId: string,
+    ownerUserId: string | null | undefined,
+  ): 'clear' | 'pending' | 'unknown' {
+    if (!projectId || !ownerUserId) return 'unknown';
+    try {
+      const retryState = this.retryQueue.getProjectPendingWriteState(projectId, ownerUserId);
+      if (retryState !== 'clear' && retryState !== 'pending') return 'unknown';
+      const retrySnapshot = this.retryQueue.getOwnerItemsSnapshot(ownerUserId);
+      if (retrySnapshot.status !== 'ready') return 'unknown';
+      // RetryQueue's tri-state handles owner-loaded protective writes, while the
+      // owner snapshot rejects unscoped or ambiguous legacy rows it cannot select.
+      const retryScope = this.classifyAlignedArchiveRetryItems(retrySnapshot.items, projectId);
+      if (retryScope === 'unknown') return 'unknown';
+      return retryState === 'pending' || retryScope === 'pending' ? 'pending' : 'clear';
+    } catch {
+      return 'unknown';
+    }
+  }
+  private prepareExistingRemoteResume(
+    options: ResolveConflictInternalOptions,
+    selection: RemoteProjectSelection,
+    ownerUserId: string,
+  ): { allowed: boolean; requireAlignedQueueProof: boolean } {
+    const requireAlignedQueueProof = options.requireAlignedProject === true
+      || selection.selection.archiveGuard === 'aligned-confirmation';
+    if (selection.ownerUserId !== ownerUserId) return { allowed: false, requireAlignedQueueProof };
+    const queueState = this.getRemoteSettlementQueueState(options.projectId, ownerUserId);
+    return {
+      allowed: queueState !== 'unknown'
+        && (!requireAlignedQueueProof || queueState === 'clear'),
+      requireAlignedQueueProof,
+    };
+  }
+  private classifyAlignedArchiveRetryItems(
+    items: readonly RetryQueueItem[],
+    projectId: string,
+  ): 'clear' | 'pending' | 'unknown' {
+    let hasTargetPending = false;
+    for (const item of items) {
+      if (!item || typeof item !== 'object') return 'unknown';
+      const declaredProjectId = item.projectId;
+      if (declaredProjectId !== undefined
+        && (typeof declaredProjectId !== 'string' || declaredProjectId.trim().length === 0)) {
+        return 'unknown';
+      }
+      if (item.type === 'project') {
+        const data = item.data;
+        const entityId = data && typeof data === 'object'
+          ? (data as { id?: unknown }).id : undefined;
+        if (typeof entityId !== 'string' || entityId.trim().length === 0) return 'unknown';
+        if (declaredProjectId !== undefined && declaredProjectId !== entityId) return 'unknown';
+        if (entityId === projectId) hasTargetPending = true;
+        continue;
+      }
+      if (declaredProjectId === undefined) return 'unknown';
+      if (declaredProjectId === projectId) hasTargetPending = true;
+    }
+    return hasTargetPending ? 'pending' : 'clear';
+  }
   async resolveConflict(
     projectId: string,
     choice: 'local' | 'remote' | 'merge',
@@ -249,10 +390,248 @@ export class ProjectOperationConflictService {
       runResolution: async () => { throw new Error('Resume must not create a replacement decision'); },
     });
   }
+  /**
+   * Settle a zero-content-difference conflict after proving parity against a
+   * fresh cloud read. This intentionally reuses the durable remote-selection
+   * handoff so the original conflict, operation attempts and export evidence
+   * stay intact instead of merely deleting the IndexedDB record.
+   */
+  async confirmAlignedConflict(
+    projectId: string,
+    options: { expectedResolutionFingerprint?: ResolveConflictInternalOptions['expectedResolutionFingerprint'] } = {},
+  ): Promise<boolean> {
+    return this.resolveConflictInternal({
+      projectId,
+      preservePendingTaskDeletes: true,
+      requiresRemoteProject: true,
+      finalizeAsRemote: true,
+      backgroundPersist: false,
+      forceFreshRemote: true,
+      expectedResolutionFingerprint: options.expectedResolutionFingerprint,
+      requireAlignedProject: true,
+      runResolution: async (_localProject, remoteProject) => remoteProject
+        ? success(remoteProject)
+        : failure(ErrorCodes.DATA_NOT_FOUND, '远程项目数据不存在'),
+    });
+  }
+  /**
+   * Narrow remote-tombstone acknowledgment.
+   *
+   * The caller must have exported the exact conflict first and supplies the
+   * fingerprint it verified. This method never replaces the project with a
+   * whole remote snapshot and never remaps IDs. It removes only the named
+   * tombstoned tasks and their incident connections from the authoritative
+   * current local project, then uses the existing durable conflict handoff so
+   * unrelated pending work remains replayable.
+   */
+  async resolveRemoteTombstoneConflict(input: RemoteTombstoneResolutionRequest): Promise<boolean> {
+    const projectId = input.projectId?.trim();
+    const taskIds = [...new Set(input.taskIds ?? [])].filter(id => typeof id === 'string' && id.length > 0).sort();
+    const owner = this.auth.currentUserId();
+    if (!projectId || !owner || !input.conflictFingerprint || !input.targetPreimageDigest
+      || !taskIds.length || (input.ownerUserId !== undefined && input.ownerUserId !== owner)
+      || this.activeTombstoneResolutions.has(projectId)) return false;
+    const session: ProjectSessionContext = {
+      ...createProjectSessionContext(owner, this.userSession.getCurrentSessionGeneration()),
+      authFence: this.auth.captureAuthIdentityFence(),
+    };
+    const current = () => this.isProjectSessionContextCurrent(session, 'remoteTombstone', projectId);
+    const preimageMatches = () => {
+      const project = this.projectState.getProjectWithCurrentData(projectId);
+      try {
+        return !!project && captureRemoteTombstonePreimage(project, taskIds).digest === input.targetPreimageDigest;
+      } catch { return false; }
+    };
+    this.activeTombstoneResolutions.add(projectId);
+    try {
+      let stored = await this.conflictStorage.getConflict(projectId);
+      if (!current() || !stored || !doesStoredConflictMatchFingerprint(stored, input.conflictFingerprint)) return false;
+      const evidencedIds = new Set((stored.operationConflicts ?? []).filter(op => op.entityType === 'task'
+        && (op.reason === 'remote-tombstone' || op.code === 'TASK_REMOTE_TOMBSTONE_NEWER')).map(op => op.entityId));
+      if (!taskIds.every(id => evidencedIds.has(id)) || !preimageMatches()) return false;
+      this.tombstoneService?.invalidateCache(projectId);
+      const tombstones = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+      if (!current() || !tombstones.fromRemote || tombstones.localCacheOnly
+        || !taskIds.every(id => tombstones.ids.has(id)) || !preimageMatches()) return false;
+      const reread = await this.conflictStorage.getConflict(projectId);
+      if (!current() || !reread || !doesStoredConflictMatchFingerprint(reread, input.conflictFingerprint)) return false;
+      stored = reread;
+      if (stored.localHandoff) {
+        if (!(await this.supersedeRemoteTombstoneHandoff(projectId, owner, stored, session))) return false;
+        stored = await this.conflictStorage.getConflict(projectId);
+        if (!current() || !stored || stored.localHandoff || !preimageMatches()) return false;
+      }
+      // Persist the latest authoritative local facts BEFORE removing or retiring anything.
+      const project = this.projectState.getProjectWithCurrentData(projectId);
+      if (!project || !preimageMatches()) return false;
+      const record: ConflictRecord = {
+        ...stored, ownerUserId: owner, localProject: structuredClone(project),
+        historicalConflictSnapshots: [...(stored.historicalConflictSnapshots ?? []), {
+          localProject: structuredClone(stored.localProject), remoteProject: stored.remoteProject,
+          conflictedAt: stored.conflictedAt, localVersion: stored.localVersion,
+          remoteVersion: stored.remoteVersion, remoteSnapshotFresh: false,
+        }],
+      };
+      if (!(await this.conflictStorage.saveConflict(record)) || !current() || !preimageMatches()) return false;
+      stored = await this.conflictStorage.getConflict(projectId);
+      if (!current() || !stored || stored.localHandoff || !preimageMatches()) return false;
+      const fingerprint = captureConflictFingerprint(stored, null, owner);
+      const removed = new Set(taskIds);
+      const incident = new Set(project.connections.filter(c => removed.has(c.source) || removed.has(c.target)).map(c => c.id));
+      const isTargetAction = (action: QueuedAction) =>
+        (action.entityType === 'task' && removed.has(action.entityId))
+        || (action.entityType === 'connection' && incident.has(action.entityId));
+      for (const action of this.actionQueue.getPendingActionsForProject(projectId).filter(isTargetAction)) {
+        if (!current() || !preimageMatches()) return false;
+        const retired = await this.actionQueue.moveToDeadLetterDurablyForOwner(owner, action,
+          '已显式接受云端永久删除；保留原操作证据', () => current() && preimageMatches());
+        if (retired !== 'dead-letter' || !current() || !preimageMatches()) return false;
+      }
+      if (this.actionQueue.getPendingActionsForProject(projectId).some(isTargetAction)) return false;
+      let projectAtDecision = '';
+      return await this.resolveConflictInternal({
+        projectId, preservePendingTaskDeletes: true, requiresRemoteProject: true,
+        forceFreshRemote: true, finalizeAsRemote: false, backgroundPersist: false,
+        beforePersist: () => {
+          const latest = this.projectState.getProjectWithCurrentData(projectId);
+          return current() && preimageMatches() && !!latest && JSON.stringify(latest) === projectAtDecision
+            && !this.actionQueue.getPendingActionsForProject(projectId).some(isTargetAction);
+        },
+        runResolution: async (_local, remote) => {
+          const latestStored = await this.conflictStorage.getConflict(projectId);
+          const latest = this.projectState.getProjectWithCurrentData(projectId);
+          if (!current() || !remote || !latest || !latestStored || latestStored.localHandoff
+            || !doesStoredConflictMatchFingerprint(latestStored, fingerprint) || !preimageMatches()) {
+            return this.remoteTombstoneFailure(projectId, taskIds, '本地内容或冲突已变化，请重新导出并核对。');
+          }
+          projectAtDecision = JSON.stringify(latest);
+          return success(this.removeRemoteTombstoneTasksAndIncidentConnections(latest, remote, removed));
+        },
+      });
+    } finally {
+      this.activeTombstoneResolutions.delete(projectId);
+    }
+  }
+
+  private remoteTombstoneFailure(
+    projectId: string,
+    taskIds: string[],
+    message: string,
+  ): Result<Project, OperationError> {
+    return failure(ErrorCodes.SYNC_CONFLICT, message, {
+      failureKind: 'remote-tombstone-verification-failed',
+      uiCode: 'TASK_REMOTE_TOMBSTONE_BLOCKED',
+      projectId,
+      taskIds,
+      originalEvidenceRetained: true,
+      requiredDecision: 'retry-after-refresh-or-export',
+    });
+  }
+
+  private async supersedeRemoteTombstoneHandoff(
+    projectId: string,
+    ownerUserId: string,
+    stored: ConflictRecord,
+    sessionContext: ProjectSessionContext,
+  ): Promise<boolean> {
+    const handoff = stored.localHandoff;
+    if (!handoff) return true;
+    const isCurrent = (): boolean =>
+      this.isProjectSessionContextCurrent(sessionContext, 'remoteTombstone:supersede', projectId);
+    if (!isCurrent()) return false;
+    const released = await this.conflictStorage.supersedeStaleProjectConflictLocalHandoff({
+      ownerUserId,
+      projectId,
+      actionId: handoff.actionId,
+      operationId: handoff.operationId,
+      payloadDigest: handoff.payloadDigest,
+      conflictFingerprint: handoff.conflictFingerprint,
+      reservationId: handoff.reservationId ?? '',
+      decisionGeneration: crypto.randomUUID(),
+      supersededAt: new Date().toISOString(),
+      reason: 'remote-tombstone-accepted',
+      expectedStoredConflictFingerprint: createProjectConflictRecordFingerprint(stored),
+    });
+    if (!isCurrent() || released.status !== 'committed') return false;
+
+    try {
+      const pending = this.actionQueue.getPendingActionsForProject(projectId);
+      const action = pending.find(item =>
+        item.id === handoff.actionId
+        && item.operationId === handoff.operationId
+        && (item.localHandoff?.state === 'required'
+          || item.localHandoff?.reservationId === handoff.reservationId));
+      if (!action?.localHandoff) return true;
+      let terminalAction = action;
+      if (action.localHandoff.state !== 'complete') {
+        const transitioned = await this.actionQueue.transitionLocalHandoffStrictlyForOwner({
+          ownerUserId,
+          projectId,
+          actionId: handoff.actionId,
+          operationId: handoff.operationId,
+          payloadDigest: handoff.payloadDigest,
+          conflictFingerprint: handoff.conflictFingerprint,
+          reservationId: handoff.reservationId ?? '',
+          expectedState: action.localHandoff.state,
+          nextState: 'complete',
+          transitionedAt: new Date().toISOString(),
+          staleRejectionReason: 'remote-tombstone-accepted',
+        });
+        if (transitioned.status !== 'committed' || !transitioned.action) return false;
+        terminalAction = transitioned.action;
+      }
+      const retired = await this.actionQueue.moveToDeadLetterDurablyForOwner(
+        ownerUserId,
+        terminalAction,
+        '冲突决策因云端永久删除被精确替换',
+        isCurrent,
+      );
+      if (retired !== 'dead-letter') return false;
+    } catch (error) {
+      this.logger.warn('旧冲突 handoff 已被替换，但旧动作归档需要恢复', {
+        projectId,
+        actionId: handoff.actionId,
+        error,
+      });
+      return false;
+    }
+    return isCurrent();
+  }
+
+  private removeRemoteTombstoneTasksAndIncidentConnections(
+    project: Project,
+    remoteProject: Project,
+    taskIds: ReadonlySet<string>,
+  ): Project {
+    const byId = new Map(project.tasks.map(item => [item.id, item]));
+    return {
+      ...project,
+      tasks: (project.tasks ?? []).filter(task => !taskIds.has(task.id)).map(task => {
+        if (!task.parentId || !taskIds.has(task.parentId)) return task;
+        const visited = new Set<string>([task.id]);
+        let parentId: string | null = task.parentId;
+        while (parentId && taskIds.has(parentId) && visited.size <= 100) {
+          if (visited.has(parentId)) { parentId = null; break; }
+          visited.add(parentId);
+          parentId = byId.get(parentId)?.parentId ?? null;
+        }
+        return { ...task, parentId: parentId && !taskIds.has(parentId) ? parentId : null };
+      }),
+      connections: (project.connections ?? []).filter(connection =>
+        !taskIds.has(connection.source) && !taskIds.has(connection.target)),
+      version: Math.max(project.version ?? 0, remoteProject.version ?? 0) + 1,
+      updatedAt: new Date().toISOString(),
+    };
+  }
+
+
   async resolveConflictWithPlan(
     projectId: string,
     plan: ConflictResolutionPlan,
-    options: { backgroundPersist?: boolean } = {}
+    options: {
+      backgroundPersist?: boolean;
+      expectedResolutionFingerprint?: ResolveConflictInternalOptions['expectedResolutionFingerprint'];
+    } = {}
   ): Promise<boolean> {
     return this.resolveConflictInternal({
       projectId,
@@ -260,6 +639,7 @@ export class ProjectOperationConflictService {
       requiresRemoteProject: true,
       finalizeAsRemote: false,
       backgroundPersist: options.backgroundPersist ?? false,
+      expectedResolutionFingerprint: options.expectedResolutionFingerprint,
       filterPendingTaskDeletes: taskIds =>
         taskIds.filter(taskId => plan.taskChoices[taskId] !== 'remote'),
       runResolution: (localProject, remoteProject) =>
@@ -273,8 +653,16 @@ export class ProjectOperationConflictService {
       ),
       authFence: this.auth.captureAuthIdentityFence(),
     };
+    // 新一轮解决尝试开始即作废旧失败；owner/fence/session 绑定由写入时重新捕获决定。
+    this.conflictFailures.clear(options.projectId);
     const initialStoredConflict = await this.conflictStorage.getConflict(options.projectId);
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:resume', options.projectId)) return false;
+    if (options.expectedResolutionFingerprint
+      && !doesStoredConflictMatchResolutionFingerprint(
+        initialStoredConflict, options.expectedResolutionFingerprint,
+      )) {
+      return false;
+    }
     if (initialStoredConflict?.localHandoff) {
       // 已有耐久决策时不能重算，也不能先 load remote（那会重写记录、改变
       // fingerprint 让旧 handoff 失效）；只能恢复原决策。
@@ -285,12 +673,15 @@ export class ProjectOperationConflictService {
         return this.resumeStoredConflictHandoff(options.projectId, initialStoredConflict, sessionContext);
       }
       const owner = sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
-      if (selection.ownerUserId !== owner) return false;
+      const resume = this.prepareExistingRemoteResume(options, selection, owner);
+      if (!resume.allowed) return false;
       const active = this.syncCoordinator.conflictData();
       const canClearActive = doesStoredConflictMatchFingerprint(
         initialStoredConflict, captureConflictFingerprint(null, active, selection.ownerUserId));
       const completed = await localBackupUiRestoreWriterQuiescence.runAsync(selection.ownerUserId, 'project-state',
-        continuation => this.persistRemoteSelection(selection, sessionContext, continuation));
+        continuation => this.persistRemoteSelection(
+          selection, sessionContext, continuation, resume.requireAlignedQueueProof, options.beforePersist,
+        ));
       if (completed && canClearActive && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), active)) {
         this.syncCoordinator.clearActiveConflict();
       }
@@ -305,7 +696,9 @@ export class ProjectOperationConflictService {
     }
     const resolvedProject = await this.resolveAndApplyConflictProject(options, context);
     if (!resolvedProject) return false;
-    return this.finalizeResolvedConflict(options, context, resolvedProject);
+    const committed = await this.finalizeResolvedConflict(options, context, resolvedProject);
+    if (committed) this.conflictFailures.clear(options.projectId, context.sessionContext.ownerUserId);
+    return committed;
   }
 
   private async loadConflictResolutionContext(
@@ -333,11 +726,20 @@ export class ProjectOperationConflictService {
       ? this.buildConflictRecord(projectId, sessionContext.ownerUserId, localProject, conflictData?.remote,
         pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap, storedConflict, conflictData)
       : undefined;
-    const remoteProject = await this.resolveConflictRemoteProject(options, sessionContext, conflictData);
+    const remoteProject = await this.resolveConflictRemoteProject(
+      options, sessionContext, conflictData,
+      storedConflict?.decisionGeneration !== undefined || options.forceFreshRemote === true,
+    );
     if (remoteProject === null) return null;
 
     const latestStoredConflict = await this.conflictStorage.getConflict(projectId);
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:get-latest-conflict', projectId)) {
+      return null;
+    }
+    if (options.expectedResolutionFingerprint
+      && !doesStoredConflictMatchResolutionFingerprint(
+        latestStoredConflict, options.expectedResolutionFingerprint,
+      )) {
       return null;
     }
     const conflictFingerprint = captureConflictFingerprint(latestStoredConflict, conflictData, sessionContext.ownerUserId);
@@ -385,25 +787,31 @@ export class ProjectOperationConflictService {
     options: ResolveConflictInternalOptions,
     sessionContext: ProjectSessionContext,
     conflictData: ProjectConflictSnapshot,
+    forceFreshRemote = false,
   ): Promise<Project | undefined | null> {
     const { projectId } = options;
     // 只有本轮 active 冲突携带的 remote 才能作为 baseUpdatedAt。持久化记录里的
     // remoteSnapshotFresh 只说明“捕获当时抓过远端”，重启后云端可能已变化，
     // 直接复用会让 remote/merge 基于过期版本，必须重新拉取。
     const activeRemote = conflictData?.remote as Project | undefined;
-    const remoteProject = conflictData?.remoteSnapshotFresh === false ? undefined : activeRemote;
+    // A superseded decision keeps the active signal for evidence/clear fencing,
+    // but its old remote cannot be reused as the next decision baseline.
+    const remoteProject = forceFreshRemote || conflictData?.remoteSnapshotFresh === false
+      ? undefined : activeRemote;
     // Local choices also need the newest observed baseline when online. A
     // missing snapshot must not silently skip the pull and reuse an old write.
     // Keep local/offline decisions available if the pull itself is unavailable.
     const cloudOwner = sessionContext.ownerUserId
       && sessionContext.ownerUserId !== AUTH_CONFIG.LOCAL_MODE_USER_ID;
-    if (remoteProject || (!options.requiresRemoteProject && !cloudOwner)) return remoteProject;
+    if (!forceFreshRemote && (remoteProject || (!options.requiresRemoteProject && !cloudOwner))) {
+      return remoteProject;
+    }
 
     const loadedRemoteProject = await this.conflictCapture.loadRemoteProjectForResolution(projectId, sessionContext);
     if (!this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:load-remote-project', projectId)) {
       return null;
     }
-    if (!loadedRemoteProject && !options.requiresRemoteProject) return undefined;
+    if (!loadedRemoteProject && !options.requiresRemoteProject && !forceFreshRemote) return undefined;
     if (!loadedRemoteProject) {
       this.toastService.error('冲突解决失败', '远端版本暂不可用，请稍后重试，或先保留本地版本');
       return null;
@@ -415,12 +823,33 @@ export class ProjectOperationConflictService {
     options: ResolveConflictInternalOptions,
     context: RemoteAwareConflictContext,
   ): Promise<Project | null> {
+    if (options.requireAlignedProject) {
+      const queueProofClear = this.getRemoteSettlementQueueState(
+        context.projectId,
+        context.sessionContext.ownerUserId,
+      ) === 'clear';
+      const remoteProject = context.remoteProject;
+      const aligned = !!remoteProject
+        && queueProofClear
+        && context.pendingTaskDeleteIds.length === 0
+        && isConflictProjectContentAligned(context.localProject, remoteProject);
+      if (!aligned) {
+        this.logger.warn('拒绝归档未证明一致的冲突', {
+          projectId: context.projectId,
+          queueProofClear,
+          pendingTaskDeleteCount: context.pendingTaskDeleteIds.length,
+        });
+        return null;
+      }
+      return remoteProject;
+    }
     const result = await options.runResolution(context.localProject, context.remoteProject);
     if (!this.isProjectSessionContextCurrent(context.sessionContext, 'resolveConflict:resolve', context.projectId)) {
       return null;
     }
 
     if (isFailure(result)) {
+      this.recordConflictFailure(options, context, result.error);
       this.toastService.error('冲突解决失败', result.error.message);
       return null;
     }
@@ -455,10 +884,19 @@ export class ProjectOperationConflictService {
     resolvedProject: Project,
     continuation: LocalBackupUiRestoreWriterContinuation,
   ): Promise<boolean> {
+    const queueState = options.requireAlignedProject || options.finalizeAsRemote
+      ? this.getRemoteSettlementQueueState(context.projectId, context.sessionContext.ownerUserId)
+      : undefined;
+    if (options.requireAlignedProject && queueState !== 'clear') return false;
+    if (options.finalizeAsRemote && queueState === 'unknown') return false;
+    if (options.beforePersist && !options.beforePersist()) return false;
     if (options.finalizeAsRemote) {
       const owner = context.sessionContext.ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
-      const selection = createRemoteProjectSelection(owner, context.conflictRecord, resolvedProject, context.localProject, context.remoteOriginalConflict);
-      const completed = await this.persistRemoteSelection(selection, context.sessionContext, continuation);
+      const requireAlignedQueueProof = options.requireAlignedProject === true;
+      const selection = createRemoteProjectSelection(owner, context.conflictRecord, resolvedProject, context.localProject, context.remoteOriginalConflict, { requiresAlignedArchiveQueueProof: requireAlignedQueueProof });
+      const completed = await this.persistRemoteSelection(
+        selection, context.sessionContext, continuation, requireAlignedQueueProof, options.beforePersist,
+      );
       if (completed && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
         this.syncCoordinator.clearActiveConflict();
       }
@@ -489,6 +927,7 @@ export class ProjectOperationConflictService {
     }
 
     const saveContext = this.toResolvedConflictSaveContext(context, resolvedProject, userId);
+    saveContext.resolutionGuard = options.beforePersist;
     return this.persistResolvedConflictDurably(saveContext, options.backgroundPersist, continuation);
   }
 
@@ -496,17 +935,39 @@ export class ProjectOperationConflictService {
     selection: RemoteProjectSelection,
     sessionContext: ProjectSessionContext,
     continuation: LocalBackupUiRestoreWriterContinuation,
+    requireAlignedQueueProof = false,
+    beforePersist?: () => boolean,
   ): Promise<boolean> {
     const activeConflict = this.syncCoordinator.conflictData();
     const activeIsUnchanged = () => {
       const current = this.syncCoordinator.conflictData();
       return current === activeConflict || doesActiveConflictMatchSnapshot(current, activeConflict);
     };
-    return settleRemoteProjectSelection(selection, {
+    const settlementSelection = requireAlignedQueueProof
+      ? { ...selection, requiresAlignedArchiveQueueProof: true }
+      : selection;
+    return settleRemoteProjectSelection(settlementSelection, {
       isCurrent: () => this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:settle-remote', selection.projectId)
-        && activeIsUnchanged(),
+        && activeIsUnchanged()
+        && (!beforePersist || beforePersist()),
+      getRemoteSettlementQueueState: () => this.getRemoteSettlementQueueState(
+        selection.projectId,
+        selection.ownerUserId,
+      ),
       getCurrentProjects: () => this.projectState.getProjectsWithCurrentData(),
       hasPendingProjectActions: () => this.actionQueue.getPendingActionsForProject(selection.projectId).length > 0,
+      supersedePendingProjectActions: () => {
+        try {
+          if (this.getRetryQueueProjectState(selection.projectId, selection.ownerUserId) !== 'clear') return false;
+          this.discardStaleProjectMutations(selection.projectId, selection.ownerUserId);
+          const hasPendingAction = this.actionQueue.getPendingActionsForProject(selection.projectId).length > 0;
+          const hasPendingRetry = typeof this.retryQueue.hasProjectRetryForOwner === 'function'
+            && this.retryQueue.hasProjectRetryForOwner(selection.projectId, selection.ownerUserId);
+          return !hasPendingAction && !hasPendingRetry;
+        } catch {
+          return false;
+        }
+      },
       getConflict: () => this.conflictStorage.getConflict(selection.projectId),
       persistRequirement: input => this.conflictStorage.persistProjectConflictLocalHandoffRequirement(input),
       reserve: input => this.conflictStorage.reserveProjectConflictLocalHandoff(input),
@@ -560,9 +1021,10 @@ export class ProjectOperationConflictService {
         taskDeleteBaseUpdatedAtMap: context.pendingTaskDeleteBaseUpdatedAtMap ?? {},
         background,
       }, async (input, additionalFence) => {
+        if (context.resolutionGuard && !context.resolutionGuard()) return 'retry';
         const settled = await this.settleProjectConflictHandoff(input, additionalFence, continuation);
         const remaining = settled === 'complete'
-          ? await this.conflictStorage.getConflict(context.projectId).catch(() => undefined) : undefined;
+          ? await this.conflictStorage.getConflict(context.projectId, { requireCompleteRead: true }).catch(() => undefined) : undefined;
         if (settled === 'complete' && remaining === null && additionalFence()
           && this.isProjectSessionContextCurrent(sessionContext, 'resolveConflict:after-settlement', context.projectId)
           && doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
@@ -578,7 +1040,7 @@ export class ProjectOperationConflictService {
       // controller already retired the exact stored record before 'complete'.
       // Clear only this captured active conflict, never a replacement conflict.
       if (result.status !== 'complete') return false;
-      const remaining = await this.conflictStorage.getConflict(context.projectId).catch(() => undefined);
+      const remaining = await this.conflictStorage.getConflict(context.projectId, { requireCompleteRead: true }).catch(() => undefined);
       if (remaining !== null || !this.isProjectSessionContextCurrent(
         sessionContext, 'resolveConflict:after-retirement-readback', context.projectId)) return false;
       if (doesActiveConflictMatchSnapshot(this.syncCoordinator.conflictData(), context.activeConflict)) {
@@ -600,6 +1062,8 @@ export class ProjectOperationConflictService {
       this.toastService.warning('冲突决策待恢复', '已有决策已保留，本次新选择未提交。请重试恢复，无需清理存储。');
     } else if (status === 'storage-failed') {
       this.toastService.error('本地保存失败', '冲突解决结果未能写入离线同步队列，请释放浏览器存储空间后重试');
+    } else if (status === 'review-required') {
+      this.toastService.warning('远端已更新，请重新选择', '本次选择未覆盖并发更新；旧决策和双方数据已保留，请基于最新云端内容重新确认。');
     }
   }
 

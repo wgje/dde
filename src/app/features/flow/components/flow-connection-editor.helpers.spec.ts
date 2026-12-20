@@ -26,6 +26,7 @@ function data(overrides: Partial<ConnectionEditorData> = {}): ConnectionEditorDa
     y: overrides.y ?? 240,
     isCrossTree: overrides.isCrossTree ?? true,
     mode: overrides.mode ?? 'preview',
+    ...(overrides.relationKind ? { relationKind: overrides.relationKind } : {}),
   };
 }
 
@@ -319,5 +320,35 @@ describe('flow-connection-editor.helpers', () => {
       activeElement: outside,
       relatedTarget: outside,
     })).toBe('exit-edit');
+  });
+
+  it('关联类型单独变化时生成保存载荷并保留内容', () => {
+    const context = createConnectionEditorSaveContext(data({ relationKind: 'reference' }));
+    const payload = resolveConnectionEditorSavePayload({
+      context,
+      draft: { title: 'Link', description: 'Description', relationKind: 'dependency' },
+      lastEmittedPayloadKey: null,
+    });
+    expect(payload).toMatchObject({
+      title: 'Link',
+      description: 'Description',
+      relationKind: 'dependency',
+    });
+  });
+
+  it('未显式提供关联类型时不写 relationKind', () => {
+    const context = createConnectionEditorSaveContext(data({ relationKind: 'reference' }));
+    const payload = resolveConnectionEditorSavePayload({
+      context,
+      draft: { title: 'New title', description: 'Description' },
+      lastEmittedPayloadKey: null,
+    });
+    expect(payload).not.toBeNull();
+    expect(payload).not.toHaveProperty('relationKind');
+  });
+
+  it('payload key 区分关联类型', () => {
+    expect(buildConnectionEditorPayloadKey('a', 'b', 't', 'd', 'dependency'))
+      .not.toBe(buildConnectionEditorPayloadKey('a', 'b', 't', 'd', 'reference'));
   });
 });

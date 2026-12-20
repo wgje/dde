@@ -196,6 +196,8 @@ describe('TaskSyncOperationsService', () => {
       getUpsertPayload: () => upsertPayload,
       loadDataSafetyAudit: ownerUserId => new DataSafetyAuditPersistence().load(ownerUserId),
       createSyncRpcResult,
+      mockClient,
+      mockSupabaseClient,
       mockSyncRpcClient,
       mockRetryQueue,
       mockSyncState,
@@ -299,6 +301,11 @@ describe('TaskSyncOperationsService', () => {
     from: vi.fn(defaultMockClientFrom) as any,
   };
 
+  const mockSupabaseClient = {
+    isConfigured: true,
+    client: vi.fn(() => mockClient as any),
+  };
+
   beforeEach(() => {
     upsertPayload = null;
     syncStateSnapshot = { lastSyncTime: null, pendingCount: 0 };
@@ -306,7 +313,15 @@ describe('TaskSyncOperationsService', () => {
     localStorage.clear();
     resetBrowserNetworkSuspensionTrackingForTests();
     setVisibilityState('visible');
+    mockClient.from.mockReset();
     mockClient.from.mockImplementation(defaultMockClientFrom);
+    mockClient.auth.getSession.mockReset();
+    mockClient.auth.getSession.mockImplementation(async () => ({
+      data: { session: { user: { id: 'user-1' } } },
+    }));
+    mockSupabaseClient.isConfigured = true;
+    mockSupabaseClient.client.mockReset();
+    mockSupabaseClient.client.mockImplementation(() => mockClient as any);
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(false);
     mockSyncRpcClient.isClientRejected.mockReturnValue(false);
     mockSyncRpcClient.checkProtocol.mockImplementation(async () => null);
@@ -345,10 +360,7 @@ describe('TaskSyncOperationsService', () => {
         TaskSyncOperationsService,
         {
           provide: SupabaseClientService,
-          useValue: {
-            isConfigured: true,
-            client: vi.fn(() => mockClient),
-          },
+          useValue: mockSupabaseClient,
         },
         {
           provide: LoggerService,

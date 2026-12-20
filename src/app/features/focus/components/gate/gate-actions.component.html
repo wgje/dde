@@ -73,13 +73,16 @@
       </header>
 
       <div class="transcription-editor">
-        <textarea
-          class="transcription-input"
-          rows="4"
-          [(ngModel)]="editableTranscription"
-          placeholder="编辑转写内容..."
-          data-testid="gate-transcription-editor">
-        </textarea>
+        <label class="nf-outlined-field nf-outlined-field--compact nf-outlined-field--multiline" style="--nf-field-textarea-height: 6.5rem">
+          <span class="nf-outlined-field-label">转写内容</span>
+          <textarea
+            class="nf-outlined-field-control transcription-input resize-none"
+            rows="4"
+            [(ngModel)]="editableTranscription"
+            aria-label="转写内容"
+            data-testid="gate-transcription-editor">
+          </textarea>
+        </label>
         <div class="transcription-actions">
           <button type="button" class="ghost-btn" (click)="cancelPendingTranscription()" data-testid="gate-transcription-cancel">取消</button>
           <button type="button" class="solid-btn" [disabled]="!editableTranscription.trim()" (click)="confirmPendingTranscription()" data-testid="gate-transcription-confirm">保存</button>
@@ -97,14 +100,17 @@
         <button type="button" class="panel-close" (click)="closeQuickCapture()">关闭</button>
       </header>
 
-      <textarea
-        class="capture-input"
-        rows="4"
-        [ngModel]="quickInputText()"
-        (ngModelChange)="quickInputText.set($event)"
-        placeholder="记录一个待处理想法..."
-        data-testid="gate-quick-input-editor">
-      </textarea>
+      <label class="nf-outlined-field nf-outlined-field--compact nf-outlined-field--multiline mb-3" style="--nf-field-textarea-height: 6rem">
+        <span class="nf-outlined-field-label">快速记录</span>
+        <textarea
+          class="nf-outlined-field-control capture-input resize-none"
+          rows="4"
+          [ngModel]="quickInputText()"
+          (ngModelChange)="quickInputText.set($event)"
+          aria-label="快速记录"
+          data-testid="gate-quick-input-editor">
+        </textarea>
+      </label>
 
       <footer class="panel-footer">
         <span class="hint">当前环境不支持语音录入，先用文字补记</span>

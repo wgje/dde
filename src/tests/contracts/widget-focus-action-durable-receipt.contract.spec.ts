@@ -77,7 +77,9 @@ describe('widget focus action durable receipt candidate', () => {
     expect(edge).toContain('p_apply: false');
     expect(edge).toContain('p_apply: true');
     expect(edge).toContain('p_device_id: device.id');
-    expect(edge).toContain('p_binding_generation: device.binding_generation');
+    expect(edge.match(/p_binding_generation: hasOriginBindingGeneration\s*\? requestedOriginBindingGeneration\s*: device\.binding_generation/g)).toHaveLength(2);
+    expect(edge).toContain("'originBindingGeneration'");
+    expect(edge).toContain('Number.isSafeInteger(requestedOriginBindingGeneration)');
     expect(edge).toContain('p_expected_updated_at: session.updated_at');
     expect(edge).toContain('p_next_session_state: actionResult.snapshot');
     expect(edge).toContain('operationId');

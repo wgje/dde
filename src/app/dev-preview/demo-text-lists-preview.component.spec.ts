@@ -55,14 +55,25 @@ describe('real text list preview widgets',()=>{
 
  it.each(['unfinished','unfinished-mobile','unassigned','unassigned-mobile'])('mounts the original section surface with a shared summary row in %s',async state=>{const view=await render(state);try{expect(view.nativeElement.querySelector('.text-list-heading')).not.toBeNull();expect(view.nativeElement.querySelector('.text-pane-create')?.getAttribute('class')||'').not.toContain('gradient');}finally{view.destroy();}});
 
- it('bounds native and custom press feedback to the shared inset contour',()=>{
+ it('paints press feedback on the outer card contour and isolates nested actions',()=>{
   const css=readFileSync('src/app/features/text/components/text-pane-controls.css','utf8');
-  expect(css).toContain('border-radius: max(0px, calc(var(--text-list-radius) - var(--text-list-inset)))');
   expect(css).toContain('-webkit-tap-highlight-color: transparent');
+  expect(css).toContain('isolation: isolate');
+  expect(css).toContain('inset: -1px');
   expect(css).toContain('border-radius: inherit');
   expect(css).toContain('pointer-events: none');
   expect(css).toContain('.text-list-section .text-list-heading:active { transform: none; }');
-  expect(css).toContain(':not(:has(button:active))::before');
+  expect(css).toContain('.unfinished-section:has(> .text-list-heading:active):not(:has(.text-pane-create:active))::after');
+  expect(css).toContain('.unassigned-section > .text-list-surface:has(> .text-list-heading:active):not(:has(.text-pane-create:active))::after');
+  expect(css).not.toContain('.text-list-heading::before');
+ });
+ it.each([
+  ['unassigned','app-text-unassigned .unassigned-section > .text-list-surface > .text-list-heading'],
+  ['unfinished','app-text-unfinished .unfinished-section > .text-list-heading'],
+ ])('feedback contour selector matches the real %s DOM shape',async(state,selector)=>{
+  const view=await render(state);
+  try{expect(view.nativeElement.querySelector(selector)).not.toBeNull();}
+  finally{view.destroy();}
  });
  it.each(['unfinished','unfinished-mobile','unassigned','unassigned-mobile'])('preserves independent disclosure and child actions in %s',async state=>{
   const view=await render(state);try{
@@ -72,6 +83,37 @@ describe('real text list preview widgets',()=>{
    header.click();view.detectChanges();expect(header.getAttribute('aria-expanded')).toBe('true');
    const create=view.nativeElement.querySelector('[data-testid="add-task-btn"]') as HTMLButtonElement|null;
    if(create){create.click();view.detectChanges();expect(header.getAttribute('aria-expanded')).toBe('true');expect(view.nativeElement.textContent).toContain('刚创建的待分配任务');}
+  }finally{view.destroy();}
+ });
+
+ it('real unassigned edit state uses separate rounded outlined title and body fields without a preliminary click',async()=>{
+  const view=await render('unassigned-edit');try{
+   const titleInput=view.nativeElement.querySelector('[data-testid="task-title-input"]') as HTMLInputElement|null;
+   const contentEditor=view.nativeElement.querySelector('[data-testid="task-content-editor"]') as HTMLTextAreaElement|null;
+   const titleField=titleInput?.closest('label.nf-outlined-field') as HTMLElement|null;
+   const contentField=contentEditor?.closest('label.nf-outlined-field') as HTMLElement|null;
+   const editForm=titleField?.closest('.text-unassigned-edit-form') as HTMLElement|null;
+   const editCard=titleField?.closest('.text-unassigned-edit-card') as HTMLElement|null;
+   expect(editForm).not.toBeNull();
+   expect(editCard).not.toBeNull();
+   expect(contentField).not.toBeNull();
+   expect(titleField).not.toBe(contentField);
+   expect(titleField?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('任务名称');
+   expect(contentField?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('任务内容');
+   expect(titleInput?.classList.contains('nf-outlined-field-control')).toBe(true);
+   expect(contentEditor?.classList.contains('nf-outlined-field-control')).toBe(true);
+   expect(view.nativeElement.querySelector('[data-testid="save-task-btn"]')).not.toBeNull();
+   const css=readFileSync('src/app/features/text/components/text-unassigned.component.ts','utf8');
+   expect(css).toContain('row-gap: 1rem');
+   expect(css).toContain('border-radius: var(--nf-field-radius, 8px)');
+   expect(css).toContain('--nf-field-surface: #fffdf9');
+   expect(css).toContain('--nf-field-surface: #24211f');
+   expect(css).toContain('--nf-field-focus: #9d633e');
+   expect(css).toContain('--nf-field-focus: #c7ab8b');
+   expect(css).toContain('--nf-field-control-height: 2.5rem');
+   expect(css).toContain('--nf-field-control-height: 5rem');
+   expect(css).toContain('--nf-field-control-height: 2.625rem');
+   expect(css).not.toContain('--nf-field-textarea-height: 7.5rem');
   }finally{view.destroy();}
  });
 

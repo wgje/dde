@@ -32,6 +32,34 @@ describe('android host contract', () => {
     expect(build).toContain('androidbrowserhelper');
   });
 
+  it('protects exported widget actions with BIND_APPWIDGET', () => {
+    const manifest = readText('android/app/src/main/AndroidManifest.xml');
+    const receiver = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetReceiver.kt');
+
+    const receiverBlock = sliceBetween(
+      manifest,
+      'android:name="app.nanoflow.host.NanoflowWidgetReceiver"',
+      '</receiver>',
+    );
+    expect(receiverBlock).toContain('android:exported="true"');
+    expect(receiverBlock).toContain('android:permission="android.permission.BIND_APPWIDGET"');
+
+    // Every custom action stays on the protected receiver; none may move to an unprotected component.
+    for (const action of [
+      'ACTION_CLICK_OPEN_APP',
+      'ACTION_CLICK_OPEN_FOCUS_TOOLS',
+      'ACTION_CLICK_GATE_BLOCKED',
+      'ACTION_CLICK_ITEM',
+      'ACTION_FORCE_REFRESH',
+    ]) {
+      expect(receiver).toContain(`${action} ->`);
+    }
+    expect(receiver).toContain('Intent(context, NanoflowWidgetReceiver::class.java)');
+
+    // Navigation stays on the explicit Activity path, not the exported receiver.
+    expect(receiver).toContain('NanoflowTwaLauncherActivity.intentForWidget');
+  });
+
   it('keeps widget launches on the TWA path without launcher watchdog fallback code', () => {
     const launcher = readText('android/app/src/main/java/app/nanoflow/host/NanoflowTwaLauncherActivity.kt');
     const launchFlow = sliceBetween(
@@ -96,9 +124,13 @@ describe('android host contract', () => {
   it('uses authenticated web bootstrap instead of native widget-register calls', () => {
     const contract = readText('android/app/src/main/java/app/nanoflow/host/NanoflowBootstrapContract.kt');
     const repository = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt');
+    const callbackTelemetry = readText(
+      'android/app/src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapCallbackTelemetry.kt',
+    );
     const bootstrapActivity = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapActivity.kt');
     const bootstrapCoordinator = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetBootstrapCoordinator.kt');
     const bindingService = readText('src/services/widget-binding.service.ts');
+    const bootstrapProtocol = readText('src/widget-bootstrap/widget-bootstrap-protocol.client.ts');
     const workspaceShell = readText('src/workspace-shell.component.ts');
     // shell graph 装配已下切：委托入口保留在 controller-graph.factory，
     // startupEntryRegistry/startupTemplateSurfaces 的实际装配在 builder factory
@@ -122,18 +154,41 @@ describe('android host contract', () => {
     expect(contract).toContain('nanoflow-widget');
     expect(repository).toContain('buildLaunchUri');
     expect(repository).toContain('consumeBootstrapUri');
-    expect(repository).toContain('widget_bootstrap_callback_accepted');
-    expect(repository).toContain('widget_bootstrap_callback_rejected');
+    expect(repository).toContain('consumeOwnerContextBootstrapUri');
+    expect(callbackTelemetry).toContain('widget_bootstrap_callback_accepted');
+    expect(callbackTelemetry).toContain('widget_bootstrap_callback_rejected');
     expect(repository).not.toContain('widget-register');
-    expect(bootstrapCoordinator).toContain('consume = repository::consumeBootstrapUri');
+    // Consumption is wrapped now: the durable bootstrap follow-up must run only after the
+    // repository accepted the callback, and the coordinator must stay off native widget-register.
+    const consumeIndex = bootstrapCoordinator.indexOf('consume = { uri ->');
+    const wrappedConsumeIndex = bootstrapCoordinator.indexOf(
+      'repository.consumeBootstrapUri(uri)',
+      consumeIndex,
+    );
+    const acceptedIndex = bootstrapCoordinator.indexOf('if (consumption.accepted)', consumeIndex);
+    const durableScheduleIndex = bootstrapCoordinator.indexOf(
+      'NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(',
+      consumeIndex,
+    );
+    expect(consumeIndex).toBeGreaterThanOrEqual(0);
+    expect(wrappedConsumeIndex).toBeGreaterThan(consumeIndex);
+    expect(acceptedIndex).toBeGreaterThan(wrappedConsumeIndex);
+    expect(durableScheduleIndex).toBeGreaterThan(acceptedIndex);
+    expect(bootstrapCoordinator).toMatch(
+      /if \(consumption\.accepted\) \{\s*NanoflowWidgetTargetedRefresh\.enqueueAcceptedBootstrapRefresh\(\s*appContext,\s*consumption\.appWidgetId,\s*consumption\.bindingGeneration,\s*\)/,
+    );
+    expect(bootstrapCoordinator).not.toContain('widget-register');
     expect(bootstrapActivity).toContain('returnToWidgetHostSurface');
     expect(bootstrapActivity).toContain('Intent.ACTION_MAIN');
     expect(bootstrapActivity).toContain('Intent.CATEGORY_HOME');
-    expect(bindingService).toContain("platform: 'android-widget'");
-    expect(bindingService).toContain('persistRuntimeBinding: false');
-    expect(bindingService).toContain('callbackIntentUrl');
-    expect(bindingService).toContain("ANDROID_WIDGET_HOST_PACKAGE = 'app.nanoflow.twa'");
-    expect(bindingService).toContain('package=${ANDROID_WIDGET_HOST_PACKAGE}');
+    expect(bindingService).toContain('new WidgetBootstrapProtocolClient({');
+    expect(bindingService).toContain('return this.androidWidgetBootstrapProtocol().registerDevice(params);');
+    expect(bindingService).toContain('return this.androidWidgetBootstrapProtocol().completeAndroidBootstrap(request);');
+    expect(bootstrapProtocol).toContain("platform: 'android-widget'");
+    expect(bootstrapProtocol).toContain('persistRuntimeBinding: false');
+    expect(bootstrapProtocol).toContain('callbackIntentUrl');
+    expect(bootstrapProtocol).toContain("ANDROID_WIDGET_HOST_PACKAGE = 'app.nanoflow.twa'");
+    expect(bootstrapProtocol).toContain('package=${ANDROID_WIDGET_HOST_PACKAGE}');
     expect(startupEntryIntent).toContain('resolveAndroidWidgetBootstrapRequest');
     expect(startupEntryIntent).toContain('widgetBootstrapReturnUri');
     expect(workspaceShell).toContain('createWorkspaceShellControllerGraph');
@@ -366,10 +421,13 @@ describe('android host contract', () => {
 
   it('keeps Android widget bootstrap callbacks and gate RemoteViews launcher-safe', () => {
     const bindingService = readText('src/services/widget-binding.service.ts');
+    const bootstrapProtocol = readText('src/widget-bootstrap/widget-bootstrap-protocol.client.ts');
     const gateLayout = readText('android/app/src/main/res/layout/nano_widget_large_gate.xml');
 
-    expect(bindingService).toContain('callbackUrl.search = callbackParams.toString()');
+    expect(bindingService).toContain('return this.androidWidgetBootstrapProtocol().completeAndroidBootstrap(request);');
     expect(bindingService).not.toContain('callbackUrl.hash = callbackParams.toString()');
+    expect(bootstrapProtocol).toContain('callbackUrl.search = callbackParams.toString()');
+    expect(bootstrapProtocol).not.toContain('callbackUrl.hash = callbackParams.toString()');
     expect(gateLayout).toContain('<ListView');
     expect(gateLayout).not.toContain('<AdapterViewFlipper');
     expect(gateLayout).toContain('android:id="@+id/nano_widget_content_list"');

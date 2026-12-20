@@ -125,6 +125,7 @@ function createConsoleSignals(options: DockEngineViewSignalsOptions) {
     options.entries().filter(
       entry =>
         entry.status !== 'completed' &&
+        !isWaitingLike(entry.status) &&
         (
           entry.isMain
           || entry.lane === 'combo-select'
@@ -145,7 +146,7 @@ function createConsoleSignals(options: DockEngineViewSignalsOptions) {
     options.entries().find(entry => entry.status === 'focusing') ?? null,
   );
   const suspendedEntries = computed(() =>
-    consoleVisibleEntries().filter(entry => isWaitingLike(entry.status)),
+    options.entries().filter(entry => entry.status !== 'completed' && isWaitingLike(entry.status)),
   );
 
   return {

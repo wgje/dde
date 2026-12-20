@@ -24,6 +24,7 @@ NanoFlow is an offline-first personal task workflow PWA. Use this file as the en
 - Sync contract: `docs/context7/contracts/sync-contract.md`
 - Security contract: `docs/context7/contracts/security-contract.md`
 - UI lifecycle contract: `docs/context7/contracts/ui-lifecycle-contract.md`
+- Legacy retry device evidence contract: `docs/context7/contracts/legacy-retry-device-evidence.md`
 - Sync debugging runbook: `docs/context7/runbooks/sync-debugging.md`
 - Data recovery runbook: `docs/context7/runbooks/data-recovery.md`
 - Restore and attachment safety closeout: `docs/context7/restore-attachment-safety-closeout.md`
@@ -98,6 +99,7 @@ NanoFlow is an offline-first personal task workflow PWA. Use this file as the en
 - "What invariants must sync preserve?" -> `docs/context7/contracts/sync-contract.md`
 - "What invariants must security preserve?" -> `docs/context7/contracts/security-contract.md`
 - "What invariants must UI lifecycle preserve?" -> `docs/context7/contracts/ui-lifecycle-contract.md`
+- "How should unknown-owner RetryQueue evidence be exported or restored?" -> `docs/context7/contracts/legacy-retry-device-evidence.md`
 - "How do I debug sync?" -> `docs/context7/runbooks/sync-debugging.md`
 - "How do I recover missing data?" -> `docs/context7/runbooks/data-recovery.md`
 - "How do I publish or refresh Context7 docs?" -> `docs/context7/runbooks/context7-publishing.md`

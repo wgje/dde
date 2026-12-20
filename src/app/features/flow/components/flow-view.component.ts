@@ -29,7 +29,7 @@ import { FlowDiagramRetryService } from '../services/flow-diagram-retry.service'
 import { FlowUnassignedTouchDropController } from '../services/flow-unassigned-touch-drop.controller';
 import { FlowViewCloudSaveService, type FlowCloudSaveResult } from '../services/flow-view-cloud-save.service';
 import { TaskOperationAdapterService } from '../../../../services/task-operation-adapter.service';
-import { Task } from '../../../../models';
+import type { Connection, Task } from '../../../../models';
 import { FlowToolbarComponent } from './flow-toolbar.component';
 import { FlowPaletteComponent } from './flow-palette.component';
 import { FlowTaskDetailComponent } from './flow-task-detail.component';
@@ -539,8 +539,8 @@ export class FlowViewComponent implements AfterViewInit, OnDestroy {
     this.linkActions.confirmParentChildLink();
   }
   
-  confirmCrossTreeLink(): void {
-    this.linkActions.confirmCrossTreeLink();
+  confirmCrossTreeLink(relationKind?: NonNullable<Connection['relationKind']>): void {
+    this.linkActions.confirmCrossTreeLink(relationKind);
   }
   
   // ========== 级联分配 ==========

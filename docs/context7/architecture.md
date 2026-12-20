@@ -2,7 +2,7 @@
 title: NanoFlow Architecture
 status: canonical
 audience: ai-agent, maintainer
-last_verified: 2026-11-10
+last_verified: 2026-12-14
 source_paths:
   - src/app/core/state/stores.ts
   - src/app/core/state/store-persistence.service.ts
@@ -69,6 +69,18 @@ Regression coverage lives in `project-state-task-visibility.spec.ts` and the iso
 | Flow | `src/app/features/flow/` | GoJS templates, layout, events, diagram lifecycle |
 | Observability | `src/services/sentry-lazy-loader.service.ts`, `src/services/logger.service.ts` | lazy Sentry capture, categorized logging |
 
+## Recovery package export
+
+The Focus Gate recovery action is a read-only evidence export boundary. `FullRecoveryDownloadService` captures an auth identity fence before reading `ProjectStateService.getProjectsWithCurrentData()` and rechecks the fence before creating a download. It never acknowledges or completes the Gate and never clears RetryQueue, ActionQueue, conflict, cursor, or recovery evidence. Repeated clicks are serialized by its `exporting` signal.
+
+The package includes local recovery evidence even when a retryable cloud read fails. `DisasterBackupService` marks `coverage.includesCloudUserState=false` and records the deferred table/reason in diagnostics while preserving local project, queue, conflict, cursor, and replay material. Authentication, permission, upgrade, validation, business-rule, and foreign-key errors remain fail-closed. The Gate click handler consumes the rejected promise after the service has shown its user-facing error so one failure does not become a second unhandled-rejection report.
+
+The development preview states `gate-recovery-export-before` and `gate-recovery-export-result` exercise this boundary with an in-memory exporter; they do not create files, touch storage, or perform network writes.
+
+The IndexedDB data-safety export reads the primary `projects`, `tasks`, `connections`, `sync_cursors`, and `meta` stores in one readonly transaction and waits for transaction completion before building the package. Request errors, transaction errors, and aborts fail closed; a missing required store is reported rather than replaced with an empty snapshot. Other databases and localStorage remain separate consistency domains and are not presented as one global cut.
+
+The isolated offline projection pull adapter distinguishes malformed RPC envelopes/rows from an empty result. It retains malformed current-owner material in owner-scoped quarantine before any valid row from that response is applied; failure to persist the evidence rejects the pull. Explicitly foreign rows are excluded rather than copied into the current owner's evidence. This shadow projection path still does not hydrate domain Stores or advance an atomic domain cursor.
+
 ## Rendering Model
 
 Angular components should be standalone and use `ChangeDetectionStrategy.OnPush`. Angular 19 function APIs such as `input()`, `output()`, and `viewChild()` are preferred for new code.
@@ -104,6 +116,8 @@ ProjectStore / TaskStore / ConnectionStore
 
 `StorePersistenceService` verifies written task and connection counts after IndexedDB writes. If IndexedDB write verification fails, it retries once and can fall back to a localStorage emergency backup.
 
+Project snapshot writes attach transaction completion/error/abort handlers before enqueueing requests. A synchronous enqueue failure aborts the entire transaction and waits for its terminal event before reporting failure, so earlier project/child writes or stale-record pruning cannot commit independently. Explicit aborts reject the writer instead of leaving its promise pending.
+
 ## Cloud Architecture
 
 Supabase provides:
@@ -128,3 +142,40 @@ Cloud data access should use typed mappers and centralized error conversion thro
 Development previews mount real Flow, Focus, Gate and capture leaves with component-scoped memory providers. Preview-only Focus triggers can suppress the global workspace event, and an embedded Gate can opt out of body-scroll locking while preserving the parent overflow value. These seams do not alter the ordinary workspace event path.
 
 Flow palette previews may receive an explicit local Black Box projection. The production palette still reads the normal focus store when no projection is supplied; the optional projection prevents a preview from reading account-wide state.
+
+## Android widget owner-context instance identity (2026-12-14)
+
+### Minimal bootstrap entry candidate (2026-12-16)
+
+Before the ordinary application starts, the bootstrap flag and the minimal-entry route select a separate composition root under `src/widget-bootstrap/`. Malformed bootstrap envelopes stay in this entry for rejection instead of falling through to the workspace. The island reads the existing official Supabase session, reuses the owner/ticket/nonce protocol and explicit callback surface, and does not construct the ordinary workspace, AuthService, business stores, queues, router or unsaved-change Guard. Auth subscription precedes the session read; later auth events fence out a stale read result, and business processing is scheduled outside the auth callback stack.
+
+Android uses a new fixed bootstrap session `0x4E460002`, distinct from the ordinary `96375` session and the previous B1 bootstrap session. This preserves old pages while preventing the new entry from reusing a B1 workspace with pending-write protection. The minimal route remains after request consumption so reload cannot initialize the workspace inadvertently. Neither this architecture nor focused tests prove Native callback acceptance, ACTIVE binding or production deployment; those need separate read-back and repeat-launch acceptance.
+
+The bootstrap island enables fixed diagnostic categories and safe failure text in the shared protocol client; raw transport errors and response-derived messages must not flow through the callback controller into logs or status text. Main likewise emits a fixed startup label for sensitive URLs. Router providers load in the ordinary startup import phase. A shared lightweight parameter reader serves entry classification, worker bypass and full request parsing without pulling route intent into the initial static closure. The one-shot bypass predicate retains its separate compatibility semantics and never authorizes a bootstrap request.
+
+Owner-context bootstrap carries the Android widget's locally stored instance UUID for its device and host slot. For an existing owner, the authenticated server may legally return that same UUID after validating the device proof, installation, user, and host binding. The Web client therefore treats an equal response UUID as a valid historical identity hint, not as a nonce echo; non-UUID or out-of-scope values still fail closed.
+
+This equality does not authorize a binding. The owner-context phase has no widget token: the owner subject, bootstrap nonce, ticket identity, device/installation/host scope, and post-invoke session fence must all match. Binding authority is granted only by the final register callback after the pending owner/instance pair is committed. Android selects or confirms the owner UUID from its own persisted identity state and rejects cross-owner conflicts.
+
+Regression coverage lives in `widget-owner-context-bootstrap.spec.ts` and `widget-bootstrap-ticket.spec.ts`, including same-owner historical instance reuse on both legacy and ticket paths.
+## External widget navigation authority (2026-12-13)
+
+The exported widget provider requires `android.permission.BIND_APPWIDGET`. System lifecycle callbacks and app-created PendingIntents retain their authority; an arbitrary app broadcast cannot borrow the stored widget credential. A shell command may itself hold this permission, so security verification uses a different unprivileged application UID and the system broadcast delivery record.
+
+Public Activity extras and public/deferred Web startup URLs are navigation inputs. Historical `mark-gate-read` and `mark-gate-complete` intents open Focus tools and discard the target entry instead of mutating data. The startup action resolver repeats the safe navigation boundary. User-pressed Gate controls retain the dedicated native durable replay or in-app action path; an entity UUID is never proof of user intent.
+
+Widget credential requests require a valid hosted Supabase origin pinned in BuildConfig. A missing or placeholder pin rejects bootstrap before secure writes, even when a runtime URL names a syntactically valid project. Stored and archived uninstall origins must equal the pin. Rejection preserves binding, pending bootstrap and outbox evidence.
+
+Android browser and TWA bootstrap callback navigation waits for an explicit user gesture. Dispatch alone does not prove navigation succeeded: the in-memory callback stays available for retry or intent fallback until explicit dismissal or document teardown. It is not persisted as a token-bearing URL.
+Bootstrap request identity includes both the opaque ticket and ticket ID, even when the nonce is unchanged. A late completion from a prior ticket cannot publish its callback or prevent the renewed request from running; the gesture-wait deduplicator uses the same ticket boundary.
+Chrome reference checked through Context7 on 2026-12-13: https://developer.chrome.com/docs/android/intents states that Chrome does not launch external applications for Intent URIs initiated without a user gesture. The TWA callback uses a synchronous user action for both custom-scheme and intent fallback paths; timers are not a replacement for that gesture.
+
+## Conflict center and compact sync surface (2026-12-17)
+
+The conflict center owns recovery decisions and evidence export. Sidebar sync status is a compact entry point only; it does not render recovery controls. Focus/task replay actions remain available in the center across light, dark, desktop, and mobile layouts. Dead-letter headings report actionable ordinary failures only; preserved remote Focus and task-replay identity conflicts remain visible for explicit recovery but are excluded from that actionable count.
+ActionQueue restore merge preserves omitted optional fields so durable recovery readback deduplicates mirrored operations before conflict archival.
+Conflict center aligned-content settlement re-reads remote state, compares substantive project/task/connection content, checks owner queues, then archives via durable handoff while preserving historical evidence.
+The queue center exposes storage protection and an owner-fenced local-only recheck through `ActionQueueService.retryFrozenStorage`. A successful durable readback restores local writability only; it does not claim cloud synchronization. Recovery rows show domain labels and concise reasons, with original errors and operation IDs retained in collapsed diagnostic details.
+The archive-aware queue evidence export stays reachable during storage protection or explicit conflict recovery, independently of strict full-recovery eligibility; its queue-only scope remains explicit.
+Focus RPC operation/payload mismatch remains a terminal evidence-bearing conflict instead of a generic transient retry; the center routes it through explicit recovery and excludes it from ordinary actionable failure counts.
+- Explicit Focus recovery can preserve multiple pending attempts only when owner, session and the entire business fact match exactly after excluding LWW timestamps. Different content stays blocked; each superseded attempt remains independently digest-verified and exportable.

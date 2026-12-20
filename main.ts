@@ -1,11 +1,17 @@
 import { bootstrapApplication } from '@angular/platform-browser';
 import { isDevMode, ErrorHandler, VERSION, NgZone, APP_INITIALIZER } from '@angular/core';
-import { provideRouter, withComponentInputBinding, withHashLocation, withRouterConfig } from '@angular/router';
 import { createPostHandoffSwRegistrationStrategy } from './src/services/sw-registration-strategy';
 import { pushStartupTrace } from './src/utils/startup-trace';
 import { ensureBrowserNetworkSuspensionTracking } from './src/utils/browser-network-suspension';
 import { applyStartupVersionAction, decideStartupVersionAction } from './src/utils/startup-version-policy';
-import { buildStartupWorkerBypassUrl, resolveStartupRecoveryDecision } from './src/utils/startup-recovery';
+import {
+  WIDGET_BOOTSTRAP_URL_TELEMETRY_LABEL,
+  buildStartupWorkerBypassUrl,
+  formatStartupErrorLog,
+  isWidgetBootstrapEntryLocation,
+  resolveSensitiveStartupUrlLabel,
+  resolveStartupRecoveryDecision,
+} from './src/utils/startup-recovery';
 import { forceClearCacheImpl, type ForceClearCacheDeps } from './src/utils/force-clear-cache-impl';
 import { isGojsOverviewOriginRectNoise, extractErrorStack as extractAnyErrorStack } from './src/utils/gojs-overview-noise';
 
@@ -23,6 +29,13 @@ const authCallbackTelemetryBlocked = (() => {
     return callbackPath;
   }
 })();
+const sensitiveStartupUrlLabel = resolveSensitiveStartupUrlLabel(
+  window.location.href,
+  authCallbackTelemetryBlocked,
+);
+const widgetBootstrapTelemetryBlocked =
+  sensitiveStartupUrlLabel === WIDGET_BOOTSTRAP_URL_TELEMETRY_LABEL;
+const sensitiveStartupUrlLoggingBlocked = sensitiveStartupUrlLabel !== null;
 // ============= 【P0 启动优化 2026-03-26】受控 dynamic import + head modulepreload =============
 // 关键模块改回 dynamic import，以缩小 main 静态闭包并通过 perf-startup-guard。
 // 配套保障：
@@ -60,7 +73,8 @@ const log = (msg: string, _color = '#0f0') => {
 };
 const logError = (msg: string, err?: unknown) => {
   const elapsed = Date.now() - START_TIME;
-  console.error(`[NanoFlow +${elapsed}ms] ❌ ${msg}`, err || '');
+  const safe = formatStartupErrorLog(msg, err, sensitiveStartupUrlLabel);
+  console.error(`[NanoFlow +${elapsed}ms] ❌ ${safe.message}`, safe.detail);
 };
 
 function extractErrorMessageLoose(error: unknown): string {
@@ -305,7 +319,11 @@ registerForceClearCacheTool();
 log('Build: ' + BUILD_ID);
 log('🚀 main.ts 开始执行');
 log('Angular 版本: ' + VERSION.full);
-if (!authCallbackTelemetryBlocked) log('当前 URL: ' + window.location.href);
+if (sensitiveStartupUrlLoggingBlocked) {
+  log('当前 URL: ' + sensitiveStartupUrlLabel);
+} else {
+  log('当前 URL: ' + window.location.href);
+}
 log('User Agent: ' + navigator.userAgent.substring(0, 80) + '...');
 
 // 检查 Zone.js 是否已加载
@@ -352,16 +370,22 @@ window.onerror = (message, source, lineno, colno, error) => {
   }
 
   logError(`全局错误: ${message}`, { source, lineno, colno, error });
-  captureStartupSentryError(
-    toSentryError(error, messageText || 'window.onerror'),
-    {
-      component: 'main',
-      mechanism: 'window.onerror',
-      source,
-      lineno,
-      colno,
-    },
-  );
+  if (!widgetBootstrapTelemetryBlocked) {
+    captureStartupSentryError(
+      toSentryError(error, messageText || 'window.onerror'),
+      {
+        component: 'main',
+        mechanism: 'window.onerror',
+        source,
+        lineno,
+        colno,
+      },
+    );
+  } else {
+    // The browser default handler would print the raw error text (and any
+    // ticket-bearing URL) even though the explicit log is redacted.
+    return true;
+  }
   return false; // 继续默认处理
 };
 
@@ -401,13 +425,17 @@ window.addEventListener('unhandledrejection', (event) => {
   }
 
   logError('未处理的 Promise 拒绝', event.reason);
-  captureStartupSentryError(
-    toSentryError(reason, reasonText || 'Unhandled promise rejection'),
-    {
-      component: 'main',
-      mechanism: 'unhandledrejection',
-    },
-  );
+  if (!widgetBootstrapTelemetryBlocked) {
+    captureStartupSentryError(
+      toSentryError(reason, reasonText || 'Unhandled promise rejection'),
+      {
+        component: 'main',
+        mechanism: 'unhandledrejection',
+      },
+    );
+  } else {
+    event.preventDefault();
+  }
 });
 
 // ========== Supabase SDK 预热（启动壳优先） ==========
@@ -533,18 +561,29 @@ async function startApplication() {
   pushStartupTrace('app.start_phase', { phase: startupPhase, atMs: Date.now() - START_TIME });
 
   try {
+    // Widget-only parsing stays outside the normal homepage startup closure.
+    if (new URLSearchParams(window.location.search).has('ngsw-bypass')) {
+      try {
+        const { consumeWidgetBootstrapWorkerBypass } = await import('./src/utils/widget-bootstrap-worker-bypass');
+        consumeWidgetBootstrapWorkerBypass();
+      } catch (error) {
+        logError('Widget worker bypass initialization failed', error);
+      }
+    }
     const [
       appComponentModule,
       appRoutesModule,
       globalErrorHandlerModule,
       sentryLoaderModule,
       serviceWorkerModule,
+      routerModule,
     ] = await Promise.all([
       import('./src/app.component'),
       import('./src/app.routes'),
       import('./src/services/global-error-handler.service'),
       import('./src/services/sentry-lazy-loader.service'),
       import('@angular/service-worker'),
+      import('@angular/router'),
     ]);
     pushStartupTrace('app.start_phase_complete', { phase: startupPhase, atMs: Date.now() - START_TIME });
     const AppComponent = appComponentModule.AppComponent;
@@ -552,6 +591,12 @@ async function startApplication() {
     const GlobalErrorHandler = globalErrorHandlerModule.GlobalErrorHandler;
     const SentryLazyLoaderService = sentryLoaderModule.SentryLazyLoaderService;
     const { provideServiceWorker } = serviceWorkerModule;
+    const {
+      provideRouter,
+      withComponentInputBinding,
+      withHashLocation,
+      withRouterConfig,
+    } = routerModule;
 
     startupPhase = 'angular-bootstrap';
     pushStartupTrace('app.start_phase', { phase: startupPhase, atMs: Date.now() - START_TIME });
@@ -763,7 +808,23 @@ const directDevelopmentPreview = isDevMode()
   && (['localhost', '127.0.0.1'].includes(window.location.hostname)
     || /^demo-[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.localhost$/i.test(window.location.hostname))
   && window.location.hash.startsWith('#/dev-preview/');
-if (directDevelopmentPreview) {
+if (isWidgetBootstrapEntryLocation(window.location.href)) {
+  void import('./src/utils/widget-bootstrap-worker-bypass')
+    .then(({ consumeWidgetBootstrapWorkerBypass }) => {
+      consumeWidgetBootstrapWorkerBypass();
+      return import('./src/widget-bootstrap/main');
+    })
+    .then(module => module.startWidgetBootstrapEntry())
+    .catch(error => {
+      logError('小组件初始化入口启动失败', error);
+      document.getElementById('initial-loader')?.remove();
+      showStartupError(
+        '小组件初始化启动失败',
+        '无法加载小组件初始化入口。',
+        new Error('widget-bootstrap-entry-load-failed'),
+      );
+    });
+} else if (directDevelopmentPreview) {
   void import('./src/app/dev-preview/demo-preview-bootstrap')
     .then(module => module.bootstrapDemoPreview())
     .catch(error => { logError('开发预览启动失败', error); });

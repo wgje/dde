@@ -1,3 +1,4 @@
+import { AttachmentRestoreHoldTerminalService } from './attachment-restore-hold-terminal.service';
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -65,6 +66,7 @@ describe('LocalBackupUiRestoreStartupRecoveryService', () => {
       providers: [
         LocalBackupUiRestoreStartupRecoveryService,
         LocalBackupUiRestoreTransactionService,
+      { provide: AttachmentRestoreHoldTerminalService, useValue: { record: vi.fn(async () => undefined) } },
         { provide: LocalBackupUiRestorePreImageService, useValue: { capture: vi.fn() } },
         { provide: LocalBackupUiRestoreStageService, useValue: mockStageService },
         { provide: QueueBackupService, useValue: queueBackup },
@@ -476,6 +478,22 @@ describe('LocalBackupUiRestoreStartupRecoveryService', () => {
     await expect(evidence.journal.read()).rejects.toThrow(/schema validation/i);
     await expect(evidence.quiescence.readStartupRecoveryEvidence(OWNER_USER_ID))
       .resolves.toEqual(evidence.quiescenceMarker);
+  });
+
+  it('retains the completed startup journal if attachment hold finalization fails', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(STARTED_AT);
+    const evidence = await seedEvidence({ state: 'completed', phase: 'finalizing',
+      completedStages: [...LOCAL_BACKUP_UI_RESTORE_STAGES] }, 'completed');
+    vi.setSystemTime(new Date(Date.parse(evidence.quiescenceMarker.leaseExpiresAt) + 1));
+    const terminal = TestBed.inject(AttachmentRestoreHoldTerminalService);
+    vi.mocked(terminal.record).mockRejectedValueOnce(new Error('hold storage unavailable'));
+    await expect(service.recover(OWNER_USER_ID)).resolves.toEqual({ status: 'blocked', reason: 'invalid-evidence' });
+    expect(terminal.record).toHaveBeenCalledWith(expect.objectContaining({ state: 'completed',
+      actionQueueRestoreIdentity: actionQueueIdentity }), 'completed');
+    await expect(evidence.journal.read()).resolves.toMatchObject({ state: 'completed', phase: 'finalizing' });
+    await expect(evidence.quiescence.readStartupRecoveryEvidence(OWNER_USER_ID)).resolves.not.toBeNull();
+    expect(mockStageService.createRecoveryOperations).not.toHaveBeenCalled();
   });
 
   it.each([
