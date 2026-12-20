@@ -97,19 +97,19 @@ function buildFeedbackForKind(
     case 'conflict':
       return {
         summary: `${actionLabel}未完成，操作身份或内容与当前记录不一致，原操作已保留。`,
-        nextStep: '请先核对双方证据，再选择保留版本或继续原操作。',
+        nextStep: '请选择保留版本或继续原操作。',
         tone: 'conflict',
       };
     case 'auth':
       return {
         summary: `${actionLabel}尚未同步，操作已保留在本地。`,
-        nextStep: '请完成登录或等待账号状态就绪后重试。',
+        nextStep: '请登录后重试。',
         tone: 'auth',
       };
     case 'storage':
       return {
         summary: `${actionLabel}的本地队列保存未获确认，原始操作仍保留。`,
-        nextStep: '请重新读取队列；若仍未确认，请导出恢复包后处理。',
+        nextStep: '请重新读取队列后重试。',
         tone: 'storage',
       };
     case 'write':
@@ -117,7 +117,7 @@ function buildFeedbackForKind(
     case 'network':
       return {
         summary: `${actionLabel}同步未完成，原始操作仍保留。`,
-        nextStep: '网络恢复后重试；若持续失败，展开“技术详情”并导出恢复包。',
+        nextStep: '网络恢复后重试。',
         tone: 'retry',
       };
     default:
@@ -132,12 +132,12 @@ function buildWriteFailureFeedback(
   return retryLimitReached
     ? {
         summary: `${actionLabel}未完成，原始操作和数据仍保留在本地。`,
-        nextStep: '请展开“技术详情”核对原因；导出恢复包后，再手动重试或忽略。',
+        nextStep: '请重试，或导出恢复包后处理。',
         tone: 'manual-review',
       }
     : {
         summary: `${actionLabel}未完成，原操作仍保留。`,
-        nextStep: '请先确认云端状态，再点“重试”；若仍失败，请导出恢复包后处理。',
+        nextStep: '请重试；仍失败时可导出恢复包。',
         tone: 'retry',
       };
 }
@@ -151,14 +151,14 @@ function buildUnknownFailureFeedback(
     return {
       summary: `${actionLabel}未完成，原始操作和数据仍保留在本地。`,
       nextStep: retryLimitReached
-        ? '请展开“技术详情”核对原因；导出恢复包后，再手动重试或忽略。'
-        : '请展开“技术详情”核对原因；必要时导出恢复包后再重试。',
+        ? '请重试，或导出恢复包后处理。'
+        : '请重试，必要时导出恢复包。',
       tone: 'manual-review',
     };
   }
   return {
     summary: '操作未完成，原始记录与失败证据仍保留。',
-    nextStep: '请展开“技术详情”核对原因；必要时导出恢复包后再重试。',
+    nextStep: '请稍后重试。',
     tone: 'neutral',
   };
 }

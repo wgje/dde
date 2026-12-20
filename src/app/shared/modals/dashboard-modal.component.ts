@@ -979,15 +979,15 @@ export class DashboardModalComponent implements OnInit {
         'already-processing': '另一轮同步正在处理', offline: '网络已断开',
         'queue-frozen': '本地队列保存失败', 'write-guard-blocked': '写入保护尚未解除',
         'defer-queue-processing': '正在恢复本地队列', 'recovery-barrier': '正在完成冲突恢复',
-        'lease-retry-later': '等待其他窗口释放同步权',
-        'lease-unavailable': '暂时无法取得同步权', held: '保留操作正在等待冲突交接',
-        paused: '前置操作尚未完成', backoff: '等待重试时间或远端对账',
+        'lease-retry-later': '另一窗口正在同步，请稍后重试',
+        'lease-unavailable': '同步暂不可用，请稍后重试', held: '请先处理待核对的冲突',
+        paused: '仍有更改等待同步', backoff: '正在等待重试',
         'missing-processor': '同步模块尚未就绪', 'processor-unavailable': '同步模块尚未就绪',
         'missing-handler': '同步模块尚未就绪', 'persistence-failed': '本地保存未确认',
-        missing: '操作身份需要核对', stale: '账号或队列已切换',
-        'lease-lost': '同步权已转移到其他窗口',
-        'local-handoff-waiting': '正在等待冲突交接', 'transition-failed': '本地状态保存未确认',
-        'settle-failed': '云端已响应，本地结算未确认', 'dependent-create': '等待前置创建操作',
+        missing: '操作记录需要核对', stale: '账号或队列已切换',
+        'lease-lost': '另一窗口正在同步',
+        'local-handoff-waiting': '请先处理待核对的冲突', 'transition-failed': '本地状态保存未确认',
+        'settle-failed': '同步结果尚未保存，请稍后重试', 'dependent-create': '仍有更改等待同步',
         'no-user': '请重新登录', 'no-processor': '同步模块尚未就绪',
         'reconciliation-pending': '正在核对上次请求结果', 'blocked-by-auth': '请重新登录',
         'blocked-by-protocol': '请更新应用后重试',
@@ -1070,8 +1070,8 @@ export class DashboardModalComponent implements OnInit {
         this.conflictRecoveryMessage.set({
           kind: 'success',
           text: appliedLocal
-            ? '已保留原操作与云端证据，并创建新的本地专注 operation；正在同步。'
-            : '已保留原操作与云端证据，并采用远端专注快照；原始材料仍可导出。',
+            ? '已保留双方记录，本地专注更改已排队等待同步。'
+            : '已采用云端专注版本，双方原始记录仍保留。',
         });
         this.taskConflictInspection.set(null);
         await this.loadQueueDiagnostics({ preserveExportedDigests: true });
@@ -1138,9 +1138,9 @@ export class DashboardModalComponent implements OnInit {
         this.conflictRecoveryMessage.set({
           kind: 'success',
           text: result.keptRetryCandidate
-            ? '已保留现有 RetryQueue 候选并归档失效操作；候选载荷、原操作与云端证据均可导出。'
+            ? '已保留待重试的更改，双方原始记录仍可导出。'
             : result.requeued
-              ? '已保留原 operation/payload，并归档候选后重新排入原操作；候选替换关系已记录。'
+              ? '原操作已重新排队，等待同步。其他版本已留存。'
               : '冲突证据已留存，恢复状态已更新。',
         });
         this.taskConflictInspection.set(null);
@@ -1211,17 +1211,17 @@ export class DashboardModalComponent implements OnInit {
       'remote-unavailable': '无法读取同账号云端证据，未修改本地操作。',
       'remote-missing': '云端未找到对应记录，未自动采用本地或删除原操作。',
       'pending-operation-exists': '同一对象已有其他待处理操作，未合并或覆盖。',
-      'queued-action-unverified': '新建操作未通过耐久读回，原冲突仍未归档。',
-      'queue-storage-failed': '新操作无法耐久保存，原冲突仍保留。',
-      'retry-queue-unavailable': '无法读取现有 RetryQueue，原证据仍保留。',
+      'queued-action-unverified': '新更改尚未确认保存，原冲突仍保留。',
+      'queue-storage-failed': '新更改未能保存，原冲突仍保留。',
+      'retry-queue-unavailable': '待重试的更改暂时无法读取，原记录仍保留。',
       'ambiguous-retry-candidates': '现有重试候选不止一个，需先逐项核对，未自动覆盖。',
-      'retry-candidate-missing': '现有重试候选已不存在，未重放旧载荷。',
-      'supersession-unsupported': '候选与原操作使用同一 operationId，不能安全替换；原证据仍保留。',
-      'retry-queue-reservation-failed': '候选载荷已变化或无法加锁，未替换任何队列项。',
-      'dead-letter-requeue-failed': '原操作未能耐久重新排队，失败记录和归档证据仍保留。',
+      'retry-candidate-missing': '待重试的更改已变化，请重新核对。原记录仍保留。',
+      'supersession-unsupported': '当前更改无法安全替换，请重新核对。原记录仍保留。',
+      'retry-queue-reservation-failed': '待重试的更改已变化或正在处理，请稍后重新核对。',
+      'dead-letter-requeue-failed': '原操作未能重新排队，失败记录仍保留。请稍后重试。',
       'invalid-evidence': '证据结构或时间关系无法通过校验，未修改任何记录。',
       'identity-conflict': '同一操作已有不同恢复决定，未覆盖已有记录。',
-      'replacement-missing': '新的本地 operation 尚未耐久确认，未归档原冲突。',
+      'replacement-missing': '新更改尚未确认保存，原冲突仍保留。',
       'storage-failed': '本地归档写入未确认，原操作与双方证据仍保留。',
     };
     return labels[status] ?? '恢复未完成，原始操作与双方证据仍保留。';
@@ -1411,6 +1411,18 @@ export class DashboardModalComponent implements OnInit {
     return buildRetryQueueUserFeedback(entry.item).label;
   }
 
+  pendingActionUserFeedback(item: QueuedAction) {
+    return buildPendingActionUserFeedback(item);
+  }
+
+  retryQueueUserFeedback(item: RetryQueueItem) {
+    return buildRetryQueueUserFeedback(item);
+  }
+
+  syncErrorUserFeedback(): string {
+    return buildSyncFailureUserFeedback({ reason: this.syncError() }).summary;
+  }
+
   getActionLabel(action: { type: string; entityType: string; entityId: string }): string {
     const typeLabels: Record<string, string> = { create: '创建', update: '更新', delete: '删除' };
     const entityLabels: Record<string, string> = { project: '项目', task: '任务', connection: '连接',
@@ -1420,9 +1432,9 @@ export class DashboardModalComponent implements OnInit {
 
   deadLetterSummary(item: DeadLetterItem): string {
     if (this.isSupersededFocusAttempt(item)) return '旧恢复尝试已保留，请继续处理原冲突。';
-    if (this.isFocusReplayIdentityConflict(item)) return '先前操作与当前载荷不同，请选择保留版本。';
+    if (this.isFocusReplayIdentityConflict(item)) return '先前操作与当前内容不同，请选择保留版本。';
     if (this.isPreservedRemoteFocusConflict(item)) return '云端已有更新，请选择保留版本。';
-    if (this.isTaskReplayIdentityConflict(item)) return '操作身份需要核对，原始内容已保留。';
+    if (this.isTaskReplayIdentityConflict(item)) return '操作记录需要核对，原始内容已保留。';
     return buildSyncFailureUserFeedback({ action: item.action, reason: item.reason,
       lastError: item.action.lastError, retryCount: item.action.retryCount }).summary;
   }
@@ -1563,7 +1575,7 @@ export class DashboardModalComponent implements OnInit {
     if (!this.isRecoverableLegacyTaskUpsert(entry)) {
       this.legacyReviewResult.set({
         kind: 'blocked',
-        message: '仅当前账号的 task upsert 可重新核对；其余记录请导出或归档。',
+        message: '当前记录不能自动恢复，请先导出恢复包。',
         operationId: entry.item.operationId,
       });
       return;
@@ -1619,7 +1631,7 @@ export class DashboardModalComponent implements OnInit {
             : '已入队等待重试，但核对证据标记写入未确认；原始隔离记录仍保留。' };
       case 'unknown':
         return { kind: 'unknown', operationId,
-          message: '本次核对结果未知，未重放；原始隔离记录仍保留。' };
+          message: '本次核对尚无结果，原记录仍保留。请稍后重试。' };
       case 'already-queued':
         return { kind: 'queued', operationId,
           message: '已有同身份待重试项；本次未重复入队。' };
@@ -1635,13 +1647,13 @@ export class DashboardModalComponent implements OnInit {
       case 'evidence-changed': return '证据在导出后发生变化，请重新导出后再核对。';
       case 'owner-changed':
       case 'owner-mismatch': return '账号或记录归属已变化，记录未重新核对。';
-      case 'lease-unavailable': return '暂时无法取得同步权，记录仍保留。';
-      case 'persistence-failed': return '原身份入队未获得持久化确认，记录仍保留。';
+      case 'lease-unavailable': return '同步暂不可用，请稍后重试，记录仍保留。';
+      case 'persistence-failed': return '更改尚未确认保存，原记录仍保留。请稍后重试。';
       case 'identity-conflict': return '同任务已有不同操作身份，未覆盖；记录仍保留。';
       case 'storage-unavailable': return '本地存储不可用，记录未重新核对。';
-      case 'handler-unavailable': return '当前同步模块没有 task 对账能力，记录未重新核对。';
-      case 'reconcile-failed': return '远端核对失败，未重放；记录仍保留。';
-      case 'unsupported': return '该记录不是可恢复的 task upsert，请导出或归档。';
+      case 'handler-unavailable': return '暂时无法核对任务，请更新应用后重试。原记录仍保留。';
+      case 'reconcile-failed': return '云端核对未完成，原记录仍保留。请稍后重试。';
+      case 'unsupported': return '当前记录不能自动恢复，请先导出恢复包。';
       case 'not-found': return '记录已不存在或已被其他标签页处理；请刷新核对。';
       default: return '重新核对未完成，记录仍保留。';
     }

@@ -93,12 +93,12 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     if (value === 'failures-focus-result') {
       this.dashboard.conflictRecoveryMessage.set({
         kind: 'success',
-        text: '已保留原操作与云端证据，并采用远端专注快照；原始材料仍可导出。',
+        text: '已采用云端专注版本，双方原始记录仍保留。',
       });
     } else if (value === 'failures-task-replay-result') {
       this.dashboard.conflictRecoveryMessage.set({
         kind: 'success',
-        text: '已保留原 operation/payload，并归档候选后重新排入原操作；候选替换关系已记录。',
+        text: '原操作已重新排队，等待同步。其他版本已留存。',
       });
     } else {
       this.dashboard.conflictRecoveryMessage.set(null);
@@ -109,7 +109,7 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
         message: '原始任务删除仍待同步；尚未收到云端成功确认。',
       });
     }
-    if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
+    if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。另一窗口正在同步，请稍后重试。' });
     if (value === 'queue-completed-result' || value === 'queue-completed-before') {
       this.dashboard.manualSyncResult.set({ title: '本次已同步 1 项',
         message: '另有 1 项冲突、失败或历史记录待核对。', requiresConflictReview: true,

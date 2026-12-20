@@ -21,8 +21,8 @@ describe('sync user feedback', () => {
       summary: '删除任务未完成，原始操作和数据仍保留在本地。',
       tone: 'manual-review',
     });
-    expect(feedback.nextStep).toContain('技术详情');
-    expect(feedback.nextStep).toContain('导出恢复包');
+    expect(feedback.nextStep).toBe('请重试，或导出恢复包后处理。');
+    expect(feedback.nextStep).not.toContain('技术详情');
     expect(`${feedback.summary} ${feedback.nextStep}`).not.toContain('SYNC_TASK_WRITE_FAILED');
     expect(`${feedback.summary} ${feedback.nextStep}`).not.toContain('task:delete');
   });
@@ -35,8 +35,7 @@ describe('sync user feedback', () => {
     });
 
     expect(feedback.summary).toBe('更新任务未完成，原操作仍保留。');
-    expect(feedback.nextStep).toContain('重试');
-    expect(feedback.nextStep).toContain('导出恢复包');
+    expect(feedback.nextStep).toBe('请重试；仍失败时可导出恢复包。');
     expect(feedback.tone).toBe('retry');
   });
 
@@ -58,12 +57,12 @@ describe('sync user feedback', () => {
       retryCount: 2,
     });
 
-    expect(auth.nextStep).toContain('登录');
+    expect(auth.nextStep).toBe('请登录后重试。');
     expect(auth.tone).toBe('auth');
     expect(conflict.summary).toContain('身份或内容');
-    expect(conflict.nextStep).toContain('核对');
+    expect(conflict.nextStep).toBe('请选择保留版本或继续原操作。');
     expect(conflict.tone).toBe('conflict');
-    expect(network.nextStep).toContain('网络恢复后重试');
+    expect(network.nextStep).toBe('网络恢复后重试。');
     expect(network.tone).toBe('retry');
   });
 
@@ -131,6 +130,41 @@ describe('sync user feedback', () => {
     }
   });
 
+  it('keeps all next steps to concise user actions without technical analysis guidance', () => {
+    const nextSteps = [
+      buildSyncFailureUserFeedback({
+        action: { type: 'delete', entityType: 'task' },
+        reason: DELETE_FAILURE_REASON,
+        retryCount: 5,
+      }).nextStep,
+      buildSyncFailureUserFeedback({
+        action: { type: 'update', entityType: 'task' },
+        reason: 'SYNC_TASK_WRITE_FAILED | task:update 未完成',
+        retryCount: 1,
+      }).nextStep,
+      buildSyncFailureUserFeedback({
+        action: { type: 'update', entityType: 'task' },
+        reason: 'SYNC_TASK_REPLAY_IDENTITY_CONFLICT',
+      }).nextStep,
+      buildSyncFailureUserFeedback({
+        action: { type: 'create', entityType: 'task' },
+        reason: 'SYNC_AUTH_PENDING',
+      }).nextStep,
+      buildSyncFailureUserFeedback({
+        action: { type: 'create', entityType: 'task' },
+        reason: 'storage backup_failed',
+      }).nextStep,
+      buildSyncFailureUserFeedback({
+        action: { type: 'create', entityType: 'task' },
+        reason: 'NetworkError: Failed to fetch',
+      }).nextStep,
+      buildSyncFailureUserFeedback({ reason: 'unknown technical detail' }).nextStep,
+    ];
+    for (const nextStep of nextSteps) {
+      expect(nextStep).not.toMatch(/技术详情|错误码|核对原因|核对双方证据|手动|分析原因/);
+    }
+  });
+
   it('fails safe for unknown diagnostics and never promotes identifiers into user copy', () => {
     const operationId = '123e4567-e89b-12d3-a456-426614174000';
     const feedback = buildSyncFailureUserFeedback({
@@ -141,7 +175,8 @@ describe('sync user feedback', () => {
     });
 
     expect(feedback.summary).toBe('删除任务未完成，原始操作和数据仍保留在本地。');
-    expect(feedback.nextStep).toContain('技术详情');
+    expect(feedback.nextStep).toBe('请重试，必要时导出恢复包。');
+    expect(feedback.nextStep).not.toContain('技术详情');
     expect(`${feedback.summary} ${feedback.nextStep}`).not.toContain(operationId);
   });
 });

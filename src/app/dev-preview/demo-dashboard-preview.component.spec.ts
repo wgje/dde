@@ -193,11 +193,7 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(fixture.nativeElement.textContent).not.toContain('解决冲突时发生意外错误');
       expect(fixture.nativeElement.textContent).not.toContain('冲突已处理');
 
-      const endpoint = fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-endpoint"]') as HTMLElement;
-      expect(endpoint).toBeTruthy();
-      const codes = Array.from(endpoint.querySelectorAll('code') as NodeListOf<HTMLElement>)
-        .map(node => node.textContent?.trim() ?? '');
-      expect(codes.filter(Boolean).length).toBeGreaterThanOrEqual(2);
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-endpoint"]')).toBeNull();
 
       // 首屏即三个可达决策 + 导出，且都不需要先执行合并
       expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-local"]')).toBeTruthy();
@@ -223,11 +219,10 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(blocked.textContent).not.toContain("智能诊断");
       expect(blocked.textContent).not.toContain("合并保留两边");
 
-      // UUIDs live inside a collapsed technical detail, not on the default surface.
-      const technical = blocked.querySelector('[data-testid="conflict-merge-blocked-technical"]') as HTMLDetailsElement;
-      expect(technical).toBeTruthy();
-      expect(technical.open).toBe(false);
-      expect(codes.every(code => (technical.textContent ?? '').includes(code))).toBe(true);
+      // Connection identifiers and internal diagnostics never appear on the customer surface.
+      const technical = blocked.querySelector('[data-testid="conflict-merge-blocked-technical"]');
+      expect(technical).toBeNull();
+      expect(blocked.textContent).not.toContain('CONNECTION_MERGE_BLOCKED');
 
       // The blocked state uses one compact action grid instead of oversized card controls.
       const actions = blocked.querySelector('.conflict-action-grid--four') as HTMLElement;
@@ -1131,7 +1126,7 @@ describe('DemoDashboardPreviewComponent', () => {
   });
   it('renders a ready real failed-operation row and dismisses the clicked action', async () => {
     const fixture = await render('failures');
-    expect(fixture.nativeElement.textContent).toContain('演示保存失败');
+    expect(fixture.nativeElement.textContent).toContain('更新任务未完成');
     expect(fixture.nativeElement.textContent).not.toContain('NaN');
     const selected=fixture.componentInstance.memory.deadLetterQueue()[0];
     const dismiss=vi.spyOn(fixture.componentInstance.memory,'dismissDeadLetter');
@@ -1171,19 +1166,13 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(item.action.lastError).toContain('task:delete');
       const article = element.querySelector(`[data-testid="dead-letter-item-${item.action.id}"]`) as HTMLElement;
       const summary = article.querySelector('.conflict-notice-copy')?.textContent?.trim();
-      const details = article.querySelector('[data-testid="dead-letter-diagnostics"]') as HTMLDetailsElement;
-      const primaryText = article.cloneNode(true) as HTMLElement;
-      primaryText.querySelector('[data-testid="dead-letter-diagnostics"]')?.remove();
       expect(summary).toBe('删除任务未完成，原始操作和数据仍保留在本地。');
       expect(summary).not.toContain('SYNC_TASK_WRITE_FAILED');
       expect(summary).not.toContain('task:delete');
       expect(summary).not.toContain(item.action.operationId);
-      expect(primaryText.textContent).not.toContain('SYNC_TASK_WRITE_FAILED');
-      expect(primaryText.textContent).not.toContain(item.action.operationId);
-      expect(details.querySelector('summary')?.textContent?.trim()).toBe('技术详情');
-      expect(details.open).toBe(false);
-      expect(details.textContent).toContain('SYNC_TASK_WRITE_FAILED');
-      expect(details.textContent).toContain(item.action.operationId);
+      expect(article.querySelector('[data-testid="dead-letter-diagnostics"]')).toBeNull();
+      expect(article.textContent).not.toContain('SYNC_TASK_WRITE_FAILED');
+      expect(article.textContent).not.toContain(item.action.operationId);
       expect(network).not.toHaveBeenCalled();
       expect(writes).not.toHaveBeenCalled();
     } finally {
@@ -1193,26 +1182,23 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
-  it('keeps Task replay raw diagnostics in a closed technical disclosure', async () => {
+  it('keeps Task replay raw diagnostics out of customer UI while retaining recovery choices', async () => {
     const fixture = await render('failures-task-replay');
     try {
       const element = fixture.nativeElement as HTMLElement;
       const item = fixture.componentInstance.memory.deadLetterQueue()[0];
       const article = element.querySelector(`[data-testid="dead-letter-item-${item.action.id}"]`) as HTMLElement;
-      const details = article.querySelector('[data-testid="dead-letter-diagnostics"]') as HTMLDetailsElement;
-      expect(details).toBeTruthy();
-      expect(details.querySelector('summary')?.textContent?.trim()).toBe('技术详情');
-      expect(details.open).toBe(false);
-      expect(details.textContent).toContain('operation_id_payload_mismatch');
-      expect(details.textContent).toContain(item.action.operationId);
+      expect(article.querySelector('[data-testid="dead-letter-diagnostics"]')).toBeNull();
+      expect(article.textContent).not.toContain('operation_id_payload_mismatch');
+      expect(article.textContent).not.toContain(item.action.operationId);
       expect(article.querySelector('.conflict-notice-copy')?.textContent)
-        .toContain('操作身份需要核对');
+        .toContain('操作记录需要核对');
     } finally {
       fixture.destroy();
     }
   });
 
-  it('keeps pending and retry diagnostics inside closed queue details on initial render', async () => {
+  it('keeps pending and retry rows customer-safe on initial render', async () => {
     const fixture = await render('queue');
     try {
       const element = fixture.nativeElement as HTMLElement;
@@ -1221,9 +1207,9 @@ describe('DemoDashboardPreviewComponent', () => {
       const details = element.querySelector('[data-testid="queue-details"]') as HTMLDetailsElement;
       expect(details.open).toBe(false);
       expect(details.querySelector('[data-testid="action-queue-details"]')?.textContent)
-        .toContain(pending.lastError);
+        .not.toContain(pending.lastError);
       expect(details.querySelector('[data-testid="retry-queue-details"]')?.textContent)
-        .toContain(retry.lastFailure?.message);
+        .not.toContain(retry.lastFailure?.message);
       expect(element.querySelector('[data-testid="queue-details"] summary')?.textContent?.trim())
         .toBe('查看队列明细');
     } finally {
@@ -1331,8 +1317,8 @@ describe('DemoDashboardPreviewComponent', () => {
   });
 
   it.each([
-    ['failures-focus-result', '采用远端专注快照'],
-    ['failures-task-replay-result', '原 operation/payload'],
+    ['failures-focus-result', '采用云端专注版本'],
+    ['failures-task-replay-result', '原操作已重新排队'],
   ] as const)('opens %s directly as a retained recovery result without executing actions', async (state, expected) => {
     const network = vi.spyOn(globalThis, 'fetch');
     const writes = vi.spyOn(Storage.prototype, 'setItem');
@@ -1353,8 +1339,8 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
   it.each([
-    ['focus-keep-remote', '采用远端专注快照'],
-    ['focus-apply-local', '新的本地专注 operation'],
+    ['focus-keep-remote', '采用云端专注版本'],
+    ['focus-apply-local', '本地专注更改已排队等待同步'],
   ] as const)('wires Focus recovery choice %s to the Dashboard result surface in memory', async (testId, resultText) => {
     const network = vi.spyOn(globalThis, 'fetch');
     const writes = vi.spyOn(Storage.prototype, 'setItem');
@@ -1381,8 +1367,8 @@ describe('DemoDashboardPreviewComponent', () => {
   });
 
   it.each([
-    ['task-replay-keep-retry', '保留现有 RetryQueue 候选'],
-    ['task-replay-use-action', '原 operation/payload'],
+    ['task-replay-keep-retry', '保留待重试的更改'],
+    ['task-replay-use-action', '原操作已重新排队'],
   ] as const)('inspects Task replay evidence and wires decision %s through visible Dashboard controls', async (testId, resultText) => {
     const network = vi.spyOn(globalThis, 'fetch');
     const writes = vi.spyOn(Storage.prototype, 'setItem');
@@ -1469,7 +1455,7 @@ describe('DemoDashboardPreviewComponent', () => {
   });
 
   it.each([
-    ['review-recover-unknown', '本次核对结果未知', 2],
+    ['review-recover-unknown', '本次核对尚无结果', 2],
     ['review-recover-settled', '已核对为云端已存在', 1],
     ['review-recover-replay', '已安全入队等待重试', 1],
     ['review-recover-mark-failed', '原始隔离记录仍保留', 2],
@@ -1508,7 +1494,7 @@ describe('DemoDashboardPreviewComponent', () => {
       .find(button => button.textContent?.includes('已归档证据'))!.click();
     fixture.detectChanges();
     expect(element.querySelector('[data-testid=legacy-review-archive]')).toBeTruthy();
-    expect(element.textContent).toContain('expired-on-load');
+    expect(element.textContent).not.toContain('expired-on-load');
     fixture.destroy();
   });
 

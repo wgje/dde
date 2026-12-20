@@ -2535,7 +2535,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     try {
       await component.retryAll();
       expect(component.manualSyncResult()?.title).toBe('同步暂未推进');
-      expect(component.manualSyncResult()?.message).toContain('等待其他窗口释放同步权');
+      expect(component.manualSyncResult()?.message).toContain('另一窗口正在同步，请稍后重试');
       expect(component.manualSyncResult()?.message).toContain('38');
       expect(toastMock.warning).not.toHaveBeenCalled();
       expect(toastMock.success).not.toHaveBeenCalled();
@@ -2728,7 +2728,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     await component.recoverLegacyReviewEntry(entry);
 
     expect(component.legacyReviewResult()).toMatchObject({ kind: 'unknown' });
-    expect(component.legacyReviewResult()?.message).toContain('未重放');
+    expect(component.legacyReviewResult()?.message).toContain('原记录仍保留');
   });
 
   it('never claims settlement when the reconcile evidence mark was not written', async () => {
@@ -2865,7 +2865,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(focusConflictRecoveryMock.recoverRemoteFocusConflict).toHaveBeenCalledWith(
       item.action.id, item, 'apply-local',
     );
-    expect(component.conflictRecoveryMessage()?.text).toContain('新的本地专注 operation');
+    expect(component.conflictRecoveryMessage()?.text).toContain('本地专注更改已排队等待同步');
     expect(component.hasExplicitConflictRecovery()).toBe(true);
 
     await component.resolveFocusConflict(item, 'keep-remote');
@@ -2926,7 +2926,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(taskReplayConflictRecoveryMock.recoverTaskReplayIdentityConflict).toHaveBeenCalledWith(
       item.action.id, item, 'use-action-payload-preserve-conflict',
     );
-    expect(component.conflictRecoveryMessage()?.text).toContain('原 operation/payload');
+    expect(component.conflictRecoveryMessage()?.text).toContain('原操作已重新排队');
     expect(actionQueueMock.dismissDeadLetter).not.toHaveBeenCalled();
     actionQueueMock.deadLetterQueue.set([]);
   });
