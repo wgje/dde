@@ -838,11 +838,21 @@ describe('SyncCoordinatorService', () => {
   });
 
   it('confirms RetryQueue durability before exposing a reload witness', async () => {
-    await service.persistRetryQueueForReload();
-    expect(mockRetryQueueService.persistNow).toHaveBeenCalledOnce();
+    vi.useRealTimers();
+    try {
+      const barrier = await service.beginReloadCheckpointBarrier();
+      try {
+        await service.persistRetryQueueForReload();
+        expect(mockRetryQueueService.persistNow).toHaveBeenCalledOnce();
 
-    mockRetryQueueService.persistNow.mockResolvedValueOnce(false);
-    await expect(service.persistRetryQueueForReload()).rejects.toThrow(/not confirmed/i);
+        mockRetryQueueService.persistNow.mockResolvedValueOnce(false);
+        await expect(service.persistRetryQueueForReload()).rejects.toThrow(/not confirmed/i);
+      } finally {
+        await barrier.release();
+      }
+    } finally {
+      vi.useFakeTimers();
+    }
   });
 
   it('writes the local durable snapshot and cursors for a PWA reload checkpoint without a cloud save', async () => {
