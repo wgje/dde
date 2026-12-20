@@ -183,7 +183,7 @@ export class DemoDashboardMemoryService {
     this.queueSize.set(1);
     this.retryItems.set([]);
     this.notifyPendingWriteStateListeners();
-    this.syncState.update(value => ({ ...value, pendingCount: 1 }));
+    this.syncState.update(value => ({ ...value, pendingCount: 0 }));
   }
   const failures = createFailureFixtures(state, this.rejectDismiss);
     this.deadLetterQueue.set(failures);

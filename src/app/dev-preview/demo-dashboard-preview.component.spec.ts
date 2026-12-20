@@ -1272,6 +1272,7 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(dashboard.activeTab()).toBe('queue');
       expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
       expect(fixture.componentInstance.memory.queueSize()).toBe(1);
+      expect(dashboard.queueCountMismatch()).toBe(false);
       expect(pending).toHaveLength(1);
       expect(pending[0]).toMatchObject({
         type: 'delete',
