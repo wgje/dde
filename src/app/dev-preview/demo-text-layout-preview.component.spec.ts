@@ -108,7 +108,7 @@ describe('real responsive text-area preview', () => {
     } finally { view.destroy(); }
   });
 
-  it('moves from reading to editing without selecting the full title and updates memory only', async () => {
+  it('preserves title selection when entering editing and updates memory only', async () => {
     const write = vi.spyOn(Storage.prototype, 'setItem');
     const first = await render('reading');
     const originalTitle = first.componentInstance.memory.source.task().title;
@@ -124,7 +124,8 @@ describe('real responsive text-area preview', () => {
       const editor = first.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
       expect(editor.isPreview()).toBe(false);
       expect(document.activeElement).toBe(titleInput);
-      expect(titleInput.selectionStart).toBe(titleInput.selectionEnd);
+      expect(titleInput.selectionStart).toBe(0);
+      expect(titleInput.selectionEnd).toBe(titleInput.value.length);
       expect(contentEditor.value).toContain('确认本周优先级');
 
       const updated = contentEditor.value + '\n- [ ] 验证同一书写区域内的输入';

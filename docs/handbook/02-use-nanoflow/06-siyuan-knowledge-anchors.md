@@ -409,3 +409,5 @@ Relay 模式下还有四个关键按钮：
 - 上传真实文件：读 [附件与文件安全](10-attachments-and-file-safety.md)。
 - 处理多设备不同步、待同步和冲突：读 [同步诊断与冲突中心](../03-data-sync-safety/05-sync-diagnostics-and-conflict-center.md)。
 - 了解更完整的边界：读 [安全与隐私](../03-data-sync-safety/04-security-and-privacy.md)。
+
+思源链接编辑字段使用与知识锚点一致的靛蓝中性色，链接输入和关联按钮会按容器宽度换行。
