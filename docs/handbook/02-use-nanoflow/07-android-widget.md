@@ -2,7 +2,7 @@
 title: Android 小组件
 status: canonical
 audience: user, operator
-last_verified: 2026-12-14
+last_verified: 2026-12-20
 category: use-nanoflow
 source_paths:
   - README.md
@@ -296,3 +296,11 @@ HTTP 成功只代表服务端已经返回可验证的回跳结果，不代表 Ch
 支持人员可按一次请求的 `attemptId` 关联 `widget_ticket_transport_stage`，同时核对 `phase`（确认账号或注册）、HTTP 状态、响应字节数和失败前的最后阶段。`attemptId` 是本机临时诊断编号，不会成为请求参数。日志不记录请求地址、正文、响应内容、凭据或异常原文。
 
 请求已发送但未收到响应头时，应保留现场，区分网络等待与宿主回跳；HTTP 200 也不能单独证明回调已送达。仍须看到 `widget_bootstrap_callback_accepted` 和当前实例状态读回，才能把绑定步骤记为通过。此诊断增强不改变请求超时或重试策略。
+
+## 2026-12-20 普通回到应用与小组件重入（候选）
+
+应用仍存活时，从桌面图标普通回到 NanoFlow 会保留当前 TWA、当前页面和进行中的导航，不会因为 warm tap 再次播放启动缓存或重建页面。
+
+只有带 `nanoflow-widget://launch` 的小组件入口会替换发起意图、清理旧的 launch cache 并按小组件目标重新进入。遇到重复闪屏时，先记录是从桌面图标还是小组件进入，再对照启动 trace 检查，不要通过清除站点数据绕过。
+
+该边界同样属于候选取证，不代表生产 TWA 或目标真机已经验收。

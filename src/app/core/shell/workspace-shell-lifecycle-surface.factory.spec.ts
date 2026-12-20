@@ -222,7 +222,7 @@ describe('workspace shell lifecycle surface', () => {
     authService.currentUserId.mockReturnValue(null);
     criticalEffects[2]();
 
-    expect(focusStartupProbe.initialize).toHaveBeenCalledTimes(2);
+    expect(focusStartupProbe.initialize).toHaveBeenCalledTimes(3);
     expect(createSidebarToggleEventController).toHaveBeenCalledWith({
       isSidebarOpen: uiState.sidebarOpen,
     });

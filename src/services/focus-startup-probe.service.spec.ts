@@ -420,7 +420,7 @@ describe('FocusStartupProbeService', () => {
       force: true,
       expectedUserId: 'user-1',
     });
-    expect(checkGate).toHaveBeenCalledTimes(2);
+    expect(checkGate).toHaveBeenCalledTimes(1);
     expect(service.hasPendingGateWork()).toBe(false);
   });
 
@@ -465,7 +465,7 @@ describe('FocusStartupProbeService', () => {
     expect(service.hasPendingGateWork()).toBe(false);
   });
 
-  it('本地快照未命中时应强制执行 gate-review 远端复核并再次检查大门', async () => {
+  it('本地判定无需大门后继续拉取远端，但保持本次自动入口稳定', async () => {
     const loadFromLocal = vi.fn().mockResolvedValue([]);
     const checkGate = vi
       .fn()
@@ -504,8 +504,8 @@ describe('FocusStartupProbeService', () => {
       force: true,
       expectedUserId: 'user-1',
     });
-    expect(checkGate).toHaveBeenCalledTimes(2);
-    expect(service.hasPendingGateWork()).toBe(true);
+    expect(checkGate).toHaveBeenCalledTimes(1);
+    expect(service.hasPendingGateWork()).toBe(false);
   });
 
   it('相同用户重复 initialize 应保持结果信号稳定', async () => {

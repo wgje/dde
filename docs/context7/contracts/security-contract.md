@@ -2,13 +2,16 @@
 title: Security Contract
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-11-09
+last_verified: 2026-12-20
 source_paths:
   - .env.template
   - scripts/contracts/check-secrets.cjs
   - supabase/migrations/
   - supabase/functions/
   - src/config/virus-scan.config.ts
+  - src/services/handoff-coordinator.service.ts
+  - src/services/startup-gate-handoff-readiness.service.ts
+  - src/services/focus-startup-probe.service.ts
 ---
 
 # Security Contract
@@ -29,6 +32,8 @@ This contract defines security behavior that must hold across frontend, Supabase
 | SEC-008 | Virus scan metadata stays coherent with attachments. | attachment tests and migrations |
 | SEC-009 | Logout cleanup prevents cross-user local data leakage. | auth/logout tests |
 | SEC-010 | Permission denied sync paths preserve rejected local data. | sync/recovery tests |
+| SEC-011 | Startup content and Gate presentation evidence is scoped to the current owner, auth fence and generation. | handoff and startup-readiness tests |
+| SEC-012 | Delayed remote Gate work cannot acknowledge another owner or preempt a workspace that already completed handoff. | focus probe, handoff and Gate integration tests |
 
 ## Secret Boundary
 
@@ -106,3 +111,11 @@ Auth callback unit and forced-isolate tests must inject a non-production Supabas
 4. Confirm Edge Functions validate inputs.
 5. Confirm upload and Markdown sanitization paths still hold when touched.
 6. Update this contract if security behavior changes.
+
+## Startup handoff owner boundary (2026-12-20 candidate)
+
+Startup content presentation and Gate presentation are evidence, not global booleans. A late Text render, local Gate decision or remote queue refresh from an older owner or auth fence must not release the current owner's loader or mark the current owner's content as presented.
+
+For the same owner and logical day, automatic startup or resume checks must not create a new Gate after the Text workspace has completed handoff. Manual review, project entry, widget entry and a new logical day remain explicit boundaries. A remote refresh may update an existing `reviewing` queue but must not take over an already handed-off page.
+
+Regression evidence belongs in startup handoff integration, startup Gate readiness and Focus probe tests. The candidate contract does not claim production acceptance.

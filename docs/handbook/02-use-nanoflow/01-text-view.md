@@ -2,11 +2,12 @@
 title: 文本视图
 status: canonical
 audience: user
-last_verified: 2026-07-15
+last_verified: 2026-12-20
 category: use-nanoflow
 source_paths:
   - README.md
   - src/app/features/text/
+  - src/services/handoff-coordinator.service.ts
   - src/services/task-creation.service.ts
   - src/services/task-operation.service.ts
   - src/utils/markdown-links.ts
@@ -252,3 +253,11 @@ source_paths:
 任务冲突不再只比较标题、正文和状态等常用字段；创建时间、完成时间、删除时间以及恢复位置和关联记录也会进入当前差异。用户逐项选择本地或云端后，所选整项任务版本会进入解决计划，不会被自动合并静默忽略。
 
 若只有项目或连接内容不同、没有任务可选项，冲突中心改为提供整项目处理入口；待同步操作或重试记录会显示具体阻断项，并可通过“完成待同步队列”恢复后再确认一致。具体恢复顺序见 [同步诊断与冲突中心](../03-data-sync-safety/05-sync-diagnostics-and-conflict-center.md)。
+
+## 2026-12-20 启动后的文本区边界（候选）
+
+Text 工作区完成真实渲染后才算启动内容已呈现。路由容器、空列表骨架或随后会被替换的占位界面不能单独结束启动壳。当前浏览器已经有本地任务时，后台恢复不应先用空内容覆盖现有文本区。
+
+窄屏中的待办事项只在列表区域纵向滚动，长内容不得把页面撑出横向滚动。已经进入 Text 后，同一账号和同一逻辑日的自动启动或恢复检查不应再突然切入新的 Gate。手动入口、项目入口、小组件入口和新的一天仍可触发原有检查。
+
+该边界仍是候选，不代表生产版本或所有恢复时序已经通过验收。

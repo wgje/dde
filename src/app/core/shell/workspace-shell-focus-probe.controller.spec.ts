@@ -106,16 +106,27 @@ describe('WorkspaceShellFocusProbeController', () => {
     expect(initializeFocusStartupProbe).toHaveBeenCalledTimes(2);
   });
 
-  it('resets the initialized user when the owner clears', () => {
+  it('resets the startup probe once when an established owner clears', () => {
     const { controller, initializeFocusStartupProbe, setCurrentUserId } = createController();
 
     controller.sync();
     setCurrentUserId(null);
     controller.sync();
+    controller.sync();
     setCurrentUserId('user-1');
     controller.sync();
 
-    expect(initializeFocusStartupProbe).toHaveBeenCalledTimes(2);
+    expect(initializeFocusStartupProbe).toHaveBeenCalledTimes(3);
+  });
+
+  it('does not reset an uninitialized startup probe before any owner appears', () => {
+    const { controller, initializeFocusStartupProbe, setCurrentUserId } = createController();
+
+    setCurrentUserId(null);
+    controller.sync();
+    controller.sync();
+
+    expect(initializeFocusStartupProbe).not.toHaveBeenCalled();
   });
 
   it('initializes again when the confirmed user changes', () => {

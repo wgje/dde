@@ -2,7 +2,7 @@
 title: Focus 专注模式
 status: canonical
 audience: user
-last_verified: 2026-07-15
+last_verified: 2026-12-20
 category: use-nanoflow
 source_paths:
   - src/app/core/shell/workspace-sidebar-panel.component.ts
@@ -18,6 +18,9 @@ source_paths:
   - src/services/gate-storage.helpers.ts
   - src/services/black-box.service.ts
   - src/services/focus-preference.service.ts
+  - src/services/focus-startup-probe.service.ts
+  - src/services/startup-gate-handoff-readiness.service.ts
+  - src/app/features/focus/components/gate/gate-overlay.component.ts
   - src/services/gate-review-queue.helpers.ts
 ---
 
@@ -239,3 +242,11 @@ Focus 中的快速记录、转写确认和日常任务编辑采用与专注面�
 账号会话过期或尚未登录时，沉积之门底部会出现“登录”入口。点击它只会打开登录窗口，不会把当前沉积项标记为已读或完成，也不会丢弃本地任务与队列；登录窗口关闭后，沉积之门仍在原处，可继续导出或核对本地证据。
 
 该入口属于当前候选行为，尚未上线；实际表现以已发布版本和实机验收记录为准。
+
+## 2026-12-20 自动检查与已交接工作区（候选）
+
+启动阶段如果本地已经判断存在待处理 Gate，启动壳会等到 Gate 实际呈现后才结束。远端补拉可以更新 Gate 数据，但不能替代本地呈现，也不能在 Text 已完成启动交接后再次抢占当前页面。
+
+同一账号当天的自动进入判定会保持稳定，包括启动交接前后和登录身份确认期间。后台拉取与恢复继续更新数据，已经打开的 Gate 继续刷新队列。手动重新检查、从项目入口进入、从小组件进入、切换账号以及进入新的一天，仍执行各自的 Gate 进入检查。
+
+这篇说明记录候选契约。目标生产版本、原生宿主和最终时序尚未据此完成验收。

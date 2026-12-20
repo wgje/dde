@@ -215,16 +215,15 @@ function registerStartupFocusGateEffect<TModalCallbacks>(
   }
 
   effectRegistrar.register('startup-focus-gate', () => {
-    const userId = authService.currentUserId();
+    authService.currentUserId();
     authService.sessionInitialized();
     authService.runtimeState();
     authService.captureAuthIdentityFence();
     appAuthCoordinator.isCheckingSession();
     appAuthCoordinator.isAuthLoading();
-    if (!userId) {
-      return;
-    }
 
+    // The probe service owns idempotent no-owner reset. Skipping this call for a
+    // null user would leave the previous owner's daily automatic decision cached.
     focusStartupProbe.initialize();
   });
 }

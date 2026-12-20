@@ -11,17 +11,24 @@ export interface WorkspaceShellFocusProbeControllerOptions {
 export class WorkspaceShellFocusProbeController {
   private initializedForUser: string | null = null;
   private initializedForOwnerFence: string | null = null;
+  private hasObservedOwner = false;
 
   constructor(private readonly options: WorkspaceShellFocusProbeControllerOptions) {}
 
   sync(): void {
     const userId = this.options.currentUserId();
     if (!userId) {
+      const shouldResetStartupProbe = this.hasObservedOwner;
+      this.hasObservedOwner = false;
       this.initializedForUser = null;
       this.initializedForOwnerFence = null;
+      if (shouldResetStartupProbe) {
+        this.options.initializeFocusStartupProbe();
+      }
       return;
     }
 
+    this.hasObservedOwner = true;
     const ownerFence = this.options.ownerFence?.() ?? '';
     const isSameOwnerScope = this.initializedForUser === userId
       && this.initializedForOwnerFence === ownerFence;
