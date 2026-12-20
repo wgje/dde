@@ -49,6 +49,26 @@ function expectSyncDeleteCall(
 export function registerTaskSyncOperationsDeleteRpcDetailedSpecs(
   getContext: () => TaskSyncOperationsDeleteRpcSpecContext,
 ): void {
+  it.each([true, false])('delete replay returns durable conflict capture=%s without collapsing it to boolean', async persisted => {
+    const { service, createSyncRpcResult, mockSyncRpcClient, mockTaskDeleteConflictCapture, mockRetryQueue } = getContext();
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.deleteTasks.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'deleted-remote-newer', remoteUpdatedAt: '2026-12-20T01:00:00.000Z',
+    }));
+    mockTaskDeleteConflictCapture.capture.mockResolvedValueOnce(persisted);
+    const result = await service.deleteTaskForReplay(
+      'task-replay-conflict', PROJECT_ID, 'user-1', '2026-12-20T00:00:00.000Z', 'op-replay-conflict',
+    );
+    expect(result.success).toBe(false);
+    expect(result.conflictPersisted).toBe(persisted);
+    expect(result.conflictTaskIds).toEqual(['task-replay-conflict']);
+    expect(mockSyncRpcClient.deleteTasks).toHaveBeenCalledWith(expect.objectContaining({
+      operationId: 'op-replay-conflict',
+      baseUpdatedAtMap: { 'task-replay-conflict': '2026-12-20T00:00:00.000Z' },
+    }));
+    if (persisted) expect(mockRetryQueue.addDurably).not.toHaveBeenCalled();
+  });
+
   it('purgeTasksFromCloudDetailed 应将调用方 operationId 透传给 sync_delete_tasks', async () => {
     const { service, createSyncRpcResult, mockSyncRpcClient } = getContext();
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);

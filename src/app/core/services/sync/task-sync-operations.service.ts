@@ -92,6 +92,13 @@ export class TaskSyncOperationsService {
     return await this.queryOps.pullTasks(projectId, since);
   }
 
+  async deleteTaskForReplay(
+    taskId: string, projectId: string, sourceUserId: string,
+    baseUpdatedAt: string | null | undefined, operationId: string,
+  ): Promise<TaskPurgeResult> {
+    return this.deleteOps.deleteTaskForReplay(taskId, projectId, sourceUserId, baseUpdatedAt, operationId);
+  }
+
   async deleteTask(
     taskId: string,
     projectId: string,

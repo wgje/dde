@@ -1,5 +1,6 @@
 import { Component, inject, Injector, Output, EventEmitter, computed, signal, OnInit, ChangeDetectionStrategy, input, DestroyRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
+import { buildSyncFailureUserFeedback, buildPendingActionUserFeedback, buildRetryQueueUserFeedback } from '../../../utils/sync-user-feedback';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService, type TaskReplayIdentityConflictInspection } from '../../../services/task-replay-identity-conflict-recovery.service';
@@ -482,16 +483,9 @@ export class DashboardModalComponent implements OnInit {
       const record = action as Partial<QueuedAction>;
       const entityId = record.entityId || record.id || `action-${index + 1}`;
       const id = record.id || `${record.entityType || 'action'}:${entityId}:${index}`;
-      const detail = [
-        record.id || '',
-        record.id === entityId ? '' : entityId,
-        record.syncState || '状态未知',
-        record.lastError || '',
-      ].filter(Boolean).join(' · ');
       return {
         id,
-        label: `${record.entityType || '操作'} · ${record.type || 'update'}`,
-        detail,
+        ...buildPendingActionUserFeedback(record),
       };
     });
   }
@@ -532,8 +526,8 @@ export class DashboardModalComponent implements OnInit {
     if (sourceRecords.length === 0) {
       return this.hasPendingProjectRetryReader(conflict) ? [{
         id: `retry:${conflict.projectId}`,
-        label: `项目 · ${conflict.projectId}`,
-        detail: '重试队列待处理',
+        label: '项目更改',
+        detail: '等待重试',
       }] : [];
     }
     return sourceRecords.map((item, index) => {
@@ -541,16 +535,9 @@ export class DashboardModalComponent implements OnInit {
         ? (item.data as { id?: unknown }).id
         : undefined;
       const entityId = String(dataId ?? item.projectId ?? item.id);
-      const detail = [
-        item.id || '',
-        item.id === entityId ? '' : entityId,
-        `重试 ${item.retryCount} 次`,
-        item.lastFailure?.message || '',
-      ].filter(Boolean).join(' · ');
       return {
         id: item.id || `retry:${entityId}:${index}`,
-        label: `${item.type} · ${item.operation}`,
-        detail,
+        ...buildRetryQueueUserFeedback(item),
       };
     });
   }
@@ -1424,7 +1411,7 @@ export class DashboardModalComponent implements OnInit {
     const typeLabels: Record<string, string> = { create: '创建', update: '更新', delete: '删除' };
     const entityLabels: Record<string, string> = { project: '项目', task: '任务', connection: '连接',
       preference: '设置', 'focus-session': '专注会话', 'routine-task': '日常任务', 'routine-completion': '日常完成记录' };
-    return `${typeLabels[action.type] || action.type} ${entityLabels[action.entityType] || action.entityType}`;
+    return `${typeLabels[action.type] || '处理'} ${entityLabels[action.entityType] || '本地更改'}`;
   }
 
   deadLetterSummary(item: DeadLetterItem): string {
@@ -1432,7 +1419,8 @@ export class DashboardModalComponent implements OnInit {
     if (this.isFocusReplayIdentityConflict(item)) return '先前操作与当前载荷不同，请选择保留版本。';
     if (this.isPreservedRemoteFocusConflict(item)) return '云端已有更新，请选择保留版本。';
     if (this.isTaskReplayIdentityConflict(item)) return '操作身份需要核对，原始内容已保留。';
-    return item.reason;
+    return buildSyncFailureUserFeedback({ action: item.action, reason: item.reason,
+      lastError: item.action.lastError, retryCount: item.action.retryCount }).summary;
   }
 
   formatDate(isoString: string): string {
@@ -1795,6 +1783,7 @@ export class DashboardModalComponent implements OnInit {
   private readonly exportingEvidence = new Set<string>();
   private conflictLoadGeneration = 0;
   private conflictReadVerified = false;
+  private hasLoadedConflicts = false;
   readonly conflictsReadReady = signal(false);
 
   async loadConflicts(): Promise<void> {
@@ -1831,6 +1820,15 @@ export class DashboardModalComponent implements OnInit {
         item.taskResolutions = prior.taskResolutions;
         item.connectionResolutions = prior.connectionResolutions;
         item.selectiveMode = prior.selectiveMode;
+      } else if (!item.hasStoredDecision && prior && !prior.hasStoredDecision && prior.remoteSnapshotFresh && item.remoteSnapshotFresh
+        && !!prior.resolutionFingerprint?.ownerUserId
+        && prior.resolutionFingerprint.ownerUserId === item.resolutionFingerprint?.ownerUserId) {
+        // A new baseline invalidates only choices whose exact task pair changed.
+        // Applying still uses the freshly captured whole-conflict fingerprint.
+        const selectableIds = new Set(this.getSelectableTaskIds(item));
+        const retained = new Map([...(prior.taskResolutions ?? [])].filter(([id]) =>
+          selectableIds.has(id) && this.sameTaskChoiceBasis(prior, item, id)));
+        if (retained.size > 0) item.taskResolutions = retained;
       }
       return item;
     });
@@ -1846,9 +1844,24 @@ export class DashboardModalComponent implements OnInit {
           && this.sameTaskIds(item.remoteTombstoneTaskIds, receipt.taskIds)))));
 
     // 有冲突时自动跳转到冲突 tab（仅在未由 initialTab 显式指定时）
-    if (items.length > 0 && !this.initialTab()) {
+    if (!this.hasLoadedConflicts && items.length > 0 && !this.initialTab()) {
       this.activeTab.set('conflicts');
     }
+    this.hasLoadedConflicts = true;
+  }
+
+  private sameTaskChoiceBasis(previous: ConflictItem, current: ConflictItem, taskId: string): boolean {
+    const pair = (item: ConflictItem) => [item.localTasks, item.remoteTasks].map(tasks =>
+      tasks.filter(task => task.id === taskId));
+    const before = pair(previous);
+    const after = pair(current);
+    return before.every(tasks => tasks.length <= 1) && after.every(tasks => tasks.length <= 1)
+      && stableEvidenceJson(before) === stableEvidenceJson(after)
+      && previous.remoteTombstoneTaskIds.includes(taskId) === current.remoteTombstoneTaskIds.includes(taskId)
+      && previous.sourceFingerprint?.pendingTaskDeleteIds?.includes(taskId)
+        === current.sourceFingerprint?.pendingTaskDeleteIds?.includes(taskId)
+      && stableEvidenceJson(previous.sourceFingerprint?.pendingTaskDeleteBaseUpdatedAtMap?.[taskId])
+        === stableEvidenceJson(current.sourceFingerprint?.pendingTaskDeleteBaseUpdatedAtMap?.[taskId]);
   }
 
   /**
@@ -2782,21 +2795,15 @@ export class DashboardModalComponent implements OnInit {
     }
     const pendingActions = this.pendingProjectActionItems(conflict);
     if (pendingActions.length > 0) {
-      blockers.push(
-        `仍有 ${pendingActions.length} 个待同步操作：`
-        + pendingActions.map(item => `${item.label} ${item.detail}`).join('；'),
-      );
+      blockers.push(`还有 ${pendingActions.length} 项本地更改等待同步`);
     }
     const pendingRetries = this.pendingProjectRetryItems(conflict);
     if (pendingRetries.length > 0) {
-      blockers.push(
-        '重试队列仍有本项目的待处理记录：'
-        + pendingRetries.map(item => `${item.label} ${item.detail}`).join('；'),
-      );
+      blockers.push(`还有 ${pendingRetries.length} 项更改等待重试`);
     }
     const analysis = conflict.contentAnalysis;
     if (analysis) {
-      blockers.push(...analysis.blockingIssues);
+      if (analysis.blockingIssues.length > 0) blockers.push('任务或关联信息需要核对，请保留恢复包后处理');
       if (analysis.projectDiffs.length > 0) {
         blockers.push(`项目信息仍有 ${analysis.projectDiffs.length} 项差异`);
       }

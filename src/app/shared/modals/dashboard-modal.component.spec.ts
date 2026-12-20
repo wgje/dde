@@ -998,15 +998,12 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(component.hasPendingProjectRetry(conflict)).toBe(true);
     expect(component.canConfirmAlignedResolution(conflict)).toBe(false);
     expect(blockers).toEqual(expect.arrayContaining([
-      expect.stringContaining('1 个待同步操作'),
-      expect.stringContaining('重试队列'),
+      '还有 1 项本地更改等待同步',
+      '还有 1 项更改等待重试',
     ]));
-    expect(blockers.join(' ')).toContain('action-pending-1');
-    expect(blockers.join(' ')).toContain('task-pending-1');
-    expect(blockers.join(' ')).toContain('网络请求超时');
-    expect(blockers.join(' ')).toContain('retry-project-1');
-    expect(blockers.join(' ')).toContain(projectId);
-    expect(blockers.join(' ')).toContain('项目写入结果未知');
+    expect(blockers.join(' ')).not.toMatch(/action-pending-1|task-pending-1|retry-project-1|项目写入结果未知/);
+    expect((actionQueueMock.getPendingActionsForProject()[0] as { lastError: string }).lastError).toBe('网络请求超时，远端结果未知');
+    expect(retryQueueMock.getItems()[0].lastFailure?.message).toBe('项目写入结果未知');
     expect(component.conflictContentAligned()).toBe(true);
     expect(component.conflictHeaderState()).toBe('aligned');
     expect(component.conflictTaskSectionTitle(conflict)).toBe('等待同步');
@@ -1075,10 +1072,9 @@ describe('DashboardModalComponent conflict resolution', () => {
       expect(element.querySelector('[data-testid="conflict-project-choices"]')).toBeNull();
       const blockers = element.querySelector('[data-testid="conflict-alignment-blockers"]');
       expect(blockers?.closest('[data-testid="conflict-processing-basis"]')).toBeTruthy();
-      expect(blockers?.textContent).toContain('action-pending-template');
-      expect(blockers?.textContent).toContain('项目快照等待同步确认');
-      expect(blockers?.textContent).toContain('retry-project-template');
-      expect(blockers?.textContent).toContain('项目写入结果未知');
+      expect(blockers?.textContent).toContain('还有 1 项本地更改等待同步');
+      expect(blockers?.textContent).toContain('还有 1 项更改等待重试');
+      expect(blockers?.textContent).not.toMatch(/action-pending-template|retry-project-template|项目写入结果未知/);
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();
@@ -1934,6 +1930,30 @@ describe('DashboardModalComponent conflict resolution', () => {
       '建议暂不可直接应用',
       '当前云端快照不是本轮最新结果，请先重新同步或逐项确认后再处理',
     );
+  });
+
+  it('background conflict refresh must not take the user away from the queue tab', async () => {
+    conflictStorageMock.getAllConflicts.mockResolvedValue([createConflictRecord(true)]);
+    await component.loadConflicts();
+    component.activeTab.set('queue');
+    await component.loadConflicts();
+    expect(component.activeTab()).toBe('queue');
+  });
+
+  it('preserves unaffected task choices when a different task changes in the conflict round', async () => {
+    const record = createConflictRecord(true);
+    const local = createTask('task-1', '本地一', record.conflictedAt);
+    const remote = createTask('task-1', '云端一', record.conflictedAt);
+    const other = createTask('task-2', '原版本', record.conflictedAt);
+    const first = { ...record, localProject: { ...record.localProject, tasks: [local, other] },
+      remoteProject: { ...record.remoteProject!, tasks: [remote, other] } };
+    const second = { ...first, remoteProject: { ...first.remoteProject,
+      tasks: [remote, { ...other, content: '其他任务新内容' }] } };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([first]).mockResolvedValue([second]);
+    await component.loadConflicts();
+    component.onTaskSelectionChange('proj-1', new Map([['task-1', 'local'], ['task-2', 'remote']]));
+    await component.loadConflicts();
+    expect([...component.conflictItems()[0].taskResolutions!]).toEqual([['task-1', 'local']]);
   });
 
   it('applyAutoResolution 执行前应阻止旧 UI 建议覆盖已更新的冲突证据', async () => {

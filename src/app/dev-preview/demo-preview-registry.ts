@@ -323,6 +323,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"task","state":"parking-attention","title":"任务卡 · 停泊与注意事项并存","steps":"点击任务卡查看、编辑内容；刷新恢复样例。"},
   {"widget":"task","state":"parking-attention-mobile","title":"任务卡 · 手机停泊与注意事项并存","steps":"点击任务卡查看、编辑内容；刷新恢复样例。"},
   {"widget":"dashboard","state":"failures","title":"仪表盘 · failures","steps":"只操作虚拟同步队列，不发送网络请求。"},
+  {"widget":"dashboard","state":"failures-task-write","title":"仪表盘 · 任务写入失败安全文案","steps":"真实 Dashboard 队列页；默认仅显示用户文案，原始错误与操作 ID 保留在技术详情和导出证据中；仅使用内存样例。"},
   {"widget":"dashboard","state":"failures-focus","title":"仪表盘 · Focus 冲突恢复","steps":"真实 Dashboard 队列页；保留远端或新建本地 operation 仅作用于内存桩，不发送网络请求。"},
   {"widget":"dashboard","state":"queue-storage","title":"同步中心 · 本地存储保护","steps":"初始显示真实队列保护入口；重新检查只改变本例内存状态，不提交云端操作。"},
   {"widget":"dashboard","state":"queue-storage-dark","title":"同步中心 · 本地存储保护暗色","steps":"真实暗色队列保护入口，诊断详情默认收起。"},

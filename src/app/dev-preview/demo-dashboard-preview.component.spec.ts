@@ -523,11 +523,13 @@ describe('DemoDashboardPreviewComponent', () => {
       const blockers = blockersElement?.textContent ?? '';
       const action = dashboard.pendingProjectActionItems(conflict)[0];
       const retry = dashboard.pendingProjectRetryItems(conflict)[0];
-      expect(blockers).toContain(action.id);
-      expect(blockers).toContain(conflict.projectId);
-      expect(blockers).toContain('项目快照等待同步确认');
-      expect(blockers).toContain(retry.id);
-      expect(blockers).toContain('项目写入结果未知');
+      expect(blockers).toContain('还有 1 项本地更改等待同步');
+      expect(blockers).toContain('还有 1 项更改等待重试');
+      expect(blockers).not.toContain(action.id);
+      expect(blockers).not.toContain(conflict.projectId);
+      expect(blockers).not.toContain('项目快照等待同步确认');
+      expect(blockers).not.toContain(retry.id);
+      expect(blockers).not.toContain('项目写入结果未知');
       expect(pendingFooter?.textContent).not.toContain(action.id);
       expect(pendingFooter?.textContent).not.toContain('项目写入结果未知');
       expect(pendingFooter?.querySelector('[data-testid="conflict-footer-local"]')).toBeNull();
@@ -893,7 +895,7 @@ describe('DemoDashboardPreviewComponent', () => {
     // Vitest JIT does not run Angular's signal input/output compiler transform.
     originalInputs = diffDefinition.inputs; originalOutputs = diffDefinition.outputs;
     diffDefinition.inputs = { ...originalInputs };
-    for (const name of ['localTasks', 'remoteTasks', 'selectable', 'recommendations', 'conflictKey', 'applyEnabled', 'pendingSelectionCount', 'additionalChoiceCount', 'additionalSelectedCount', 'showFilters', 'showFooter']) {
+    for (const name of ['localTasks', 'remoteTasks', 'selectable', 'recommendations', 'conflictKey', 'selectedResolutions', 'applyEnabled', 'pendingSelectionCount', 'additionalChoiceCount', 'additionalSelectedCount', 'showFilters', 'showFooter']) {
       diffDefinition.inputs[name] = [name, 1, null];
     }
     diffDefinition.outputs = { ...originalOutputs, selectionChange: 'selectionChange', applySelection: 'applySelection' };
@@ -1152,6 +1154,110 @@ describe('DemoDashboardPreviewComponent', () => {
     button!.click(); await fixture.whenStable(); fixture.detectChanges();
     expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
     expect(fixture.nativeElement.textContent).toContain('失败记录已保留');
+  });
+
+  it('renders the recorded task-delete failure with safe primary copy while retaining raw evidence in memory', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('failures-task-write');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      const item = fixture.componentInstance.memory.deadLetterQueue()[0];
+      expect(dashboard.activeTab()).toBe('queue');
+      expect(item).toBeDefined();
+      expect(item.reason).toContain('SYNC_TASK_WRITE_FAILED');
+      expect(item.reason).toContain(item.action.operationId);
+      expect(item.action.lastError).toContain('task:delete');
+      const article = element.querySelector(`[data-testid="dead-letter-item-${item.action.id}"]`) as HTMLElement;
+      const summary = article.querySelector('.conflict-notice-copy')?.textContent?.trim();
+      const details = article.querySelector('[data-testid="dead-letter-diagnostics"]') as HTMLDetailsElement;
+      const primaryText = article.cloneNode(true) as HTMLElement;
+      primaryText.querySelector('[data-testid="dead-letter-diagnostics"]')?.remove();
+      expect(summary).toBe('删除任务未完成，原始操作和数据仍保留在本地。');
+      expect(summary).not.toContain('SYNC_TASK_WRITE_FAILED');
+      expect(summary).not.toContain('task:delete');
+      expect(summary).not.toContain(item.action.operationId);
+      expect(primaryText.textContent).not.toContain('SYNC_TASK_WRITE_FAILED');
+      expect(primaryText.textContent).not.toContain(item.action.operationId);
+      expect(details.querySelector('summary')?.textContent?.trim()).toBe('技术详情');
+      expect(details.open).toBe(false);
+      expect(details.textContent).toContain('SYNC_TASK_WRITE_FAILED');
+      expect(details.textContent).toContain(item.action.operationId);
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
+  it('keeps Task replay raw diagnostics in a closed technical disclosure', async () => {
+    const fixture = await render('failures-task-replay');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const item = fixture.componentInstance.memory.deadLetterQueue()[0];
+      const article = element.querySelector(`[data-testid="dead-letter-item-${item.action.id}"]`) as HTMLElement;
+      const details = article.querySelector('[data-testid="dead-letter-diagnostics"]') as HTMLDetailsElement;
+      expect(details).toBeTruthy();
+      expect(details.querySelector('summary')?.textContent?.trim()).toBe('技术详情');
+      expect(details.open).toBe(false);
+      expect(details.textContent).toContain('operation_id_payload_mismatch');
+      expect(details.textContent).toContain(item.action.operationId);
+      expect(article.querySelector('.conflict-notice-copy')?.textContent)
+        .toContain('操作身份需要核对');
+    } finally {
+      fixture.destroy();
+    }
+  });
+
+  it('keeps pending and retry diagnostics inside closed queue details on initial render', async () => {
+    const fixture = await render('queue');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const pending = fixture.componentInstance.memory.pendingActions()[0];
+      const retry = fixture.componentInstance.memory.getItems()[0];
+      const details = element.querySelector('[data-testid="queue-details"]') as HTMLDetailsElement;
+      expect(details.open).toBe(false);
+      expect(details.querySelector('[data-testid="action-queue-details"]')?.textContent)
+        .toContain(pending.lastError);
+      expect(details.querySelector('[data-testid="retry-queue-details"]')?.textContent)
+        .toContain(retry.lastFailure?.message);
+      expect(element.querySelector('[data-testid="queue-details"] summary')?.textContent?.trim())
+        .toBe('查看队列明细');
+    } finally {
+      fixture.destroy();
+    }
+  });
+
+  it('fresh failed-record refresh restores safe task-write copy and raw evidence without network or durable writes', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('failures-task-write');
+    try {
+      const item = fixture.componentInstance.memory.deadLetterQueue()[0];
+      fixture.componentInstance.memory.dismissDeadLetter(item.action.id);
+      expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+      fixture.componentRef.setInput('state', 'dismissed');
+      fixture.detectChanges();
+      fixture.componentRef.setInput('state', 'failures-task-write');
+      fixture.detectChanges();
+      expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
+      const restored = fixture.componentInstance.memory.deadLetterQueue()[0];
+      expect(restored.reason).toContain('SYNC_TASK_WRITE_FAILED');
+      const restoredArticle = fixture.nativeElement.querySelector(
+        `[data-testid="dead-letter-item-${restored.action.id}"]`,
+      ) as HTMLElement;
+      const summary = restoredArticle.querySelector('.conflict-notice-copy')?.textContent?.trim();
+      expect(summary).toBe('删除任务未完成，原始操作和数据仍保留在本地。');
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      writes.mockRestore();
+    }
   });
 
   it.each([
