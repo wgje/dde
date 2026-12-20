@@ -477,3 +477,14 @@ Covered entries settle atomically under owner/auth and retirement guards. Their 
 Data-safety downloads preserve explicit undefined fields as JSON-safe path metadata bound to the original persisted digest. Import validates paths and digest before reconstructing those fields; omission never silently changes the original identity.
 
 Reload checkpoint snapshot writes must run through the exact prepared barrier's authorized `offline-snapshot` mutation. The snapshot service awaits durable admission before claiming its continuation, so a boolean continuation option alone cannot grant permission under a quiesced barrier. The outer authorized writer remains active until the asynchronous snapshot commit completes; ordinary writers remain paused and owner/auth fences still apply.
+
+
+## Conflict-center replay and presentation boundary (2026-12-20 candidate)
+
+Task deletion replay uses a detailed purge result instead of collapsing every non-success into a boolean failure. Only an exact task conflict with confirmed durable evidence transfers the ActionQueue item to local resolution; it is never marked remotely synchronized. Missing persistence, a different task identity, owner/session drift or an expired writer fence retain the original operation. RetryQueue handoff and legacy boolean adapters remain compatible.
+
+Background conflict reads retain the selected tab. Task choices survive a new conflict round only when the owner, exact local/remote task pair and deletion basis remain unchanged and that task is still selectable. Changed choices require confirmation; application still validates the fresh whole-conflict fingerprint. Stable project/task tracking preserves mounted rows.
+
+Customer summaries use a dedicated safe-text formatter rather than raw queue reasons, operation IDs or internal error codes. Raw diagnostics remain unchanged in storage, recovery exports and an explicit technical-details disclosure. This is presentation isolation, not evidence removal or acknowledgement. Real-component dashboard previews cover failure, diagnostics and background refresh using memory-only services; local tests and preview checks are not production acceptance.
+
+Unknown conflict reasons and legacy-review quarantine codes also use generic customer-safe labels. Active and archived legacy records retain their exact reason in closed details and unchanged exports. The paired dashboard/failures-task-write-result direct preview seeds a pending original delete without invoking retry or claiming cloud success.

@@ -43,6 +43,22 @@ export class TaskSyncDeleteService extends TaskSyncOperationsBase {
   private readonly hasRetriedTaskDelete = (taskId: string): boolean =>
     this.retryQueueService.hasEntity('task', taskId);
 
+  /** Queue replay must not collapse a durable conflict handoff into a retryable false. */
+  async deleteTaskForReplay(
+    taskId: string, projectId: string, sourceUserId: string,
+    baseUpdatedAt: string | null | undefined, operationId: string,
+  ): Promise<TaskPurgeResult> {
+    const request: TaskDeleteRequest = { taskId, projectId, sourceUserId, baseUpdatedAt, operationId, fromRetryQueue: false };
+    if (this.syncStateService.isSessionExpired()) {
+      await this.preserveSingleTaskDeleteForSessionExpiry(request, 'deleteTaskForReplay');
+      return createRejectedTaskPurgeResult([taskId]);
+    }
+    const result = await this.purgeTasksFromCloudDetailed(projectId, [taskId], sourceUserId, false,
+      buildSingleTaskBaseUpdatedAtOverride(request), operationId);
+    if (result.success) this.tombstoneService.invalidateCache(projectId);
+    return result;
+  }
+
   /** 删除云端任务（仅经 sync_delete_tasks；不可用时保留耐久重试意图） */
   async deleteTask(
     taskId: string,

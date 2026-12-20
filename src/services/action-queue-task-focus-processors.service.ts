@@ -799,7 +799,11 @@ export class ActionQueueTaskFocusProcessorsService {
         // Structural keep-children deletes must never fall back to a legacy task-only delete.
         return structuralResult;
       }
-      const success = await this.taskSyncOps.deleteTask(
+      const detailed = typeof this.taskSyncOps.deleteTaskForReplay === 'function'
+        ? await this.taskSyncOps.deleteTaskForReplay(payload.taskId, payload.projectId, userId,
+          payload.baseUpdatedAt, action.operationId!)
+        : null;
+      const success = detailed ? detailed.success : await this.taskSyncOps.deleteTask(
         payload.taskId,
         payload.projectId,
         payload.sourceUserId,
@@ -814,6 +818,11 @@ export class ActionQueueTaskFocusProcessorsService {
       }
       if (success) {
         return this.markRemoteActionSuccess(action.id);
+      }
+      if (detailed?.conflictPersisted === true
+        && detailed.conflictTaskIds?.includes(payload.taskId)) {
+        this.actionQueue.markActionResolvedWithoutRemote(action.id);
+        return true;
       }
       if (this.wasTaskDeleteTransferredToRetryQueue(payload, action.operationId)) {
         this.logger.info('task:delete 已转交 RetryQueue，当前 ActionQueue 项视为完成', {

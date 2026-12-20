@@ -206,6 +206,36 @@ describe('ConflictTaskDiffComponent', () => {
     )).toEqual(['changed', 'local-only']);
   });
 
+  it('refresh uses only parent-validated choices and keeps the task DOM mounted', async () => {
+    await TestBed.configureTestingModule({ imports: [ConflictTaskDiffComponent] }).compileComponents();
+    const fixture = TestBed.createComponent(ConflictTaskDiffComponent);
+    const key = signal('round-1');
+    const choices = signal<Map<string, 'local' | 'remote'> | undefined>(undefined);
+    Object.assign(fixture.componentInstance, {
+      localTasks: () => [createTask({ id: 'task-a', content: 'local' })],
+      remoteTasks: () => [createTask({ id: 'task-a', content: 'remote' })],
+      selectable: () => true, conflictKey: key, selectedResolutions: choices,
+    });
+    fixture.detectChanges();
+    TestBed.flushEffects();
+    fixture.componentInstance.setResolution('task-a', 'local');
+    fixture.detectChanges();
+    const row = fixture.nativeElement.querySelector('[data-testid="conflict-task-resolution-task-a-local"]');
+    expect(row).toBeTruthy();
+    key.set('round-2');
+    choices.set(new Map([['task-a', 'local']]));
+    TestBed.flushEffects();
+    fixture.detectChanges();
+    expect(fixture.componentInstance.getResolution('task-a')).toBe('local');
+    expect(fixture.nativeElement.querySelector('[data-testid="conflict-task-resolution-task-a-local"]')).toBe(row);
+    key.set('round-3');
+    choices.set(undefined);
+    TestBed.flushEffects();
+    fixture.detectChanges();
+    expect(fixture.componentInstance.getResolution('task-a')).toBeUndefined();
+    fixture.destroy();
+  });
+
   it('冲突身份变化后清空旧选择并重新要求确认', async () => {
     await TestBed.configureTestingModule({ imports: [ConflictTaskDiffComponent] }).compileComponents();
     const fixture = TestBed.createComponent(ConflictTaskDiffComponent);

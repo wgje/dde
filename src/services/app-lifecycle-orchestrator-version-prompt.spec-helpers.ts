@@ -29,6 +29,17 @@ function simulateLongBackgroundResume(): void {
 export function registerAppLifecycleVersionPromptSpecs(
   context: AppLifecycleVersionPromptSpecContext,
 ): void {
+  it('SW 已接管更新提示时，长后台恢复应保持单一提示', async () => {
+    const service = context.service();
+    service.initialize();
+    service.markVersionReady({ promptHandled: true });
+
+    simulateLongBackgroundResume();
+    await flushResumeWithoutDrainingLongTimers();
+
+    expect(context.toast().info).not.toHaveBeenCalled();
+  });
+
   it('「检测到新版本」prompt: 后台超阈值 + 有 pending version 时应弹 toast', async () => {
     const service = context.service();
     service.initialize();

@@ -470,6 +470,8 @@ export class ConflictTaskDiffComponent {
   recommendations = input<TaskResolutionRecommendation[]>([]);
   /** 冲突身份；变化时清空旧选择，避免把上一次选择应用到新证据。 */
   conflictKey = input('');
+  /** Parent-validated choices, including safe choices retained after a baseline refresh. */
+  selectedResolutions = input<TaskResolutionMap | undefined>();
   /** 是否已满足应用逐项选择的条件。 */
   applyEnabled = input(false);
   /** Dashboard phone layout can hide the filter rail when the task list is the primary action. */
@@ -504,13 +506,15 @@ export class ConflictTaskDiffComponent {
   constructor() {
     effect(() => {
       const key = this.conflictKey();
+      const selections = this.selectedResolutions();
+      if (selections !== undefined) this.resolutions.set(new Map(selections));
       if (this.lastConflictKey === null) {
         this.lastConflictKey = key;
         return;
       }
       if (key === this.lastConflictKey) return;
       this.lastConflictKey = key;
-      this.resolutions.set(new Map());
+      if (selections === undefined) this.resolutions.set(new Map());
       this.expandedIds.set(new Set());
       this.expandedReasoningIds.set(new Set());
     });

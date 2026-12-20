@@ -357,9 +357,7 @@
                 @if (conflict.contentAnalysis && conflict.contentAnalysis.blockingIssues.length > 0) {
                   <div class="conflict-notice conflict-notice--warning" data-testid="conflict-content-blocking-issues">
                     <div class="conflict-notice-title">冲突身份需要先核对</div>
-                    @for (issue of conflict.contentAnalysis.blockingIssues; track issue) {
-                      <p class="conflict-notice-copy">{{ issue }}</p>
-                    }
+                    <p class="conflict-notice-copy">任务或关联信息不完整，请先导出恢复包，再选择要保留的版本。</p>
                   </div>
                 }
 
@@ -371,6 +369,7 @@
                       [localTasks]="conflict.localTasks"
                       [remoteTasks]="conflict.remoteTasks"
                       [conflictKey]="conflict.conflictKey"
+                      [selectedResolutions]="conflict.taskResolutions"
                       [showFilters]="false"
                       [showFooter]="conflictItems().length !== 1"
                       [selectable]="!!conflict.selectiveMode && !conflict.hasStoredDecision && !conflict.isResolving && !conflict.mergeFailure"
@@ -423,6 +422,14 @@
 
                 <details data-testid="conflict-processing-basis" class="conflict-utility conflict-audit">
                   <summary class="conflict-utility-summary">查看处理依据</summary>
+                  @if (conflict.contentAnalysis && conflict.contentAnalysis.blockingIssues.length > 0) {
+                    <details class="conflict-evidence-group">
+                      <summary class="conflict-evidence-summary">技术详情</summary>
+                      @for (issue of conflict.contentAnalysis.blockingIssues; track issue) {
+                        <p class="conflict-meta-copy">{{ issue }}</p>
+                      }
+                    </details>
+                  }
                   @if (canShowAlignedPendingSyncFooter(conflict)) {
                     @let blockers = alignmentBlockers(conflict);
                     @if (blockers.length > 0) {
@@ -766,13 +773,12 @@
                       </button>
                     </div>
                   }
-                  @if (requiresExplicitConflictRecovery(item)) {
-                    <details class="review-detail-group" data-testid="dead-letter-diagnostics">
-                      <summary class="conflict-meta-copy">操作详情</summary>
-                      <p class="review-detail-error">{{ item.reason }}</p>
-                      <p class="review-detail-id">{{ item.action.operationId }}</p>
-                    </details>
-                  }
+                  <details class="review-detail-group" data-testid="dead-letter-diagnostics">
+                    <summary class="conflict-meta-copy">技术详情</summary>
+                    <p class="review-detail-error">{{ item.reason }}</p>
+                    <p class="review-detail-error">{{ item.action.lastError }}</p>
+                    <p class="review-detail-id">{{ item.action.operationId }}</p>
+                  </details>
                 </article>
               }
             </div>
@@ -818,10 +824,10 @@
               @for (entry of legacyReviewEntries(); track entry.item.operationId) {
                 <article class="review-row review-item" data-testid="legacy-review-item">
                   <div class="flex items-start justify-between gap-3">
-                    <span class="conflict-project-name">{{ entry.item.type }} · {{ entry.item.operation }}</span>
+                    <span class="conflict-project-name">{{ legacyReviewActionLabel(entry) }}</span>
                     <span class="conflict-time">{{ formatDate(entry.quarantinedAt) }}</span>
                   </div>
-                  <p class="conflict-notice-copy">{{ entry.reason === 'expired-on-load' ? '超过自动重试期限，原操作已保留' : entry.reason === 'max-retries-on-load' ? '已达到自动重试上限，原操作已保留' : entry.reason || '需要核对写入来源' }}</p>
+                  <p class="conflict-notice-copy">{{ entry.reason === 'expired-on-load' ? '超过自动重试期限，原操作已保留' : entry.reason === 'max-retries-on-load' ? '已达到自动重试上限，原操作已保留' : '需要核对写入来源，原操作已保留' }}</p>
                   <details class="review-payload">
                     <summary class="review-payload-summary">原始内容与操作信息</summary>
                     <dl class="review-meta">
@@ -861,9 +867,14 @@
               <div class="review-archive-list" data-testid="legacy-review-archive">
                 @for (record of legacyReviewArchive(); track record.archivedAt + record.record.item.operationId) {
                   <div class="review-row review-archive-row flex flex-wrap gap-x-3 gap-y-1">
-                    <span class="conflict-project-name">{{ record.record.item.type }} · {{ record.record.item.operation }}</span>
+                    <span class="conflict-project-name">{{ legacyReviewActionLabel(record.record) }}</span>
                     <span class="conflict-time">{{ formatDate(record.archivedAt) }}</span>
-                    <span class="conflict-meta-copy">{{ record.record.reason }}</span>
+                    <span class="conflict-meta-copy">原始证据已归档</span>
+                    <details class="review-payload">
+                      <summary class="review-payload-summary">技术详情</summary>
+                      <p class="review-detail-error">{{ record.record.reason }}</p>
+                      <p class="review-detail-id">{{ record.record.item.operationId }}</p>
+                    </details>
                   </div>
                 }
               </div>
@@ -902,16 +913,8 @@
           <button type="button" data-testid="conflict-apply-selective" (click)="applySelectiveResolution(conflict)" [disabled]="!canApplySelectiveResolution(conflict)" class="conflict-apply">{{ conflict.isResolving ? '正在提交…' : '应用选择' }}</button>
         </footer>
       } @else if (canShowWholeProjectFooter(conflict)) {
-        @let blockers = alignmentBlockers(conflict);
         <footer class="conflict-fixed-footer" data-testid="conflict-whole-project-summary">
-          <div class="conflict-selection-summary" aria-live="polite">整项目差异需要选择保留版本</div>
-          @if (blockers.length > 0) {
-            <div data-testid="conflict-alignment-blockers">
-              @for (blocker of blockers; track blocker) {
-                <p class="conflict-meta-copy">{{ blocker }}</p>
-              }
-            </div>
-          }
+          <div class="conflict-selection-summary" aria-live="polite">{{ conflict.hasPendingTaskDeletes ? '请确认删除后的保留方式' : '请选择项目保留方式' }}</div>
           @if (pendingProjectActionCount(conflict) > 0 || hasPendingProjectRetry(conflict)) {
             <button type="button" data-testid="conflict-footer-sync" (click)="retryAll()"
               [disabled]="isProcessing() || isRetrying() || checkingLocalStorage()"
