@@ -133,9 +133,11 @@ function createProjectShellLifecycleController(
   textViewSwipe: ProjectShellTextViewSwipeController,
 ) {
   return new ProjectShellLifecycleController({
+    activeProjectId: () => context.projectState.activeProjectId(),
     contentResize,
     destroyRef: context.destroyRef,
     getProjects: () => context.projectState.getProjectsWithCurrentData(),
+    handoffCoordinator: context.handoffCoordinator,
     injector: context.injector,
     routeController,
     routerEvents: context.router.events,

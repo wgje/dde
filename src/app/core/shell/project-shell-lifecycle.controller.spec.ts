@@ -38,9 +38,17 @@ function createContext() {
     tasks: [],
     connections: [],
   }];
+  let activeProjectId: string | null = 'project-1';
+  const handoffCoordinator = {
+    requireStartupContentView: vi.fn(),
+    reportStartupContentViewFailure: vi.fn(),
+  };
 
   return {
+    activeProjectId: () => activeProjectId,
     contentResize,
+    handoffCoordinator,
+    setActiveProjectId: (value: string | null) => { activeProjectId = value; },
     destroyRef,
     destroySubscription: () => destroySubscription(),
     events,
@@ -56,9 +64,11 @@ describe('ProjectShellLifecycleController', () => {
   it('registers the backup provider and tracks navigation until destroy', () => {
     const context = createContext();
     const controller = new ProjectShellLifecycleController({
+      activeProjectId: context.activeProjectId,
       contentResize: context.contentResize,
       destroyRef: context.destroyRef,
       getProjects: () => context.projects,
+      handoffCoordinator: context.handoffCoordinator,
       injector: context.injector,
       routeController: context.routeController,
       routerEvents: context.events,
@@ -90,9 +100,11 @@ describe('ProjectShellLifecycleController', () => {
     context.routeController.destroy.mockImplementation(() => order.push('route'));
     context.contentResize.cleanup.mockImplementation(() => order.push('resize'));
     const controller = new ProjectShellLifecycleController({
+      activeProjectId: context.activeProjectId,
       contentResize: context.contentResize,
       destroyRef: context.destroyRef,
       getProjects: () => context.projects,
+      handoffCoordinator: context.handoffCoordinator,
       injector: context.injector,
       routeController: context.routeController,
       routerEvents: context.events,
@@ -160,6 +172,25 @@ describe('ProjectShellLifecycleController', () => {
     expect(context.textViewSwipe.destroy).toHaveBeenCalledOnce();
     expect(context.routeController.destroy).toHaveBeenCalledOnce();
     expect(context.contentResize.cleanup).toHaveBeenCalledOnce();
+  });
+
+  it('delegates startup content readiness and failure to the handoff coordinator', () => {
+    const context = createContext();
+    const controller = new ProjectShellLifecycleController({
+      ...context,
+      getProjects: () => context.projects,
+      routerEvents: context.events,
+    });
+
+    controller.requireStartupContentViewIfActive();
+    expect(context.handoffCoordinator.requireStartupContentView).toHaveBeenCalledOnce();
+
+    context.setActiveProjectId(null);
+    controller.requireStartupContentViewIfActive();
+    expect(context.handoffCoordinator.requireStartupContentView).toHaveBeenCalledOnce();
+
+    controller.reportStartupContentViewFailure();
+    expect(context.handoffCoordinator.reportStartupContentViewFailure).toHaveBeenCalledOnce();
   });
 
   it('reports an initialization failure without breaking the editor', async () => {

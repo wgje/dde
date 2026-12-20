@@ -5,7 +5,6 @@ import {
   HostListener,
   ChangeDetectionStrategy,
   effect,
-  inject,
 } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { TextViewHeaderComponent } from '../../features/text/components/text-view-header.component';
@@ -20,7 +19,6 @@ import { DeferredParkingNoticeComponent } from './deferred-parking-notice.compon
 import {
   type ProjectShellFlowIntentSource,
 } from './project-shell-flow-intent.controller';
-import { HandoffCoordinatorService } from '../../../services/handoff-coordinator.service';
 import { createProjectShellControllerGraph } from './project-shell-controller-graph.factory';
 
 /**
@@ -50,9 +48,6 @@ import { createProjectShellControllerGraph } from './project-shell-controller-gr
   templateUrl: './project-shell.component.html'
 })
 export class ProjectShellComponent implements OnInit, OnDestroy {
-  private readonly handoffCoordinator = inject(HandoffCoordinatorService, {
-    optional: true,
-  });
   private readonly shellGraph = createProjectShellControllerGraph();
   readonly uiState = this.shellGraph.template.uiState;
   readonly projectState = this.shellGraph.template.projectState;
@@ -74,17 +69,13 @@ export class ProjectShellComponent implements OnInit, OnDestroy {
 
   constructor() {
     effect(() => {
-      if (this.projectState.activeProjectId()) {
-        this.handoffCoordinator?.requireStartupContentView();
-      }
+      this.shellGraph.controllers.lifecycle.requireStartupContentViewIfActive();
     });
   }
 
   ngOnInit(): void {
     this.shellGraph.controllers.lifecycle.initialize();
-    if (this.projectState.activeProjectId()) {
-      this.handoffCoordinator?.requireStartupContentView();
-    }
+    this.shellGraph.controllers.lifecycle.requireStartupContentViewIfActive();
   }
 
   /**
@@ -181,7 +172,7 @@ export class ProjectShellComponent implements OnInit, OnDestroy {
   }
 
   reportTextViewLoadFailure(): void {
-    this.handoffCoordinator?.reportStartupContentViewFailure();
+    this.shellGraph.controllers.lifecycle.reportStartupContentViewFailure();
   }
   
   /**
