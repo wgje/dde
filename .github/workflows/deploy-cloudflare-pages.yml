@@ -132,8 +132,8 @@ jobs:
           if [ -z "${NG_APP_SENTRY_DSN:-}" ]; then
             echo "::warning::$public_config_source does not define NG_APP_SENTRY_DSN; Sentry error capture will be disabled on Cloudflare"
           else
-            node -e "const dsn = process.env.NG_APP_SENTRY_DSN || ''; const allowedHosts = ['o4508391513718784.ingest.us.sentry.io', 'o4510686195023872.ingest.de.sentry.io']; try { const url = new URL(dsn); const valid = url.protocol === 'https:' && /^[a-f0-9]{32}$/i.test(url.username) && url.password === '' && allowedHosts.includes(url.hostname) && /^\\/\\d+\\/?$/.test(url.pathname); process.exit(valid ? 0 : 1); } catch { process.exit(1); }" || {
-              echo "::error::$public_config_source NG_APP_SENTRY_DSN must be a valid public https Sentry browser DSN without a secret for one of: o4508391513718784.ingest.us.sentry.io, o4510686195023872.ingest.de.sentry.io"
+            node -e "const dsn = process.env.NG_APP_SENTRY_DSN || ''; const allowedHosts = ['o4508391513718784.ingest.us.sentry.io', 'o4510686195023872.ingest.de.sentry.io', 'o4512637791633408.ingest.us.sentry.io']; try { const url = new URL(dsn); const valid = url.protocol === 'https:' && /^[a-f0-9]{32}$/i.test(url.username) && url.password === '' && allowedHosts.includes(url.hostname) && /^\\/\\d+\\/?$/.test(url.pathname); process.exit(valid ? 0 : 1); } catch { process.exit(1); }" || {
+              echo "::error::$public_config_source NG_APP_SENTRY_DSN must be a valid public https Sentry browser DSN without a secret for one of: o4508391513718784.ingest.us.sentry.io, o4510686195023872.ingest.de.sentry.io, o4512637791633408.ingest.us.sentry.io"
               exit 1
             }
           fi
@@ -163,7 +163,23 @@ jobs:
           DEPLOYMENT_TARGET: ${{ env.DEPLOYMENT_TARGET }}
           SUPABASE_PROJECT_ALIAS: ${{ steps.supabase.outputs.alias }}
           SENTRY_RELEASE: ${{ github.sha }}
-        run: npm run build:strict
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const fs = require('node:fs');
+          const dsn = process.env.NG_APP_SENTRY_DSN;
+          if (dsn) {
+            const origin = new URL(dsn).origin;
+            const file = 'index.html';
+            const source = fs.readFileSync(file, 'utf8');
+            if (!source.includes('connect-src ')) throw new Error('CSP connect-src directive missing');
+            const updated = source.replace(/connect-src ([^;]+);/, (directive, sources) => {
+              return sources.split(/\s+/).includes(origin) ? directive : 'connect-src ' + sources + ' ' + origin + ';';
+            });
+            fs.writeFileSync(file, updated);
+          }
+          NODE
+          npm run build:strict
 
       - name: Run deployment quality guards
         run: |
