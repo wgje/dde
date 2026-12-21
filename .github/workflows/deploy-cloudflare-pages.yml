@@ -147,22 +147,9 @@ jobs:
       - name: Validate env flags drift
         run: npm run quality:guard:env-flags
 
-      - name: Build
+      - name: Configure Sentry CSP
         env:
-          NG_APP_SUPABASE_URL: ${{ secrets.NG_APP_SUPABASE_URL }}
-          NG_APP_SUPABASE_ANON_KEY: ${{ secrets.NG_APP_SUPABASE_ANON_KEY }}
           NG_APP_SENTRY_DSN: ${{ secrets.NG_APP_SENTRY_DSN || vars.NG_APP_SENTRY_DSN || '' }}
-          NG_APP_GOJS_LICENSE_KEY: ${{ secrets.NG_APP_GOJS_LICENSE_KEY }}
-          NG_APP_SENTRY_ENVIRONMENT: ${{ env.DEPLOYMENT_TARGET }}
-          NG_APP_CANONICAL_ORIGIN: ${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || '' }}
-          NG_APP_ORIGIN_GATE_MODE: ${{ env.DEPLOYMENT_TARGET == 'production' && 'redirect' || 'read-only' }}
-          NG_APP_READ_ONLY_PREVIEW: ${{ env.DEPLOYMENT_TARGET == 'preview' && env.READ_ONLY_PREVIEW || 'false' }}
-          NG_APP_DEPLOYMENT_TARGET: ${{ env.DEPLOYMENT_TARGET }}
-          NG_APP_SUPABASE_PROJECT_ALIAS: ${{ steps.supabase.outputs.alias }}
-          NG_APP_SENTRY_RELEASE: ${{ github.sha }}
-          DEPLOYMENT_TARGET: ${{ env.DEPLOYMENT_TARGET }}
-          SUPABASE_PROJECT_ALIAS: ${{ steps.supabase.outputs.alias }}
-          SENTRY_RELEASE: ${{ github.sha }}
         run: |
           set -euo pipefail
           node <<'NODE'
@@ -179,7 +166,24 @@ jobs:
             fs.writeFileSync(file, updated);
           }
           NODE
-          npm run build:strict
+
+      - name: Build
+        env:
+          NG_APP_SUPABASE_URL: ${{ secrets.NG_APP_SUPABASE_URL }}
+          NG_APP_SUPABASE_ANON_KEY: ${{ secrets.NG_APP_SUPABASE_ANON_KEY }}
+          NG_APP_SENTRY_DSN: ${{ secrets.NG_APP_SENTRY_DSN || vars.NG_APP_SENTRY_DSN || '' }}
+          NG_APP_GOJS_LICENSE_KEY: ${{ secrets.NG_APP_GOJS_LICENSE_KEY }}
+          NG_APP_SENTRY_ENVIRONMENT: ${{ env.DEPLOYMENT_TARGET }}
+          NG_APP_CANONICAL_ORIGIN: ${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || '' }}
+          NG_APP_ORIGIN_GATE_MODE: ${{ env.DEPLOYMENT_TARGET == 'production' && 'redirect' || 'read-only' }}
+          NG_APP_READ_ONLY_PREVIEW: ${{ env.DEPLOYMENT_TARGET == 'preview' && env.READ_ONLY_PREVIEW || 'false' }}
+          NG_APP_DEPLOYMENT_TARGET: ${{ env.DEPLOYMENT_TARGET }}
+          NG_APP_SUPABASE_PROJECT_ALIAS: ${{ steps.supabase.outputs.alias }}
+          NG_APP_SENTRY_RELEASE: ${{ github.sha }}
+          DEPLOYMENT_TARGET: ${{ env.DEPLOYMENT_TARGET }}
+          SUPABASE_PROJECT_ALIAS: ${{ steps.supabase.outputs.alias }}
+          SENTRY_RELEASE: ${{ github.sha }}
+        run: npm run build:strict
 
       - name: Run deployment quality guards
         run: |
