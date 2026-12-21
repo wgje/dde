@@ -236,9 +236,9 @@ describe('ProjectDetailLoaderService owner/auth boundaries', () => {
       client, vi.fn(async (_context: string, operation: () => Promise<unknown>) => operation()) as never,
     );
 
-    await loader.loadFullProjectOptimized('project-1', 'owner-a', dependencies, {
-      forceFresh: true, minUpdatedAt: '2026-07-14T00:00:00.000Z',
-    });
+    await loader.loadFullProjectFresh(
+      'project-1', 'owner-a', dependencies, { forceFresh: true, minUpdatedAt: '2026-07-14T00:00:00.000Z' },
+    );
 
     expect(execute.mock.calls).toHaveLength(2);
     expect(execute.mock.calls.every(([, , options]) =>

@@ -64,9 +64,17 @@ export class ProjectDetailLoaderService {
     projectId: string,
     expectedUserId: string | undefined,
     dependencies: ProjectDetailLoadDependencies,
-    options: ProjectDetailLoadOptions = {},
   ): Promise<Project | null> {
-    return this.loadFullProject(projectId, expectedUserId, dependencies, options);
+    return this.loadFullProject(projectId, expectedUserId, dependencies);
+  }
+
+  async loadFullProjectFresh(
+    projectId: string,
+    expectedUserId: string | undefined,
+    dependencies: ProjectDetailLoadDependencies,
+    options: ProjectDetailLoadOptions,
+  ): Promise<Project | null> {
+    return this.loadFullProject(projectId, expectedUserId, dependencies, { ...options, forceFresh: true });
   }
 
   async loadFullProject(
