@@ -18,6 +18,8 @@ This contract defines behavior that sync-related code must preserve.
 
 ## Invariant Summary
 
+Deferred retry suppression is owner/payload fenced and never bypasses unknown-outcome reconciliation. Conflict parity normalizes only writable empty task collections; substantive fields remain selectable.
+
 | ID | Invariant | Verification evidence |
 | --- | --- | --- |
 | SYNC-001 | Local writes update UI before cloud confirmation. | service/component tests for local mutation path |

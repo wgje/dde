@@ -1,11 +1,13 @@
 import { isBrowserNetworkSuspendedError, isBrowserNetworkSuspendedWindow } from '../../../../utils/browser-network-suspension';
 import { isPermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { isRetryDeferredError } from '../../../../utils/retry-deferred-error';
+import type { RetryQueueDetachedDeferResult } from './retry-queue-deferred-retry-schedule.controller';
 import { classifyRetryQueueAuthBoundaryError, isRetryQueueServerPressureError } from './retry-queue-processing';
 import type { RetryQueueItem, RetryQueueItemProcessResult, RetryQueueSliceRuntime } from './retry-queue.types';
 
 export type RetryQueueItemErrorResult =
   | RetryQueueItemProcessResult
+  | RetryQueueDetachedDeferResult
   | 'deferred-browser-suspension'
   | 'deferred-server-pressure'
   | 'retry-failed';
@@ -22,6 +24,11 @@ export interface RetryQueueItemErrorHandlingDeps {
     item: RetryQueueItem,
     error: unknown,
   ): Promise<'break' | 'deferred-server-pressure'>;
+  deferDetachedRetry(
+    runtime: RetryQueueSliceRuntime,
+    item: RetryQueueItem,
+    error: unknown,
+  ): RetryQueueDetachedDeferResult;
   classifyErrorType(error: Error): string;
   recordCircuitFailure(errorType: string): void;
   logInfo(message: string, data: unknown): void;
@@ -40,13 +47,13 @@ export async function handleRetryQueueItemErrorWithDeps(
   if (isPermanentFailureError(error)) {
     return await deps.handlePermanent(runtime, item, error);
   }
-  if (isRetryDeferredError(error)) {
-    deps.logInfo('重试项受控延后，保留等待后续合并或恢复', { type: item.type, id: item.data.id });
-    return 'deferred-browser-suspension';
-  }
   if (isBrowserNetworkSuspendedError(error) || isBrowserNetworkSuspendedWindow()) {
     deps.logInfo('浏览器网络挂起，保留当前重试项等待恢复', { type: item.type, id: item.data.id });
     return 'deferred-browser-suspension';
+  }
+  if (isRetryDeferredError(error)) {
+    deps.logInfo('重试项受控延后，仅暂停对应实体的自动调度', { type: item.type, id: item.data.id });
+    return deps.deferDetachedRetry(runtime, item, error);
   }
   const authBoundary = classifyRetryQueueAuthBoundaryError(error);
   if (authBoundary.kind === 'pause') {

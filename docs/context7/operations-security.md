@@ -14,6 +14,10 @@ source_paths:
 
 # Operations and Security
 
+## Sentry coverage and budget
+
+Production uses `sampleRate: 1` for error events, bounded offline diagnostic storage, and a 5% transaction trace sample. `captureMessage` events explicitly enable `attachStacktrace` so caught sync decisions retain a source-mappable call site; operational logs remain allow-listed and budgeted. Sentry DSN validation is performed in CI, private sourcemaps upload before a production deployment, and sourcemaps are rejected from the public artifact. An empty Sentry search is not proof of no error: check dropped-event outcomes and client-side filters.
+
 NanoFlow's cloud features rely on Supabase and static frontend deployment. Security and recoverability are part of the core architecture.
 
 ## Deployment

@@ -148,6 +148,11 @@ export class DemoDashboardMemoryService {
     if (state.startsWith('conflicts-design') && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
     if ((state.startsWith('conflicts-aligned') || queueBlockedAlignmentState || queueUnknownAlignmentState) && this.conflict) {
       this.conflict = createAlignedConflictFixture(this.conflict);
+      // Mirror the real legacy-empty versus server-normalized empty collections.
+      this.conflict.localProject.tasks = this.conflict.localProject.tasks.map(task => ({ ...task, tags: undefined, attachments: undefined }));
+      if (this.conflict.remoteProject) {
+        this.conflict.remoteProject.tasks = this.conflict.remoteProject.tasks.map(task => ({ ...task, tags: [], attachments: [] }));
+      }
     }
     if (state === 'conflicts-queue-unknown') {
       this.actionQueueOwnerStorageState.set('unknown');

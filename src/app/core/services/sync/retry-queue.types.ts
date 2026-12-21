@@ -296,6 +296,8 @@ export interface RetryQueueSliceOptions {
    * 无需再用 tab 隐藏/刚恢复的风险规避去屏蔽这次尝试。
    */
   allowWhileSuspended?: boolean;
+  /** 内部标记：手动触发 slice 仅绕过一次未到期调度检查，不绕过租约/unknown 等门禁。 */
+  _manualTrigger?: boolean;
   /** 内部标记：是否已为超时强制恢复重试，防止无限递归 */
   _forcedRecovery?: boolean;
 }

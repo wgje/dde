@@ -130,6 +130,7 @@ describe('SentryLazyLoaderService', () => {
       makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
     });
     expect(options.sampleRate).toBe(1);
+    expect(options.attachStacktrace).toBe(true);
     expect(options.enableLogs).toBe(true);
     expect(options.transport).toBeDefined();
     expect(options.transportOptions).toMatchObject({ dbName: 'nanoflow-sentry-offline', maxQueueSize: 30 });

@@ -347,6 +347,9 @@ export class SentryLazyLoaderService {
       tracesSampleRate: environment.production ? 0.05 : 0,
       // Error sampling is independent of tracing: local commit failures must not be sampled out.
       sampleRate: 1,
+      // Explicitly retain call-site stacks for captureMessage events so Sentry can
+      // resolve the source-mapped handler instead of showing a stackless warning.
+      attachStacktrace: true,
       enableLogs: true,
       beforeSendLog: log => {
         const safe = sentryTelemetry.sanitizeBeforeSendLog(log);

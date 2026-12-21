@@ -394,6 +394,7 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(element.querySelector('.conflict-design')).toBeTruthy();
       expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
       expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelectorAll('[data-testid^="conflict-task-resolution-"]').length).toBe(0);
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
       expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeNull();
       expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();

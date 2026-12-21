@@ -113,9 +113,9 @@ export function registerRetryQueueSliceSpecs(
     const slice = vi.spyOn(service, 'processQueueSlice').mockResolvedValue({ processed: 0, remaining: 0, durationMs: 0, completed: true });
     try {
       await service.processQueue(undefined, true);
-      expect(slice).toHaveBeenLastCalledWith({ maxItems: 10, maxDurationMs: 15_000 });
+      expect(slice).toHaveBeenLastCalledWith({ maxItems: 10, maxDurationMs: 15_000, _manualTrigger: true });
       await service.processQueue(2, true);
-      expect(slice).toHaveBeenLastCalledWith({ maxItems: 2, maxDurationMs: 15_000 });
+      expect(slice).toHaveBeenLastCalledWith({ maxItems: 2, maxDurationMs: 15_000, _manualTrigger: true });
       await service.processQueue();
       expect(slice).toHaveBeenLastCalledWith({ maxItems: undefined });
     } finally { slice.mockRestore(); }

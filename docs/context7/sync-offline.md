@@ -14,6 +14,12 @@ Project deferred results are classified by their structured project error marker
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 # Sync and Offline Behavior
 
+## Deferred retry and conflict parity safeguards
+
+Detached `RetryDeferredError` rows use an in-memory schedule keyed by owner/session epoch, queue generation, queue id, operation id, and payload fingerprint. A deferred project parks only that project so unrelated projects continue; the schedule never mutates durable rows and never suppresses `unknown` outcomes, which must reconcile first. Reconciliation-inconclusive reasons use the normal polling interval, while `operation_in_progress` keeps the short retry delay. Manual retry grants one bounded check and still respects owner, lease, and unknown-outcome fences.
+
+Conflict content comparison normalizes only writable task collections where omitted/null and an empty array are equivalent (`tags`, `attachments`). Non-empty values, malformed identities, duplicate IDs, and actual field differences remain visible and selectable; an aligned summary must not hide a real `createdDate` or other substantive difference.
+
 ## Reload durability witness (2026-12-18)
 
 The reload checkpoint reader reads only the owner-scoped durable snapshot, RetryQueue and project cursors. It does not invoke full-export attachment, conflict, external-source or recovery-history readers while writer quiescence is held: even an attachment list operation can claim a writer lease and reject the checkpoint. Omitted evidence is not represented as a verified empty outbox. Full recovery-package export still uses its strict attachment readers and preserves all recovery evidence; snapshot validation, owner/auth fences and exact queue/cursor comparisons remain required for reload.
