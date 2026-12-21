@@ -13,6 +13,7 @@ import type {
   RetryQueueSupersessionReservation,
 } from './action-queue.types';
 import { localBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
+import { durableLocalWriteReasonFromError, type DurableLocalWriteReason } from './durable-local-write-failure-telemetry';
 import type {
   ActionQueueOwnerReloadDependencies,
   ActionQueueOwnerReloadFactoryDependencies,
@@ -80,6 +81,7 @@ export interface ActionQueueRetrySupersessionMutation {
   persistWithoutSupersession: () => Promise<QueuedAction[] | null>;
   /** Explicit capability for a RetryQueue -> ActionQueue nested handoff. */
   writerLeaseCapability?: SyncWriterLeaseCapability;
+  onPersistenceFailure?: (reason: DurableLocalWriteReason) => void;
 }
 
 interface ActionQueueRetrySupersessionContext {
@@ -383,11 +385,16 @@ export class ActionQueueRetrySupersessionController {
       if (!this.hasDurableLiveLease(lease) || !this.isContextCurrent(context)) return null;
       return await this.persistMutationWithLease(input, context, lease.signal);
     } catch (error) {
+      this.reportPersistenceFailure(input, durableLocalWriteReasonFromError(error));
       this.options.warn('ActionQueue cross-queue supersession 持久化失败', error);
     } finally {
       if (releaseLease) await this.releaseLease(lease);
     }
     return null;
+  }
+
+  private reportPersistenceFailure(input: ActionQueueRetrySupersessionMutation, reason: DurableLocalWriteReason): void {
+    try { input.onPersistenceFailure?.(reason); } catch { /* Telemetry never changes settlement. */ }
   }
 
   /**
@@ -439,7 +446,8 @@ export class ActionQueueRetrySupersessionController {
     signal: AbortSignal,
   ): Promise<QueuedAction[] | null> {
     const snapshot = await this.options.restoreQueueSnapshot(input.ownerUserId);
-    if (!snapshot || !this.isLeaseContextCurrent(context, signal)) return null;
+    if (!this.isLeaseContextCurrent(context, signal)) return null;
+    if (!snapshot) { this.reportPersistenceFailure(input, 'readback-mismatch'); return null; }
     const draftQueue = input.mutateQueue(snapshot.actions);
     const targets = this.resolveCandidateActions(draftQueue, input.getCandidateActionIds());
     const selections = this.options.isRetrySupersessionSupported?.() === false
@@ -461,8 +469,16 @@ export class ActionQueueRetrySupersessionController {
         selections.map(selection => selection.action),
       ),
     );
-    if (result.status !== 'committed' || !this.isLeaseContextCurrent(context, signal)) return null;
+    if (!this.isLeaseContextCurrent(context, signal)) return null;
+    if (result.status !== 'committed') {
+      if (result.status === 'storage-failed') this.reportPersistenceFailure(input, 'storage-failed');
+      return null;
+    }
     const readback = await this.options.restoreQueueSnapshot(input.ownerUserId);
+    if (this.isLeaseContextCurrent(context, signal) && (!readback?.recordFound
+      || !this.hasExactActions(readback.actions, targets) || !this.hasExactReservations(readback.actions, reservations))) {
+      this.reportPersistenceFailure(input, 'readback-mismatch');
+    }
     return readback
       && readback.recordFound
       && this.isLeaseContextCurrent(context, signal)
@@ -483,8 +499,16 @@ export class ActionQueueRetrySupersessionController {
       input.ownerUserId,
       input.mutateQueue,
     );
-    if (result.status !== 'committed' || !this.isLeaseContextCurrent(context, signal)) return null;
+    if (!this.isLeaseContextCurrent(context, signal)) return null;
+    if (result.status !== 'committed') {
+      if (result.status === 'storage-failed') this.reportPersistenceFailure(input, 'storage-failed');
+      return null;
+    }
     const readback = await this.options.restoreQueueSnapshot(input.ownerUserId);
+    if (this.isLeaseContextCurrent(context, signal) && (!readback?.recordFound
+      || (targets.length > 0 && !this.hasExactActions(readback.actions, targets)))) {
+      this.reportPersistenceFailure(input, 'readback-mismatch');
+    }
     return readback
       && readback.recordFound
       && this.isLeaseContextCurrent(context, signal)

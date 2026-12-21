@@ -12,6 +12,10 @@ import { RetryQueueMemorySnapshotRegistry } from '../../../../services/retry-que
 import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import type { RetryQueueValidatedRestorePolicy } from './retry-queue-backup-restore.helpers';
 import type {
+  RetryQueuePersistBoundaryContext,
+  RetryQueuePersistenceFailureReporter,
+} from './retry-queue-base.service';
+import type {
   QueuedAction,
   RetryQueueSupersessionEntityType,
   RetryQueueSupersessionItemIdentity,
@@ -214,6 +218,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       this.saveDebounceWriter?.release();
       this.saveDebounceWriter = null;
     }
+    this.saveDebounceOwnerSession = null;
 
     const pendingDbInit = this.dbInitPromise;
     this.dbInitPromise = null;
@@ -248,12 +253,15 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     );
   }
 
-  protected override saveToStorage(): void {
-    super.saveToStorage();
+  protected override saveToStorage(options?: { reportFailure?: boolean }): void {
+    super.saveToStorage(options);
   }
 
-  protected override async saveToStorageImmediate(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
-    return await super.saveToStorageImmediate(pendingRemovalIds);
+  protected override async saveToStorageImmediate(
+    pendingRemovalIds?: ReadonlySet<string>,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
+  ): Promise<boolean> {
+    return await super.saveToStorageImmediate(pendingRemovalIds, reportFailure);
   }
 
   configureActionQueueSupersessionBridge(
@@ -368,6 +376,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       // IDs this mutation must confirm in IDB before any localStorage fallback write.
       // They are affected reservations, not deletion intents.
       new Set(reservation.retryItems.map(identity => identity.id)),
+      reservation.entityType,
     );
   }
 
@@ -437,6 +446,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
         reservations,
       ),
       settledItemIds,
+      action.entityType,
     );
     const committed = exactItemIds.size > 0
       ? await this.removeRetryItemsDurably(exactItemIds, persistSettlement)
@@ -523,6 +533,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
           !persisted.actionQueueSupersessions?.some(current => current.token === token));
       },
       new Set([item.id]),
+      item.type,
     );
     for (const token of removedTokens) this.locallyClearedSupersessionTokens.delete(token);
     if (committed) return true;
@@ -544,24 +555,54 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     signal: AbortSignal,
     verify: (items: readonly PersistedRetryQueueItem[]) => boolean,
     pendingRemovalIds?: ReadonlySet<string>,
+    entityType?: string,
   ): Promise<boolean> {
     const token = this.captureSupersessionContext(ownerUserId);
     if (!this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
+    const session = this.captureOwnerSession();
+    const boundary: RetryQueuePersistBoundaryContext = {
+      stage: 'queue-persist',
+      entityType: entityType ?? this.resolveRetryQueuePersistenceEntityType(),
+    };
+    const reportFailure = this.createRetryQueuePersistenceFailureReporter(boundary, {
+      session,
+      expectedOwnerUserId: ownerUserId,
+    });
     try {
-      if (!await this.persistNow(pendingRemovalIds) || !this.isSupersessionContextCurrent(token, ownerUserId, signal)) {
+      if (!await this.persistNow(pendingRemovalIds, boundary)) return false;
+    } catch {
+      return false;
+    }
+    if (!this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
+
+    try {
+      const db = await this.initDb();
+      if (!this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
+      if (!db) {
+        reportFailure({ stage: 'queue-persist', reason: 'storage-failed' });
         return false;
       }
-      const db = await this.initDb();
-      if (!db || !this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
       const idbItems = await this.readPersistedItems(db);
-      if (!idbItems || !this.isSupersessionContextCurrent(token, ownerUserId, signal) || !verify(idbItems)) {
+      if (!this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
+      if (!idbItems || !verify(idbItems)) {
+        reportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
         return false;
       }
       if (typeof localStorage === 'undefined') return true;
-      return this.saveToLocalStorage()
-        && this.isSupersessionContextCurrent(token, ownerUserId, signal)
-        && verify(this.loadFromLocalStorage());
-    } catch {
+      if (!this.saveToLocalStorageWithFinalReport({}, boundary, session)) return false;
+      if (!this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
+      if (!verify(this.loadFromLocalStorage())) {
+        reportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
+        return false;
+      }
+      return true;
+    } catch (error) {
+      if (this.isSupersessionContextCurrent(token, ownerUserId, signal)) {
+        reportFailure({
+          stage: 'queue-persist',
+          reason: this.durablePersistenceReasonFromError(error),
+        });
+      }
       return false;
     }
   }

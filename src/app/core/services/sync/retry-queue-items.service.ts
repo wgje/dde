@@ -302,7 +302,10 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
 
         let persisted = false;
         try {
-          persisted = await this.persistNow();
+          persisted = await this.persistNow(undefined, {
+            stage: 'durable-add',
+            entityType: type,
+          });
         } catch (error) {
           this.logger.warn('RetryQueue.addDurably: 持久化抛错，按本次实体回滚', {
             type,
@@ -319,8 +322,10 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
 
         this.rollbackEntityAddition(scopedOwnerUserId, type, data.id, before, after);
         this.touchQueueState();
-        this.saveToStorage();
-        this.checkCapacityWarning();
+        // The failed durable-add already reported its final outcome. Persist and
+        // recover the rolled-back snapshot without emitting a second recovery event.
+        this.saveToStorage({ reportFailure: false });
+        this.checkCapacityWarning({ reportStorageRecoveryFailure: false });
         this.logger.warn('RetryQueue.addDurably: 持久化确认失败，已按本次实体回滚', {
           type,
           operation,
@@ -960,6 +965,8 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
     const addedRemovalKeys = new Set(
       [...this.locallyRemovedRetryItemIds].filter(key => !previousRemovalKeys.has(key)),
     );
+    const removedEntityTypes = new Set(removedRows.map(item => item.type));
+    const entityType = removedEntityTypes.size === 1 ? removedRows[0]?.type : 'unknown';
     const clearSession = this.captureOwnerSession();
     const settleClear = (persisted: boolean, error?: unknown): Promise<void> => {
       const failure = this.finishClearPersistence(
@@ -976,7 +983,10 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
       return failure ? Promise.reject(failure) : Promise.resolve();
     };
     try {
-      return this.persistNow(removedIds).then(
+      return this.persistNow(removedIds, {
+        stage: 'durable-remove',
+        entityType,
+      }).then(
         persisted => settleClear(persisted),
         error => settleClear(false, error),
       );

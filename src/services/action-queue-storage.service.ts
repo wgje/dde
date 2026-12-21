@@ -18,6 +18,10 @@ import { Injectable, inject, signal, WritableSignal } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
+import {
+  captureDurableLocalWriteFailure,
+  durableLocalWriteReasonFromStorageState,
+} from './durable-local-write-failure-telemetry';
 import { NetworkAwarenessService } from './network-awareness.service';
 import { DeadLetterItem, OutboxSyncState, QueuedAction, type RetryQueueSupersessionReservation } from './action-queue.types';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
@@ -1631,13 +1635,19 @@ export class ActionQueueStorageService {
   }
 
   private freezeQueueWrites(reason: string): void {
+    const wasAlreadyFrozen = this.queueFrozen() && this.queueFreezeReason() === reason;
     this.queueFrozen.set(true);
     this.queueFreezeReason.set(reason);
     this.networkAwareness.setStoragePressure(true, reason);
-    this.sentryLazyLoader.captureMessage('Action queue frozen', {
-      level: 'warning',
-      tags: { reason }
-    });
+    if (!wasAlreadyFrozen) {
+      captureDurableLocalWriteFailure(this.sentryLazyLoader, {
+        operation: 'action-queue.persist',
+        stage: 'queue-enqueue',
+        reason: durableLocalWriteReasonFromStorageState(reason),
+        entityType: 'unknown',
+        status: 'blocked',
+      });
+    }
     // 启动冻结期定时重试
     this.startFrozenRetryTimer();
   }

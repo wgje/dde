@@ -9,6 +9,7 @@ import { LayoutService } from './layout.service';
 import { LoggerService } from './logger.service';
 import { OptimisticStateService } from './optimistic-state.service';
 import { ProjectStateService } from './project-state.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
 import { TaskRecordTrackingService } from './task-record-tracking.service';
@@ -31,6 +32,7 @@ export interface TaskRecordTrackingSpecHarness {
   mockAuthService: MockRecord;
   mockLoggerCategory: MockRecord;
   mockToastService: MockRecord;
+  mockSentryLazyLoader: { captureMessage: ReturnType<typeof vi.fn>; captureException: ReturnType<typeof vi.fn> };
   sessionRuntimeReset: SessionRuntimeResetRegistry;
   destroy(): void;
   restoreConsole(): void;
@@ -97,6 +99,10 @@ export function createTaskRecordTrackingSpecHarness(): TaskRecordTrackingSpecHar
     error: vi.fn(),
     warning: vi.fn(),
     info: vi.fn(),
+  };
+  const mockSentryLazyLoader = {
+    captureMessage: vi.fn(),
+    captureException: vi.fn(),
   };
   let activeOwner = { projectId: 'proj-1' as string | null, generation: 1 };
   const mockProjectState = {
@@ -237,6 +243,7 @@ export function createTaskRecordTrackingSpecHarness(): TaskRecordTrackingSpecHar
       { provide: LoggerService, useValue: mockLoggerService },
       { provide: ActionQueueService, useValue: mockActionQueue },
       { provide: AuthService, useValue: mockAuthService },
+      { provide: SentryLazyLoaderService, useValue: mockSentryLazyLoader },
     ],
   });
 
@@ -255,6 +262,7 @@ export function createTaskRecordTrackingSpecHarness(): TaskRecordTrackingSpecHar
     mockAuthService,
     mockLoggerCategory,
     mockToastService,
+    mockSentryLazyLoader,
     destroy: () => {
       if (destroyed) return;
       destroyed = true;

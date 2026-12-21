@@ -38,6 +38,74 @@ describe('ActionQueueService', () => {
   let consoleErrorSpy: ReturnType<typeof vi.spyOn> | undefined;
   let destroyRefCleanup: (() => void) | undefined;
   let restoreWindowEvents: (() => void) | undefined;
+  it('captures one owner-fenced strict enqueue failure for attachment replay and preserves its uncommitted outcome when telemetry throws', async () => {
+    const quotaError = Object.assign(new Error('quota exhausted'), { name: 'QuotaExceededError' });
+    vi.spyOn(service.storage, 'persistQueueMutationStrictlyForOwner').mockRejectedValueOnce(quotaError);
+    mockSentryLazyLoaderService.captureMessage.mockImplementationOnce(() => {
+      throw new Error('telemetry unavailable');
+    });
+
+    await expect(service.enqueueDurably(createTestAttachmentReplayAction())).resolves.toBe('');
+    expect(service.pendingActions()).toEqual([]);
+
+    expect(mockSentryLazyLoaderService.captureMessage).toHaveBeenCalledOnce();
+    expect(mockSentryLazyLoaderService.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        level: 'error',
+        tags: expect.objectContaining({
+          eventType: 'local_persistence_failure',
+          operation: 'action-queue.enqueue',
+          stage: 'queue-enqueue',
+          reason: 'quota-exceeded',
+          entityType: 'attachment',
+        }),
+      }),
+    );
+  });
+
+  it('keeps a stale-owner enqueue failure local and does not attribute it to the replacement owner', async () => {
+    vi.spyOn(service.storage, 'persistQueueMutationStrictlyForOwner').mockImplementationOnce(async () => {
+      currentUserIdSignal.set('replacement-owner');
+      throw new Error('old owner storage failure');
+    });
+
+    await expect(service.enqueueDurably(createTestAttachmentReplayAction())).resolves.toBe('');
+
+    expect(mockSentryLazyLoaderService.captureMessage).not.toHaveBeenCalled();
+  });
+
+  it('does not duplicate the storage-freeze capture when the queue is already frozen', async () => {
+    service.storage.queueFrozen.set(true);
+    vi.spyOn(service.storage, 'persistQueueMutationStrictlyForOwner').mockRejectedValueOnce(
+      Object.assign(new Error('quota exhausted'), { name: 'QuotaExceededError' }),
+    );
+
+    await expect(service.enqueueDurably(createTestAttachmentReplayAction())).resolves.toBe('');
+
+    expect(mockSentryLazyLoaderService.captureMessage).not.toHaveBeenCalled();
+  });
+  it('does not classify writer lease contention as a storage failure', async () => {
+    mockSyncWriterLeaseService.requestLease.mockRejectedValueOnce(new Error('lease held by another tab'));
+    await expect(service.enqueueDurably(createTestAttachmentReplayAction())).resolves.toBe('');
+    expect(mockSentryLazyLoaderService.captureMessage).not.toHaveBeenCalled();
+    expect(service.pendingActions()).toEqual([]);
+  });
+
+  it('keeps a protected restore local while capturing an actual strict storage failure', async () => {
+    const persist = vi.spyOn(service.storage, 'persistQueueMutationStrictlyForOwner');
+    persist.mockResolvedValueOnce({ status: 'protected-restore' });
+    await expect(service.enqueueDurably(createTestAttachmentReplayAction())).resolves.toBe('');
+    expect(mockSentryLazyLoaderService.captureMessage).not.toHaveBeenCalled();
+    persist.mockResolvedValueOnce({ status: 'storage-failed' });
+    await expect(service.enqueueDurably(createTestAttachmentReplayAction())).resolves.toBe('');
+    expect(mockSentryLazyLoaderService.captureMessage).toHaveBeenCalledOnce();
+    expect(mockSentryLazyLoaderService.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed', expect.objectContaining({
+        tags: expect.objectContaining({ reason: 'storage-failed', entityType: 'attachment' }),
+      }),
+    );
+  });
   it('retries a frozen snapshot and wakes the registered handoff recovery without replacing the queue', async () => {
     markActionQueueCurrentOwnerStorageLoadedForTests(service);
     const recovery = vi.fn(); service.setProjectConflictHandoffRecoveryRequester(recovery);

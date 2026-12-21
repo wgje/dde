@@ -2,13 +2,15 @@
 title: 文本视图
 status: canonical
 audience: user
-last_verified: 2026-07-15
+last_verified: 2026-12-21
 category: use-nanoflow
 source_paths:
   - README.md
   - src/app/features/text/
   - src/services/task-creation.service.ts
   - src/services/task-operation.service.ts
+  - src/services/task-record-tracking.service.ts
+  - src/services/durable-local-write-failure-telemetry.ts
   - src/utils/markdown-links.ts
 ---
 
@@ -144,6 +146,8 @@ source_paths:
 这类操作的安全原则是：先确认本地状态，再判断云端是否已完成同步。
 
 如果恢复流程正在进行，文本视图会继续遵守原 owner 和会话的保存语义。已经带有同一 continuation 的操作可以在恢复诊断确认后继续完成；失效或没有 continuation 的写入会在状态变更前被拒绝。看到恢复中的提示时，先等待恢复诊断和保存状态稳定，不要重复编辑同一任务制造第二次写入。
+
+看到“本地保存失败”时，先保留当前页面、队列和已有本地数据，不要清除站点数据。该提示表示本次变更没有得到完整的本地持久确认；可能来自浏览器存储、账号恢复或同步保护，并不自动等于存储空间不足，也不能单独证明云端没有收到写入。先导出备份并查看后续同步或恢复记录。
 
 任务编辑器的“停泊规划”呈现预计时长、等待时间和认知负荷；独立的“僚机”呈现注意事项、风险和资料。两组互不触发，不要把它们和标题、正文或 Markdown 待办混在一起。计划字段适合写分钟数和注意力强度；注意事项适合写前提、风险和等待原因。完整规则见 [任务僚机与计划信息](08-task-sidecar-and-planning.md)。
 

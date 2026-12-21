@@ -47,6 +47,7 @@ describe('ProjectOperationService', () => {
   let mockOptimisticState: ProjectOperationServiceSpecContext['mockOptimisticState'];
   let mockChangeTracker: ProjectOperationServiceSpecContext['mockChangeTracker'];
   let mockToast: ProjectOperationServiceSpecContext['mockToast'];
+  let mockSentryLazyLoader: ProjectOperationServiceSpecContext['mockSentryLazyLoader'];
 
   beforeEach(() => {
     ({
@@ -64,6 +65,7 @@ describe('ProjectOperationService', () => {
       mockOptimisticState,
       mockChangeTracker,
       mockToast,
+      mockSentryLazyLoader,
     } = createProjectOperationServiceSpecContext());
   });
 
@@ -108,6 +110,7 @@ describe('ProjectOperationService', () => {
       mockActionQueue,
       mockOptimisticState,
       mockToast,
+      mockSentryLazyLoader,
     };
   }
 
@@ -120,6 +123,7 @@ describe('ProjectOperationService', () => {
       mockActionQueue,
       mockOptimisticState,
       mockToast,
+      mockSentryLazyLoader,
     };
   }
 
@@ -365,6 +369,27 @@ describe('ProjectOperationService', () => {
       '本地保存失败',
       '离线快照未能写入，请释放浏览器存储空间后重试',
     );
+    expect(mockSentryLazyLoader.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        level: 'error',
+        tags: {
+          eventType: 'local_persistence_failure',
+          operation: 'project-operation.create',
+          stage: 'offline-snapshot',
+          reason: 'generic-error',
+          entityType: 'project',
+        },
+        fingerprint: [
+          'Local durable mutation failed',
+          'local_persistence_failure',
+          'project-operation.create',
+          'offline-snapshot',
+          'generic-error',
+          'project',
+        ],
+      }),
+    );
   });
 
   it('hint-only 启动占位下创建项目应被只读门控阻止', async () => {
@@ -542,6 +567,18 @@ describe('ProjectOperationService', () => {
       '本地保存失败',
       '离线同步队列未能写入，请释放浏览器存储空间后重试',
     );
+    expect(mockSentryLazyLoader.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        tags: {
+          eventType: 'local_persistence_failure',
+          stage: 'queue-enqueue',
+          reason: 'enqueue-returned-empty',
+          entityType: 'project',
+          operation: 'project-operation.create',
+        },
+      }),
+    );
   });
 
   it('认证用户重命名项目时应持久化 update 队列', async () => {
@@ -632,6 +669,28 @@ describe('ProjectOperationService', () => {
       '本地保存失败',
       '离线项目更新队列未能写入，请释放浏览器存储空间后重试',
     );
+    expect(mockSentryLazyLoader.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        level: 'error',
+        tags: {
+          eventType: 'local_persistence_failure',
+          operation: 'project-operation.update',
+          stage: 'queue-enqueue',
+          reason: 'enqueue-returned-empty',
+          entityType: 'project',
+        },
+        fingerprint: [
+          'Local durable mutation failed',
+          'local_persistence_failure',
+          'project-operation.update',
+          'queue-enqueue',
+          'enqueue-returned-empty',
+          'project',
+        ],
+      }),
+    );
+    expect(mockSentryLazyLoader.captureMessage.mock.calls[0]?.[1]).not.toHaveProperty('extra');
   });
 
   it('认证用户重命名项目离线快照失败时应撤销已持久化队列且不暴露 UI 变更', async () => {
@@ -656,6 +715,27 @@ describe('ProjectOperationService', () => {
     expect(mockToast.error).toHaveBeenCalledWith(
       '本地保存失败',
       '离线快照未能写入，请释放浏览器存储空间后重试',
+    );
+    expect(mockSentryLazyLoader.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        level: 'error',
+        tags: {
+          eventType: 'local_persistence_failure',
+          operation: 'project-operation.update',
+          stage: 'offline-snapshot',
+          reason: 'generic-error',
+          entityType: 'project',
+        },
+        fingerprint: [
+          'Local durable mutation failed',
+          'local_persistence_failure',
+          'project-operation.update',
+          'offline-snapshot',
+          'generic-error',
+          'project',
+        ],
+      }),
     );
   });
 
@@ -873,6 +953,18 @@ describe('ProjectOperationService', () => {
     expect(mockToast.error).toHaveBeenCalledWith(
       '本地保存失败',
       '离线导入队列未能写入，请释放浏览器存储空间后重试',
+    );
+    expect(mockSentryLazyLoader.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        tags: {
+          eventType: 'local_persistence_failure',
+          stage: 'queue-enqueue',
+          reason: 'enqueue-returned-empty',
+          entityType: 'project',
+          operation: 'project-operation.import',
+        },
+      }),
     );
     expect(mockSyncCoordinator.core.saveOfflineSnapshot).toHaveBeenCalled();
   });

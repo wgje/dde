@@ -3,6 +3,7 @@ import { TestBed } from '@angular/core/testing';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { environment } from '../environments/environment';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../utils/browser-network-suspension';
+import { buildDurableLocalWriteFailureTelemetry } from './durable-local-write-failure-telemetry';
 
 type MutableService = {
   pendingEvents: Array<Record<string, unknown>>;
@@ -11,6 +12,7 @@ type MutableService = {
   flushPendingEvents: () => void;
   cleanupPendingFlushResume: () => void;
   buildRelease: () => string;
+  buildSentryInitOptions: (sentry: unknown) => Parameters<typeof import('@sentry/angular').init>[0];
 };
 
 /** 绕过 private 访问限制的测试辅助 */
@@ -47,6 +49,7 @@ type SentryLazyLoaderStatic = {
 const sentryStatic = SentryLazyLoaderService as unknown as SentryLazyLoaderStatic;
 
 type ScopeMock = {
+  setUser: ReturnType<typeof vi.fn>;
   setLevel: ReturnType<typeof vi.fn>;
   setTag: ReturnType<typeof vi.fn>;
   setExtra: ReturnType<typeof vi.fn>;
@@ -54,6 +57,7 @@ type ScopeMock = {
 };
 
 const createScopeMock = (): ScopeMock => ({
+  setUser: vi.fn(),
   setLevel: vi.fn(),
   setTag: vi.fn(),
   setExtra: vi.fn(),
@@ -120,6 +124,95 @@ describe('SentryLazyLoaderService', () => {
     expect('error' in pendingEvents[0]).toBe(false);
   });
 
+  it('enables unsampled errors and bounded privacy-safe structured logs', () => {
+    const options = mut(service).buildSentryInitOptions({
+      browserTracingIntegration: vi.fn(), replayIntegration: vi.fn(),
+      makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
+    });
+    expect(options.sampleRate).toBe(1);
+    expect(options.enableLogs).toBe(true);
+    expect(options.transport).toBeDefined();
+    expect(options.transportOptions).toMatchObject({ dbName: 'nanoflow-sentry-offline', maxQueueSize: 30 });
+    const safe = options.beforeSendLog?.({
+      level: 'error',
+      message: 'unsafe body with customer text',
+      attributes: { eventType: 'local_persistence_failure', stage: 'before-reserve', reason: 'queue-frozen',
+        entityType: 'task', operation: 'task-record.durable-commit', payload: { content: 'customer text' }, email: 'private@example.com' },
+    });
+    expect(safe).toMatchObject({ message: 'Local durable mutation failed' });
+    expect(JSON.stringify(safe)).not.toContain('customer text');
+    expect(JSON.stringify(safe)).not.toContain('private@example.com');
+    expect(options.beforeSendLog?.({ level: 'error', message: 'console body', attributes: {} })).toBeNull();
+  });
+
+  it('scrubs sampled transactions without removing trace correlation or account attribution', () => {
+    const options = mut(service).buildSentryInitOptions({
+      browserTracingIntegration: vi.fn(), replayIntegration: vi.fn(),
+      makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
+    });
+    const safe = options.beforeSendTransaction?.({
+      type: 'transaction', transaction: '/project/private@example.com',
+      contexts: { trace: { trace_id: 'trace-correlation', span_id: 'span-correlation' } },
+      user: { id: 'account-id', email: 'private@example.com' },
+      spans: [{ description: 'https://example.com/path?token=secret-value',
+        data: { project_id: 'business-id', content: 'private body' } }],
+    } as never, {});
+    expect(safe).toBeDefined();
+    expect(safe).toMatchObject({
+      contexts: { trace: { trace_id: 'trace-correlation', span_id: 'span-correlation' } },
+      user: { id: 'account-id' },
+    });
+    for (const value of ['private@example.com', 'business-id', 'private body', 'secret-value']) {
+      expect(JSON.stringify(safe)).not.toContain(value);
+    }
+  });
+
+  it('emits a local persistence failure as both an issue event and a structured log after deferred initialization', () => {
+    const telemetry = buildDurableLocalWriteFailureTelemetry({ operation: 'task-record.durable-commit',
+      stage: 'before-reserve', reason: 'queue-frozen', entityType: 'task', status: 'blocked' });
+    service.captureMessage(telemetry.message, telemetry.options);
+    const sentry = { ...createSentryMock(createScopeMock()), logger: { error: vi.fn() } };
+    mut(service).sentryModule.set(sentry);
+    mut(service).flushPendingEvents();
+    expect(sentry.captureMessage).toHaveBeenCalledWith('Local durable mutation failed');
+    expect(sentry.logger.error).toHaveBeenCalledWith('Local durable mutation failed', telemetry.options.tags);
+    expect(mut(service).pendingEvents).toHaveLength(0);
+  });
+
+  it('folds repeated serialized issues and logs while preserving a different root reason', () => {
+    const options = mut(service).buildSentryInitOptions({
+      browserTracingIntegration: vi.fn(), replayIntegration: vi.fn(),
+      makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
+    });
+    const telemetry = buildDurableLocalWriteFailureTelemetry({ operation: 'task-record.durable-commit',
+      stage: 'before-reserve', reason: 'queue-frozen', entityType: 'task', status: 'blocked' });
+    const event = (tags: Record<string, string>) => ({ type: undefined, message: telemetry.message, tags });
+    expect(options.beforeSend?.(event(telemetry.options.tags), {})).not.toBeNull();
+    expect(options.beforeSend?.(event(telemetry.options.tags), {})).toBeNull();
+    expect(options.beforeSend?.(event({ ...telemetry.options.tags, reason: 'quota-exceeded' }), {})).not.toBeNull();
+    const log = { level: 'error' as const, message: telemetry.message, attributes: telemetry.options.tags };
+    expect(options.beforeSendLog?.(log)).not.toBeNull();
+    expect(options.beforeSendLog?.(log)).toBeNull();
+  });
+
+  it('routes only errors and logs through offline storage, never replay or performance envelopes', async () => {
+    const online = { send: vi.fn().mockResolvedValue({ statusCode: 200 }), flush: vi.fn().mockResolvedValue(true) };
+    const offline = { send: vi.fn().mockResolvedValue({}), flush: vi.fn().mockResolvedValue(true) };
+    const options = mut(service).buildSentryInitOptions({
+      browserTracingIntegration: vi.fn(), replayIntegration: vi.fn(),
+      makeBrowserOfflineTransport: vi.fn(() => () => offline), makeFetchTransport: vi.fn(() => online),
+    });
+    const transport = options.transport?.({ url: 'https://dsn.example.invalid/envelope/', recordDroppedEvent: vi.fn() });
+    const sendEnvelope = async (type: string) => {
+      await transport?.send([{}, [[{ type } as never, {} as never] as never]] as never);
+    };
+    for (const type of ['event', 'log']) await sendEnvelope(type);
+    for (const type of ['replay_event', 'transaction', 'session', 'client_report']) await sendEnvelope(type);
+    expect(offline.send).toHaveBeenCalledTimes(2);
+    expect(online.send).toHaveBeenCalledTimes(4);
+    expect(await transport?.flush(100)).toBe(true);
+  });
+
   it('flushPendingEvents 应将缓存消息按 message 发送而非 exception', () => {
     service.captureMessage('性能告警: FCP 超出阈值', {
       level: 'warning',
@@ -153,6 +246,45 @@ describe('SentryLazyLoaderService', () => {
     expect(sentryMock.captureMessage).not.toHaveBeenCalled();
     expect(scope.setExtra).toHaveBeenCalledWith('operation', 'sync');
     expect(scope.setExtra).toHaveBeenCalledWith('delayedCapture', true);
+  });
+
+  it('attributes buffered errors to their capture-time user across account switches', () => {
+    const scope = createScopeMock();
+    const sentry = createSentryMock(scope);
+    service.setUser({ id: 'owner-a' });
+    service.captureException(new Error('a failure'));
+    service.setUser({ id: 'owner-b' });
+    mut(service).sentryModule.set(sentry);
+    mut(service).flushPendingEvents();
+    expect(scope.setUser).toHaveBeenCalledWith({ id: 'owner-a' });
+    expect(sentry.setUser).toHaveBeenCalledWith({ id: 'owner-b' });
+  });
+
+  it('retries a failed SDK import without losing the buffered event or creating a retry storm', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('requestIdleCallback', (callback: () => void) => setTimeout(callback, 0));
+    const warn = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(service.triggerLazyInit).mockRestore();
+    const internals = service as unknown as {
+      loadSentryModule: () => Promise<unknown>;
+      buildSentryInitOptions: () => unknown;
+    };
+    const sentry = createSentryMock(createScopeMock());
+    const load = vi.spyOn(internals, 'loadSentryModule')
+      .mockRejectedValueOnce(new Error('temporary chunk network failure'))
+      .mockResolvedValue(sentry);
+    vi.spyOn(internals, 'buildSentryInitOptions').mockReturnValue({});
+    try {
+      service.captureException(new Error('original local failure'));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(load).toHaveBeenCalledTimes(1);
+      for (let i = 0; i < 10; i++) service.triggerLazyInit();
+      expect(load).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(sentry.captureException).toHaveBeenCalledOnce();
+      expect(mut(service).pendingEvents).toHaveLength(0);
+    } finally { warn.mockRestore(); vi.unstubAllGlobals(); }
   });
 
   it('挂起窗口内 captureMessage 不应立即发送到 Sentry', () => {
@@ -431,7 +563,8 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
     expect(sanitized).toContain('token_hash=%5BREDACTED%5D');
     expect(sanitized).toContain('apiKey=%5BREDACTED%5D');
     expect(sanitized).toContain('statusCode=200');
-    expect(sanitized).toContain('projectId=project-1');
+    expect(sanitized).toContain('projectId=%5BREDACTED%5D');
+    expect(sanitized).not.toContain('project-1');
     expect(sanitized).not.toContain('abc123');
     expect(sanitized).not.toContain('camel');
     expect(sanitized).not.toContain('secret');

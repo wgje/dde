@@ -248,7 +248,7 @@ export class GlobalErrorHandler implements ErrorHandler {
     // 共享 `isGojsOverviewOriginRectNoise`：与 main.ts 的 window.onerror /
     // unhandledrejection 两路保持同一语义，避免一路吞、一路弹 Toast。
     if (isGojsOverviewOriginRectNoise(errorMessage, errorStack)) {
-      this.handleSilentError(errorMessage, errorStack);
+      this.handleSilentError(errorMessage, errorStack, error);
       this.requestOverviewSelfHeal();
       return;
     }
@@ -271,7 +271,7 @@ export class GlobalErrorHandler implements ErrorHandler {
     // 根据级别处理
     switch (severity) {
       case ErrorSeverity.SILENT:
-        this.handleSilentError(errorMessage, errorStack);
+        this.handleSilentError(errorMessage, errorStack, error);
         break;
       case ErrorSeverity.NOTIFY:
         this.handleNotifyError(errorMessage, errorStack, error);
@@ -279,6 +279,9 @@ export class GlobalErrorHandler implements ErrorHandler {
       case ErrorSeverity.RECOVERABLE:
         // 可恢复错误会被特殊处理，这里只记录日志
         this.logger.warn('Recoverable error', { message: errorMessage, stack: errorStack });
+        this.sentryLoader.captureException(error, {
+          severity: 'recoverable', component: 'GlobalErrorHandler',
+        });
         break;
       case ErrorSeverity.FATAL:
         this.handleFatalError(errorMessage, errorStack, error);
@@ -608,12 +611,14 @@ export class GlobalErrorHandler implements ErrorHandler {
   /**
    * 处理静默级错误
    */
-  private handleSilentError(message: string, stack?: string): void {
+  private handleSilentError(message: string, stack?: string, originalError?: unknown): void {
     // 仅记录日志，不打扰用户
     this.logger.debug('Silent error captured', { message, stack });
     
     // 静默级错误也上报到 Sentry（用于后续分析）
-    this.sentryLoader.captureException(new Error(message), {
+    const report = originalError ?? new Error(message);
+    if (!originalError && report instanceof Error && stack) report.stack = stack;
+    this.sentryLoader.captureException(report, {
       severity: 'silent',
       component: 'GlobalErrorHandler',
     });

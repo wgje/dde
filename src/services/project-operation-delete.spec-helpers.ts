@@ -41,6 +41,9 @@ export interface ProjectOperationDeleteSpecContext {
   mockToast: {
     error: MockFn;
   };
+  mockSentryLazyLoader: {
+    captureMessage: MockFn;
+  };
 }
 
 export function registerProjectOperationDeleteSpecs(
@@ -149,6 +152,7 @@ export function registerProjectOperationDeleteSpecs(
         mockOptimisticState,
         mockSyncCoordinator,
         mockToast,
+        mockSentryLazyLoader,
         mockUserSession,
       } = getContext();
       mockUserSession.currentUserId.mockReturnValue('user-1');
@@ -168,6 +172,18 @@ export function registerProjectOperationDeleteSpecs(
       expect(mockToast.error).toHaveBeenCalledWith(
         '本地保存失败',
         '离线删除队列未能写入，请释放浏览器存储空间后重试',
+      );
+      expect(mockSentryLazyLoader.captureMessage).toHaveBeenCalledWith(
+        'Local durable mutation failed',
+        expect.objectContaining({
+          tags: {
+            eventType: 'local_persistence_failure',
+            stage: 'queue-enqueue',
+            reason: 'enqueue-returned-empty',
+            entityType: 'project',
+            operation: 'project-operation.delete',
+          },
+        }),
       );
       expect(mockSyncCoordinator.core.saveOfflineSnapshot).toHaveBeenCalled();
     });

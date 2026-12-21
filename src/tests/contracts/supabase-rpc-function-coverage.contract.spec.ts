@@ -827,6 +827,107 @@ class ProjectDataService {
     expect(intentionallyDeferredFreshInitRpcNames).not.toContain('undeclared_missing_rpc');
   });
 
+  it('caches escape analysis across repeated reachability queries on one AST', () => {
+    const typescript = require('typescript') as typeof import('typescript');
+    const sourceFile = typescript.createSourceFile('fixture.ts', `
+      function outer() {
+        const inner = () => {
+          const value = 1;
+          return value;
+        };
+        return inner();
+      }
+    `, typescript.ScriptTarget.Latest, true);
+    let outerFunction: import('typescript').FunctionDeclaration | undefined;
+    let innerFunction: import('typescript').ArrowFunction | undefined;
+    const collect = (node: import('typescript').Node): void => {
+      if (typescript.isFunctionDeclaration(node) && node.name?.text === 'outer') outerFunction = node;
+      if (typescript.isArrowFunction(node)) innerFunction = node;
+      typescript.forEachChild(node, collect);
+    };
+    collect(sourceFile);
+    expect(outerFunction).toBeDefined();
+    expect(innerFunction).toBeDefined();
+    const innerBody = innerFunction!.body;
+    if (!typescript.isBlock(innerBody)) throw new Error('fixture arrow body must be a block');
+    const queryNode = innerBody.statements[0];
+    const originalForEachChild = typescript.forEachChild.bind(typescript) as (
+      node: import('typescript').Node,
+      callback: (node: import('typescript').Node) => void,
+    ) => unknown;
+    let sourceFileScans = 0;
+    const countedTypescript = new Proxy(typescript, {
+      get(target, property, receiver) {
+        if (property === 'forEachChild') {
+          return (node: import('typescript').Node, callback: (node: import('typescript').Node) => void) => {
+            if (node === sourceFile) sourceFileScans += 1;
+            return originalForEachChild(node, callback);
+          };
+        }
+        const value = Reflect.get(target, property, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const { createRpcControlFlowAnalyzer } = require(path.join(projectRoot, 'scripts/lib/supabase-rpc-control-flow.cjs')) as {
+      createRpcControlFlowAnalyzer: (compiler: typeof typescript, file: import('typescript').SourceFile) => {
+        reachabilityEvidence: (node: import('typescript').Node, entry: import('typescript').Node) => { verdict: string };
+      };
+    };
+    const flow = createRpcControlFlowAnalyzer(countedTypescript, sourceFile);
+    sourceFileScans = 0;
+
+    for (let index = 0; index < 20; index += 1) {
+      expect(flow.reachabilityEvidence(queryNode, outerFunction!).verdict).toBe('proven');
+    }
+
+    expect(sourceFileScans).toBe(1);
+  });
+
+  it('isolates flow caches across ASTs and keeps escaped bindings conservative', () => {
+    const typescript = require('typescript') as typeof import('typescript');
+    const { createRpcControlFlowAnalyzer } = require(path.join(projectRoot, 'scripts/lib/supabase-rpc-control-flow.cjs')) as {
+      createRpcControlFlowAnalyzer: (compiler: typeof typescript, file: import('typescript').SourceFile) => {
+        reachabilityEvidence: (node: import('typescript').Node, entry: import('typescript').Node) => { verdict: string };
+      };
+    };
+    const analyzeVerdict = (sourceText: string): string => {
+      const sourceFile = typescript.createSourceFile('fixture.ts', sourceText, typescript.ScriptTarget.Latest, true);
+      let outerFunction: import('typescript').FunctionDeclaration | undefined;
+      let innerFunction: import('typescript').ArrowFunction | undefined;
+      const collect = (node: import('typescript').Node): void => {
+        if (typescript.isFunctionDeclaration(node) && node.name?.text === 'outer') outerFunction = node;
+        if (typescript.isArrowFunction(node)) innerFunction = node;
+        typescript.forEachChild(node, collect);
+      };
+      collect(sourceFile);
+      if (!outerFunction || !innerFunction || !typescript.isBlock(innerFunction.body)) {
+        throw new Error('flow cache fixture must contain outer and block-bodied inner function');
+      }
+      const flow = createRpcControlFlowAnalyzer(typescript, sourceFile);
+      return flow.reachabilityEvidence(innerFunction.body.statements[0], outerFunction).verdict;
+    };
+
+    expect(analyzeVerdict(`
+      function outer() {
+        const inner = () => { const value = 1; return value; };
+        return inner();
+      }
+    `)).toBe('proven');
+    expect(analyzeVerdict(`
+      function outer() {
+        const inner = () => { const value = 1; return value; };
+        const escaped = inner;
+        return escaped();
+      }
+    `)).toBe('indeterminate');
+    expect(analyzeVerdict(`
+      function outer() {
+        const inner = () => { const value = 1; return value; };
+        return inner();
+      }
+    `)).toBe('proven');
+  });
+
   it('keeps lexical and control-flow helpers policy-free', () => {
     const typescript = require('typescript') as typeof import('typescript');
     const lexicalModule = require(path.join(projectRoot, 'scripts/lib/supabase-rpc-lexical-binding.cjs')) as {

@@ -5,6 +5,13 @@ import {
 } from './action-queue-owner-view.helpers';
 import type { DurableEnqueueMutationOutcome } from './action-queue-state.helpers';
 import type { EnqueueParams, QueuedAction } from './action-queue.types';
+import {
+  durableLocalWriteReasonFromError,
+  type DurableLocalWriteBoundaryFailure,
+  type DurableLocalWriteBoundaryFailureReporter,
+  type DurableLocalWriteOwnerFence,
+  type DurableLocalWriteReason,
+} from './durable-local-write-failure-telemetry';
 import type { SyncWriterLeaseCapability } from './sync-writer-lease.service';
 
 export interface ActionQueueDurableEnqueueControllerOptions {
@@ -31,6 +38,8 @@ export interface ActionQueueDurableEnqueueControllerOptions {
   isOnline: () => boolean;
   scheduleProcessQueue: () => void;
   warn: (message: string, context?: Record<string, unknown>) => void;
+  captureDurableEnqueueOwnerFence?: (ownerUserId: string) => DurableLocalWriteOwnerFence;
+  reportDurableEnqueueFailure?: DurableLocalWriteBoundaryFailureReporter;
 }
 
 /**
@@ -51,20 +60,34 @@ export class ActionQueueDurableEnqueueController {
     writerLeaseCapability?: SyncWriterLeaseCapability,
   ): Promise<string> {
     const ownerUserId = this.options.getCurrentOwnerUserId();
+    const ownerFence = this.captureOwnerFence(ownerUserId);
     this.options.warnIfQueueFrozen(action);
 
     const queuedAction = this.options.createQueuedAction(action);
-    const { persistedQueue, mutation } = await this.persistCurrentOwnerEnqueueMutation(
-      ownerUserId,
-      action,
-      queuedAction,
-      writerLeaseCapability,
-    );
+    let outcome: DurableEnqueueMutationOutcome;
+    try {
+      outcome = await this.persistCurrentOwnerEnqueueMutation(
+        ownerUserId,
+        action,
+        queuedAction,
+        writerLeaseCapability,
+        ownerFence,
+      );
+    } catch (error) {
+      this.reportFailure(ownerUserId, action, ownerFence, 'failed', 'queue-enqueue',
+        this.isOwnerFenceCurrent(ownerFence) ? durableLocalWriteReasonFromError(error) : 'owner-stale');
+      throw error;
+    }
+    const { persistedQueue, mutation } = outcome;
     if (!mutation) {
       this.options.warn('ActionQueue durable enqueue 未能生成队列 mutation', {
         entityType: action.entityType,
         entityId: action.entityId,
       });
+      if (!this.options.persistQueueMutationWithRetrySupersession) {
+        this.reportFailure(ownerUserId, action, ownerFence, 'blocked', 'queue-enqueue',
+          this.missingOutcomeReason(ownerFence, persistedQueue));
+      }
       return '';
     }
 
@@ -74,6 +97,10 @@ export class ActionQueueDurableEnqueueController {
 
     if (!persistedQueue) {
       this.warnFailedDurableEnqueue(action, queuedAction, mutation);
+      if (!this.options.persistQueueMutationWithRetrySupersession) {
+        this.reportFailure(ownerUserId, action, ownerFence, 'blocked', 'queue-enqueue',
+          this.missingOutcomeReason(ownerFence, persistedQueue));
+      }
       return '';
     }
 
@@ -104,6 +131,7 @@ export class ActionQueueDurableEnqueueController {
     action: EnqueueParams,
     queuedAction: QueuedAction,
     writerLeaseCapability?: SyncWriterLeaseCapability,
+    ownerFence?: DurableLocalWriteOwnerFence,
   ): Promise<DurableEnqueueMutationOutcome> {
     return persistActionQueueCurrentOwnerEnqueueMutation({
       ownerUserId,
@@ -114,11 +142,62 @@ export class ActionQueueDurableEnqueueController {
       persistQueueMutationWithRetrySupersession:
         this.options.persistQueueMutationWithRetrySupersession,
       ...(writerLeaseCapability ? { writerLeaseCapability } : {}),
+      ...(ownerFence && this.options.reportDurableEnqueueFailure ? {
+        onPersistenceFailure: (reason: DurableLocalWriteReason) =>
+          this.reportFailure(ownerUserId, action, ownerFence, 'failed', 'queue-enqueue', reason),
+      } : {}),
       buildCurrentOwnerEnqueueMutation: (queue, currentAction, currentQueuedAction) =>
         this.options.buildCurrentOwnerEnqueueMutation(queue, currentAction, currentQueuedAction),
     });
   }
 
+  private captureOwnerFence(ownerUserId: string): DurableLocalWriteOwnerFence {
+    try {
+      return this.options.captureDurableEnqueueOwnerFence?.(ownerUserId)
+        ?? (() => this.options.getCurrentOwnerUserId() === ownerUserId);
+    } catch {
+      return () => false;
+    }
+  }
+
+  private isOwnerFenceCurrent(ownerFence: DurableLocalWriteOwnerFence): boolean {
+    try {
+      return ownerFence();
+    } catch {
+      return false;
+    }
+  }
+
+  private missingOutcomeReason(
+    ownerFence: DurableLocalWriteOwnerFence,
+    persistedQueue: QueuedAction[] | null,
+  ): DurableLocalWriteReason {
+    if (!this.isOwnerFenceCurrent(ownerFence)) return 'owner-stale';
+    return persistedQueue ? 'invalid-state' : 'storage-failed';
+  }
+
+  private reportFailure(
+    ownerUserId: string,
+    action: EnqueueParams,
+    ownerFence: DurableLocalWriteOwnerFence,
+    status: DurableLocalWriteBoundaryFailure['status'],
+    stage: DurableLocalWriteBoundaryFailure['stage'],
+    reason: DurableLocalWriteBoundaryFailure['reason'],
+  ): void {
+    const reporter = this.options.reportDurableEnqueueFailure;
+    if (!reporter) return;
+    try {
+      reporter({
+        ownerUserId,
+        stage,
+        reason,
+        entityType: action.entityType,
+        status,
+      }, ownerFence);
+    } catch {
+      // Persistence outcome and the caller-visible result must not depend on telemetry.
+    }
+  }
   private warnFailedDurableEnqueue(
     action: EnqueueParams,
     queuedAction: QueuedAction,
