@@ -10,6 +10,7 @@ import { DisasterBackupService } from './disaster-backup.service';
 import { AuthService } from './auth.service';
 import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import {
   createActionQueueServiceTestInjector,
   resetActionQueueServiceMocks,
@@ -785,6 +786,18 @@ describe('DisasterBackupService', () => {
       });
       const exported = JSON.parse(await blob.text()) as BackupData;
       expect(exported.localState?.actionQueue).toEqual([action]);
+      expect(localStorage.getItem(key)).toBe(JSON.stringify([action]));
+      expect(queue.queueFrozen()).toBe(true);
+      // Diagnostic sink failure must not change the safety-package bytes or release a freeze.
+      const sentry = injector.get(SentryLazyLoaderService);
+      vi.mocked(sentry.captureMessage).mockImplementationOnce(() => { throw new Error('telemetry-unavailable'); });
+      const storageWithFreeze = queue.storage as unknown as { freezeQueueWrites(reason: string): void };
+      expect(() => storageWithFreeze.freezeQueueWrites('quota_exceeded')).not.toThrow();
+      const afterTelemetryFailure = await createLocalBackupService().buildLocalBlob([project], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 0,
+      });
+      const retained = JSON.parse(await afterTelemetryFailure.blob.text()) as BackupData;
+      expect(retained.localState?.actionQueue).toEqual(exported.localState?.actionQueue);
       expect(localStorage.getItem(key)).toBe(JSON.stringify([action]));
       expect(queue.queueFrozen()).toBe(true);
     } finally { queue.reset(); destroyRef.destroy(); resetActionQueueServiceMocks(); }

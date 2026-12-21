@@ -66,8 +66,9 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     getOperationHandler: () => this.operationHandler,
     getStorageKey: () => this.STORAGE_KEY,
     touchQueueState: () => this.touchQueueState(),
-    saveToStorageImmediate: () => this.saveToStorageImmediate(),
-    saveToLocalStorage: () => this.saveToLocalStorageForStoragePressure(),
+    saveToStorageImmediate: item => this.persistNow(undefined, { stage: 'queue-persist', entityType: item?.type ?? this.resolveRetryQueuePersistenceEntityType() }),
+    saveToLocalStorage: item => this.saveToLocalStorageForStoragePressure(item),
+    createPersistenceFailureReporter: (item, expectedOwnerUserId) => this.createRetryQueuePersistenceFailureReporter({ stage: 'queue-persist', entityType: item?.type ?? this.resolveRetryQueuePersistenceEntityType() }, { expectedOwnerUserId }),
     isLocalStorageWritable: () => this.isLocalStorageWritable(),
     enterPressureMode: reason => this.enterPressureMode(reason),
     clearPressureMode: () => this.clearPressureMode(),
@@ -219,7 +220,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     operationHandler: RetryOperationHandler,
   ): Promise<RetryQueueSliceRuntime | RetryQueueSliceResult | null> {
     const normalized = this.normalizeQueueSliceOperationIds(itemsSnapshot);
-    if (normalized.changed && !await this.persistNormalizedQueueSliceOperationIds()) {
+    if (normalized.changed && !await this.persistNormalizedQueueSliceOperationIds(normalized.itemsSnapshot)) {
       return createBlockedRetryQueueSliceResult({
         startedAt, completed: false, reason: 'persistence-failed', queue: this.queue,
       });
@@ -269,12 +270,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     this.touchQueueState();
     return { itemsSnapshot: normalizedItemsSnapshot, changed: true };
   }
-  private async persistNormalizedQueueSliceOperationIds(): Promise<boolean> {
+  private async persistNormalizedQueueSliceOperationIds(itemsSnapshot: readonly RetryQueueItem[]): Promise<boolean> {
     try {
-      const persisted = await this.saveToStorageImmediate();
-      if (!persisted) {
-        this.warn('RetryQueue 切片重放前 operationId 修复未能持久化，暂停本轮重放');
-      }
+      const persisted = await this.persistNow(undefined, { stage: 'queue-persist', entityType: this.resolveRetryQueuePersistenceEntityType(itemsSnapshot) });
+      if (!persisted) this.warn('RetryQueue 切片重放前 operationId 修复未能持久化，暂停本轮重放');
       return persisted;
     } catch (error) {
       this.warn('RetryQueue 切片重放前 operationId 修复持久化异常，暂停本轮重放', error);

@@ -1,6 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createRetryQueueServiceSpecHarness, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
-import { createTask } from './retry-queue-test-data.spec-helpers';
+import { createBlackBoxEntry, createTask } from './retry-queue-test-data.spec-helpers';
 import type { RetryQueueItem, LegacyRetryReviewItem } from './retry-queue.types';
 import { mergeLegacyRetryReviewItems, parseLegacyRetryReviewItems } from '../../../../services/legacy-retry-review-backup.helpers';
 
@@ -10,6 +10,7 @@ describe('legacy review evidence preservation', () => {
   afterEach(async () => { await h.teardown(); });
   const access = () => h.service as unknown as {
     quarantineLegacyRetryItem(item: RetryQueueItem, reason: string): boolean;
+    persistTerminalRetryEvidence(item: RetryQueueItem, reason: string): Promise<boolean>;
     hasUnknownOwnerLegacyReview(): boolean;
     getLegacyReviewItems(): Array<LegacyRetryReviewItem & { retainedVersions?: LegacyRetryReviewItem[] }>;
   };
@@ -110,6 +111,89 @@ describe('legacy review evidence preservation', () => {
     } finally {
       localStorage.setItem = originalSet;
     }
+    expect(h.sentryLazyLoaderMock.captureMessage).toHaveBeenCalledOnce();
+    expect(h.sentryLazyLoaderMock.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          operation: 'retry-queue.persist',
+          stage: 'terminal-evidence',
+          reason: 'readback-mismatch',
+          entityType: 'task',
+        }),
+      }),
+    );
+  });
+
+  it('captures a terminal-evidence quota failure once without changing the retained queue result', async () => {
+    const a = item('terminal-quota');
+    const originalSet = localStorage.setItem.bind(localStorage);
+    const quotaError = Object.assign(new Error('quota exhausted'), { name: 'QuotaExceededError' });
+    h.sentryLazyLoaderMock.captureMessage.mockImplementationOnce(() => {
+      throw new Error('telemetry unavailable');
+    });
+    localStorage.setItem = (() => { throw quotaError; }) as typeof localStorage.setItem;
+    try {
+      await expect(access().persistTerminalRetryEvidence(a, 'permanent-failure')).resolves.toBe(false);
+    } finally {
+      localStorage.setItem = originalSet;
+    }
+    expect(h.sentryLazyLoaderMock.captureMessage).toHaveBeenCalledOnce();
+    expect(h.sentryLazyLoaderMock.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          operation: 'retry-queue.persist',
+          stage: 'terminal-evidence',
+          reason: 'quota-exceeded',
+          entityType: 'task',
+        }),
+      }),
+    );
+  });
+
+  it('captures a current-owner Black Box terminal-evidence persistence failure', async () => {
+    const a = item('terminal-blackbox-failure');
+    a.type = 'blackbox';
+    a.data = createBlackBoxEntry('terminal-blackbox-failure', { syncStatus: 'pending' }) as unknown as RetryQueueItem['data'];
+    h.blackBoxSyncMock.markEntrySyncConflict.mockRejectedValueOnce(new Error('local conflict write failed'));
+
+    await expect(access().persistTerminalRetryEvidence(a, 'permanent-failure')).resolves.toBe(false);
+
+    expect(h.sentryLazyLoaderMock.captureMessage).toHaveBeenCalledOnce();
+    expect(h.sentryLazyLoaderMock.captureMessage).toHaveBeenCalledWith(
+      'Local durable mutation failed',
+      expect.objectContaining({
+        tags: expect.objectContaining({
+          operation: 'retry-queue.persist',
+          stage: 'terminal-evidence',
+          reason: 'storage-failed',
+          entityType: 'blackbox',
+        }),
+      }),
+    );
+  });
+
+  it('keeps a stale-owner Black Box terminal-evidence failure local-only', async () => {
+    const a = item('terminal-blackbox-stale');
+    a.type = 'blackbox';
+    a.data = createBlackBoxEntry('terminal-blackbox-stale', { syncStatus: 'pending' }) as unknown as RetryQueueItem['data'];
+    let rejectWrite!: (reason?: unknown) => void;
+    h.blackBoxSyncMock.markEntrySyncConflict.mockReturnValueOnce(new Promise<void>((_resolve, reject) => {
+      rejectWrite = reject;
+    }));
+
+    const pending = access().persistTerminalRetryEvidence(a, 'permanent-failure');
+    await vi.waitFor(() => expect(h.blackBoxSyncMock.markEntrySyncConflict).toHaveBeenCalledOnce());
+    h.authServiceMock.currentUserId.mockReturnValue('replacement-owner');
+    rejectWrite(new Error('late local conflict write failed'));
+
+    await expect(pending).resolves.toBe(false);
+    expect(h.sentryLazyLoaderMock.captureMessage).not.toHaveBeenCalled();
+    expect(h.loggerCategory.warn).toHaveBeenCalledWith(
+      '黑匣子终止态重试项本地 conflict 修复失败',
+      expect.objectContaining({ reason: 'permanent-failure' }),
+    );
   });
 
   it('a readback that cannot see the written evidence keeps the quarantine unconfirmed', () => {

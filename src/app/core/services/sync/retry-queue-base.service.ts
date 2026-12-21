@@ -9,6 +9,14 @@ import { SyncWriterLeaseService } from '../../../../services/sync-writer-lease.s
 import { SYNC_CONFIG } from '../../../../config';
 import { AUTH_CONFIG } from '../../../../config/auth.config';
 import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
+import {
+  captureDurableLocalWriteFailure,
+  durableLocalWriteReasonFromError,
+  shouldCaptureDurableLocalWriteFailure,
+  type DurableLocalWriteReason,
+  type DurableLocalWriteStage,
+  type DurableLocalWriteStatus,
+} from '../../../../services/durable-local-write-failure-telemetry';
 import { createDerivedSyncOperationId, createSyncOperationId, isSyncOperationId } from '../../../../utils/sync-operation-id';
 import { isValidUUID } from '../../../../utils/validation';
 import {
@@ -223,6 +231,19 @@ function isRetryQueueCompletionMarkerRecord(
     && Number.isFinite(record.completedAt);
 }
 
+export interface RetryQueuePersistBoundaryContext {
+  stage: DurableLocalWriteStage;
+  entityType?: string;
+}
+
+export interface RetryQueuePersistenceFailureSignal {
+  stage?: DurableLocalWriteStage;
+  reason: DurableLocalWriteReason;
+}
+
+export type RetryQueuePersistenceFailureReporter = (
+  failure: RetryQueuePersistenceFailureSignal,
+) => void;
 export interface RetryQueueLocalStorageSaveOptions {
   unresolvedIdbFallback?: boolean;
   allowExpectedSupersession?: boolean;
@@ -363,6 +384,8 @@ export abstract class RetryQueueBase {
 
   /** saveToStorage 防抖定时器，避免高频 IDB 写入风暴 */
   protected saveDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Owner/session fence captured when the debounce snapshot was scheduled. */
+  protected saveDebounceOwnerSession: { ownerUserId: string; epoch: number } | null = null;
   protected readonly SAVE_DEBOUNCE_MS = 500;
 
   /** 持久化 key */
@@ -402,6 +425,107 @@ export abstract class RetryQueueBase {
       && session.ownerUserId === this.getCurrentOwnerUserId();
   }
 
+  protected resolveRetryQueuePersistenceEntityType(
+    items: readonly Pick<RetryQueueItem, 'type'>[] = this.getPersistedItems(),
+  ): string {
+    const types = new Set<string>();
+    for (const item of items) {
+      if (typeof item?.type === 'string' && item.type.length > 0) {
+        types.add(item.type);
+      }
+    }
+    return types.size === 1 ? [...types][0] : 'unknown';
+  }
+
+  protected createRetryQueuePersistenceFailureReporter(
+    boundary: RetryQueuePersistBoundaryContext,
+    options: {
+      session?: { ownerUserId: string; epoch: number };
+      expectedOwnerUserId?: string;
+    } = {},
+  ): RetryQueuePersistenceFailureReporter {
+    const session = options.session ?? this.captureOwnerSession();
+    const ownerMatches = options.expectedOwnerUserId === undefined
+      || session.ownerUserId === options.expectedOwnerUserId;
+    return failure => {
+      if (!ownerMatches) return;
+      try {
+        this.captureDurableRetryQueueFailure(session, {
+          stage: failure.stage ?? boundary.stage,
+          reason: failure.reason,
+          entityType: boundary.entityType ?? 'unknown',
+        });
+      } catch {
+        // Telemetry must never alter persistence results or exception propagation.
+      }
+    };
+  }
+
+  protected durablePersistenceReasonFromError(
+    error: unknown,
+    fallback: DurableLocalWriteReason = 'storage-failed',
+  ): DurableLocalWriteReason {
+    const reason = durableLocalWriteReasonFromError(error);
+    return reason === 'generic-error' || reason === 'unknown' ? fallback : reason;
+  }
+
+  protected saveToLocalStorageWithFinalReport(
+    options: RetryQueueLocalStorageSaveOptions,
+    boundary: RetryQueuePersistBoundaryContext,
+    session: { ownerUserId: string; epoch: number } = this.captureOwnerSession(),
+  ): boolean {
+    let reported = false;
+    const reportFailure = this.createRetryQueuePersistenceFailureReporter(boundary, { session });
+    const reportOnce: RetryQueuePersistenceFailureReporter = failure => {
+      reported = true;
+      reportFailure(failure);
+    };
+    try {
+      const saved = this.saveToLocalStorage(options, reportOnce);
+      if (!saved && !reported) {
+        const unconfirmedRemoval = options.applyLocallyRemoved === false
+          && (options.pendingRemovalIds?.size ?? 0) > 0;
+        reportOnce({
+          stage: unconfirmedRemoval ? 'storage-readback' : boundary.stage,
+          reason: unconfirmedRemoval ? 'readback-mismatch' : 'storage-failed',
+        });
+      }
+      return saved;
+    } catch (error) {
+      if (!reported) {
+        reportOnce({
+          stage: boundary.stage,
+          reason: this.durablePersistenceReasonFromError(error),
+        });
+      }
+      throw error;
+    }
+  }
+
+  protected captureDurableRetryQueueFailure(
+    session: { ownerUserId: string; epoch: number },
+    failure: {
+      stage: DurableLocalWriteStage;
+      reason: DurableLocalWriteReason;
+      entityType?: string;
+      status?: DurableLocalWriteStatus;
+    },
+  ): boolean {
+    try {
+      if (!shouldCaptureDurableLocalWriteFailure(failure.reason)) return false;
+      if (!this.isOwnerSessionCurrent(session)) return false;
+      captureDurableLocalWriteFailure(this.sentryLazyLoader, {
+        operation: 'retry-queue.persist',
+        stage: failure.stage,
+        reason: failure.reason,
+        entityType: failure.entityType ?? 'unknown',
+        status: failure.status ?? 'failed',
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
   protected advanceOwnerSessionEpoch(): void {
     this.ownerSessionEpoch += 1;
   }
@@ -949,6 +1073,10 @@ export abstract class RetryQueueBase {
     if (restoredItems.length === 0) {
       return 0;
     }
+    const boundary: RetryQueuePersistBoundaryContext = {
+      stage: 'queue-persist',
+      entityType: this.resolveRetryQueuePersistenceEntityType(restoredItems),
+    };
 
     if (this.getCurrentOwnerUserId() !== ownerUserId) {
       return 0;
@@ -1015,7 +1143,7 @@ export abstract class RetryQueueBase {
 
       let saved = false;
       try {
-        saved = await this.saveToStorageImmediate();
+        saved = await this.persistNow(undefined, boundary);
       } catch {
         saved = false;
       }
@@ -2419,17 +2547,23 @@ export abstract class RetryQueueBase {
     this.clearCapturedPendingLocalRemovalTokens(capturedForRequest);
   }
 
-  protected abstract saveToStorage(): void;
-  protected abstract saveToStorageImmediate(): Promise<boolean>;
-  protected abstract saveToStorageSync(): void;
-  protected abstract saveToLocalStorage(options?: RetryQueueLocalStorageSaveOptions): boolean;
+  protected abstract saveToStorage(options?: { reportFailure?: boolean }): void;
+  protected abstract saveToStorageImmediate(
+    pendingRemovalIds?: ReadonlySet<string>,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
+  ): Promise<boolean>;
+  protected abstract saveToStorageSync(options?: { reportFailure?: boolean }): void;
+  protected abstract saveToLocalStorage(
+    options?: RetryQueueLocalStorageSaveOptions,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
+  ): boolean;
   protected abstract initDb(): Promise<IDBDatabase | null>;
   protected abstract loadFromStorage(): Promise<void>;
-  abstract persistNow(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean>;
+  abstract persistNow(pendingRemovalIds?: ReadonlySet<string>, boundary?: RetryQueuePersistBoundaryContext): Promise<boolean>;
   abstract closeStorageConnections(): Promise<void>;
   abstract processQueue(maxItems?: number, manualTrigger?: boolean): Promise<RetryQueueSliceResult>;
   abstract processQueueSlice(options?: RetryQueueSliceOptions): Promise<RetryQueueSliceResult>;
-  abstract checkCapacityWarning(): void;
+  abstract checkCapacityWarning(options?: { reportStorageRecoveryFailure?: boolean }): void;
   abstract getTypeBreakdown(): Record<string, number>;
   abstract refreshLegacyReviewCount(): void;
   protected abstract reportEnqueueRejected(
@@ -2438,7 +2572,10 @@ export abstract class RetryQueueBase {
     dataId: string,
     reason: string,
   ): void;
-  protected abstract tryRecoverQueueFullPressure(force?: boolean): void;
+  protected abstract tryRecoverQueueFullPressure(
+    force?: boolean,
+    reportStorageRecoveryFailure?: boolean,
+  ): void;
   protected abstract enterPressureMode(reason: string): void;
   protected abstract clearPressureMode(): void;
   protected abstract triggerEmergencyProcessQueue(trigger: 'queue_full' | 'pressure_reject' | 'high_watermark'): void;

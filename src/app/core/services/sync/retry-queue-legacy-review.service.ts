@@ -22,6 +22,10 @@ import { isValidUUID } from '../../../../utils/validation';
 import { localBackupUiRestoreWriterQuiescence } from '../../../../services/local-backup-ui-restore-writer-quiescence.service';
 import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import {
+  durableLocalWriteReasonFromError,
+  type DurableLocalWriteReason,
+} from '../../../../services/durable-local-write-failure-telemetry';
+import {
   LEGACY_UNKNOWN_OWNER_USER_ID,
   type LegacyRetryReviewArchiveRecord,
   type LegacyRetryReviewEntry,
@@ -655,10 +659,16 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       return true;
     }
 
+    const session = this.captureOwnerSession();
     try {
       await this.blackBoxSync.markEntrySyncConflict(item.data);
       return true;
     } catch (error) {
+      this.captureTerminalRetryEvidenceFailure(
+        session,
+        item,
+        this.legacyReviewFailureReasonFromError(error),
+      );
       this.logger.warn('黑匣子终止态重试项本地 conflict 修复失败', {
         queueItemId: item.id,
         entryId: item.data.id,
@@ -677,10 +687,40 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     return this.quarantineLegacyRetryItem(item, reason, !this.conflictCenterCaptured.has(item));
   }
 
+  private legacyReviewFailureReasonFromError(
+    error: unknown,
+    fallback: DurableLocalWriteReason = 'storage-failed',
+  ): DurableLocalWriteReason {
+    if (error instanceof SyntaxError) return 'corrupt-metadata';
+    const reason = durableLocalWriteReasonFromError(error);
+    return reason === 'generic-error' || reason === 'unknown' ? fallback : reason;
+  }
+
+  private captureTerminalRetryEvidenceFailure(
+    session: { ownerUserId: string; epoch: number },
+    item: RetryQueueItem,
+    reason: DurableLocalWriteReason,
+  ): void {
+    try {
+      // Never attribute terminal-evidence failures for a foreign or unknown owner
+      // to the currently signed-in session.
+      if (!item.sourceUserId || item.sourceUserId !== session.ownerUserId) return;
+      this.captureDurableRetryQueueFailure(session, {
+        stage: 'terminal-evidence',
+        reason,
+        entityType: item.type,
+      });
+    } catch {
+      // Telemetry must not alter quarantine results or exception propagation.
+    }
+  }
+
 
   protected quarantineLegacyRetryItem(item: RetryQueueItem, reason: string, notify = true): boolean {
+    const session = this.captureOwnerSession();
     const expectedFingerprint = buildMutationFingerprint(item);
     if (expectedFingerprint === null) {
+      this.captureTerminalRetryEvidenceFailure(session, item, 'serialization-failed');
       this.logger.warn('保存 legacy retry 隔离记录失败：载荷无法通过无损 JSON 镜像校验', {
         itemId: item.id,
         reason,
@@ -696,6 +736,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     };
 
     if (typeof localStorage === 'undefined') {
+      this.captureTerminalRetryEvidenceFailure(session, item, 'unsupported');
       this.logger.warn('保存 legacy retry 隔离记录失败：localStorage 不可用', {
         itemId: item.id,
         reason,
@@ -707,7 +748,12 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     try {
       const existing = localStorage.getItem(key);
       const records = existing ? JSON.parse(existing) as Array<LegacyRetryReviewItem & { retainedVersions?: LegacyRetryReviewItem[] }> : [];
-      if (!Array.isArray(records)) throw new Error('legacy review storage is not an array');
+      if (!Array.isArray(records)) {
+        const shapeError = new Error('legacy review storage is not an array');
+        this.captureTerminalRetryEvidenceFailure(session, item, 'corrupt-metadata');
+        this.logger.warn('保存 legacy retry 隔离记录失败', { error: shapeError, itemId: item.id, reason });
+        return false;
+      }
       const previous = records.find(entry => entry.item.id === item.id);
       if (previous) {
         const versions = [previous, ...(previous.retainedVersions ?? [])];
@@ -733,6 +779,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       // Never overwrite quarantine bytes with a lossy JSON projection (for example
       // a Map/Set/Date payload becoming {}); the caller will keep the source row.
       if (!this.hasMatchingLegacyReviewRecord(roundTrip, item, reason)) {
+        this.captureTerminalRetryEvidenceFailure(session, item, 'serialization-failed');
         this.logger.warn('保存 legacy retry 隔离记录失败：JSON 往返后证据指纹不一致', {
           itemId: item.id,
           reason,
@@ -741,6 +788,11 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       }
       localStorage.setItem(key, serialized);
     } catch (error) {
+      this.captureTerminalRetryEvidenceFailure(
+        session,
+        item,
+        this.legacyReviewFailureReasonFromError(error),
+      );
       this.logger.warn('保存 legacy retry 隔离记录失败', { error, itemId: item.id, reason });
       return false;
     }
@@ -749,6 +801,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     // tab overwriting, storage shims). Only a readback of the exact evidence may
     // authorize the caller to drop the active queue row.
     if (!this.isLegacyReviewQuarantinePersisted(key, item, reason)) {
+      this.captureTerminalRetryEvidenceFailure(session, item, 'readback-mismatch');
       this.logger.warn('保存 legacy retry 隔离记录后读回不一致，保留原始行等待重试', {
         itemId: item.id,
         type: item.type,

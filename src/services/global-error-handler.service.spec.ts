@@ -67,6 +67,23 @@ describe('GlobalErrorHandler', () => {
     expect(service).toBeTruthy();
   });
 
+  it('reports handled recoverable failures without showing another user error', () => {
+    const error = new Error('restore evidence unavailable');
+    service.handleError(error, ErrorSeverity.RECOVERABLE);
+    expect(sentryLoaderSpy.captureException).toHaveBeenCalledWith(error, expect.objectContaining({ severity: 'recoverable' }));
+    expect(toastSpy.error).not.toHaveBeenCalled();
+    expect(routerSpy.navigate).not.toHaveBeenCalled();
+  });
+
+  it('preserves the original source stack for a silent non-network failure while offline', () => {
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    const error = new TypeError('task projection unavailable');
+    error.stack = 'TypeError: task projection unavailable\n at commit (https://nanoflow.pages.dev/chunk-TEST.js:1:9)';
+    service.handleError(error);
+    expect(sentryLoaderSpy.captureException).toHaveBeenCalledWith(error, expect.objectContaining({ severity: 'silent' }));
+    expect(toastSpy.error).not.toHaveBeenCalled();
+  });
+
   it('should handle chunk load error by reloading page', () => {
     // Mock window.location.reload
     const reloadSpy = vi.fn();

@@ -582,6 +582,55 @@ describe('TaskRecordTrackingService', () => {
       })));
     });
 
+    it('captures a safe pre-commit failure event for a blocked local mutation result', async () => {
+      const project = createProject({
+        tasks: [
+          createTask({
+            id: 'task-telemetry-blocked',
+            title: 'Before',
+            updatedAt: '2026-06-13T00:00:00.000Z',
+          }),
+        ],
+      });
+      mockProjectState.activeProject.mockReturnValue(project);
+      mockActionQueue.commitLocalMutationDurablyForOwner.mockResolvedValueOnce({
+        status: 'blocked',
+        stage: 'before-reserve',
+        reason: 'queue-frozen',
+      });
+
+      await expect(service.recordAndUpdate((currentProject) => ({
+        ...currentProject,
+        tasks: currentProject.tasks.map(task => task.id === 'task-telemetry-blocked'
+          ? { ...task, title: 'After', updatedAt: '2026-06-13T01:00:00.000Z' }
+          : task),
+      }))).resolves.toBe(false);
+
+      const options = harness.mockSentryLazyLoader.captureMessage.mock.calls[0]?.[1];
+      expect(harness.mockSentryLazyLoader.captureMessage).toHaveBeenCalledWith(
+        'Local durable mutation failed',
+        expect.objectContaining({
+          level: 'error',
+          tags: {
+            eventType: 'local_persistence_failure',
+          operation: 'task-record.durable-commit',
+            stage: 'before-reserve',
+            reason: 'queue-frozen',
+            entityType: 'task',
+          },
+          fingerprint: [
+            'Local durable mutation failed',
+            'local_persistence_failure',
+          'task-record.durable-commit',
+            'before-reserve',
+            'queue-frozen',
+            'task',
+          ],
+        }),
+      );
+      expect(options).not.toHaveProperty('extra');
+    });
+
     it('should leave the local task mutation uncommitted when durable outbox write fails', async () => {
       mockActionQueue.enqueueDurably.mockResolvedValueOnce('');
       const beforeTask = createTask({
@@ -755,6 +804,7 @@ describe('TaskRecordTrackingService', () => {
     mockAuthService: () => harness.mockAuthService,
     mockLoggerCategory: () => mockLoggerCategory,
     mockToastService: () => mockToastService,
+    mockSentryLazyLoader: () => harness.mockSentryLazyLoader,
   });
   registerTaskRecordTrackingSyncResultSpecs({
     service: () => service,

@@ -9,6 +9,9 @@ source_paths:
   - src/services/conflict-*.ts
   - src/config/sync.config.ts
   - src/utils/browser-network-suspension.ts
+  - src/services/task-record-tracking.service.ts
+  - src/services/project-operation.service.ts
+  - src/services/durable-local-write-failure-telemetry.ts
 ---
 
 # Sync Debugging Runbook
@@ -26,6 +29,33 @@ Manual RetryQueue calls use a 10-item / 15-second slice budget, checked between 
 Browser resume protection is bounded. Hidden, online, and BFCache resume signals may arm a short grace period, but classifying an internal suspension error never starts or extends it. Manual retry waits only for the current grace to end and then enters the normal queue budget; it does not renew that grace.
 
 When replay is deferred or readback remains unproven, retain the RetryQueue/ActionQueue identity and original payload for a later reconciliation. A local error, failed request, or non-success status is not proof that the cloud write failed because the request may already have applied remotely. Do not clear site data to force a transition; reconcile the retained operation before claiming either success or failure.
+
+### Durable local-write failure evidence
+
+Task-structure and project-operation local persistence failures emit one fixed issue message and operational-log mirror, `Local durable mutation failed`, only at durable pre-commit boundaries. Its allowlisted tags are `eventType=local_persistence_failure`, `stage`, `reason`, `entityType`, and `operation`; it does not include payload, content, IDs, or arbitrary error text. Use the tags to distinguish `queue-frozen`/`storage-failed` from owner incarnation loss, retry-supersession or restore fencing, unsupported storage, and quota errors. The original local logger retains the native error for local diagnosis.
+
+### Monitoring coverage and quota policy (2026-12-21)
+
+| Boundary | Evidence and regression seam |
+| --- | --- |
+| Task/connection/structure durable commit and local snapshot | `task-record-tracking.service.spec.ts`: result stage/reason, unchanged UI on failure, stale-owner suppression |
+| Project create/update/delete/import snapshot | `project-operation.service.spec.ts`: rollback, exportable original state, owner switch |
+| ActionQueue enqueue, including attachments/preferences/focus/routine entries | Shared enqueue observer; current owner uses the strict supersession persistence path, not the legacy non-strict method. `action-queue.service.spec.ts` verifies actual strict failure, lease contention and protected restore |
+| Queue storage freeze | `action-queue-storage.service.spec.ts` and `disaster-backup.service.spec.ts`: one transition event; export retained even when telemetry throws |
+| RetryQueue durable write/removal and terminal evidence | `retry-queue-durable-telemetry.spec.ts`, `retry-queue-legacy-review-preservation.spec.ts`: final failure only, fallback success stays local, IDB transaction abort is a storage failure, stale session never inherits replacement owner |
+| Uncaught startup/window/promise/Angular failures | Existing startup buffer, SDK global handlers and `GlobalErrorHandler`; persistent chunk recovery failures bypass initial recovery-noise filtering |
+| SDK import failure/offline delivery | `sentry-lazy-loader.service.spec.ts`: bounded retry, capture-time owner, offline diagnostic-only transport. Replay bypasses the offline wrapper because the SDK otherwise queues it before `shouldStore` |
+| Production source attribution | Manual production upload builds hidden JS maps, stages them privately, uploads release-bound artifacts to `dde-tj/nanoflow`, strips maps before deploy, then validates public artifacts |
+
+Errors use `sampleRate=1` **before** bounded deduplication: at most 60 distinct events per minute per page, one representative per key per minute, 256 tracked keys. Structured Logs permit only the local-persistence allowlist and 30 keys/minute. Repeats are counted locally; the next eligible error includes the suppressed count. Trace sampling remains 5%, session Replay is 0%, error Replay is 10%; console payloads are not mirrored into Logs. These are per-page controls, not an organization-wide billing cap. Offline storage has 30 envelope slots and may be unavailable/full; it is best effort and never shares business queue tables.
+
+Expected offline, explicit cancellation, stale owner and writer contention remain local diagnostics. Generic fetch, unexpected constraint violations and unexpected IndexedDB aborts must not be globally ignored merely by message/name. Inherited business entity IDs/payloads are scrubbed; local-persistence events additionally discard arbitrary inherited context and breadcrumbs.
+
+Source maps are never public artifacts. The production workflow requires a valid browser DSN and a step-scoped CI `SENTRY_AUTH_TOKEN`; an absent token or failed private upload blocks release instead of silently deploying without symbolication. No post-build debug-ID injection is used: release + upload URLs match the exact already-hashed JS, preserving Angular service-worker integrity. Official references checked through Context7: `/getsentry/sentry-javascript/10.32.1` (v10 top-level Logs settings) and `/getsentry/sentry-cli` (release/URL hidden-map matching, validation and upload). Runtime lockfile version must still be checked separately.
+
+Known boundaries: a hard renderer crash/OOM, JS disabled, a blocked ingest endpoint, permanent offline/IDB denial, exhausted server quota, SDK never loading, and server-only errors without server instrumentation cannot be guaranteed captured by a browser SDK. No client event query can establish absence of these failures. Release closure requires an authenticated browser flow, a deliberately tagged safe telemetry receipt, private sourcemap readback and release-scoped issue/log/drop queries; unit tests alone are not production proof. Never promise every future error is observable or infer screenshot quota exhaustion from a generic save-failure toast.
+
+`queue-frozen` is a storage/readback fail-closed state, not a generic label for every failed local mutation. Owner restoration, restore barriers, writer/lease contention, and unsupported capabilities can block or defer the same write without proving quota exhaustion. Do not unfreeze, clear queues, or discard evidence merely to obtain a different status; first preserve the queue/evidence and identify the emitted stage and reason.
 
 An exact task queue-only replay that cannot complete its durable handoff must enter durable deferred settlement rather than returning a fake `retry-scheduled` result and stopping every later action. Preserve its action/operation/payload identity, retain retry count for a controlled deferral, and schedule backoff. Independent actions may continue; dependents of a deferred create remain paused. Failed local settlement still stops the pass. ActionQueue passes process at most 8 attempts / 15 seconds between operations and schedule a fenced continuation after releasing the lease; no processor is raced against a timer or allowed to keep writing after lease release. A retained first batch must not starve unseen later rows.
 

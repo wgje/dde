@@ -5,6 +5,7 @@ import {
   SYNC_WRITER_LEASE_WAIT_MS,
   type RetryOperationHandler,
   type RetryQueueCapacityDiagnostics,
+  type RetryQueueItem,
   type RetryableEntityType,
   type RetryableOperation,
 } from './retry-queue.types';
@@ -30,13 +31,15 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
    * - 85%: warning toast
    * - 95%: error toast（严重告警）
    */
-  checkCapacityWarning(): void {
+  checkCapacityWarning(options: { reportStorageRecoveryFailure?: boolean } = {}): void {
     const currentSize = this.queue.length;
     const threshold = Math.floor(this.maxQueueSize * this.WARNING_THRESHOLD);
     const now = Date.now();
 
     // 低于阈值，恢复正常状态
-    if (currentSize < threshold) return this.handleCapacityRecovered(currentSize);
+    if (currentSize < threshold) {
+      return this.handleCapacityRecovered(currentSize, options.reportStorageRecoveryFailure !== false);
+    }
 
     const percentUsed = Math.round((currentSize / this.maxQueueSize) * 100);
     this.forceProcessQueueAtHighWatermark(percentUsed, now);
@@ -57,12 +60,12 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
     }, cooldownPassed);
   }
 
-  protected handleCapacityRecovered(currentSize: number): void {
+  protected handleCapacityRecovered(currentSize: number, reportStorageRecoveryFailure = true): void {
     if (this.lastWarningPercent > 0) {
       this.lastWarningPercent = 0;
       this.safeCapacityInfo('队列容量恢复正常', { currentSize, maxSize: this.maxQueueSize });
     }
-    this.tryRecoverQueueFullPressure(true);
+    this.tryRecoverQueueFullPressure(true, reportStorageRecoveryFailure);
   }
 
   protected forceProcessQueueAtHighWatermark(percentUsed: number, now: number): void {
@@ -152,7 +155,10 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
     this.safeCapacitySetPressureTag('false');
   }
 
-  protected tryRecoverQueueFullPressure(force = false): void {
+  protected tryRecoverQueueFullPressure(
+    force = false,
+    reportStorageRecoveryFailure = true,
+  ): void {
     if (!this.queuePressure()) {
       return;
     }
@@ -190,7 +196,7 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
       return;
     }
 
-    this.saveToLocalStorageForStoragePressure();
+    this.saveToLocalStorageForStoragePressure(undefined, reportStorageRecoveryFailure);
     if (!this.queuePressure()) {
       this.safeCapacityInfo('存储压力已恢复，重试队列重新开放入队', { pressureReason });
     }
@@ -198,11 +204,20 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
 
   protected recoverUnknownOutcomeStoragePressure(): void {}
 
-  protected saveToLocalStorageForStoragePressure(): boolean {
-    return this.saveToLocalStorage({
+  protected saveToLocalStorageForStoragePressure(
+    contextItem?: RetryQueueItem,
+    reportFailure = true,
+  ): boolean {
+    const options = {
       unresolvedIdbFallback: true,
       applyLocallyRemoved: false,
       pendingRemovalIds: this.capturePendingLocalRemovalIds(),
+    };
+    if (!reportFailure) return this.saveToLocalStorage(options, () => undefined);
+    if (!contextItem) return this.saveToLocalStorage(options);
+    return this.saveToLocalStorageWithFinalReport(options, {
+      stage: 'queue-persist',
+      entityType: contextItem.type,
     });
   }
 

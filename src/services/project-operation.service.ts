@@ -22,6 +22,12 @@ import { LayoutService } from './layout.service';
 import { ToastService } from './toast.service';
 import { WriteGuardService } from './write-guard.service';
 import { AuthService } from './auth.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
+import {
+  captureDurableLocalWriteFailure,
+  durableLocalWriteReasonFromError,
+  type DurableLocalWriteOperation,
+} from './durable-local-write-failure-telemetry';
 import type { ConflictResolutionFailureView, RemoteTombstoneResolutionRequest } from './project-operation-conflict.types';
 import type { ConflictResolutionFingerprint } from './project-operation-conflict-fingerprint';
 import type { ConflictRecord } from './conflict-storage.service';
@@ -55,6 +61,7 @@ export class ProjectOperationService {
   private readonly toastService = inject(ToastService);
   private readonly writeGuard = inject(WriteGuardService);
   private readonly authService = inject(AuthService);
+  private readonly sentryLazyLoader = inject(SentryLazyLoaderService, { optional: true });
   private readonly projectConflict = inject(ProjectOperationConflictService);
 
   private captureSessionContext(): ProjectOperationSessionContext {
@@ -132,6 +139,7 @@ export class ProjectOperationService {
         queueErrorMessage,
         sessionContext,
         nextProjects,
+        'project-operation.update',
       );
       if (failure) {
         return failure;
@@ -158,12 +166,15 @@ export class ProjectOperationService {
     queueErrorMessage: string,
     sessionContext: ProjectOperationSessionContext,
     nextProjects: Project[] | undefined,
+    operation: DurableLocalWriteOperation,
   ): Promise<{ success: false; error: string } | null> {
     const userId = sessionContext.userId;
     const isCloudBackedUser = !!userId && userId !== AUTH_CONFIG.LOCAL_MODE_USER_ID;
     if (!isCloudBackedUser) {
       return nextProjects
-        ? this.persistProjectSnapshotBeforeCommit(snapshotId, nextProjects, sessionContext)
+        ? this.persistProjectSnapshotBeforeCommit(
+          snapshotId, nextProjects, sessionContext, { operation },
+        )
         : null;
     }
 
@@ -180,6 +191,10 @@ export class ProjectOperationService {
       return this.discardStaleProjectOperation(snapshotId);
     }
     if (!actionId) {
+      captureDurableLocalWriteFailure(this.sentryLazyLoader, {
+        operation, stage: 'queue-enqueue', reason: 'enqueue-returned-empty',
+        entityType: 'project', status: 'blocked',
+      });
       this.optimisticState.rollbackSnapshot(snapshotId, false);
       this.toastService.error('本地保存失败', `${queueErrorMessage}，请释放浏览器存储空间后重试`);
       this.projectData.saveOfflineSnapshot(
@@ -194,7 +209,7 @@ export class ProjectOperationService {
         snapshotId,
         nextProjects,
         sessionContext,
-        { queuedActionId: actionId },
+        { queuedActionId: actionId, operation },
       )
       : null;
   }
@@ -228,7 +243,11 @@ export class ProjectOperationService {
     snapshotId: string,
     nextProjects: Project[],
     sessionContext: ProjectOperationSessionContext,
-    options: { queuedActionId?: string; canPublishUi?: () => boolean } = {},
+    options: {
+      queuedActionId?: string;
+      canPublishUi?: () => boolean;
+      operation?: DurableLocalWriteOperation;
+    } = {},
   ): Promise<{ success: false; error: string } | null> {
     if (!this.isSessionContextCurrent(sessionContext)) {
       return this.discardStaleProjectOperation(snapshotId);
@@ -243,10 +262,16 @@ export class ProjectOperationService {
         return this.discardStaleProjectOperation(snapshotId);
       }
       return null;
-    } catch {
+    } catch (error) {
       if (!this.isSessionContextCurrent(sessionContext)) {
         return this.discardStaleProjectOperation(snapshotId);
       }
+      const operation = options.operation ?? 'project-operation.update';
+      const reason = durableLocalWriteReasonFromError(error);
+      captureDurableLocalWriteFailure(this.sentryLazyLoader, {
+        operation, stage: 'offline-snapshot', reason,
+        entityType: 'project', status: 'failed',
+      });
       this.discardQueuedAction(options.queuedActionId);
       if (options.canPublishUi?.() === false) this.optimisticState.discardSnapshot(snapshotId);
       else {
@@ -256,6 +281,7 @@ export class ProjectOperationService {
       return { success: false, error: '离线快照未能写入' };
     }
   }
+
 
   private discardQueuedAction(actionId: string | undefined): void {
     if (!actionId) {
@@ -329,6 +355,10 @@ export class ProjectOperationService {
         return this.discardStaleProjectOperation(snapshot.id);
       }
       if (!actionId) {
+        captureDurableLocalWriteFailure(this.sentryLazyLoader, {
+          operation: 'project-operation.create', stage: 'queue-enqueue',
+          reason: 'enqueue-returned-empty', entityType: 'project', status: 'blocked',
+        });
         this.optimisticState.rollbackSnapshot(snapshot.id, false);
         this.toastService.error('本地保存失败', '离线同步队列未能写入，请释放浏览器存储空间后重试');
         return { success: false, error: '离线同步队列未能写入' };
@@ -339,7 +369,7 @@ export class ProjectOperationService {
       snapshot.id,
       nextProjects,
       sessionContext,
-      { queuedActionId: isCloudBackedUser ? actionId : undefined },
+      { queuedActionId: isCloudBackedUser ? actionId : undefined, operation: 'project-operation.create' },
     );
     if (snapshotFailure) {
       return snapshotFailure;
@@ -401,6 +431,10 @@ export class ProjectOperationService {
         return this.discardStaleProjectOperation(snapshot.id);
       }
       if (!actionId) {
+        captureDurableLocalWriteFailure(this.sentryLazyLoader, {
+          operation: 'project-operation.delete', stage: 'queue-enqueue',
+          reason: 'enqueue-returned-empty', entityType: 'project', status: 'blocked',
+        });
         if (options.canPublishUi?.() === false) this.optimisticState.discardSnapshot(snapshot.id);
         else {
           this.optimisticState.rollbackSnapshot(snapshot.id, false);
@@ -418,7 +452,11 @@ export class ProjectOperationService {
       snapshot.id,
       remainingProjects,
       sessionContext,
-      { queuedActionId: isCloudBackedUser ? actionId : undefined, canPublishUi: options.canPublishUi },
+      {
+        queuedActionId: isCloudBackedUser ? actionId : undefined,
+        canPublishUi: options.canPublishUi,
+        operation: 'project-operation.delete',
+      },
     );
     if (snapshotFailure) {
       return snapshotFailure;
@@ -559,6 +597,7 @@ export class ProjectOperationService {
       snapshotId,
       upsertProjectUpdater(this.currentProjects()),
       sessionContext,
+      { operation: 'project-operation.import' },
     );
     if (failure) {
       return failure;
@@ -598,6 +637,10 @@ export class ProjectOperationService {
       return this.discardStaleProjectOperation(snapshotId);
     }
     if (!actionId) {
+      captureDurableLocalWriteFailure(this.sentryLazyLoader, {
+        operation: 'project-operation.import', stage: 'queue-enqueue',
+        reason: 'enqueue-returned-empty', entityType: 'project', status: 'blocked',
+      });
       this.optimisticState.rollbackSnapshot(snapshotId, false);
       this.toastService.error('本地保存失败', '离线导入队列未能写入，请释放浏览器存储空间后重试');
       this.projectData.saveOfflineSnapshot(this.currentProjects(), userId);
@@ -607,7 +650,7 @@ export class ProjectOperationService {
       snapshotId,
       this.upsertProjectList(this.currentProjects(), localProject),
       sessionContext,
-      { queuedActionId: actionId },
+      { queuedActionId: actionId, operation: 'project-operation.import' },
     );
     if (snapshotFailure) {
       return snapshotFailure;

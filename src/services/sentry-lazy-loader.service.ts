@@ -6,6 +6,7 @@ import {
   isBrowserNetworkSuspendedWindow,
 } from '../utils/browser-network-suspension';
 import * as sentryTelemetry from './sentry-lazy-loader-telemetry.helpers';
+import { SentryEventBudget } from './sentry-event-budget';
 
 /**
  * Sentry 客户端类型定义
@@ -15,6 +16,8 @@ interface SentryModule {
   init: typeof import('@sentry/angular').init;
   browserTracingIntegration: typeof import('@sentry/angular').browserTracingIntegration;
   replayIntegration: typeof import('@sentry/angular').replayIntegration;
+  makeBrowserOfflineTransport: typeof import('@sentry/angular').makeBrowserOfflineTransport;
+  makeFetchTransport: typeof import('@sentry/angular').makeFetchTransport;
   captureException: typeof import('@sentry/angular').captureException;
   captureMessage: typeof import('@sentry/angular').captureMessage;
   withScope: typeof import('@sentry/angular').withScope;
@@ -24,6 +27,7 @@ interface SentryModule {
   setExtra: typeof import('@sentry/angular').setExtra;
   addBreadcrumb: typeof import('@sentry/angular').addBreadcrumb;
   setMeasurement: typeof import('@sentry/angular').setMeasurement;
+  logger: typeof import('@sentry/angular').logger;
 }
 
 type SentryInitOptions = Parameters<SentryModule['init']>[0];
@@ -50,6 +54,7 @@ interface PendingExceptionEvent {
   error: unknown;
   context?: Record<string, unknown>;
   timestamp: number;
+  capturedUser?: { id: string } | null;
 }
 
 /**
@@ -60,6 +65,7 @@ interface PendingMessageEvent {
   message: string;
   options?: CaptureMessageOptions;
   timestamp: number;
+  capturedUser?: { id: string } | null;
 }
 
 type PendingSentryEvent = PendingExceptionEvent | PendingMessageEvent;
@@ -117,10 +123,16 @@ export class SentryLazyLoaderService {
   
   /** 初始化 Promise（防止重复初始化） */
   private initPromise: Promise<void> | null = null;
+  private initRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  private initFailures = 0;
+  private nextInitAttemptAt = 0;
+  private disposed = false;
   private pendingFlushTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingFlushResumeListener: EventListener | null = null;
   private pendingFlushListenersBound = false;
   private hasLoggedMissingDsn = false;
+  private readonly eventBudget = new SentryEventBudget();
+  private readonly logBudget = new SentryEventBudget(30);
 
   constructor(@Optional() @Inject(DestroyRef) destroyRef: DestroyRef | null = null) {
     this.bindPendingFlushResumeListeners();
@@ -138,6 +150,7 @@ export class SentryLazyLoaderService {
 
     const tryFlush: EventListener = () => {
       if (document.visibilityState === 'visible') {
+        if (!this.sentryModule() && this.pendingEvents.length > 0) this.triggerLazyInit();
         this.schedulePendingFlush();
       }
     };
@@ -150,6 +163,11 @@ export class SentryLazyLoaderService {
   }
 
   private cleanupPendingFlushResume(): void {
+    this.disposed = true;
+    if (this.initRetryTimer !== null) {
+      clearTimeout(this.initRetryTimer);
+      this.initRetryTimer = null;
+    }
     if (this.pendingFlushTimer !== null) {
       clearTimeout(this.pendingFlushTimer);
       this.pendingFlushTimer = null;
@@ -220,7 +238,7 @@ export class SentryLazyLoaderService {
    * 2. 首次错误发生时自动触发
    */
   triggerLazyInit(): void {
-    if (this.initPromise || this.isInitializing) {
+    if (this.disposed || this.sentryModule() || this.initPromise || this.isInitializing || Date.now() < this.nextInitAttemptAt) {
       return;
     }
     
@@ -238,7 +256,8 @@ export class SentryLazyLoaderService {
 
     const initCallback = () => {
       this.isInitializing = false;
-      this.initPromise = this.initSentry();
+      if (this.disposed) return;
+      this.initPromise = this.initSentry().finally(() => { this.initPromise = null; });
     };
 
     // 使用 requestIdleCallback 在浏览器空闲时初始化
@@ -264,31 +283,101 @@ export class SentryLazyLoaderService {
     this.isInitializing = true;
 
     try {
-      const Sentry = await import('@sentry/angular');
+      const Sentry = await this.loadSentryModule();
+      if (this.disposed) return;
       Sentry.init(this.buildSentryInitOptions(Sentry));
       this.sentryModule.set(Sentry as SentryModule);
+      this.initFailures = 0;
+      this.nextInitAttemptAt = 0;
       this.flushPendingEvents();
       this.logDiagnostic('[SentryLazyLoader] Sentry 初始化完成');
     } catch (error) {
       console.error('[SentryLazyLoader] Sentry 初始化失败:', error);
+      this.initFailures++;
+      const delay = Math.min(5_000 * 2 ** (this.initFailures - 1), 60_000);
+      this.nextInitAttemptAt = Date.now() + delay;
+      if (!this.disposed && this.initFailures <= 3 && this.initRetryTimer === null) {
+        this.initRetryTimer = setTimeout(() => {
+          this.initRetryTimer = null;
+          this.triggerLazyInit();
+        }, delay);
+      }
     } finally {
       this.isInitializing = false;
     }
   }
 
+  private loadSentryModule(): Promise<SentryModule> {
+    return import('@sentry/angular');
+  }
+
   private buildSentryInitOptions(Sentry: SentryModule): SentryInitOptions {
+    const offlineTransport = Sentry.makeBrowserOfflineTransport(Sentry.makeFetchTransport);
+    const isDiagnosticEnvelope = (envelope: Parameters<ReturnType<typeof offlineTransport>['send']>[0]) =>
+      envelope[1].length > 0 && envelope[1].every(([item]) => item.type === 'event' || item.type === 'log');
+    const transport: typeof offlineTransport = options => {
+      const offline = offlineTransport(options);
+      const online = Sentry.makeFetchTransport(options);
+      return {
+        // The SDK buffers replay envelopes before consulting shouldStore. Route
+        // them directly, otherwise replay can evict scarce error queue slots.
+        send: envelope => isDiagnosticEnvelope(envelope) ? offline.send(envelope) : online.send(envelope),
+        flush: async timeout => {
+          const results = await Promise.all([offline.flush(timeout), online.flush(timeout)]);
+          return results.every(Boolean);
+        },
+      };
+    };
+    const transportOptions: Partial<Parameters<typeof offlineTransport>[0]> = {
+      dbName: 'nanoflow-sentry-offline',
+      storeName: 'events',
+      maxQueueSize: 30,
+      flushAtStartup: true,
+      // Replay/performance envelopes must not fill the diagnostic offline store.
+      shouldStore: isDiagnosticEnvelope,
+    };
     return {
       dsn: this.sentryDsn,
       release: this.buildRelease(),
       integrations: this.buildSentryIntegrations(Sentry),
+      // Keep only bounded diagnostic envelopes while offline; business data never enters this store.
+      transport,
+      transportOptions,
       tracePropagationTargets: [...SentryLazyLoaderService.TRACE_PROPAGATION_TARGETS],
       tracesSampleRate: environment.production ? 0.05 : 0,
+      // Error sampling is independent of tracing: local commit failures must not be sampled out.
+      sampleRate: 1,
+      enableLogs: true,
+      beforeSendLog: log => {
+        const safe = sentryTelemetry.sanitizeBeforeSendLog(log);
+        if (!safe) return null;
+        return this.logBudget.admit(JSON.stringify(safe.attributes)).allowed ? safe : null;
+      },
       replaysSessionSampleRate: 0,
-      replaysOnErrorSampleRate: 1.0,
+      replaysOnErrorSampleRate: 0.1,
       environment: this.resolveSentryEnvironment(),
       sendDefaultPii: false,
       ignoreErrors: this.buildIgnoredSentryErrors(),
-      beforeSend: event => SentryLazyLoaderService.sanitizeBeforeSendEvent(event),
+      beforeSend: event => {
+        const safe = SentryLazyLoaderService.sanitizeBeforeSendEvent(event);
+        if (!safe) return null;
+        const decision = this.eventBudget.admit(sentryTelemetry.sentryEventBudgetKey(safe));
+        if (!decision.allowed) return null;
+        if (decision.suppressed > 0) {
+          safe.extra = { ...safe.extra, telemetry_suppressed_repeats: decision.suppressed };
+        }
+        return safe;
+      },
+      beforeSendTransaction: event => {
+        // Error hooks do not run for sampled transactions. Scrub this separate
+        // envelope path too, preserving only explicit account attribution.
+        const user = sentryTelemetry.sanitizeSentryEventUser(event.user) as typeof event.user;
+        const safe = sentryTelemetry.redactTelemetryRecord(
+          event as unknown as Record<string, unknown>,
+        ) as unknown as typeof event;
+        safe.user = user;
+        return safe;
+      },
       beforeBreadcrumb: breadcrumb => SentryLazyLoaderService.sanitizeBreadcrumb(breadcrumb),
     };
   }
@@ -306,12 +395,8 @@ export class SentryLazyLoaderService {
   private buildIgnoredSentryErrors(): NonNullable<SentryInitOptions['ignoreErrors']> {
     return [
       /^ResizeObserver loop/,
-      /^Failed to fetch$/,
-      /^NetworkError$/,
-      /^Load failed$/,
-      /^duplicate key value violates unique constraint/,
-      /^The operation was aborted/,
-      /^The user aborted a request/,
+      // Generic fetch/constraint/abort messages can also be real online or
+      // storage failures. Context-aware filtering belongs in beforeSend.
     ];
   }
 
@@ -405,6 +490,7 @@ export class SentryLazyLoaderService {
     message: string,
     options?: CaptureMessageOptions
   ): void {
+    this.sendOperationalLogToSentry(sentry, message, options);
     try {
       if (options) {
         sentry.withScope(scope => {
@@ -434,10 +520,21 @@ export class SentryLazyLoaderService {
     }
   }
 
+  private sendOperationalLogToSentry(sentry: SentryModule, message: string, options?: CaptureMessageOptions): void {
+    const log = sentryTelemetry.sanitizeBeforeSendLog({ message, attributes: options?.tags });
+    if (!log) return;
+    try {
+      sentry.logger.error(log.message, log.attributes);
+    } catch {
+      // A Logs transport failure must not suppress the independent issue event or local operation.
+    }
+  }
+
   /**
    * 添加到待处理队列
    */
   private addPendingEvent(event: PendingSentryEvent): void {
+    event.capturedUser = this.pendingUser ? { ...this.pendingUser } : null;
     // 队列大小限制（防止内存泄漏）
     if (this.pendingEvents.length >= this.MAX_PENDING_EVENTS) {
       // 移除最旧的事件
@@ -495,6 +592,9 @@ export class SentryLazyLoaderService {
     for (const event of this.pendingEvents) {
       const captureDelay = now - event.timestamp;
 
+      sentry.withScope(scope => {
+        // Events buffered as A or anonymous must never inherit a later B account.
+        scope.setUser(event.capturedUser ?? null);
       if (event.type === 'exception') {
         const enrichedContext = {
           ...event.context,
@@ -502,11 +602,12 @@ export class SentryLazyLoaderService {
           captureDelay,
         };
         this.sendExceptionToSentry(sentry, event.error, enrichedContext);
-        continue;
+        return;
       }
 
       const enrichedOptions = this.buildDelayedMessageOptions(event.options, captureDelay);
       this.sendMessageToSentry(sentry, event.message, enrichedOptions);
+      });
     }
 
     // 清空队列

@@ -13,6 +13,13 @@ import { UiStateService } from './ui-state.service';
 import { LoggerService } from './logger.service';
 import { ActionQueueService } from './action-queue.service';
 import { AuthService } from './auth.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
+import {
+  captureDurableLocalWriteFailure,
+  buildLocalMutationCommitFailureInput,
+  durableLocalWriteReasonFromError,
+  type DurableLocalWriteFailureInput,
+} from './durable-local-write-failure-telemetry';
 import { Project, Task, Connection } from '../models';
 import { AUTH_CONFIG } from '../config/auth.config';
 import type { EnqueueParams, TaskStructureTaskOnlyRestoreBinding } from './action-queue.types';
@@ -101,6 +108,7 @@ export class TaskRecordTrackingService {
   private readonly logger = this.loggerService.category('TaskRecord');
   private readonly actionQueue = inject(ActionQueueService);
   private readonly authService = inject(AuthService);
+  private readonly sentryLazyLoader = inject(SentryLazyLoaderService, { optional: true });
   private readonly sessionRuntimeReset = inject(SessionRuntimeResetRegistry);
   private readonly destroyRef = inject(DestroyRef);
   private readonly syncResultController = new TaskRecordSyncResultController({
@@ -506,7 +514,9 @@ export class TaskRecordTrackingService {
       outboxActions: input.outboxActions,
       logger: this.logger,
     })) {
-      this.reportMissingRecoverableOutboxIntent(input.targetProjectId, input.canPublishUi);
+      this.reportMissingRecoverableOutboxIntent(
+        input.targetProjectId, input.canPublishUi, input.isCurrent,
+      );
       return false;
     }
 
@@ -518,12 +528,22 @@ export class TaskRecordTrackingService {
       input.outboxActions,
       input.ownerUserId,
       input.canPublishUi,
+      input.isCurrent,
     );
     return localOnlySnapshot ? { localOnlySnapshot } : false;
   }
 
   private async persistJournalSnapshotBeforeCommit(input: RecordDurableCommitInput): Promise<PreparedRecordDurableCommit | false> {
-      if (!input.ownerUserId) return false;
+      if (!input.ownerUserId) {
+        this.captureDurableLocalWriteFailureIfCurrent(input.isCurrent, {
+          operation: 'task-record.durable-commit',
+          stage: 'outbox-intent',
+          reason: 'owner-metadata-unavailable',
+          entityType: input.outboxActions[0]?.entityType ?? 'unknown',
+          status: 'blocked',
+        });
+        return false;
+      }
       try {
         const result = await this.actionQueue.commitLocalMutationDurablyForOwner(
           input.ownerUserId, input.outboxActions, {
@@ -542,15 +562,38 @@ export class TaskRecordTrackingService {
           },
         );
         if (result.status !== 'committed') {
-          this.logger.warn('Local mutation retained without UI publication', { projectId: input.targetProjectId, status: result.status, stage: result.stage,
-            reason: result.status === 'blocked' ? result.reason : 'storage-failed' });
-          this.reportDurableOutboxPreCommitFailure(input.targetProjectId, input.outboxActions[0], input.canPublishUi);
+          const action = input.outboxActions[0];
+          const failure = buildLocalMutationCommitFailureInput(result, action.entityType);
+          this.logger.warn('Local mutation retained without UI publication', {
+            projectId: input.targetProjectId,
+            status: failure.status,
+            stage: failure.stage,
+            reason: failure.reason,
+          });
+          this.reportDurableOutboxPreCommitFailure(
+            input.targetProjectId, action, input.canPublishUi, input.isCurrent, failure,
+          );
           return false;
         }
         return { localOnlySnapshot: 'already-persisted', notifyCommittedQueue: true };
       } catch (error) {
-        this.logger.warn('Local mutation commit failed; original evidence retained', { projectId: input.targetProjectId, error });
-        this.reportDurableOutboxPreCommitFailure(input.targetProjectId, input.outboxActions[0], input.canPublishUi);
+        const action = input.outboxActions[0];
+        const failure: DurableLocalWriteFailureInput = {
+          operation: 'task-record.durable-commit',
+          stage: 'local-mutation-commit',
+          reason: durableLocalWriteReasonFromError(error),
+          entityType: action.entityType,
+          status: 'failed',
+        };
+        this.logger.warn('Local mutation commit failed; original evidence retained', {
+          projectId: input.targetProjectId,
+          stage: failure.stage,
+          reason: failure.reason,
+          error,
+        });
+        this.reportDurableOutboxPreCommitFailure(
+          input.targetProjectId, action, input.canPublishUi, input.isCurrent, failure,
+        );
         return false;
       }
   }
@@ -622,6 +665,7 @@ export class TaskRecordTrackingService {
     outboxActions: EnqueueParams[],
     ownerUserId: string | null,
     canPublishUi: () => boolean,
+    isCurrent: () => boolean,
   ): Promise<true | 'already-persisted' | false> {
     if (afterProject.syncSource !== 'local-only' || outboxActions.length > 0) {
       return true;
@@ -638,8 +682,18 @@ export class TaskRecordTrackingService {
       );
       return 'already-persisted';
     } catch (error) {
+      const reason = durableLocalWriteReasonFromError(error);
+      this.captureDurableLocalWriteFailureIfCurrent(isCurrent, {
+        operation: 'task-record.durable-commit',
+        stage: 'offline-snapshot',
+        reason,
+        entityType: 'project',
+        status: 'failed',
+      });
       this.logger.warn('本地项目快照持久化失败，取消本次 UI 提交', {
         projectId,
+        stage: 'offline-snapshot',
+        reason,
         error,
       });
       if (canPublishUi()) {
@@ -720,13 +774,24 @@ export class TaskRecordTrackingService {
     });
   }
 
-  private reportMissingRecoverableOutboxIntent(projectId: string, canPublishUi: () => boolean): void {
+  private reportMissingRecoverableOutboxIntent(
+    projectId: string,
+    canPublishUi: () => boolean,
+    isCurrent: () => boolean,
+  ): void {
     if (canPublishUi()) {
       this.toastService.error(
         '本地保存失败',
         '当前认证或归属信息尚未就绪，无法写入可恢复的离线队列，本次本地变更未提交',
       );
     }
+    this.captureDurableLocalWriteFailureIfCurrent(isCurrent, {
+      operation: 'task-record.durable-commit',
+      stage: 'outbox-intent',
+      reason: 'owner-metadata-unavailable',
+      entityType: 'project',
+      status: 'blocked',
+    });
     this.logger.error('云项目变更缺少可恢复的离线队列意图，本地变更未提交', { projectId });
   }
 
@@ -774,8 +839,23 @@ export class TaskRecordTrackingService {
     return null;
   }
 
+  private captureDurableLocalWriteFailureIfCurrent(
+    isCurrent: () => boolean,
+    failure: DurableLocalWriteFailureInput,
+  ): void {
+    try {
+      if (isCurrent()) captureDurableLocalWriteFailure(this.sentryLazyLoader, failure);
+    } catch {
+      // A stale or unavailable session fence must never affect the local write outcome.
+    }
+  }
+
   private reportDurableOutboxPreCommitFailure(
-    projectId: string, action: EnqueueParams, canPublishUi: () => boolean,
+    projectId: string,
+    action: EnqueueParams,
+    canPublishUi: () => boolean,
+    isCurrent: () => boolean,
+    failure: DurableLocalWriteFailureInput,
   ): void {
     if (canPublishUi()) {
       this.toastService.error(
@@ -783,13 +863,18 @@ export class TaskRecordTrackingService {
         '离线同步队列未能写入，本次本地变更未提交，请释放浏览器存储空间后重试',
       );
     }
+    // Late failures stay in local diagnostics and never inherit a newer owner's Sentry scope.
+    this.captureDurableLocalWriteFailureIfCurrent(isCurrent, failure);
     this.logger.error('离线同步队列未能持久化，本地变更未提交', {
       projectId,
       entityType: action.entityType,
       entityId: action.entityId,
       operationType: action.type,
+      stage: failure.stage,
+      reason: failure.reason,
     });
   }
+
 
   /**
    * 触发服务端删除保护（异步）

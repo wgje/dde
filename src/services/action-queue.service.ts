@@ -11,6 +11,12 @@ import { ToastService } from './toast.service';
 import { SentryAlertService } from './sentry-alert.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import {
+  captureDurableLocalWriteFailure,
+  shouldCaptureDurableLocalWriteFailure,
+  type DurableLocalWriteBoundaryFailure,
+  type DurableLocalWriteOwnerFence,
+} from './durable-local-write-failure-telemetry';
+import {
   ActionQueueStorageService,
   type QueueRetryError,
 } from './action-queue-storage.service';
@@ -259,6 +265,7 @@ export class ActionQueueService {
       getIds,
       persist,
       writerLeaseCapability,
+      onPersistenceFailure,
     ) =>
       this.retrySupersession.persistMutation({
         ownerUserId,
@@ -266,6 +273,7 @@ export class ActionQueueService {
         getCandidateActionIds: getIds,
         persistWithoutSupersession: persist,
         ...(writerLeaseCapability ? { writerLeaseCapability } : {}),
+        ...(onPersistenceFailure ? { onPersistenceFailure } : {}),
       }),
     buildCurrentOwnerEnqueueMutation: (queue, action, queuedAction) =>
       this.enqueueMutations.buildCurrentOwnerEnqueueMutation(queue, action, queuedAction),
@@ -275,6 +283,9 @@ export class ActionQueueService {
     isOnline: () => this.storage.isOnline,
     scheduleProcessQueue: () => this.scheduleProcessQueue(),
     warn: (message, context) => this.logger.warn(message, context),
+    captureDurableEnqueueOwnerFence: ownerUserId => this.captureDurableEnqueueOwnerFence(ownerUserId),
+    reportDurableEnqueueFailure: (failure, ownerFence) =>
+      this.reportDurableEnqueueFailure(failure, ownerFence),
   });
   private readonly retrySupersession: ActionQueueRetrySupersessionController = new ActionQueueRetrySupersessionController({
     isRetrySupersessionSupported: () =>
@@ -365,6 +376,9 @@ export class ActionQueueService {
     processQueue: () => this.processQueue(),
     info: (message, context) => this.logger.info(message, context),
     warn: (message, context) => this.logger.warn(message, context),
+    captureDurableEnqueueOwnerFence: ownerUserId => this.captureDurableEnqueueOwnerFence(ownerUserId),
+    reportDurableEnqueueFailure: (failure, ownerFence) =>
+      this.reportDurableEnqueueFailure(failure, ownerFence),
   };
 
   constructor() {
@@ -812,6 +826,44 @@ export class ActionQueueService {
     this.lifecycle.markActionResolvedWithoutRemote(actionId);
   }
 
+  private captureDurableEnqueueOwnerFence(ownerUserId: string): DurableLocalWriteOwnerFence {
+    try {
+      const authFence = this.authService.captureAuthIdentityFence();
+      const queueGeneration = this.getCurrentQueueViewGeneration();
+      const session = this.resolveUserSession();
+      const sessionGeneration = session?.getCurrentSessionGeneration() ?? -1;
+      const storageFence = this.ownerStorageLoad.captureLoadedFence(ownerUserId);
+      return () => ownerUserId === this.getCurrentOwnerUserId()
+        && this.authService.captureAuthIdentityFence() === authFence
+        && this.isQueueViewCurrent(queueGeneration, ownerUserId)
+        && this.isOwnerStorageLoaded(ownerUserId)
+        && storageFence?.() === true
+        && (session === null || session.isSessionContextCurrent(sessionGeneration, ownerUserId));
+    } catch {
+      return () => false;
+    }
+  }
+
+  private reportDurableEnqueueFailure(
+    failure: DurableLocalWriteBoundaryFailure,
+    ownerFence: DurableLocalWriteOwnerFence,
+  ): void {
+    try {
+      // A storage freeze already emits its own one-shot persist event at that boundary.
+      if (this.queueFrozen()) return;
+      if (!shouldCaptureDurableLocalWriteFailure(failure.reason)) return;
+      if (!ownerFence()) return;
+      captureDurableLocalWriteFailure(this.sentryLazyLoader, {
+        operation: 'action-queue.enqueue',
+        stage: failure.stage,
+        reason: failure.reason,
+        entityType: failure.entityType,
+        status: failure.status,
+      });
+    } catch {
+      // Enqueue results and thrown persistence errors must not depend on telemetry.
+    }
+  }
   private getCurrentOwnerUserId(): string {
     return this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
   }
