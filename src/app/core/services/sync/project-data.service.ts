@@ -63,10 +63,12 @@ import {
 import {
   ProjectDetailLoaderService,
   type ProjectDetailLoadDependencies,
+  type ProjectDetailLoadOptions,
 } from './project-detail-loader.service';
 import { ProjectTaskDataService } from './project-task-data.service';
 
 export type {
+  ProjectDetailLoadOptions,
   ParkedTaskCacheCheckpointOptions,
   ParkedTaskCacheCheckpointResult,
   ParkedTaskCacheSnapshot,
@@ -259,23 +261,35 @@ export class ProjectDataService {
    *
    * 完整项目统一通过分页查询读取，避免单次 JSON 聚合受网关响应大小与时限限制。
    */
-  async loadFullProjectOptimized(projectId: string, expectedUserId?: string): Promise<Project | null> {
+  async loadFullProjectOptimized(
+    projectId: string, expectedUserId?: string, options: ProjectDetailLoadOptions = {},
+  ): Promise<Project | null> {
     return await this.detailLoader.loadFullProjectOptimized(
       projectId,
       expectedUserId,
       this.projectDetailDependencies(),
+      options,
     );
+  }
+
+  /** Reconciliation read: bypass request de-duplication and use a high-priority
+   * remote read for stale-CAS recovery. */
+  async loadFullProjectFresh(projectId: string, expectedUserId?: string, minUpdatedAt?: string): Promise<Project | null> {
+    return this.loadFullProjectOptimized(projectId, expectedUserId, { forceFresh: true, minUpdatedAt });
   }
   
   /**
    * 加载完整项目（包含任务和连接）
    * 使用请求限流避免连接池耗尽
    */
-  async loadFullProject(projectId: string, expectedUserId?: string): Promise<Project | null> {
+  async loadFullProject(
+    projectId: string, expectedUserId?: string, options: ProjectDetailLoadOptions = {},
+  ): Promise<Project | null> {
     return await this.detailLoader.loadFullProject(
       projectId,
       expectedUserId,
       this.projectDetailDependencies(),
+      options,
     );
   }
 

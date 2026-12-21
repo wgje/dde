@@ -93,6 +93,28 @@ function createService(options?: {
 }
 
 describe('SyncCoordinatorConflictService', () => {
+  it('publishes a persisted replacement to both SyncState and open conflict subscribers', () => {
+    const h = createService();
+    const events: ConflictEvent[] = [];
+    const subscription = h.service.onConflict$.subscribe(event => events.push(event));
+    const localProject = createProject({ name: 'local replacement' });
+    const remoteProject = createProject({ name: 'remote replacement', version: 2 });
+
+    h.service.publishPersistedConflict({
+      local: localProject, remote: remoteProject, projectId: localProject.id,
+      remoteSnapshotFresh: true, pendingTaskDeleteIds: ['task-delete'],
+    });
+
+    expect(h.syncStateService.setConflict).toHaveBeenCalledWith(expect.objectContaining({
+      local: localProject, remote: remoteProject, projectId: localProject.id, remoteSnapshotFresh: true,
+    }));
+    expect(events).toEqual([expect.objectContaining({
+      localProject, remoteProject, projectId: localProject.id, remoteSnapshotFresh: true,
+      pendingTaskDeleteIds: ['task-delete'],
+    })]);
+    subscription.unsubscribe();
+  });
+
   it('announces capture once across repeated unresolved batches and re-arms after resolution', async () => {
     const getConflict = vi.fn().mockResolvedValue(null);
     const h = createService({ getConflict });

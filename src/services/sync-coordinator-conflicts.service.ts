@@ -44,6 +44,22 @@ export class SyncCoordinatorConflictService {
   private readonly conflict$ = new Subject<ConflictEvent>();
   readonly onConflict$ = this.conflict$.asObservable();
 
+  /** Publish an already-persisted replacement to the currently open conflict UI.
+   * Persistence is intentionally owned by the caller; this method only updates
+   * the in-memory state and event stream so a stale modal cannot keep old data. */
+  publishPersistedConflict(conflictData: SyncConflictData): void {
+    this.syncStateService.setConflict(conflictData);
+    this.conflict$.next({
+      localProject: conflictData.local,
+      remoteProject: conflictData.remote,
+      projectId: conflictData.projectId,
+      remoteSnapshotFresh: conflictData.remoteSnapshotFresh,
+      pendingTaskDeleteIds: conflictData.pendingTaskDeleteIds,
+      pendingTaskDeleteBaseUpdatedAtMap: conflictData.pendingTaskDeleteBaseUpdatedAtMap,
+      operationConflicts: conflictData.operationConflicts,
+    });
+  }
+
   async saveConflictSilently(
     localProject: Project,
     remoteProject: Project | undefined,
