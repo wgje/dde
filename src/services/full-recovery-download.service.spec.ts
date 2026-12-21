@@ -10,6 +10,7 @@ import { FullRecoveryDownloadService } from './full-recovery-download.service';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { DisasterBackupLocalStateReader } from './disaster-backup-local-state.reader';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
 import { RetryQueueService } from '../core-bridge';
@@ -46,6 +47,7 @@ const toast = {
   warning: vi.fn(),
   error: vi.fn(),
 };
+let sentry = { captureMessage: vi.fn() };
 const projects = [{ id: 'project-1' }];
 const OBJECT_URL_REVOKE_DELAY_MS = 1_000;
 const rawEvidenceRead = vi.mocked(readRetryQueueRawEvidence);
@@ -69,6 +71,7 @@ let originalCreateObjectUrl: PropertyDescriptor | undefined;
 let originalRevokeObjectUrl: PropertyDescriptor | undefined;
 
 function createService(): FullRecoveryDownloadService {
+  sentry = { captureMessage: vi.fn() };
   projectState = { getProjectsWithCurrentData: vi.fn(() => projects) };
   backup = {
     buildLocalBlob: vi.fn(async () => ({
@@ -94,6 +97,7 @@ function createService(): FullRecoveryDownloadService {
       { provide: ProjectStateService, useValue: projectState },
       { provide: LoggerService, useValue: { category: () => loggerCategory } },
       { provide: ToastService, useValue: toast },
+      { provide: SentryLazyLoaderService, useValue: sentry },
     ],
   });
   return injector.get(FullRecoveryDownloadService);
@@ -236,6 +240,43 @@ describe('FullRecoveryDownloadService', () => {
       delete (URL as unknown as Record<string, unknown>)['revokeObjectURL'];
     }
     vi.restoreAllMocks();
+  });
+
+  it('reports typed recovery coverage failures once without customer material', async () => {
+    const error = createRetryQueueRawInspectError(RETRY_QUEUE_MEMORY_EVIDENCE_UNAVAILABLE_CODE);
+    backup.buildLocalBlob.mockRejectedValue(error);
+    await expect(service.export()).rejects.toBe(error);
+    await expect(service.export()).rejects.toBe(error);
+    expect(sentry.captureMessage).toHaveBeenCalledTimes(1);
+    expect(sentry.captureMessage).toHaveBeenCalledWith('Local recovery export failed', expect.objectContaining({
+      tags: expect.objectContaining({ eventType: 'recovery_export_failure', stage: 'build-blob',
+        reason: 'retry-queue-memory-evidence-unavailable', mode: 'full' }),
+    }));
+    expect(JSON.stringify(sentry.captureMessage.mock.calls)).not.toContain('user-1');
+    expect(service.rawEvidenceAvailable()).toBe(true);
+  });
+
+  it('suppresses expected owner cancellation instead of attributing it to the next account', async () => {
+    backup.buildLocalBlob.mockImplementation(async () => {
+      currentUserId.set('user-2'); fence = 'changed-fence';
+      throw new Error('private-business-body');
+    });
+    await expect(service.export()).rejects.toThrow('private-business-body');
+    expect(sentry.captureMessage).not.toHaveBeenCalled();
+  });
+
+  it('reports a raw export read failure without changing its rejection', async () => {
+    backup.buildLocalBlob.mockRejectedValueOnce(createRetryQueueRawInspectError(RETRY_QUEUE_ITEM_INVALID_CODE));
+    await expect(service.export()).rejects.toThrow();
+    sentry.captureMessage.mockClear();
+    const error = new Error('private-raw-payload');
+    backup.readRetryQueueRawEvidenceForFailure.mockRejectedValueOnce(error);
+    await expect(service.exportRawEvidence()).rejects.toBe(error);
+    expect(sentry.captureMessage).toHaveBeenCalledWith('Local recovery export failed', expect.objectContaining({
+      tags: expect.objectContaining({ eventType: 'recovery_export_failure', mode: 'raw', stage: 'raw-evidence', reason: 'export-failed' }),
+    }));
+    expect(JSON.stringify(sentry.captureMessage.mock.calls)).not.toContain('private-');
+    expect(service.rawEvidenceAvailable()).toBe(true);
   });
 
   it('exposes raw evidence only for a typed divergence and clears it on owner/fence change or success', async () => {

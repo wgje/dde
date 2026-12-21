@@ -1,18 +1,22 @@
 import { SYNC_CONFIG } from '../config';
 import { createRetryDeferredError } from './retry-deferred-error';
+import { normalizeSyncReconciliationDiagnostics, type SyncReconciliationDiagnostics } from './sync-reconciliation-diagnostics';
 
 interface SyncReplayReconciliationResult {
   reason?: string;
   payloadDigest?: string | null;
   existingPayloadDigest?: string | null;
   replayPayloadDigest?: string | null;
+  diagnostics?: SyncReconciliationDiagnostics;
 }
 
 /** Unknown receipts retain their original local operation until reconciled. */
 export function buildSyncReplayReconciliationDetails(operationId: string, result: SyncReplayReconciliationResult): Record<string, unknown> {
+  const diagnostics = normalizeSyncReconciliationDiagnostics(result.diagnostics);
   return { reason: 'sync-replay-reconciliation-pending', deferred: true, retryable: true,
     operationId, rpcReason: result.reason, payloadDigest: result.payloadDigest,
-    existingPayloadDigest: result.existingPayloadDigest, replayPayloadDigest: result.replayPayloadDigest };
+    existingPayloadDigest: result.existingPayloadDigest, replayPayloadDigest: result.replayPayloadDigest,
+    ...(diagnostics ? { diagnostics } : {}) };
 }
 
 export function createSyncReplayReconciliationError(operationId: string, result: SyncReplayReconciliationResult): Error {
@@ -38,6 +42,8 @@ interface SyncReplayReconciliationRetry {
   ownerUserId: string;
   operationId: string;
   nextAutomaticAttemptAt: number;
+  diagnostics?: SyncReconciliationDiagnostics;
+  rpcReason?: string;
 }
 
 /** Retain a per-operation automatic poll deadline in the existing durable queue item. */
@@ -52,6 +58,8 @@ export function bindSyncReplayReconciliationRetry<T extends ReplayRetryActionIde
     const state: SyncReplayReconciliationRetry = {
       version: 1, ownerUserId, operationId: action.operationId,
       nextAutomaticAttemptAt: now + SYNC_CONFIG.POLLING_INTERVAL,
+      diagnostics: normalizeSyncReconciliationDiagnostics(details?.['diagnostics']),
+      ...(typeof details?.['rpcReason'] === 'string' ? { rpcReason: details['rpcReason'].slice(0, 160) } : {}),
     };
     Object.assign(next, { syncReplayReconciliationRetry: state });
   }

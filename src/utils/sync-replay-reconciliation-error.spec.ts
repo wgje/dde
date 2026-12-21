@@ -8,6 +8,16 @@ import { bindSyncReplayReconciliationRetry, getSyncReplayReconciliationRetryDela
 
 const pending = () => createSyncReplayReconciliationError('original-operation', { reason: 'legacy_receipt_identity_unproven' }) as Error & { code: string; details: Record<string, unknown> };
 describe('receipt reconciliation queue boundary', () => {
+  it('persists the proof phase and receipt in identity-bound queue metadata, not the user message', () => {
+    const diagnostics = { version: 1 as const, phase: 'remote-row' as const, reason: 'remote-row-incomplete' as const, receipt: 'invalid' as const };
+    const error = createSyncReplayReconciliationError('operation', { reason: 'remote_outcome_unknown', diagnostics });
+    const action = bindSyncReplayReconciliationRetry({ operationId: 'operation', errorType: 'deferred' }, 'owner-a', error, 1000);
+    expect(JSON.parse(JSON.stringify(action))).toMatchObject({ operationId: 'operation',
+      syncReplayReconciliationRetry: { version: 1, ownerUserId: 'owner-a', operationId: 'operation',
+        diagnostics, rpcReason: 'remote_outcome_unknown' } });
+    expect(error.message).not.toContain('remote-row-incomplete');
+    expect(getSyncReplayReconciliationRetryDelay(action, 'owner-b', 1000)).toBe(0);
+  });
   it('slow-polls unprovable receipts without exhausting the retry budget', () => {
     const error = pending();
     expect(classifyQueueRetryError(error)).toBe('deferred');

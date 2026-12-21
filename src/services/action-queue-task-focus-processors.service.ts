@@ -345,6 +345,7 @@ export class ActionQueueTaskFocusProcessorsService {
           reason: result.reason === 'remote-outcome-unknown'
             ? 'remote_outcome_unknown'
             : 'handoff_deferred',
+          diagnostics: result.diagnostics,
         },
       ));
     }

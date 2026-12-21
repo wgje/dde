@@ -6,6 +6,7 @@ import {
 } from './action-queue-outbox-normalization.helpers';
 import { isSyncOperationId } from '../utils/sync-operation-id';
 import { extractTaskConflictEvidenceMarkerSuffix } from './action-queue-task-conflict-evidence.helpers';
+import { normalizeSyncReconciliationDiagnostics, type SyncReconciliationDiagnostics } from '../utils/sync-reconciliation-diagnostics';
 
 const RESTORABLE_SYNC_STATES = new Set<OutboxSyncState>([
   'held',
@@ -250,6 +251,8 @@ interface BoundReconciliationRetry {
   ownerUserId: string;
   operationId: string;
   nextAutomaticAttemptAt: number;
+  diagnostics?: SyncReconciliationDiagnostics;
+  rpcReason?: string;
 }
 
 function getBoundReconciliationRetry(action: QueuedAction): BoundReconciliationRetry | null {
@@ -262,7 +265,10 @@ function getBoundReconciliationRetry(action: QueuedAction): BoundReconciliationR
     || state.nextAutomaticAttemptAt < 0
     || state.nextAutomaticAttemptAt - Date.now() > SYNC_CONFIG.POLLING_INTERVAL) return null;
   return { version: 1, ownerUserId: owners[0], operationId: action.operationId,
-    nextAutomaticAttemptAt: state.nextAutomaticAttemptAt };
+    nextAutomaticAttemptAt: state.nextAutomaticAttemptAt,
+    ...(normalizeSyncReconciliationDiagnostics(state.diagnostics)
+      ? { diagnostics: normalizeSyncReconciliationDiagnostics(state.diagnostics) } : {}),
+    ...(typeof state.rpcReason === 'string' ? { rpcReason: state.rpcReason.slice(0, 160) } : {}) };
 }
 
 function selectPreferredDuplicateActionForRestore(

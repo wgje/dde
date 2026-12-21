@@ -121,6 +121,10 @@ Global error severity levels:
 
 ## Recovery and Backup
 
+Inconclusive task reconciliation has a dedicated `sync_reconciliation_pending` event and operational log. Its tags/fingerprint are restricted to bounded phase, reason and receipt enums; inherited payloads, entity IDs, contexts and breadcrumbs are stripped. Expected owner/session/lease cancellation and offline reads stay local. The same diagnostic is reported at most once per ten minutes per page, independently of the shared bounded event/log budgets. SDK and quota drops must be checked separately; an empty issue search never establishes that all operations succeeded. Original queue evidence remains local and exportable regardless of telemetry suppression.
+
+Explicit full/raw recovery export failures emit a bounded recovery_export_failure issue and operational log with mode, stage, category and allowlisted coverage reason only. The reporting boundary rechecks the captured owner/auth fence; normal cancellation stays local. Reports are limited to one example per category per ten minutes plus shared budgets, and strip inherited requests, exceptions, contexts, payloads and breadcrumbs. Telemetry failures cannot change export rejection or evidence availability.
+
 Recovery paths:
 
 - local IndexedDB persistence

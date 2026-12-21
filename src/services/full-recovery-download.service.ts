@@ -6,6 +6,8 @@ import { buildRawEvidencePackage } from './data-safety-export-evidence';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
+import { captureRecoveryExportFailure } from './recovery-export-failure-telemetry';
 import {
   isRetryQueueRawEvidenceIncomplete,
   isRetryQueueRawInspectError,
@@ -52,6 +54,7 @@ export class FullRecoveryDownloadService {
   private readonly logger = inject(LoggerService).category('FullRecoveryDownload');
   private readonly projectState = inject(ProjectStateService);
   private readonly toast = inject(ToastService);
+  private readonly sentry = inject(SentryLazyLoaderService, { optional: true });
   readonly exporting = signal(false);
   private readonly rawEvidenceState = signal<FullRecoveryRawEvidenceState | null>(null);
   readonly rawEvidenceAvailable = computed(() => {
@@ -72,8 +75,11 @@ export class FullRecoveryDownloadService {
     let stage: FullRecoveryExportStage = 'projects';
     let errorCategory: FullRecoveryExportErrorCategory = 'auth-fence';
     let capturedFence: string | null = null;
+    const capturedOwner = this.auth.currentUserId();
+    let fenceCaptured = false;
     try {
       capturedFence = this.auth.captureAuthIdentityFence();
+      fenceCaptured = true;
       errorCategory = 'project-state';
       const projects = this.projectState.getProjectsWithCurrentData();
 
@@ -117,6 +123,8 @@ export class FullRecoveryDownloadService {
       );
       // Never log the thrown error: backup/export errors can contain payload or URL data.
       this.logger.warn('完整恢复包导出失败', { stage, errorCategory });
+      this.reportFailure(capturedOwner, capturedFence, fenceCaptured, { mode: 'full', stage, errorCategory,
+        reason: reason ?? (isBackupPreferenceEvidenceIncompleteError(error) ? 'preference-evidence-incomplete' : undefined) });
       this.toast.error('完整恢复包导出失败', '本地材料仍保留，请重试。');
       throw error;
     } finally {
@@ -133,6 +141,9 @@ export class FullRecoveryDownloadService {
     this.exporting.set(true);
     const stage = 'raw-evidence';
     let errorCategory: 'availability' | 'owner' | 'read' | 'download' = 'availability';
+    const capturedOwner = this.auth.currentUserId();
+    let capturedFence: string | null = null;
+    let fenceCaptured = false;
     try {
       const rawState = this.rawEvidenceState();
       if (!this.rawEvidenceAvailable() || !rawState) {
@@ -140,6 +151,8 @@ export class FullRecoveryDownloadService {
       }
       errorCategory = 'owner';
       const fence = this.auth.captureAuthIdentityFence();
+      capturedFence = fence;
+      fenceCaptured = true;
       const ownerUserId = this.auth.currentUserId();
       if (!ownerUserId) {
         throw new Error('RetryQueue raw evidence requires an owner');
@@ -185,11 +198,22 @@ export class FullRecoveryDownloadService {
     } catch (error) {
       // Never log the thrown error: queue evidence can contain payload data.
       this.logger.warn('RetryQueue 原始证据导出失败', { stage, errorCategory });
+      if (errorCategory !== 'availability' && errorCategory !== 'owner') {
+        this.reportFailure(capturedOwner, capturedFence, fenceCaptured, { mode: 'raw', stage, errorCategory });
+      }
       this.toast.error('原始证据导出失败', '原始材料仍保留，请重试。');
       throw error;
     } finally {
       this.exporting.set(false);
     }
+  }
+
+  private reportFailure(owner: string | null, fence: string | null, fenceCaptured: boolean, metadata: Record<string, unknown>): void {
+    try {
+      if (!owner || this.auth.currentUserId() !== owner || !fenceCaptured
+        || this.auth.captureAuthIdentityFence() !== fence) return;
+      captureRecoveryExportFailure(this.sentry, metadata);
+    } catch { /* Owner cancellation and observability failure stay local. */ }
   }
 
   private dispatchDownload(url: string, filenamePrefix: string): void {

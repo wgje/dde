@@ -48,7 +48,7 @@ type TaskReplayInput = {
 
 type TaskReplayResult =
   | { outcome: 'applied' | 'handoff' | 'stale' }
-  | { outcome: 'deferred'; reason?: 'remote-outcome-unknown' | 'handoff-deferred' }
+  | { outcome: 'deferred'; reason?: 'remote-outcome-unknown' | 'handoff-deferred'; diagnostics?: import('../utils/sync-reconciliation-diagnostics').SyncReconciliationDiagnostics }
   | { outcome: 'blocked'; reason: 'invalid-replay-identity' | 'duplicate-retry-candidates' | 'retry-identity-mismatch'; retryCandidates?: RetryQueueItem[] }
   | { outcome: 'conflict'; error: unknown };
 
@@ -276,7 +276,8 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       ['handoff-deferred', 'handoff_deferred'],
     ] as const)('maps %s to reconciliation delay instead of a generic hot retry', async (reason, rpcReason) => {
       const action = createTaskAction(`deferred-${reason}`);
-      mockPushTaskFromActionQueue.mockResolvedValueOnce({ outcome: 'deferred', reason });
+      const diagnostics = { version: 1 as const, phase: 'remote-row' as const, reason: 'remote-row-incomplete' as const };
+      mockPushTaskFromActionQueue.mockResolvedValueOnce({ outcome: 'deferred', reason, diagnostics });
 
       const result = await getProcessor('task:update')(action, createProcessorContext());
 
@@ -290,6 +291,7 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
             deferred: true,
             retryable: true,
             operationId: action.operationId,
+            diagnostics,
           }),
         }),
       }));

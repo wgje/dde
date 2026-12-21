@@ -1273,7 +1273,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       { data: partialRemoteRow, error: null },
     ]);
 
-    await expect(service.pushTaskFromActionQueue(replayInput)).resolves.toEqual({
+    await expect(service.pushTaskFromActionQueue(replayInput)).resolves.toMatchObject({
       outcome: 'deferred',
       reason: 'remote-outcome-unknown',
     });
@@ -1451,7 +1451,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
       },
     ]);
 
-    await expect(service.pushTaskFromActionQueue(replayInput)).resolves.toEqual({
+    await expect(service.pushTaskFromActionQueue(replayInput)).resolves.toMatchObject({
       outcome: 'deferred',
       reason: 'remote-outcome-unknown',
     });
@@ -1634,7 +1634,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     const input = createTaskReplayInput(task);
 
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.checkProtocol).toHaveBeenCalledTimes(1);
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
@@ -1685,7 +1685,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     ]);
 
     await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -1707,7 +1707,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     ]);
 
     await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -1730,7 +1730,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     const input = createTaskReplayInput(task);
 
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
     await expect(service.pushTaskFromActionQueue(input)).resolves.toEqual({ outcome: 'applied' });
 
     expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
@@ -1782,12 +1782,12 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     const input = createTaskReplayInput(task);
 
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
     mockSupabaseClient.client.mockImplementationOnce(() => {
       throw new Error('Supabase client unavailable');
     });
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -1805,12 +1805,12 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     const input = createTaskReplayInput(task);
 
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
     mockClient.auth.getSession.mockResolvedValueOnce({
       data: { session: { user: { id: 'other-user' } } },
     });
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -1823,7 +1823,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     mockClient.auth.getSession.mockRejectedValueOnce(new Error('session unavailable'));
 
     await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -1849,7 +1849,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     }));
 
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -1918,7 +1918,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     }));
 
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -1953,7 +1953,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     }));
 
     await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledTimes(1);
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -1995,7 +1995,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     ]);
 
     await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
@@ -2189,7 +2189,7 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     });
 
     await expect(service.pushTaskFromActionQueue(createTaskReplayInput(task)))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
 
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();

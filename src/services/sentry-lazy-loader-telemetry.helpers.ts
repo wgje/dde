@@ -1,4 +1,6 @@
 import { buildDurableLocalWriteFailureTelemetry } from './durable-local-write-failure-telemetry';
+import { buildRecoveryExportFailureTelemetry } from './recovery-export-failure-telemetry';
+import { buildSyncReconciliationTelemetry } from './sync-reconciliation-telemetry';
 
 const REDACTED_VALUE = '[REDACTED]';
 const MAX_TELEMETRY_REDACTION_DEPTH = 6;
@@ -61,8 +63,12 @@ export type SentryBreadcrumbLike = {
 /** Only deliberate operational metadata enters Logs; never forward arbitrary console payloads. */
 export function sanitizeBeforeSendLog<T extends { message: string; attributes?: Record<string, unknown> }>(log: T): T | null {
   const attrs = log.attributes;
-  if (attrs?.eventType !== 'local_persistence_failure') return null;
-  const normalized = buildDurableLocalWriteFailureTelemetry({
+  if (attrs?.eventType !== 'local_persistence_failure' && attrs?.eventType !== 'sync_reconciliation_pending' && attrs?.eventType !== 'recovery_export_failure') return null;
+  const normalized = attrs.eventType === 'recovery_export_failure'
+    ? buildRecoveryExportFailureTelemetry(attrs)
+    : attrs.eventType === 'sync_reconciliation_pending'
+    ? buildSyncReconciliationTelemetry({ version: 1, phase: attrs.phase, reason: attrs.reason, receipt: attrs.receipt })
+    : buildDurableLocalWriteFailureTelemetry({
     operation: String(attrs.operation ?? ''), stage: String(attrs.stage ?? ''),
     reason: String(attrs.reason ?? ''), entityType: String(attrs.entityType ?? ''), status: 'failed',
   });
@@ -97,6 +103,27 @@ export function sanitizeBeforeSendEvent<T extends SentryBeforeSendEventLike>(eve
     event.extra = undefined;
     const eventWithBreadcrumbs = event as T & { breadcrumbs?: unknown };
     eventWithBreadcrumbs.breadcrumbs = undefined;
+  }
+  if (tags?.eventType === 'sync_reconciliation_pending') {
+    const normalized = buildSyncReconciliationTelemetry({ version: 1, phase: tags.phase, reason: tags.reason, receipt: tags.receipt });
+    event.message = normalized.message;
+    event.tags = normalized.options.tags;
+    event.fingerprint = normalized.options.fingerprint;
+    event.contexts = undefined;
+    event.extra = undefined;
+    event.breadcrumbs = undefined;
+    event.exception = undefined;
+  }
+  if (tags?.eventType === 'recovery_export_failure') {
+    const normalized = buildRecoveryExportFailureTelemetry(tags);
+    event.message = normalized.message;
+    event.tags = normalized.options.tags;
+    event.fingerprint = normalized.options.fingerprint;
+    event.contexts = undefined;
+    event.extra = undefined;
+    event.breadcrumbs = undefined;
+    event.exception = undefined;
+    event.request = undefined;
   }
   event.user = sanitizeSentryEventUser(event.user);
   event.extra = redactTelemetryRecord(event.extra);

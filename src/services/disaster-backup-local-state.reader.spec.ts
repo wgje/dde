@@ -22,14 +22,19 @@ import {
   RETRY_QUEUE_MEMORY_OWNER_COVERAGE_INCOMPLETE_CODE,
   RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE,
   isRetryQueueRawInspectError,
+  readRetryQueueRawEvidence,
   retryQueueRawInspectReasonOf,
 } from './retry-queue-raw-evidence';
 import { decodeRetryQueueStructuredRawRows } from './retry-queue-dual-source-hold-bundle';
 import {
   RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY,
+  buildMutationFingerprint,
   buildRetryQueueRemovalFenceStorageKey,
+  createRetryQueueLocalRemovalIdentityDigest,
   getRetryQueueRemovalFenceStorageKeyPrefix,
+  minifyItem,
 } from '../app/core/services/sync/retry-queue-fingerprint';
+import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
 import { seedStore } from './disaster-backup.service.spec-helpers';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
@@ -114,6 +119,55 @@ function createRetryQueueItem(overrides: Partial<TestRetryQueueItem> = {}): Test
     ...(overrides.lastFailure ? { lastFailure: overrides.lastFailure } : {}),
     createdAt: overrides.createdAt ?? 1,
   };
+}
+
+function createStrictRemovalDigest(item: TestRetryQueueItem): string {
+  const proof = buildMutationFingerprint(minifyItem(item as unknown as RetryQueueItem));
+  if (!proof) throw new Error('test RetryQueue item must have a strict removal proof');
+  return createRetryQueueLocalRemovalIdentityDigest({
+    ownerUserId: item.sourceUserId,
+    queueId: item.id,
+    operationIdPresence: item.operationId.length > 0 ? 'value' : 'empty',
+    operationId: item.operationId,
+    proofKind: 'strict',
+    proof,
+  });
+}
+
+function createRemovalFenceRecord(
+  item: TestRetryQueueItem,
+  overrides: Partial<{
+    ownerUserId: string;
+    digest: string;
+    state: 'pending' | 'settled';
+  }> = {},
+): {
+  schemaVersion: 1;
+  ownerUserId: string;
+  queueId: string;
+  digest: string;
+  generation: number;
+  state: 'pending' | 'settled';
+  recordedAt: number;
+} {
+  return {
+    schemaVersion: 1,
+    ownerUserId: overrides.ownerUserId ?? item.sourceUserId,
+    queueId: item.id,
+    digest: overrides.digest ?? createStrictRemovalDigest(item),
+    generation: 1,
+    state: overrides.state ?? 'settled',
+    recordedAt: 100,
+  };
+}
+
+function seedRemovalFence(
+  record: ReturnType<typeof createRemovalFenceRecord>,
+): { key: string; raw: string } {
+  const key = buildRetryQueueRemovalFenceStorageKey(record);
+  const raw = JSON.stringify(record);
+  localStorage.setItem(key, raw);
+  return { key, raw };
 }
 
 function activeMemoryProvider(registrationEpoch = 1) {
@@ -825,6 +879,137 @@ describe('DisasterBackupLocalStateReader', () => {
         code: RETRY_QUEUE_REMOVAL_FENCE_UNVERIFIED_CODE,
       });
     });
+
+    it('projects an exact settled localStorage mirror out of the active disk queue for strict recovery', async () => {
+      const mirrorItem = createRetryQueueItem({
+        id: 'queue-settled-mirror',
+        operationId: 'operation-settled-mirror',
+        data: { id: 'task-settled-mirror', content: 'settled synthetic payload' },
+      });
+      const fence = seedRemovalFence(createRemovalFenceRecord(mirrorItem));
+      await seedRetryQueue([]);
+      const mirrorRaw = JSON.stringify({ version: 1, items: [mirrorItem], savedAt: 2 });
+      localStorage.setItem('nanoflow.retry-queue', mirrorRaw);
+      const reader = createReader({
+        retryQueueMemorySnapshot: () => ({ status: 'ready', items: [] }),
+      });
+
+      const state = await reader.readLocalState(
+        'user-1',
+        new Set(['project-1']),
+        'user-1',
+        { requireRestorableMemoryCoverage: true },
+      );
+
+      expect(state.retryQueue).toEqual([]);
+      expect(state.retryQueueCoverage).toMatchObject({
+        ownerComplete: true,
+        disk: { indexedDB: 'parsed', localStorage: 'parsed' },
+        memory: {
+          status: 'parsed',
+          ownerComplete: true,
+          itemCount: 0,
+          ownerItemCount: 0,
+          memoryOnlyItemCount: 0,
+          conflictCount: 0,
+          unprovableItemCount: 0,
+          fullRecoveryEligible: true,
+        },
+        removalFences: {
+          ownerScoped: true,
+          complete: true,
+          pendingOwnerEntryCount: 0,
+          settledOwnerEntryCount: 1,
+          malformedEntryCount: 0,
+        },
+      });
+      expect(state.retryQueueRemovalFenceJournal).toMatchObject({
+        entries: [{ storageKey: fence.key, raw: fence.raw }],
+      });
+      expect(localStorage.getItem('nanoflow.retry-queue')).toBe(mirrorRaw);
+      expect(localStorage.getItem(fence.key)).toBe(fence.raw);
+      expect(await readSeededRetryQueueRows()).toEqual([]);
+
+      const raw = await readRetryQueueRawEvidence({
+        ownerUserId: 'user-1',
+        readMemorySnapshot: () => ({ status: 'ready', items: [] }),
+      });
+      expect(raw.sources.localStorage.items).toEqual([mirrorItem]);
+      expect(raw.removalFenceJournal?.entries).toEqual([
+        expect.objectContaining({ storageKey: fence.key, raw: fence.raw }),
+      ]);
+      expect(localStorage.getItem('nanoflow.retry-queue')).toBe(mirrorRaw);
+      expect(localStorage.getItem(fence.key)).toBe(fence.raw);
+    });
+
+    const removalProjectionCounterexamples = [
+      {
+        label: 'changed payload with the same queue and operation identity',
+        create: (base: TestRetryQueueItem) => ({
+          mirror: { ...base, data: { ...base.data, content: 'drifted synthetic payload' } },
+          fence: createRemovalFenceRecord(base),
+        }),
+      },
+      {
+        label: 'changed operationId with the same queue identity and payload',
+        create: (base: TestRetryQueueItem) => ({
+          mirror: { ...base, operationId: 'operation-drifted' },
+          fence: createRemovalFenceRecord(base),
+        }),
+      },
+      {
+        label: 'matching digest stored under a foreign owner fence',
+        create: (base: TestRetryQueueItem) => ({
+          mirror: base,
+          fence: createRemovalFenceRecord(base, { ownerUserId: 'user-2' }),
+        }),
+      },
+      {
+        label: 'pending fence rather than settled proof',
+        create: (base: TestRetryQueueItem) => ({
+          mirror: base,
+          fence: createRemovalFenceRecord(base, { state: 'pending' }),
+        }),
+      },
+      {
+        label: 'settled fence with a non-matching digest',
+        create: (base: TestRetryQueueItem) => ({
+          mirror: base,
+          fence: createRemovalFenceRecord(base, { digest: 'f'.repeat(64) }),
+        }),
+      },
+    ] as const;
+
+    it.each(removalProjectionCounterexamples)(
+      'does not project a removal mirror on $label',
+      async ({ create }) => {
+        const base = createRetryQueueItem({
+          id: 'queue-counterexample',
+          operationId: 'operation-counterexample',
+          data: { id: 'task-counterexample', content: 'original synthetic payload' },
+        });
+        const { mirror, fence: record } = create(base);
+        await seedRetryQueue([]);
+        const mirrorRaw = JSON.stringify({ version: 1, items: [mirror], savedAt: 2 });
+        localStorage.setItem('nanoflow.retry-queue', mirrorRaw);
+        const fence = seedRemovalFence(record);
+        const reader = createReader({
+          retryQueueMemorySnapshot: () => ({ status: 'ready', items: [] }),
+        });
+
+        await expect(reader.readLocalState(
+          'user-1',
+          new Set(['project-1']),
+          'user-1',
+          { requireRestorableMemoryCoverage: true },
+        )).rejects.toMatchObject({
+          code: RETRY_QUEUE_MEMORY_EVIDENCE_UNPROVEN_CODE,
+          reason: 'retry-queue-memory-evidence-unproven',
+        });
+        expect(localStorage.getItem('nanoflow.retry-queue')).toBe(mirrorRaw);
+        expect(localStorage.getItem(fence.key)).toBe(fence.raw);
+      },
+    );
 
     it('reads the production localStorage envelope when IndexedDB is absent', async () => {
       const fallbackItem = createRetryQueueItem({ createdAt: 2 });

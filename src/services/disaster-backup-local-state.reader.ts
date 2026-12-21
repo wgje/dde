@@ -86,6 +86,7 @@ import {
   type RetryQueueRawInspectField,
   type RetryQueueRemovalFenceJournalEvidence,
 } from './retry-queue-raw-evidence';
+import { projectRetryQueueDiskItemsAfterSettledRemovals } from './retry-queue-settled-removal-projection';
 
 const DOCK_SNAPSHOT_IDB_DB_NAME = 'keyval-store';
 const DOCK_SNAPSHOT_IDB_STORE_NAME = 'keyval';
@@ -736,7 +737,12 @@ export class DisasterBackupLocalStateReader {
     }
 
     const items = mergeRetryQueueExportItems(indexedDbRead.items, fallbackItems, ownerUserId);
-    const retryQueue = applyRetryQueueUnknownOutcomeFences(items, ownerUserId);
+    const activeDiskItems = projectRetryQueueDiskItemsAfterSettledRemovals(
+      items,
+      removalFenceJournal,
+      ownerUserId,
+    );
+    const retryQueue = applyRetryQueueUnknownOutcomeFences(activeDiskItems, ownerUserId);
     const memoryRead = await this.readRetryQueueMemorySnapshot(ownerUserId);
     const memorySnapshot = memoryRead.snapshot;
     let provider = memoryRead.provider;

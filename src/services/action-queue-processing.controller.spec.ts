@@ -56,7 +56,10 @@ function createHarness(options: HarnessOptions = {}): {
   const getLastQueueTransitionReason = vi.fn((): ActionQueueTransitionReason | null =>
     options.transitionNull ? (options.transitionReason ?? null) : null);
   const settleSuccessfulAction = vi.fn(async () => !options.settleNull);
-  const releaseLease = vi.fn(async () => undefined);
+  const issuedLeaseControllers: AbortController[] = [];
+  const releaseLease = vi.fn(async () => {
+    for (const controller of issuedLeaseControllers) controller.abort();
+  });
   const processors = new Map<string, QueueProcessor>();
   if (options.withProcessor) {
     processors.set('task:update', processor);
@@ -81,14 +84,19 @@ function createHarness(options: HarnessOptions = {}): {
       moveToDeadLetterDurably: vi.fn(async () => 'dead-letter'),
       pauseDependentActions: vi.fn(),
       scheduleRetry: vi.fn(),
+      isAutomaticRetryProcessing: false,
     },
     syncWriterLeaseGate: {
       isRequired: () => options.leaseRequired ?? true,
       acquire: vi.fn(async () => {
         if (options.leaseUnavailable) return null;
+        const validityController = new AbortController();
+        issuedLeaseControllers.push(validityController);
         return {
+          tabId: 'test-lease-tab',
+          lockName: 'test-lease-lock',
           mode: options.leaseMemoryOnly ? 'memory-only' : 'idb-lease',
-          signal: new AbortController().signal,
+          signal: validityController.signal,
           release: releaseLease,
         };
       }),
@@ -146,6 +154,95 @@ function installTraceSpy(): TraceSpy {
 function clearTraceSpy(): void {
   delete (window as Window & { __NANOFLOW_PUSH_STARTUP_TRACE__?: unknown })
     .__NANOFLOW_PUSH_STARTUP_TRACE__;
+}
+
+type ManualDeferredAction = QueuedAction & {
+  syncReplayReconciliationRetry: {
+    version: 1;
+    ownerUserId: string;
+    operationId: string;
+    nextAutomaticAttemptAt: number;
+  };
+};
+
+const MANUAL_RECONCILIATION_RETRY: QueueRetryError = {
+  code: 'SYNC_REPLAY_RECONCILIATION_PENDING',
+  message: 'Sync receipt identity requires reconciliation; local operation retained',
+  details: {
+    reason: 'sync-replay-reconciliation-pending',
+    deferred: true,
+    retryable: true,
+  },
+};
+
+function createFutureDeferredActions(
+  count: number,
+  ownerUserId = 'test-user',
+  startIndex = 0,
+): ManualDeferredAction[] {
+  const nextAutomaticAttemptAt = Date.now() + 600_000;
+  return Array.from({ length: count }, (_, offset) => {
+    const index = startIndex + offset;
+    const action = createMockAction({
+      entityId: `task-${index + 1}`,
+      payload: {
+        task: { id: `task-${index + 1}`, title: `Task ${index + 1}` } as any,
+        projectId: 'proj-1',
+      },
+    });
+    return Object.assign(action, {
+      retryCount: 0,
+      errorType: 'deferred' as const,
+      syncState: 'retry_scheduled' as const,
+      lastError: 'SYNC_REPLAY_RECONCILIATION_PENDING | Sync receipt identity requires reconciliation; local operation retained',
+      syncReplayReconciliationRetry: {
+        version: 1 as const,
+        ownerUserId,
+        operationId: action.operationId,
+        nextAutomaticAttemptAt,
+      },
+    });
+  });
+}
+
+function persistManualDeferredRows(
+  deps: ActionQueueProcessingControllerDeps,
+  ownerUserId = 'test-user',
+): void {
+  vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async candidate => {
+    deps.pendingActions.update(queue => queue.map(item => item.id === candidate.id
+      && item.operationId === candidate.operationId
+      ? Object.assign({ ...item }, {
+        retryCount: 0,
+        errorType: 'deferred',
+        syncState: 'retry_scheduled',
+        lastError: 'SYNC_REPLAY_RECONCILIATION_PENDING | Sync receipt identity requires reconciliation; local operation retained',
+        syncReplayReconciliationRetry: {
+          version: 1,
+          ownerUserId,
+          operationId: item.operationId,
+          nextAutomaticAttemptAt: Date.now() + 600_000,
+        },
+      })
+      : item));
+    return 'retry';
+  });
+}
+
+async function startManualContinuationSlice(actionCount = 10, ownerUserId = 'test-user') {
+  const harness = createHarness({ withProcessor: true });
+  const actions = createFutureDeferredActions(actionCount, ownerUserId);
+  const attemptedIds: string[] = [];
+  harness.deps.pendingActions.set(actions);
+  harness.processor.mockImplementation(async candidate => {
+    attemptedIds.push((candidate as QueuedAction).id);
+    return buildDeferredActionQueueRetry(MANUAL_RECONCILIATION_RETRY);
+  });
+  persistManualDeferredRows(harness.deps, ownerUserId);
+  (harness.deps.storage as unknown as { isAutomaticRetryProcessing: boolean })
+    .isAutomaticRetryProcessing = true;
+  const first = await harness.controller.processQueue({ trigger: 'manual' });
+  return { ...harness, actions, attemptedIds, first };
 }
 
 describe('ActionQueueProcessingController trace boundary', () => {
@@ -1247,6 +1344,206 @@ describe('ActionQueueProcessingController trace boundary', () => {
     expect(processor).toHaveBeenCalledTimes(2);
     expect(processor.mock.calls[1]?.[0]).toMatchObject({ id: action.id, operationId: action.operationId, payload: action.payload });
     expect(deps.pendingActions()).toEqual([]);
+  });
+
+  it('drains exactly the initial future-deadline rows once across bounded manual slices', async () => {
+    const { controller, deps, processor } = createHarness({ withProcessor: true });
+    const initialActions = createFutureDeferredActions(20);
+    const attempts = new Map<string, number>();
+    deps.pendingActions.set(initialActions);
+    processor.mockImplementation(async candidate => {
+      const action = candidate as QueuedAction;
+      attempts.set(action.id, (attempts.get(action.id) ?? 0) + 1);
+      return buildDeferredActionQueueRetry(MANUAL_RECONCILIATION_RETRY);
+    });
+    persistManualDeferredRows(deps);
+    (deps.storage as unknown as { isAutomaticRetryProcessing: boolean })
+      .isAutomaticRetryProcessing = true;
+
+    const first = await controller.processQueue({ trigger: 'manual' });
+    expect(first).toMatchObject({
+      processed: 0,
+      failed: 8,
+      remaining: 20,
+      passStopReason: 'item-budget',
+      continuationScheduled: true,
+    });
+    expect(processor).toHaveBeenCalledTimes(8);
+
+    const newlyEnqueued = createFutureDeferredActions(2, 'test-user', 20);
+    deps.pendingActions.update(queue => [...queue, ...newlyEnqueued]);
+
+    const second = await controller.processQueue();
+    expect(second).toMatchObject({
+      processed: 0,
+      failed: 8,
+      remaining: 22,
+      passStopReason: 'item-budget',
+      continuationScheduled: true,
+    });
+    expect(processor).toHaveBeenCalledTimes(16);
+
+    const third = await controller.processQueue();
+    expect(third).toMatchObject({
+      processed: 0,
+      failed: 4,
+      remaining: 22,
+    });
+    expect(third.passStopReason).toBeUndefined();
+    expect(third.continuationScheduled).toBeUndefined();
+    expect(processor).toHaveBeenCalledTimes(20);
+    expect([...attempts.entries()]).toEqual(initialActions.map(action => [action.id, 1]));
+    expect(attempts.has(newlyEnqueued[0].id)).toBe(false);
+    expect(attempts.has(newlyEnqueued[1].id)).toBe(false);
+
+    const scheduleCalls = vi.mocked(deps.storage.scheduleRetry).mock.calls;
+    expect(scheduleCalls.slice(0, 2)).toEqual([
+      [0, 'retry-timer'],
+      [0, 'retry-timer'],
+    ]);
+    expect(scheduleCalls.some(([delay, reason]) => reason === 'retry-timer'
+      && typeof delay === 'number' && delay > 0 && delay <= 600_000)).toBe(true);
+
+    const afterManualScope = await controller.processQueue();
+    expect(afterManualScope.blocked?.byReason.backoff).toBe(22);
+    expect(processor).toHaveBeenCalledTimes(20);
+  });
+
+  it('does not admit a replacement operation identity into an active manual scope', async () => {
+    const { controller, deps, processor, actions, attemptedIds, first } =
+      await startManualContinuationSlice(10);
+    expect(first).toMatchObject({ failed: 8, remaining: 10, continuationScheduled: true });
+
+    const replacementOperationId = crypto.randomUUID();
+    const replacement = Object.assign({ ...actions[8] }, {
+      operationId: replacementOperationId,
+      payload: {
+        task: { id: actions[8].entityId, title: 'Replacement operation' } as any,
+        projectId: 'proj-1',
+      },
+      syncReplayReconciliationRetry: {
+        version: 1,
+        ownerUserId: 'test-user',
+        operationId: replacementOperationId,
+        nextAutomaticAttemptAt: Date.now() + 600_000,
+      },
+    }) as ManualDeferredAction;
+    deps.pendingActions.update(queue => queue.map(item =>
+      item.id === actions[8].id ? replacement : item));
+
+    const second = await controller.processQueue();
+    expect(second).toMatchObject({ processed: 0, failed: 1, remaining: 10 });
+    expect(second.continuationScheduled).toBeUndefined();
+    expect(attemptedIds).toEqual([
+      ...actions.slice(0, 8).map(action => action.id),
+      actions[9].id,
+    ]);
+    expect(attemptedIds).not.toContain(replacement.id);
+    expect(processor).toHaveBeenCalledTimes(9);
+
+    const automatic = await controller.processQueue();
+    expect(automatic.blocked?.byReason.backoff).toBe(10);
+    expect(processor).toHaveBeenCalledTimes(9);
+  });
+
+  it('invalidates the manual continuation scope after an owner switch', async () => {
+    const { controller, deps, processor, attemptedIds, first } =
+      await startManualContinuationSlice(10);
+    expect(first).toMatchObject({ failed: 8, remaining: 10, continuationScheduled: true });
+
+    vi.spyOn(deps, 'getCurrentOwnerUserId').mockReturnValue('other-user');
+    deps.pendingActions.update(queue => queue.map(item => Object.assign({ ...item }, {
+      syncReplayReconciliationRetry: {
+        ...(item as ManualDeferredAction).syncReplayReconciliationRetry,
+        ownerUserId: 'other-user',
+        operationId: item.operationId,
+        nextAutomaticAttemptAt: Date.now() + 600_000,
+      },
+    })));
+
+    const next = await controller.processQueue();
+    expect(next.blocked?.byReason.backoff).toBe(10);
+    expect(next.continuationScheduled).toBeUndefined();
+    expect(attemptedIds).toHaveLength(8);
+    expect(processor).toHaveBeenCalledTimes(8);
+  });
+
+  it('invalidates the manual continuation scope after a queue generation change', async () => {
+    const { controller, deps, processor, attemptedIds, first } =
+      await startManualContinuationSlice(10);
+    expect(first).toMatchObject({ failed: 8, remaining: 10, continuationScheduled: true });
+
+    (deps.queueViewState as unknown as { currentQueueViewGeneration: number })
+      .currentQueueViewGeneration = 2;
+
+    const next = await controller.processQueue();
+    expect(next.blocked?.byReason.backoff).toBe(10);
+    expect(next.continuationScheduled).toBeUndefined();
+    expect(attemptedIds).toHaveLength(8);
+    expect(processor).toHaveBeenCalledTimes(8);
+  });
+
+  it('invalidates the manual continuation scope when the writer lease identity changes', async () => {
+    const { controller, deps, processor, attemptedIds, first } =
+      await startManualContinuationSlice(10);
+    expect(first).toMatchObject({ failed: 8, remaining: 10, continuationScheduled: true });
+
+    vi.mocked(deps.syncWriterLeaseGate.acquire).mockResolvedValueOnce({
+      tabId: 'other-lease-tab',
+      lockName: 'other-lease-lock',
+      mode: 'idb-lease',
+      signal: new AbortController().signal,
+      release: vi.fn(async () => undefined),
+    });
+
+    const next = await controller.processQueue();
+    expect(next.blocked?.byReason.backoff).toBe(10);
+    expect(next.continuationScheduled).toBeUndefined();
+    expect(attemptedIds).toHaveLength(8);
+    expect(processor).toHaveBeenCalledTimes(8);
+  });
+
+  it('invalidates the manual continuation scope when the queue freezes', async () => {
+    const { controller, deps, processor, attemptedIds, first } =
+      await startManualContinuationSlice(10);
+    expect(first).toMatchObject({ failed: 8, remaining: 10, continuationScheduled: true });
+
+    const queueFrozen = vi.spyOn(deps, 'isQueueFrozen').mockReturnValue(true);
+    const frozen = await controller.processQueue();
+    expect(frozen.earlyReturnReason).toBe('queue-frozen');
+    queueFrozen.mockReturnValue(false);
+
+    const next = await controller.processQueue();
+    expect(next.blocked?.byReason.backoff).toBe(10);
+    expect(next.continuationScheduled).toBeUndefined();
+    expect(attemptedIds).toHaveLength(8);
+    expect(processor).toHaveBeenCalledTimes(8);
+  });
+
+  it('invalidates the manual continuation scope when the writer lease is lost between slices', async () => {
+    const { controller, deps, processor, attemptedIds, first } =
+      await startManualContinuationSlice(10);
+    expect(first).toMatchObject({ failed: 8, remaining: 10, continuationScheduled: true });
+
+    const abortedLease = new AbortController();
+    abortedLease.abort();
+    vi.mocked(deps.syncWriterLeaseGate.acquire).mockResolvedValueOnce({
+      tabId: 'test-lease-tab',
+      lockName: 'test-lease-lock',
+      mode: 'idb-lease',
+      signal: abortedLease.signal,
+      release: vi.fn(async () => undefined),
+    });
+
+    const lost = await controller.processQueue();
+    expect(lost.continuationScheduled).toBeUndefined();
+    expect(attemptedIds).toHaveLength(8);
+
+    const next = await controller.processQueue();
+    expect(next.blocked?.byReason.backoff).toBe(10);
+    expect(next.continuationScheduled).toBeUndefined();
+    expect(attemptedIds).toHaveLength(8);
+    expect(processor).toHaveBeenCalledTimes(8);
   });
 
   it.each(['held', 'blocked_by_auth', 'blocked_by_protocol', 'storage_frozen'] as const)(

@@ -52,6 +52,8 @@ import { buildActionQueuePayloadSignature } from '../../../../services/action-qu
 import type { RemoteTaskFreshness, TaskActionQueueReplayFence, TaskActionQueueReplayInput,
   TaskActionQueueReplayResult, TaskPushRequest } from './task-sync-operations.types';
 import { loadRemoteTaskWriteSnapshot } from './task-sync-push-write-snapshot.helpers';
+import type { SyncReconciliationDiagnostics } from '../../../../utils/sync-reconciliation-diagnostics';
+import { captureSyncReconciliationPending } from '../../../../services/sync-reconciliation-telemetry';
 
 const STALE_ATTACHMENT_CHANGED_FIELDS: ReadonlySet<string> = new Set([
   'title', 'content', 'stage', 'parent_id', 'order', 'rank', 'status', 'x', 'y',
@@ -114,13 +116,13 @@ export type TaskRpcReconciliationProofOutcome =
   | { status: 'deleted'; evidence: TaskRpcReconciliationComparisonEvidence }
   | { status: 'absent' }
   | { status: 'tombstoned'; tombstone: TaskTombstoneRow }
-  | { status: 'unknown' };
+  | { status: 'unknown'; diagnostics?: SyncReconciliationDiagnostics };
 
 export type TaskStaleReconciliationOutcome =
   | { status: 'reconciled' }
   | { status: 'conflict'; evidence: TaskRpcReconciliationComparisonEvidence }
   | { status: 'tombstoned'; tombstone: TaskTombstoneRow }
-  | { status: 'unknown' };
+  | { status: 'unknown'; diagnostics?: SyncReconciliationDiagnostics };
 
 export abstract class TaskSyncOperationsBase {
 
@@ -655,9 +657,17 @@ export abstract class TaskSyncOperationsBase {
     }
     if (reconciliation.status === 'unknown'
       && this.isStaleTaskPayloadRejection(result, writeIntent)) {
-      throw createRetryDeferredError(
+      const diagnostics = reconciliation.diagnostics
+        ?? { version: 1 as const, phase: 'comparison' as const, reason: 'proof-inconclusive' as const };
+      const audit = auditRequest?.dataSafetyRpcAudit;
+      if (auditRequest && audit && !auditRequest.dataSafetyRpcAuditRecorded) {
+        auditRequest.dataSafetyRpcAudit = { ...audit,
+          result: { ...audit.result, reconciliation: { status: 'pending', diagnostics } } as SyncRpcResult };
+      }
+      captureSyncReconciliationPending(this.sentryLazyLoader, diagnostics);
+      throw Object.assign(createRetryDeferredError(
         'Task stale payload reconciliation is inconclusive; retaining the original operation.',
-      );
+      ), { details: { reason: 'task-proof-inconclusive', diagnostics } });
     }
 
     this.logger.warn('pushTask: sync RPC CAS 拒绝，远端版本更新', {
@@ -788,6 +798,10 @@ export abstract class TaskSyncOperationsBase {
     auditRequest?: TaskPushRequest;
     isStillCurrent?: () => boolean;
   }): Promise<TaskStaleReconciliationOutcome> {
+    const unknown = (phase: SyncReconciliationDiagnostics['phase'], reason: SyncReconciliationDiagnostics['reason'],
+      receipt?: TaskWriteReceiptClassification): TaskStaleReconciliationOutcome => ({
+      status: 'unknown', diagnostics: { version: 1, phase, reason, ...(receipt ? { receipt } : {}) },
+    });
     if (!this.isStaleTaskPayloadRejection(input.result, input.writeIntent)
       || !input.task?.id
       || !input.requestTaskSnapshot?.id
@@ -796,17 +810,17 @@ export abstract class TaskSyncOperationsBase {
       || !input.operationId
       || input.writeIntent === 'task_soft_delete'
       || (input.writeIntent === 'task_attachment_update' && !!input.requestTaskSnapshot.deletedAt)) {
-      return { status: 'unknown' };
+      return unknown('input', 'invalid-input');
     }
 
     if (input.isStillCurrent && !input.isStillCurrent()) {
-      return { status: 'unknown' };
+      return unknown('input', 'lease-stale');
     }
 
     const ownerUserId = input.ownerUserId ?? input.sourceUserId;
     const client = input.client === undefined ? this.getSupabaseClient() : input.client;
     if (!ownerUserId || !client) {
-      return { status: 'unknown' };
+      return unknown(!client ? 'client' : 'session', !client ? 'client-unavailable' : 'session-mismatch');
     }
 
     const receipt = this.classifyTaskWriteReceipt(
@@ -816,13 +830,13 @@ export abstract class TaskSyncOperationsBase {
       input.projectId,
     );
     if (receipt === 'invalid') {
-      return { status: 'unknown' };
+      return unknown('receipt', 'receipt-invalid', receipt);
     }
     if (!this.isExactRemoteTimestampStrictlyNewer(
       input.requestVersion.updatedAt,
       input.result.remoteUpdatedAt,
     )) {
-      return { status: 'unknown' };
+      return unknown('comparison', 'timestamp-unproven', receipt);
     }
 
     const proof = await this.proveTaskRpcReconciliation({
@@ -897,25 +911,33 @@ export abstract class TaskSyncOperationsBase {
       operationId: input.operationId,
       proofStatus: proof.status,
       receipt,
+      diagnostics: proof.status === 'unknown' ? proof.diagnostics : undefined,
     });
-    return { status: 'unknown' };
+    return proof.status === 'unknown' && proof.diagnostics
+      ? { status: 'unknown', diagnostics: { ...proof.diagnostics, receipt } }
+      : unknown('remote-row', proof.status === 'absent' ? 'remote-absent' : 'proof-inconclusive', receipt);
   }
 
   protected async proveTaskRpcReconciliation(
     input: TaskRpcReconciliationProofInput,
   ): Promise<TaskRpcReconciliationProofOutcome> {
+    let phase: SyncReconciliationDiagnostics['phase'] = 'input';
+    const unknown = (reason: SyncReconciliationDiagnostics['reason']): TaskRpcReconciliationProofOutcome => ({
+      status: 'unknown', diagnostics: { version: 1, phase, reason },
+    });
     if (!input.task?.id
       || !input.projectId
       || !input.ownerUserId
       || !input.operationId
       || (input.isStillCurrent && !input.isStillCurrent())) {
-      return { status: 'unknown' };
+      return unknown(input.isStillCurrent && !input.isStillCurrent() ? 'lease-stale' : 'invalid-input');
     }
 
     try {
+      phase = 'session';
       const sessionBefore = await this.readClientSessionIdentity(input.client);
       if (sessionBefore.userId !== input.ownerUserId || sessionBefore.fence === null) {
-        return { status: 'unknown' };
+        return unknown('session-mismatch');
       }
 
       const verifySessionStable = async (): Promise<boolean> => {
@@ -928,31 +950,33 @@ export abstract class TaskSyncOperationsBase {
           && sessionAfter.fence === sessionBefore.fence;
       };
 
+      phase = 'tombstone';
       const tombstone = await this.readTaskTombstoneForReconciliation(input.client, input.task.id);
       if (tombstone) {
         return await verifySessionStable()
           ? { status: 'tombstoned', tombstone }
-          : { status: 'unknown' };
+          : { status: 'unknown', diagnostics: { version: 1, phase: 'session', reason: 'session-changed' } };
       }
 
+      phase = 'remote-row';
       const { remoteRow, expectedRow } = await loadRemoteTaskWriteSnapshot(
         input.client,
         input.task,
         input.projectId,
       );
       if (!(await verifySessionStable())) {
-        return { status: 'unknown' };
+        return { status: 'unknown', diagnostics: { version: 1, phase: 'session', reason: 'session-changed' } };
       }
       if (!remoteRow) {
         return { status: 'absent' };
       }
       if (!this.isExactTaskRemoteIdentity(remoteRow, input.task.id, input.projectId)) {
-        return { status: 'unknown' };
+        return unknown('remote-identity-mismatch');
       }
 
       const normalizedExpectedRow = this.normalizeStrictTaskWriteExpectedRow(expectedRow);
       if (!normalizedExpectedRow) {
-        return { status: 'unknown' };
+        return unknown('expected-row-invalid');
       }
       const expectedFields = Object.keys(normalizedExpectedRow);
       const attachmentIntentScoped = input.writeIntent === 'task_attachment_update';
@@ -964,7 +988,7 @@ export abstract class TaskSyncOperationsBase {
       ));
       const rowUpdatedAt = remoteRow['updated_at'];
       if (!hasCompleteExpectedRow || typeof rowUpdatedAt !== 'string' || rowUpdatedAt.length === 0) {
-        return { status: 'unknown' };
+        return unknown('remote-row-incomplete');
       }
 
       const allDifferingFields = expectedFields.filter(key => (
@@ -1017,6 +1041,7 @@ export abstract class TaskSyncOperationsBase {
         return { status: 'different', evidence };
       }
 
+      phase = 'comparison';
       const rowMicros = this.parseExactRfc3339ToMicros(rowUpdatedAt);
       const baselineMicros = this.parseExactRfc3339ToMicros(input.baselineUpdatedAt);
       if (rowMicros === null
@@ -1024,12 +1049,12 @@ export abstract class TaskSyncOperationsBase {
         || !remoteTimestampMatched
         || (input.requireStrictlyNewerThanBaseline && rowMicros <= baselineMicros)
         || rowMicros < baselineMicros) {
-        return { status: 'unknown' };
+        return unknown('timestamp-unproven');
       }
 
       return { status: 'proven', evidence };
     } catch {
-      return { status: 'unknown' };
+      return unknown('proof-read-failed');
     }
   }
 

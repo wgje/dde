@@ -1,7 +1,28 @@
 import { describe, expect, it, vi } from 'vitest';
-import { sanitizeBeforeSendEvent } from './sentry-lazy-loader-telemetry.helpers';
+import { sanitizeBeforeSendEvent, sanitizeBeforeSendLog } from './sentry-lazy-loader-telemetry.helpers';
 
 describe('Sentry actionable failure filtering', () => {
+  it('allows recovery export failures in issues and logs while stripping inherited payloads', () => {
+    const tags = { eventType: 'recovery_export_failure', mode: 'full', stage: 'build-blob',
+      errorCategory: 'backup', reason: 'retry-queue-memory-evidence-unproven', owner: 'private-owner' };
+    const event = sanitizeBeforeSendEvent({ message: 'private-body', tags,
+      request: { url: 'https://example.test/private-body' }, exception: { values: [{ value: 'private-body' }] },
+      contexts: { payload: 'private-body' }, extra: { body: 'private-body' }, breadcrumbs: [{ message: 'private-body' }] });
+    const log = sanitizeBeforeSendLog({ message: 'private-body', attributes: { ...tags, 'sentry.release': 'test-release' } });
+    expect(event?.tags).toMatchObject({ reason: 'retry-queue-memory-evidence-unproven' });
+    expect(log?.attributes).toMatchObject({ reason: 'retry-queue-memory-evidence-unproven', 'sentry.release': 'test-release' });
+    expect(JSON.stringify({ event, log })).not.toContain('private-');
+  });
+  it('allows bounded reconciliation evidence in issues and logs without inherited business context', () => {
+    const tags = { eventType: 'sync_reconciliation_pending', phase: 'receipt', reason: 'receipt-invalid',
+      receipt: 'invalid', taskId: 'private-id' };
+    const event = sanitizeBeforeSendEvent({ message: 'private-body', tags,
+      contexts: { payload: 'private-body' }, extra: { body: 'private-body' }, breadcrumbs: [{ message: 'private-body' }] });
+    const log = sanitizeBeforeSendLog({ message: 'private-body', attributes: tags });
+    expect(event?.tags).toMatchObject({ reason: 'receipt-invalid' });
+    expect(log?.attributes).toMatchObject({ reason: 'receipt-invalid' });
+    expect(JSON.stringify({ event, log })).not.toContain('private-');
+  });
   it('does not drop a storage failure because ancillary context mentions network suspension', () => {
     const event = {
       message: 'Local durable mutation failed',
