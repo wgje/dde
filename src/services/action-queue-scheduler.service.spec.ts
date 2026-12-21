@@ -7,9 +7,15 @@ import type { ActionQueueSchedulerRuntime } from './action-queue-scheduler.servi
 import {
   createBrowserNetworkSuspendedError,
   ensureBrowserNetworkSuspensionTracking,
+  getRemainingBrowserNetworkResumeDelayMs,
   isBrowserNetworkSuspendedError,
   resetBrowserNetworkSuspensionTrackingForTests,
 } from '../utils/browser-network-suspension';
+
+function armOnlineResumeGrace(): void {
+  ensureBrowserNetworkSuspensionTracking();
+  window.dispatchEvent(new Event('online'));
+}
 
 function createRuntime(overrides: Partial<ActionQueueSchedulerRuntime> = {}): ActionQueueSchedulerRuntime {
   let online = true;
@@ -319,7 +325,7 @@ describe('ActionQueueSchedulerService', () => {
 
   it('defers queue processing beyond the browser network suspension window', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1000);
-    isBrowserNetworkSuspendedError(createBrowserNetworkSuspendedError());
+    armOnlineResumeGrace();
     const runtime = createRuntime();
 
     service.requestQueueProcessing('online', runtime);
@@ -327,6 +333,34 @@ describe('ActionQueueSchedulerService', () => {
     expect(runtime.processQueue).not.toHaveBeenCalled();
     expect(runtime.scheduleRetry).toHaveBeenCalledWith(expect.any(Number), 'online');
     expect((runtime.scheduleRetry as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]).toBeGreaterThan(0);
+  });
+
+  it('fires the deferred scheduler retry after lifecycle grace despite synthetic classification', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    armOnlineResumeGrace();
+    const processQueue = vi.fn().mockResolvedValue(undefined);
+    let runtime: ActionQueueSchedulerRuntime;
+    runtime = createRuntime({
+      processQueue,
+      scheduleRetry: (delay, reason) => service.scheduleRetry(
+        delay,
+        () => service.requestQueueProcessing(reason ?? 'retry', runtime),
+      ),
+    });
+
+    service.requestQueueProcessing('online', runtime);
+    expect(processQueue).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(4_500);
+    const synthetic = createBrowserNetworkSuspendedError();
+    for (let index = 0; index < 3; index += 1) {
+      expect(isBrowserNetworkSuspendedError(synthetic)).toBe(true);
+    }
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(500);
+
+    await vi.advanceTimersByTimeAsync(551);
+    expect(processQueue).toHaveBeenCalledOnce();
   });
 
   it('keeps background queue processing deferred when debug logging fails', () => {
@@ -347,7 +381,7 @@ describe('ActionQueueSchedulerService', () => {
 
   it('keeps deferred retry scheduling when debug logging fails during browser suspension', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1000);
-    isBrowserNetworkSuspendedError(createBrowserNetworkSuspendedError());
+    armOnlineResumeGrace();
     const runtime = createRuntime();
     logger.debug.mockImplementationOnce(() => {
       throw new Error('debug failed');
@@ -526,7 +560,7 @@ describe('ActionQueueSchedulerService', () => {
     const suspendedRuntime = createRuntime();
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' });
     vi.spyOn(Date, 'now').mockReturnValue(1000);
-    isBrowserNetworkSuspendedError(createBrowserNetworkSuspendedError());
+    armOnlineResumeGrace();
     service.requestQueueProcessing('online', suspendedRuntime);
     expect(window.__NANOFLOW_STARTUP_TRACE__).toEqual(expect.arrayContaining([
       expect.objectContaining({ event: 'action_queue.scheduler_decision', data: { reason: 'online', decision: 'suspended' } }),

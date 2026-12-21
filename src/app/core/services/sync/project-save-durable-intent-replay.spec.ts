@@ -8,7 +8,12 @@ import { ProjectSaveTaskBatchService } from './project-save-task-batch.service';
 import { ProjectSaveEntityStateService } from './project-save-entity-state.service';
 import { RetryQueueService } from './retry-queue.service';
 
-import { createBrowserNetworkSuspendedError, isBrowserNetworkSuspendedError, resetBrowserNetworkSuspensionTrackingForTests } from '../../../../utils/browser-network-suspension';
+import { ensureBrowserNetworkSuspensionTracking, resetBrowserNetworkSuspensionTrackingForTests } from '../../../../utils/browser-network-suspension';
+
+function armOnlineResumeGrace(): void {
+  ensureBrowserNetworkSuspensionTracking();
+  window.dispatchEvent(new Event('online'));
+}
 
 function createService(): ProjectSaveTaskBatchService {
   const injector = Injector.create({ providers: [
@@ -43,7 +48,7 @@ function replayContext() {
 describe('durable project intent during suspended replay', () => {
   afterEach(() => resetBrowserNetworkSuspensionTrackingForTests());
   it('uses frozen task intent after restart when live ChangeTracker evidence is empty', async () => {
-    isBrowserNetworkSuspendedError(createBrowserNetworkSuspendedError());
+    armOnlineResumeGrace();
     const first = replayContext();
     await createService().pushProjectTasks(first.context, [task]);
     expect(first.addToRetryQueueDurably).toHaveBeenCalledTimes(1);

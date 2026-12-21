@@ -23,6 +23,7 @@ import {
   createBrowserNetworkSuspendedError,
   isBrowserNetworkSuspendedError,
   isBrowserNetworkSuspendedWindow,
+  recordBrowserNetworkSuspension,
 } from '../utils/browser-network-suspension';
 import {
   SupabaseAuthAutoRefreshController,
@@ -754,6 +755,7 @@ export class SupabaseClientService {
       }
       return response;
     } catch (error: unknown) {
+      recordBrowserNetworkSuspension(error);
       // 【鲁棒性增强】在标记离线前，再次检查当前网络状态，避免瞬时波动误报
       if (this.shouldMarkOfflineFromFetchFailure(error)) {
         // 延迟 100ms 再次确认，过滤一次性网络波动

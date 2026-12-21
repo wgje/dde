@@ -2,12 +2,13 @@
 title: Sync Debugging Runbook
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-06-09
+last_verified: 2026-12-21
 source_paths:
   - src/app/core/services/sync/
   - src/services/sync-coordinator*.ts
   - src/services/conflict-*.ts
   - src/config/sync.config.ts
+  - src/utils/browser-network-suspension.ts
 ---
 
 # Sync Debugging Runbook
@@ -21,6 +22,10 @@ Use this runbook when NanoFlow shows stale data, missing cloud changes, repeated
 The dashboard labels the awaited stage: frozen local storage recovery, conflict handoff recovery, RetryQueue replay, ActionQueue replay, then diagnostic readback. A busy screenshot alone cannot distinguish a hung request from a large sequential batch. Preserve the queue and inspect the stage and individual last-result evidence before attributing the incident.
 
 Manual RetryQueue calls use a 10-item / 15-second slice budget, checked between operations; an explicit smaller item limit remains supported. This is not an in-flight network deadline. Automatic callers retain their existing scheduling policy. A slice ending with pending items is not remote confirmation, and archived review evidence is not a synced action. The real-component fixture `/#/dev-preview/dashboard/queue-retrying-dark` opens the waiting stage without running a replay; `queue-blocked` and `queue-blocked-result` cover a manual attempt and its explicit blocked outcome.
+
+Browser resume protection is bounded. Hidden, online, and BFCache resume signals may arm a short grace period, but classifying an internal suspension error never starts or extends it. Manual retry waits only for the current grace to end and then enters the normal queue budget; it does not renew that grace.
+
+When replay is deferred or readback remains unproven, retain the RetryQueue/ActionQueue identity and original payload for a later reconciliation. A local error, failed request, or non-success status is not proof that the cloud write failed because the request may already have applied remotely. Do not clear site data to force a transition; reconcile the retained operation before claiming either success or failure.
 
 An exact task queue-only replay that cannot complete its durable handoff must enter durable deferred settlement rather than returning a fake `retry-scheduled` result and stopping every later action. Preserve its action/operation/payload identity, retain retry count for a controlled deferral, and schedule backoff. Independent actions may continue; dependents of a deferred create remain paused. Failed local settlement still stops the pass. ActionQueue passes process at most 8 attempts / 15 seconds between operations and schedule a fenced continuation after releasing the lease; no processor is raced against a timer or allowed to keep writing after lease release. A retained first batch must not starve unseen later rows.
 

@@ -5,6 +5,9 @@ import { SupabaseClientOptionsFactoryService } from './supabase-client-options-f
 import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import {
+  getRemainingBrowserNetworkResumeDelayMs,
+  isBrowserNetworkSuspendedError,
+  isBrowserNetworkSuspendedWindow,
   resetBrowserNetworkSuspensionTrackingForTests,
 } from '../utils/browser-network-suspension';
 import {
@@ -313,6 +316,32 @@ async function flushAuthAutoRefresh(service: SupabaseClientService): Promise<voi
       await expect(service.probeReachability({ force: true, timeoutMs: 1000 })).resolves.toBe(false);
 
       expect(service.isOfflineMode()).toBe(true);
+    });
+
+    it('records one native suspension at the real fetch catch without extending on later classification', async () => {
+      vi.useFakeTimers();
+      vi.setSystemTime(1_000);
+      const nativeLike = new Error('Browser network IO suspended');
+      nativeLike.name = 'BrowserNetworkSuspendedError';
+      fetchSpy.mockRejectedValueOnce(nativeLike);
+      const mutable = service as unknown as {
+        fetchWithTimeout: (url: string, options: RequestInit) => Promise<Response>;
+      };
+
+      await expect(mutable.fetchWithTimeout(
+        'https://example.supabase.co/auth/v1/health',
+        { method: 'GET' },
+      )).rejects.toBe(nativeLike);
+
+      expect(isBrowserNetworkSuspendedWindow()).toBe(true);
+      expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(5_000);
+      vi.setSystemTime(4_000);
+      for (let index = 0; index < 3; index += 1) {
+        expect(isBrowserNetworkSuspendedError(nativeLike)).toBe(true);
+      }
+      expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(2_000);
+      vi.setSystemTime(6_001);
+      expect(isBrowserNetworkSuspendedWindow()).toBe(false);
     });
 
     it('挂起窗口内 probeReachability 不应发起真实网络探测', async () => {
