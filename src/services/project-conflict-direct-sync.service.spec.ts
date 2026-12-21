@@ -33,10 +33,12 @@ import { UserSessionService } from './user-session.service';
 import { LoggerService } from './logger.service';
 import { ProjectStateService } from './project-state.service';
 import { ToastService } from './toast.service';
+import { SyncStateService } from '../app/core/services/sync/sync-state.service';
 
 describe('ProjectConflictDirectSyncService', () => {
   const calls: string[] = [];
   const rpc = {
+    matchesProjectWriteState: vi.fn(() => false),
     upsertProject: vi.fn(async () => applied()),
     upsertTask: vi.fn(async ({ task }: { task: Task }) => {
       calls.push(`task:${task.id}`);
@@ -563,6 +565,7 @@ describe('ProjectConflictDirectSyncService', () => {
 describe('ProjectConflictDirectSyncService durable handoff', () => {
   const owner = { userId: 'owner-a', generation: 4, authFence: 'fence-a' };
   const rpc = {
+    matchesProjectWriteState: vi.fn(() => false),
     upsertProject: vi.fn(async () => applied()),
     upsertTask: vi.fn(async () => applied()),
     deleteTasks: vi.fn(async () => applied()),
@@ -581,8 +584,11 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     persistProjectConflictLocalHandoffRequirement: vi.fn(),
     reserveProjectConflictLocalHandoff: vi.fn(),
     getConflict: vi.fn(),
+    saveConflict: vi.fn(),
     supersedeStaleProjectConflictLocalHandoff: vi.fn(),
   };
+  const projectData = { loadFullProjectOptimized: vi.fn() };
+  const syncState = { setConflict: vi.fn() };
   const auth = {
     currentUserId: vi.fn((): string | null => owner.userId),
     captureAuthIdentityFence: vi.fn(() => owner.authFence),
@@ -664,6 +670,7 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     actionQueue.getPendingActionsForProject.mockImplementation(() => durableAction ? [durableAction] : []);
     actionQueue.moveToDeadLetterDurablyForOwner.mockResolvedValue('dead-letter');
     conflictStorage.getConflict.mockResolvedValue(null);
+    conflictStorage.saveConflict.mockResolvedValue(true);
     conflictStorage.supersedeStaleProjectConflictLocalHandoff.mockResolvedValue({ status: 'committed' });
     conflictStorage.persistProjectConflictLocalHandoffRequirement.mockResolvedValue({ status: 'committed' });
     conflictStorage.reserveProjectConflictLocalHandoff.mockImplementation(async input => ({
@@ -676,6 +683,8 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
       { provide: SyncRpcClientService, useValue: rpc },
       { provide: ActionQueueService, useValue: actionQueue },
       { provide: ConflictStorageService, useValue: conflictStorage },
+      { provide: ProjectDataService, useValue: projectData },
+      { provide: SyncStateService, useValue: syncState },
       { provide: AuthService, useValue: auth },
       { provide: UserSessionService, useValue: session },
       { provide: SyncWriterLeaseService, useValue: writerLease },
@@ -753,29 +762,42 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     expect(conflictStorage.supersedeStaleProjectConflictLocalHandoff).not.toHaveBeenCalled();
     expect(actionQueue.moveToDeadLetterDurablyForOwner).not.toHaveBeenCalled();
   });
-  it('supersedes a stale durable decision, archives it, and reports review-required', async () => {
+  it('refreshes both conflict sides after stale rejection and stops replaying the old durable decision', async () => {
     const input = durableRequest();
+    const freshRemoteProject = project({
+      name: 'Fresh remote version', version: 8, updatedAt: '2026-12-14T00:02:00.000Z', tasks: [], connections: [],
+    });
+    projectData.loadFullProjectOptimized.mockResolvedValue(freshRemoteProject);
     conflictStorage.getConflict.mockImplementation(async () => durableAction?.localHandoff ? {
       ...input.conflictRecord,
       ownerUserId: 'owner-a',
       localHandoff: durableAction.localHandoff,
     } : null);
     rpc.upsertProject.mockResolvedValueOnce({
-      status: 'applied', stalePayload: true,
-      serverUpdatedAt: '2026-12-14T00:01:00.000Z',
-      raw: { status: 'applied', stale_payload: true },
+      status: 'remote-newer', reason: 'stale_project_payload',
+      remoteUpdatedAt: '2026-12-14T00:01:00.000Z', raw: {},
     });
 
-    await expect(service.executeDurably(input, settlement))
-      .resolves.toEqual({ status: 'review-required' });
+    const result = await service.executeDurably(input, settlement);
+    expect(projectData.loadFullProjectOptimized).toHaveBeenCalledWith('project-a', 'owner-a');
+    expect(conflictStorage.supersedeStaleProjectConflictLocalHandoff).toHaveBeenCalled();
+    expect(result).toEqual({ status: 'review-required', reason: 'stale-decision' });
 
     expect(settlement).not.toHaveBeenCalled();
+    expect(projectData.loadFullProjectOptimized).toHaveBeenCalledWith('project-a', 'owner-a');
+    expect(conflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: 'project-a', ownerUserId: 'owner-a', remoteProject: freshRemoteProject,
+      localProject: input.resolvedProject, remoteSnapshotFresh: true, acknowledged: false,
+    }));
+    expect(syncState.setConflict).toHaveBeenCalledWith(expect.objectContaining({
+      projectId: 'project-a', local: input.resolvedProject, remote: freshRemoteProject, remoteSnapshotFresh: true,
+    }));
     expect(conflictStorage.supersedeStaleProjectConflictLocalHandoff).toHaveBeenCalledWith(
       expect.objectContaining({
         ownerUserId: 'owner-a',
         projectId: 'project-a',
         operationId: expect.any(String),
-        reason: 'stale_payload',
+        reason: 'stale_project_payload',
         decisionGeneration: expect.stringMatching(
           /^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
         ),
@@ -785,17 +807,14 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
       expect.objectContaining({
         expectedState: 'required',
         nextState: 'complete',
-        staleRejectionReason: 'stale_payload',
+        staleRejectionReason: 'stale_project_payload',
       }),
     );
     expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledWith(
-      'owner-a',
-      expect.objectContaining({
-        localHandoff: expect.objectContaining({ state: 'complete' }),
-      }),
-      expect.stringContaining('远端基线更新被替换'),
-      expect.any(Function),
+      'owner-a', expect.objectContaining({ localHandoff: expect.objectContaining({ state: 'complete' }) }),
+      expect.stringContaining('远端基线更新被替换'), expect.any(Function),
     );
+    expect(actionQueue.activateLocalHandoffStrictlyForOwner).not.toHaveBeenCalled();
   });
   it('settles confirmed cloud timestamps without mutating the canonical persisted operation payload', async () => {
     const input = durableRequestWithRoutes();

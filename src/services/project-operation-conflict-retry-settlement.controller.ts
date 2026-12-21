@@ -466,6 +466,12 @@ export async function runActivatedProjectHandoff<T>(input: {
       if (result?.status === 'review-required' && result.reason === 'remote-tombstone') {
         return input.blocked ? await input.blocked() : input.defer(outcome);
       }
+      if (result?.status === 'review-required' && result.reason === 'stale-decision') {
+        // The direct sync layer has already re-read the remote baseline, retired
+        // this action, and published a fresh conflict record. Do not retry the
+        // stale payload or leave the old handoff spinning in the queue.
+        return input.blocked ? await input.blocked() : input.defer(outcome);
+      }
       if (result?.status === 'applied') {
         const settled = await input.settle(() => !signal.aborted, result.confirmedProject);
         if (settled === 'complete') return input.complete();
