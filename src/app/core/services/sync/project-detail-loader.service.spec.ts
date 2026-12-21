@@ -197,7 +197,9 @@ describe('ProjectDetailLoaderService owner/auth boundaries', () => {
         throw new Error(`unexpected table ${table}`);
       }),
     };
-    const execute = vi.fn(async (_key: string, operation: () => Promise<unknown>) => operation());
+    const execute = vi.fn(async (
+      _key: string, operation: () => Promise<unknown>, _options?: { deduplicate?: boolean; priority?: string },
+    ) => operation());
     const pullTasksThrottled = vi.fn().mockResolvedValue([]);
     const withAuthRetry = vi.fn(async (_context: string, operation: () => Promise<unknown>) => operation());
     const loader = createLoader({ execute, pullTasksThrottled });
@@ -217,6 +219,35 @@ describe('ProjectDetailLoaderService owner/auth boundaries', () => {
       dependencies.withAuthRetry,
     );
     expect(execute.mock.calls.map(([key]) => key)).toContain('connections:owner-a:project-1');
+  });
+
+  it('强制 fresh 项目读取会绕过去重缓存并提升项目、任务和连接读取优先级', async () => {
+    const metadataQuery = createMetadataQuery();
+    const connectionQuery = createConnectionQuery();
+    const client = {
+      from: vi.fn((table: string) => table === 'projects' ? metadataQuery : connectionQuery),
+    };
+    const execute = vi.fn(async (
+      _key: string, operation: () => Promise<unknown>, _options?: { deduplicate?: boolean; priority?: string },
+    ) => operation());
+    const pullTasksThrottled = vi.fn().mockResolvedValue([]);
+    const loader = createLoader({ execute, pullTasksThrottled });
+    const dependencies = createDependencies(
+      client, vi.fn(async (_context: string, operation: () => Promise<unknown>) => operation()) as never,
+    );
+
+    await loader.loadFullProjectFresh(
+      'project-1', 'owner-a', dependencies, { forceFresh: true, minUpdatedAt: '2026-07-14T00:00:00.000Z' },
+    );
+
+    expect(execute.mock.calls).toHaveLength(2);
+    expect(execute.mock.calls.every(([, , options]) =>
+      (options as { deduplicate?: boolean; priority?: string }).deduplicate === false
+      && (options as { priority?: string }).priority === 'high',
+    )).toBe(true);
+    expect(pullTasksThrottled).toHaveBeenCalledWith(
+      'project-1', client, dependencies.rowToTask, 'owner-a', dependencies.withAuthRetry, true,
+    );
   });
 
   it('connections 分页遇到鉴权错误时应刷新后重试一次', async () => {

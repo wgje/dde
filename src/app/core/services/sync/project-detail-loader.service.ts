@@ -35,6 +35,13 @@ export interface ProjectDetailLoadDependencies {
   rowToConnection: ConnectionRowMapper;
 }
 
+/** Options used by reconciliation reads that must bypass the short-lived
+ * request de-duplication cache and prove a remote watermark. */
+export interface ProjectDetailLoadOptions {
+  forceFresh?: boolean;
+  minUpdatedAt?: string;
+}
+
 interface FullProjectSequentialData {
   projectData: ProjectRow | Partial<ProjectRow>;
   tasks: Task[];
@@ -61,10 +68,20 @@ export class ProjectDetailLoaderService {
     return this.loadFullProject(projectId, expectedUserId, dependencies);
   }
 
+  async loadFullProjectFresh(
+    projectId: string,
+    expectedUserId: string | undefined,
+    dependencies: ProjectDetailLoadDependencies,
+    options: ProjectDetailLoadOptions,
+  ): Promise<Project | null> {
+    return this.loadFullProject(projectId, expectedUserId, dependencies, { ...options, forceFresh: true });
+  }
+
   async loadFullProject(
     projectId: string,
     expectedUserId: string | undefined,
     dependencies: ProjectDetailLoadDependencies,
+    options: ProjectDetailLoadOptions = {},
   ): Promise<Project | null> {
     const client = await dependencies.getClient(expectedUserId);
     if (!client) return null;
@@ -79,6 +96,7 @@ export class ProjectDetailLoaderService {
         projectId,
         expectedUserId,
         dependencies.withAuthRetry,
+        options.forceFresh === true,
       );
       if (!projectData) {
         this.logger.warn('项目不存在或无权访问', { projectId });
@@ -87,20 +105,22 @@ export class ProjectDetailLoaderService {
 
       const ownerScope = this.resolveRequestOwnerScope(expectedUserId).throttleOwnerScope;
 
+      const tasks = options.forceFresh === true
+        ? await this.taskData.pullTasksThrottled(
+          projectId, client, dependencies.rowToTask, ownerScope, dependencies.withAuthRetry, true,
+        )
+        : await this.taskData.pullTasksThrottled(
+          projectId, client, dependencies.rowToTask, ownerScope, dependencies.withAuthRetry,
+        );
       return this.buildSequentialProject({
         projectData,
-        tasks: await this.taskData.pullTasksThrottled(
-          projectId,
-          client,
-          dependencies.rowToTask,
-          ownerScope,
-          dependencies.withAuthRetry,
-        ),
+        tasks,
         connectionsData: await this.loadConnectionsThrottled(
           client,
           projectId,
           ownerScope,
           dependencies.withAuthRetry,
+          options.forceFresh === true,
         ),
       }, dependencies);
     } catch (error) {
@@ -125,6 +145,7 @@ export class ProjectDetailLoaderService {
     projectId: string,
     expectedUserId: string | undefined,
     withAuthRetry: ProjectDetailAuthRetryHandler,
+    forceFresh = false,
   ): Promise<ProjectRow | Partial<ProjectRow> | null> {
     const { hasRemoteOwnerScope, throttleOwnerScope } = this.resolveRequestOwnerScope(expectedUserId);
 
@@ -147,8 +168,8 @@ export class ProjectDetailLoaderService {
         return data;
       }),
       {
-        deduplicate: true,
-        priority: 'normal',
+        deduplicate: !forceFresh,
+        priority: forceFresh ? 'high' : 'normal',
         timeout: REQUEST_THROTTLE_CONFIG.BATCH_SYNC_TIMEOUT,
       },
     );
@@ -159,6 +180,7 @@ export class ProjectDetailLoaderService {
     projectId: string,
     ownerScope: string,
     withAuthRetry: ProjectDetailAuthRetryHandler,
+    forceFresh = false,
   ): Promise<Array<Record<string, unknown>>> {
     return this.throttle.execute(
       `connections:${ownerScope}:${projectId}`,
@@ -167,8 +189,8 @@ export class ProjectDetailLoaderService {
         async () => this.queryConnectionsForProject(client, projectId),
       ),
       {
-        deduplicate: true,
-        priority: 'normal',
+        deduplicate: !forceFresh,
+        priority: forceFresh ? 'high' : 'normal',
         timeout: REQUEST_THROTTLE_CONFIG.BATCH_SYNC_TIMEOUT,
       },
     );

@@ -63,10 +63,12 @@ import {
 import {
   ProjectDetailLoaderService,
   type ProjectDetailLoadDependencies,
+  type ProjectDetailLoadOptions,
 } from './project-detail-loader.service';
 import { ProjectTaskDataService } from './project-task-data.service';
 
 export type {
+  ProjectDetailLoadOptions,
   ParkedTaskCacheCheckpointOptions,
   ParkedTaskCacheCheckpointResult,
   ParkedTaskCacheSnapshot,
@@ -261,9 +263,15 @@ export class ProjectDataService {
    */
   async loadFullProjectOptimized(projectId: string, expectedUserId?: string): Promise<Project | null> {
     return await this.detailLoader.loadFullProjectOptimized(
-      projectId,
-      expectedUserId,
-      this.projectDetailDependencies(),
+      projectId, expectedUserId, this.projectDetailDependencies(),
+    );
+  }
+
+  /** Reconciliation read: bypass request de-duplication and use a high-priority
+   * remote read for stale-CAS recovery. */
+  async loadFullProjectFresh(projectId: string, expectedUserId?: string, minUpdatedAt?: string): Promise<Project | null> {
+    return this.detailLoader.loadFullProjectFresh(
+      projectId, expectedUserId, this.projectDetailDependencies(), { forceFresh: true, minUpdatedAt },
     );
   }
   
