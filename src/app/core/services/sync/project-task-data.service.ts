@@ -39,6 +39,7 @@ export class ProjectTaskDataService {
     rowToTask: ProjectTaskRowMapper,
     ownerScope = 'anonymous',
     withAuthRetry?: ProjectTaskAuthRetryHandler,
+    forceFresh = false,
   ): Promise<Task[]> {
     this.sentryLazyLoader.addBreadcrumb({
       category: 'sync',
@@ -59,7 +60,8 @@ export class ProjectTaskDataService {
       `tasks-data:${ownerScope}:${projectId}`,
       executeTaskLoad,
       {
-        deduplicate: true,
+        deduplicate: !forceFresh,
+        priority: forceFresh ? 'high' : 'normal',
         timeout: REQUEST_THROTTLE_CONFIG.BATCH_SYNC_TIMEOUT,
       },
     );

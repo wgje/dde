@@ -788,6 +788,10 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
     expect(conflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
       projectId: 'project-a', ownerUserId: 'owner-a', remoteProject: freshRemoteProject,
       localProject: input.resolvedProject, remoteSnapshotFresh: true, acknowledged: false,
+      historicalConflictSnapshots: [expect.objectContaining({
+        localProject: input.conflictRecord.localProject,
+        remoteProject: input.conflictRecord.remoteProject,
+      })],
     }));
     expect(syncState.setConflict).toHaveBeenCalledWith(expect.objectContaining({
       projectId: 'project-a', local: input.resolvedProject, remote: freshRemoteProject, remoteSnapshotFresh: true,
@@ -815,6 +819,58 @@ describe('ProjectConflictDirectSyncService durable handoff', () => {
       expect.stringContaining('远端基线更新被替换'), expect.any(Function),
     );
     expect(actionQueue.activateLocalHandoffStrictlyForOwner).not.toHaveBeenCalled();
+  });
+
+  it('fails closed when the retired payload cannot be durably archived', async () => {
+    const input = durableRequest();
+    const freshRemoteProject = project({
+      name: 'Fresh remote version', version: 8, updatedAt: '2026-12-14T00:02:00.000Z', tasks: [], connections: [],
+    });
+    projectData.loadFullProjectOptimized.mockResolvedValue(freshRemoteProject);
+    conflictStorage.getConflict.mockImplementation(async () => durableAction?.localHandoff ? {
+      ...input.conflictRecord, ownerUserId: 'owner-a', localHandoff: durableAction.localHandoff,
+    } : null);
+    actionQueue.moveToDeadLetterDurablyForOwner.mockResolvedValueOnce('persistence-failed');
+    rpc.upsertProject.mockResolvedValueOnce({
+      status: 'remote-newer', reason: 'stale_project_payload',
+      remoteUpdatedAt: '2026-12-14T00:01:00.000Z', raw: {},
+    });
+
+    await expect(service.executeDurably(input, settlement)).resolves.toEqual({ status: 'deferred' });
+
+    expect(actionQueue.transitionLocalHandoffStrictlyForOwner).toHaveBeenCalledWith(expect.objectContaining({
+      nextState: 'complete', staleRejectionReason: 'stale_project_payload',
+    }));
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledOnce();
+    expect(conflictStorage.saveConflict).not.toHaveBeenCalled();
+    expect(settlement).not.toHaveBeenCalled();
+    expect(actionQueue.getPendingActionsForProject).toHaveReturnedWith([expect.objectContaining({
+      id: 'action-a', operationId: expect.any(String),
+    })]);
+  });
+
+  it('does not replay a retired operation while archive recovery is pending', async () => {
+    const requestInput = activatedReplayRequest(new AbortController().signal);
+    const action = requestInput.action;
+    const handoff = action.localHandoff!;
+    conflictStorage.getConflict.mockResolvedValue({
+      ...action.payload.conflictHandoff!.conflictRecord,
+      retiredLocalHandoffs: [{
+        ownerUserId: 'owner-a', projectId: action.entityId, actionId: action.id,
+        operationId: action.operationId, payloadDigest: handoff.payloadDigest,
+        conflictFingerprint: handoff.conflictFingerprint, reservationId: handoff.reservationId!,
+      }],
+    });
+    actionQueue.getPendingActionsForProject.mockReturnValue([action]);
+    actionQueue.moveToDeadLetterDurablyForOwner.mockResolvedValueOnce('persistence-failed');
+
+    await expect(service.executeActivatedHandoff(requestInput)).resolves.toEqual({
+      status: 'review-required', reason: 'archive-pending',
+    });
+
+    expect(rpc.upsertProject).not.toHaveBeenCalled();
+    expect(rpc.upsertTask).not.toHaveBeenCalled();
+    expect(actionQueue.moveToDeadLetterDurablyForOwner).toHaveBeenCalledOnce();
   });
   it('settles confirmed cloud timestamps without mutating the canonical persisted operation payload', async () => {
     const input = durableRequestWithRoutes();

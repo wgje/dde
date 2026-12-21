@@ -472,6 +472,11 @@ export async function runActivatedProjectHandoff<T>(input: {
         // stale payload or leave the old handoff spinning in the queue.
         return input.blocked ? await input.blocked() : input.defer(outcome);
       }
+      if (result?.status === 'review-required' && result.reason === 'archive-pending') {
+        // The retirement receipt fences remote replay, but the old payload must
+        // remain in the queue until durable dead-letter persistence succeeds.
+        return input.defer('stale-decision-archive-pending');
+      }
       if (result?.status === 'applied') {
         const settled = await input.settle(() => !signal.aborted, result.confirmedProject);
         if (settled === 'complete') return input.complete();
