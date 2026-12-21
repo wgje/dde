@@ -254,12 +254,12 @@ describe('DashboardModalComponent real queue template', () => {
     expect(toast.success).not.toHaveBeenCalled();
   });
 
-  it('counts only actionable failures in the dead-letter heading while retaining conflict evidence', () => {
+  it('counts all rendered failures and conflicts in a mixed section in the dead-letter heading while retaining conflict evidence', () => {
     const ordinary = Array.from({ length: 7 }, (_, index) => failedItem(`ordinary-${index}`));
     deadLetters.set([failedItem('focus-1', true), taskReplayFailedItem('task-replay-1'), ...ordinary]);
     render();
     const section = fixture.nativeElement.querySelector('[data-testid="dead-letter-section"]') as HTMLElement;
-    expect(section.querySelector('h3')?.textContent?.trim()).toBe('失败的操作 (7)');
+    expect(section.querySelector('h3')?.textContent?.trim()).toBe('待处理操作 (9)');
     expect(deadLetters()).toHaveLength(9);
   });
 

@@ -1304,6 +1304,9 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(main.querySelector(`[data-testid="${recoveryId}"]`)).toBeTruthy();
       expect(main.querySelector('.bg-red-50, .bg-amber-50, .bg-red-100, .bg-amber-100')).toBeNull();
       expect(main.querySelector('.overflow-y-auto')).toBeNull();
+      const section = main.querySelector('[data-testid="dead-letter-section"]');
+      const renderedRows = section?.querySelectorAll('[data-testid^="dead-letter-item-"]').length ?? 0;
+      expect(section?.querySelector('h3')?.textContent).toContain('(' + renderedRows + ')');
       const recoveryButtons = Array.from(main.querySelectorAll<HTMLButtonElement>(`[data-testid="${recoveryId}"] button`));
       expect(recoveryButtons.length).toBeGreaterThanOrEqual(1);
       expect(recoveryButtons.every(button => button.classList.contains('conflict-button') && !button.classList.contains('min-h-11'))).toBe(true);

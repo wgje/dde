@@ -649,7 +649,7 @@
         @if (deadLetterCount() > 0) {
           <section class="review-section queue-recovery-section" data-testid="dead-letter-section">
             <div class="flex items-center justify-between gap-2">
-              <h3 class="conflict-tasks-title">{{ actionableDeadLetterFailureCount() > 0 ? '失败的操作 (' + actionableDeadLetterFailureCount() + ')' : '冲突待核对 (' + deadLetterCount() + ')' }}</h3>
+              <h3 class="conflict-tasks-title">{{ actionableDeadLetterFailureCount() === 0 ? '冲突待核对 (' + deadLetterCount() + ')' : (actionableDeadLetterFailureCount() === deadLetterCount() ? '失败的操作 (' : '待处理操作 (') + deadLetterCount() + ')' }}</h3>
               <button (click)="clearAllDeadLetters()" [disabled]="hasExplicitConflictRecovery()"
                 [title]="hasExplicitConflictRecovery() ? '包含待核对的冲突证据，请先导出并逐项处理；不能清空' : '清空失败记录'"
                 class="conflict-button conflict-button--secondary conflict-button--danger-text">
