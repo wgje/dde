@@ -1,6 +1,6 @@
 import { Injectable, inject } from '@angular/core';
 import type { Project } from '../models';
-import { ProjectDataService } from '../core-bridge';
+import { ProjectDataService, SyncStateService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
 import {
   ConflictHandoffContendedError,
@@ -74,7 +74,7 @@ export interface ProjectConflictDurableSyncRequest {
 }
 
 export type ProjectConflictDurableSyncResult =
-  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' | 'contended' | 'review-required'; reason?: 'remote-tombstone' };
+  | { status: 'complete' | 'queued' | 'deferred' | 'stale' | 'storage-failed' | 'contended' | 'review-required'; reason?: 'remote-tombstone' | 'stale-decision' };
 
 type SettleProjectConflictHandoff = (
   input: ProjectConflictRetrySettlementInput,
@@ -96,6 +96,7 @@ export class ProjectConflictDirectSyncService {
   private readonly auth = inject(AuthService);
   private readonly conflictStorage = inject(ConflictStorageService);
   private readonly userSession = inject(UserSessionService);
+  private readonly syncState = inject(SyncStateService, { optional: true });
   private readonly writerLease = inject(SyncWriterLeaseService);
   private readonly logger = inject(LoggerService, { optional: true })?.category('ProjectConflictDirectSync')
     ?? { warn: (_message: string, _context?: unknown): void => undefined };
@@ -226,13 +227,13 @@ export class ProjectConflictDirectSyncService {
         return { status: 'review-required', reason: 'remote-tombstone' };
       }
       if (result.status === 'conflict' && isStaleConflictResult(result.result)) {
-        const superseded = await this.supersedeStaleDecision(
+        const refreshed = await this.refreshStaleDecision(
           input,
           result.result.reason ?? 'stale_payload',
           () => this.isFenceCurrent(input, lease),
         );
         if (!this.isFenceCurrent(input, lease)) return { status: 'stale' };
-        return { status: superseded ? 'review-required' : 'deferred' };
+        return refreshed ? { status: 'review-required', reason: 'stale-decision' } : { status: 'deferred' };
       }
       if (result.status !== 'applied') {
         processActivatedAction = await this.prepareAndActivateHandoff(input, lease);
@@ -302,6 +303,61 @@ export class ProjectConflictDirectSyncService {
         projectId: input.projectId, actionId: input.actionId, reason, error,
       });
     }
+    return true;
+  }
+
+  /**
+   * A stale conflict decision is not a terminal failure. Re-read the owner-scoped
+   * remote project, retire the old decision, and publish a fresh conflict record
+   * so the user's choice can be reconsidered against the actual baseline.
+   */
+  private async refreshStaleDecision(
+    input: PreparedDurableHandoff,
+    reason: string,
+    isCurrent: () => boolean,
+  ): Promise<boolean> {
+    if (!isCurrent() || !this.projectData) return false;
+    let remoteProject: Project | null;
+    try {
+      remoteProject = await this.projectData.loadFullProjectOptimized(input.projectId, input.ownerUserId);
+    } catch (error) {
+      this.logger.warn('远端基线拒绝后重新读取项目失败，保留原决策等待恢复', {
+        projectId: input.projectId, reason, error,
+      });
+      return false;
+    }
+    if (!isCurrent() || !remoteProject) return false;
+
+    const superseded = await this.supersedeStaleDecision(input, reason, isCurrent);
+    if (!superseded || !isCurrent()) return false;
+
+    const conflictedAt = new Date().toISOString();
+    const refreshedRecord: ConflictRecord = {
+      projectId: input.projectId,
+      ownerUserId: input.ownerUserId,
+      localProject: structuredClone(input.resolvedProject),
+      remoteProject: structuredClone(remoteProject),
+      remoteSnapshotFresh: true,
+      conflictedAt,
+      localVersion: input.resolvedProject.version ?? 0,
+      remoteVersion: remoteProject.version,
+      reason: 'version_mismatch',
+      pendingTaskDeleteIds: [...input.taskIdsToDelete],
+      pendingTaskDeleteBaseUpdatedAtMap: { ...input.taskDeleteBaseUpdatedAtMap },
+      acknowledged: false,
+    };
+    const saved = await this.conflictStorage.saveConflict(refreshedRecord);
+    if (!saved || !isCurrent()) return false;
+
+    this.syncState?.setConflict({
+      local: refreshedRecord.localProject,
+      remote: refreshedRecord.remoteProject!,
+      projectId: refreshedRecord.projectId,
+      remoteSnapshotFresh: true,
+      conflictedAt,
+      pendingTaskDeleteIds: refreshedRecord.pendingTaskDeleteIds,
+      pendingTaskDeleteBaseUpdatedAtMap: refreshedRecord.pendingTaskDeleteBaseUpdatedAtMap,
+    });
     return true;
   }
 
@@ -475,14 +531,14 @@ export class ProjectConflictDirectSyncService {
     }
     if (result.status !== 'conflict' || !isStaleConflictResult(result.result)) return result;
     const prepared = this.preparedFromActivatedAction(input, request);
-    const superseded = prepared
-      ? await this.supersedeStaleDecision(
+    const refreshed = prepared
+      ? await this.refreshStaleDecision(
         prepared,
         result.result.reason ?? 'stale_payload',
         () => this.isFenceCurrent(prepared),
       )
       : false;
-    return superseded ? { status: 'review-required' } : result;
+    return refreshed ? { status: 'review-required', reason: 'stale-decision' } : result;
   }
 
   private createActivatedHandoffRequest(
