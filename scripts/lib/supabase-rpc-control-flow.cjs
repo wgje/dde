@@ -38,6 +38,8 @@ function createRpcControlFlowAnalyzer(ts, sourceFile) {
     return !!node.elseStatement && statementTerminates(node.thenStatement)
       && statementTerminates(node.elseStatement);
   }
+  const callTargetCache = new WeakMap();
+  const functionEscapesCache = new WeakMap();
   function executionIsReachable(node, boundary) {
     let child = node;
     let current = node?.parent;
@@ -120,30 +122,51 @@ function createRpcControlFlowAnalyzer(ts, sourceFile) {
     }
     return proven({ definition, use });
   }
-  function callTarget(call, seen = new Set()) {
+  function callTarget(call) {
+    const cached = callTargetCache.get(call);
+    if (cached !== undefined) return cached;
     const callee = lexical.unwrap(call.expression);
-    if (isFunction(callee)) return callee;
+    if (isFunction(callee)) {
+      callTargetCache.set(call, callee);
+      return callee;
+    }
     if (ts.isIdentifier(callee)) {
       const resolved = lexical.binding(callee);
-      if (!resolved || seen.has(resolved) || position(call) < resolved.initializedAt) return null;
-      seen.add(resolved);
-      if (lexical.writesFor(resolved).some(write => position(write) < position(call))) return null;
+      if (!resolved || position(call) < resolved.initializedAt) {
+        callTargetCache.set(call, null);
+        return null;
+      }
+      if (lexical.writesFor(resolved).some(write => position(write) < position(call))) {
+        callTargetCache.set(call, null);
+        return null;
+      }
       const source = lexical.rawSource(resolved)?.expression;
-      return isFunction(source) ? source : isFunction(resolved.declaration) ? resolved.declaration : null;
+      const target = isFunction(source) ? source : isFunction(resolved.declaration) ? resolved.declaration : null;
+      callTargetCache.set(call, target);
+      return target;
     }
     if (!ts.isPropertyAccessExpression(callee)
-      || lexical.unwrap(callee.expression).kind !== ts.SyntaxKind.ThisKeyword) return null;
+      || lexical.unwrap(callee.expression).kind !== ts.SyntaxKind.ThisKeyword) {
+      callTargetCache.set(call, null);
+      return null;
+    }
     let owner = call.parent;
     while (owner && !ts.isClassLike(owner)) owner = owner.parent;
-    return owner?.members.find(member => isFunction(member)
+    const target = owner?.members.find(member => isFunction(member)
       && lexical.propertyName(member.name) === callee.name.text) || null;
+    callTargetCache.set(call, target);
+    return target;
   }
   function functionEscapes(target) {
+    if (functionEscapesCache.has(target)) return functionEscapesCache.get(target);
     const declarationName = target.name && ts.isIdentifier(target.name) ? target.name
       : ts.isVariableDeclaration(target.parent) && target.parent.initializer === target
         && ts.isIdentifier(target.parent.name) ? target.parent.name : null;
     const binding = declarationName ? lexical.binding(declarationName) : null;
-    if (!binding) return false;
+    if (!binding) {
+      functionEscapesCache.set(target, false);
+      return false;
+    }
     let escaped = false;
     function visit(node) {
       if (escaped || node === declarationName) return;
@@ -154,6 +177,7 @@ function createRpcControlFlowAnalyzer(ts, sourceFile) {
       ts.forEachChild(node, visit);
     }
     visit(sourceFile);
+    functionEscapesCache.set(target, escaped);
     return escaped;
   }
   function isReachable(node, entry, activate, active = new Set()) {
