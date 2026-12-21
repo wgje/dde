@@ -7,6 +7,8 @@ const BROWSER_NETWORK_SUSPENDED_ERROR_MESSAGE = 'Browser network IO suspended';
 let trackingInitialized = false;
 let networkBlockedUntil = 0;
 let registeredListenerCleanups: Array<() => void> = [];
+let syntheticBrowserNetworkSuspendedErrors = new WeakSet<object>();
+let recordedBrowserNetworkSuspendedErrors = new WeakSet<object>();
 
 function armNetworkResumeGrace(graceMs = NETWORK_VISIBLE_RESUME_GRACE_MS): void {
   networkBlockedUntil = Math.max(networkBlockedUntil, Date.now() + graceMs);
@@ -91,6 +93,7 @@ export function getRemainingBrowserNetworkResumeDelayMs(): number {
 export function createBrowserNetworkSuspendedError(): Error {
   const error = new Error(BROWSER_NETWORK_SUSPENDED_ERROR_MESSAGE);
   error.name = BROWSER_NETWORK_SUSPENDED_ERROR_NAME;
+  syntheticBrowserNetworkSuspendedErrors.add(error);
   return error;
 }
 
@@ -103,18 +106,32 @@ export function resetBrowserNetworkSuspensionTrackingForTests(): void {
 
   networkBlockedUntil = 0;
   trackingInitialized = false;
+  syntheticBrowserNetworkSuspendedErrors = new WeakSet<object>();
+  recordedBrowserNetworkSuspendedErrors = new WeakSet<object>();
 }
 
+/** Pure classifier. Resume grace is armed only by lifecycle events or one real fetch catch. */
 export function isBrowserNetworkSuspendedError(error: unknown): boolean {
   if ((error as { name?: string } | null)?.name === BROWSER_NETWORK_SUSPENDED_ERROR_NAME) {
-    armNetworkResumeGrace(NETWORK_ERROR_RESUME_GRACE_MS);
     return true;
   }
 
   const message = String((error as { message?: string })?.message ?? error ?? '').toLowerCase();
-  const suspended = message.includes('network_io_suspended') || message.includes('network io suspended');
-  if (suspended) {
-    armNetworkResumeGrace(NETWORK_ERROR_RESUME_GRACE_MS);
+  return message.includes('network_io_suspended') || message.includes('network io suspended');
+}
+
+/** Records one native suspension error at the real fetch boundary without re-arming synthetic errors. */
+export function recordBrowserNetworkSuspension(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || !isBrowserNetworkSuspendedError(error)) {
+    return false;
   }
-  return suspended;
+
+  if (syntheticBrowserNetworkSuspendedErrors.has(error)
+    || recordedBrowserNetworkSuspendedErrors.has(error)) {
+    return false;
+  }
+
+  recordedBrowserNetworkSuspendedErrors.add(error);
+  armNetworkResumeGrace(NETWORK_ERROR_RESUME_GRACE_MS);
+  return true;
 }

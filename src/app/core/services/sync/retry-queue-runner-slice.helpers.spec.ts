@@ -1,4 +1,12 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  createBrowserNetworkSuspendedError,
+  ensureBrowserNetworkSuspensionTracking,
+  getRemainingBrowserNetworkResumeDelayMs,
+  isBrowserNetworkSuspendedError,
+  resetBrowserNetworkSuspensionTrackingForTests,
+} from '../../../../utils/browser-network-suspension';
 
 import {
   createRetryQueueSliceCompletionSummary,
@@ -8,6 +16,11 @@ import {
 } from './retry-queue-runner-slice.helpers';
 
 describe('retry queue runner slice helpers', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    resetBrowserNetworkSuspensionTrackingForTests();
+  });
+
   it('creates slice results from queue state and elapsed time', () => {
     expect(createRetryQueueSliceResult({
       startedAt: 10,
@@ -109,6 +122,27 @@ describe('retry queue runner slice helpers', () => {
     })).resolves.toBe('continue');
 
     expect(waits).toEqual([25, 25]);
+  });
+
+  it('ends manual retry waiting after bounded lifecycle grace despite synthetic classification', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000);
+    ensureBrowserNetworkSuspensionTracking();
+    window.dispatchEvent(new Event('online'));
+    const synthetic = createBrowserNetworkSuspendedError();
+    const waiting = waitForManualRetryQueueResumeWindow({
+      isManualTrigger: true,
+      isLifecycleClosed: () => false,
+    });
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    for (let index = 0; index < 3; index += 1) {
+      expect(isBrowserNetworkSuspendedError(synthetic)).toBe(true);
+    }
+    expect(getRemainingBrowserNetworkResumeDelayMs()).toBe(2_000);
+
+    await vi.advanceTimersByTimeAsync(2_001);
+    await expect(waiting).resolves.toBe('continue');
   });
 
   it('stops manual waiting when the owning runner closes during a delay', async () => {
