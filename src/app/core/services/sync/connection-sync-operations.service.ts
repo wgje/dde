@@ -720,8 +720,15 @@ export class ConnectionSyncOperationsService {
         remoteUpdatedAt,
       );
       const connectionId = typeof details?.connectionId === 'string' ? details.connectionId : undefined;
-      if (!remoteProject || !connectionId
-        || !remoteProject.connections?.some(connection => connection.id === connectionId)) {
+      const remoteConnection = remoteProject?.connections?.find(connection => connection.id === connectionId);
+      const remoteConnectionUpdatedAt = remoteConnection?.updatedAt
+        ? new Date(remoteConnection.updatedAt).getTime()
+        : Number.NaN;
+      const requiredRemoteUpdatedAt = new Date(remoteUpdatedAt).getTime();
+      if (!remoteProject || !remoteConnection
+        || !Number.isFinite(remoteConnectionUpdatedAt)
+        || !Number.isFinite(requiredRemoteUpdatedAt)
+        || remoteConnectionUpdatedAt < requiredRemoteUpdatedAt) {
         return undefined;
       }
       return remoteProject;

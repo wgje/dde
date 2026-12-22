@@ -596,6 +596,55 @@ export function registerConnectionSyncRpcUpsertSpecs(
     expect(mockConflictStorage.saveConflict).toHaveBeenCalled();
   });
 
+  it('remote conflict evidence stays unverified when the fresh read fails', async () => {
+    const { service, mockSyncRpcClient, mockConflictStorage, mockProjectData } = getContext();
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockProjectData.loadFullProjectFresh.mockResolvedValueOnce(null);
+    const operationId = '00000000-0000-4000-8000-000000000117';
+    const remoteUpdatedAt = '2026-04-30T00:01:00.000Z';
+    mockSyncRpcClient.upsertConnection.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'remote-newer', remoteUpdatedAt, reason: 'remote-newer',
+    }));
+    const connection: Connection = {
+      id: 'connection-rpc-remote-read-failed', source: 'task-a', target: 'task-b',
+      updatedAt: '2026-04-30T00:00:00.000Z',
+    };
+
+    await expect(service.pushConnection(connection, 'project-1', false, false, true, 'user-1', operationId))
+      .rejects.toBeInstanceOf(PermanentFailureError);
+
+    expect(mockConflictStorage.saveConflict).toHaveBeenCalledWith(
+      expect.objectContaining({ remoteSnapshotFresh: false }),
+      { pendingTaskDeleteIntent: 'preserve' },
+    );
+  });
+
+  it('remote conflict evidence stays unverified when the fresh read is older than the RPC timestamp', async () => {
+    const { service, mockSyncRpcClient, mockConflictStorage, mockProjectData } = getContext();
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    const operationId = '00000000-0000-4000-8000-000000000118';
+    const remoteUpdatedAt = '2026-04-30T00:01:00.000Z';
+    mockSyncRpcClient.upsertConnection.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'remote-newer', remoteUpdatedAt, reason: 'remote-newer',
+    }));
+    const connection: Connection = {
+      id: 'connection-rpc-remote-read-stale', source: 'task-a', target: 'task-b',
+      updatedAt: '2026-04-30T00:00:00.000Z',
+    };
+    mockProjectData.loadFullProjectFresh.mockResolvedValueOnce({
+      id: 'project-1', version: 1, tasks: [],
+      connections: [{ ...connection, updatedAt: '2026-04-30T00:00:30.000Z' }],
+    });
+
+    await expect(service.pushConnection(connection, 'project-1', false, false, true, 'user-1', operationId))
+      .rejects.toBeInstanceOf(PermanentFailureError);
+
+    expect(mockConflictStorage.saveConflict).toHaveBeenCalledWith(
+      expect.objectContaining({ remoteSnapshotFresh: false }),
+      { pendingTaskDeleteIntent: 'preserve' },
+    );
+  });
+
   it.each(['applied', 'idempotent-replay'] as const)(
     'stale %s connection replay preserves local snapshot in durable conflict evidence',
     async status => {
