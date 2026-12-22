@@ -384,6 +384,21 @@ describe('generate-version-json git provenance', () => {
     expect(bytes.endsWith('\n\n')).toBe(false);
   });
 
+  it('prefers the Cloudflare Pages commit over a stale project release', () => {
+    const fixture = makeFixture();
+    const pagesSha = 'c'.repeat(40);
+    const result = runFixture(fixture, {
+      CF_PAGES_COMMIT_SHA: pagesSha,
+      NG_APP_SENTRY_RELEASE: 'stale-release',
+      FAKE_GIT_STDOUT: pagesSha,
+    });
+
+    expect(result.status).toBe(0);
+    const version = JSON.parse(fs.readFileSync(fixture.output, 'utf8'));
+    expect(version.gitSha).toBe(pagesSha);
+    expect(version.sentryRelease).toBe(pagesSha);
+  });
+
   it('maps the reviewed Pages production identity contract into version.json', () => {
     const fixture = makeFixture();
     const contract = JSON.parse(fs.readFileSync(
