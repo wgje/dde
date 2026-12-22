@@ -57,6 +57,9 @@ export interface SupabaseConnectivityChange {
 
 type SupabaseConnectivityListener = (change: SupabaseConnectivityChange) => void;
 
+const DEFAULT_REACHABILITY_PROBE_TIMEOUT_MS = 5_000;
+const MANUAL_REACHABILITY_PROBE_TIMEOUT_MS = 20_000;
+
 @Injectable({
   providedIn: 'root'
 })
@@ -250,7 +253,12 @@ export class SupabaseClientService {
 
     const now = Date.now();
     const force = options?.force === true;
-    const timeoutMs = Math.max(250, options?.timeoutMs ?? 5000);
+    const timeoutMs = Math.max(
+      250,
+      options?.timeoutMs ?? (force
+        ? MANUAL_REACHABILITY_PROBE_TIMEOUT_MS
+        : DEFAULT_REACHABILITY_PROBE_TIMEOUT_MS),
+    );
     const cacheTtlMs = 15_000;
 
     if (!force && this.reachabilityProbePromise) {
