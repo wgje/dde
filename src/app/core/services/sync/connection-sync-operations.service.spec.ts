@@ -17,6 +17,7 @@ import { TombstoneService } from './tombstone.service';
 import { SyncRpcClientService } from '../../../../services/sync-rpc-client.service';
 import { DataSafetyAuditPersistence } from '../../../../services/data-safety-audit-persistence';
 import { ConflictStorageService } from '../../../../services/conflict-storage.service';
+import { ProjectDataService } from './project-data.service';
 import type { Connection } from '../../../../models';
 import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../../../../utils/browser-network-suspension';
@@ -102,6 +103,9 @@ describe('ConnectionSyncOperationsService', () => {
 
   const mockConflictStorage = {
     saveConflict: vi.fn(async () => true),
+  };
+  const mockProjectData = {
+    loadFullProjectFresh: vi.fn(async () => null),
   };
 
   const mockSyncState = {
@@ -258,6 +262,7 @@ describe('ConnectionSyncOperationsService', () => {
     mockClient.auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'user-1' } } } });
     mockConnectionsUpsert.mockImplementation(() => undefined);
     mockConflictStorage.saveConflict.mockResolvedValue(true);
+    mockProjectData.loadFullProjectFresh.mockResolvedValue(null);
     mockRetryQueue.commitConnectionReplay.mockReset();
     mockRetryQueue.commitConnectionReplay.mockResolvedValue({ status: 'committed' });
     mockProjects = [{ id: 'project-1', connections: [], tasks: [] }];
@@ -305,6 +310,7 @@ describe('ConnectionSyncOperationsService', () => {
         { provide: SyncStateService, useValue: mockSyncState },
         { provide: TombstoneService, useValue: mockTombstoneService },
         { provide: ConflictStorageService, useValue: mockConflictStorage },
+        { provide: ProjectDataService, useValue: mockProjectData },
         {
           provide: SentryLazyLoaderService,
           useValue: {
@@ -399,6 +405,7 @@ describe('ConnectionSyncOperationsService', () => {
       mockConnectionsUpsert,
       mockRetryQueue,
       mockConflictStorage,
+      mockProjectData,
       loadDataSafetyAudit,
       setMockProjects: projects => {
         mockProjects = projects;

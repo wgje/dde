@@ -1,4 +1,4 @@
-import { Injectable, inject } from '@angular/core';
+import { Injectable, inject, Injector } from '@angular/core';
 import { SupabaseClientService } from '../../../../services/supabase-client.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { RequestThrottleService } from '../../../../services/request-throttle.service';
@@ -63,6 +63,7 @@ import {
 import { ConnectionCanonicalPrecheckService } from './connection-canonical-precheck.service';
 import { ConnectionTerminalRejectionService } from './connection-terminal-rejection.service';
 import { captureSyncResponseVersion, type SyncResponseVersionSnapshot } from './sync-response-version-guard';
+import { ProjectDataService } from './project-data.service';
 
 @Injectable({
   providedIn: 'root'
@@ -86,6 +87,7 @@ export class ConnectionSyncOperationsService {
   private readonly connectionRpcResultHandler = inject(ConnectionSyncRpcResultHandlerService);
   private readonly canonicalPrecheck = inject(ConnectionCanonicalPrecheckService);
   private readonly terminalRejection = inject(ConnectionTerminalRejectionService);
+  private readonly injector = inject(Injector);
   private readonly conflictStorage = inject(ConflictStorageService);
   private readonly projectState = inject(ProjectStateService);
   private readonly dataSafetyWriteAudit = new DataSafetyWriteAuditService();
@@ -675,12 +677,14 @@ export class ConnectionSyncOperationsService {
       return error;
     }
 
+    const remoteProject = await this.loadRemoteConflictProject(input, evidence);
     const saved = await persistConnectionRpcReplayConflict({
       input,
       evidence,
       conflictStorage: this.conflictStorage,
       projectState: this.projectState,
       logger: this.logger,
+      remoteProject,
     });
     if (saved) {
       return error;
@@ -693,6 +697,41 @@ export class ConnectionSyncOperationsService {
       code: evidence.code,
     });
     return createRetryDeferredError('Connection remote conflict evidence was not persisted; keeping retry item');
+  }
+
+  private async loadRemoteConflictProject(
+    input: { projectId: string; sourceUserId?: string },
+    evidence: { details?: unknown },
+  ): Promise<import('../../../../models').Project | undefined> {
+    const details = evidence.details && typeof evidence.details === 'object'
+      ? evidence.details as Record<string, unknown>
+      : null;
+    const remoteUpdatedAt = typeof details?.remoteUpdatedAt === 'string'
+      ? details.remoteUpdatedAt
+      : undefined;
+    if (!remoteUpdatedAt) return undefined;
+
+    const projectData = this.injector.get(ProjectDataService, null);
+    if (!projectData) return undefined;
+    try {
+      const remoteProject = await projectData.loadFullProjectFresh(
+        input.projectId,
+        input.sourceUserId,
+        remoteUpdatedAt,
+      );
+      const connectionId = typeof details?.connectionId === 'string' ? details.connectionId : undefined;
+      if (!remoteProject || !connectionId
+        || !remoteProject.connections?.some(connection => connection.id === connectionId)) {
+        return undefined;
+      }
+      return remoteProject;
+    } catch (error) {
+      this.logger.warn('connection RPC 冲突远端快照读取失败，保留未核对证据', {
+        projectId: input.projectId,
+        error,
+      });
+      return undefined;
+    }
   }
 
   private createConnectionRpcResultHandlers(
