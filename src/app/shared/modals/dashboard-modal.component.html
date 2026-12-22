@@ -844,7 +844,7 @@
                         (click)="recoverLegacyBlackBoxReviewEntry(entry)">
                         {{ legacyReviewBusyOperationId() === entry.item.operationId ? '正在核对…' : canRecoverLegacyBlackBoxEntry(entry) ? '重新核对' : '需先导出恢复包' }}
                       </button>
-                      @if (legacyReviewRestorableOperationId() === entry.item.operationId) {
+                      @if (legacyReviewRestorableOperationId() === entry.item.operationId || legacyReviewRestorableOperationIds().has(entry.item.operationId)) {
                         <span class="conflict-meta-copy">云端没有这条记录；恢复会创建新的云端操作。</span>
                         <button type="button" class="conflict-button conflict-button--primary" data-testid="legacy-review-blackbox-restore"
                           [disabled]="!!legacyReviewBusyOperationId()"

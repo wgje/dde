@@ -644,6 +644,7 @@ export class DashboardModalComponent implements OnInit {
   readonly legacyReviewBusyOperationId = signal<string | null>(null);
   readonly legacyReviewResult = signal<LegacyReviewUiResult | null>(null);
   readonly legacyReviewRestorableOperationId = signal<string | null>(null);
+  readonly legacyReviewRestorableOperationIds = signal<ReadonlySet<string>>(new Set());
   readonly showLegacyReviewArchive = signal(false);
   readonly legacyReviewCount = computed(() => {
     const projection = this.readLegacyReviewProjection();
@@ -1101,7 +1102,14 @@ export class DashboardModalComponent implements OnInit {
           summary.unresolved += 1;
           break;
         }
-        if (result.status === 'settled' && result.reviewMarked) {
+        if (result.status === 'cloud-missing' && blackbox) {
+          // The automatic check already established the cloud-missing evidence.
+          // Surface the user-confirmed restore action immediately instead of
+          // forcing a second manual re-check for the same operation.
+          this.legacyReviewRestorableOperationId.set(operationId);
+          this.legacyReviewRestorableOperationIds.update(current => new Set([...current, operationId]));
+          summary.unresolved += 1;
+        } else if (result.status === 'settled' && result.reviewMarked) {
           summary.settled += 1;
         } else if ((result.status === 'replay-queued' || result.status === 'restore-queued' || result.status === 'already-queued')
           && result.queued) {
@@ -1658,6 +1666,10 @@ export class DashboardModalComponent implements OnInit {
       if (restorableOperationId && !list.some(entry => entry.item.operationId === restorableOperationId)) {
         this.legacyReviewRestorableOperationId.set(null);
       }
+      const liveOperationIds = new Set(list.map(entry => entry.item.operationId));
+      this.legacyReviewRestorableOperationIds.update(current =>
+        new Set([...current].filter(operationId => liveOperationIds.has(operationId))),
+      );
       const projection = this.readLegacyReviewProjection();
       if (projection && projection.errors.length > 0) {
         this.legacyReviewReadError.set('待核对证据读取失败；记录仍保存在本地，没有被清除。');
