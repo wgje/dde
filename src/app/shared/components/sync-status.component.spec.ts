@@ -14,18 +14,18 @@ import { LoggerService } from '../../../services/logger.service';
 import type { QueuedAction, DeadLetterItem } from '../../../services/action-queue.types';
 import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../../config/sync.config';
 import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
-import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import { DisasterBackupService, ExportConnectionIdentityVersionError } from '../../../services/disaster-backup.service';
 import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
 
-function createQueuedAction(entityType: QueuedAction['entityType']): QueuedAction {
+function createQueuedAction(entityType: QueuedAction['entityType'], suffix = ''): QueuedAction {
   const now = Date.now();
 
   return {
-    id: `${entityType}-action`,
-    operationId: `${entityType}-operation`,
+    id: `${entityType}-action${suffix}`,
+    operationId: `${entityType}-operation${suffix}`,
     type: 'update',
     entityType,
-    entityId: `${entityType}-1`,
+    entityId: `${entityType}-1${suffix}`,
     payload: {} as unknown as QueuedAction['payload'],
     timestamp: now,
     retryCount: 0,
@@ -36,9 +36,10 @@ function createQueuedAction(entityType: QueuedAction['entityType']): QueuedActio
 function createDeadLetter(
   entityType: QueuedAction['entityType'],
   lastError: string,
+  suffix = '',
 ): DeadLetterItem {
   return {
-    action: { ...createQueuedAction(entityType), lastError, syncState: 'dead_letter' },
+    action: { ...createQueuedAction(entityType, suffix), lastError, syncState: 'dead_letter' },
     failedAt: new Date().toISOString(),
     reason: `业务错误: ${lastError}`,
   };
@@ -82,11 +83,13 @@ describe('SyncStatusComponent', () => {
   const readFocusSessionById = vi.fn();
   const getProjectsWithCurrentData = vi.fn((): unknown[] => []);
   const triggerVersionReload = vi.fn().mockResolvedValue(undefined);
+  const probeCloudReachability = vi.fn().mockResolvedValue(true);
   const buildLocalBlob = vi.fn(async () => ({
     payload: {},
     blob: new Blob(['{}'], { type: 'application/json' }),
     deferredCloudUserState: false,
   }));
+  const readRawExportEvidence = vi.fn();
   const projectStateWithCurrentData = {
     activeProjectId,
     getProjectsWithCurrentData,
@@ -153,6 +156,8 @@ describe('SyncStatusComponent', () => {
     getProjectsWithCurrentData.mockReset();
     getProjectsWithCurrentData.mockReturnValue([]);
     triggerVersionReload.mockClear();
+    probeCloudReachability.mockReset();
+    probeCloudReachability.mockResolvedValue(true);
     buildLocalBlob.mockReset();
     buildLocalBlob.mockResolvedValue({ payload: {}, blob: new Blob(['{}'], { type: 'application/json' }), deferredCloudUserState: false });
 
@@ -166,12 +171,13 @@ describe('SyncStatusComponent', () => {
           useValue: {
             isLoadingRemote,
             resyncActiveProject: vi.fn().mockResolvedValue({ success: true, conflictDetected: false, message: 'ok' }),
+            probeCloudReachability,
           },
         },
         { provide: ProjectStateService, useValue: projectStateWithCurrentData },
-        { provide: AuthService, useValue: { currentUserId } },
+        { provide: AuthService, useValue: { currentUserId, captureAuthIdentityFence: () => 'fence-1' } },
         { provide: FocusConsoleSyncService, useValue: { readFocusSessionById } },
-        { provide: DisasterBackupService, useValue: { buildLocalBlob } },
+        { provide: DisasterBackupService, useValue: { buildLocalBlob, readRawExportEvidence } },
         { provide: ConflictStorageService, useValue: { conflictCount, hasUnresolvedConflicts } },
         {
           provide: RetryQueueService,
@@ -524,6 +530,116 @@ describe('SyncStatusComponent', () => {
     expect(deadLetters()[0].action.lastError).toContain('本地变更已保留');
   });
 
+  it('仅保留远端 Focus 证据时不显示失败计数，并优先显示同步错误', () => {
+    const retained = createDeadLetter(
+      'focus-session',
+      'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',
+      '-retained',
+    );
+    deadLetters.set([retained]);
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.actionQueueDeadLetterCounts()).toEqual({
+      total: 1,
+      preserved: 1,
+      actionable: 0,
+    });
+    expect(fixture.componentInstance.detailedStatus()).toBe('保留证据待核对');
+    expect(fixture.componentInstance.statusDotClass()).toBe('bg-amber-500');
+    expect(fixture.componentInstance.hasIssues()).toBe(true);
+    expect(fixture.componentInstance.isCriticalState()).toBe(false);
+
+    let text = fixture.nativeElement.textContent as string;
+    expect(text).toContain('1 项保留证据');
+    expect(text).toContain('云端已有较新专注快照');
+    expect(text).toContain('完整恢复包');
+    expect(text).not.toContain('0 个失败操作');
+    expect(text).not.toContain('1 个失败操作');
+    expect(text).not.toContain('1 个操作失败');
+    expect(text).not.toContain('立即同步');
+
+    fixture.componentInstance.clearAllDeadLetters();
+    expect(actionQueueMock.clearDeadLetterQueue).not.toHaveBeenCalled();
+
+    syncState.set({ ...syncState(), syncError: '同步失败' });
+    fixture.detectChanges();
+    text = fixture.nativeElement.textContent as string;
+    expect(fixture.componentInstance.detailedStatus()).toBe('同步错误');
+    expect(fixture.componentInstance.statusDotClass()).toBe('bg-red-500');
+    expect(text).toContain('同步失败');
+    expect(text).toContain('云端已有较新专注快照');
+  });
+
+  it('紧凑模式仅保留 Focus 证据时显示琥珀色证据徽章，而不是红色失败计数', () => {
+    (fixture.componentInstance as unknown as { compact: ReturnType<typeof signal<boolean>> }).compact = signal(true);
+    deadLetters.set([createDeadLetter(
+      'focus-session',
+      'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',
+      '-compact',
+    )]);
+    fixture.detectChanges();
+
+    const text = fixture.nativeElement.textContent as string;
+    const badge = fixture.nativeElement.querySelector('[data-testid="sync-status-issues-badge"]') as HTMLSpanElement | null;
+    expect(text).toContain('保留证据待核对');
+    expect(text).not.toContain('0 失败');
+    expect(text).not.toContain('1 失败');
+    expect(badge).not.toBeNull();
+    expect(badge!.textContent?.trim()).toBe('1');
+    expect(badge!.classList.contains('bg-amber-500')).toBe(true);
+    expect(badge!.classList.contains('bg-red-500')).toBe(false);
+  });
+
+  it('7 个普通失败加 1 个保留 Focus 时只计 7 个可操作失败，同时列表和清理守卫保留 total 8', async () => {
+    const ordinary = Array.from({ length: 7 }, (_, index) => createDeadLetter(
+      'project',
+      `remote permission denied ${index}`,
+      `-${index}`,
+    ));
+    const retained = createDeadLetter(
+      'focus-session',
+      'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理',
+      '-retained',
+    );
+    deadLetters.set([...ordinary, retained]);
+    fixture.componentInstance.showDeadLetters.set(true);
+    fixture.detectChanges();
+
+    expect(fixture.componentInstance.actionQueueDeadLetterCounts()).toEqual({
+      total: 8,
+      preserved: 1,
+      actionable: 7,
+    });
+    expect(fixture.componentInstance.totalDeadLetterCount()).toBe(8);
+    expect(fixture.componentInstance.actionableDeadLetterCount()).toBe(7);
+    expect(fixture.componentInstance.detailedStatus()).toBe('7 个操作失败');
+    expect(fixture.componentInstance.statusDotClass()).toBe('bg-red-500');
+
+    const text = fixture.nativeElement.textContent as string;
+    expect(text).toContain('7 个失败操作');
+    expect(text).toContain('云端已有较新专注快照');
+    expect(text).not.toContain('8 个失败操作');
+    expect(fixture.nativeElement.querySelectorAll('button[title="重试"]')).toHaveLength(7);
+    expect(fixture.nativeElement.querySelectorAll('button[title="云端较新，请先导出核对"]')).toHaveLength(1);
+
+    const clearButton = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
+      .find(button => button.textContent?.trim() === '清空全部');
+    expect(clearButton).toBeTruthy();
+    expect(clearButton!.disabled).toBe(true);
+    fixture.componentInstance.clearAllDeadLetters();
+    expect(actionQueueMock.clearDeadLetterQueue).not.toHaveBeenCalled();
+
+    await fixture.componentInstance.retryAll();
+    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith(
+      '同步仍需核对',
+      expect.stringContaining('7 个失败操作，1 个待核对专注快照'),
+    );
+    expect(TestBed.inject(ToastService).warning).not.toHaveBeenCalledWith(
+      '同步仍需核对',
+      expect.stringContaining('0 个失败操作'),
+    );
+  });
+
   it.each([false, true])('完整与紧凑展开面板保留冲突解释和单一完整恢复导出 (compact=%s)', async compact => {
     (fixture.componentInstance as unknown as { compact: ReturnType<typeof signal<boolean>> }).compact = signal(compact);
     fixture.componentInstance.isExpanded.set(true);
@@ -624,8 +740,96 @@ describe('SyncStatusComponent', () => {
     expect(retryQueue.processQueue.mock.invocationCallOrder[0]).toBeLessThan(
       actionQueueMock.processQueue.mock.invocationCallOrder[0],
     );
+    expect(probeCloudReachability).toHaveBeenCalledOnce();
   });
 
+  it('手动重试先刷新云端可达性；不可达时不消耗任何队列操作', async () => {
+    probeCloudReachability.mockResolvedValueOnce(false);
+
+    await fixture.componentInstance.retryAll();
+
+    expect(probeCloudReachability).toHaveBeenCalledOnce();
+    expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(TestBed.inject(RetryQueueService).processQueue).not.toHaveBeenCalled();
+    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith('网络尚未恢复', expect.any(String));
+  });
+
+  it('legacy review opens the queue review center instead of retrying unrelated items', () => {
+    legacyReviewCount.set(2);fixture.detectChanges();
+    const opened=vi.fn();fixture.componentInstance.openQueueCenterEvent.subscribe(opened);
+    const button=fixture.nativeElement.querySelector('[data-testid=sync-status-review-legacy]');
+    expect(button).toBeTruthy();button.click();expect(opened).toHaveBeenCalledOnce();
+    expect(TestBed.inject(RetryQueueService).processQueue).not.toHaveBeenCalled();
+  });
+
+  it('full status panel exposes a working conflict resolution action', () => {
+    conflictCount.set(1); fixture.detectChanges();
+    const opened=vi.fn();fixture.componentInstance.openConflictCenterEvent.subscribe(opened);
+    const button=fixture.nativeElement.querySelector('[data-testid=sync-status-full-conflicts]');
+    expect(button).toBeTruthy();button.click();expect(opened).toHaveBeenCalledOnce();
+  });
+
+  it('compact conflict controls never nest an interactive button inside the expand button', () => {
+    (fixture.componentInstance as unknown as { compact: ReturnType<typeof signal<boolean>> }).compact = signal(true);
+    conflictCount.set(1);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('button button')).toBeNull();
+    const expand = fixture.nativeElement.querySelector('[data-testid=sync-status-expand]');
+    expect(expand).toBeTruthy();
+    expand.click(); fixture.detectChanges();
+    expect(fixture.componentInstance.isExpanded()).toBe(true);
+  });
+
+  it('manual sync keeps unresolved conflicts actionable after both queues finish', async () => {
+    conflictCount.set(1);
+    await fixture.componentInstance.retryAll();
+    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith(
+      '同步仍需处理', expect.stringContaining('1 个冲突'),
+    );
+  });
+
+  it('resync reports newly detected conflicts as unresolved rather than completed', async () => {
+    vi.mocked(TestBed.inject(SyncCoordinatorService).resyncActiveProject).mockResolvedValue({
+      success: true, conflictDetected: true, message: '请确认版本',
+    });
+    await fixture.componentInstance.resyncProject();
+    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith(
+      '发现待处理冲突', '请确认版本', { duration: 5000 },
+    );
+    expect(TestBed.inject(ToastService).success).not.toHaveBeenCalled();
+  });
+
+  it('embedded mobile actions wrap as whole buttons below the status', () => {
+    (fixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    conflictCount.set(1);
+    pendingActions.set([createQueuedAction('task')]);
+    fixture.detectChanges();
+    const actions = fixture.nativeElement.querySelector('[data-testid=sync-status-actions]');
+    expect(actions).toBeTruthy();
+    expect(actions.classList.contains('flex-wrap')).toBe(true);
+    for (const button of actions.querySelectorAll('button')) {
+      expect(button.classList.contains('shrink-0')).toBe(true);
+      expect(button.classList.contains('whitespace-nowrap')).toBe(true);
+    }
+  });
+
+  it('embedded conflict status keeps readable text and one primary action', () => {
+    (fixture.componentInstance as unknown as { embedded: ReturnType<typeof signal<boolean>> }).embedded = signal(true);
+    conflictCount.set(1);
+    fixture.detectChanges();
+
+    const native = fixture.nativeElement as HTMLElement;
+    const primary = native.querySelectorAll('[data-testid="resolve-conflicts-btn"]');
+    const nestedMarker = native.querySelector('span[data-testid="open-conflict-center-btn"]');
+    const classNames = Array.from(native.querySelectorAll('*'))
+      .map(element => element.getAttribute('class') ?? '')
+      .join(' ');
+
+    expect(primary).toHaveLength(1);
+    expect(nestedMarker).not.toBeNull();
+    expect(native.querySelectorAll('button[data-testid="open-conflict-center-btn"]')).toHaveLength(0);
+    expect(classNames).not.toMatch(/text-\[(9|10|11)px\]|text-xs/);
+  });
   it('manual sync reports retained failures and unknown-owner existence without deleting records', async () => {
     const review = TestBed.inject(RetryQueueService) as unknown as { hasUnknownOwnerLegacyReview: () => boolean };
     review.hasUnknownOwnerLegacyReview = () => true;
@@ -759,4 +963,105 @@ describe('SyncStatusComponent', () => {
     expect(deadLetters()).toEqual([item]);
   });
 
+
+  describe('raw evidence fallback', () => {
+    const rawEvidence = {
+      schemaVersion: '1.0.0' as const,
+      exportKind: 'raw-evidence' as const,
+      restorable: false as const,
+      ownerUserId: 'user-1',
+      exportedAt: '2026-12-08T00:00:00.000Z',
+      reason: 'Connection conn-1 in project project-1 has invalid identityVersion: bad',
+      raw: { projects: [], tasks: [], connections: [], syncCursors: [], meta: null },
+      localState: {
+        offlineSnapshot: { localStorage: null, indexedDb: null, pendingWrites: [] },
+        projectCursors: [],
+        storeMeta: null,
+        coverage: {
+          localStorageSnapshot: false,
+          indexedDbSnapshot: false,
+          cursorStoreRead: false,
+          storeMeta: false,
+          pendingWrites: true,
+          cursors: { expectedProjectIds: [], foundProjectIds: [], missingProjectIds: [] },
+        },
+      },
+    };
+
+    it('downloads non-restorable raw evidence only for the typed identity error', async () => {
+      const createObjectURL = vi.fn(() => 'blob:raw');
+      vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      const project = { id: 'project-1' };
+      getProjectsWithCurrentData.mockReturnValue([project]);
+      buildLocalBlob.mockRejectedValueOnce(new ExportConnectionIdentityVersionError('project-1', 'conn-1', 'bad'));
+      readRawExportEvidence.mockResolvedValueOnce(rawEvidence);
+
+      await fixture.componentInstance.exportSafetyPackage();
+
+      expect(readRawExportEvidence).toHaveBeenCalledWith(expect.any(Function), { ownerUserId: 'user-1', authFence: 'fence-1' });
+      expect(readRawExportEvidence.mock.calls[0][0]()).toEqual([project]);
+      expect(click).toHaveBeenCalledOnce();
+      expect(createObjectURL).toHaveBeenCalledOnce();
+      click.mockRestore();
+      vi.unstubAllGlobals();
+    });
+
+    it('does not fall back for non-identity failures', async () => {
+      const project = { id: 'project-1' };
+      getProjectsWithCurrentData.mockReturnValue([project]);
+      buildLocalBlob.mockRejectedValueOnce(new Error('sync cursor record is invalid'));
+
+      await fixture.componentInstance.exportSafetyPackage();
+
+      expect(readRawExportEvidence).not.toHaveBeenCalled();
+    });
+
+    it('preserves a BigInt identityVersion as an explicit raw-evidence anomaly', async () => {
+      const downloaded: { blob: Blob | null } = { blob: null };
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn((blob: Blob) => { downloaded.blob = blob; return 'blob:raw'; }),
+        revokeObjectURL: vi.fn(),
+      });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      getProjectsWithCurrentData.mockReturnValue([{ id: 'project-1' }]);
+      buildLocalBlob.mockRejectedValueOnce(new ExportConnectionIdentityVersionError('project-1', 'conn-1', 7n));
+      readRawExportEvidence.mockResolvedValueOnce({
+        source: {
+          projects: [{ id: 'project-1', connections: [{ id: 'conn-1', identityVersion: 7n }] }],
+          tasks: [],
+          connections: [],
+          syncCursors: [],
+          meta: null,
+        },
+        localState: rawEvidence.localState,
+      });
+
+      await fixture.componentInstance.exportSafetyPackage();
+
+      expect(click).toHaveBeenCalledOnce();
+      expect(downloaded.blob).not.toBeNull();
+      const parsed = JSON.parse(await (downloaded.blob as Blob).text());
+      expect(parsed.raw.projects[0].connections[0].identityVersion).toBeNull();
+      expect(parsed.encoding.anomalies).toContainEqual({
+        path: ['raw', 'projects', 0, 'connections', 0, 'identityVersion'],
+        type: 'bigint',
+        value: '7',
+        rawPlaceholder: null,
+      });
+    });
+
+    it('does not download or claim success when raw evidence reading fails', async () => {
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      const project = { id: 'project-1' };
+      getProjectsWithCurrentData.mockReturnValue([project]);
+      buildLocalBlob.mockRejectedValueOnce(new ExportConnectionIdentityVersionError('project-1', 'conn-1', 'bad'));
+      readRawExportEvidence.mockRejectedValueOnce(new Error('IndexedDB read failed'));
+
+      await fixture.componentInstance.exportSafetyPackage();
+
+      expect(click).not.toHaveBeenCalled();
+      click.mockRestore();
+    });
+  });
 });

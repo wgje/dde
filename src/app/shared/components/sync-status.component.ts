@@ -9,10 +9,13 @@ import { RetryQueueService } from '../../core/services/sync/retry-queue.service'
 import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import { adaptDataSafetyExport } from '../../../services/data-safety-export-evidence';
+import { serializeRawEvidence } from '../../../services/data-safety-evidence-json';
 import { ToastService } from '../../../services/toast.service';
 import { LoggerService } from '../../../services/logger.service';
 import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
 import { SYNC_CONFIG } from '../../../config/sync.config';
+import { isPreservedRemoteFocusConflict } from '../../../services/focus-conflict-archive.helpers';
 import type { DeadLetterItem, QueuedAction } from '../../../services/action-queue.types';
 
 /**
@@ -88,6 +91,7 @@ export class SyncStatusComponent {
   
   // 输出事件 - 打开冲突解决中心
   readonly openConflictCenterEvent = output<void>({ alias: 'openConflictCenter' });
+  readonly openQueueCenterEvent = output<void>({ alias: 'openQueueCenter' });
   
   /** 用户是否已登录 */
   readonly isLoggedIn = computed(() => !!this.authService.currentUserId());
@@ -139,6 +143,24 @@ export class SyncStatusComponent {
   readonly preservedRemoteFocusConflictCount = computed(() =>
     this.deadLetters().filter(item => this.isPreservedRemoteFocusConflict(item)).length
   );
+  /**
+   * 死信视图统一计数投影：保留证据不冒充可操作失败，但列表与清理守卫仍使用 total。
+   */
+  readonly actionQueueDeadLetterCounts = computed(() => {
+    const total = Math.max(this.deadLetterCount(), this.deadLetters().length);
+    const preserved = Math.min(
+      this.preservedRemoteFocusConflictCount(),
+      this.deadLetters().length,
+      total,
+    );
+    return {
+      total,
+      preserved,
+      actionable: Math.max(0, total - preserved),
+    };
+  });
+  readonly totalDeadLetterCount = computed(() => this.actionQueueDeadLetterCounts().total);
+  readonly actionableDeadLetterCount = computed(() => this.actionQueueDeadLetterCounts().actionable);
   readonly queueFrozen = this.actionQueue.queueFrozen;
   readonly queueFreezeReason = this.actionQueue.queueFreezeReason;
   readonly legacyReviewCount = this.retryQueue.legacyReviewCount;
@@ -273,7 +295,7 @@ export class SyncStatusComponent {
   readonly statusDotClass = computed(() => {
     if (this.isSyncing()) return 'bg-blue-500';
     if (
-      this.deadLetterCount() > 0
+      this.actionableDeadLetterCount() > 0
       || this.queueFrozen()
       || this.legacyReviewCount() > 0
       || !!this.visibleSyncError()
@@ -282,7 +304,15 @@ export class SyncStatusComponent {
       return 'bg-red-500';
     }
     if (!this.isQueueStorageReady() || this.isBackgroundRetrying()) return 'bg-stone-400';
-    if (!this.isOnline() || this.offlineMode() || this.pendingCount() > 0 || !this.isLoggedIn() || this.isCloudSyncPaused() || this.sessionExpired()) return 'bg-amber-500';
+    if (
+      this.preservedRemoteFocusConflictCount() > 0
+      || !this.isOnline()
+      || this.offlineMode()
+      || this.pendingCount() > 0
+      || !this.isLoggedIn()
+      || this.isCloudSyncPaused()
+      || this.sessionExpired()
+    ) return 'bg-amber-500';
     return 'bg-green-500';
   });
   
@@ -295,7 +325,7 @@ export class SyncStatusComponent {
   // 计算属性 - 是否有需要关注的问题（包括 offlineMode 连接中断状态和冲突）
   readonly hasIssues = computed(() => 
     !this.isQueueStorageReady() ||
-    this.deadLetterCount() > 0 ||
+    this.totalDeadLetterCount() > 0 ||
     this.pendingCount() > 0 ||
     this.queueFrozen() ||
     this.legacyReviewCount() > 0 ||
@@ -307,7 +337,7 @@ export class SyncStatusComponent {
   
   readonly totalIssues = computed(() => 
     (this.isQueueStorageReady() ? 0 : 1) +
-    this.deadLetterCount() +
+    this.totalDeadLetterCount() +
     (this.pendingCount() > 0 ? 1 : 0) +
     (this.queueFrozen() ? 1 : 0) +
     (this.legacyReviewCount() > 0 ? 1 : 0) +
@@ -322,10 +352,9 @@ export class SyncStatusComponent {
    * 未解决的死信或大量用户操作待同步时，显示紧急警告；已保留的远端版本冲突单独说明。
    */
   readonly isCriticalState = computed(() => {
-    const deadCount = this.deadLetterCount() - this.preservedRemoteFocusConflictCount();
     const pendingCount = this.pendingCount();
     const criticalThreshold = Math.floor(SYNC_CONFIG.MAX_RETRY_QUEUE_SIZE * 0.8);
-    return deadCount > 0 || pendingCount > criticalThreshold;
+    return this.actionableDeadLetterCount() > 0 || pendingCount > criticalThreshold;
   });
   
   /**
@@ -386,11 +415,14 @@ export class SyncStatusComponent {
     if (this.legacyReviewCount() > 0) {
       return `${this.legacyReviewCount()} 个旧版离线同步项待确认`;
     }
-    if (this.deadLetterCount() > 0) {
-      return `${this.deadLetterCount()} 个操作失败`;
+    if (this.actionableDeadLetterCount() > 0) {
+      return `${this.actionableDeadLetterCount()} 个操作失败`;
     }
     if (this.visibleSyncError()) {
       return '同步错误';
+    }
+    if (this.preservedRemoteFocusConflictCount() > 0) {
+      return '保留证据待核对';
     }
     if (this.isBackgroundRetrying()) {
       // 弱网长重试期间展示积压数：用户能看到数字收敛，而不是无限期的"后台同步中"
@@ -430,7 +462,7 @@ export class SyncStatusComponent {
    * 【根因修复 2026-04-22】过去只触发 ActionQueue.processQueue，
    * 当待同步项实际全部落在 RetryQueue（batch-sync 失败转交）时，
    * "立即同步" 按钮对 RetryQueue 无效 → 用户看到 "同步中..." 旋转但数字不降。
-  * 这里并行触发 RetryQueue.processQueue；真正的 syncError 收口仍交给
+  * 这里顺序触发 RetryQueue 与 ActionQueue；真正的 syncError 收口仍交给
   * RetryQueue / ActionQueue 自身的恢复信号链路，避免空队列点击把旧错误误清掉。
    */
   async retryAll() {
@@ -439,6 +471,10 @@ export class SyncStatusComponent {
 
     this.isRetrying.set(true);
     try {
+      if (!await this.confirmCloudReachabilityForManualRetry()) {
+        this.toastService.warning('网络尚未恢复', '原操作和冲突证据仍保留，连接恢复后可再次同步。');
+        return;
+      }
       if (this.queueFrozen()) {
         await this.actionQueue.retryFrozenStorage();
         if (this.queueFrozen()) {
@@ -450,8 +486,16 @@ export class SyncStatusComponent {
       await this.actionQueue.processQueue();
       const reviewCount = this.legacyReviewCount();
       const unknownReview = this.retryQueue.hasUnknownOwnerLegacyReview?.() ?? false;
-      if (this.deadLetterCount() > 0 || reviewCount > 0 || unknownReview || this.pendingCount() > 0 || this.visibleSyncError()) {
-        this.toastService.warning('同步仍需核对', `本地数据仍保留：${this.deadLetterCount()} 个失败操作，${reviewCount} 个待核对记录${unknownReview ? '；另有未归属材料（未自动认领）' : ''}。请先导出完整恢复包，不要清除站点数据。`);
+      const { actionable, preserved } = this.actionQueueDeadLetterCounts();
+      const retainedSummary = [
+        actionable > 0 ? `${actionable} 个失败操作` : '',
+        preserved > 0 ? `${preserved} 个待核对专注快照` : '',
+        reviewCount > 0 ? `${reviewCount} 个待核对记录` : '',
+      ].filter(Boolean).join('，');
+      if (this.conflictCount() > 0) {
+        this.toastService.warning('同步仍需处理', `${this.conflictCount()} 个冲突尚未解决，请打开“处理冲突”确认保留的内容。`);
+      } else if (actionable > 0 || preserved > 0 || reviewCount > 0 || unknownReview || this.pendingCount() > 0 || this.visibleSyncError()) {
+        this.toastService.warning('同步仍需核对', `本地数据仍保留：${retainedSummary || '当前队列材料'}${unknownReview ? '；另有未归属材料（未自动认领）' : ''}。请先导出完整恢复包，不要清除站点数据。`);
       } else {
         this.toastService.warning('同步检查已结束', '当前未显示待处理操作；这不确认历史写入全部成功，请核对关键数据。');
       }
@@ -460,6 +504,11 @@ export class SyncStatusComponent {
     } finally {
       this.isRetrying.set(false);
     }
+  }
+
+  private async confirmCloudReachabilityForManualRetry(): Promise<boolean> {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+    return await this.syncCoordinator.probeCloudReachability?.() ?? true;
   }
   
   /**
@@ -534,6 +583,11 @@ export class SyncStatusComponent {
    * 打开冲突解决中心
    * 发出事件让父组件处理（可能是打开模态框或导航到冲突页面）
    */
+  openQueueCenter(): void {
+    this.isExpanded.set(false);
+    this.openQueueCenterEvent.emit();
+  }
+
   openConflictCenter() {
     this.isExpanded.set(false);
     this.openConflictCenterEvent.emit();
@@ -567,7 +621,7 @@ export class SyncStatusComponent {
       
       if (result.success) {
         if (result.conflictDetected) {
-          this.toastService.warning('同步完成', result.message, { duration: 5000 });
+          this.toastService.warning('发现待处理冲突', result.message, { duration: 5000 });
         } else {
           this.toastService.success('同步完成', result.message);
         }
@@ -590,27 +644,34 @@ export class SyncStatusComponent {
     this.isExportingSafetyPackage.set(true);
     try {
       const projects = this.projectState.getProjectsWithCurrentData();
-      await this.disasterBackup.buildLocalBlob(projects, {
-        autoBackupEnabled: false,
-        autoBackupIntervalMs: 0,
-      }).then(({ blob, deferredCloudUserState }) => {
-        const url = URL.createObjectURL(blob);
-        try {
-          const anchor = document.createElement('a');
-          anchor.href = url;
-          anchor.download = `nanoflow-full-recovery-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`;
-          document.body.appendChild(anchor);
-          anchor.click();
-          document.body.removeChild(anchor);
-        } finally {
-          URL.revokeObjectURL(url);
-        }
-        if (deferredCloudUserState) {
-          this.toastService.warning('完整恢复包已导出', '云端用户状态本次未完整读取，包内 coverage 会标明该限制。');
-        } else {
-          this.toastService.success('完整恢复包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
-        }
+      const result = await adaptDataSafetyExport({
+        strict: () => this.disasterBackup.buildLocalBlob(projects, {
+          autoBackupEnabled: false,
+          autoBackupIntervalMs: 0,
+        }).then(value => ({ value, deferredCloudUserState: value.deferredCloudUserState })),
+        readEvidence: (_error, context) => this.disasterBackup.readRawExportEvidence(() => this.projectState.getProjectsWithCurrentData(), context),
+        ownerUserId: () => this.authService.currentUserId(),
+        authFence: () => this.authService.captureAuthIdentityFence(),
       });
+
+      if (result.kind === 'raw-evidence') {
+        this.downloadSafetyBlob(
+          new Blob([serializeRawEvidence(result.evidence).text], { type: 'application/json' }),
+          `nanoflow-export-evidence-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+        );
+        this.toastService.warning('原始证据已导出；不可直接恢复', '连接 identityVersion 无法校验，已保留原始项目、任务、连接与本地队列证据。');
+        return;
+      }
+
+      this.downloadSafetyBlob(
+        result.value.blob,
+        `nanoflow-full-recovery-${new Date().toISOString().slice(0, 19).replace(/:/g, '-')}.json`,
+      );
+      if (result.deferredCloudUserState) {
+        this.toastService.warning('完整恢复包已导出', '云端用户状态本次未完整读取，包内 coverage 会标明该限制。');
+      } else {
+        this.toastService.success('完整恢复包已导出', '待核对记录、冲突证据与本地恢复材料已包含。');
+      }
     } catch (error) {
       this.logger.warn('导出完整恢复包失败', String(error));
       this.toastService.error('完整恢复包导出失败', '本地队列与核对记录仍保留，请重试并检查浏览器存储。');
@@ -619,9 +680,22 @@ export class SyncStatusComponent {
     }
   }
 
+  private downloadSafetyBlob(blob: Blob, filename: string): void {
+    const url = URL.createObjectURL(blob);
+    try {
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = filename;
+      document.body.appendChild(anchor);
+      anchor.click();
+      document.body.removeChild(anchor);
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
   isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
-    return item.action.entityType === 'focus-session'
-      && item.action.lastError?.includes('远端专注会话已更新，本地变更已保留等待处理') === true;
+    return isPreservedRemoteFocusConflict(item);
   }
 
   /**

@@ -4,20 +4,24 @@ import { DashboardModalComponent } from './dashboard-modal.component';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
+import type { LegacyRetryReviewItem, LegacyReviewRecoveryPlan, LegacyReviewRecoveryResult } from '../../core/services/sync/retry-queue.types';
 import { AuthService } from '../../../services/auth.service';
-import { ConflictStorageService } from '../../../services/conflict-storage.service';
+import { ConflictStorageService, toStoredConflictRecord } from '../../../services/conflict-storage.service';
 import { ProjectOperationService } from '../../../services/project-operation.service';
+import { UserSessionService } from '../../../services/user-session.service';
 import { ToastService } from '../../../services/toast.service';
 import { SyncCoordinatorService } from '../../../services/sync-coordinator.service';
 import { ConflictAutoResolverService } from '../../../services/conflict-auto-resolver.service';
 import { LoggerService } from '../../../services/logger.service';
 import { ProjectStore } from '../../core/state/stores';
 import { ProjectStateService } from '../../../services/project-state.service';
-import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import { DisasterBackupService, ExportConnectionIdentityVersionError } from '../../../services/disaster-backup.service';
 import type { DeadLetterItem } from '../../../services/action-queue.types';
+import type { Task } from '../../../models';
+import type { ConflictRecord } from '../../../services/conflict-storage.helpers';
 import { captureConflictFingerprint } from '../../../services/project-operation-conflict-fingerprint';
 
-function createConflictRecord(remoteSnapshotFresh = false) {
+function createConflictRecord(remoteSnapshotFresh = false): ConflictRecord {
   const now = '2026-03-30T00:00:00.000Z';
   return {
     projectId: 'proj-1',
@@ -50,7 +54,7 @@ function createConflictRecord(remoteSnapshotFresh = false) {
   };
 }
 
-function createTask(id: string, title: string, updatedAt: string) {
+function createTask(id: string, title: string, updatedAt: string): Task {
   return {
     id,
     title,
@@ -59,7 +63,7 @@ function createTask(id: string, title: string, updatedAt: string) {
     parentId: null,
     order: 0,
     rank: 0,
-    status: 'todo' as const,
+    status: 'active' as const,
     x: 0,
     y: 0,
     createdDate: '2026-03-30T00:00:00.000Z',
@@ -77,6 +81,55 @@ function createConnection(id: string, source: string, target: string, title: str
     description: title,
     updatedAt,
   };
+}
+
+function createDeadLetterItem(id: string, preservedRemoteFocus = false): DeadLetterItem {
+  return {
+    action: {
+      id,
+      operationId: `operation-${id}`,
+      type: 'update',
+      entityType: preservedRemoteFocus ? 'focus-session' : 'project',
+      entityId: `entity-${id}`,
+      payload: {} as DeadLetterItem['action']['payload'],
+      timestamp: 1,
+      retryCount: 1,
+      priority: 'normal',
+      syncState: 'dead_letter',
+      lastError: preservedRemoteFocus ? '网络失败' : 'remote permission denied',
+    },
+    failedAt: '2026-12-16T00:00:00.000Z',
+    reason: preservedRemoteFocus ? 'remote-newer' : 'network failure',
+  };
+}
+
+/** Owner index over the in-memory double; getAllConflicts reads through it. */
+function ownerIndex(store: Map<string, unknown>): { getAll(ownerUserId: string): Record<string, unknown> } {
+  return {
+    getAll: (ownerUserId: string) => {
+      const request: Record<string, unknown> = {};
+      queueMicrotask(() => {
+        request['result'] = [...store.values()].filter(
+          value => (value as { ownerUserId?: string }).ownerUserId === ownerUserId,
+        );
+        (request['onsuccess'] as ((e: unknown) => void) | undefined)?.({});
+      });
+      return request;
+    },
+  };
+}
+
+/** Capture the constructor's own unawaited refresh so the test can await it. */
+function captureCountRefreshes(): { pending: Promise<void>[]; restore(): void } {
+  const pending: Promise<void>[] = [];
+  const original = ConflictStorageService.prototype.refreshConflictCount;
+  const spy = vi.spyOn(ConflictStorageService.prototype, 'refreshConflictCount')
+    .mockImplementation(function (this: ConflictStorageService) {
+      const promise = original.call(this);
+      pending.push(promise);
+      return promise;
+    });
+  return { pending, restore: () => spy.mockRestore() };
 }
 
 describe('DashboardModalComponent conflict resolution', () => {
@@ -106,13 +159,20 @@ describe('DashboardModalComponent conflict resolution', () => {
     syncState,
   };
 
+  const legacyReviewCount = signal(0);
   const retryQueueMock = {
     processQueue: vi.fn().mockResolvedValue(undefined),
+    legacyReviewCount,
+    hasUnknownOwnerLegacyReview: vi.fn(() => false),
+    getLegacyReviewItems: vi.fn((): LegacyRetryReviewItem[] => []),
+    getLegacyReviewRecoveryPlan: vi.fn((): LegacyReviewRecoveryPlan | null => null),
+    recoverLegacyReviewItem: vi.fn<(id: string, choice: 'replay-local' | 'archive') => Promise<LegacyReviewRecoveryResult>>(),
   };
 
   const authUserId = signal<string | null>('user-1');
   const authServiceMock = {
     currentUserId: authUserId,
+    captureAuthIdentityFence: vi.fn(() => 'fence-1'),
   };
 
   const conflictStorageCount = signal(1);
@@ -126,11 +186,28 @@ describe('DashboardModalComponent conflict resolution', () => {
   const projectOpsMock = {
     resolveConflict: vi.fn().mockResolvedValue(true),
     resolveConflictWithPlan: vi.fn().mockResolvedValue(true),
+    readConflictResolutionFailure: vi.fn((): unknown => null),
+    doesConflictFailureMatchStoredConflict: vi.fn(() => true),
   };
 
+  const userSessionMock = {
+    getCurrentSessionGeneration: vi.fn(() => 1),
+    currentUserId: vi.fn(() => 'user-1'),
+    isSessionContextCurrent: vi.fn(() => true),
+  };
+
+  const activeConflict = signal<{
+    local: ReturnType<typeof createConflictRecord>['localProject'];
+    remote: ReturnType<typeof createConflictRecord>['remoteProject'];
+    projectId: string;
+    conflictedAt?: string;
+    remoteSnapshotFresh?: boolean;
+  } | null>(null);
   const syncCoordinatorMock = {
     resyncActiveProject: vi.fn(),
+    probeCloudReachability: vi.fn().mockResolvedValue(true),
     captureConflict: vi.fn(),
+    conflictData: activeConflict,
   };
 
   const toastMock = {
@@ -140,8 +217,11 @@ describe('DashboardModalComponent conflict resolution', () => {
     info: vi.fn(),
   };
 
-  const projectStateMock = { getProjectsWithCurrentData: vi.fn(() => []) };
-  const disasterBackupMock = { buildLocalBlob: vi.fn().mockResolvedValue({ blob: new Blob(['{}']), deferredCloudUserState: false }) };
+  const projectStateMock = { getProjectsWithCurrentData: vi.fn((): Array<{ id: string }> => []) };
+  const disasterBackupMock = {
+    buildLocalBlob: vi.fn().mockResolvedValue({ blob: new Blob(['{}']), deferredCloudUserState: false }),
+    readRawExportEvidence: vi.fn(),
+  };
 
   const loggerMock = {
     category: () => ({
@@ -154,10 +234,32 @@ describe('DashboardModalComponent conflict resolution', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    actionQueueMock.deadLetterSize.set(0);
+    actionQueueMock.deadLetterQueue.set([]);
+    syncState.set({
+      isOnline: true,
+      isSyncing: false,
+      syncError: null,
+      backgroundSyncNotice: null,
+      cloudSyncPausedReason: null,
+      offlineMode: false,
+    });
     conflictStorageCount.set(1);
+    activeConflict.set(null);
+    legacyReviewCount.set(0);
+    retryQueueMock.getLegacyReviewItems.mockReturnValue([]);
+    retryQueueMock.getLegacyReviewRecoveryPlan.mockReturnValue(null);
+    conflictStorageMock.getAllConflicts.mockReset();
     conflictStorageMock.getAllConflicts.mockResolvedValue([]);
+    conflictStorageMock.getConflict.mockReset();
+    projectOpsMock.resolveConflict.mockReset();
     projectOpsMock.resolveConflict.mockResolvedValue(true);
+    projectOpsMock.resolveConflictWithPlan.mockReset();
     projectOpsMock.resolveConflictWithPlan.mockResolvedValue(true);
+    projectOpsMock.readConflictResolutionFailure.mockReset();
+    projectOpsMock.readConflictResolutionFailure.mockReturnValue(null);
+    projectOpsMock.doesConflictFailureMatchStoredConflict.mockReset();
+    projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
 
     const injector = Injector.create({
       providers: [
@@ -174,10 +276,71 @@ describe('DashboardModalComponent conflict resolution', () => {
         { provide: ProjectStore, useValue: { getProject: vi.fn(() => undefined) } },
         { provide: ProjectStateService, useValue: projectStateMock },
         { provide: DisasterBackupService, useValue: disasterBackupMock },
+        { provide: UserSessionService, useValue: userSessionMock },
       ],
     });
 
     component = runInInjectionContext(injector, () => new DashboardModalComponent());
+  });
+
+  it('uses the exact active conflict freshness when a restored conflict demotes its persisted snapshot', async () => {
+    const local = createTask('task-1', 'Local', '2026-03-30T00:00:00.000Z');
+    const remote = createTask('task-1', 'Remote', '2026-03-30T01:00:00.000Z');
+    const record = createConflictRecord(true);
+    record.localProject.tasks = [local];
+    record.remoteProject!.tasks = [remote];
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    activeConflict.set({
+      local: record.localProject,
+      remote: record.remoteProject,
+      projectId: record.projectId,
+      conflictedAt: record.conflictedAt,
+      remoteSnapshotFresh: false,
+    });
+
+    await component.loadConflicts();
+
+    const [item] = component.conflictItems();
+    expect(item.remoteSnapshotFresh).toBe(false);
+    expect(item.remoteTasks).toEqual([]);
+    expect(item.conflictKey).toContain(':stale');
+  });
+
+  it('never promotes a persisted stale snapshot when the active conflict is fresh', async () => {
+    const record = createConflictRecord(false);
+    record.remoteProject!.tasks = [createTask('task-1', 'Remote', '2026-03-30T01:00:00.000Z')];
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    activeConflict.set({
+      local: record.localProject,
+      remote: record.remoteProject!,
+      projectId: record.projectId,
+      conflictedAt: record.conflictedAt,
+      remoteSnapshotFresh: true,
+    });
+
+    await component.loadConflicts();
+
+    expect(component.conflictItems()[0].remoteSnapshotFresh).toBe(false);
+    expect(component.conflictItems()[0].remoteTasks).toEqual([]);
+    expect(component.conflictItems()[0].conflictKey).toContain(':stale');
+  });
+
+  it('does not apply active freshness from a different conflict round', async () => {
+    const record = createConflictRecord(true);
+    record.remoteProject!.tasks = [createTask('task-1', 'Remote', '2026-03-30T01:00:00.000Z')];
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    activeConflict.set({
+      local: record.localProject,
+      remote: record.remoteProject,
+      projectId: record.projectId,
+      conflictedAt: '2026-03-30T02:00:00.000Z',
+      remoteSnapshotFresh: false,
+    });
+
+    await component.loadConflicts();
+
+    expect(component.conflictItems()[0].remoteSnapshotFresh).toBe(true);
+    expect(component.conflictItems()[0].conflictKey).toContain(':fresh');
   });
 
   it('uses the current remote project snapshot instead of historical operation evidence', async () => {
@@ -193,9 +356,21 @@ describe('DashboardModalComponent conflict resolution', () => {
         operationId: 'old-attempt', localEntity: local, remoteEntity: historical,
         message: 'Version conflict', conflictedAt: '2026-12-01T09:31:00.000Z', reason: 'remote-newer',
       }],
+      fieldConflicts: [{
+        entityType: 'task', entityId: 'task-1', field: 'title',
+        localValue: '"Local edit"', remoteValue: '"Current cloud task"',
+        localUpdatedAt: '2026-12-01T09:30:00.000Z', remoteUpdatedAt: '2026-12-01T10:00:00.000Z',
+        baseUpdatedAt: null, baseEvidence: 'unavailable', valueTruncated: false, source: 'project-sync',
+      }],
     }]);
     await component.loadConflicts();
     expect(component.conflictItems()[0].remoteTasks).toEqual([current]);
+    expect(component.conflictItems()[0].fieldConflicts).toEqual([{
+      entityType: 'task', entityId: 'task-1', field: 'title',
+      localValue: '"Local edit"', remoteValue: '"Current cloud task"',
+      localUpdatedAt: '2026-12-01T09:30:00.000Z', remoteUpdatedAt: '2026-12-01T10:00:00.000Z',
+      baseUpdatedAt: null, baseEvidence: 'unavailable', valueTruncated: false, source: 'project-sync',
+    }]);
     expect(component.conflictItems()[0].operationConflictSummaries[0]).toMatchObject({
       remoteSummary: 'Current cloud task',
       historicalRemoteSummary: 'Historical cloud task',
@@ -307,11 +482,57 @@ describe('DashboardModalComponent conflict resolution', () => {
         id: 'op-conn-1',
         actionLabel: '更新关联',
         reasonLabel: '云端版本较新',
-        localSummary: 'task-a -> task-b · 本地关联',
-        remoteSummary: 'task-a -> task-c · 云端关联',
+        localSummary: '#conn-1 · 端点唯一 · v1 · task-a -> task-b · 本地关联',
+        remoteSummary: '#conn-1 · 端点唯一 · v1 · task-a -> task-c · 云端关联',
         message: '云端关联更新较新',
       },
     ]);
+  });
+
+  it('includes explicit connection choices in the resolution plan', async () => {
+    const base = createConflictRecord(true);
+    const record = {
+      ...base,
+      localProject: {
+        ...base.localProject,
+        tasks: [createTask('task-choice', 'Local task', '2026-03-30T00:05:00.000Z')],
+        connections: [createConnection('conn-local', 'task-a', 'task-b', '本地关联', '2026-03-30T00:05:00.000Z')],
+      },
+      remoteProject: {
+        ...base.remoteProject!,
+        tasks: [createTask('task-choice', 'Remote task', '2026-03-30T00:10:00.000Z')],
+        connections: [createConnection('conn-remote', 'task-a', 'task-b', '云端关联', '2026-03-30T00:10:00.000Z')],
+      },
+    };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    conflictStorageMock.getConflict.mockResolvedValue(record);
+    projectOpsMock.resolveConflictWithPlan.mockResolvedValueOnce(true);
+
+    await component.loadConflicts();
+    const conflict = component.conflictItems()[0];
+    expect(conflict.connectionConflictGroups).toHaveLength(1);
+    const group = conflict.connectionConflictGroups![0];
+    expect(group.candidates.map(candidate => candidate.id)).toEqual(['conn-local', 'conn-remote']);
+    expect(component.conflictChoiceCount(conflict)).toBe(2);
+    expect(component.selectedConflictChoiceCount(conflict)).toBe(0);
+    component.onTaskSelectionChange('proj-1', new Map([['task-choice', 'local']]));
+    const taskOnlySelection = component.conflictItems()[0];
+    expect(component.selectedConflictChoiceCount(taskOnlySelection)).toBe(1);
+    expect(component.getPendingConflictSelections(taskOnlySelection)).toBe(1);
+    expect(component.canApplySelectiveResolution({ ...taskOnlySelection, selectiveMode: true })).toBe(false);
+
+    vi.spyOn(component, 'loadConflicts').mockResolvedValue(undefined);
+    component.selectConnectionCandidate('proj-1', group.key, 'local');
+    expect(component.selectedConflictChoiceCount(component.conflictItems()[0])).toBe(2);
+    await component.applyAutoResolution(component.conflictItems()[0]);
+
+    expect(projectOpsMock.resolveConflictWithPlan).toHaveBeenCalledWith(
+      'proj-1',
+      expect.objectContaining({
+        connectionChoices: { 'conn-local': 'local' },
+      }),
+      { backgroundPersist: false },
+    );
   });
 
   it('does not advertise fresh task choices when a durable decision already exists', async () => {
@@ -374,14 +595,14 @@ describe('DashboardModalComponent conflict resolution', () => {
   it('preserves task choices only while the same persisted conflict is reloaded', async () => {
     const record = createConflictRecord(true);
     conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
-    await component.loadConflicts(); component.toggleSelectiveMode('proj-1');
+    await component.loadConflicts();
     component.onTaskSelectionChange('proj-1', new Map([['task-1', 'remote']]));
     await component.loadConflicts();
     expect(component.conflictItems()[0].selectiveMode).toBe(true);
     expect(component.conflictItems()[0].taskResolutions?.get('task-1')).toBe('remote');
     conflictStorageMock.getAllConflicts.mockResolvedValueOnce([{ ...record, conflictedAt: '2026-12-04T10:00:00Z' }]);
     await component.loadConflicts();
-    expect(component.conflictItems()[0].selectiveMode).toBe(false);
+    expect(component.conflictItems()[0].selectiveMode).toBe(true);
     expect(component.conflictItems()[0].taskResolutions).toBeUndefined();
   });
 
@@ -423,6 +644,91 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(loadConflictsSpy).toHaveBeenCalled();
     expect(toastMock.success).not.toHaveBeenCalled();
   });
+
+  it('strict-v1 合并被阻止时应显示精确失败状态，而非通用意外错误', async () => {
+    const record = createConflictRecord(true);
+    conflictStorageMock.getConflict.mockResolvedValue(record);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    projectOpsMock.resolveConflict.mockResolvedValueOnce(false);
+    const failure = {
+      schemaVersion: 1, code: 'CONNECTION_MERGE_BLOCKED', failureKind: 'strict-connection-merge-blocked',
+      projectId: 'proj-1', action: 'merge', ownerUserId: 'user-1', sessionGeneration: 1,
+      conflictFullFingerprint: 'fp', createdAt: '2026-01-01T00:00:00.000Z',
+      message: '连接身份无法安全自动合并',
+      issues: [{
+        code: 'connection-endpoint-identity-conflict', source: 'task-1', target: 'task-2',
+        candidateIds: ['conn-1', 'conn-2'], message: '两条旧版连接使用相同端点',
+      }],
+      originalEvidenceRetained: true,
+      actions: ['retry-remote', 'use-local', 'use-remote', 'export-conflict-evidence'],
+    } as const;
+    projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
+
+    await component.loadConflicts();
+    projectOpsMock.readConflictResolutionFailure.mockReturnValue(failure);
+    await component.loadConflicts();
+    expect(component.conflictItems()[0]?.mergeFailure?.code).toBe('CONNECTION_MERGE_BLOCKED');
+
+    await component.resolveKeepBoth('proj-1');
+
+    expect(projectOpsMock.resolveConflict).toHaveBeenCalledWith('proj-1', 'merge', { backgroundPersist: false });
+    expect(toastMock.success).not.toHaveBeenCalled();
+    expect(toastMock.error).not.toHaveBeenCalledWith('错误', '解决冲突时发生意外错误');
+    expect(component.conflictItems().some(item => item.projectId === 'proj-1')).toBe(true);
+    const groups = component.getMergeFailureCandidates(failure as never);
+    expect(groups).toEqual([{ endpoint: 'task-1 → task-2', ids: ['conn-1', 'conn-2'] }]);
+  });
+
+  it('旧账号的失败不得显示到同 projectId 的新账号上', async () => {
+    const record = createConflictRecord(true);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    projectOpsMock.readConflictResolutionFailure.mockReturnValue(null);
+
+    await component.loadConflicts();
+
+    expect(component.conflictItems()[0]?.mergeFailure ?? null).toBeNull();
+  });
+
+  it('逐任务计划触发 strict 失败时应显示结构化失败而非通用警告', async () => {
+    const record = createConflictRecord(true);
+    conflictStorageMock.getConflict.mockResolvedValue({ ...record, localHandoff: undefined });
+    projectOpsMock.resolveConflictWithPlan.mockResolvedValueOnce(false);
+    const failure = {
+      schemaVersion: 1, code: 'CONNECTION_MERGE_BLOCKED', failureKind: 'strict-connection-merge-blocked',
+      projectId: 'proj-1', action: 'plan', ownerUserId: 'user-1', sessionGeneration: 1,
+      conflictFullFingerprint: 'fp', createdAt: '2026-01-01T00:00:00.000Z',
+      message: '连接身份无法安全自动合并',
+      issues: [{ code: 'connection-endpoint-identity-conflict', source: 'task-1', target: 'task-2', candidateIds: ['conn-1', 'conn-2'], message: 'm' }],
+      originalEvidenceRetained: true, actions: ['export-conflict-evidence'],
+    } as const;
+    projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
+    vi.spyOn(component, 'loadConflicts').mockImplementation(async () => {
+      component.conflictItems.set([{
+        projectId: 'proj-1', projectName: 'p', reason: 'version_mismatch', reasonLabel: 'r',
+        conflictedAt: '2026-01-01T00:00:00.000Z', localTaskCount: 0, remoteTaskCount: 0,
+        localTasks: [], remoteTasks: [], operationConflictSummaries: [], operationConflictEntityCount: 0,
+        isResolving: false, remoteSnapshotFresh: true, mergeFailure: failure, hasStoredDecision: false,
+      } as never]);
+    });
+    const autoReport = {
+      projectId: 'proj-1',
+      recommendations: [{
+        taskId: 'task-1', title: 'Task 1', recommendation: 'remote', confidence: 'auto',
+        reason: 'cloud newer', reasoning: [], conflictedFields: ['content'],
+      }],
+      autoCount: 1, suggestCount: 0, manualCount: 0,
+    };
+
+    await component.applyAutoResolution({
+      projectId: 'proj-1', autoReport, remoteSnapshotFresh: true, isResolving: false,
+      localTasks: [], remoteTasks: [], hasStoredDecision: false,
+    } as never);
+
+    expect(projectOpsMock.resolveConflictWithPlan).toHaveBeenCalled();
+    expect(toastMock.warning).not.toHaveBeenCalledWith('冲突仍待处理', expect.stringContaining('云端尚未确认'));
+    expect(toastMock.error).not.toHaveBeenCalledWith('错误', '应用系统建议时发生意外错误');
+  });
+
 
   it('resolveKeepBoth 失败时不应提示成功', async () => {
     conflictStorageMock.getConflict.mockResolvedValueOnce(createConflictRecord(true));
@@ -620,6 +926,284 @@ describe('DashboardModalComponent conflict resolution', () => {
     );
   });
 
+  it('exports via the read-only evidence read without a promoting getConflict', async () => {
+    const record = createConflictRecord(true);
+    const evidenceRead = vi.fn().mockResolvedValue({ status: 'captured', indexedDb: record, fallback: null });
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    (conflictStorageMock as unknown as { readConflictEvidenceForExport: typeof evidenceRead })
+      .readConflictEvidenceForExport = evidenceRead;
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:evidence'), revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    await component.loadConflicts();
+    const loadSpy = vi.spyOn(component, 'loadConflicts');
+    conflictStorageMock.getAllConflicts.mockClear();
+    const countSpy = vi.fn();
+    (conflictStorageMock as unknown as { getConflictCount: typeof countSpy }).getConflictCount = countSpy;
+
+    await component.exportConflictEvidence('proj-1');
+
+    expect(evidenceRead).toHaveBeenCalled();
+    expect(conflictStorageMock.getConflict).not.toHaveBeenCalled();
+    // Export itself must not re-enter list/count refresh work.
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(countSpy).not.toHaveBeenCalled();
+    expect(conflictStorageMock.getAllConflicts).not.toHaveBeenCalled();
+    expect(toastMock.error).not.toHaveBeenCalled();
+    click.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  it('fails closed with a typed message when fallbacks are ambiguous and still never reads via getConflict', async () => {
+    const record = createConflictRecord(true);
+    const evidenceRead = vi.fn().mockResolvedValue({ status: 'fallback-ambiguous' });
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    (conflictStorageMock as unknown as { readConflictEvidenceForExport: typeof evidenceRead })
+      .readConflictEvidenceForExport = evidenceRead;
+
+    await component.loadConflicts();
+    await component.exportConflictEvidence('proj-1');
+
+    expect(conflictStorageMock.getConflict).not.toHaveBeenCalled();
+    const messages = toastMock.error.mock.calls.map(call => call[1]);
+    expect(messages.some(message => String(message).includes('\u65E0\u6CD5\u5B8C\u6574\u5BFC\u51FA'))).toBe(true);
+    vi.unstubAllGlobals();
+  });
+
+  it('real storage: the export step never promotes and performs zero writes', async () => {
+    const writes: string[] = [];
+    const refreshes = captureCountRefreshes();
+    const store = new Map<string, unknown>();
+    const record = createConflictRecord(true);
+    const stored = toStoredConflictRecord({ ...record, ownerUserId: 'user-1' } as never, 'user-1');
+    vi.stubGlobal('indexedDB', {
+      databases: vi.fn(async () => [{ name: 'nanoflow-conflicts', version: 2 }]),
+      open: vi.fn(() => {
+        const opened = {
+          close: vi.fn(),
+          transaction: () => {
+            const tx: Record<string, unknown> = {};
+            tx['objectStore'] = () => ({
+              get: (id: string) => {
+                const request: Record<string, unknown> = {};
+                queueMicrotask(() => {
+                  request['result'] = store.get(id) ?? null;
+                  (request['onsuccess'] as ((e: unknown) => void) | undefined)?.({});
+                });
+                return request;
+              },
+              put: () => { writes.push('put'); return {}; },
+              delete: () => { writes.push('delete'); return {}; },
+              clear: () => { writes.push('clear'); return {}; },
+              index: () => ownerIndex(store),
+            });
+            return tx;
+          },
+        };
+        const request: Record<string, unknown> = { result: opened };
+        queueMicrotask(() => (request['onsuccess'] as ((e: unknown) => void) | undefined)?.({}));
+        return request;
+      }),
+    });
+
+    const storageInjector = Injector.create({ providers: [
+      { provide: ConflictStorageService, useClass: ConflictStorageService },
+      { provide: LoggerService, useValue: loggerMock },
+      { provide: AuthService, useValue: authServiceMock },
+    ] });
+    const realStorage = runInInjectionContext(storageInjector, () => storageInjector.get(ConflictStorageService));
+    // Quiescence: await the constructor's own count read, not a second one.
+    await Promise.all(refreshes.pending.splice(0));
+    expect(realStorage.conflictCount()).toBe(0);
+    // Seed only after quiescence: seeding first would let this drain promote the
+    // newer fallback and clear it before the export step is measured.
+    store.set(stored.scopedId, stored);
+    await realStorage.refreshConflictCount();
+    await Promise.all(refreshes.pending.splice(0));
+    expect(realStorage.conflictCount()).toBe(1);
+    const fallbackRaw = JSON.stringify({ ...record, ownerUserId: 'user-1', localVersion: record.localVersion + 1 });
+    localStorage.setItem('nanoflow.conflict.user-1.proj-1', fallbackRaw);
+    const idbBefore = JSON.stringify(store.get(stored.scopedId));
+    writes.length = 0;
+    const promotingRead = vi.spyOn(realStorage, 'getConflict');
+
+    const injector = Injector.create({ providers: [
+      { provide: ActionQueueService, useValue: actionQueueMock },
+      { provide: SyncStateService, useValue: syncServiceMock },
+      { provide: RetryQueueService, useValue: retryQueueMock },
+      { provide: AuthService, useValue: authServiceMock },
+      { provide: ConflictStorageService, useValue: realStorage },
+      { provide: ProjectOperationService, useValue: projectOpsMock },
+      { provide: ToastService, useValue: toastMock },
+      { provide: SyncCoordinatorService, useValue: syncCoordinatorMock },
+      { provide: LoggerService, useValue: loggerMock },
+      { provide: ConflictAutoResolverService, useClass: ConflictAutoResolverService, deps: [LoggerService] },
+      { provide: ProjectStore, useValue: { getProject: vi.fn(() => undefined) } },
+      { provide: ProjectStateService, useValue: projectStateMock },
+      { provide: DisasterBackupService, useValue: disasterBackupMock },
+      { provide: UserSessionService, useValue: userSessionMock },
+    ] });
+    const realComponent = runInInjectionContext(injector, () => new DashboardModalComponent());
+    vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:evidence'), revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    await realComponent.exportConflictEvidence('proj-1');
+
+    expect(promotingRead).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    expect(JSON.stringify(store.get(stored.scopedId))).toBe(idbBefore);
+    expect(localStorage.getItem('nanoflow.conflict.user-1.proj-1')).toBe(fallbackRaw);
+    click.mockRestore();
+    refreshes.restore();
+    vi.unstubAllGlobals();
+  });
+
+  it('real storage: ambiguous fallbacks fail closed with zero writes and unchanged bytes', async () => {
+    const writes: string[] = [];
+    const refreshes = captureCountRefreshes();
+    const store = new Map<string, unknown>();
+    const record = createConflictRecord(true);
+    const stored = toStoredConflictRecord({ ...record, ownerUserId: 'user-1' } as never, 'user-1');
+    vi.stubGlobal('indexedDB', {
+      databases: vi.fn(async () => [{ name: 'nanoflow-conflicts', version: 2 }]),
+      open: vi.fn(() => {
+        const opened = {
+          close: vi.fn(),
+          transaction: () => {
+            const tx: Record<string, unknown> = {};
+            tx['objectStore'] = () => ({
+              get: (id: string) => {
+                const request: Record<string, unknown> = {};
+                queueMicrotask(() => {
+                  request['result'] = store.get(id) ?? null;
+                  (request['onsuccess'] as ((e: unknown) => void) | undefined)?.({});
+                });
+                return request;
+              },
+              put: () => { writes.push('put'); return {}; },
+              delete: () => { writes.push('delete'); return {}; },
+              clear: () => { writes.push('clear'); return {}; },
+              index: () => ownerIndex(store),
+            });
+            return tx;
+          },
+        };
+        const request: Record<string, unknown> = { result: opened };
+        queueMicrotask(() => (request['onsuccess'] as ((e: unknown) => void) | undefined)?.({}));
+        return request;
+      }),
+    });
+
+    const storageInjector = Injector.create({ providers: [
+      { provide: ConflictStorageService, useClass: ConflictStorageService },
+      { provide: LoggerService, useValue: loggerMock },
+      { provide: AuthService, useValue: authServiceMock },
+    ] });
+    const realStorage = runInInjectionContext(storageInjector, () => storageInjector.get(ConflictStorageService));
+    // Quiescence: await the constructor's own count read, not a second one.
+    await Promise.all(refreshes.pending.splice(0));
+    expect(realStorage.conflictCount()).toBe(0);
+    // Seed only after quiescence so this drain cannot promote either source.
+    store.set(stored.scopedId, stored);
+    await realStorage.refreshConflictCount();
+    await Promise.all(refreshes.pending.splice(0));
+    expect(realStorage.conflictCount()).toBe(1);
+    const scopedRaw = JSON.stringify({ ...record, ownerUserId: 'user-1', localVersion: 8 });
+    const legacyRaw = JSON.stringify({ ...record, ownerUserId: 'user-1', localVersion: 9 });
+    localStorage.setItem('nanoflow.conflict.user-1.proj-1', scopedRaw);
+    localStorage.setItem('nanoflow.conflict.proj-1', legacyRaw);
+    writes.length = 0;
+
+    const injector = Injector.create({ providers: [
+      { provide: ActionQueueService, useValue: actionQueueMock },
+      { provide: SyncStateService, useValue: syncServiceMock },
+      { provide: RetryQueueService, useValue: retryQueueMock },
+      { provide: AuthService, useValue: authServiceMock },
+      { provide: ConflictStorageService, useValue: realStorage },
+      { provide: ProjectOperationService, useValue: projectOpsMock },
+      { provide: ToastService, useValue: toastMock },
+      { provide: SyncCoordinatorService, useValue: syncCoordinatorMock },
+      { provide: LoggerService, useValue: loggerMock },
+      { provide: ConflictAutoResolverService, useClass: ConflictAutoResolverService, deps: [LoggerService] },
+      { provide: ProjectStore, useValue: { getProject: vi.fn(() => undefined) } },
+      { provide: ProjectStateService, useValue: projectStateMock },
+      { provide: DisasterBackupService, useValue: disasterBackupMock },
+      { provide: UserSessionService, useValue: userSessionMock },
+    ] });
+    const realComponent = runInInjectionContext(injector, () => new DashboardModalComponent());
+    const loadSpy = vi.spyOn(realComponent, 'loadConflicts');
+    const promotingRead = vi.spyOn(realStorage, 'getConflict');
+    const createObjectUrl = vi.spyOn(URL, 'createObjectURL');
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+    await realComponent.exportConflictEvidence('proj-1');
+
+    expect(loadSpy).not.toHaveBeenCalled();
+    expect(promotingRead).not.toHaveBeenCalled();
+    expect(createObjectUrl).not.toHaveBeenCalled();
+    expect(click).not.toHaveBeenCalled();
+    expect(writes).toEqual([]);
+    expect(localStorage.getItem('nanoflow.conflict.user-1.proj-1')).toBe(scopedRaw);
+    expect(localStorage.getItem('nanoflow.conflict.proj-1')).toBe(legacyRaw);
+    const messages = toastMock.error.mock.calls.map(call => String(call[1]));
+    expect(messages.some(message => message.includes('\u65E0\u6CD5\u5B8C\u6574\u5BFC\u51FA'))).toBe(true);
+
+    await realStorage.closeStorageConnections();
+    click.mockRestore();
+    createObjectUrl.mockRestore();
+    refreshes.restore();
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  it('requires explicit local-wins confirmation and never reports a cloud ACK for legacy replay', async () => {
+    const review: LegacyRetryReviewItem = {
+      item: {
+        id: 'legacy-task-1',
+        operationId: 'legacy-operation-1',
+        type: 'task',
+        operation: 'upsert',
+        data: {
+          id: 'task-1', title: '旧版任务', content: '本地内容', stage: 0, parentId: null,
+          order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1',
+          createdDate: '2026-03-30T00:00:00.000Z', updatedAt: '2026-03-30T00:00:00.000Z',
+        },
+        projectId: 'proj-1',
+        sourceUserId: 'user-1',
+        retryCount: 0,
+        createdAt: 1,
+      },
+      reason: '缺少写入意图',
+      quarantinedAt: '2026-03-30T00:00:00.000Z',
+      ownerUserId: 'user-1',
+    };
+    const plan: LegacyReviewRecoveryPlan = {
+      reviewItemId: 'legacy-task-1', type: 'task' as const, operation: 'upsert' as const,
+      entityId: 'task-1', reason: '缺少写入意图', canReplay: true,
+      blockers: [], requiresLocalWinsConfirmation: true,
+    };
+    legacyReviewCount.set(1);
+    retryQueueMock.getLegacyReviewItems.mockReturnValue([review]);
+    retryQueueMock.getLegacyReviewRecoveryPlan.mockReturnValue(plan);
+    retryQueueMock.recoverLegacyReviewItem.mockResolvedValue({
+      ok: true, kind: 'requeued', queueItemId: 'legacy-task-1', operationId: 'derived-op', reviewResolved: true,
+    });
+    component.ngOnInit();
+    const entry = component.legacyReviewEntries()[0];
+    expect(entry).toBeTruthy();
+
+    await component.recoverLegacyReviewItem(entry, 'replay-local');
+    expect(retryQueueMock.recoverLegacyReviewItem).not.toHaveBeenCalled();
+    expect(component.legacyReviewError()).toContain('安全确认');
+
+    component.setLegacyReviewConfirmed('legacy-task-1', true);
+    await component.recoverLegacyReviewItem(entry, 'replay-local');
+    expect(retryQueueMock.recoverLegacyReviewItem).toHaveBeenCalledWith('legacy-task-1', 'replay-local');
+    expect(retryQueueMock.processQueue).toHaveBeenCalledWith(undefined, true);
+    expect(toastMock.info).toHaveBeenCalledWith('已重新入队', expect.stringContaining('不代表云端已确认'));
+    expect(toastMock.success).not.toHaveBeenCalledWith('已恢复并重新同步', expect.anything());
+  });
+
   it('retryAll 应先重放 RetryQueue，再处理 ActionQueue', async () => {
     await component.retryAll();
 
@@ -628,8 +1212,79 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(retryQueueMock.processQueue.mock.invocationCallOrder[0]).toBeLessThan(
       actionQueueMock.processQueue.mock.invocationCallOrder[0],
     );
+    expect(syncCoordinatorMock.probeCloudReachability).toHaveBeenCalledOnce();
     expect(toastMock.success).not.toHaveBeenCalled();
     expect(toastMock.warning).toHaveBeenCalled();
+  });
+
+  it('手动重试探测到网络不可达时保留并停止队列重放', async () => {
+    syncCoordinatorMock.probeCloudReachability.mockResolvedValueOnce(false);
+
+    await component.retryAll();
+
+    expect(syncCoordinatorMock.probeCloudReachability).toHaveBeenCalledOnce();
+    expect(retryQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(toastMock.warning).toHaveBeenCalledWith('网络尚未恢复', expect.any(String));
+  });
+
+  it('仅保留远端 Focus 证据时 actionable 为 0，并显示保留证据或同步错误状态', () => {
+    actionQueueMock.deadLetterSize.set(1);
+    actionQueueMock.deadLetterQueue.set([createDeadLetterItem('focus-1', true)]);
+
+    expect(component.actionQueueDeadLetterCounts()).toEqual({
+      total: 1,
+      preserved: 1,
+      actionable: 0,
+    });
+    expect(component.detailedStatus()).toBe('保留证据待核对');
+    expect(component.hasPreservedRemoteFocusConflict()).toBe(true);
+    expect(component.hasIssues()).toBe(true);
+
+    syncState.set({ ...syncState(), syncError: '同步失败' });
+    expect(component.detailedStatus()).toBe('同步错误');
+  });
+
+  it('7 个普通失败加 1 个保留 Focus 时只用 actionable 计数，但清理守卫仍检查 total', () => {
+    const items = [
+      ...Array.from({ length: 7 }, (_, index) => createDeadLetterItem(`project-${index}`)),
+      createDeadLetterItem('focus-1', true),
+    ];
+    actionQueueMock.deadLetterSize.set(items.length);
+    actionQueueMock.deadLetterQueue.set(items);
+
+    expect(component.actionQueueDeadLetterCounts()).toEqual({
+      total: 8,
+      preserved: 1,
+      actionable: 7,
+    });
+    expect(component.totalDeadLetterCount()).toBe(8);
+    expect(component.actionableDeadLetterCount()).toBe(7);
+    expect(component.detailedStatus()).toBe('7 个操作失败');
+    expect(component.hasPreservedRemoteFocusConflict()).toBe(true);
+
+    component.clearAllDeadLetters();
+    expect(actionQueueMock.clearDeadLetterQueue).not.toHaveBeenCalled();
+  });
+
+  it('仅保留 Focus 时重同步提示待核对快照，不报告同步完成', async () => {
+    conflictStorageCount.set(0);
+    actionQueueMock.deadLetterSize.set(1);
+    actionQueueMock.deadLetterQueue.set([createDeadLetterItem('focus-1', true)]);
+    syncCoordinatorMock.resyncActiveProject.mockResolvedValueOnce({
+      success: true,
+      conflictDetected: false,
+      message: 'ok',
+    });
+
+    await component.resyncProject();
+
+    expect(toastMock.warning).toHaveBeenCalledWith(
+      '云端状态已刷新，本地仍有保留项',
+      expect.stringContaining('1 个待核对专注快照'),
+      { duration: 6000 },
+    );
+    expect(toastMock.success).not.toHaveBeenCalled();
   });
 
   it('manual retry never acknowledges isolated or failed operations as successful', async () => {
@@ -709,4 +1364,147 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(toastMock.success).not.toHaveBeenCalled();
   });
 
+
+  describe('raw evidence fallback', () => {
+    const rawEvidence = {
+      schemaVersion: '1.0.0' as const,
+      exportKind: 'raw-evidence' as const,
+      restorable: false as const,
+      ownerUserId: 'user-1',
+      exportedAt: '2026-12-08T00:00:00.000Z',
+      reason: 'Connection conn-1 in project project-1 has invalid identityVersion: bad',
+      raw: { projects: [], tasks: [], connections: [], syncCursors: [], meta: null },
+      localState: {
+        offlineSnapshot: { localStorage: null, indexedDb: null, pendingWrites: [] },
+        projectCursors: [],
+        storeMeta: null,
+        coverage: {
+          localStorageSnapshot: false,
+          indexedDbSnapshot: false,
+          cursorStoreRead: false,
+          storeMeta: false,
+          pendingWrites: true,
+          cursors: { expectedProjectIds: [], foundProjectIds: [], missingProjectIds: [] },
+        },
+      },
+    };
+
+    beforeEach(() => {
+      vi.stubGlobal('URL', { createObjectURL: vi.fn(() => 'blob:raw'), revokeObjectURL: vi.fn() });
+    });
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('falls back to a non-restorable raw evidence download only for the typed identity error', async () => {
+      projectStateMock.getProjectsWithCurrentData.mockReturnValue([{ id: 'project-1' }]);
+      disasterBackupMock.buildLocalBlob.mockRejectedValueOnce(
+        new ExportConnectionIdentityVersionError('project-1', 'conn-1', 'bad'),
+      );
+      disasterBackupMock.readRawExportEvidence.mockResolvedValueOnce(rawEvidence);
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+      await component.exportSafetyPackage();
+
+      expect(disasterBackupMock.readRawExportEvidence).toHaveBeenCalledWith(
+        expect.any(Function),
+        { ownerUserId: 'user-1', authFence: 'fence-1' },
+      );
+      expect(disasterBackupMock.readRawExportEvidence.mock.calls[0][0]()).toEqual([{ id: 'project-1' }]);
+      expect(click).toHaveBeenCalledOnce();
+      expect(toastMock.warning).toHaveBeenCalledWith(
+        expect.stringContaining('不可直接恢复'),
+        expect.any(String),
+      );
+      expect(toastMock.success).not.toHaveBeenCalled();
+      click.mockRestore();
+    });
+
+    it('does not export a captured project projection after same-owner clearData during strict export', async () => {
+      const captured = { id: 'project-1', name: 'Captured before clear', tasks: [], connections: [] };
+      projectStateMock.getProjectsWithCurrentData.mockReturnValue([captured]);
+      let rejectStrict!: (error: unknown) => void;
+      let strictEntered!: () => void;
+      const entered = new Promise<void>(resolve => { strictEntered = resolve; });
+      disasterBackupMock.buildLocalBlob.mockImplementationOnce(async () => {
+        strictEntered();
+        await new Promise((_resolve, reject) => { rejectStrict = reject; });
+      });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      disasterBackupMock.readRawExportEvidence.mockResolvedValueOnce(rawEvidence);
+      const pending = component.exportSafetyPackage();
+      await entered;
+      projectStateMock.getProjectsWithCurrentData.mockReturnValue([]);
+      rejectStrict(new ExportConnectionIdentityVersionError('project-1', 'conn-1', 'bad'));
+      await pending;
+      expect(disasterBackupMock.readRawExportEvidence).toHaveBeenCalledTimes(1);
+      const [projectGetter] = disasterBackupMock.readRawExportEvidence.mock.calls[0];
+      expect(typeof projectGetter).toBe('function');
+      expect(projectGetter()).toEqual([]);
+      expect(toastMock.warning).toHaveBeenCalledWith(
+        expect.stringContaining('不可直接恢复'),
+        expect.any(String),
+      );
+      click.mockRestore();
+    });
+    it('does not fall back for owner, storage, or cursor failures', async () => {
+      for (const error of [new Error('owner changed'), new Error('quota exceeded'), new Error('sync cursor record is invalid')]) {
+        disasterBackupMock.readRawExportEvidence.mockClear();
+        disasterBackupMock.buildLocalBlob.mockRejectedValueOnce(error);
+        await component.exportSafetyPackage();
+        expect(disasterBackupMock.readRawExportEvidence).not.toHaveBeenCalled();
+        expect(toastMock.error).toHaveBeenCalled();
+      }
+    });
+
+    it('preserves a NaN identityVersion as an explicit raw-evidence anomaly', async () => {
+      const downloaded: { blob: Blob | null } = { blob: null };
+      vi.stubGlobal('URL', {
+        createObjectURL: vi.fn((blob: Blob) => { downloaded.blob = blob; return 'blob:raw'; }),
+        revokeObjectURL: vi.fn(),
+      });
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      disasterBackupMock.buildLocalBlob.mockRejectedValueOnce(
+        new ExportConnectionIdentityVersionError('project-1', 'conn-1', NaN),
+      );
+      disasterBackupMock.readRawExportEvidence.mockResolvedValueOnce({
+        source: {
+          projects: [{ id: 'project-1', connections: [{ id: 'conn-1', identityVersion: NaN }] }],
+          tasks: [],
+          connections: [],
+          syncCursors: [],
+          meta: null,
+        },
+        localState: rawEvidence.localState,
+      });
+
+      await component.exportSafetyPackage();
+
+      expect(click).toHaveBeenCalledOnce();
+      expect(downloaded.blob).not.toBeNull();
+      const parsed = JSON.parse(await (downloaded.blob as Blob).text());
+      expect(parsed.raw.projects[0].connections[0].identityVersion).toBeNull();
+      expect(parsed.encoding.anomalies).toContainEqual({
+        path: ['raw', 'projects', 0, 'connections', 0, 'identityVersion'],
+        type: 'nan',
+        value: 'NaN',
+        rawPlaceholder: null,
+      });
+    });
+    it('does not report success when raw evidence reading fails', async () => {
+      disasterBackupMock.buildLocalBlob.mockRejectedValueOnce(
+        new ExportConnectionIdentityVersionError('project-1', 'conn-1', 'bad'),
+      );
+      disasterBackupMock.readRawExportEvidence.mockRejectedValueOnce(new Error('IndexedDB read failed'));
+      const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+
+      await component.exportSafetyPackage();
+
+      expect(click).not.toHaveBeenCalled();
+      expect(toastMock.success).not.toHaveBeenCalled();
+      expect(toastMock.warning).not.toHaveBeenCalled();
+      expect(toastMock.error).toHaveBeenCalled();
+      click.mockRestore();
+    });
+  });
 });
