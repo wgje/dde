@@ -170,7 +170,7 @@ jobs:
           NODE
 
       - name: Enable private production sourcemaps
-        if: env.SHOULD_DEPLOY == 'true' && env.DEPLOYMENT_TARGET == 'production'
+        if: env.DEPLOYMENT_TARGET == 'production' && (env.SHOULD_DEPLOY == 'true' || github.event_name == 'push')
         run: |
           node <<'NODE'
           const fs = require('node:fs');
@@ -199,14 +199,17 @@ jobs:
         run: npm run build:strict
 
       - name: Stage private sourcemaps without changing runtime bytes
-        if: env.SHOULD_DEPLOY == 'true' && env.DEPLOYMENT_TARGET == 'production'
+        if: env.DEPLOYMENT_TARGET == 'production' && (env.SHOULD_DEPLOY == 'true' || github.event_name == 'push')
         run: |
           set -euo pipefail
           node scripts/ci/prepare-sentry-sourcemaps.cjs
           node scripts/generate-artifact-manifest.cjs
 
+      # A push to main is deployed by the connected Cloudflare Pages Git integration.
+      # Upload its private sourcemaps here even when SHOULD_DEPLOY=false so the
+      # release attached to the live Pages bytes remains debuggable.
       - name: Upload private Sentry sourcemaps before deployment
-        if: env.SHOULD_DEPLOY == 'true' && env.DEPLOYMENT_TARGET == 'production'
+        if: env.DEPLOYMENT_TARGET == 'production' && (env.SHOULD_DEPLOY == 'true' || github.event_name == 'push')
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: dde-tj
