@@ -521,7 +521,9 @@ describe('AppLifecycleOrchestratorService', () => {
     await vi.advanceTimersByTimeAsync(APP_LIFECYCLE_CONFIG.RESUME_TIMEOUT_MS + 10);
     await promise;
 
-    expect(mockSimpleSync.cancelPendingBackgroundRecovery).toHaveBeenCalled();
+    expect(mockSimpleSync.cancelPendingBackgroundRecovery).toHaveBeenCalledWith({
+      invalidateCurrentRecovery: true,
+    });
   });
 
   it('超时后的迟到 resume pipeline 不应再排 heavy compensation', async () => {

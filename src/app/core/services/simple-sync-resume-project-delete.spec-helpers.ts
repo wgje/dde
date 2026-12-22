@@ -257,7 +257,7 @@ export function registerSimpleSyncResumeProjectDeleteSpecs(
       });
       await vi.runAllTimersAsync();
 
-      expect(mockSupabase.probeReachability).toHaveBeenCalledTimes(1);
+      expect(mockSupabase.probeReachability).not.toHaveBeenCalled();
       expect(mockRealtimePolling.resumeTransport).toHaveBeenCalledTimes(1);
       vi.useRealTimers();
     });

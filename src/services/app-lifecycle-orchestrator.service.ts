@@ -383,7 +383,9 @@ export class AppLifecycleOrchestratorService {
     // 超时/异常意味着本轮恢复已宣告失败：取消协调器为本轮排下的后台探测与重试延续，
     // 避免 stale 后台任务在 UI 已复位后继续运行；下一轮恢复会重新排空积压
     try {
-      this.syncResumeCoordinator.cancelPendingBackgroundRecovery();
+      this.syncResumeCoordinator.cancelPendingBackgroundRecovery({
+        invalidateCurrentRecovery: true,
+      });
     } catch (cancelError) {
       this.logger.warn('取消恢复协调器后台任务失败（已隔离）', { reason, cancelError });
     }
