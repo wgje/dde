@@ -24,6 +24,7 @@ export interface ConnectionSyncRpcUpsertSpecContext {
   mockConflictStorage: {
     saveConflict: MockFn;
   };
+  mockProjectData: { loadFullProjectFresh: MockFn };
   loadDataSafetyAudit(ownerUserId: string): {
     replayLog: Array<{
       operationId: string;
@@ -503,7 +504,7 @@ export function registerConnectionSyncRpcUpsertSpecs(
   });
 
   it('重试队列回放 connection sync RPC 遇到 remote-newer 时应保存冲突证据并终止队列项', async () => {
-    const { service, mockSyncRpcClient, mockConnectionsUpsert, mockRetryQueue, mockConflictStorage } = getContext();
+    const { service, mockSyncRpcClient, mockConnectionsUpsert, mockRetryQueue, mockConflictStorage, mockProjectData } = getContext();
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
     const operationId = '00000000-0000-4000-8000-000000000114';
     const remoteUpdatedAt = '2026-04-30T00:01:00.000Z';
@@ -519,11 +520,18 @@ export function registerConnectionSyncRpcUpsertSpecs(
       target: 'task-b',
       updatedAt: '2026-04-30T00:00:00.000Z',
     };
+    mockProjectData.loadFullProjectFresh.mockResolvedValueOnce({
+      id: 'project-1',
+      version: 2,
+      tasks: [],
+      connections: [{ ...connection, title: 'remote title', updatedAt: remoteUpdatedAt }],
+    });
 
     await expect(service.pushConnection(connection, 'project-1', false, false, true, 'user-1', operationId))
       .rejects.toBeInstanceOf(PermanentFailureError);
 
     expect(mockConnectionsUpsert).not.toHaveBeenCalled();
+    expect(mockProjectData.loadFullProjectFresh).toHaveBeenCalledWith('project-1', 'user-1', remoteUpdatedAt);
     expect(mockRetryQueue.add).not.toHaveBeenCalled();
     expect(mockRetryQueue.recordCircuitSuccess).not.toHaveBeenCalled();
     expect(mockConflictStorage.saveConflict).toHaveBeenCalledWith(expect.objectContaining({
@@ -535,6 +543,11 @@ export function registerConnectionSyncRpcUpsertSpecs(
           expect.objectContaining({ id: connection.id }),
         ]),
       }),
+      remoteSnapshotFresh: true,
+      remoteVersion: 2,
+      remoteProject: expect.objectContaining({
+        connections: expect.arrayContaining([expect.objectContaining({ id: connection.id, title: 'remote title' })]),
+      }),
       operationConflicts: [
         expect.objectContaining({
           actionType: 'connection:update',
@@ -542,6 +555,7 @@ export function registerConnectionSyncRpcUpsertSpecs(
           entityId: connection.id,
           operationId,
           localEntity: expect.objectContaining({ id: connection.id }),
+          remoteEntity: expect.objectContaining({ id: connection.id, title: 'remote title' }),
           code: 'CONNECTION_REMOTE_NEWER',
           details: expect.objectContaining({
             connectionId: connection.id,
@@ -552,7 +566,7 @@ export function registerConnectionSyncRpcUpsertSpecs(
           reason: 'remote-newer',
         }),
       ],
-    }));
+    }), { pendingTaskDeleteIntent: 'preserve' });
   });
 
   it('重试队列回放 connection sync RPC 遇到 remote-newer 但冲突保存失败时应保留队列项', async () => {
@@ -617,7 +631,7 @@ export function registerConnectionSyncRpcUpsertSpecs(
           code: 'CONNECTION_REMOTE_NEWER',
           details: expect.objectContaining({ remoteUpdatedAt: serverUpdatedAt }),
         })],
-      }));
+      }), { pendingTaskDeleteIntent: 'preserve' });
     },
   );
 

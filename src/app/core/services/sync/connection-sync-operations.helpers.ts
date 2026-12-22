@@ -269,6 +269,7 @@ type PersistConnectionRpcReplayConflictOptions = {
   conflictStorage: Pick<ConflictStorageService, 'saveConflict'>;
   projectState: Pick<ProjectStateService, 'getProjectWithCurrentData'>;
   logger: ConnectionRpcReplayConflictLogger;
+  remoteProject?: Project;
 };
 
 export type ConnectionRpcResultHandlers = {
@@ -399,6 +400,9 @@ export async function persistConnectionRpcReplayConflict(
   const { input, evidence } = options;
   const conflictedAt = new Date().toISOString();
   const localProject = buildConnectionConflictProject(options.projectState, input.projectId, input.connection);
+  const remoteConnection = options.remoteProject?.connections?.find(
+    candidate => candidate.id === input.connection.id,
+  );
   const ownerUserId = input.sourceUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
   const details = evidence.details ?? {
     connectionId: input.connection.id,
@@ -412,6 +416,9 @@ export async function persistConnectionRpcReplayConflict(
     projectId: input.projectId,
     ownerUserId,
     localProject,
+    ...(options.remoteProject
+      ? { remoteProject: options.remoteProject, remoteVersion: options.remoteProject.version, remoteSnapshotFresh: true }
+      : { remoteSnapshotFresh: false }),
     conflictedAt,
     localVersion: localProject.version ?? 0,
     reason: 'version_mismatch',
@@ -423,7 +430,7 @@ export async function persistConnectionRpcReplayConflict(
       projectId: input.projectId,
       operationId: input.operationId,
       localEntity: input.connection,
-      remoteEntity: evidence.remoteEntity,
+      remoteEntity: remoteConnection ?? evidence.remoteEntity,
       code: evidence.code,
       message: evidence.message,
       details,
