@@ -35,7 +35,10 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
       return;
     }
 
-    await this.syncRpcClient.checkProtocol();
+    const checkProtocol = this.syncRpcClient.checkProtocol;
+    if (typeof checkProtocol === 'function') {
+      await checkProtocol.call(this.syncRpcClient);
+    }
   }
 
   protected async handleBlackBoxSyncRpcResult(
