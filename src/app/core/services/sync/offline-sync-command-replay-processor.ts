@@ -71,6 +71,7 @@ export class OfflineSyncCommandReplayProcessor {
       ownerUserId: this.options.ownerUserId,
       records: candidates,
     });
+    if (!await this.quarantineInvalidRecords(frontier.invalidRecords)) return result;
     const replayOptions: OfflineSyncCommandReplayOptions = {
       ...this.options.replayOptions,
       captureRemoteEvidence: true,
@@ -82,6 +83,30 @@ export class OfflineSyncCommandReplayProcessor {
       if (!record || !await this.replayOne(record, frontier, result, replayOptions)) break;
     }
     return result;
+  }
+
+  private async quarantineInvalidRecords(
+    records: readonly OfflineCommandRecord<unknown>[],
+  ): Promise<boolean> {
+    for (const record of records) {
+      if (!this.isCurrent()) return false;
+      const recordKey = record && typeof record === 'object' && typeof record.key === 'string'
+        ? record.key
+        : crypto.randomUUID();
+      try {
+        await this.options.store.quarantine({
+          ownerUserId: this.options.ownerUserId,
+          reason: 'invalid-command-envelope',
+          raw: record,
+          quarantinedAt: this.now(),
+          key: this.options.ownerUserId + ':quarantine:invalid:' + recordKey,
+        });
+      } catch {
+        // Do not continue replay while malformed evidence cannot be retained.
+        return false;
+      }
+    }
+    return this.isCurrent();
   }
 
   private async replayOne(

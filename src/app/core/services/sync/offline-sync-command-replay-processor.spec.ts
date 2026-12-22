@@ -574,6 +574,11 @@ describe('offline-sync-command-replay-processor', () => {
 
     await expect(processor.drain()).resolves.toEqual({ attempted: 2, acked: 2, rejected: 0, unknown: 0, unsupported: 0 });
     expect(dispatch.mock.calls.map(call => (call as unknown as [OfflineSyncCommandEnvelope])[0].operationId)).toEqual(['parent', 'child']);
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-dependency');
+    expect(exported.quarantine).toContainEqual(expect.objectContaining({
+      reason: 'invalid-command-envelope',
+      raw: expect.objectContaining({ operationId: 'malformed' }),
+    }));
   });
 
   it('continues independent eligible branches when one branch is blocked by a missing dependency', async () => {
