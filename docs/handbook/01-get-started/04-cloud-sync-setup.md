@@ -182,3 +182,8 @@ npm start
 - 理解同步规则：[同步与冲突处理](../03-data-sync-safety/02-sync-and-conflicts.md)。
 - 部署私有实例：[私有部署](../04-deploy-operate/01-private-deployment.md)。
 - 运维 Supabase：[Supabase 运维](../04-deploy-operate/02-supabase-operations.md)。
+
+
+### 慢网络下的手动恢复
+
+点击“立即同步”会执行独立的连通性探测，手动探测最多等待 20 秒；后台自动探测仍保持短超时。慢速 Auth health 响应不会再直接把已恢复的网络判定为离线。
