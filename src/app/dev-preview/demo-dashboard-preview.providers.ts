@@ -62,6 +62,7 @@ export class DemoDashboardMemoryService {
   private conflict: ConflictRecord | null = null;
   private strictFailure: ReturnType<typeof createStrictV1MergeFailure> | null = null;
   private conflictReadUnavailable = false;
+  private conflictReadError = false;
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false, pendingCount: 0 });
   readonly pendingActions = signal<QueuedAction[]>([]);
   private readonly retryItems = signal<RetryQueueItem[]>([]);
@@ -135,6 +136,7 @@ export class DemoDashboardMemoryService {
     if (state === 'legacy-device-result') this.message.set('已导出');
     this.rejectDismiss = state === 'dismiss-failed';
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
+    this.conflictReadError = state === 'conflicts-read-error';
     const strictBlocked = state === 'conflicts-strict-v1-blocked';
     const metadataOnlyState = state.startsWith('conflicts-metadata-only');
     const connectionOnlyState = state.startsWith('conflicts-connection-only');
@@ -529,7 +531,10 @@ export class DemoDashboardMemoryService {
     return structuredClone(this.reviewArchive());
   }
   restoreConflictReadAccess(): void { this.conflictReadUnavailable = false; }
-  async getAllConflicts(): Promise<ConflictRecord[]> { return !this.conflictReadUnavailable && this.conflict ? [structuredClone(this.conflict)] : []; }
+  async getAllConflicts(): Promise<ConflictRecord[]> {
+    if (this.conflictReadError) throw new Error('preview conflict read failed');
+    return !this.conflictReadUnavailable && this.conflict ? [structuredClone(this.conflict)] : [];
+  }
 /** Strict v1 conflict: two v1 connections share endpoints but not IDs; preview only, no real storage/network. */
   readConflictResolutionFailure(projectId: string) {
     return this.strictFailure?.projectId === projectId ? this.strictFailure : null;

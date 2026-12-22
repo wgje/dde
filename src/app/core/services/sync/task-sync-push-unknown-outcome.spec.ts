@@ -9,6 +9,7 @@
  */
 import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { REQUEST_THROTTLE_CONFIG } from '../../../../config';
 
 import { TaskSyncOperationsService } from './task-sync-operations.service';
 import { SupabaseClientService } from '../../../../services/supabase-client.service';
@@ -39,23 +40,49 @@ describe('TaskSyncPushService unknown-outcome 对账判定', () => {
   let clientAvailable: boolean;
   let clockReliable: boolean;
   let syncRpcFeatureEnabled: boolean;
+  let queryMode: 'result' | 'hang';
+  let queryAbortSignal: AbortSignal | null;
+  let querySupportsAbortSignal: boolean;
 
   const ensureSyncedMock = vi.fn(async () => ({ reliable: clockReliable }));
   const compareTimestampsMock = vi.fn(
     (left: string, right: string) => new Date(left).getTime() - new Date(right).getTime(),
   );
 
+  const maybeSingleMock = vi.fn(() => {
+    if (queryMode === 'result') return Promise.resolve(freshnessResult);
+    return new Promise<never>((_, reject) => {
+      const signal = queryAbortSignal;
+      if (!signal) return;
+      const rejectOnAbort = () => reject(signal.reason);
+      if (signal.aborted) {
+        rejectOnAbort();
+        return;
+      }
+      signal.addEventListener('abort', rejectOnAbort, { once: true });
+    });
+  });
+
   const mockClient = {
     from: vi.fn((table: string) => {
       if (table !== 'tasks') {
         throw new Error(`Unexpected table: ${table}`);
       }
+      const terminalQuery = {
+        ...(querySupportsAbortSignal
+          ? {
+            abortSignal: vi.fn((signal: AbortSignal) => {
+              queryAbortSignal = signal;
+              return { maybeSingle: maybeSingleMock };
+            }),
+          }
+          : {}),
+        maybeSingle: maybeSingleMock,
+      };
       return {
         select: vi.fn(() => ({
           eq: vi.fn(() => ({
-            eq: vi.fn(() => ({
-              maybeSingle: vi.fn(async () => freshnessResult),
-            })),
+            eq: vi.fn(() => terminalQuery),
           })),
         })),
       };
@@ -115,6 +142,9 @@ describe('TaskSyncPushService unknown-outcome 对账判定', () => {
     clientAvailable = true;
     clockReliable = true;
     syncRpcFeatureEnabled = true;
+    queryMode = 'result';
+    queryAbortSignal = null;
+    querySupportsAbortSignal = true;
 
     TestBed.configureTestingModule({
       providers: [
@@ -234,6 +264,40 @@ describe('TaskSyncPushService unknown-outcome 对账判定', () => {
     freshnessResult = { data: null, error: { code: '503', message: 'service unavailable' } };
 
     await expect(service.reconcileTaskPushUnknownOutcome(task, 'project-1')).resolves.toBe('unknown');
+  });
+
+  it('对账请求超时后应中止查询并返回 unknown，不能永久停留在核对中', async () => {
+    vi.useFakeTimers();
+    queryMode = 'hang';
+    try {
+      const task = createLocalTask('2026-07-09T08:00:00.000Z');
+      const pending = service.reconcileTaskPushUnknownOutcome(task, 'project-1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queryAbortSignal).not.toBeNull();
+
+      await vi.advanceTimersByTimeAsync(REQUEST_THROTTLE_CONFIG.INDIVIDUAL_OPERATION_TIMEOUT);
+      await expect(pending).resolves.toBe('unknown');
+      expect(queryAbortSignal?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('对账查询不支持 abortSignal 时仍以超时失败关闭，不能无限等待', async () => {
+    vi.useFakeTimers();
+    queryMode = 'hang';
+    querySupportsAbortSignal = false;
+    try {
+      const task = createLocalTask('2026-07-09T08:00:00.000Z');
+      const pending = service.reconcileTaskPushUnknownOutcome(task, 'project-1');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queryAbortSignal).toBeNull();
+
+      await vi.advanceTimersByTimeAsync(REQUEST_THROTTLE_CONFIG.INDIVIDUAL_OPERATION_TIMEOUT);
+      await expect(pending).resolves.toBe('unknown');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('不使用时钟先后关系冒充本次 payload 的身份凭据', async () => {

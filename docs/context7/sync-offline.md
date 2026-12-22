@@ -2,7 +2,7 @@
 title: Sync and Offline Behavior
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-12-17
+last_verified: 2026-12-22
 source_paths:
   - src/config/sync.config.ts
   - src/app/core/services/sync/
@@ -513,3 +513,16 @@ Manual Dashboard retry first forces a Supabase Auth health reachability probe wh
 - 用户点击“立即同步”时，连通性探测使用独立的 20 秒上限；后台自动探测仍使用 5 秒，避免慢速 Auth health 响应被误判为离线。
 - 带 operationId 的黑匣子 RetryQueue 项目在 legacy 直写前先执行 sync_check_protocol 能力协商。协商失败或客户端被拒绝时继续保留 pending 事实，不会静默降级为无幂等直写。
 - 该恢复路径必须保持 owner 隔离、可重放和可导出；队列状态只有在持久化确认后才可从 UI 视图移除。
+
+## RetryQueue 冲突证据与远端新鲜度（2026-12-22）
+
+终态 RetryQueue 冲突在进入解决器前必须取得 owner-scoped 的完整远端项目快照。快照的
+`updatedAt` 至少达到 RPC 返回的 `remoteUpdatedAt`，并且项目字段、任务 `content`、任务
+标识及连接引用都必须通过结构校验；缺失、过旧、owner/auth fence 漂移或结构不完整时，
+`remoteSnapshotFresh` 为 false，原始本地操作、RPC 响应和本地/远端证据均保留，不能盲目重放
+或把该状态显示为“冲突已解决”。
+
+冲突字段比较只将明确允许的 `null`/省略/空数组等价情形归一化；真实标题、正文、标签、
+连接端点和删除状态差异仍必须进入可导出证据。Dashboard 的手动同步按钮在成功或失败结算
+前显示阶段状态，结算后重新读取 owner-scoped 队列和证据；仍有积压时显示“仍有待同步”，
+而不是把一次 RPC 返回或旧计数当作全部完成。

@@ -1,6 +1,7 @@
 import { inject, signal } from '@angular/core';
 import { ConflictStorageService } from '../../../../services/conflict-storage.service';
 import { capturePermanentRetryConflict } from './retry-queue-conflict-capture';
+import { ProjectDataService } from './project-data.service';
 import { AUTH_CONFIG } from '../../../../config/auth.config';
 import type { BlackBoxEntry } from '../../../../models';
 import { buildMutationFingerprint, buildStrictJsonMirrorSignature } from './retry-queue-fingerprint';
@@ -53,17 +54,25 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
   );
   private legacyReviewProjectionOwnerUserId: string | null = null;
   private readonly conflictStorage = inject(ConflictStorageService, { optional: true });
+  private readonly projectData = inject(ProjectDataService, { optional: true });
   private readonly conflictCenterCaptured = new WeakSet<RetryQueueItem>();
 
   protected async capturePermanentRetryConflict(item: RetryQueueItem, error: unknown): Promise<boolean> {
     const ownerUserId = this.authService.currentUserId();
+    const authFence = this.authService.captureAuthIdentityFence();
+    const projectData = this.projectData;
     try {
       const captured = await capturePermanentRetryConflict(item, error, {
         storage: this.conflictStorage,
         project: item.projectId ? this.projectState.getProjectWithCurrentData?.(item.projectId) : undefined,
+        loadRemoteProject: projectData
+          ? (projectId, expectedOwnerUserId, minimumUpdatedAt) =>
+            projectData.loadFullProjectFresh(projectId, expectedOwnerUserId, minimumUpdatedAt)
+          : undefined,
         warn: (title, message) => this.toast.warning(title, message),
         isCurrent: () => !!ownerUserId && item.sourceUserId === ownerUserId
-          && this.authService.currentUserId() === ownerUserId,
+          && this.authService.currentUserId() === ownerUserId
+          && this.authService.captureAuthIdentityFence() === authFence,
       });
       if (captured === true) this.conflictCenterCaptured.add(item);
       return captured !== false;

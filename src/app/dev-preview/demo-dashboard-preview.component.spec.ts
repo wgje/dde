@@ -79,6 +79,15 @@ describe('DemoDashboardPreviewComponent', () => {
       fixture.destroy();
     },
   );
+  it('renders the real conflict read failure guard without an empty success state', async () => {
+    const fixture = await render('conflicts-read-error');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid="conflict-read-pending"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-empty"]')).toBeNull();
+      expect(element.textContent).toContain('冲突详情读取失败');
+    } finally { fixture.destroy(); }
+  });
 
   it.each([
     'safety-export-safe', 'safety-export-identity', 'safety-export-failure', 'safety-export-evidence-failure',
@@ -508,7 +517,7 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(dashboard.canShowAlignedPendingSyncFooter(conflict)).toBe(true);
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeNull();
       expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
-      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('仍有待核对');
       expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
       const pendingFooter = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
       expect(pendingFooter).toBeTruthy();
@@ -714,7 +723,7 @@ describe('DemoDashboardPreviewComponent', () => {
       const element = fixture.nativeElement as HTMLElement;
       expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode')).toBe('dark');
       expect(fixture.componentInstance.memory.queueSize()).toBe(1);
-      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('仍有待核对');
       expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
       const footer = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
       expect(footer).toBeTruthy();
