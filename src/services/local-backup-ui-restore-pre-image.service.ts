@@ -222,7 +222,9 @@ function buildPreImageCandidate(
       localStorage: localState.retryQueueLocalStorageValue,
       legacyReviewLocalStorageValue: localState.legacyRetryReviewLocalStorageValue ?? null,
       legacyReviewArchiveLocalStorageValue: localState.legacyRetryReviewArchiveLocalStorageValue ?? null,
-      legacyReviewReconcileEvidenceLocalStorageValue: localState.legacyRetryReviewReconcileEvidenceLocalStorageValue ?? null,
+      ...(localState.legacyRetryReviewReconcileEvidenceLocalStorageValue === undefined
+        ? {}
+        : { legacyReviewReconcileEvidenceLocalStorageValue: localState.legacyRetryReviewReconcileEvidenceLocalStorageValue }),
       legacyReviewDeviceArchiveLocalStorageValue: localState.legacyRetryReviewDeviceArchiveLocalStorageValue ?? null,
       ...(localState.legacyActionReviewLocalStorageValue === undefined
         ? {}
