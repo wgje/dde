@@ -1022,6 +1022,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         client,
         task,
         projectId,
+        { timeoutMs: REQUEST_THROTTLE_CONFIG.INDIVIDUAL_OPERATION_TIMEOUT },
       );
       if (remoteRow && doesRemoteTaskMatchExpectedWrite(remoteRow, expectedRow)) {
         return 'settled';

@@ -251,6 +251,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"conflicts","title":"仪表盘 · conflicts","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"resolved","title":"仪表盘 · resolved","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"conflicts-unavailable","title":"仪表盘 · conflicts-unavailable","steps":"只操作虚拟同步队列，不发送网络请求。"},
+  {"widget":"dashboard","state":"conflicts-read-error","title":"同步冲突 · 读取失败保护","steps":"真实组件显示读取失败与重新读取入口；不把未确认状态显示为空。"},
   {"widget":"dashboard","state":"conflicts-stale-snapshot","title":"仪表盘 · 云端快照待刷新","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"resolution","title":"仪表盘 · resolution","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"resolution-stale","title":"仪表盘 · resolution-stale","steps":"只操作虚拟同步队列，不发送网络请求。"},

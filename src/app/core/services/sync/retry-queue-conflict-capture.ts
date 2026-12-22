@@ -4,6 +4,12 @@ import { resolveRemoteVersionConflictEvidence } from '../../../../services/actio
 import type { ConflictRecord } from '../../../../services/conflict-storage.helpers';
 import type { RetryQueueItem } from './retry-queue.types';
 
+export type RemoteConflictProjectLoader = (
+  projectId: string,
+  ownerUserId: string,
+  minimumUpdatedAt?: string,
+) => Promise<Project | null>;
+
 /** A terminal replay may leave the queue only after conflict-center evidence is durable. */
 export async function capturePermanentRetryConflict(
   item: RetryQueueItem,
@@ -11,6 +17,7 @@ export async function capturePermanentRetryConflict(
   deps: {
     storage: ConflictNotificationStorage | null;
     project: Project | undefined;
+    loadRemoteProject?: RemoteConflictProjectLoader;
     warn: (title: string, message: string) => void;
     isCurrent: () => boolean;
   },
@@ -39,11 +46,19 @@ export async function capturePermanentRetryConflict(
   if (item.type === 'connection' && item.operation === 'upsert') {
     project.connections = [...(project.connections ?? []).filter(connection => connection.id !== localEntity.id), localEntity as Connection];
   }
+  let remoteProject: Project | undefined;
+  const minimumUpdatedAt = readRemoteUpdatedAt(evidence?.details);
+  const hasOperationRemoteEntity = isRecord(evidence?.remoteEntity);
+  if (deps.loadRemoteProject && deps.isCurrent() && (item.type === 'project' || !hasOperationRemoteEntity)) {
+    const candidate = await deps.loadRemoteProject(projectId, item.sourceUserId, minimumUpdatedAt).catch(() => null);
+    if (deps.isCurrent() && isCompleteProject(candidate, projectId, minimumUpdatedAt)) remoteProject = candidate;
+  }
   const record: ConflictRecord = {
     projectId, ownerUserId: item.sourceUserId, localProject: project,
     conflictedAt, localVersion: project.version ?? 0, reason: 'version_mismatch', acknowledged: false,
     pendingTaskDeleteIds: item.taskIdsToDelete,
     pendingTaskDeleteBaseUpdatedAtMap: item.taskDeleteBaseUpdatedAtMap,
+    ...(remoteProject ? { remoteProject, remoteSnapshotFresh: true, remoteVersion: remoteProject.version } : { remoteSnapshotFresh: false }),
     ...(item.type === 'project' ? {} : { operationConflicts: [{
       actionId: item.id, operationId: item.operationId,
       actionType: item.type === 'task' ? (item.operation === 'delete' ? 'task:delete' : 'task:update')
@@ -62,4 +77,27 @@ export async function capturePermanentRetryConflict(
     { pendingTaskDeleteIntent: item.type === 'project' ? 'replace' : 'preserve' },
   );
   return saved && deps.isCurrent();
+}
+
+function readRemoteUpdatedAt(details: unknown): string | undefined {
+  if (!details || typeof details !== 'object' || Array.isArray(details)) return undefined;
+  const value = (details as Record<string, unknown>)['remoteUpdatedAt'];
+  return typeof value === 'string' ? value : undefined;
+}
+
+function isCompleteProject(project: Project | null, projectId: string, minimumUpdatedAt?: string): project is Project {
+  if (!project || project.id !== projectId || typeof project.name !== 'string'
+    || typeof project.description !== 'string' || !Array.isArray(project.tasks) || !Array.isArray(project.connections)) return false;
+  if (!project.tasks.every(task => typeof task?.id === 'string' && typeof task.content === 'string')) return false;
+  if (!project.connections.every(connection => typeof connection?.id === 'string'
+    && typeof connection.source === 'string' && typeof connection.target === 'string')) return false;
+  const remoteTime = Date.parse(project.updatedAt ?? '');
+  if (!Number.isFinite(remoteTime)) return false;
+  if (!minimumUpdatedAt) return true;
+  const minimumTime = Date.parse(minimumUpdatedAt);
+  return Number.isFinite(remoteTime) && Number.isFinite(minimumTime) && remoteTime >= minimumTime;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

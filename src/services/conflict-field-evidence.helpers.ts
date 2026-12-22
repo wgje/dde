@@ -29,6 +29,46 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(String(value));
 }
 
+/**
+ * Conflict evidence must use the same equality semantics as the resolver.
+ * Rows from older clients and normalized cloud payloads can represent an
+ * unset optional value as null, undefined, or (for list fields) an empty list.
+ * Compare those representations as equivalent without changing the raw values
+ * that are retained for audit/export when a real difference exists.
+ */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function recordsSemanticallyEqual(left: Record<string, unknown>, right: Record<string, unknown>): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  return leftKeys.length === rightKeys.length
+    && leftKeys.every(key => Object.prototype.hasOwnProperty.call(right, key)
+      && semanticallyEqual(key, left[key], right[key]));
+}
+
+function arraysSemanticallyEqual(field: string, left: unknown[], right: unknown[]): boolean {
+  return left.length === right.length
+    && left.every((value, index) => semanticallyEqual(field, value, right[index]));
+}
+
+function isDisplayIdPlaceholder(value: unknown): boolean {
+  return value === '' || value === '?' || value == null;
+}
+
+function semanticallyEqual(field: string, left: unknown, right: unknown): boolean {
+  if (Object.is(left, right) || (left == null && right == null)) return true;
+  if ((left == null && Array.isArray(right) && right.length === 0)
+    || (right == null && Array.isArray(left) && left.length === 0)) return true;
+  if (field === 'hasIncompleteTask'
+    && ((left == null && right === false) || (right == null && left === false))) return true;
+  if (field === 'displayId' && isDisplayIdPlaceholder(left) && isDisplayIdPlaceholder(right)) return true;
+  if (Array.isArray(left) && Array.isArray(right)) return arraysSemanticallyEqual(field, left, right);
+  if (isRecord(left) && isRecord(right)) return recordsSemanticallyEqual(left, right);
+  return false;
+}
+
 function preview(value: unknown): { value: string; truncated: boolean } {
   const text = stableStringify(value);
   return text.length <= MAX_VALUE_CHARS
@@ -45,7 +85,7 @@ function evidence(
   localUpdatedAt?: string | null,
   remoteUpdatedAt?: string | null,
 ): ConflictFieldEvidence | null {
-  if (stableStringify(localValue) === stableStringify(remoteValue)) return null;
+  if (semanticallyEqual(field, localValue, remoteValue)) return null;
   const local = preview(localValue);
   const remote = preview(remoteValue);
   return {

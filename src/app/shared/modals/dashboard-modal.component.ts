@@ -75,6 +75,7 @@ interface ManualSyncResult {
   title: string;
   message: string;
   requiresConflictReview?: boolean;
+  reviewTab?: TabKey;
   completedSync?: { ownerUserId: string | null; explanations: readonly string[] };
 }
 
@@ -411,13 +412,33 @@ export class DashboardModalComponent implements OnInit {
       && item.alignedProjectContent
       && item.contentAnalysis?.aligned === true);
   });
-  readonly conflictHeaderState = computed<'waiting-remote' | 'aligned' | 'connection-diff' | 'task-diff'>(() => {
+  readonly conflictHeaderEvidenceUnconfirmed = computed(() =>
+    !this.conflictsReadReady()
+    || this.conflictReadError() !== null
+    || !this.queueStorageReady()
+    || this.legacyReviewLoading()
+    || this.legacyReviewReadError() !== null
+  );
+  readonly conflictHeaderHasOutstandingReview = computed(() =>
+    this.totalPendingCount() > 0
+    || this.deadLetterCount() > 0
+    || this.legacyReviewCount() > 0
+    || this.conflictItems().some(item =>
+      this.pendingProjectActionCount(item) > 0 || this.hasPendingProjectRetry(item)
+    )
+  );
+  readonly conflictHeaderState = computed<
+    'unconfirmed' | 'pending-review' | 'waiting-remote' | 'aligned' | 'connection-diff' | 'task-diff'
+  >(() => {
+    if (this.conflictHeaderEvidenceUnconfirmed()) return 'unconfirmed';
     const items = this.conflictItems();
     if (items.some(item => item.remoteTombstoneTaskIds.length > 0 && this.taskDifferenceCount(item) > 0)) {
       return 'task-diff';
     }
     if (items.some(item => !item.remoteSnapshotFresh)) return 'waiting-remote';
-    if (this.conflictContentAligned()) return 'aligned';
+    if (this.conflictContentAligned()) {
+      return this.conflictHeaderHasOutstandingReview() ? 'pending-review' : 'aligned';
+    }
     if (items.some(item => this.taskDifferenceCount(item) > 0)) return 'task-diff';
     if (items.some(item => (item.contentAnalysis?.connectionDiffs.length ?? 0) > 0)) {
       return 'connection-diff';
@@ -712,17 +733,24 @@ export class DashboardModalComponent implements OnInit {
     const reviewReady = queueReady && this.conflictsReadReady() && this.conflictCount() === conflicts
       && typeof this.retryQueue.getLegacyReviewEntries === 'function'
       && !this.legacyReviewLoading() && !this.legacyReviewReadError();
-    const unresolved = conflicts + this.deadLetterCount() + this.legacyReviewCount();
+    const reviewSummary = [
+      conflicts > 0 ? `${conflicts} 项活动冲突` : '',
+      this.actionableDeadLetterFailureCount() > 0 ? `${this.actionableDeadLetterFailureCount()} 项失败操作` : '',
+      this.deadLetterCount() > this.actionableDeadLetterFailureCount()
+        ? `${this.deadLetterCount() - this.actionableDeadLetterFailureCount()} 项保留证据` : '',
+      this.legacyReviewCount() > 0 ? `${this.legacyReviewCount()} 项历史证据` : '',
+    ].filter(Boolean).join('、');
     return {
       ...result,
       message: [
         !queueReady ? '本地队列待确认。' : remaining > 0 ? `仍有 ${remaining} 项待同步。` : '当前待同步队列为空。',
         queueReady && remaining > 0 && result.completedSync.explanations.length
           ? result.completedSync.explanations.join('；') + '。' : '',
-        !reviewReady ? '冲突与历史记录待确认。'
-          : unresolved > 0 ? `另有 ${unresolved} 项冲突、失败或历史记录待核对。` : '',
+        !reviewReady ? '活动冲突与历史记录待确认。'
+          : reviewSummary ? `另有 ${reviewSummary}待核对。` : '',
       ].filter(Boolean).join(''),
-      requiresConflictReview: reviewReady && conflicts > 0,
+      requiresConflictReview: reviewReady && reviewSummary.length > 0,
+      reviewTab: reviewReady && reviewSummary.length > 0 ? (conflicts > 0 ? 'conflicts' : 'queue') : undefined,
     };
   });
   readonly manualSyncStage = signal<string | null>(null);
@@ -1809,17 +1837,20 @@ export class DashboardModalComponent implements OnInit {
   private conflictReadVerified = false;
   private hasLoadedConflicts = false;
   readonly conflictsReadReady = signal(false);
+  readonly conflictReadError = signal<string | null>(null);
 
   async loadConflicts(): Promise<void> {
     const generation = ++this.conflictLoadGeneration;
     const owner = this.authService.currentUserId();
     this.conflictReadVerified = false;
     this.conflictsReadReady.set(false);
+    this.conflictReadError.set(null);
     let conflicts: ConflictRecord[];
     try {
       conflicts = await this.conflictStorage.getAllConflicts({ requireCompleteRead: true });
     } catch (error) {
       this.logger.warn('冲突读取失败，保留当前界面与决策', error);
+      this.conflictReadError.set('冲突详情读取失败；本地记录仍保留，请重新读取。');
       this.toastService.warning('暂时无法核实冲突状态', '本地记录仍保留，请稍后重试。');
       return;
     }

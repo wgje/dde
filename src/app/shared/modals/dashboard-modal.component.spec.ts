@@ -1007,10 +1007,53 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect((actionQueueMock.getPendingActionsForProject()[0] as { lastError: string }).lastError).toBe('网络请求超时，远端结果未知');
     expect(retryQueueMock.getItems()[0].lastFailure?.message).toBe('项目写入结果未知');
     expect(component.conflictContentAligned()).toBe(true);
-    expect(component.conflictHeaderState()).toBe('aligned');
+    expect(component.conflictHeaderState()).toBe('pending-review');
     expect(component.conflictTaskSectionTitle(conflict)).toBe('等待同步');
     expect(component.canShowAlignedPendingSyncFooter(conflict)).toBe(true);
     expect(component.canShowWholeProjectFooter(conflict)).toBe(false);
+  });
+
+  it('死信或历史证据存在时，一致内容也不能显示为已对齐', async () => {
+    const record = createAlignedConflictRecord('proj-outstanding-review');
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    projectStoreMock.getProject.mockReturnValue(record.localProject);
+
+    await component.loadConflicts();
+    expect(component.conflictHeaderState()).toBe('aligned');
+
+    actionQueueMock.deadLetterQueue.set([{
+      action: { id: 'failed-review', type: 'update', entityType: 'task', entityId: 'task-1' },
+      failedAt: Date.now(),
+      reason: 'network-error',
+    } as unknown as DeadLetterItem]);
+    try {
+      expect(component.conflictHeaderState()).toBe('pending-review');
+    } finally {
+      actionQueueMock.deadLetterQueue.set([]);
+    }
+
+    component.legacyReviewEntries.set([createLegacyReviewEntry()]);
+    try {
+      expect(component.conflictHeaderState()).toBe('pending-review');
+    } finally {
+      component.legacyReviewEntries.set([]);
+    }
+  });
+
+  it('已对齐快照重新读取失败后，头部必须转为待确认', async () => {
+    const record = createAlignedConflictRecord('proj-reload-unconfirmed');
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    projectStoreMock.getProject.mockReturnValue(record.localProject);
+
+    await component.loadConflicts();
+    expect(component.conflictHeaderState()).toBe('aligned');
+
+    conflictStorageMock.getAllConflicts.mockRejectedValueOnce(new Error('read failed'));
+    await component.loadConflicts();
+
+    expect(component.conflictsReadReady()).toBe(false);
+    expect(component.conflictReadError()).not.toBeNull();
+    expect(component.conflictHeaderState()).toBe('unconfirmed');
   });
 
   it('真实模板在一致待同步时只显示 retryAll 页脚，并把阻塞证据收进处理依据', async () => {
@@ -1059,9 +1102,11 @@ describe('DashboardModalComponent conflict resolution', () => {
     try {
       fixture.detectChanges();
       await fixture.whenStable();
+      fixture.componentInstance.setActiveTab('conflicts');
+      await fixture.whenStable();
       fixture.detectChanges();
       const element = fixture.nativeElement as HTMLElement;
-      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('仍有待核对');
       expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
       const footer = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
       expect(footer).toBeTruthy();
@@ -1106,6 +1151,7 @@ describe('DashboardModalComponent conflict resolution', () => {
 
       expect(dashboard.actionQueueStorageReady()).toBe(false);
       expect(dashboard.queueStorageReady()).toBe(false);
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('状态待确认');
       expect(dashboard.alignmentBlockers(conflict)).toContain('本地操作队列尚未确认');
       expect(dashboard.canConfirmAlignedResolution(conflict)).toBe(false);
       expect(dashboard.canShowWholeProjectFooter(conflict)).toBe(false);
@@ -1245,6 +1291,90 @@ describe('DashboardModalComponent conflict resolution', () => {
       fixture.destroy();
       TestBed.resetTestingModule();
     }
+  });
+
+  it('真实模板把历史证据与活动冲突分开，并提供队列入口', async () => {
+    conflictStorageCount.set(0);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([]);
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([
+      { item: { id: 'legacy-1', operationId: 'legacy-op-1', type: 'task', operation: 'update' }, reason: '保留原操作', quarantinedAt: '2026-12-22T00:00:00.000Z' },
+      { item: { id: 'legacy-2', operationId: 'legacy-op-2', type: 'task', operation: 'update' }, reason: '保留原操作', quarantinedAt: '2026-12-22T00:00:00.000Z' },
+    ]);
+
+    TestBed.configureTestingModule({
+      imports: [DashboardModalComponent],
+      providers: conflictModalProviders(),
+    });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    try {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.componentInstance.setActiveTab('conflicts');
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid=conflict-empty]')).toBeTruthy();
+      expect(element.textContent).toContain('当前没有活动冲突');
+      expect(element.textContent).toContain('2 项历史证据');
+      expect(element.querySelector('[data-testid=conflict-empty-history-link]')).toBeTruthy();
+      expect(element.querySelector('[data-testid=conflict-empty-history-link]')?.textContent).toContain('2 项待核对证据');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('活动冲突为空时同时展示失败、保留证据和待同步事实', async () => {
+    conflictStorageCount.set(0);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([]);
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([]);
+    actionQueueMock.queueSize.set(1);
+    actionQueueMock.deadLetterQueue.set([
+      { action: { id: 'failed-1', type: 'update', entityType: 'task', entityId: 'task-1' }, failedAt: Date.now(), reason: 'network-error' },
+      { action: { id: 'preserved-1', type: 'update', entityType: 'focus-session', entityId: 'focus-1' }, failedAt: Date.now(), reason: 'remote-newer' },
+    ] as unknown as DeadLetterItem[]);
+    TestBed.configureTestingModule({ imports: [DashboardModalComponent], providers: conflictModalProviders() });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    fixture.componentInstance.activeTab.set('conflicts');
+    try {
+      fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges();
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid=conflict-empty-failure-note]')?.textContent).toContain('1 项失败操作');
+      expect(element.querySelector('[data-testid=conflict-empty-preserved-note]')?.textContent).toContain('1 项保留证据');
+      expect(element.querySelector('[data-testid=conflict-empty-pending-note]')?.textContent).toContain('1 项待同步');
+    } finally { fixture.destroy(); TestBed.resetTestingModule(); }
+  });
+
+  it('冲突读取未完成时不得显示成功空态', async () => {
+    let resolveRead!: (records: ConflictRecord[]) => void;
+    conflictStorageMock.getAllConflicts.mockImplementationOnce(() => new Promise<ConflictRecord[]>(resolve => { resolveRead = resolve; }));
+    TestBed.configureTestingModule({ imports: [DashboardModalComponent], providers: conflictModalProviders() });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    fixture.componentInstance.activeTab.set('conflicts');
+    try {
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-read-pending]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-empty]')).toBeNull();
+      conflictStorageCount.set(0);
+      resolveRead([]);
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-empty]')).toBeTruthy();
+    } finally { fixture.destroy(); TestBed.resetTestingModule(); }
+  });
+
+  it('冲突读取失败时保留可重试状态而不显示空冲突', async () => {
+    conflictStorageMock.getAllConflicts.mockRejectedValueOnce(new Error('read failed'));
+    TestBed.configureTestingModule({ imports: [DashboardModalComponent], providers: conflictModalProviders() });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    fixture.componentInstance.activeTab.set('conflicts');
+    try {
+      fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-read-pending]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-empty]')).toBeNull();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-summary-line]')?.textContent?.trim()).toBe('状态待确认');
+      expect(fixture.nativeElement.textContent).toContain('冲突详情读取失败');
+    } finally { fixture.destroy(); TestBed.resetTestingModule(); }
   });
 
   it('loadConflicts 应把 task 操作级冲突证据映射到任务差异数据源', async () => {
