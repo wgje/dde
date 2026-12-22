@@ -506,3 +506,10 @@ Focused tests establish these internal boundaries, not end-to-end multi-device c
 Full-recovery active RetryQueue disk projection applies only owner-scoped, complete, stable settled removal-journal entries whose runtime strict/structured payload identity digest exactly matches the persisted row. This precedes unknown-outcome annotations; it does not delete source rows, raw bytes or fences. Changed payloads, changed operation IDs, pending/foreign/invalid fences and unprovable identities cannot authorize filtering. This avoids treating a proven settled stale mirror as an active disk/memory divergence while retaining the inspect-only original evidence.
 
 Manual Dashboard retry first forces a Supabase Auth health reachability probe when network state permits. A failed probe leaves both durable queues and their evidence untouched and returns an explicit “network not restored” result. A successful probe can release the Supabase client's stale offline latch through the existing connectivity event path; only then does the dashboard continue the existing owner-scoped RetryQueue and ActionQueue replay, without bypassing lease, frozen-storage, session or conflict-recovery gates. This probe does not reconcile unknown outcomes or mark prior operations as acknowledged.
+
+
+## 手动恢复与黑匣子重放（2026-12-22）
+
+- 用户点击“立即同步”时，连通性探测使用独立的 20 秒上限；后台自动探测仍使用 5 秒，避免慢速 Auth health 响应被误判为离线。
+- 带 operationId 的黑匣子 RetryQueue 项目在 legacy 直写前先执行 sync_check_protocol 能力协商。协商失败或客户端被拒绝时继续保留 pending 事实，不会静默降级为无幂等直写。
+- 该恢复路径必须保持 owner 隔离、可重放和可导出；队列状态只有在持久化确认后才可从 UI 视图移除。
