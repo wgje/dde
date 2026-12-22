@@ -278,6 +278,7 @@ describe('DashboardModalComponent conflict resolution', () => {
   } | null>(null);
   const syncCoordinatorMock = {
     resyncActiveProject: vi.fn(),
+    probeCloudReachability: vi.fn().mockResolvedValue(true),
     captureConflict: vi.fn(),
     conflictData: activeConflict,
   };
@@ -338,6 +339,7 @@ describe('DashboardModalComponent conflict resolution', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    syncCoordinatorMock.probeCloudReachability.mockReset().mockResolvedValue(true);
     retryQueueStateListener = null;
     authUserId.set('user-1');
     actionQueueOwnerLoadState = 'loaded';
@@ -2435,10 +2437,11 @@ describe('DashboardModalComponent conflict resolution', () => {
     retryQueueMock.processQueue.mockImplementationOnce(() => new Promise<void>(resolve => { finishRetry = resolve; }));
     const flight = component.retryAll();
     try {
+      await vi.waitFor(() => expect(retryQueueMock.processQueue).toHaveBeenCalledOnce());
       expect(component.isRetrying()).toBe(true);
       expect(component.manualSyncStage()).toBe('正在重试未确认更改…');
       expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
-    } finally { finishRetry(); await flight; }
+    } finally { finishRetry?.(); await flight; }
     expect(component.isRetrying()).toBe(false);
     expect(component.manualSyncStage()).toBeNull();
   });
@@ -2454,6 +2457,18 @@ describe('DashboardModalComponent conflict resolution', () => {
     );
     expect(toastMock.success).not.toHaveBeenCalled();
     expect(component.manualSyncResult()).not.toBeNull();
+    expect(syncCoordinatorMock.probeCloudReachability).toHaveBeenCalledOnce();
+  });
+
+  it('手动同步的连通性探测失败时保留队列并停止重放', async () => {
+    syncCoordinatorMock.probeCloudReachability.mockResolvedValueOnce(false);
+
+    await component.retryAll();
+
+    expect(syncCoordinatorMock.probeCloudReachability).toHaveBeenCalledOnce();
+    expect(retryQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(component.manualSyncResult()).toMatchObject({ title: '网络尚未恢复' });
   });
 
   it('manual retry never acknowledges isolated or failed operations as successful', async () => {

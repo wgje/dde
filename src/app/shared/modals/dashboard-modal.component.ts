@@ -918,6 +918,10 @@ export class DashboardModalComponent implements OnInit {
         this.manualSyncResult.set({ title: '云同步已暂停', message: '重新登录后继续同步，本地操作仍保留。' });
         return;
       }
+      if (!await this.confirmCloudReachabilityForManualRetry()) {
+        this.manualSyncResult.set({ title: '网络尚未恢复', message: '原操作和冲突证据仍保留，连接恢复后可再次同步。' });
+        return;
+      }
       // Retry the exact durable snapshot first; never thaw by clearing the queue.
       if (this.actionQueue.queueFrozen?.()) {
         this.manualSyncStage.set('正在恢复本地队列…');
@@ -1014,6 +1018,10 @@ export class DashboardModalComponent implements OnInit {
       this.manualSyncStage.set(null);
       this.isRetrying.set(false);
     }
+  }
+
+  private async confirmCloudReachabilityForManualRetry(): Promise<boolean> {
+    return await this.syncCoordinator.probeCloudReachability?.() ?? true;
   }
 
   /** 与侧栏保留快照判定一致；这里也守卫方法，不能只依赖 disabled 按钮。 */
