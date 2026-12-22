@@ -6,6 +6,7 @@ last_verified: 2026-12-16
 source_paths:
   - supabase/functions/
   - src/config/focus.config.ts
+  - supabase/functions/_shared/backup-utils.ts
 ---
 
 # Edge Functions API Reference
@@ -80,3 +81,13 @@ The native ticket navigation adds a top-level `ngsw-bypass` only for widget boot
 - received content is not current-user data and must not surface in user-facing query results.
 
 Client-side shape, validation and restore semantics: [../contracts/legacy-retry-device-evidence.md](../contracts/legacy-retry-device-evidence.md).
+
+## Backup package BlackBox reconcile evidence
+
+BackupLocalState.legacyRetryReviewReconcileEvidence is an optional owner-scoped
+inspect-only array. It carries durable BlackBox receipt/entity reconciliation
+observations for export and restore. The Edge backup transport must preserve the
+field as opaque JSON, must not assign a new owner, promote observations into
+legacyRetryReview, or enqueue/replay them. Older packages may omit the field.
+Malformed, foreign-owner or conflicting same-ID observations are rejected by the
+client restore validator.
