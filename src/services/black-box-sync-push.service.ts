@@ -26,6 +26,18 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
     return this.syncRpcClient?.isFeatureEnabled() === true && this.syncRpcClient.isClientRejected() === false;
   }
 
+  private async primeBlackBoxSyncRpcCapability(operationId?: string): Promise<void> {
+    if (!this.syncRpcClient || typeof operationId !== 'string' || operationId.length === 0) {
+      return;
+    }
+
+    if (this.shouldUseSyncRpc() || this.syncRpcClient.isClientRejected() === true) {
+      return;
+    }
+
+    await this.syncRpcClient.checkProtocol();
+  }
+
   protected async handleBlackBoxSyncRpcResult(
     result: SyncRpcResult,
     entry: BlackBoxEntry,
@@ -252,6 +264,8 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
       entry = preflight.entry;
       const preflightServerEntry = preflight.preflightServerEntry;
       const syncRpcBaseUpdatedAt = preflight.syncRpcBaseUpdatedAt;
+
+      await this.primeBlackBoxSyncRpcCapability(operationId);
 
       if (this.shouldUseSyncRpc()) {
         return await this.pushBlackBoxEntryViaSyncRpc(
