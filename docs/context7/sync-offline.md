@@ -25,6 +25,11 @@ exportable until their entity specific receipt reconciliation is available.
 The retry queue fence is persisted before any later attempt. A missing, corrupt,
 or unverified fence is not evidence that the remote write was absent.
 
+The dashboard's manual reconciliation projects every `cloud-missing` black-box
+review into a per-operation restore candidate. The candidate keeps the original
+evidence and exposes a user-confirmed restore action; it never silently creates
+a replacement remote write.
+
 ## Deferred retry and conflict parity safeguards
 
 Detached `RetryDeferredError` rows use an in-memory schedule keyed by owner/session epoch, queue generation, queue id, operation id, and payload fingerprint. A deferred project parks only that project so unrelated projects continue; the schedule never mutates durable rows and never suppresses `unknown` outcomes, which must reconcile first. Reconciliation-inconclusive reasons use the normal polling interval, while `operation_in_progress` keeps the short retry delay. Manual retry grants one bounded check and still respects owner, lease, and unknown-outcome fences.
