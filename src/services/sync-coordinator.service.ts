@@ -611,6 +611,11 @@ export class SyncCoordinatorService {
     );
   }
 
+  /** Re-check transport before manual queue replay. */
+  async probeCloudReachability(): Promise<boolean> {
+    return this.facadeCompositionRoot.probeCloudReachability();
+  }
+
   /**
    * 静默刷新当前活动项目
    *
