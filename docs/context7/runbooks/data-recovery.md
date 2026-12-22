@@ -156,7 +156,9 @@ If persistence, readback, owner validation, or capacity checks fail, keep the
 original legacy review bytes and do not enqueue or archive. Data Safety and
 Disaster Backup exports include this owner-scoped overlay; restore merges equal
 IDs idempotently and rejects same-ID content conflicts. A missing field in an
-older backup remains compatible.
+older backup remains compatible. The settings restore pre-image captures the
+raw reconcile-evidence slot only when present and restores the exact bytes on
+rollback; rollback does not normalize, replay, or delete observations.
 ## Recovery Verification
 
 Minimum:
