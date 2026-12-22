@@ -207,3 +207,6 @@ npm run docs:validate
 构建命令会生成 `dist/stats.json`，用于核对首页路由包、文本外壳及预加载依赖。发布前运行 `npm run build:strict` 和 `npm run perf:guard:startup`；必须使用本次构建的统计文件，旧文件或仅合成测试通过不能证明启动体积合格。主页外壳应被预加载，流程图仍保持按需加载，小组件轻量入口继续独立。
 
 版本更新先等待 Service Worker 激活，激活阶段有超时上限；超时不会阻塞页面，也不会删除离线缓存或本地队列。正常更新使用普通页面刷新，只有用户明确选择缓存修复时才走清缓存路径。部署验收应核对实际服务版本和更新后的页面状态，不能只凭按钮消失判断成功。
+
+> **Sentry release identity**
+> Git-backed Cloudflare Pages builds use `CF_PAGES_COMMIT_SHA` as the release identity. Do not rely on a stale project-level `NG_APP_SENTRY_RELEASE`; the generated `version.json` must report `sentryRelease` equal to `gitSha` for production.
