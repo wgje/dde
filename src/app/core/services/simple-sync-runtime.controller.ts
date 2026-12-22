@@ -296,15 +296,21 @@ export class SimpleSyncRuntimeController {
   }
 
   /**
-   * unknown-outcome 重放前对账入口：当前仅 task upsert 具备 REST 层 updated_at 对账实现；
-   * 其余实体（project/connection/blackbox）返回 `replay`，由 sync RPC 的 operationId
-   * payload-digest replay guard 保证重放幂等（保持既有语义不变）。
+   * unknown-outcome 重放前对账入口。
+   * 只有已经实现并验证过 receipt/entity 对账的路径才允许 replay；其余类型必须
+   * 保持 unknown，等待明确对账，避免 timeout 后把可能已提交的写再次发送。
    */
   private async reconcileUnknownOutcomeRetryItem(
     item: RetryQueueItem,
   ): Promise<RetryQueueUnknownOutcomeReconcileResult> {
     if (item.type !== 'task' || item.operation !== 'upsert' || !item.projectId) {
-      return 'replay';
+      this.deps.logger.warn('unknown-outcome 缺少已验证的实体对账能力，保持未知并阻止重放', {
+        type: item.type,
+        operation: item.operation,
+        entityId: item.data.id,
+        operationId: item.operationId,
+      });
+      return 'unknown';
     }
     return await this.deps.reconcileTaskPushUnknownOutcome(item.data as Task, item.projectId);
   }

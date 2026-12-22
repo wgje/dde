@@ -14,6 +14,14 @@ source_paths:
 
 # Sync Contract
 
+## Unknown outcome contract
+
+`unknown` is a durable state, not a retry suggestion. A timeout or abort after
+dispatch must not be replayed solely because the local queue still contains the
+item. Replay requires an entity specific receipt/entity reconciliation result;
+otherwise the item and its unknown-outcome fence remain pending for export,
+inspection, and a later verified reconciliation.
+
 This contract defines behavior that sync-related code must preserve.
 
 ## Invariant Summary

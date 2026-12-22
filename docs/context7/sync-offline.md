@@ -14,6 +14,17 @@ Project deferred results are classified by their structured project error marker
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 # Sync and Offline Behavior
 
+## Unknown outcome replay fence
+
+When a write times out or is aborted after dispatch, the queue must keep the
+operation in `unknown` until a receipt and entity check proves that replay is
+safe. Only task upsert currently has a dedicated reconciliation callback.
+Project, connection, black box, and task delete entries fail closed and remain
+exportable until their entity specific receipt reconciliation is available.
+
+The retry queue fence is persisted before any later attempt. A missing, corrupt,
+or unverified fence is not evidence that the remote write was absent.
+
 ## Deferred retry and conflict parity safeguards
 
 Detached `RetryDeferredError` rows use an in-memory schedule keyed by owner/session epoch, queue generation, queue id, operation id, and payload fingerprint. A deferred project parks only that project so unrelated projects continue; the schedule never mutates durable rows and never suppresses `unknown` outcomes, which must reconcile first. Reconciliation-inconclusive reasons use the normal polling interval, while `operation_in_progress` keeps the short retry delay. Manual retry grants one bounded check and still respects owner, lease, and unknown-outcome fences.
