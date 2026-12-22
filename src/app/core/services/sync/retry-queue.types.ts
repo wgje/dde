@@ -12,6 +12,7 @@ import type { RetryQueueBlockReason } from './retry-queue-processing';
 
 export type { TaskDeleteBaseUpdatedAtMap } from '../../../../services/action-queue.types';
 import type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
+import type { LegacyBlackBoxReconcileEvidenceV1 } from '../../../../services/legacy-retry-review-reconcile-evidence';
 export type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
 
 export interface RetryTaskDeleteData {
@@ -201,10 +202,10 @@ export type LegacyTaskUpsertReviewReconcileResult =
   | { status: 'unknown'; reason?: string };
 
 export type LegacyBlackBoxReviewReconcileResult =
-  | { status: 'settled'; reason?: string }
-  | { status: 'replay'; reason?: string }
-  | { status: 'missing'; receiptConsumed: boolean; reason?: string }
-  | { status: 'unknown'; reason?: string };
+  | { status: 'settled'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+  | { status: 'replay'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+  | { status: 'missing'; receiptConsumed: boolean; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+  | { status: 'unknown'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string };
 
 export interface LegacyTaskUpsertReviewRecoveryInput {
   operationId: string;

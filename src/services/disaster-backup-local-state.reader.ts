@@ -33,6 +33,7 @@ import {
   type LegacyRetryReviewArchiveMark,
 } from './legacy-retry-review-backup.helpers';
 import { captureLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
+import { readLegacyRetryReviewReconcileEvidence } from './legacy-retry-review-reconcile-evidence';
 import {
   filterConnectionTombstonesByVisibleProjects,
   filterTaskTombstonesByVisibleProjects,
@@ -171,6 +172,7 @@ interface DisasterBackupLocalStateParts {
   retryQueueCoverage: RetryQueueExportCoverage;
   legacyRetryReview: unknown[];
   legacyRetryReviewArchive: LegacyRetryReviewArchiveMark[];
+  legacyRetryReviewReconcileEvidence: unknown[];
   legacyRetryReviewDevice: BackupLocalState['legacyRetryReviewDevice'];
   legacyActionReview: BackupLocalState['legacyActionReview'];
   actionQueue: unknown;
@@ -279,6 +281,7 @@ export class DisasterBackupLocalStateReader {
       retryQueueRead,
       legacyRetryReview,
       legacyRetryReviewArchive,
+      legacyRetryReviewReconcileEvidence,
       legacyRetryReviewDevice,
       legacyActionReview,
       deadLetterState,
@@ -298,6 +301,7 @@ export class DisasterBackupLocalStateReader {
       this.readRetryQueue(ownerUserId, requireRestorableMemoryCoverage),
       this.readLegacyRetryReview(ownerUserId),
       this.readLegacyRetryReviewArchive(ownerUserId),
+      Promise.resolve(ownerUserId ? readLegacyRetryReviewReconcileEvidence(ownerUserId) : []),
       Promise.resolve(this.readLegacyRetryReviewDevice()),
       this.readLegacyActionReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
@@ -332,6 +336,7 @@ export class DisasterBackupLocalStateReader {
       retryQueueCoverage: retryQueueRead.coverage,
       legacyRetryReview,
       legacyRetryReviewArchive,
+      legacyRetryReviewReconcileEvidence,
       legacyRetryReviewDevice,
       legacyActionReview,
       actionQueue,
@@ -374,6 +379,7 @@ export class DisasterBackupLocalStateReader {
       retryQueueCoverage: parts.retryQueueCoverage,
       legacyRetryReview: parts.legacyRetryReview,
       legacyRetryReviewArchive: parts.legacyRetryReviewArchive,
+      legacyRetryReviewReconcileEvidence: parts.legacyRetryReviewReconcileEvidence,
       ...(parts.legacyRetryReviewDevice === undefined
         ? {}
         : { legacyRetryReviewDevice: parts.legacyRetryReviewDevice }),

@@ -625,7 +625,9 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     supabase.clientAsync.mockResolvedValue({ from });
 
     const operationId = crypto.randomUUID();
-    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toBe('settled');
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toMatchObject({
+      status: 'settled', evidence: { localEntry: { id: entry.id }, remote: { state: 'present', entry: { id: entry.id } }, receipt: { state: 'absent' } },
+    });
     expect(receiptQuery.eq).toHaveBeenCalledWith('user_id', 'user-1');
     expect(receiptQuery.eq).toHaveBeenCalledWith('operation_id', operationId);
     expect(remoteQuery.eq).toHaveBeenCalledWith('user_id', 'user-1');
@@ -644,7 +646,9 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     };
     supabase.clientAsync.mockResolvedValue({ from });
 
-    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toBe('unknown');
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toMatchObject({
+      status: 'unknown', evidence: { remote: { state: 'unreadable' }, receipt: { state: 'absent' } },
+    });
   });
 
   it('reports remote-missing only when both the receipt and remote entity are absent', async () => {
@@ -661,6 +665,7 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
 
     await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toEqual({
       status: 'missing', receiptConsumed: false, reason: 'remote-row-absent',
+      evidence: expect.objectContaining({ localEntry: expect.objectContaining({ id: entry.id }), remote: { state: 'absent' } }),
     });
   });
 
@@ -682,6 +687,7 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
 
     await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toEqual({
       status: 'missing', receiptConsumed: true, reason: 'applied',
+      evidence: expect.objectContaining({ receipt: { state: 'present', operationId, userId: 'user-1', entityType: 'blackbox', entityId: entry.id, status: 'applied' } }),
     });
     expect(from.mock.calls.map(([table]) => table)).toEqual(['sync_operation_log', 'black_box_entries']);
   });
@@ -707,7 +713,9 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     };
     supabase.clientAsync.mockResolvedValue({ from });
 
-    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toBe('replay');
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toMatchObject({
+      status: 'replay', evidence: { localEntry: { id: entry.id }, remote: { state: 'present', entry: { content: entry.content + ' remote' } }, receipt: { state: 'absent' } },
+    });
     expect(from.mock.calls.map(([table]) => table)).toEqual(['sync_operation_log', 'black_box_entries']);
   });
 
@@ -730,7 +738,7 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     supabase.clientAsync.mockResolvedValue({ from });
 
     await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', 'legacy-operation-id'))
-      .resolves.toBe('unknown');
+      .resolves.toMatchObject({ status: 'unknown', evidence: { receipt: { state: 'unqueryable', reason: 'invalid-legacy-operation-id' } } });
     expect(from).toHaveBeenCalledTimes(1);
     expect(from).toHaveBeenCalledWith('black_box_entries');
   });
@@ -761,6 +769,8 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     };
     supabase.clientAsync.mockResolvedValue({ from });
 
-    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toBe('unknown');
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toMatchObject({
+      status: 'unknown', evidence: { decision: 'receipt-consumed', receipt: { state: 'present', operationId, status: 'applied' } },
+    });
   });
 }

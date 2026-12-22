@@ -7,6 +7,7 @@ import {
   isLegacyRetryReviewArchiveMark,
 } from './legacy-retry-review-backup.helpers';
 import { assertLegacyActionReviewOwnerEnvelope } from './legacy-action-review-backup.helpers';
+import { parseLegacyRetryReviewReconcileEvidence } from './legacy-retry-review-reconcile-evidence';
 import {
   collectPendingSnapshotJournalValidationErrors,
   collectPendingSnapshotRestoreValidationErrors,
@@ -97,6 +98,14 @@ function validateDataSafetyLocalState(
     const marks = value['legacyRetryReviewArchive'];
     if (!Array.isArray(marks) || !marks.every(isLegacyRetryReviewArchiveMark)) {
       errors.push('localState.legacyRetryReviewArchive must contain valid archive marks');
+    }
+  }
+  if (value['legacyRetryReviewReconcileEvidence'] !== undefined) {
+    try {
+      if (typeof ownerUserId !== 'string') throw new Error('owner is missing');
+      parseLegacyRetryReviewReconcileEvidence({ schemaVersion: 1, ownerUserId, records: value['legacyRetryReviewReconcileEvidence'] }, ownerUserId);
+    } catch (error) {
+      errors.push('localState.legacyRetryReviewReconcileEvidence is invalid: ' + (error instanceof Error ? error.message : String(error)));
     }
   }
   if (value['legacyRetryReviewDevice'] !== undefined) {

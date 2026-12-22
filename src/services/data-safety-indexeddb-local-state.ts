@@ -31,6 +31,7 @@ import {
 } from './sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from './sync/offline-sync-command-envelope';
 import { DataSafetyAuditPersistence } from './data-safety-audit-persistence';
+import { legacyRetryReviewReconcileEvidenceStorageKey, parseLegacyRetryReviewReconcileEvidence, mergeLegacyRetryReviewReconcileEvidence } from './legacy-retry-review-reconcile-evidence';
 import {
   type DeadLetterBackupRecord,
   type QueueBackupRecord,
@@ -152,6 +153,7 @@ export interface LocalStateRestoreSnapshot extends ProjectLocalStateRestoreSnaps
   retryQueueRestoreItems?: UnknownRecord[];
   legacyRetryReviewLocalStorageValue?: string | null;
   legacyRetryReviewArchiveLocalStorageValue?: string | null;
+  legacyRetryReviewReconcileEvidenceLocalStorageValue?: string | null;
   legacyRetryReviewDeviceArchiveLocalStorageValue?: string | null;
   legacyActionReviewLocalStorageValue?: LegacyActionReviewOwnerEnvelope;
   actionQueueBackupRecord: QueueBackupRecord | null;
@@ -245,6 +247,15 @@ export async function restoreLocalState(
       throw new Error('legacy retry review archive restore read-back failed');
     }
   }
+  if (pkg.localState.legacyRetryReviewReconcileEvidence !== undefined) {
+    const key = legacyRetryReviewReconcileEvidenceStorageKey(pkg.ownerUserId);
+    const current = readLocalStorageValue(key);
+    const incoming = { schemaVersion: 1, ownerUserId: pkg.ownerUserId, records: pkg.localState.legacyRetryReviewReconcileEvidence };
+    const merged = mergeLegacyRetryReviewReconcileEvidence(pkg.ownerUserId, current, incoming);
+    localStorage.setItem(key, JSON.stringify(merged));
+    const readBack = parseLegacyRetryReviewReconcileEvidence(JSON.parse(localStorage.getItem(key) ?? 'null'), pkg.ownerUserId);
+    if (JSON.stringify(readBack) !== JSON.stringify(merged.records)) throw new Error('legacy retry review reconcile evidence restore read-back failed');
+  }
   assertLocalStateRestoreContinuation([], canContinue);
   if (pkg.localState.legacyRetryReviewDevice !== undefined) {
     restoreLegacyRetryReviewDeviceEvidence(pkg.localState.legacyRetryReviewDevice);
@@ -303,6 +314,12 @@ export async function readLocalStateRestoreSnapshot(
     ownerScopedLegacyRetryReviewArchiveStorageKey(ownerUserId),
   );
   parseLegacyRetryReviewArchiveStorageValue(legacyRetryReviewArchiveLocalStorageValue, ownerUserId);
+  const legacyRetryReviewReconcileEvidenceLocalStorageValue = readLocalStorageValue(
+    legacyRetryReviewReconcileEvidenceStorageKey(ownerUserId),
+  );
+  if (legacyRetryReviewReconcileEvidenceLocalStorageValue !== null) {
+    parseLegacyRetryReviewReconcileEvidence(JSON.parse(legacyRetryReviewReconcileEvidenceLocalStorageValue), ownerUserId);
+  }
   const legacyRetryReviewDeviceArchiveLocalStorageValue = readLocalStorageValue(
     LEGACY_RETRY_REVIEW_DEVICE_ARCHIVE_STORAGE_KEY,
   );
@@ -314,6 +331,7 @@ export async function readLocalStateRestoreSnapshot(
     retryQueueRestoreItems,
     legacyRetryReviewLocalStorageValue,
     legacyRetryReviewArchiveLocalStorageValue,
+    legacyRetryReviewReconcileEvidenceLocalStorageValue,
     legacyRetryReviewDeviceArchiveLocalStorageValue,
     legacyActionReviewLocalStorageValue,
     actionQueueBackupRecord,
@@ -357,6 +375,12 @@ export async function restoreLocalStateSnapshot(
     restoreOwnerScopedLegacyRetryReviewArchiveStorageValue(
       ownerUserId,
       snapshot.legacyRetryReviewArchiveLocalStorageValue,
+    );
+  });
+  await attemptLocalStateRollback(errors, 'legacyRetryReviewReconcileEvidence localStorage', () => {
+    restoreLocalStorageValue(
+      legacyRetryReviewReconcileEvidenceStorageKey(ownerUserId),
+      snapshot.legacyRetryReviewReconcileEvidenceLocalStorageValue ?? null,
     );
   });
   await attemptLocalStateRollback(errors, 'legacyRetryReviewDevice archive localStorage', () => {
@@ -805,6 +829,7 @@ function normalizeMarkerQueueRestoreSnapshot(
   | 'retryQueueRestoreItems'
   | 'legacyRetryReviewLocalStorageValue'
   | 'legacyRetryReviewArchiveLocalStorageValue'
+  | 'legacyRetryReviewReconcileEvidenceLocalStorageValue'
   | 'legacyRetryReviewDeviceArchiveLocalStorageValue'
   | 'legacyActionReviewLocalStorageValue'
   | 'actionQueueBackupRecord'
@@ -818,6 +843,7 @@ function normalizeMarkerQueueRestoreSnapshot(
   const legacyActionReviewLocalStorageValue = value['legacyActionReviewLocalStorageValue'];
   const legacyRetryReviewLocalStorageValue = value['legacyRetryReviewLocalStorageValue'];
   const legacyRetryReviewArchiveLocalStorageValue = value['legacyRetryReviewArchiveLocalStorageValue'];
+  const legacyRetryReviewReconcileEvidenceLocalStorageValue = value['legacyRetryReviewReconcileEvidenceLocalStorageValue'];
   const legacyRetryReviewDeviceArchiveLocalStorageValue = value['legacyRetryReviewDeviceArchiveLocalStorageValue'];
   const actionQueueBackupRecord = normalizeMarkerQueueBackupRecord(
     value['actionQueueBackupRecord'],
@@ -842,6 +868,8 @@ function normalizeMarkerQueueRestoreSnapshot(
       && !isNullableString(legacyRetryReviewLocalStorageValue))
     || (legacyRetryReviewArchiveLocalStorageValue !== undefined
       && !isNullableString(legacyRetryReviewArchiveLocalStorageValue))
+    || (legacyRetryReviewReconcileEvidenceLocalStorageValue !== undefined
+      && !isNullableString(legacyRetryReviewReconcileEvidenceLocalStorageValue))
     || (legacyRetryReviewDeviceArchiveLocalStorageValue !== undefined
       && !isNullableString(legacyRetryReviewDeviceArchiveLocalStorageValue))
     || (value['actionQueueBackupRecord'] !== null && !actionQueueBackupRecord)
@@ -869,6 +897,10 @@ function normalizeMarkerQueueRestoreSnapshot(
     }
   }
   if (!legacyRetryReviewArchiveStorageValid) return null;
+  if (legacyRetryReviewReconcileEvidenceLocalStorageValue !== undefined && legacyRetryReviewReconcileEvidenceLocalStorageValue !== null) {
+    try { parseLegacyRetryReviewReconcileEvidence(JSON.parse(legacyRetryReviewReconcileEvidenceLocalStorageValue), ownerUserId); }
+    catch { return null; }
+  }
   let legacyRetryReviewDeviceArchiveStorageValid = true;
   if (legacyRetryReviewDeviceArchiveLocalStorageValue !== undefined) {
     try {
@@ -892,6 +924,9 @@ function normalizeMarkerQueueRestoreSnapshot(
     ...(legacyRetryReviewArchiveLocalStorageValue === undefined
       ? {}
       : { legacyRetryReviewArchiveLocalStorageValue }),
+    ...(legacyRetryReviewReconcileEvidenceLocalStorageValue === undefined
+      ? {}
+      : { legacyRetryReviewReconcileEvidenceLocalStorageValue }),
     ...(legacyRetryReviewDeviceArchiveLocalStorageValue === undefined
       ? {}
       : { legacyRetryReviewDeviceArchiveLocalStorageValue }),

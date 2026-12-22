@@ -19,6 +19,7 @@ import { BLACKBOX_RPC_REMOTE_NEWER_RECONCILE_REASON, BLACKBOX_RPC_STALE_PAYLOAD_
 import { isBlackBoxPushUuidValid, isValidBlackBoxId, isValidBlackBoxProjectId } from './black-box-sync-push-uuid-guard';
 import { BlackBoxRpcWriteAuditRecorder } from './black-box-sync-rpc-write-audit';
 import { type SyncRpcResult } from './sync-rpc-client.service';
+import { blackBoxEvidenceDigest, legacyBlackBoxReconcileEvidenceId, type LegacyBlackBoxReconcileEvidenceV1 } from './legacy-retry-review-reconcile-evidence';
 
 export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
   private readonly blackBoxRpcWriteAudit = new BlackBoxRpcWriteAuditRecorder();
@@ -251,7 +252,8 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
     | 'settled'
     | 'replay'
     | 'unknown'
-    | { status: 'missing'; receiptConsumed: boolean; reason?: string }
+    | { status: 'missing'; receiptConsumed: boolean; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+    | { status: 'settled' | 'replay' | 'unknown'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
   > {
     const sessionUserId = this.resolveRemoteSessionUserId();
     if (!sessionUserId || sessionUserId !== expectedOwnerUserId || entry.userId !== expectedOwnerUserId) {
@@ -292,7 +294,15 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
           .eq('user_id', expectedOwnerUserId)
           .eq('operation_id', operationId)
           .maybeSingle();
-        if (receiptResult.error) return 'unknown';
+        if (receiptResult.error) return {
+          status: 'unknown',
+          reason: 'receipt-read-failed',
+          evidence: this.createLegacyBlackBoxReconcileEvidence(
+            entry, expectedOwnerUserId, operationId, 'unknown', 'receipt-read-failed',
+            { state: 'unreadable', reason: 'receipt-read-failed' },
+            { state: 'unreadable', reason: 'receipt-read-failed' },
+          ),
+        };
         receipt = receiptResult.data;
       }
       if (this.resolveRemoteSessionUserId() !== expectedOwnerUserId) return 'unknown';
@@ -309,32 +319,85 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
         .eq('user_id', expectedOwnerUserId)
         .eq('id', entry.id)
         .maybeSingle();
-      if (error || this.resolveRemoteSessionUserId() !== expectedOwnerUserId) return 'unknown';
+      if (error) return {
+        status: 'unknown',
+        reason: 'remote-row-read-failed',
+        evidence: this.createLegacyBlackBoxReconcileEvidence(
+          entry, expectedOwnerUserId, operationId, 'unknown', 'remote-row-read-failed',
+          { state: 'unreadable', reason: 'remote-row-read-failed' },
+          receipt
+            ? { state: 'present', operationId: receipt.operation_id, userId: receipt.user_id, entityType: 'blackbox', entityId: receipt.entity_id, status: receipt.status }
+            : hasQueryableReceiptId ? { state: 'absent' } : { state: 'unqueryable', reason: 'invalid-legacy-operation-id' },
+        ),
+      };
+      if (this.resolveRemoteSessionUserId() !== expectedOwnerUserId) return 'unknown';
       // The entity row is not an operation receipt. Replaying on a missing row
       // can duplicate a write that succeeded before the row was removed, and
       // black-box legacy records do not carry a verifiable receipt binding.
       // Keep the original evidence fenced. The recovery layer may present an
       // explicit new-operation path, but must never auto-replay the old ID.
       if (!data) {
+        const evidence = this.createLegacyBlackBoxReconcileEvidence(
+          entry, expectedOwnerUserId, operationId, 'remote-missing', receipt ? 'receipt-consumed' : 'remote-row-absent',
+          { state: 'absent' }, receipt ? { state: 'present', operationId: receipt.operation_id, userId: receipt.user_id, entityType: 'blackbox', entityId: receipt.entity_id, status: receipt.status } : (hasQueryableReceiptId ? { state: 'absent' } : { state: 'unqueryable', reason: 'invalid-legacy-operation-id' as const }),
+        );
         return {
           status: 'missing',
           receiptConsumed: receipt !== null,
+          evidence,
           reason: receipt?.status ?? 'remote-row-absent',
         };
       }
 
       const remote = this.mapRowToEntry(data as Record<string, unknown>);
       if (remote.userId !== expectedOwnerUserId || remote.id !== entry.id) return 'unknown';
-      if (this.hasEquivalentEntryState(entry, remote)) return 'settled';
+      if (this.hasEquivalentEntryState(entry, remote)) {
+        return {
+          status: 'settled',
+          evidence: this.createLegacyBlackBoxReconcileEvidence(
+            entry, expectedOwnerUserId, operationId, 'settled', 'remote-equivalent',
+            { state: 'present', digest: blackBoxEvidenceDigest(remote), entry: remote },
+            receipt
+              ? { state: 'present', operationId: receipt.operation_id, userId: receipt.user_id, entityType: 'blackbox', entityId: receipt.entity_id, status: receipt.status }
+              : hasQueryableReceiptId ? { state: 'absent' } : { state: 'unqueryable', reason: 'invalid-legacy-operation-id' },
+          ),
+        };
+      }
       // Any receipt means the original operationId has been consumed. Sending
       // it again can only return its historical result, which may falsely mark
       // the current row as synced. A new user-directed recovery must use a new
       // operationId after the local and remote versions are reviewed.
-      if (receipt) return 'unknown';
-      return hasQueryableReceiptId && this.isEntryNewer(entry, remote) ? 'replay' : 'unknown';
+      if (receipt) {
+        return { status: 'unknown', evidence: this.createLegacyBlackBoxReconcileEvidence(entry, expectedOwnerUserId, operationId, 'receipt-consumed', receipt.status, { state: 'present', digest: blackBoxEvidenceDigest(remote), entry: remote }, { state: 'present', operationId: receipt.operation_id, userId: receipt.user_id, entityType: 'blackbox', entityId: receipt.entity_id, status: receipt.status }) };
+      }
+      const decision = hasQueryableReceiptId && this.isEntryNewer(entry, remote) ? 'replay' : 'unknown';
+      return { status: decision, evidence: this.createLegacyBlackBoxReconcileEvidence(entry, expectedOwnerUserId, operationId, decision === 'replay' ? 'replay' : 'remote-divergent', 'remote-version-divergent', { state: 'present', digest: blackBoxEvidenceDigest(remote), entry: remote }, hasQueryableReceiptId ? { state: 'absent' } : { state: 'unqueryable', reason: 'invalid-legacy-operation-id' }) };
     } catch {
-      return 'unknown';
+      return {
+        status: 'unknown',
+        reason: 'reconcile-read-failed',
+        evidence: this.createLegacyBlackBoxReconcileEvidence(
+          entry, expectedOwnerUserId, operationId, 'unknown', 'reconcile-read-failed',
+          { state: 'unreadable', reason: 'reconcile-read-failed' },
+          { state: 'unreadable', reason: 'reconcile-read-failed' },
+        ),
+      };
     }
+  }
+
+  private createLegacyBlackBoxReconcileEvidence(
+    entry: BlackBoxEntry,
+    ownerUserId: string,
+    operationId: string,
+    decision: LegacyBlackBoxReconcileEvidenceV1['decision'],
+    reason: string,
+    remote: LegacyBlackBoxReconcileEvidenceV1['remote'],
+    receipt: LegacyBlackBoxReconcileEvidenceV1['receipt'],
+  ): LegacyBlackBoxReconcileEvidenceV1 {
+    const observedAt = new Date().toISOString();
+    const evidenceDigest = blackBoxEvidenceDigest(entry);
+    const body = { schemaVersion: 1 as const, ownerUserId, evidenceDigest, queueItemId: entry.id, operationId, entityType: 'blackbox' as const, entityId: entry.id, projectId: entry.projectId, observedAt, decision, remote, receipt, localEntry: entry, reason };
+    return { ...body, id: legacyBlackBoxReconcileEvidenceId(body) };
   }
 
   /**

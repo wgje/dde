@@ -72,6 +72,7 @@ import {
   writeOwnerScopedLegacyRetryReviewItems,
 } from './legacy-retry-review-backup.helpers';
 import { restoreExactLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
+import { legacyRetryReviewReconcileEvidenceStorageKey, mergeLegacyRetryReviewReconcileEvidence, parseLegacyRetryReviewReconcileEvidence } from './legacy-retry-review-reconcile-evidence';
 import {
   findAttachmentCleanupQuarantineTimestamp,
   hasAttachmentCleanupEvidence,
@@ -772,11 +773,29 @@ export class LocalBackupUiRestoreStageService {
         ownerUserId,
         context,
       );
+      await this.mergeLegacyReviewReconcileEvidenceFromBackup(input.backup.localState?.legacyRetryReviewReconcileEvidence, ownerUserId, context);
       await context.checkpoint();
       restoreLegacyRetryReviewDeviceEvidence(input.backup.localState?.legacyRetryReviewDevice);
       await context.checkpoint();
       return restoredCount;
     });
+  }
+
+  private async mergeLegacyReviewReconcileEvidenceFromBackup(
+    incoming: unknown,
+    ownerUserId: string,
+    context: LocalBackupUiRestoreStageOperationContext,
+  ): Promise<void> {
+    if (incoming === undefined) return;
+    const key = legacyRetryReviewReconcileEvidenceStorageKey(ownerUserId);
+    const merged = mergeLegacyRetryReviewReconcileEvidence(ownerUserId, readRawLocalStorageValue(key), {
+      schemaVersion: 1, ownerUserId, records: incoming,
+    });
+    localStorage.setItem(key, JSON.stringify(merged));
+    await context.checkpoint();
+    const actual = parseLegacyRetryReviewReconcileEvidence(JSON.parse(readRawLocalStorageValue(key) ?? 'null'), ownerUserId);
+    if (JSON.stringify(actual) !== JSON.stringify(merged.records)) throw new Error('backup legacy retry review reconcile evidence restore read-back failed');
+    await context.checkpoint();
   }
 
   private async mergeLegacyReviewArchiveFromBackup(
@@ -829,6 +848,9 @@ export class LocalBackupUiRestoreStageService {
       ...(preImage.legacyReviewArchiveLocalStorageValue === undefined
         ? {}
         : { legacyReviewArchiveLocalStorageValue: snapshot.legacyRetryReviewArchiveLocalStorageValue ?? null }),
+      ...(preImage.legacyReviewReconcileEvidenceLocalStorageValue === undefined
+        ? {}
+        : { legacyReviewReconcileEvidenceLocalStorageValue: snapshot.legacyRetryReviewReconcileEvidenceLocalStorageValue ?? null }),
       ...(preImage.legacyReviewDeviceArchiveLocalStorageValue === undefined
         ? {}
         : { legacyReviewDeviceArchiveLocalStorageValue: snapshot.legacyRetryReviewDeviceArchiveLocalStorageValue ?? null }),
@@ -870,6 +892,11 @@ export class LocalBackupUiRestoreStageService {
           snapshot.legacyReviewArchiveLocalStorageValue,
         );
         await context.checkpoint();
+      }
+      if (snapshot.legacyReviewReconcileEvidenceLocalStorageValue !== undefined) {
+        const key = legacyRetryReviewReconcileEvidenceStorageKey(ownerUserId);
+        if (snapshot.legacyReviewReconcileEvidenceLocalStorageValue === null) localStorage.removeItem(key);
+        else localStorage.setItem(key, snapshot.legacyReviewReconcileEvidenceLocalStorageValue);
       }
       if (snapshot.legacyReviewDeviceArchiveLocalStorageValue !== undefined) {
         await context.checkpoint();

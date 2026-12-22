@@ -39,6 +39,7 @@ import { seedStore } from './disaster-backup.service.spec-helpers';
 import { createOfflineCommandStore } from './sync/offline-command-store';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
 import { LocalBackupUiRestoreWriterQuiescenceService } from './local-backup-ui-restore-writer-quiescence.service';
+import { legacyBlackBoxReconcileEvidenceId, legacyRetryReviewReconcileEvidenceStorageKey } from './legacy-retry-review-reconcile-evidence';
 import {
   LocalBackupUiRestoreWriterPausedError,
   trackLocalBackupUiRestoreWriterPromise,
@@ -2507,6 +2508,27 @@ describe('DisasterBackupLocalStateReader', () => {
     const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
 
     expect(localState.legacyRetryReviewArchive).toEqual([ownerMark]);
+  });
+
+  it('includes owner-scoped BlackBox reconcile observations in the disaster backup', async () => {
+    const body = {
+      schemaVersion: 1 as const,
+      ownerUserId: 'user-1', evidenceDigest: 'local-digest', queueItemId: 'queue-1', operationId: 'operation-1',
+      entityType: 'blackbox' as const, entityId: 'entry-1', projectId: null,
+      observedAt: '2026-12-22T00:00:00.000Z', decision: 'remote-divergent' as const,
+      remote: { state: 'absent' as const }, receipt: { state: 'absent' as const },
+      localEntry: { id: 'entry-1', projectId: null, userId: 'user-1', content: 'owner content', date: '2026-12-22', createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z', isRead: false, isCompleted: false, isArchived: false, deletedAt: null },
+    };
+    const ownerRecord = { ...body, id: legacyBlackBoxReconcileEvidenceId(body) };
+    const foreignBody = { ...body, ownerUserId: 'user-2', localEntry: { ...body.localEntry, userId: 'user-2' } };
+    const foreignRecord = { ...foreignBody, id: legacyBlackBoxReconcileEvidenceId(foreignBody) };
+    localStorage.setItem(legacyRetryReviewReconcileEvidenceStorageKey('user-1'), JSON.stringify({ schemaVersion: 1, ownerUserId: 'user-1', records: [ownerRecord] }));
+    localStorage.setItem(legacyRetryReviewReconcileEvidenceStorageKey('user-2'), JSON.stringify({ schemaVersion: 1, ownerUserId: 'user-2', records: [foreignRecord] }));
+
+    const localState = await createReader().readLocalState('user-1', new Set(['project-1']));
+
+    expect(localState.legacyRetryReviewReconcileEvidence).toEqual([ownerRecord]);
+    expect(JSON.stringify(localState.legacyRetryReviewReconcileEvidence)).not.toContain('user-2');
   });
 
   it('fails the local-state export instead of omitting malformed owner archive marks', async () => {

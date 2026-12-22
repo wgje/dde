@@ -50,6 +50,7 @@ import {
   type LegacyRetryReviewProjection,
   type LegacyRetryReviewStorageRead,
 } from './retry-queue-legacy-review-projection';
+import { appendLegacyRetryReviewReconcileEvidence } from '../../../../services/legacy-retry-review-reconcile-evidence';
 
 export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLayer {
   readonly legacyReviewProjection = signal<LegacyRetryReviewProjection>(
@@ -503,6 +504,18 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
         return failure('reconcile-failed');
       }
       if (!isCurrent()) return failure('owner-changed');
+      if (reconciled.evidence) {
+        try {
+          appendLegacyRetryReviewReconcileEvidence(ownerUserId, reconciled.evidence);
+        } catch (error) {
+          this.logger.warn('Legacy BlackBox 核对证据无法持久化，阻止后续恢复动作', {
+            operationId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return failure('storage-unavailable', { reason: 'evidence-persistence-failed' });
+        }
+        if (!isCurrent()) return failure('owner-changed');
+      }
       if (reconciled.status === 'missing') {
         return failure('cloud-missing', {
           reason: reconciled.reason,
