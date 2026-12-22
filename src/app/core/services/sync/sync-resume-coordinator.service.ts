@@ -145,7 +145,11 @@ export class SyncResumeCoordinatorService {
   cancelPendingBackgroundRecovery(options: {
     preserveRetryContinuation?: boolean;
     preserveRemoteProbeFallback?: boolean;
+    invalidateCurrentRecovery?: boolean;
   } = {}): void {
+    if (options.invalidateCurrentRecovery) {
+      this.recoveryFlightGeneration += 1;
+    }
     if (!options.preserveRetryContinuation) {
       this.retryContinuation.cancelPendingContinuations();
       this.backgroundTasks.cancelRetryContinuation();
@@ -197,10 +201,28 @@ export class SyncResumeCoordinatorService {
       if (this.isRecoveryFlightSuperseded(flightGeneration, context, 'session-gate')) return;
       if (!sessionGate.shouldContinue) return;
       this.connectivityRecovery.cancelScheduledRecovery();
-
-      const remoteReady = await this.ensureRecoveryRemoteReady(context, flightGeneration);
-      if (this.isRecoveryFlightSuperseded(flightGeneration, context, 'remote-ready')) return;
-      if (!remoteReady) return;
+      // Interaction-first light recovery must not block on network readiness.
+      // Heavy recovery owns the remote probe; light recovery keeps the existing
+      // queued retry/Realtime work. Skipping only the blocking probe
+      // prevents a 5s probe plus teardown from consuming
+      // the resume interaction budget and the outer 10s lifecycle timeout.
+      if (context.mode === 'heavy' && context.allowRemoteProbe) {
+        const remoteReady = await this.ensureRecoveryRemoteReady(context, flightGeneration);
+        if (this.isRecoveryFlightSuperseded(flightGeneration, context, 'remote-ready')) return;
+        if (!remoteReady) return;
+      } else {
+        this.safeAddBreadcrumb({
+          category: 'lifecycle',
+          message: 'recovery.step',
+          level: 'info',
+          data: {
+            step: 'remote-readiness-skipped-interaction-first',
+            reason: context.reason,
+            mode: context.mode,
+            stage: context.stage,
+          },
+        });
+      }
 
       await this.processResumeRetryQueue(context);
       if (this.isRecoveryFlightSuperseded(flightGeneration, context, 'retry-queue')) return;
@@ -431,7 +453,8 @@ export class SyncResumeCoordinatorService {
     const remoteReady = await this.connectivityRecovery.probeRemoteReachability(
       context.reason,
       Math.max(SYNC_CONFIG.CONNECTIVITY_PROBE_TIMEOUT, context.resumeProbeTimeoutMs),
-      true
+      true,
+      () => flightGeneration === this.recoveryFlightGeneration,
     );
     if (remoteReady) return true;
     if (flightGeneration === this.recoveryFlightGeneration) {

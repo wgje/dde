@@ -542,3 +542,7 @@ Manual Dashboard retry first forces a Supabase Auth health reachability probe wh
 连接端点和删除状态差异仍必须进入可导出证据。Dashboard 的手动同步按钮在成功或失败结算
 前显示阶段状态，结算后重新读取 owner-scoped 队列和证据；仍有积压时显示“仍有待同步”，
 而不是把一次 RPC 返回或旧计数当作全部完成。
+
+## 页面恢复交互优先边界（2026-12-22）
+
+Interaction-first `light` resume must not await remote-readiness probes or cancel an already scheduled connectivity recovery. Heavy resume owns reachability and remote-change probes; the light path may continue the existing durable queue/Realtime restoration work without claiming that a remote sync completed. This keeps network latency out of the foreground interaction path. Heavy reachability probes receive the current recovery-flight guard, and lifecycle timeout invalidates the flight so a late probe cannot start subsequent recovery stages.
