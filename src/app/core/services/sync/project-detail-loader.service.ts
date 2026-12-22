@@ -40,6 +40,7 @@ export interface ProjectDetailLoadDependencies {
 export interface ProjectDetailLoadOptions {
   forceFresh?: boolean;
   minUpdatedAt?: string;
+  signal?: AbortSignal;
 }
 
 interface FullProjectSequentialData {
@@ -97,6 +98,7 @@ export class ProjectDetailLoaderService {
         expectedUserId,
         dependencies.withAuthRetry,
         options.forceFresh === true,
+        options.signal,
       );
       if (!projectData) {
         this.logger.warn('项目不存在或无权访问', { projectId });
@@ -107,10 +109,10 @@ export class ProjectDetailLoaderService {
 
       const tasks = options.forceFresh === true
         ? await this.taskData.pullTasksThrottled(
-          projectId, client, dependencies.rowToTask, ownerScope, dependencies.withAuthRetry, true,
+          projectId, client, dependencies.rowToTask, ownerScope, dependencies.withAuthRetry, true, options.signal,
         )
         : await this.taskData.pullTasksThrottled(
-          projectId, client, dependencies.rowToTask, ownerScope, dependencies.withAuthRetry,
+          projectId, client, dependencies.rowToTask, ownerScope, dependencies.withAuthRetry, false, options.signal,
         );
       return this.buildSequentialProject({
         projectData,
@@ -121,6 +123,7 @@ export class ProjectDetailLoaderService {
           ownerScope,
           dependencies.withAuthRetry,
           options.forceFresh === true,
+          options.signal,
         ),
       }, dependencies);
     } catch (error) {
@@ -146,6 +149,7 @@ export class ProjectDetailLoaderService {
     expectedUserId: string | undefined,
     withAuthRetry: ProjectDetailAuthRetryHandler,
     forceFresh = false,
+    signal?: AbortSignal,
   ): Promise<ProjectRow | Partial<ProjectRow> | null> {
     const { hasRemoteOwnerScope, throttleOwnerScope } = this.resolveRequestOwnerScope(expectedUserId);
 
@@ -160,6 +164,7 @@ export class ProjectDetailLoaderService {
         if (hasRemoteOwnerScope) {
           query = query.eq('owner_id', expectedUserId);
         }
+        if (signal) query = query.abortSignal(signal);
 
         const { data, error } = await query
           .is('deleted_at', null)
@@ -181,12 +186,13 @@ export class ProjectDetailLoaderService {
     ownerScope: string,
     withAuthRetry: ProjectDetailAuthRetryHandler,
     forceFresh = false,
+    signal?: AbortSignal,
   ): Promise<Array<Record<string, unknown>>> {
     return this.throttle.execute(
       `connections:${ownerScope}:${projectId}`,
       async () => withAuthRetry(
         'loadFullProject.connections',
-        async () => this.queryConnectionsForProject(client, projectId),
+        async () => this.queryConnectionsForProject(client, projectId, signal),
       ),
       {
         deduplicate: !forceFresh,
@@ -212,6 +218,7 @@ export class ProjectDetailLoaderService {
   private async queryConnectionsForProject(
     client: SupabaseClient,
     projectId: string,
+    signal?: AbortSignal,
   ): Promise<Array<Record<string, unknown>>> {
     if (isBrowserNetworkSuspendedWindow()) {
       this.logSuspendedConnectionQuery(projectId);
@@ -234,6 +241,7 @@ export class ProjectDetailLoaderService {
             id: cursor.id,
           })},updated_at.is.null`);
       }
+      if (signal) query = query.abortSignal(signal);
       return query
         .order('updated_at', { ascending: true })
         .order('id', { ascending: true });

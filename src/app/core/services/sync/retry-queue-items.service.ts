@@ -444,7 +444,20 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
         createdAt: Date.now(),
       });
       this.touchQueueState();
-      if (await this.persistNow()) {
+      let persistence: 'confirmed' | 'failed' | 'unknown' = 'failed';
+      try {
+        if (await this.persistNow()) persistence = 'confirmed';
+      } catch (error) {
+        persistence = 'unknown';
+        this.logger.warn('LegacyReview 恢复入队持久化结果未确认；回滚内存队列并保留原始证据', {
+          itemId: item.id,
+          operationId: item.operationId,
+          dataId: item.data.id,
+          ownerUserId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      if (persistence === 'confirmed') {
         this.checkCapacityWarning();
         return 'queued';
       }
@@ -460,7 +473,7 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
         dataId: item.data.id,
         ownerUserId,
       });
-      return 'persistence-failed';
+      return persistence === 'unknown' ? 'persistence-unknown' : 'persistence-failed';
     });
   }
 

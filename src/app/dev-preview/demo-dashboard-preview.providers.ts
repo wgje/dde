@@ -48,6 +48,7 @@ export class DemoDashboardMemoryService {
   readonly deadLetterQueue = signal<DeadLetterItem[]>([]);
   private rejectDismiss = false;
   private queueBlocked = false;
+  private resyncPending = false;
   readonly isProcessing = signal(false);
   readonly actionQueueOwnerStorageState = signal<'loading' | 'loaded' | 'unknown'>('loaded');
   private readonly actionQueueOwnerStorageListeners = new Set<() => void>();
@@ -91,14 +92,16 @@ export class DemoDashboardMemoryService {
 
   private seedQueueDiagnostics(state: string): void {
     const reviewRecoveryState = state.startsWith('review-recover');
-    const reviewState = state === 'review' || state === 'review-archived' || reviewRecoveryState;
+    const reviewSyncBefore = state === 'review-sync-before';
+    const reviewState = state === 'review' || state === 'review-archived' || reviewRecoveryState || reviewSyncBefore;
     const queueState = state === 'queue' || state === 'queue-retrying' || state.startsWith('queue-storage');
     this.queueSize.set(queueState || reviewState ? 2 : 0);
     this.pendingActions.set(queueState || reviewState ? createActionQueueFixture() : []);
     this.retryItems.set(queueState || reviewState ? createRetryQueueFixture() : []);
     this.notifyPendingWriteStateListeners();
-    this.reviewEntries.set(state === 'review' || reviewRecoveryState ? createLegacyReviewFixture() : []);
-    this.reviewArchive.set(state === 'review-archived' ? createLegacyReviewArchiveFixture() : []);
+    const reviewFixture = createLegacyReviewFixture();
+    this.reviewEntries.set(state === 'review' || reviewRecoveryState || reviewSyncBefore ? reviewFixture : []);
+    this.reviewArchive.set(state === 'review-archived' || state === 'review-sync-result' ? createLegacyReviewArchiveFixture() : []);
     this.deviceReview.set(state.startsWith('legacy-device-') ? {
       present: true,
       recordCount: 1,
@@ -107,8 +110,12 @@ export class DemoDashboardMemoryService {
       coverage: 'complete',
       damaged: false,
     } : null);
-    this.reviewExport = null;
-    this.legacyRecoveryMode = state === 'review-recover-settled'
+    this.reviewExport = reviewSyncBefore ? {
+      token: 'preview-exported-evidence', ownerUserId: DEMO_EXPORT_OWNER,
+      exportedAt: '2026-12-22T00:00:00.000Z', itemCount: 1,
+      digests: [reviewFixture[0].evidenceDigest],
+    } : null;
+    this.legacyRecoveryMode = state === 'review-recover-settled' || reviewSyncBefore
       ? 'settled'
       : state === 'review-recover-replay' || state === 'review-recover-mark-failed'
         ? 'replay-queued'
@@ -125,6 +132,7 @@ export class DemoDashboardMemoryService {
     this.queueFreezeReason.set(this.queueFrozen() ? 'backup_failed' : null);
     this.storageRecheckFails = state === 'queue-storage-failed';
     this.queueBlocked = state === 'queue-blocked' || state === 'queue-blocked-result';
+    this.resyncPending = state === 'resync-timeout-before';
     if (state.startsWith('queue-blocked')) {
       this.pendingActions.set(createActionQueueFixture());
       this.queueSize.set(2);
@@ -142,9 +150,10 @@ export class DemoDashboardMemoryService {
     const connectionOnlyState = state.startsWith('conflicts-connection-only');
     const queueBlockedAlignmentState = state.startsWith('conflicts-queue-blocked');
     const queueUnknownAlignmentState = state === 'conflicts-queue-unknown' || state === 'conflicts-queue-unknown-result';
+    const resyncPreviewState = state === 'resync-timeout-before' || state === 'resync-timeout-result';
     this.conflict = strictBlocked || state.startsWith('conflicts-aligned')
       || metadataOnlyState || connectionOnlyState || queueBlockedAlignmentState || queueUnknownAlignmentState
-      || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
+      || resyncPreviewState || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? (strictBlocked ? createStrictV1ConflictFixture() : createConflictFixture())
       : state === 'conflicts-tombstone' ? createRemoteTombstoneConflictFixture() : null;
     if (state.startsWith('conflicts-design') && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
@@ -575,6 +584,7 @@ export class DemoDashboardMemoryService {
   }
   async resolveConflictWithPlan(_projectId: string): Promise<boolean> { return false; }
   async resyncActiveProject(): Promise<{ success: boolean; conflictDetected: boolean; message: string }> {
+    if (this.resyncPending) return new Promise(() => undefined);
     return {
       success: false,
       conflictDetected: this.conflict !== null,

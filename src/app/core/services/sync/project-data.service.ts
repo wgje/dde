@@ -279,11 +279,16 @@ export class ProjectDataService {
    * 加载完整项目（包含任务和连接）
    * 使用请求限流避免连接池耗尽
    */
-  async loadFullProject(projectId: string, expectedUserId?: string): Promise<Project | null> {
+  async loadFullProject(
+    projectId: string,
+    expectedUserId?: string,
+    signal?: AbortSignal,
+  ): Promise<Project | null> {
     return await this.detailLoader.loadFullProject(
       projectId,
       expectedUserId,
       this.projectDetailDependencies(),
+      { signal },
     );
   }
 

@@ -1,7 +1,7 @@
 import { Injector, computed, runInInjectionContext, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DashboardModalComponent } from './dashboard-modal.component';
+import { DashboardModalComponent, RESYNC_UI_TIMEOUT_MS } from './dashboard-modal.component';
 import { SyncQueueStatusProjectionService } from '../components/sync-queue-status-projection.service';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
@@ -235,6 +235,7 @@ describe('DashboardModalComponent conflict resolution', () => {
       };
     }),
     recoverLegacyTaskUpsertReview: vi.fn(),
+    recoverLegacyBlackBoxReview: vi.fn(),
   };
 
   const authUserId = signal<string | null>('user-1');
@@ -340,6 +341,7 @@ describe('DashboardModalComponent conflict resolution', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     syncCoordinatorMock.probeCloudReachability.mockReset().mockResolvedValue(true);
+    syncCoordinatorMock.resyncActiveProject.mockReset().mockResolvedValue({ success: true, message: '同步完成' });
     retryQueueStateListener = null;
     authUserId.set('user-1');
     actionQueueOwnerLoadState = 'loaded';
@@ -358,6 +360,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     retryQueueMock.getLegacyReviewArchive.mockReset().mockReturnValue([]);
     retryQueueMock.getLegacyReviewExportState.mockReset().mockReturnValue(null);
     retryQueueMock.recoverLegacyTaskUpsertReview.mockReset();
+    retryQueueMock.recoverLegacyBlackBoxReview.mockReset();
     retryQueueMock.archiveLegacyReviewItem.mockReset();
     actionQueueMock.getPendingActionsForProject.mockReset().mockReturnValue([]);
     retryQueueMock.getItems.mockReset().mockReturnValue([]);
@@ -391,6 +394,87 @@ describe('DashboardModalComponent conflict resolution', () => {
     });
 
     component = runInInjectionContext(injector, () => new DashboardModalComponent());
+  });
+
+  it('releases the resync button on a bounded timeout and aborts the operation', async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      syncCoordinatorMock.resyncActiveProject.mockImplementationOnce((options?: { signal?: AbortSignal }) => {
+        signal = options?.signal;
+        return new Promise(() => undefined);
+      });
+
+      const operation = component.resyncProject();
+      expect(component.isResyncing()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(RESYNC_UI_TIMEOUT_MS);
+      await operation;
+
+      expect(signal?.aborted).toBe(true);
+      expect(component.isResyncing()).toBe(false);
+      expect(component.manualSyncResult()).toEqual({
+        title: '同步暂时未完成',
+        message: '云端结果尚未确认，本地数据已保留；请稍后重新同步核对',
+      });
+      expect(toastMock.error).toHaveBeenCalledWith(
+        '同步暂时未完成',
+        '云端结果尚未确认，本地数据已保留；请稍后重新同步核对',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows a friendly state when resync returns no result', async () => {
+    syncCoordinatorMock.resyncActiveProject.mockResolvedValueOnce(null);
+
+    await component.resyncProject();
+
+    expect(component.isResyncing()).toBe(false);
+    expect(component.manualSyncResult()).toEqual({
+      title: '同步未完成',
+      message: '云端状态未能确认，本地数据未改动；请稍后重试',
+    });
+    expect(toastMock.error).toHaveBeenCalledWith(
+      '同步未完成',
+      '云端状态未能确认，本地数据未改动；请稍后重试',
+    );
+  });
+
+  it('shows a friendly state when resync rejects', async () => {
+    syncCoordinatorMock.resyncActiveProject.mockRejectedValueOnce(new Error('network suspended'));
+
+    await component.resyncProject();
+
+    expect(component.isResyncing()).toBe(false);
+    expect(component.manualSyncResult()).toEqual({
+      title: '同步错误',
+      message: '重新同步时发生意外错误，本地数据未改动',
+    });
+    expect(toastMock.error).toHaveBeenCalledWith(
+      '同步错误',
+      '重新同步时发生意外错误，本地数据未改动',
+    );
+  });
+
+  it('shows the service failure message and restores the resync button', async () => {
+    syncCoordinatorMock.resyncActiveProject.mockResolvedValueOnce({
+      success: false,
+      message: '同步读取超时，本地数据未改动；请检查网络后重试',
+    });
+
+    await component.resyncProject();
+
+    expect(component.isResyncing()).toBe(false);
+    expect(component.manualSyncResult()).toEqual({
+      title: '同步失败',
+      message: '同步读取超时，本地数据未改动；请检查网络后重试',
+    });
+    expect(toastMock.error).toHaveBeenCalledWith(
+      '同步失败',
+      '同步读取超时，本地数据未改动；请检查网络后重试',
+    );
   });
 
   it('uses the exact active conflict freshness when a restored conflict demotes its persisted snapshot', async () => {
@@ -2590,6 +2674,62 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(syncCoordinatorMock.probeCloudReachability).toHaveBeenCalledOnce();
   });
 
+  it('manual retry reconciles exported historical evidence before draining either ordinary queue', async () => {
+    const entry = createLegacyReviewEntry();
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
+    retryQueueMock.getLegacyReviewExportState.mockReturnValue({
+      token: 'export-token', ownerUserId: 'user-1', exportedAt: '2026-12-15T00:00:00.000Z',
+      itemCount: 1, digests: [entry.evidenceDigest],
+    });
+    retryQueueMock.recoverLegacyTaskUpsertReview.mockResolvedValueOnce({
+      status: 'unknown', operationId: entry.item.operationId, evidenceDigest: entry.evidenceDigest,
+      reason: 'remote-state-changed',
+    });
+
+    await component.retryAll();
+
+    expect(retryQueueMock.recoverLegacyTaskUpsertReview).toHaveBeenCalledWith({
+      operationId: entry.item.operationId, evidenceDigest: entry.evidenceDigest,
+    });
+    expect(retryQueueMock.recoverLegacyTaskUpsertReview.mock.invocationCallOrder[0]).toBeLessThan(
+      retryQueueMock.processQueue.mock.invocationCallOrder[0],
+    );
+    expect(component.manualSyncResult()?.message).toContain('历史记录已核对 1 条');
+    expect(component.manualSyncResult()?.message).toContain('仍需核对 1 条');
+  });
+
+  it('the prominent sync button runs the queue pipeline instead of only refreshing the project', async () => {
+    TestBed.configureTestingModule({
+      imports: [DashboardModalComponent],
+      providers: conflictModalProviders(),
+    });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    try {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-retry-all"]') as HTMLButtonElement;
+      expect(button).toBeTruthy();
+      expect(button.disabled).toBe(false);
+      expect(button.textContent).toContain('核对并同步');
+      const retrySpy = vi.spyOn(fixture.componentInstance, 'retryAll');
+      button.click();
+      await vi.waitFor(() => expect(retrySpy).toHaveBeenCalledOnce());
+      await retrySpy.mock.results[0]!.value;
+      await fixture.whenStable();
+      expect(retrySpy).toHaveBeenCalledOnce();
+      expect(fixture.componentInstance.queueStorageReady()).toBe(true);
+      expect(fixture.componentInstance.manualSyncResult()).not.toBeNull();
+      expect(retryQueueMock.processQueue).toHaveBeenCalledOnce();
+      expect(actionQueueMock.processQueue).toHaveBeenCalledOnce();
+      expect(syncCoordinatorMock.resyncActiveProject).not.toHaveBeenCalled();
+      expect(syncCoordinatorMock.resyncActiveProject).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
   it('手动同步的连通性探测失败时保留队列并停止重放', async () => {
     syncCoordinatorMock.probeCloudReachability.mockResolvedValueOnce(false);
 
@@ -2856,6 +2996,40 @@ describe('DashboardModalComponent conflict resolution', () => {
 
     expect(component.isRecoverableLegacyTaskUpsert(recoverable)).toBe(true);
     expect(component.isRecoverableLegacyTaskUpsert(foreign)).toBe(false);
+  });
+
+  it('offers safe recovery for current-owner legacy BlackBox upserts', async () => {
+    const entry = createLegacyReviewEntry();
+    entry.item = { ...entry.item, type: 'blackbox', projectId: undefined, data: {
+      ...entry.item.data,
+      id: crypto.randomUUID(),
+      userId: 'user-1',
+      content: '保留的速记',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      date: '2026-12-22',
+      isRead: false,
+      isCompleted: false,
+      isArchived: false,
+      deletedAt: null,
+    } as never };
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
+    retryQueueMock.getLegacyReviewExportState.mockReturnValue({
+      token: 't', ownerUserId: 'user-1', exportedAt: new Date().toISOString(),
+      itemCount: 1, digests: [entry.evidenceDigest],
+    });
+    retryQueueMock.recoverLegacyBlackBoxReview.mockResolvedValueOnce({
+      status: 'settled', operationId: entry.item.operationId,
+      evidenceDigest: entry.evidenceDigest, reviewMarked: true,
+      entryId: entry.item.data.id,
+    });
+    await component.loadQueueDiagnostics();
+    expect(component.isRecoverableLegacyBlackBoxUpsert(entry)).toBe(true);
+    await component.recoverLegacyBlackBoxReviewEntry(entry);
+    expect(component.legacyReviewResult()).toMatchObject({ kind: 'recovered' });
+    expect(retryQueueMock.recoverLegacyBlackBoxReview).toHaveBeenCalledWith({
+      operationId: entry.item.operationId, evidenceDigest: entry.evidenceDigest,
+    });
   });
 
   it('explains an unknown legacy reconciliation without replaying', async () => {

@@ -34,6 +34,9 @@ import {
   type LegacyRetryReviewExportToken,
   type LegacyRetryReviewItem,
   type LegacyReviewArchiveResult,
+  type LegacyBlackBoxReviewRecoveryInput,
+  type LegacyBlackBoxReviewRecoveryResult,
+  type LegacyBlackBoxReviewRecoveryStatus,
   type LegacyTaskUpsertReviewRecoveryInput,
   type LegacyTaskUpsertReviewRecoveryResult,
   type LegacyTaskUpsertReviewRecoveryStatus,
@@ -434,6 +437,215 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     }
   }
 
+  /**
+   * Narrow recovery for owner-scoped, exported legacy BlackBox upserts.
+   * Remote equality settles; only an older remote row with no consumed receipt
+   * may be queued with its original operation identity. An absent row, a
+   * consumed receipt, divergent state, or an unreadable read remains unknown.
+   */
+  async recoverLegacyBlackBoxReview(
+    input: LegacyBlackBoxReviewRecoveryInput,
+  ): Promise<LegacyBlackBoxReviewRecoveryResult> {
+    const operationId = typeof input?.operationId === 'string' ? input.operationId.trim() : '';
+    const evidenceDigest = typeof input?.evidenceDigest === 'string' ? input.evidenceDigest.trim() : '';
+    const failure = (
+      status: LegacyBlackBoxReviewRecoveryStatus,
+      extra: Partial<LegacyBlackBoxReviewRecoveryResult> = {},
+    ): LegacyBlackBoxReviewRecoveryResult => ({ status, operationId, evidenceDigest, ...extra });
+    if (!operationId || !evidenceDigest) return failure('evidence-changed');
+    if (typeof localStorage === 'undefined') return failure('storage-unavailable');
+
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const authFence = this.captureLegacyReviewAuthFence();
+    const isCurrent = (): boolean => this.getCurrentOwnerUserId() === ownerUserId
+      && authFence.length > 0
+      && this.authService.captureAuthIdentityFence?.() === authFence;
+    const read = this.readOwnerLegacyReviewRecords(ownerUserId);
+    if (!read.ok) return failure('storage-unavailable');
+    const targetIndex = this.findLegacyReviewRecordIndex(read.records, operationId, evidenceDigest, ownerUserId);
+    if (typeof targetIndex !== 'number') return failure(targetIndex);
+    const record = read.records[targetIndex];
+    const item = record.item;
+    const blackBoxData = item.type === 'blackbox' ? item.data as BlackBoxEntry : null;
+    if (record.ownerUserId !== ownerUserId || item.sourceUserId !== ownerUserId) return failure('owner-mismatch');
+    if (item.type !== 'blackbox' || item.operation !== 'upsert'
+      || !blackBoxData || !isValidUUID(item.id) || !isValidUUID(blackBoxData.id)
+      || blackBoxData.userId !== ownerUserId || typeof blackBoxData.content !== 'string') {
+      return failure('unsupported');
+    }
+
+    const registry = this.readLegacyReviewExportRegistry(ownerUserId);
+    if (!registry.ok) return failure('storage-unavailable');
+    const exportEntry = findLegacyReviewExportForDigest(registry.exports, evidenceDigest);
+    if (!exportEntry) return failure('not-exported');
+    const reconcile = this.operationHandler?.reconcileLegacyBlackBoxReview;
+    if (!reconcile) return failure('handler-unavailable');
+
+    let lease: LeaseHandle | null = null;
+    if (this.isSyncWriterLeaseRequired()) {
+      lease = await this.acquireSyncWriterLease();
+      if (!lease || lease.mode === 'memory-only') {
+        if (lease) await lease.release().catch(() => undefined);
+        return failure('lease-unavailable');
+      }
+    }
+
+    try {
+      if (!isCurrent()) return failure('owner-changed');
+      let reconciled;
+      try {
+        reconciled = await reconcile({ item, ownerUserId, operationId: item.operationId, evidenceDigest });
+      } catch (error) {
+        this.logger.warn('Legacy BlackBox upsert 核对执行失败，保留隔离证据', {
+          operationId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return failure('reconcile-failed');
+      }
+      if (!isCurrent()) return failure('owner-changed');
+      if (reconciled.status === 'missing') {
+        return failure('cloud-missing', {
+          reason: reconciled.reason,
+          receiptConsumed: reconciled.receiptConsumed,
+        });
+      }
+      if (reconciled.status === 'unknown') return failure('unknown', { reason: reconciled.reason });
+
+      if (reconciled.status === 'settled') {
+        const reviewMarked = await this.markLegacyReviewRecovered(
+          ownerUserId, operationId, evidenceDigest, exportEntry, 'reconciled-settled', authFence,
+        );
+        return failure('settled', { ownerUserId, entryId: item.data.id, reviewMarked, reason: reconciled.reason });
+      }
+
+      const restored = await this.enqueueLegacyReviewItemDurably(item, ownerUserId);
+      if (restored !== 'queued' && restored !== 'already-present') {
+        return failure(restored === 'identity-conflict'
+          ? 'identity-conflict'
+          : restored === 'persistence-failed'
+            ? 'persistence-failed'
+            : restored === 'owner-changed' ? 'owner-changed' : 'storage-unavailable');
+      }
+      if (!isCurrent()) return failure('owner-changed', { queued: true });
+      const reviewMarked = await this.markLegacyReviewRecovered(
+        ownerUserId, operationId, evidenceDigest, exportEntry, 'replay-queued', authFence,
+      );
+      return failure('replay-queued', {
+        ownerUserId, entryId: item.data.id, queued: true, reviewMarked, reason: reconciled.reason,
+      });
+    } finally {
+      if (lease) await lease.release().catch(() => undefined);
+    }
+  }
+
+  /** Explicitly restore a retained local BlackBox entry as a new cloud operation. */
+  async restoreLegacyBlackBoxReview(
+    input: LegacyBlackBoxReviewRecoveryInput,
+  ): Promise<LegacyBlackBoxReviewRecoveryResult> {
+    const operationId = typeof input?.operationId === 'string' ? input.operationId.trim() : '';
+    const evidenceDigest = typeof input?.evidenceDigest === 'string' ? input.evidenceDigest.trim() : '';
+    const failure = (
+      status: LegacyBlackBoxReviewRecoveryStatus,
+      extra: Partial<LegacyBlackBoxReviewRecoveryResult> = {},
+    ): LegacyBlackBoxReviewRecoveryResult => ({ status, operationId, evidenceDigest, ...extra });
+    if (!operationId || !evidenceDigest) return failure('evidence-changed');
+    if (typeof localStorage === 'undefined') return failure('storage-unavailable');
+
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const authFence = this.captureLegacyReviewAuthFence();
+    const isCurrent = (): boolean => this.getCurrentOwnerUserId() === ownerUserId
+      && authFence.length > 0
+      && this.authService.captureAuthIdentityFence?.() === authFence;
+    const read = this.readOwnerLegacyReviewRecords(ownerUserId);
+    if (!read.ok) return failure('storage-unavailable');
+    const targetIndex = this.findLegacyReviewRecordIndex(read.records, operationId, evidenceDigest, ownerUserId);
+    if (typeof targetIndex !== 'number') return failure(targetIndex);
+    const record = read.records[targetIndex];
+    const item = record.item;
+    const entry = item.type === 'blackbox' ? item.data as BlackBoxEntry : null;
+    if (record.ownerUserId !== ownerUserId || item.sourceUserId !== ownerUserId) return failure('owner-mismatch');
+    if (item.type !== 'blackbox' || item.operation !== 'upsert' || !entry
+      || !isValidUUID(item.id) || !isValidUUID(entry.id)
+      || entry.userId !== ownerUserId || typeof entry.content !== 'string' || entry.deletedAt != null) {
+      return failure('unsupported');
+    }
+
+    const registry = this.readLegacyReviewExportRegistry(ownerUserId);
+    if (!registry.ok) return failure('storage-unavailable');
+    const exportEntry = findLegacyReviewExportForDigest(registry.exports, evidenceDigest);
+    if (!exportEntry) return failure('not-exported');
+    const reconcile = this.operationHandler?.reconcileLegacyBlackBoxReview;
+    if (!reconcile) return failure('handler-unavailable');
+
+    let lease: LeaseHandle | null = null;
+    if (this.isSyncWriterLeaseRequired()) {
+      lease = await this.acquireSyncWriterLease();
+      if (!lease || lease.mode === 'memory-only') {
+        if (lease) await lease.release().catch(() => undefined);
+        return failure('lease-unavailable');
+      }
+    }
+    const hasWriterLease = (): boolean => lease?.signal?.aborted !== true;
+
+    try {
+      if (!isCurrent()) return failure('owner-changed');
+      if (!hasWriterLease()) return failure('lease-unavailable');
+      let reconciled;
+      try {
+        reconciled = await reconcile({ item, ownerUserId, operationId, evidenceDigest });
+      } catch {
+        return failure('reconcile-failed');
+      }
+      if (!isCurrent()) return failure('owner-changed');
+      if (!hasWriterLease()) return failure('lease-unavailable');
+      if (reconciled.status !== 'missing') {
+        return failure(reconciled.status === 'unknown' ? 'unknown' : 'identity-conflict', {
+          reason: reconciled.reason ?? 'remote-state-changed',
+        });
+      }
+
+      const existing = this.findItemForOwner('blackbox', entry.id, ownerUserId);
+      if (existing) {
+        return failure('already-queued', { entryId: entry.id, newOperationId: existing.operationId, queued: true });
+      }
+
+      const newOperationId = crypto.randomUUID();
+      const { lastFailure: _lastFailure, actionQueueSupersessions: _supersessions, ...baseItem } = item;
+      const newItem: RetryQueueItem = {
+        ...baseItem,
+        id: crypto.randomUUID(),
+        operationId: newOperationId,
+        data: {
+          ...entry,
+          updatedAt: new Date().toISOString(),
+          syncStatus: 'pending',
+          clientOperationId: newOperationId,
+        },
+        sourceUserId: ownerUserId,
+        retryCount: 0,
+        createdAt: Date.now(),
+      };
+      const queued = await this.enqueueLegacyReviewItemDurably(newItem, ownerUserId);
+      if (queued !== 'queued' && queued !== 'already-present') {
+        return failure(queued === 'owner-changed' ? 'owner-changed'
+          : queued === 'identity-conflict' ? 'identity-conflict'
+            : queued === 'persistence-failed' ? 'persistence-failed'
+              : queued === 'persistence-unknown' ? 'persistence-unknown' : 'storage-unavailable');
+      }
+      if (!isCurrent()) return failure('owner-changed', { queued: true, newOperationId });
+      if (!hasWriterLease()) return failure('lease-unavailable', { queued: true, newOperationId });
+
+      const reviewMarked = await this.markLegacyReviewRecovered(
+        ownerUserId, operationId, evidenceDigest, exportEntry, 'restored-as-new', authFence, newOperationId,
+      );
+      return failure('restore-queued', {
+        ownerUserId, entryId: entry.id, newOperationId, queued: true, reviewMarked,
+      });
+    } finally {
+      if (lease) await lease.release().catch(() => undefined);
+    }
+  }
+
   private captureLegacyReviewAuthFence(): string {
     try {
       const capture = this.authService.captureAuthIdentityFence;
@@ -449,8 +661,9 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     operationId: string,
     evidenceDigest: string,
     exportEntry: LegacyReviewExportEntry,
-    reason: 'reconciled-settled' | 'replay-queued',
+    reason: 'reconciled-settled' | 'replay-queued' | 'restored-as-new',
     authFence: string,
+    replacementOperationId?: string,
   ): Promise<boolean> {
     return await localBackupUiRestoreWriterQuiescence.runAsync(ownerUserId, 'retry-queue', async () => {
       if (this.getCurrentOwnerUserId() !== ownerUserId
@@ -475,6 +688,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
         target,
         exportEntry,
         reason,
+        replacementOperationId,
       ).archived;
     });
   }
@@ -1014,12 +1228,16 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
     target: LegacyRetryReviewItem,
     exportEntry: LegacyReviewExportEntry,
     markReason = target.reason,
+    replacementOperationId?: string,
   ): LegacyReviewArchiveResult {
     const marksRead = this.readLegacyReviewArchiveMarks(ownerUserId);
     if (!marksRead.ok) return archiveFailure('archive-corrupt', operationId);
 
     const already = marksRead.marks.find(mark => mark.evidenceDigest === evidenceDigest);
     if (already) {
+      if (already.replacementOperationId !== replacementOperationId) {
+        return archiveFailure('identity-conflict', operationId);
+      }
       this.refreshLegacyReviewCount();
       return { archived: true, reason: 'archived', operationId, archivedAt: already.archivedAt };
     }
@@ -1030,6 +1248,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       operationId: typeof target.item.operationId === 'string' && target.item.operationId.length > 0
         ? target.item.operationId
         : operationId,
+      ...(replacementOperationId ? { replacementOperationId } : {}),
       id: target.item.id,
       reason: markReason,
       quarantinedAt: target.quarantinedAt,

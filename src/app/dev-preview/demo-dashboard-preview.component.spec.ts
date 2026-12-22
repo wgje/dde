@@ -2,7 +2,7 @@ import { ConflictModalComponent } from '../shared/modals/conflict-modal.componen
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { By } from '@angular/platform-browser';
-import { DashboardModalComponent } from '../shared/modals/dashboard-modal.component';
+import { DashboardModalComponent, RESYNC_UI_TIMEOUT_MS } from '../shared/modals/dashboard-modal.component';
 import { ConflictTaskDiffComponent } from '../shared/components/conflict-task-diff.component';
 import { DemoDashboardPreviewComponent } from './demo-dashboard-preview.component';
 import { DemoDashboardMemoryService } from './demo-dashboard-preview.providers';
@@ -59,6 +59,95 @@ describe('DemoDashboardPreviewComponent', () => {
       fixture.destroy();
     } finally { network.mockRestore(); }
   });
+
+  it('restores the real resync button after the bounded preview timeout', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const fixture = await render('resync-timeout-before');
+    try {
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-conflict-refresh"]') as HTMLButtonElement;
+      expect(button.textContent).toContain('重新读取云端');
+      vi.useFakeTimers();
+      button.click();
+      fixture.detectChanges();
+      expect(button.disabled).toBe(true);
+      expect(button.textContent).toContain('正在读取');
+
+      await vi.advanceTimersByTimeAsync(RESYNC_UI_TIMEOUT_MS);
+      fixture.detectChanges();
+      expect(button.disabled).toBe(false);
+      expect(button.textContent).toContain('重新读取云端');
+      expect(fixture.componentInstance.memory.message()).toContain('云端结果尚未确认');
+      expect(fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]')?.textContent)
+        .toContain('同步暂时未完成');
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      fixture.destroy();
+      network.mockRestore();
+    }
+  });
+
+  it('mounts the resync-unconfirmed result without starting synchronization', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const fixture = await render('resync-timeout-result');
+    try {
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-conflict-refresh"]') as HTMLButtonElement;
+      expect(button.disabled).toBe(false);
+      expect(button.textContent).toContain('重新读取云端');
+      expect(fixture.componentInstance.memory.message()).toContain('云端结果尚未确认');
+      expect(fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]')?.textContent)
+        .toContain('云端结果尚未确认');
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+    }
+  });
+
+  it('mounts the manual historical-review result without executing a remote write', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const fixture = await render('review-sync-result');
+    try {
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-retry-all"]') as HTMLButtonElement;
+      expect(button).toBeTruthy();
+      expect(button.textContent).toContain('核对并同步');
+      expect(fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]')?.textContent)
+        .toContain('历史记录已核对 1 条');
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+    }
+  });
+
+  it('reconciles exported historical evidence through the real sync button using preview memory only', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('review-sync-before');
+    try {
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      const recovery = vi.spyOn(fixture.componentInstance.memory, 'recoverLegacyTaskUpsertReview');
+      const process = vi.spyOn(fixture.componentInstance.memory, 'processQueue');
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-retry-all"]') as HTMLButtonElement;
+      expect(button).toBeTruthy();
+      expect(button.textContent).toContain('核对并同步');
+      button.click();
+      await vi.waitFor(() => expect(dashboard.isRetrying()).toBe(false));
+      fixture.detectChanges();
+      expect(recovery).toHaveBeenCalledOnce();
+      expect(process).toHaveBeenCalledTimes(2);
+      expect(dashboard.manualSyncResult()?.message).toContain('历史记录已核对 1 条');
+      expect(dashboard.manualSyncResult()?.message).toContain('云端匹配 1 条');
+      expect(fixture.componentInstance.memory.getLegacyReviewArchive()).toHaveLength(1);
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      storage.mockRestore();
+    }
+  });
+
   it.each(['conflicts-dark', 'conflicts-empty-dark', 'conflicts-empty-light'])(
     'mounts the themed real conflict surface in %s', async state => {
       const fixture = await render(state);
@@ -309,7 +398,7 @@ describe('DemoDashboardPreviewComponent', () => {
   it('keeps conflict header actions compact and exposes the queue entry', async () => {
     const fixture = await render('conflicts');
     const close = fixture.nativeElement.querySelector('[data-testid="dashboard-close"]') as HTMLButtonElement;
-    const resync = fixture.nativeElement.querySelector('[data-testid="dashboard-resync"]') as HTMLButtonElement;
+    const resync = fixture.nativeElement.querySelector('[data-testid="dashboard-conflict-refresh"]') as HTMLButtonElement;
     expect(fixture.nativeElement.textContent).toContain('同步冲突');
     expect(close.classList.contains('conflict-icon-button')).toBe(true);
     expect(close.getAttribute('aria-label')).toBe('关闭');
@@ -1109,12 +1198,14 @@ describe('DemoDashboardPreviewComponent', () => {
     const fixture = await render('queue');
     const storageWrite = vi.spyOn(Storage.prototype, 'setItem');
     const network = vi.spyOn(globalThis, 'fetch');
+    const process = vi.spyOn(fixture.componentInstance.memory, 'processQueue');
     const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
       .find(item => item.textContent?.includes('立即同步'));
     expect(button).toBeTruthy();
     expect(fixture.componentInstance.memory.queueSize()).toBe(2);
     button!.click();
-    await fixture.whenStable();
+    await vi.waitFor(() => expect(process).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fixture.componentInstance.memory.queueSize()).toBe(0));
     fixture.detectChanges();
     expect(fixture.componentInstance.memory.queueSize()).toBe(0);
     expect(fixture.nativeElement.textContent).toContain('当前没有待处理操作');

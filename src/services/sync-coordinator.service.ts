@@ -21,7 +21,11 @@ import { SimpleSyncService, RetryQueueService, SyncStateService, ProjectDataServ
 import { ActionQueueService } from './action-queue.service';
 import { ActionQueueProcessorsService } from './action-queue-processors.service';
 import { DeltaSyncCoordinatorService } from './delta-sync-coordinator.service';
-import { ProjectSyncOperationsService, type ProjectResyncResult } from './project-sync-operations.service';
+import {
+  ProjectSyncOperationsService,
+  type ProjectResyncOptions,
+  type ProjectResyncResult,
+} from './project-sync-operations.service';
 import { type ConflictResolutionPlan } from './conflict-resolution.types';
 import { AuthService } from './auth.service';
 import { AUTH_CONFIG } from '../config/auth.config';
@@ -604,10 +608,11 @@ export class SyncCoordinatorService {
    * 
    * @returns 同步结果
    */
-  async resyncActiveProject(): Promise<ProjectResyncResult> {
+  async resyncActiveProject(options: ProjectResyncOptions = {}): Promise<ProjectResyncResult> {
     // Sprint 9 技术债务修复：委托给 ProjectSyncOperationsService
     return this.projectSyncOps.resyncActiveProject(
-      (projectId) => this.getTaskTombstones(projectId)
+      (projectId, signal) => this.getTaskTombstones(projectId, signal),
+      options,
     );
   }
 
@@ -783,8 +788,8 @@ export class SyncCoordinatorService {
     return this.taskSyncOps.getTombstoneIds(projectId);
   }
 
-  private async getTaskTombstones(projectId: string): Promise<TaskTombstones> {
-    const result = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId);
+  private async getTaskTombstones(projectId: string, signal?: AbortSignal): Promise<TaskTombstones> {
+    const result = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId, signal);
     return createTaskTombstoneSnapshot(result.ids, result.deletedAtByTaskId);
   }
   

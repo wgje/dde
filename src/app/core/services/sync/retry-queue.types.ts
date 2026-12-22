@@ -164,6 +164,7 @@ export type LegacyReviewArchiveReason =
   | 'archive-corrupt'
   | 'archive-capacity'
   | 'archive-write-failed'
+  | 'identity-conflict'
   | 'review-write-failed';
 
 export interface LegacyReviewArchiveResult {
@@ -192,9 +193,17 @@ export interface LegacyTaskUpsertReviewReconcileInput {
   evidenceDigest: string;
 }
 
+export type LegacyBlackBoxReviewReconcileInput = LegacyTaskUpsertReviewReconcileInput;
+
 export type LegacyTaskUpsertReviewReconcileResult =
   | { status: 'settled'; reason?: string }
   | { status: 'replay'; reason?: string }
+  | { status: 'unknown'; reason?: string };
+
+export type LegacyBlackBoxReviewReconcileResult =
+  | { status: 'settled'; reason?: string }
+  | { status: 'replay'; reason?: string }
+  | { status: 'missing'; receiptConsumed: boolean; reason?: string }
   | { status: 'unknown'; reason?: string };
 
 export interface LegacyTaskUpsertReviewRecoveryInput {
@@ -214,6 +223,7 @@ export type LegacyTaskUpsertReviewRecoveryStatus =
   | 'not-exported'
   | 'lease-unavailable'
   | 'persistence-failed'
+  | 'persistence-unknown'
   | 'identity-conflict'
   | 'already-queued'
   | 'storage-unavailable'
@@ -225,6 +235,7 @@ export type LegacyReviewQueueRestoreResult =
   | 'already-present'
   | 'identity-conflict'
   | 'persistence-failed'
+  | 'persistence-unknown'
   | 'owner-changed'
   | 'storage-unavailable';
 
@@ -237,6 +248,17 @@ export interface LegacyTaskUpsertReviewRecoveryResult {
   queued?: boolean;
   reviewMarked?: boolean;
   reason?: string;
+}
+
+export interface LegacyBlackBoxReviewRecoveryInput extends LegacyTaskUpsertReviewRecoveryInput {}
+
+export type LegacyBlackBoxReviewRecoveryStatus = LegacyTaskUpsertReviewRecoveryStatus | 'cloud-missing' | 'restore-queued' | 'already-queued';
+
+export interface LegacyBlackBoxReviewRecoveryResult extends Omit<LegacyTaskUpsertReviewRecoveryResult, 'taskId' | 'status'> {
+  status: LegacyBlackBoxReviewRecoveryStatus;
+  entryId?: string;
+  newOperationId?: string;
+  receiptConsumed?: boolean;
 }
 
 /**
@@ -282,6 +304,10 @@ export interface RetryOperationHandler {
   reconcileLegacyTaskUpsertReview?(
     input: LegacyTaskUpsertReviewReconcileInput,
   ): Promise<LegacyTaskUpsertReviewReconcileResult>;
+  /** Explicit owner-scoped reconciliation for quarantined BlackBox upserts. */
+  reconcileLegacyBlackBoxReview?(
+    input: LegacyBlackBoxReviewReconcileInput,
+  ): Promise<LegacyBlackBoxReviewReconcileResult>;
   isSessionExpired(): boolean;
   isOnline(): boolean;
   onProcessingStateChange(processing: boolean, pendingCount: number): void;

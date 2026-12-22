@@ -341,6 +341,8 @@ const LEGACY_RETRY_REVIEW_ARCHIVE_MAX_MARKS = 500;
 export interface LegacyRetryReviewArchiveMark {
   evidenceDigest: string;
   operationId: string;
+  /** New, user-authorized operation that replaced an unverifiable legacy write. */
+  replacementOperationId?: string;
   id: string;
   reason: string;
   quarantinedAt: string;
@@ -362,6 +364,9 @@ export function isLegacyRetryReviewArchiveMark(value: unknown): value is LegacyR
   return typeof value['evidenceDigest'] === 'string'
     && LEGACY_RETRY_REVIEW_DIGEST_PATTERN.test(value['evidenceDigest'])
     && typeof value['operationId'] === 'string' && value['operationId'].length > 0
+    && (value['replacementOperationId'] === undefined
+      || (typeof value['replacementOperationId'] === 'string'
+        && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value['replacementOperationId'])))
     && typeof value['id'] === 'string' && value['id'].length > 0
     && typeof value['reason'] === 'string'
     && typeof value['quarantinedAt'] === 'string'

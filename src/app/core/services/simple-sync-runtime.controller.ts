@@ -15,6 +15,8 @@ import type { TaskWriteIntent } from '../../../services/sync-rpc-client.service'
 import type {
   ConnectivityRecoveryService,
   RealtimePollingService,
+  LegacyBlackBoxReviewReconcileInput,
+  LegacyBlackBoxReviewReconcileResult,
   LegacyTaskUpsertReviewReconcileInput,
   LegacyTaskUpsertReviewReconcileResult,
   RetryOperationHandler,
@@ -167,6 +169,7 @@ export class SimpleSyncRuntimeController {
         this.deps.pushTask(task, pid, false, true, sourceUserId, false, writeIntent, operationId),
       reconcileUnknownOutcome: (item) => this.reconcileUnknownOutcomeRetryItem(item),
       reconcileLegacyTaskUpsertReview: input => this.reconcileLegacyTaskUpsertReview(input),
+      reconcileLegacyBlackBoxReview: input => this.reconcileLegacyBlackBoxReview(input),
       deleteTask: (tid, pid, sourceUserId, fromRetryQueue, baseUpdatedAt, operationId) =>
         this.deps.deleteTask(tid, pid, sourceUserId, fromRetryQueue ?? true, baseUpdatedAt, operationId),
       pushProject: (
@@ -330,6 +333,26 @@ export class SimpleSyncRuntimeController {
       item.projectId,
     );
     return { status };
+  }
+
+  private async reconcileLegacyBlackBoxReview(
+    input: LegacyBlackBoxReviewReconcileInput,
+  ): Promise<LegacyBlackBoxReviewReconcileResult> {
+    const item = input.item;
+    if (item.type !== 'blackbox' || item.operation !== 'upsert'
+      || input.operationId !== item.operationId || input.ownerUserId !== item.sourceUserId) {
+      return { status: 'unknown', reason: 'unsupported-identity' };
+    }
+    if (this.deps.syncState().sessionExpired) return { status: 'unknown', reason: 'session-expired' };
+    if (!this.deps.state().isOnline || this.deps.supabase.isOfflineMode()) {
+      return { status: 'unknown', reason: 'offline' };
+    }
+    const status = await this.deps.blackBoxSync.reconcileLegacyReviewEntry(
+      item.data as BlackBoxEntry,
+      input.ownerUserId,
+      input.operationId,
+    );
+    return typeof status === 'string' ? { status } : status;
   }
 
   private async handleProjectRetry(

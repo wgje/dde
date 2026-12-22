@@ -604,4 +604,163 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
       syncStatus: 'pending',
     }));
   });
+
+  it('should settle a legacy review when the owner-scoped remote row is equivalent', async () => {
+    const entry = createEntry({ id: crypto.randomUUID(), syncStatus: 'pending' });
+    const remoteRow = {
+      id: entry.id, project_id: null, user_id: 'user-1', content: entry.content,
+      focus_meta: null, date: entry.date, created_at: entry.createdAt,
+      updated_at: '2026-03-04T00:00:03.000Z', is_read: entry.isRead,
+      is_completed: entry.isCompleted, is_archived: entry.isArchived,
+      snooze_until: null, snooze_count: 0, deleted_at: null,
+    };
+    const receiptQuery = createPreflightQuery(vi.fn(async () => ({ data: null, error: null })));
+    const remoteQuery = createPreflightQuery(vi.fn(async () => ({ data: remoteRow, error: null })));
+    const from = vi.fn((table: string) => ({
+      select: vi.fn(() => table === 'sync_operation_log' ? receiptQuery : remoteQuery),
+    }));
+    const supabase = TestBed.inject(SupabaseClientService) as unknown as {
+      clientAsync: ReturnType<typeof vi.fn>;
+    };
+    supabase.clientAsync.mockResolvedValue({ from });
+
+    const operationId = crypto.randomUUID();
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toBe('settled');
+    expect(receiptQuery.eq).toHaveBeenCalledWith('user_id', 'user-1');
+    expect(receiptQuery.eq).toHaveBeenCalledWith('operation_id', operationId);
+    expect(remoteQuery.eq).toHaveBeenCalledWith('user_id', 'user-1');
+    expect(remoteQuery.eq).toHaveBeenCalledWith('id', entry.id);
+  });
+
+  it('keeps legacy review unknown when the owner-scoped remote read fails', async () => {
+    const entry = createEntry({ id: crypto.randomUUID(), syncStatus: 'pending' });
+    const receiptQuery = createPreflightQuery(vi.fn(async () => ({ data: null, error: null })));
+    const remoteQuery = createPreflightQuery(vi.fn(async () => ({ data: null, error: new Error('timeout') })));
+    const from = vi.fn((table: string) => ({
+      select: vi.fn(() => table === 'sync_operation_log' ? receiptQuery : remoteQuery),
+    }));
+    const supabase = TestBed.inject(SupabaseClientService) as unknown as {
+      clientAsync: ReturnType<typeof vi.fn>;
+    };
+    supabase.clientAsync.mockResolvedValue({ from });
+
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toBe('unknown');
+  });
+
+  it('reports remote-missing only when both the receipt and remote entity are absent', async () => {
+    const entry = createEntry({ id: crypto.randomUUID(), syncStatus: 'pending' });
+    const receiptQuery = createPreflightQuery(vi.fn(async () => ({ data: null, error: null })));
+    const remoteQuery = createPreflightQuery(vi.fn(async () => ({ data: null, error: null })));
+    const from = vi.fn((table: string) => ({
+      select: vi.fn(() => table === 'sync_operation_log' ? receiptQuery : remoteQuery),
+    }));
+    const supabase = TestBed.inject(SupabaseClientService) as unknown as {
+      clientAsync: ReturnType<typeof vi.fn>;
+    };
+    supabase.clientAsync.mockResolvedValue({ from });
+
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toEqual({
+      status: 'missing', receiptConsumed: false, reason: 'remote-row-absent',
+    });
+  });
+
+  it('allows an explicit new operation when a consumed receipt exists but its current remote row is absent', async () => {
+    const entry = createEntry({ id: crypto.randomUUID(), syncStatus: 'pending' });
+    const operationId = crypto.randomUUID();
+    const receiptQuery = createPreflightQuery(vi.fn(async () => ({
+      data: { operation_id: operationId, user_id: 'user-1', entity_type: 'blackbox', entity_id: entry.id, status: 'applied' },
+      error: null,
+    })));
+    const remoteQuery = createPreflightQuery(vi.fn(async () => ({ data: null, error: null })));
+    const from = vi.fn((table: string) => ({
+      select: vi.fn(() => table === 'sync_operation_log' ? receiptQuery : remoteQuery),
+    }));
+    const supabase = TestBed.inject(SupabaseClientService) as unknown as {
+      clientAsync: ReturnType<typeof vi.fn>;
+    };
+    supabase.clientAsync.mockResolvedValue({ from });
+
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toEqual({
+      status: 'missing', receiptConsumed: true, reason: 'applied',
+    });
+    expect(from.mock.calls.map(([table]) => table)).toEqual(['sync_operation_log', 'black_box_entries']);
+  });
+
+  it('replays only an unconsumed UUID operation when its remote baseline is strictly older', async () => {
+    const entry = createEntry({
+      id: crypto.randomUUID(), syncStatus: 'pending', updatedAt: '2026-03-04T00:00:04.000Z',
+    });
+    const remoteRow = {
+      id: entry.id, project_id: null, user_id: 'user-1', content: entry.content + ' remote',
+      focus_meta: null, date: entry.date, created_at: entry.createdAt,
+      updated_at: '2026-03-04T00:00:03.000Z', is_read: entry.isRead,
+      is_completed: entry.isCompleted, is_archived: entry.isArchived,
+      snooze_until: null, snooze_count: 0, deleted_at: null,
+    };
+    const receiptQuery = createPreflightQuery(vi.fn(async () => ({ data: null, error: null })));
+    const remoteQuery = createPreflightQuery(vi.fn(async () => ({ data: remoteRow, error: null })));
+    const from = vi.fn((table: string) => ({
+      select: vi.fn(() => table === 'sync_operation_log' ? receiptQuery : remoteQuery),
+    }));
+    const supabase = TestBed.inject(SupabaseClientService) as unknown as {
+      clientAsync: ReturnType<typeof vi.fn>;
+    };
+    supabase.clientAsync.mockResolvedValue({ from });
+
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toBe('replay');
+    expect(from.mock.calls.map(([table]) => table)).toEqual(['sync_operation_log', 'black_box_entries']);
+  });
+
+  it('does not query the UUID receipt table for a legacy non-UUID operationId and never replays it', async () => {
+    const entry = createEntry({
+      id: crypto.randomUUID(), syncStatus: 'pending', updatedAt: '2026-03-04T00:00:04.000Z',
+    });
+    const remoteRow = {
+      id: entry.id, project_id: null, user_id: 'user-1', content: entry.content + ' remote',
+      focus_meta: null, date: entry.date, created_at: entry.createdAt,
+      updated_at: '2026-03-04T00:00:03.000Z', is_read: entry.isRead,
+      is_completed: entry.isCompleted, is_archived: entry.isArchived,
+      snooze_until: null, snooze_count: 0, deleted_at: null,
+    };
+    const remoteQuery = createPreflightQuery(vi.fn(async () => ({ data: remoteRow, error: null })));
+    const from = vi.fn(() => ({ select: vi.fn(() => remoteQuery) }));
+    const supabase = TestBed.inject(SupabaseClientService) as unknown as {
+      clientAsync: ReturnType<typeof vi.fn>;
+    };
+    supabase.clientAsync.mockResolvedValue({ from });
+
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', 'legacy-operation-id'))
+      .resolves.toBe('unknown');
+    expect(from).toHaveBeenCalledTimes(1);
+    expect(from).toHaveBeenCalledWith('black_box_entries');
+  });
+
+  it('does not replay a blackbox operation whose server receipt already consumed the operationId', async () => {
+    const entry = createEntry({
+      id: crypto.randomUUID(), syncStatus: 'pending', updatedAt: '2026-03-04T00:00:04.000Z',
+    });
+    const operationId = crypto.randomUUID();
+    const receipt = {
+      operation_id: operationId, user_id: 'user-1', entity_type: 'blackbox',
+      entity_id: entry.id, status: 'applied',
+    };
+    const remoteRow = {
+      id: entry.id, project_id: null, user_id: 'user-1', content: `${entry.content} remote`,
+      focus_meta: null, date: entry.date, created_at: entry.createdAt,
+      updated_at: '2026-03-04T00:00:03.000Z', is_read: entry.isRead,
+      is_completed: entry.isCompleted, is_archived: entry.isArchived,
+      snooze_until: null, snooze_count: 0, deleted_at: null,
+    };
+    const receiptQuery = createPreflightQuery(vi.fn(async () => ({ data: receipt, error: null })));
+    const remoteQuery = createPreflightQuery(vi.fn(async () => ({ data: remoteRow, error: null })));
+    const from = vi.fn((table: string) => ({
+      select: vi.fn(() => table === 'sync_operation_log' ? receiptQuery : remoteQuery),
+    }));
+    const supabase = TestBed.inject(SupabaseClientService) as unknown as {
+      clientAsync: ReturnType<typeof vi.fn>;
+    };
+    supabase.clientAsync.mockResolvedValue({ from });
+
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toBe('unknown');
+  });
 }

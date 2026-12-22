@@ -201,8 +201,8 @@ export class TaskSyncOperationsService {
     return await this.queryOps.getTombstoneIds(projectId);
   }
 
-  async getTombstoneIdsWithStatus(projectId: string): Promise<TombstoneQueryResult> {
-    return await this.queryOps.getTombstoneIdsWithStatus(projectId);
+  async getTombstoneIdsWithStatus(projectId: string, signal?: AbortSignal): Promise<TombstoneQueryResult> {
+    return await this.queryOps.getTombstoneIdsWithStatus(projectId, signal);
   }
 
   getLocalTombstones(projectId: string): Set<string> {

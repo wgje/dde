@@ -59,6 +59,7 @@ import type {
   LegacyRetryReviewExportSnapshot,
   LegacyRetryReviewExportToken,
   LegacyReviewArchiveResult,
+  LegacyBlackBoxReviewRecoveryResult,
   LegacyTaskUpsertReviewRecoveryResult,
   RetryQueueItem,
 } from '../../core/services/sync/retry-queue.types';
@@ -70,6 +71,16 @@ import { DisasterBackupService } from '../../../services/disaster-backup.service
 import type { LegacyRetryReviewDeviceState } from '../../../services/legacy-retry-review-backup.helpers';
 import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
 import { SyncQueueStatusProjectionService } from '../components/sync-queue-status-projection.service';
+import { TIMEOUT_CONFIG } from '../../../config/timeout.config';
+
+export const RESYNC_UI_TIMEOUT_MS = TIMEOUT_CONFIG.HEAVY + TIMEOUT_CONFIG.QUICK;
+
+class ResyncUiTimeoutError extends Error {
+  constructor() {
+    super('resync-ui-timeout');
+    this.name = 'ResyncUiTimeoutError';
+  }
+}
 
 interface ManualSyncResult {
   title: string;
@@ -632,6 +643,7 @@ export class DashboardModalComponent implements OnInit {
   readonly legacyReviewReadError = signal<string | null>(null);
   readonly legacyReviewBusyOperationId = signal<string | null>(null);
   readonly legacyReviewResult = signal<LegacyReviewUiResult | null>(null);
+  readonly legacyReviewRestorableOperationId = signal<string | null>(null);
   readonly showLegacyReviewArchive = signal(false);
   readonly legacyReviewCount = computed(() => {
     const projection = this.readLegacyReviewProjection();
@@ -923,7 +935,7 @@ export class DashboardModalComponent implements OnInit {
   }
 
   async retryAll(): Promise<void> {
-    if (this.isRetrying() || this.isProcessing() || this.checkingLocalStorage()) return;
+    if (this.isRetrying() || this.isProcessing() || this.checkingLocalStorage() || this.legacyReviewBusyOperationId()) return;
     if (!this.queueStorageReady()) {
       this.manualSyncResult.set({
         title: '本地队列待确认',
@@ -966,6 +978,13 @@ export class DashboardModalComponent implements OnInit {
         await this.actionQueue.requestProjectConflictHandoffRecoveryAndWait();
         if (!isCurrent()) return;
       }
+      // Quarantined records sit outside both ordinary queues. Reconcile exported
+      // records first so manual sync cannot finish while actionable evidence is idle.
+      this.manualSyncStage.set('正在核对历史记录…');
+      await this.loadQueueDiagnostics();
+      if (!isCurrent()) return;
+      const legacyReviewResult = await this.reconcileExportedLegacyReviewEvidence(isCurrent);
+      if (!isCurrent()) return;
       this.manualSyncStage.set('正在重试未确认更改…');
       const retryResult = await this.retryQueue.processQueue(undefined, true);
       if (!isCurrent()) return;
@@ -1031,10 +1050,16 @@ export class DashboardModalComponent implements OnInit {
       };
       const explanations = [...new Set([...reasons].map(reason => labels[reason] ?? '仍有操作等待核对'))];
       const unresolved = this.conflictCount() + this.deadLetterCount() + this.legacyReviewCount();
+      const legacyReviewMessage = legacyReviewResult.checked > 0
+        ? `历史记录已核对 ${legacyReviewResult.checked} 条：云端匹配 ${legacyReviewResult.settled} 条，待同步 ${legacyReviewResult.queued} 条，仍需核对 ${legacyReviewResult.unresolved} 条。`
+        : legacyReviewResult.skipped > 0
+          ? `${legacyReviewResult.skipped} 条历史记录暂不能自动核对，原始证据仍保留。`
+          : '';
       this.manualSyncResult.set({
         title: confirmed > 0 ? `本次已同步 ${confirmed} 项` : remaining > 0 ? '同步暂未推进' : '本轮处理结束',
         message: [remaining > 0 ? `仍有 ${remaining} 项待同步。` : '当前待同步队列为空。',
           explanations.length ? `${explanations.join('；')}。` : remaining > 0 ? '请展开队列明细查看最近状态。' : '',
+          legacyReviewMessage,
           unresolved > 0 ? `另有 ${unresolved} 项冲突、失败或历史记录待核对。` : '',
         ].filter(Boolean).join(''),
         requiresConflictReview: this.conflictCount() > 0,
@@ -1046,6 +1071,52 @@ export class DashboardModalComponent implements OnInit {
       this.manualSyncStage.set(null);
       this.isRetrying.set(false);
     }
+  }
+
+  private async reconcileExportedLegacyReviewEvidence(isCurrent: () => boolean): Promise<{
+    checked: number;
+    settled: number;
+    queued: number;
+    unresolved: number;
+    skipped: number;
+  }> {
+    const summary = { checked: 0, settled: 0, queued: 0, unresolved: 0, skipped: 0 };
+    for (const entry of [...this.legacyReviewEntries()]) {
+      if (!isCurrent()) break;
+      const task = this.canRecoverLegacyEntry(entry);
+      const blackbox = this.canRecoverLegacyBlackBoxEntry(entry);
+      if (!task && !blackbox) {
+        summary.skipped += 1;
+        continue;
+      }
+
+      const operationId = entry.item.operationId;
+      this.legacyReviewBusyOperationId.set(operationId);
+      summary.checked += 1;
+      try {
+        const result = task
+          ? await this.retryQueue.recoverLegacyTaskUpsertReview!({ operationId, evidenceDigest: entry.evidenceDigest })
+          : await this.retryQueue.recoverLegacyBlackBoxReview!({ operationId, evidenceDigest: entry.evidenceDigest });
+        if (!isCurrent()) {
+          summary.unresolved += 1;
+          break;
+        }
+        if (result.status === 'settled' && result.reviewMarked) {
+          summary.settled += 1;
+        } else if ((result.status === 'replay-queued' || result.status === 'restore-queued' || result.status === 'already-queued')
+          && result.queued) {
+          summary.queued += 1;
+        } else {
+          summary.unresolved += 1;
+        }
+      } catch (error) {
+        this.logger.warn('手动同步中的历史记录核对失败；原始证据保留', error);
+        summary.unresolved += 1;
+      } finally {
+        this.legacyReviewBusyOperationId.set(null);
+      }
+    }
+    return summary;
   }
 
   private async confirmCloudReachabilityForManualRetry(): Promise<boolean> {
@@ -1409,41 +1480,87 @@ export class DashboardModalComponent implements OnInit {
       return;
     }
     this.isResyncing.set(true);
+    this.manualSyncResult.set(null);
+    const controller = new AbortController();
     try {
-      const result = await this.syncCoordinator.resyncActiveProject();
+      const result = await this.awaitBoundedResync(
+        this.syncCoordinator.resyncActiveProject({ signal: controller.signal }),
+        controller,
+      );
+      if (!result) {
+        const message = '云端状态未能确认，本地数据未改动；请稍后重试';
+        this.manualSyncResult.set({ title: '同步未完成', message });
+        this.toastService.error('同步未完成', message);
+        return;
+      }
       await this.loadConflicts();
       if (result.queued) {
+        this.manualSyncResult.set({ title: '本地更改已排队', message: result.message });
         this.toastService.warning('本地更改已排队', result.message);
         return;
       }
       if (!result.success) {
+        this.manualSyncResult.set({ title: '同步失败', message: result.message });
         this.toastService.error('同步失败', result.message);
         return;
       }
 
       const pending = this.pendingCount() + this.deadLetterCount();
       if (!this.conflictReadVerified || result.conflictDetected || this.conflictItems().length > 0 || this.conflictCount() > 0) {
+        this.manualSyncResult.set({ title: '云端状态已刷新', message: result.message });
         this.toastService.warning('云端状态已刷新', result.message, { duration: 5000 });
         return;
       }
       if (pending > 0) {
+        const message = `${pending} 个本地操作待同步。请先导出恢复包再继续核对。`;
+        this.manualSyncResult.set({ title: '云端状态已刷新，本地仍有待处理操作', message });
         this.toastService.warning(
           '云端状态已刷新，本地仍有待处理操作',
-          `${pending} 个本地操作待同步。请先导出恢复包再继续核对。`,
+          message,
           { duration: 6000 },
         );
         return;
       }
 
+      this.manualSyncResult.set({ title: '同步完成', message: result.message });
       this.toastService.success('同步完成', result.message);
-    } catch {
-      this.toastService.error('同步错误', '重新同步时发生意外错误');
+    } catch (error) {
+      if (error instanceof ResyncUiTimeoutError) {
+        const message = '云端结果尚未确认，本地数据已保留；请稍后重新同步核对';
+        this.manualSyncResult.set({ title: '同步暂时未完成', message });
+        this.toastService.error('同步暂时未完成', message);
+      } else {
+        const message = '重新同步时发生意外错误，本地数据未改动';
+        this.manualSyncResult.set({ title: '同步错误', message });
+        this.toastService.error('同步错误', message);
+      }
     } finally {
       this.isResyncing.set(false);
     }
   }
 
+  private async awaitBoundedResync<T>(
+    operation: Promise<T>,
+    controller: AbortController,
+  ): Promise<T> {
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        operation,
+        new Promise<never>((_, reject) => {
+          timeoutId = setTimeout(() => {
+            controller.abort();
+            reject(new ResyncUiTimeoutError());
+          }, RESYNC_UI_TIMEOUT_MS);
+        }),
+      ]);
+    } finally {
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+    }
+  }
+
   legacyReviewActionLabel(entry: Pick<LegacyRetryReviewEntry, 'item'>): string {
+    if (entry.item.type === 'blackbox') return '速记 · 更新';
     return buildRetryQueueUserFeedback(entry.item).label;
   }
 
@@ -1537,6 +1654,10 @@ export class DashboardModalComponent implements OnInit {
       if (generation !== this.legacyReviewLoadGeneration || owner !== this.authService.currentUserId()) return;
       const list = Array.isArray(entries) ? entries : [];
       this.legacyReviewEntries.set(list);
+      const restorableOperationId = this.legacyReviewRestorableOperationId();
+      if (restorableOperationId && !list.some(entry => entry.item.operationId === restorableOperationId)) {
+        this.legacyReviewRestorableOperationId.set(null);
+      }
       const projection = this.readLegacyReviewProjection();
       if (projection && projection.errors.length > 0) {
         this.legacyReviewReadError.set('待核对证据读取失败；记录仍保存在本地，没有被清除。');
@@ -1605,6 +1726,164 @@ export class DashboardModalComponent implements OnInit {
 
   canRecoverLegacyEntry(entry: LegacyRetryReviewEntry): boolean {
     return this.isRecoverableLegacyTaskUpsert(entry) && this.canArchiveLegacyEntry(entry);
+  }
+
+  isRecoverableLegacyBlackBoxUpsert(entry: LegacyRetryReviewEntry): boolean {
+    const ownerUserId = this.authService.currentUserId();
+    return entry.item.type === 'blackbox'
+      && entry.item.operation === 'upsert'
+      && !!ownerUserId
+      && entry.ownerUserId === ownerUserId
+      && entry.item.sourceUserId === ownerUserId
+      && typeof this.retryQueue.recoverLegacyBlackBoxReview === 'function';
+  }
+
+  canRecoverLegacyBlackBoxEntry(entry: LegacyRetryReviewEntry): boolean {
+    return this.isRecoverableLegacyBlackBoxUpsert(entry) && this.canArchiveLegacyEntry(entry);
+  }
+
+  async recoverLegacyBlackBoxReviewEntry(entry: LegacyRetryReviewEntry): Promise<void> {
+    if (!this.isRecoverableLegacyBlackBoxUpsert(entry) || !this.canArchiveLegacyEntry(entry)) {
+      this.legacyReviewResult.set({
+        kind: 'blocked',
+        message: '重新核对前必须先导出完整恢复包，且导出后证据未变化。',
+        operationId: entry.item.operationId,
+      });
+      return;
+    }
+    if (this.legacyReviewBusyOperationId()) return;
+
+    const operationId = entry.item.operationId;
+    this.legacyReviewBusyOperationId.set(operationId);
+    this.legacyReviewResult.set(null);
+    this.legacyReviewRestorableOperationId.set(null);
+    try {
+      const result = await this.retryQueue.recoverLegacyBlackBoxReview!({
+        operationId,
+        evidenceDigest: entry.evidenceDigest,
+      });
+      this.legacyReviewResult.set(this.describeLegacyBlackBoxRecoveryResult(result));
+      this.legacyReviewRestorableOperationId.set(result.status === 'cloud-missing' ? operationId : null);
+      if (result.status === 'replay-queued' && result.reviewMarked) {
+        await this.retryQueue.processQueue(undefined, true);
+      }
+      await this.loadQueueDiagnostics({ preserveExportedDigests: true });
+    } catch (error) {
+      this.logger.warn('重新核对待同步速记失败', error);
+      this.legacyReviewResult.set({
+        kind: 'error',
+        message: '重新核对未完成；原始隔离记录仍保留，请稍后重试。',
+        operationId,
+      });
+    } finally {
+      this.legacyReviewBusyOperationId.set(null);
+    }
+  }
+
+  async restoreLegacyBlackBoxReviewEntry(entry: LegacyRetryReviewEntry): Promise<void> {
+    const operationId = entry.item.operationId;
+    if (!this.isRecoverableLegacyBlackBoxUpsert(entry) || !this.canArchiveLegacyEntry(entry)
+      || this.legacyReviewRestorableOperationId() !== operationId) {
+      this.legacyReviewResult.set({
+        kind: 'blocked',
+        message: '请先导出恢复包并重新核对这条记录。',
+        operationId,
+      });
+      return;
+    }
+    if (this.legacyReviewBusyOperationId()) return;
+
+    this.legacyReviewBusyOperationId.set(operationId);
+    this.legacyReviewResult.set(null);
+    try {
+      const result = await this.retryQueue.restoreLegacyBlackBoxReview({
+        operationId,
+        evidenceDigest: entry.evidenceDigest,
+      });
+      this.legacyReviewResult.set(this.describeLegacyBlackBoxRecoveryResult(result));
+      this.legacyReviewRestorableOperationId.set(null);
+      if ((result.status === 'restore-queued' || result.status === 'already-queued') && result.queued) {
+        try {
+          await this.retryQueue.processQueue(undefined, true);
+        } catch (error) {
+          this.logger.warn('本地版本已入队；首次同步处理暂未完成', error);
+          this.legacyReviewResult.set({
+            kind: 'queued',
+            operationId,
+            message: '恢复操作已安全保存，稍后会继续同步；旧记录证据仍保留。',
+          });
+        }
+      }
+      try {
+        await this.loadQueueDiagnostics({ preserveExportedDigests: true });
+      } catch (error) {
+        this.logger.warn('恢复后刷新队列状态暂未完成', error);
+      }
+    } catch (error) {
+      this.logger.warn('恢复本地速记到云端失败', error);
+      this.legacyReviewRestorableOperationId.set(null);
+      this.legacyReviewResult.set({
+        kind: 'error',
+        message: '恢复没有完成，原始记录仍保留。请重新核对后再试。',
+        operationId,
+      });
+    } finally {
+      this.legacyReviewBusyOperationId.set(null);
+    }
+  }
+
+  private describeLegacyBlackBoxRecoveryResult(
+    result: LegacyBlackBoxReviewRecoveryResult,
+  ): LegacyReviewUiResult {
+    const operationId = result.operationId;
+    if (result.status === 'settled') {
+      return result.reviewMarked
+        ? { kind: 'recovered', operationId, message: '已核对为云端已存在；原始隔离证据仍保留。' }
+        : { kind: 'blocked', operationId, message: '云端内容已匹配，但本地核对记录写入未确认；原始证据仍保留。' };
+    }
+    if (result.status === 'replay-queued') {
+      return result.reviewMarked
+        ? { kind: 'queued', operationId, message: '已重新入队并开始同步；最终结果仍需云端确认。' }
+        : { kind: 'blocked', operationId, message: '已重新入队，但核对标记未确认；原始证据仍保留，请勿重复操作。' };
+    }
+    if (result.status === 'restore-queued') {
+      return result.reviewMarked
+        ? { kind: 'queued', operationId, message: '已创建新的云端恢复操作，正在等待确认。旧记录证据已保留。' }
+        : { kind: 'blocked', operationId, message: '恢复操作已安全入队，但旧证据归档未确认；不要重复操作，原记录仍保留。' };
+    }
+    if (result.status === 'already-queued') {
+      return { kind: 'queued', operationId, message: '已有恢复操作等待同步；本次没有重复创建。' };
+    }
+    if (result.status === 'cloud-missing') {
+      return {
+        kind: 'unknown', operationId,
+        message: result.receiptConsumed
+          ? '云端当前没有这条记录，但原操作留有处理记录。恢复会创建新操作，旧证据仍保留。'
+          : '云端没有这条记录。可恢复本地版本；旧操作证据会保留。',
+      };
+    }
+    if (result.status === 'persistence-unknown') {
+      return {
+        kind: 'unknown', operationId,
+        message: '恢复保存结果尚未确认。请刷新后检查队列；原证据仍保留，暂不要重复恢复。',
+      };
+    }
+    if (result.status === 'lease-unavailable' && result.queued) {
+      return {
+        kind: 'queued', operationId,
+        message: '恢复操作已保存，但同步锁已变化；稍后会继续，旧证据仍保留。',
+      };
+    }
+    if (result.status === 'unknown' || result.status === 'reconcile-failed') {
+      return { kind: 'unknown', operationId, message: '云端结果尚未确认，原始记录仍保留；请稍后重试。' };
+    }
+    if (result.status === 'not-exported') {
+      return { kind: 'blocked', operationId, message: '请先导出完整恢复包，再重新核对。' };
+    }
+    if (result.status === 'owner-changed' || result.status === 'owner-mismatch') {
+      return { kind: 'blocked', operationId, message: '账号或记录归属已变化；原始记录仍保留。' };
+    }
+    return { kind: 'blocked', operationId, message: '本次未完成核对；原始记录仍保留，请导出恢复包并稍后重试。' };
   }
 
   async recoverLegacyReviewEntry(entry: LegacyRetryReviewEntry): Promise<void> {

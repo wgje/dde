@@ -15,6 +15,7 @@ function createPagedTombstoneQuery(
   const query = {
     select: vi.fn(),
     eq: vi.fn(),
+    abortSignal: vi.fn(),
     or: vi.fn(),
     order: vi.fn(),
     limit: vi.fn(async (count: number) => {
@@ -27,6 +28,7 @@ function createPagedTombstoneQuery(
 
   query.select.mockReturnValue(query);
   query.eq.mockReturnValue(query);
+  query.abortSignal.mockReturnValue(query);
   query.or.mockReturnValue(query);
   query.order.mockReturnValue(query);
 
@@ -94,7 +96,10 @@ describe('TombstoneService', () => {
     });
 
     const service = injector.get(TombstoneService);
-    const result = await service.getTombstonesWithCache('project-1', client as never);
+    const controller = new AbortController();
+    const result = await service.getTombstonesWithCache(
+      'project-1', client as never, { signal: controller.signal },
+    );
 
     expect(result.error).toBeNull();
     expect(result.data).toHaveLength(1001);
@@ -102,6 +107,7 @@ describe('TombstoneService', () => {
     expect(limits).toEqual([1000, 1000]);
     expect(query.order).toHaveBeenCalledWith('deleted_at', { ascending: true });
     expect(query.order).toHaveBeenCalledWith('task_id', { ascending: true });
+    expect(query.abortSignal).toHaveBeenCalledWith(controller.signal);
   });
 
   it('deleteAttachmentFilesFromStorage client 缺失时仍先持久化附件清理 outbox', async () => {

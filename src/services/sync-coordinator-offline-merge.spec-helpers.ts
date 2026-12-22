@@ -304,7 +304,8 @@ export function registerSyncCoordinatorOfflineMergeSpecs(context: SyncCoordinato
       expect(result.success).toBe(true);
       expect(result.conflictDetected).toBe(true);
       expect(mockProjectSyncOperationsService.resyncActiveProject).toHaveBeenCalledWith(
-        expect.any(Function)
+        expect.any(Function),
+        {},
       );
     });
 

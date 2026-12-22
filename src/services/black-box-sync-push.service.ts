@@ -2,6 +2,7 @@ import { type BlackBoxEntry } from '../models/focus';
 import { updateBlackBoxEntry } from '../state/focus-stores';
 import { type TablesInsert, type TablesUpdate } from '../types/supabase';
 import { supabaseErrorToError } from '../utils/supabase-error';
+import { isValidUUID } from '../utils/validation';
 import { BlackBoxSyncLocalLayer } from './black-box-sync-local.service';
 import {
   buildBlackBoxInsertPayload as buildBlackBoxInsertPayloadValue,
@@ -229,6 +230,111 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
       });
     }
     return remoteEntry;
+  }
+
+  /**
+   * Reconcile one quarantined legacy upsert without replaying it blindly.
+   * A matching remote row settles the evidence. A missing row is not proof
+   * that the write was never applied: the row may have been deleted after a
+   * successful operation, while the operation receipt is retained elsewhere.
+   * Missing rows are never replayed with the old operationId. A missing row
+   * plus any receipt is returned as explicit evidence so a user-confirmed new
+   * operation can restore the retained local version. Only a strictly older
+   * remote baseline without a receipt can replay through the normal CAS writer.
+   * Newer/divergent rows and read/auth failures stay unknown for review.
+   */
+  async reconcileLegacyReviewEntry(
+    entry: BlackBoxEntry,
+    expectedOwnerUserId: string,
+    operationId: string,
+  ): Promise<
+    | 'settled'
+    | 'replay'
+    | 'unknown'
+    | { status: 'missing'; receiptConsumed: boolean; reason?: string }
+  > {
+    const sessionUserId = this.resolveRemoteSessionUserId();
+    if (!sessionUserId || sessionUserId !== expectedOwnerUserId || entry.userId !== expectedOwnerUserId) {
+      return 'unknown';
+    }
+    if (this.isRemoteUnavailable()) return 'unknown';
+
+    let client: BlackBoxSupabaseClient | null;
+    try {
+      client = await this.supabase.clientAsync();
+    } catch {
+      return 'unknown';
+    }
+    if (!client || this.resolveRemoteSessionUserId() !== expectedOwnerUserId) return 'unknown';
+    if (!operationId) return 'unknown';
+
+    try {
+      // The entity row alone cannot distinguish a never-sent command from a
+      // command that was applied and later removed. Read the owner-scoped RPC
+      // receipt first so we never reuse an operationId already consumed by the
+      // server. Legacy receipts do not always contain enough identity data to
+      // settle; those remain unknown and keep their exportable evidence.
+      // Some old queue items predate UUID operation IDs. Since the server
+      // receipt column is UUID, querying it with those values is a cast error;
+      // inspect the remote row but never replay that unqueryable legacy ID.
+      const hasQueryableReceiptId = isValidUUID(operationId);
+      let receipt: {
+        operation_id: string;
+        user_id: string;
+        entity_type: string;
+        entity_id: string;
+        status: string;
+      } | null = null;
+      if (hasQueryableReceiptId) {
+        const receiptResult = await client
+          .from('sync_operation_log')
+          .select('operation_id,user_id,entity_type,entity_id,status')
+          .eq('user_id', expectedOwnerUserId)
+          .eq('operation_id', operationId)
+          .maybeSingle();
+        if (receiptResult.error) return 'unknown';
+        receipt = receiptResult.data;
+      }
+      if (this.resolveRemoteSessionUserId() !== expectedOwnerUserId) return 'unknown';
+      if (receipt && (receipt.operation_id !== operationId
+        || receipt.user_id !== expectedOwnerUserId
+        || receipt.entity_type !== 'blackbox'
+        || receipt.entity_id !== entry.id)) {
+        return 'unknown';
+      }
+
+      const { data, error } = await client
+        .from('black_box_entries')
+        .select(this.BLACKBOX_ENTRY_SELECT_COLUMNS)
+        .eq('user_id', expectedOwnerUserId)
+        .eq('id', entry.id)
+        .maybeSingle();
+      if (error || this.resolveRemoteSessionUserId() !== expectedOwnerUserId) return 'unknown';
+      // The entity row is not an operation receipt. Replaying on a missing row
+      // can duplicate a write that succeeded before the row was removed, and
+      // black-box legacy records do not carry a verifiable receipt binding.
+      // Keep the original evidence fenced. The recovery layer may present an
+      // explicit new-operation path, but must never auto-replay the old ID.
+      if (!data) {
+        return {
+          status: 'missing',
+          receiptConsumed: receipt !== null,
+          reason: receipt?.status ?? 'remote-row-absent',
+        };
+      }
+
+      const remote = this.mapRowToEntry(data as Record<string, unknown>);
+      if (remote.userId !== expectedOwnerUserId || remote.id !== entry.id) return 'unknown';
+      if (this.hasEquivalentEntryState(entry, remote)) return 'settled';
+      // Any receipt means the original operationId has been consumed. Sending
+      // it again can only return its historical result, which may falsely mark
+      // the current row as synced. A new user-directed recovery must use a new
+      // operationId after the local and remote versions are reviewed.
+      if (receipt) return 'unknown';
+      return hasQueryableReceiptId && this.isEntryNewer(entry, remote) ? 'replay' : 'unknown';
+    } catch {
+      return 'unknown';
+    }
   }
 
   /**

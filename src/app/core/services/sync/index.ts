@@ -30,6 +30,8 @@ export type {
   TaskDeleteBaseUpdatedAtMap,
 } from './retry-queue.service';
 export type {
+  LegacyBlackBoxReviewReconcileInput,
+  LegacyBlackBoxReviewReconcileResult,
   LegacyTaskUpsertReviewRecoveryInput,
   LegacyTaskUpsertReviewRecoveryResult,
   LegacyTaskUpsertReviewRecoveryStatus,
