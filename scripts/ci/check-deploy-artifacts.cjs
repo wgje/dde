@@ -499,6 +499,9 @@ if (!diskFiles.has('/version.json')) {
       fail('version.json supabaseProjectAlias must be a non-empty string');
     } else if (typeof vj.sentryRelease !== 'string') {
       fail('version.json sentryRelease must be a string');
+    } else if (vj.deploymentTarget === 'production'
+      && vj.sentryRelease.trim().replace(/^nanoflow@/i, '').toLowerCase() !== vj.gitSha.trim().toLowerCase()) {
+      fail('production version.json sentryRelease must match gitSha');
     } else if (diskFiles.has('/ngsw.json') && (typeof vj.ngswHash !== 'string' || vj.ngswHash.trim().length === 0)) {
       fail('version.json ngswHash must be a non-empty string when ngsw.json exists');
     } else {

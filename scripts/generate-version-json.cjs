@@ -155,7 +155,9 @@ function generateVersionJson(options = {}) {
     appVersion,
     deploymentTarget: env.NG_APP_DEPLOYMENT_TARGET || env.DEPLOYMENT_TARGET || 'local',
     supabaseProjectAlias: env.NG_APP_SUPABASE_PROJECT_ALIAS || env.SUPABASE_PROJECT_ALIAS || 'local',
-    sentryRelease: env.NG_APP_SENTRY_RELEASE || env.SENTRY_RELEASE || '',
+    // CF_PAGES_COMMIT_SHA is authoritative for Pages Git builds; a project-level
+    // NG_APP_SENTRY_RELEASE may be stale from an older deployment.
+    sentryRelease: env.CF_PAGES_COMMIT_SHA || env.NG_APP_SENTRY_RELEASE || env.SENTRY_RELEASE || '',
     ngswHash,
   };
   const serialized = serializeVersion(version);

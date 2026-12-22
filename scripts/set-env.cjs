@@ -233,8 +233,13 @@ const normalizeSentryReleaseInput = (value) => {
   const trimmed = (value || '').trim();
   return trimmed.startsWith('nanoflow@') ? trimmed.slice('nanoflow@'.length) : trimmed;
 };
+// Cloudflare Pages exposes the commit that produced this build separately from
+// project-level variables. Prefer it so a stale NG_APP_SENTRY_RELEASE cannot make
+// the runtime report a different release than the deployed bytes.
+const pagesBuildCommit = process.env.CF_PAGES_COMMIT_SHA || '';
 const sentryRelease = normalizeSentryReleaseInput(
-  process.env.NG_APP_SENTRY_RELEASE
+  pagesBuildCommit
+  || process.env.NG_APP_SENTRY_RELEASE
   || process.env.SENTRY_RELEASE
   || localEnv.NG_APP_SENTRY_RELEASE
   || localEnv.SENTRY_RELEASE
