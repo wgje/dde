@@ -267,7 +267,9 @@ npm run test:e2e
 
 ## 2026-12-04: retained identity, paused session and frozen conflict resume
 
-A retained account ID/email is not a cloud-session or online proof. The sidebar must not draw an independent green online badge. SyncStatus reads the same SyncState sessionExpired flag as the expired-session banner, and uses cloudSyncPausedReason only as pause evidence, not proof of sign-out. An authenticated onSessionRestored event clears the old cloud pause even if sessionExpired was already false; a cached account alone must never clear it.
+A retained account ID/email is not a cloud-session or online proof. The sidebar reads SyncState and uses one status slot: a confirmed expiry shows a re-login action instead of the ordinary sync summary. SyncStatus uses cloudSyncPausedReason only as pause evidence, not proof of sign-out. An authenticated onSessionRestored event clears the old cloud pause even if sessionExpired was already false; a cached account alone must never clear it.
+
+On cold password sign-in, AuthService attaches the SDK listener before the credential request so the accepted SIGNED_IN transition can settle expiry. The resume path never expires an anonymous session or turns an unclassified refresh failure into expiry. Keep existing expiry stable while refresh is in flight, and gate new terminal transitions on the current owner/client/session fence. To exercise the sidebar separately from real authentication, use /#/dev-preview/sidebar/mobile-session-expired-dark and /#/dev-preview/sidebar/mobile-session-restored-dark.
 
 Conflict selection with an existing durable handoff resumes that original decision, never silently submits the newly clicked replacement. If the queue is frozen, retryFrozenStorage first reuses the owner-fenced persistence/readback path; failed retry reports storage-paused and preserves the payload. A confirmed clearQueueFreeze resets storageFailure and asynchronously wakes handoff recovery/queue processing only while the captured owner/load fence remains current. Export safety evidence before manual cleanup; no forced unfreeze, storage deletion, ID remapping or auth.users edits.
 
