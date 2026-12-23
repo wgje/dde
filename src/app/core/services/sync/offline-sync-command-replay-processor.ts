@@ -104,7 +104,14 @@ export class OfflineSyncCommandReplayProcessor {
             + (typeof record?.updatedAt === 'string' ? record.updatedAt : 'unknown'),
           schemaVersion: OFFLINE_COMMAND_STORE_SCHEMA_VERSION,
         };
-        await this.options.store.quarantine(candidate);
+        const reconcile = this.options.store.quarantineIfAbsentOrEqual;
+        if (!reconcile) return false;
+        const result = await reconcile.call(this.options.store, {
+          candidate,
+          identityKeys: [candidate.key],
+          equivalentEvidence: (retained, incoming) => JSON.stringify(retained.raw) === JSON.stringify(incoming.raw),
+        });
+        if (result.status === 'conflict') return false;
       } catch {
         // Do not continue replay while malformed evidence cannot be retained.
         return false;
