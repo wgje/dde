@@ -444,6 +444,33 @@ describe('AuthService', () => {
       expect(mockEventBus.publishSessionRestored).not.toHaveBeenCalled();
     });
 
+    it('observes the successful credential event on a cold login and settles expiry once', async () => {
+      service.sessionExpired.set(true);
+      const user = { id: 'first-owner', email: 'first@example.com' };
+      mockSupabaseClient.signInWithPassword.mockImplementation(async () => {
+        authStateCallback?.('SIGNED_IN', { user });
+        return { data: { session: { user } }, error: null };
+      });
+
+      const result = await service.signIn(user.email, 'test-password', () => true);
+      expect(result.ok).toBe(true);
+      expect(service.currentUserId()).toBe(user.id);
+      expect(service.sessionExpired()).toBe(false);
+      expect(mockEventBus.publishSessionRestored).toHaveBeenCalledExactlyOnceWith(user.id, 'AuthService');
+    });
+
+    it('keeps expiry on a failed cold re-login', async () => {
+      service.sessionExpired.set(true);
+      mockSupabaseClient.signInWithPassword.mockResolvedValue({
+        data: { session: null }, error: { message: 'Invalid login credentials' },
+      });
+
+      const result = await service.signIn('first@example.com', 'wrong-password', () => true);
+      expect(result.ok).toBe(false);
+      expect(service.sessionExpired()).toBe(true);
+      expect(mockEventBus.publishSessionRestored).not.toHaveBeenCalled();
+    });
+
     it('sync sessionExpired arm 后 same-user TOKEN_REFRESHED 应只发布一次 session restored', async () => {
       await ensureRuntimeAuthReady();
 

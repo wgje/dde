@@ -47,7 +47,9 @@ export class DemoSidebarPreviewComponent {
   @Input({ alias: 'state' }) set stateInput(value: string) {
     this.state = value;
     this.memory.reset(value);
-    this.feedback.reset('mobile-sync-review');
+    this.feedback.reset(value.startsWith('mobile-session-')
+      ? (this.memory.sessionExpired() ? 'sync-expired' : 'sync-restored')
+      : 'mobile-sync-review');
   }
   constructor() { this.memory.reset('default'); }
 }

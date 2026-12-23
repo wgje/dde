@@ -147,10 +147,11 @@ export class DemoSidebarPreviewMemory {
     this.sharedFocusPhase.set(state === 'follower-recovery' ? 'focused' : 'idle');
     const isMobileReview = state.startsWith('mobile-sync-review');
     const isReview = isMobileReview || state.startsWith('desktop-sync-review');
-    this.mountSyncStatus.set(isReview);
+    const isMobileSession = state.startsWith('mobile-session-');
+    this.mountSyncStatus.set(isReview || isMobileSession);
     const isExceptionStack = state === 'mobile-exception-stack';
-    const isExpired = state === 'expired' || state === 'relogin-result' || isExceptionStack;
-    this.isMobile.set(state === 'mobile' || state.endsWith('-mobile') || isExceptionStack || isMobileReview);
+    const isExpired = state === 'expired' || state === 'relogin-result' || isExceptionStack || state === 'mobile-session-expired-dark';
+    this.isMobile.set(state === 'mobile' || state.endsWith('-mobile') || isExceptionStack || isMobileReview || isMobileSession);
     this.sidebarWidth.set(this.isMobile() ? 240 : 280);
     this.isSidebarOpen.set(true);
     this.result.set('');
@@ -161,7 +162,7 @@ export class DemoSidebarPreviewMemory {
     this.sessionExpired.set(isExpired);
     this.loginModalOpen.set(state === 'relogin-result');
     this.reloginRequested.set(false);
-    this.currentUserId.set(isExpired ? 'preview-expired-user' : null);
+    this.currentUserId.set(isExpired ? 'preview-expired-user' : isMobileSession ? 'preview-user' : null);
     this.offlineMode.set(isExceptionStack);
     this.configurationError.set(isExceptionStack ? '演示配置不可用（不访问网络）' : null);
     const names = state === 'long-name'

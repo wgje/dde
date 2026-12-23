@@ -536,7 +536,7 @@
       "test": "src/app/dev-preview/demo-sidebar-preview.component.spec.ts",
       "scenario": {
         "widget": "sidebar",
-        "state": "mobile-exception-stack"
+        "state": "mobile-session-expired-dark"
       }
     },
     "app-conflict-modal": {
