@@ -552,3 +552,5 @@ Connection RetryQueue replay that receives a `remote-newer` RPC result now perfo
 The fresh read is accepted only when the matching remote connection's `updatedAt` is at least the RPC `remoteUpdatedAt`. An older read is treated as unverified evidence and cannot unlock conflict resolution.
 
 Offline command replay validates every owner-scoped command row before building the dependency frontier. Malformed, duplicate-identity, or otherwise invalid rows are retained in an owner quarantine with their raw record; if that quarantine write fails, the drain stops before dispatching further commands. Valid independent branches may still replay after quarantine succeeds, and an invalid row never grants a dependency ACK.
+
+Invalid-row quarantine keys include the original row key and update timestamp so a repeated drain is idempotent while a changed raw row remains separately exportable.
