@@ -321,6 +321,8 @@ export class SessionManagerService {
     if (!fence) return { refreshed: false, reason: 'client-unready' };
     return this.authFlights.runSingleFlight('refresh', fence, async () => {
       if (!this.authFlights.isCurrent(fence)) return { refreshed: false, reason: 'client-unready' };
+      // A missing session before first sign-in must never latch expiry.
+      if (!fence.ownerUserId) return { refreshed: false, reason: 'no-session' };
       const preflightResult = this.guardRefreshAttempt(context, allowWhenExpired);
       if (preflightResult) return preflightResult;
       this.sessionRefreshMetrics.totalAttempts++;
@@ -704,12 +706,8 @@ export class SessionManagerService {
     if (!this.authFlights.isCurrent(fence)) {
       return { ok: false, refreshed: false, deferred: true, reason: 'client-unready' };
     }
-    if (this.syncState.isSessionExpired()) {
-      this.syncState.setSessionExpired(false);
-      this.logger.debug('Resume 场景临时清除过期标记，尝试刷新会话', { context });
-    }
-
-    const refreshResult = await this.tryRefreshSessionDetailed(`${context}.resume`);
+    // Do not clear an established expiry while recovery is still in flight.
+    const refreshResult = await this.tryRefreshSessionDetailed(`${context}.resume`, { allowWhenExpired: true }, fence);
     return this.resolveResumeRefreshResult(context, refreshResult, fence);
   }
 
@@ -782,12 +780,7 @@ export class SessionManagerService {
     if (!this.authFlights.isCurrent(fence) && !this.terminalSessionInvalidation) {
       return { ok: false, refreshed: false, deferred: true, reason: 'client-unready' };
     }
-    if (!this.syncState.isSessionExpired()) {
-      this.syncState.setSessionExpired(true);
-      this.toast.warning('登录已过期', '请重新登录以继续同步数据');
-    }
-    this.markValidationSnapshot(false);
-
+    // Terminal expiry was committed by the fenced refresh, never by a generic failure.
     const reason = refreshResult.reason === 'no-session' ? 'no-session' : 'refresh-failed';
     this.logger.warn('Resume 会话校验/刷新失败', { context, reason });
     return { ok: false, refreshed: false, deferred: false, reason };

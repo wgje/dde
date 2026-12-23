@@ -213,7 +213,7 @@ describe('SessionManagerService', () => {
     expect(mockAuth.refreshSession).toHaveBeenCalledTimes(1);
   });
 
-  it('should mark session expired when validate and refresh both fail', async () => {
+  it('does not expire an existing session on an unclassified refresh failure', async () => {
     const syncState = TestBed.inject(SyncStateService) as unknown as {
       setSessionExpired: ReturnType<typeof vi.fn>;
     };
@@ -232,8 +232,42 @@ describe('SessionManagerService', () => {
     const result = await service.validateOrRefreshOnResume('resume:test');
 
     expect(result).toEqual({ ok: false, refreshed: false, deferred: false, reason: 'refresh-failed' });
-    expect(syncState.setSessionExpired).toHaveBeenCalledWith(true);
-    expect(toast.warning).toHaveBeenCalled();
+    expect(syncState.setSessionExpired).not.toHaveBeenCalledWith(true);
+    expect(toast.warning).not.toHaveBeenCalled();
+  });
+
+  it('does not latch terminal expiry while signed out before a first login', async () => {
+    canonicalBundle = { session: null, codeVerifier: null, user: null };
+    mockAuth.getSession.mockResolvedValue({ data: { session: null } });
+    mockAuth.refreshSession.mockResolvedValue({
+      data: { session: null }, error: { message: 'Auth session missing!' },
+    });
+
+    await expect(service.validateOrRefreshOnResume('resume:before-login')).resolves.toEqual({
+      ok: false, refreshed: false, deferred: false, reason: 'no-session',
+    });
+    expect(mockAuth.refreshSession).not.toHaveBeenCalled();
+    expect(sessionExpired).toBe(false);
+
+    canonicalBundle = bundleFor('first-owner', 'fresh-token');
+    mockAuth.getSession.mockResolvedValue({ data: { session: { user: { id: 'first-owner' } } } });
+    await expect(service.validateOrRefreshOnResume('resume:after-login')).resolves.toEqual({
+      ok: true, refreshed: false, deferred: false,
+    });
+    expect(sessionExpired).toBe(false);
+  });
+
+  it('does not flash a previously expired status while a resume refresh is pending', async () => {
+    sessionExpired = true;
+    mockAuth.getSession.mockResolvedValue({ data: { session: null } });
+    let finish!: (value: object) => void;
+    mockAuth.refreshSession.mockReturnValue(new Promise(resolve => { finish = resolve; }));
+    const result = service.validateOrRefreshOnResume('resume:recovery');
+    await vi.waitFor(() => expect(mockAuth.refreshSession).toHaveBeenCalledOnce());
+    expect(sessionExpired).toBe(true);
+    finish({ data: { session: null }, error: { message: 'refresh failed' } });
+    await result;
+    expect(sessionExpired).toBe(true);
   });
 
   it('should treat auth session missing as no-session and short-circuit later resume checks', async () => {
@@ -579,12 +613,9 @@ describe('SessionManagerService', () => {
       consecutiveFailures: 0, isInCooldown: false,
     });
 
-    mockAuth.refreshSession.mockResolvedValueOnce({
-      data: { session: null }, error: new TypeError('Failed to fetch'),
-    });
-    await expect(service.tryRefreshSessionWithReason('refresh:current'))
-      .resolves.toEqual({ refreshed: false, reason: 'client-unready' });
-    expect(mockAuth.refreshSession).toHaveBeenCalledTimes(2);
+    await expect(service.tryRefreshSessionWithReason('refresh:after-signout'))
+      .resolves.toEqual({ refreshed: false, reason: 'no-session' });
+    expect(mockAuth.refreshSession).toHaveBeenCalledTimes(1);
   });
 
   it('makes a delayed warmup a no-op when the primary client object is replaced', async () => {
