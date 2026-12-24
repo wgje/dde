@@ -81,6 +81,8 @@ operation and both evidence sides before creating a replacement or preserving
 a unique retry candidate. Queue completion and archive completion never imply
 remote confirmation.
 
+Expired RetryQueue rows discovered during mirror hydration and expired or exhausted background retries surface through the existing owner-scoped review status after evidence is written and read back. Background slices log the exhaustion without showing a generic network-error toast. Keep the original operation ID and payload for recovery, and retain the queue row if terminal evidence cannot be confirmed.
+
 ## Local Persistence
 
 `StorePersistenceService` writes project snapshots to IndexedDB:
