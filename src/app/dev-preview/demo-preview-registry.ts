@@ -47,6 +47,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"text-layout","state":"mobile","title":"文本区域 · 手机布局","steps":"390px 手机紧凑布局。保留原有操作、按钮尺寸与编辑方式。"},
   {"widget":"text-layout","state":"long-editing","title":"文本区域 · 长文编辑","steps":"真实编辑器载入较长中英文 Markdown，正文随内容增长；次要字段收进默认关闭的任务选项，刷新恢复样例。"},
   {"widget":"text-layout","state":"mobile-editing","title":"文本区域 · 手机描边编辑","steps":"390px 手机描边编辑，任务名称与正文各有持续可见标签；点完成返回阅读，刷新恢复样例。"},
+  {"widget":"text-layout","state":"mobile-editing-dark","title":"文本区域 · 手机深色编辑","steps":"查看任务名称与任务内容的描边标签，点完成返回阅读。"},
   {"widget":"text-layout","state":"more-open","title":"文本区域 · 手机更多操作","steps":"手机紧凑编辑器的更多已展开；打开链接不执行停泊或删除，按钮和输入尺寸保持原样。"},
   {"widget":"text-layout","state":"tablet","title":"文本区域 · 平板布局","steps":"820px 平板布局。保持纵向阶段顺序，不把设置参数网格用于文本栏。"},
   {"widget":"text-layout","state":"editing","title":"文本区域 · 桌面描边编辑","steps":"首条任务已进入 Material 描边编辑，聚焦字段显示蓝色边界；可直接输入并点完成返回阅读，刷新恢复样例。"},

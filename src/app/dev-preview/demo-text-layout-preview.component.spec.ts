@@ -90,6 +90,18 @@ describe('real responsive text-area preview', () => {
     } finally { view.destroy(); }
   });
 
+  it('mounts the outlined task labels in the isolated dark mobile editor', async () => {
+    const view = await render('mobile-editing-dark');
+    try {
+      const host = view.nativeElement as HTMLElement;
+      const scene = host.querySelector('.text-layout-preview.is-mobile.dark[data-color-mode="dark"]');
+      const editor = scene?.querySelector('app-text-task-editor');
+      const labels = editor?.querySelectorAll('.text-task-outlined-field > .nf-outlined-field-label');
+      expect(Array.from(labels ?? [], label => label.textContent?.trim())).toEqual(['任务名称', '任务内容']);
+      expect(editor?.querySelector('[data-testid="task-content-editor"]')).not.toBeNull();
+    } finally { view.destroy(); }
+  });
+
   it.each(['reading', 'mobile-reading'])('mounts selected reading state through the real editor without entering edit mode: %s', async state => {
     const write = vi.spyOn(Storage.prototype, 'setItem');
     const view = await render(state);

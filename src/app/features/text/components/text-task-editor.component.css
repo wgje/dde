@@ -27,6 +27,15 @@
   --nf-field-disabled: #302c29;
 }
 
+:host-context([data-color-mode="dark"]) .text-task-outlined-field {
+  --nf-field-surface: color-mix(in srgb, var(--theme-card-bg, #2a2a2a) 65%, var(--theme-bg, #1a1a1a));
+}
+
+:host-context([data-color-mode="dark"]) .text-task-editor-layout .nf-outlined-field > .nf-outlined-field-label {
+  /* Leave the card visible above the notch and cover the top border itself. */
+  background: linear-gradient(transparent calc(50% - 1px), var(--nf-field-surface) calc(50% - 1px));
+}
+
 .text-task-editor-main {
   flex: 1 1 18rem;
 }
