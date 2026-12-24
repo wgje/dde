@@ -27,6 +27,8 @@ inspection, and a later verified reconciliation.
 
 This contract defines behavior that sync-related code must preserve.
 
+Flow drop events snapshot coordinates on the originating diagram and hand off every completed gesture to the existing durable writer before teardown can replace the event. Cloud scheduling retains its own debounce. If GoJS is still processing a gesture transaction, a diagram refresh waits and reapplies the current task projection after the transaction finishes. Pending refreshes are bound to the original diagram and project owner. Task selection resolves against the active visible task projection. The project route uses current catalog access and keeps an accessible route open while its local projection arrives. The compact status counts a task handoff once while its ActionQueue and RetryQueue entries share an exact owner, operation, project, task, intent and payload. A predecessor covered by an exact reservation confirmed on both queue rows also counts with its successor. Expanded and compact summaries use the same total. Confirmed catalog denial reports a rate-limited warning with fixed tags.
+
 ## Invariant Summary
 
 Deferred retry suppression is owner/payload fenced and never bypasses unknown-outcome reconciliation. Conflict parity normalizes only writable empty task collections; substantive fields remain selectable.
@@ -43,6 +45,8 @@ Deferred retry suppression is owner/payload fenced and never bypasses unknown-ou
 | SYNC-008 | Permission denial isolates or exports rejected local data. | permission denied flow tests |
 | SYNC-009 | Realtime is optional; polling is a valid fallback. | polling/realtime tests |
 | SYNC-010 | Delta cursor advances from server-observed timestamps when enabled. | cursor tests |
+
+Task structure replay can settle an already-matching full row before dispatch even when its valid remote timestamp is older than the local edit timestamp. It requires complete field equality, matching owner and task/project identity, a live lease, a stable session and absent deletion evidence. The original operation is recorded in a durable read-only reconciliation audit before queue settlement, with no RPC receipt or cloud-write success credited. Timestamp constraints still apply to post-dispatch and other write intents.
 
 ## Local-First Write Contract
 

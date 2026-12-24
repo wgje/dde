@@ -233,21 +233,22 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       responseUpdatedAt: null,
       baselineUpdatedAt: requestVersion.updatedAt,
       requireStrictlyNewerThanBaseline: false,
+      allowMatchingOlderStructuralState: fence.writeIntent === 'task_structure_update',
       isStillCurrent: fence.isCurrent,
     });
     if (!fence.isCurrent()) return { outcome: 'stale' };
-    if (preflightProof.status === 'proven') {
+    if (preflightProof.status === 'proven' || preflightProof.status === 'converged') {
       this.beginTaskReplayTransportAudit(request, fence.actionOperationId, requestVersion);
       this.attachTaskRpcReconciliationEvidence(request, preflightProof.evidence, 'reconciled');
       this.recordTaskRpcWriteAudit(request);
-      this.logger.info('queue-only task replay preflight reconciled committed remote write', {
+      this.logger.info('queue-only task replay preflight reconciled fresh remote state', {
         taskId: fence.durableTask.id,
         projectId: fence.projectId,
         operationId: fence.actionOperationId,
         stage: 'preflight',
         reconciliationReason: preflightProof.evidence.reason,
       });
-      return { outcome: 'applied' };
+      return { outcome: preflightProof.status === 'converged' ? 'converged' : 'applied' };
     }
     if (preflightProof.status === 'deleted') {
       this.beginTaskReplayTransportAudit(request, fence.actionOperationId, requestVersion);

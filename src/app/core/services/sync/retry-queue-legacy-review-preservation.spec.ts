@@ -11,6 +11,7 @@ describe('legacy review evidence preservation', () => {
   const access = () => h.service as unknown as {
     quarantineLegacyRetryItem(item: RetryQueueItem, reason: string): boolean;
     persistTerminalRetryEvidence(item: RetryQueueItem, reason: string): Promise<boolean>;
+    extractLoadableLocalStorageItems(items: RetryQueueItem[]): RetryQueueItem[];
     hasUnknownOwnerLegacyReview(): boolean;
     getLegacyReviewItems(): Array<LegacyRetryReviewItem & { retainedVersions?: LegacyRetryReviewItem[] }>;
   };
@@ -246,6 +247,55 @@ describe('legacy review evidence preservation', () => {
     expect(JSON.stringify(access().getLegacyReviewItems())).toBe(first);
     expect(h.handler.pushTask).not.toHaveBeenCalled();
     expect(h.loggerCategory.warn.mock.calls.filter(c => c[0] === '检测到需人工确认的 legacy retry 项，已隔离保留')).toHaveLength(2);
+  });
+
+  it('surfaces expired mirror entries through persistent review without a startup notification', () => {
+    const expired = { ...item('expired-mirror'), writeIntent: 'task_full_upsert' as const };
+    expect(access().extractLoadableLocalStorageItems([expired])).toEqual([]);
+    expect(h.service.legacyReviewCount()).toBe(1);
+    const evidence = access().getLegacyReviewItems();
+    expect(evidence).toEqual([expect.objectContaining({ item: expired, reason: 'expired-on-load' })]);
+
+    expect(access().extractLoadableLocalStorageItems([expired])).toEqual([]);
+    expect(access().getLegacyReviewItems()).toEqual(evidence);
+    expect(h.toastMock.warning).not.toHaveBeenCalled();
+    expect(h.handler.pushTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps expired and exhausted background retries available for review without interrupting the user', async () => {
+    for (const reason of ['expired', 'max-retries']) {
+      const terminal = item(reason);
+      expect(await access().persistTerminalRetryEvidence(terminal, reason)).toBe(true);
+      expect(access().getLegacyReviewItems()).toContainEqual(expect.objectContaining({ item: terminal, reason }));
+    }
+    expect(h.service.legacyReviewCount()).toBe(2);
+    expect(h.toastMock.warning).not.toHaveBeenCalled();
+  });
+
+  it('settles an exhausted retry to review once without a misleading network error', async () => {
+    const { service, handler, toastMock } = h;
+    const task = createTask('exhausted-background-retry');
+    service.add('task', 'upsert', task, 'project-a', 'test-user', undefined, 'task_full_upsert');
+    const [queued] = service.getItems();
+    const { MAX_RETRIES } = service as unknown as { MAX_RETRIES: number };
+    queued.retryCount = MAX_RETRIES - 1;
+    vi.mocked(handler.pushTask).mockResolvedValueOnce(false);
+    h.setOnline(true);
+
+    await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+    expect(service.getItems()).toEqual([]);
+    expect(service.legacyReviewCount()).toBe(1);
+    const evidence = access().getLegacyReviewItems();
+    expect(evidence).toEqual([expect.objectContaining({
+      item: expect.objectContaining({ operationId: queued.operationId, data: task }),
+      reason: 'max-retries',
+    })]);
+
+    await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+    expect(access().getLegacyReviewItems()).toEqual(evidence);
+    expect(handler.pushTask).toHaveBeenCalledTimes(1);
+    expect(toastMock.warning).not.toHaveBeenCalled();
+    expect(toastMock.error).not.toHaveBeenCalled();
   });
 
   it('unknown-owner evidence exposes only existence, never joins current owner contents', () => {

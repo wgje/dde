@@ -56,7 +56,7 @@ export type TaskActionQueueReplayDeferredReason =
   | 'handoff-deferred';
 
 export type TaskActionQueueReplayResult =
-  | { outcome: 'applied' | 'handoff' | 'stale' }
+  | { outcome: 'applied' | 'converged' | 'handoff' | 'stale' }
   | { outcome: 'deferred'; reason?: TaskActionQueueReplayDeferredReason; diagnostics?: SyncReconciliationDiagnostics }
   | { outcome: 'blocked'; reason: TaskActionQueueReplayBlockReason; retryCandidates?: RetryQueueItem[] }
   | { outcome: 'conflict'; error: unknown };

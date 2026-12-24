@@ -2163,7 +2163,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         const reason = now - item.createdAt >= this.MAX_ITEM_AGE ? 'expired-on-load' : 'max-retries-on-load';
         const safeItem = this.ensureLoadedItemOperationId({ ...item, data: { ...item.data } });
         // The row may only disappear once its evidence is confirmed on disk.
-        if (this.quarantineLegacyRetryItem(safeItem, reason, true)) continue;
+        // The confirmed review record drives the persistent sync status after hydration.
+        if (this.quarantineLegacyRetryItem(safeItem, reason, false)) continue;
         // Only record the block here: moving rows would invalidate the in-flight load
         // token. The partition step publishes it to the non-executable view.
         this.blockQueueItemRowForExecution(item);

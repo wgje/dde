@@ -2,6 +2,71 @@ import { computed, DestroyRef, inject, Injectable, signal } from '@angular/core'
 import { AuthService } from '../../../services/auth.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
 import type { RetryQueueItem } from '../../core/services/sync/retry-queue.types';
+import { isStructuralTaskPayload, type QueuedAction, type TaskPayload } from '../../../services/action-queue.types';
+import { buildActionQueuePayloadSignature } from '../../../services/action-queue-identity.helpers';
+import type { Task } from '../../../models';
+
+/** The handoff can put one operation in both queues until its source settles. */
+export function countTaskHandoffOverlap(
+  ownerUserId: string | null,
+  actions: readonly QueuedAction[],
+  retries: readonly RetryQueueItem[],
+): number {
+  if (!ownerUserId) return 0;
+  const taskActions = actions.filter(action => action.entityType === 'task'
+    && (action.type === 'create' || action.type === 'update'));
+  const sources = new Map(taskActions.map(action => [action.operationId, action]));
+  const sourcesById = new Map(taskActions.map(action => [action.id, action]));
+  let overlap = 0;
+  for (const retry of retries) {
+    if (retry.type !== 'task' || retry.operation !== 'upsert' || retry.sourceUserId !== ownerUserId
+      || !retry.operationId || !retry.projectId) continue;
+    if (hasConfirmedTaskSuccessor(retry, sourcesById, ownerUserId)) {
+      overlap++;
+      continue;
+    }
+    const source = sources.get(retry.operationId);
+    if (!source || source.entityId !== retry.data?.id || !isMatchingTaskHandoff(source, retry, ownerUserId)) continue;
+    sources.delete(retry.operationId);
+    overlap++;
+  }
+  return overlap;
+}
+
+function hasConfirmedTaskSuccessor(
+  retry: RetryQueueItem, sources: ReadonlyMap<string, QueuedAction>, ownerUserId: string,
+): boolean {
+  return retry.actionQueueSupersessions?.some(reservation => {
+    const source = sources.get(reservation.actionId);
+    const payload = source?.payload as TaskPayload | undefined;
+    if (reservation.ownerUserId !== ownerUserId || reservation.entityType !== 'task'
+      || reservation.entityId !== retry.data?.id || source?.entityId !== reservation.entityId
+      || source.operationId !== reservation.actionOperationId || payload?.sourceUserId !== ownerUserId
+      || payload.projectId !== retry.projectId || payload.task?.id !== reservation.entityId
+      || !reservation.retryItems.some(item => item.id === retry.id && item.operationId === retry.operationId)) return false;
+    try {
+      const signature = buildActionQueuePayloadSignature(reservation);
+      return source.retryQueueSupersessions?.some(confirmed =>
+        buildActionQueuePayloadSignature(confirmed) === signature) === true;
+    } catch {
+      return false;
+    }
+  }) === true;
+}
+
+function isMatchingTaskHandoff(source: QueuedAction, retry: RetryQueueItem, ownerUserId: string): boolean {
+  const payload = source.payload as TaskPayload | null;
+  if (payload?.sourceUserId !== ownerUserId || payload.projectId !== retry.projectId
+    || payload.task?.id !== source.entityId || payload.writeIntent !== retry.writeIntent
+    || isStructuralTaskPayload(payload)) return false;
+  try {
+    const { displayId: _sourceDisplayId, ...sourceTask } = payload.task;
+    const { displayId: _retryDisplayId, ...retryTask } = retry.data as Task;
+    return buildActionQueuePayloadSignature(sourceTask) === buildActionQueuePayloadSignature(retryTask);
+  } catch {
+    return false;
+  }
+}
 
 interface RetryQueueOwnerSnapshot {
   readonly status: 'ready' | 'unknown';

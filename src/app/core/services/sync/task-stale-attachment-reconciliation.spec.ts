@@ -1663,3 +1663,37 @@ describe('stale task attachment reconciliation fail-closed cases', () => {
     }));
   });
 });
+
+it('reconciles an already matching structural replay from a fresh full row without claiming a remote write', async () => {
+  const ownerUserId = 'owner-older-structure';
+  const task = { ...createTask(), x: 120, y: 240 };
+  const olderRemoteTime = '2026-12-17T16:54:40.000000Z';
+  const remoteRow = createRemoteTaskWriteRow(task, PROJECT_ID, olderRemoteTime);
+  const { client } = createSupabaseClient({
+    sessions: [createSessionPayload(ownerUserId)],
+    taskResults: [{ data: remoteRow, error: null }],
+  });
+  const harness = configureProductionPushHarness({
+    client, rpcResult: createStaleRejection(task), ownerUserId, currentTask: task,
+  });
+  const actionOperationId = 'operation-older-structure';
+  await expect(harness.service.pushTaskFromActionQueue({
+    actionId: 'action-older-structure', actionOperationId, task, projectId: PROJECT_ID,
+    sourceUserId: ownerUserId, writeIntent: 'task_structure_update',
+    leaseSignal: new AbortController().signal, isFenceCurrent: () => true,
+  })).resolves.toEqual({ outcome: 'converged' });
+
+  expect(harness.upsertTask).not.toHaveBeenCalled();
+  expect(harness.setTask).not.toHaveBeenCalled();
+  expect(new DataSafetyAuditPersistence().loadForExport(ownerUserId).lastWriteExplain?.rpcResult)
+    .toMatchObject({
+      raw: null,
+      reconciliation: {
+        status: 'reconciled', reason: 'preflight_matching_structural_state',
+        operationId: actionOperationId, remoteUpdatedAt: olderRemoteTime,
+        receipt: { present: false },
+        fieldCoverage: { mode: 'full-write-row', complete: true },
+        proof: { normalizedRowMatched: true, remoteVersionCoversBaseline: false },
+      },
+    });
+});
