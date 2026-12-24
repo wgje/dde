@@ -27,7 +27,7 @@ inspection, and a later verified reconciliation.
 
 This contract defines behavior that sync-related code must preserve.
 
-Flow drop events snapshot coordinates on the originating diagram and hand off every completed gesture to the existing durable writer before teardown can replace the event. Cloud scheduling retains its own debounce. Task selection resolves against the active visible task projection. The project route uses current catalog access and keeps an accessible route open while its local projection arrives. The compact status counts a task handoff once while its ActionQueue and RetryQueue entries share an exact owner, operation, project, task, intent and payload. Confirmed catalog denial reports a rate-limited warning with fixed tags.
+Flow drop events snapshot coordinates on the originating diagram and hand off every completed gesture to the existing durable writer before teardown can replace the event. Cloud scheduling retains its own debounce. Task selection resolves against the active visible task projection. The project route uses current catalog access and keeps an accessible route open while its local projection arrives. The compact status counts a task handoff once while its ActionQueue and RetryQueue entries share an exact owner, operation, project, task, intent and payload. A predecessor covered by an exact reservation confirmed on both queue rows also counts with its successor. Expanded and compact summaries use the same total. Confirmed catalog denial reports a rate-limited warning with fixed tags.
 
 ## Invariant Summary
 

@@ -240,7 +240,7 @@
         @if (actionableDeadLetterFailureCount() > 0) {
           {{ actionableDeadLetterFailureCount() }} 个操作失败，请先导出完整恢复包核对
         } @else {
-          {{ pendingCount() }} 个操作待同步，请连接网络
+          {{ pendingSyncTotal() }} 个操作待同步
         }
       </div>
     }
@@ -370,13 +370,13 @@
         <p class="rounded-lg bg-red-50 px-3 py-2 text-sm leading-5 text-red-700 dark:bg-red-900/20 dark:text-red-300">{{ visibleSyncError() }}</p>
       }
 
-      @if (pendingCount() > 0 || actionableDeadLetterFailureCount() > 0) {
+      @if (pendingSyncTotal() > 0 || actionableDeadLetterFailureCount() > 0) {
         <div class="flex items-center justify-between gap-2">
           <p class="text-sm text-stone-700 dark:text-stone-200">
             @if (actionableDeadLetterFailureCount() > 0) {
               {{ actionableDeadLetterFailureCount() }} 个失败操作
             } @else {
-              {{ pendingCount() }} 项待同步
+              {{ pendingSyncTotal() }} 项待同步
             }
           </p>
           <button data-testid="sync-status-full-open-sync-panel" (click)="retryAll(); $event.stopPropagation()"

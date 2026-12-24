@@ -441,7 +441,7 @@ export class SyncStatusComponent {
    */
   readonly isCriticalState = computed(() => {
     const deadCount = this.actionableDeadLetterFailureCount();
-    const pendingCount = this.pendingCount();
+    const pendingCount = this.pendingSyncTotal();
     const criticalThreshold = Math.floor(SYNC_CONFIG.MAX_RETRY_QUEUE_SIZE * 0.8);
     return deadCount > 0 || pendingCount > criticalThreshold;
   });

@@ -51,8 +51,21 @@ describe('real feedback safe fixtures',()=>{
   f.detectChanges();
   expect(sync.detailedStatus()).toBe('2 项待同步');
 
+  const [retry] = memory.retryQueueSnapshot().items;
+  const successor = { ...source, operationId: crypto.randomUUID() };
+  const reservation = {
+    token: crypto.randomUUID(), ownerUserId: 'preview-user', entityType: 'task' as const,
+    entityId: successor.entityId, actionId: successor.id, actionOperationId: successor.operationId,
+    retryItems: [{ id: retry.id, operationId: retry.operationId }],
+  };
+  memory.pendingActions.set([{ ...successor, retryQueueSupersessions: [reservation] }]);
+  memory.retryQueueSnapshot.set({ status: 'ready', items: [{ ...retry, actionQueueSupersessions: [reservation] }] });
+  f.detectChanges();
+  expect(sync.pendingSyncTotal()).toBe(1);
+
   memory.pendingActions.set([]);
   f.detectChanges();
+  expect(sync.pendingCount()).toBe(1);
   expect(sync.detailedStatus()).toBe('1 项待同步');
   f.destroy();
  });
