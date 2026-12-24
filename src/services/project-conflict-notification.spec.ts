@@ -38,6 +38,22 @@ describe('durable conflict notification lifecycle', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('keeps a durable unresolved conflict visible across service instances without announcing it again', async () => {
+    const h = createCaptureHarness();
+    expect(await h.capture()).toBe(true);
+
+    const nextWarning = vi.fn();
+    const reopenedStorage = { ...h.storage };
+    expect(await captureActionQueueConflict({
+      localProject: h.project, ownerUserId: 'owner-a', isCurrent: () => true,
+      loadRemoteProject: async () => null, remoteHandler: null,
+    }, { saveConflict: reopenedStorage.saveConflict, storage: reopenedStorage, warn: nextWarning })).toBe(true);
+
+    expect(h.records.get('owner-a:notification-project')).toEqual(expect.objectContaining({ acknowledged: false }));
+    expect(h.storage.saveConflict).toHaveBeenCalledTimes(2);
+    expect(nextWarning).not.toHaveBeenCalled();
+  });
+
   it('announces a new conflict after the prior durable conflict was resolved', async () => {
     const h = createCaptureHarness();
     await h.capture();

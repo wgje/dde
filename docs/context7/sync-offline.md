@@ -81,7 +81,7 @@ operation and both evidence sides before creating a replacement or preserving
 a unique retry candidate. Queue completion and archive completion never imply
 remote confirmation.
 
-Expired RetryQueue rows discovered during mirror hydration and expired or exhausted background retries surface through the existing owner-scoped review status after evidence is written and read back. Background slices log the exhaustion without showing a generic network-error toast. Keep the original operation ID and payload for recovery, and retain the queue row if terminal evidence cannot be confirmed.
+Expired RetryQueue rows discovered during mirror hydration and expired or exhausted background retries surface through the existing owner-scoped review status after evidence is written and read back. Background slices log the exhaustion without showing a generic network-error toast. Keep the original operation ID and payload for recovery, and retain the queue row if terminal evidence cannot be confirmed. An existing unresolved conflict read from durable storage for the same owner and project keeps later conflict evidence in the same review lifecycle across page reloads. Only a newly opened conflict prompts again.
 
 ## Local Persistence
 
