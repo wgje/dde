@@ -130,6 +130,16 @@ The manual callback overlay, including its lazy-load error fallback, is above Ga
 completion surface. It does not acknowledge/complete Gate entries or dismiss the user workflow.
 The isolated `startup-hint/gate-callback-layer-before` and result fixture mount both real components.
 
+The standalone bootstrap entry uses the callback protocol phase to show
+「确认绑定账号」 for owner-context and 「完成小组件绑定」 for register.
+Both use the same native handoff action. The login revision stays stable across an
+accepted same-login token refresh and a repeated sign-in event for the same token.
+Sign-out, a new login or an account change invalidates an in-flight result.
+An issued registration receipt establishes server settlement. The native callback,
+persisted instance and first successful summary provide the remaining binding evidence.
+The `widget-bootstrap/callback-pending`, `callback-register` and `callback-finished`
+fixtures exercise this sequence in memory.
+
 After the exact durable witness and post-release identity/input fences pass, both manual and automatic deployment reloads arm the existing one-shot BeforeUnloadManager suppression immediately before navigation. Synchronous navigation failure clears that suppression. Rejected checkpoints never arm it; the normal unload guard remains active. The suppression uses the existing short TTL and does not clear pending sync state or certify cloud settlement.
 
 Raw queue inspect v2 preserves localStorage and sessionStorage unknown-outcome fence projections separately from both queue sources. Unresolved and unreadable fence failures keep the complete-package path closed but expose the existing inspect export through fixed error codes. Inspection never chooses a winner, restores data, replays an operation or removes a fence. Coverage distinguishes read failure, divergence and orphan evidence; account identity is checked before and after reading. Historical schema1 packages remain inspectable without claiming fence coverage.
