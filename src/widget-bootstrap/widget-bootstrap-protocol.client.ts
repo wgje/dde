@@ -44,6 +44,7 @@ export interface WidgetBootstrapProtocolClientOptions {
   readonly supabase: Pick<SupabaseClientService, 'isConfigured' | 'clientAsync'>;
   readonly logger: WidgetBootstrapProtocolLogger;
   readonly ownerReader: () => string | null;
+  readonly loginRevisionReader?: () => number;
   /** Minimal-island mode: fixed diagnostics and fixed failures only. */
   readonly safeDiagnostics?: boolean;
   readonly legacyRegisterDevice?: (
@@ -772,12 +773,13 @@ export class WidgetBootstrapProtocolClient {
     }
 
     try {
+      const appOwnerBeforeInvoke = this.currentAppOwner();
+      const loginRevision = this.options.loginRevisionReader?.();
       const client = await this.supabase.clientAsync();
       if (!client) {
         return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Supabase 客户端未就绪');
       }
 
-      const appOwnerBeforeInvoke = this.currentAppOwner();
       const expectedOwnerUserId = hintedOwnerUserId ?? appOwnerBeforeInvoke;
       const identity = await this.captureCommandIdentity(client, expectedOwnerUserId);
       if (!identity) {
@@ -785,6 +787,9 @@ export class WidgetBootstrapProtocolClient {
       }
       if (request.bootstrapPhase === 'register' && identity.ownerUserId !== hintedOwnerUserId) {
         return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Widget bootstrap 最终注册账号不一致');
+      }
+      if (loginRevision !== this.options.loginRevisionReader?.()) {
+        return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Widget bootstrap 调用期间会话已变化，请重新登录后再绑定');
       }
 
       const { data, error } = await this.invokeRedeemBootstrapTicket(
@@ -802,6 +807,7 @@ export class WidgetBootstrapProtocolClient {
         );
       }
 
+      const postInvoke = await this.captureCommandIdentity(client, identity.ownerUserId);
       const appOwnerAfterInvoke = this.currentAppOwner();
       if (appOwnerBeforeInvoke !== null && appOwnerAfterInvoke !== appOwnerBeforeInvoke) {
         this.warnDiagnostic(
@@ -812,16 +818,10 @@ export class WidgetBootstrapProtocolClient {
         );
         return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Widget bootstrap 调用期间会话已变化，请重新登录后再绑定');
       }
-      const postInvoke = await this.captureCommandIdentity(client);
-      if (this.resolveIdentityMismatch({
-        operationId: 'redeem-widget-bootstrap-ticket',
-        type: 'revoke-all',
-        createdAt: identity.fenceCapturedAt,
-        updatedAt: identity.fenceCapturedAt,
-        attemptCount: 0,
-        ownerUserId: identity.ownerUserId,
-        identityFence: identity.identityFence,
-      }, postInvoke)) {
+      const hasConfirmedAppLogin = loginRevision !== undefined && appOwnerBeforeInvoke === identity.ownerUserId;
+      if (!postInvoke
+        || loginRevision !== this.options.loginRevisionReader?.()
+        || (!hasConfirmedAppLogin && postInvoke.identityFence !== identity.identityFence)) {
         this.warnDiagnostic(
           'ticket-session-changed',
           'identity-mismatch',

@@ -5,6 +5,7 @@ export type WidgetBootstrapSupabaseReader = Pick<SupabaseClientService, 'clientA
 
 interface SessionIdentity {
   readonly user?: { readonly id?: string | null } | null;
+  readonly access_token?: string;
 }
 
 interface SessionResult {
@@ -25,6 +26,7 @@ export interface WidgetBootstrapSessionBridge {
   readonly sessionInitialized: WritableSignal<boolean>;
   readonly currentUserId: WritableSignal<string | null>;
   readonly sessionUnavailable: WritableSignal<boolean>;
+  readLoginRevision(): number;
   start(): Promise<void>;
   dispose(): void;
 }
@@ -45,6 +47,8 @@ export function createWidgetBootstrapSessionBridge(
   let disposed = false;
   let startPromise: Promise<void> | null = null;
   let authRevision = 0;
+  let loginRevision = 0;
+  let lastAccessToken: string | undefined;
   let postAuthNotifyTimer: ReturnType<typeof setTimeout> | null = null;
 
   const notifyNow = (): void => {
@@ -74,10 +78,17 @@ export function createWidgetBootstrapSessionBridge(
     }, 0);
   };
 
-  const applySessionEvent = (session: SessionIdentity | null): void => {
+  const applySessionEvent = (event: unknown, session: SessionIdentity | null): void => {
     if (disposed) return;
     authRevision += 1;
-    currentUserId.set(session?.user?.id?.trim() || null);
+    const owner = session?.user?.id?.trim() || null;
+    const accessToken = owner ? session?.access_token : undefined;
+    const repeatedSignIn = !!accessToken && accessToken === lastAccessToken;
+    if (owner !== currentUserId() || event === 'SIGNED_OUT' || (event === 'SIGNED_IN' && !repeatedSignIn)) {
+      loginRevision += 1;
+    }
+    lastAccessToken = accessToken;
+    currentUserId.set(owner);
     sessionUnavailable.set(false);
     sessionInitialized.set(true);
   };
@@ -100,8 +111,8 @@ export function createWidgetBootstrapSessionBridge(
         // overwritten by the late read result. Without a live subscription the island
         // cannot prove the owner will remain current, so fail closed.
         try {
-          const authSubscription = client.auth.onAuthStateChange((_event, session) => {
-            applySessionEvent(session);
+          const authSubscription = client.auth.onAuthStateChange((event, session) => {
+            applySessionEvent(event, session);
             scheduleNotifyAfterAuthCallback();
           });
           const candidate = authSubscription?.data?.subscription;
@@ -134,9 +145,7 @@ export function createWidgetBootstrapSessionBridge(
           return;
         }
 
-        currentUserId.set(result.data?.session?.user?.id?.trim() || null);
-        sessionUnavailable.set(false);
-        sessionInitialized.set(true);
+        applySessionEvent('INITIAL_SESSION', result.data?.session ?? null);
         notifyNow();
       } catch {
         if (disposed || authRevision !== revisionBeforeSubscribe) return;
@@ -152,9 +161,12 @@ export function createWidgetBootstrapSessionBridge(
     sessionInitialized,
     currentUserId,
     sessionUnavailable,
+    readLoginRevision: () => loginRevision,
     start,
     dispose: () => {
       disposed = true;
+      loginRevision += 1;
+      lastAccessToken = undefined;
       clearPostAuthNotify();
       try {
         subscription?.unsubscribe();
