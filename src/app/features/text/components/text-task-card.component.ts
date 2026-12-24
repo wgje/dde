@@ -27,6 +27,7 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
   template: `
     <div
       data-testid="task-card"
+      data-stable-press
       [attr.data-task-id]="task().id"
       [attr.data-indent-level]="(displayTask() ?? task()).parentId ? '1' : '0'"
       (pointerdown)="onCardPointerDown($event)"
@@ -36,7 +37,8 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
       (dragend)="onDragEnd()"
       (dragover)="onDragOver($event)"
       (touchstart.passive)="onTouchStart($event)"
-      class="text-task-card relative min-w-0 bg-canvas/90 dark:bg-stone-800/90 border rounded-lg cursor-pointer hover:border-retro-muted/40 dark:hover:border-stone-600 transition-colors duration-150 group stack-card"
+      class="text-task-card relative min-w-0 bg-canvas/90 dark:bg-stone-800/90 border rounded-lg hover:border-retro-muted/40 dark:hover:border-stone-600 transition-colors duration-150 group stack-card"
+      [class.cursor-pointer]="!isSelected()"
       [class.text-task-card--mobile]="isMobile()"
       [class.overflow-visible]="sidecarSummary().hasSignals"
       [class.overflow-hidden]="!sidecarSummary().hasSignals"

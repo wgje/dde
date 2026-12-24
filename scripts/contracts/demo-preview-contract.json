@@ -76,10 +76,10 @@
       }
     },
     "app-text-task-card": {
-      "test": "src/app/dev-preview/demo-text-layout-preview.component.spec.ts",
+      "test": "src/app/dev-preview/demo-task-preview.component.spec.ts",
       "scenario": {
-        "widget": "text-layout",
-        "state": "reading"
+        "widget": "task",
+        "state": "active"
       }
     },
     "app-flow-task-detail": {
