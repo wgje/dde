@@ -132,7 +132,8 @@ class TextLayoutPreviewMemory {
     { provide: SyncCoordinatorService, useValue: { isLoadingRemote: () => false } },
   ],
   template: `
-    <section class="text-layout-preview" [class.is-mobile]="isMobile" [class.is-tablet]="state === 'tablet'" aria-label="完整文本区域预览">
+    <section class="text-layout-preview" [class.is-mobile]="isMobile" [class.is-tablet]="state === 'tablet'"
+      [class.dark]="isDark" [attr.data-color-mode]="isDark ? 'dark' : null" aria-label="完整文本区域预览">
       <app-text-view-header [isMobile]="isMobile" [roots]="memory.roots()" [isOpen]="scopeOpen()"
         [selected]="memory.scopeFilter()" [label]="scopeLabel()" (openChange)="scopeOpen.set($event)" (scopeChange)="memory.scopeFilter.set($event)" />
       <div class="text-layout-content">
@@ -169,7 +170,8 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
   readonly scopeLabel = computed(() => this.memory.roots().find(task => task.id === this.memory.scopeFilter())?.title ?? '全部任务');
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly changeDetector = inject(ChangeDetectorRef);
-  get isMobile(): boolean { return ['mobile', 'mobile-collapsed', 'mobile-stage-open', 'mobile-editing', 'mobile-reading', 'more-open'].includes(this.state); }
+  get isDark(): boolean { return this.state === 'mobile-editing-dark'; }
+  get isMobile(): boolean { return this.isDark || ['mobile', 'mobile-collapsed', 'mobile-stage-open', 'mobile-editing', 'mobile-reading', 'more-open'].includes(this.state); }
   ngOnChanges(): void {
     this.memory.unassignedOpen.set(!['mobile-collapsed', 'mobile-stage-open'].includes(this.state));
     this.memory.unfinishedOpen.set(!['mobile-collapsed', 'mobile-stage-open'].includes(this.state));
@@ -178,7 +180,7 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
       const task = this.memory.source.task();
       void this.memory.source.patch(task.id, { title: LONG_TASK_TITLE, content: LONG_TASK_CONTENT });
     }
-    this.selectedTaskId.set(['reading', 'mobile-reading', 'editing', 'mobile-editing', 'more-open', 'long-editing'].includes(this.state) ? this.memory.source.task().id : null);
+    this.selectedTaskId.set(this.isDark || ['reading', 'mobile-reading', 'editing', 'mobile-editing', 'more-open', 'long-editing'].includes(this.state) ? this.memory.source.task().id : null);
     this.pendingDelete.set(this.state === 'delete-pending' ? this.memory.source.task() : null);
     this.deletePending.set(this.state === 'delete-pending');
   }
@@ -186,7 +188,7 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
     queueMicrotask(() => {
       this.stages?.collapsedStages.set(new Set(this.state === 'mobile-collapsed' ? [1, 2, 3, 4] : this.state === 'mobile-stage-open' ? [2, 3, 4] : []));
       this.changeDetector.detectChanges();
-      if (!['editing', 'mobile-editing', 'more-open', 'long-editing'].includes(this.state)) return;
+      if (!this.isDark && !['editing', 'mobile-editing', 'more-open', 'long-editing'].includes(this.state)) return;
       // Only prepares presentation state; no task or persistence action is invoked.
       this.element.nativeElement.querySelector<HTMLButtonElement>('[data-testid="task-title-preview"]')?.click();
       this.changeDetector.detectChanges();

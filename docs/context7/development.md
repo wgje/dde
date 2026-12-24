@@ -215,3 +215,8 @@ completion action uses a 56px fixed width and 16px label so the action aligns
 with the title control without expanding the compact task card. Reading mode
 uses a flat title/content surface. Editing mode uses the contextual outlined
 surface and the same warm palette as the task card.
+
+In dark mode, the upper half of each floating label shows the card backdrop.
+The lower half uses the field fill and covers the outline under the label.
+Title and body fills follow the active dark theme. Open
+`text-layout/mobile-editing-dark` to verify both labels and their focus states.
