@@ -920,7 +920,8 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       return await this.markBlackBoxTerminalConflict(item, reason);
     }
 
-    return this.quarantineLegacyRetryItem(item, reason, !this.conflictCenterCaptured.has(item));
+    const retryWindowEnded = reason === 'expired' || reason === 'max-retries';
+    return this.quarantineLegacyRetryItem(item, reason, !retryWindowEnded && !this.conflictCenterCaptured.has(item));
   }
 
   private legacyReviewFailureReasonFromError(

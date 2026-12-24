@@ -40,12 +40,14 @@ export async function saveConflictWithNotification(
     const existing = storage.getConflict
       ? await storage.getConflict(record.projectId).catch(() => undefined)
       : null;
+    const alreadyInReview = existing?.projectId === record.projectId
+      && existing.ownerUserId === record.ownerUserId && !existing.acknowledged;
     if (existing === null || existing?.acknowledged === true) state.notified.delete(key);
     if (!isCurrent()) return false;
     const saved = options
       ? await storage.saveConflict(record, options)
       : await storage.saveConflict(record);
-    if (saved && warn && isCurrent() && !record.acknowledged && !state.notified.has(key)) {
+    if (saved && warn && isCurrent() && !record.acknowledged && !alreadyInReview && !state.notified.has(key)) {
       warn('检测到数据冲突', `项目「${record.localProject.name || record.projectId}」的本地修改已保留，请到冲突中心处理`);
       state.notified.add(key);
     }
