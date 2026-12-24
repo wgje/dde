@@ -663,8 +663,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   }
   protected async finishQueueSlice(runtime: RetryQueueSliceRuntime): Promise<RetryQueueSliceResult> {
     if (runtime.exceededCount > 0) {
-      this.warn('重试次数超限，移除项目', { count: runtime.exceededCount });
-      this.toast.error('部分数据同步失败，请检查网络连接');
+      this.warn('重试次数超限，终态证据已保留', { count: runtime.exceededCount });
     }
     const ownerSession = this.ownerSessionFor(runtime);
     const ownerCurrent = this.isOwnerSessionCurrent(ownerSession);
