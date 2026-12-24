@@ -77,8 +77,32 @@ describe('DemoWidgetBootstrapPreviewComponent', () => {
 
     expect(host.querySelector('app-workspace-startup-hint-overlays')).not.toBeNull();
     expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')?.textContent)
+      .toContain('确认绑定账号');
     expect(host.querySelector('[data-testid="widget-bootstrap-status"]')?.hasAttribute('hidden')).toBe(true);
     expect(fixture.componentInstance.pending()).toBe(true);
+    expect(fixture.componentInstance.callbackCalls()).toBe(0);
+  });
+
+  it('从账号确认推进到注册回跳，并在最终确认后收起卡片', async () => {
+    const fixture = await create('callback-pending');
+    const host = fixture.nativeElement as HTMLElement;
+    button(fixture, '返回小组件').click();
+    fixture.detectChanges();
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')?.textContent)
+      .toContain('完成小组件绑定');
+    button(fixture, '返回小组件').click();
+    fixture.detectChanges();
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).toBeNull();
+    expect(fixture.componentInstance.callbackCalls()).toBe(2);
+  });
+
+  it.each([
+    ['callback-register', '完成小组件绑定'],
+    ['callback-finished', '已完成最终回跳'],
+  ] as const)('直接打开 %s 时不执行回跳', async (state, label) => {
+    const fixture = await create(state);
+    expect(fixture.nativeElement.textContent).toContain(label);
     expect(fixture.componentInstance.callbackCalls()).toBe(0);
   });
 
