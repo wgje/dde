@@ -302,7 +302,10 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
 
         let persisted = false;
         try {
-          persisted = await this.persistNow();
+          persisted = await this.persistNow(undefined, {
+            stage: 'durable-add',
+            entityType: type,
+          });
         } catch (error) {
           this.logger.warn('RetryQueue.addDurably: 持久化抛错，按本次实体回滚', {
             type,
@@ -319,8 +322,10 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
 
         this.rollbackEntityAddition(scopedOwnerUserId, type, data.id, before, after);
         this.touchQueueState();
-        this.saveToStorage();
-        this.checkCapacityWarning();
+        // The failed durable-add already reported its final outcome. Persist and
+        // recover the rolled-back snapshot without emitting a second recovery event.
+        this.saveToStorage({ reportFailure: false });
+        this.checkCapacityWarning({ reportStorageRecoveryFailure: false });
         this.logger.warn('RetryQueue.addDurably: 持久化确认失败，已按本次实体回滚', {
           type,
           operation,
@@ -439,7 +444,20 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
         createdAt: Date.now(),
       });
       this.touchQueueState();
-      if (await this.persistNow()) {
+      let persistence: 'confirmed' | 'failed' | 'unknown' = 'failed';
+      try {
+        if (await this.persistNow()) persistence = 'confirmed';
+      } catch (error) {
+        persistence = 'unknown';
+        this.logger.warn('LegacyReview 恢复入队持久化结果未确认；回滚内存队列并保留原始证据', {
+          itemId: item.id,
+          operationId: item.operationId,
+          dataId: item.data.id,
+          ownerUserId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      if (persistence === 'confirmed') {
         this.checkCapacityWarning();
         return 'queued';
       }
@@ -455,7 +473,7 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
         dataId: item.data.id,
         ownerUserId,
       });
-      return 'persistence-failed';
+      return persistence === 'unknown' ? 'persistence-unknown' : 'persistence-failed';
     });
   }
 
@@ -960,6 +978,8 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
     const addedRemovalKeys = new Set(
       [...this.locallyRemovedRetryItemIds].filter(key => !previousRemovalKeys.has(key)),
     );
+    const removedEntityTypes = new Set(removedRows.map(item => item.type));
+    const entityType = removedEntityTypes.size === 1 ? removedRows[0]?.type : 'unknown';
     const clearSession = this.captureOwnerSession();
     const settleClear = (persisted: boolean, error?: unknown): Promise<void> => {
       const failure = this.finishClearPersistence(
@@ -976,7 +996,10 @@ export abstract class RetryQueueItemsLayer extends RetryQueueOwnerCleanupLayer {
       return failure ? Promise.reject(failure) : Promise.resolve();
     };
     try {
-      return this.persistNow(removedIds).then(
+      return this.persistNow(removedIds, {
+        stage: 'durable-remove',
+        entityType,
+      }).then(
         persisted => settleClear(persisted),
         error => settleClear(false, error),
       );

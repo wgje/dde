@@ -23,6 +23,7 @@ function deferredAction(ownerUserId: string, now: number): QueuedAction {
   const error = createSyncReplayReconciliationError(operationId, {
     reason: 'legacy_receipt_identity_unproven', payloadDigest: 'original-raw-evidence',
     replayPayloadDigest: 'original-logical-evidence',
+    diagnostics: { version: 1, phase: 'remote-row', reason: 'remote-row-incomplete', receipt: 'missing' },
   });
   return bindSyncReplayReconciliationRetry({
     id: crypto.randomUUID(), operationId, type: 'update', entityType: 'preference', entityId: ownerUserId,

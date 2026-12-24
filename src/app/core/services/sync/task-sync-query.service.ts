@@ -204,13 +204,13 @@ export class TaskSyncQueryService extends TaskSyncOperationsBase {
   }
 
   /** 获取项目的所有 tombstone 任务 ID */
-  async getTombstoneIds(projectId: string): Promise<Set<string>> {
-    const result = await this.getTombstoneIdsWithStatus(projectId);
+  async getTombstoneIds(projectId: string, signal?: AbortSignal): Promise<Set<string>> {
+    const result = await this.getTombstoneIdsWithStatus(projectId, signal);
     return result.ids;
   }
 
   /** 获取 tombstone ID（带查询状态） */
-  async getTombstoneIdsWithStatus(projectId: string): Promise<TombstoneQueryResult> {
+  async getTombstoneIdsWithStatus(projectId: string, signal?: AbortSignal): Promise<TombstoneQueryResult> {
     const snapshot = this.collectLocalTombstoneSnapshot(projectId);
 
     if (isBrowserNetworkSuspendedWindow()) {
@@ -227,7 +227,7 @@ export class TaskSyncQueryService extends TaskSyncOperationsBase {
     }
 
     try {
-      const { data, error } = await this.tombstoneService.getTombstonesWithCache(projectId, client);
+      const { data, error } = await this.tombstoneService.getTombstonesWithCache(projectId, client, { signal });
 
       if (error) {
         if (isBrowserNetworkSuspendedError(error) || isBrowserNetworkSuspendedWindow()) {

@@ -70,6 +70,12 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     if (baseState === 'conflicts-queue-blocked-result') {
       this.memory.message.set('预览结果：内存队列已清空；未执行云端同步，确认一致仍需另行操作。');
     }
+    if (baseState === 'resync-timeout-result') {
+      this.memory.message.set('同步暂时未完成 云端结果尚未确认，本地数据已保留；请稍后重新同步核对');
+    }
+    if (baseState === 'review-sync-result') {
+      this.memory.message.set('预览结果：已核对 1 条历史记录，云端已有一致版本；原始证据仍保留。');
+    }
     this.applyFixtureTab();
   }
   async resolveFixture(): Promise<void> {
@@ -87,23 +93,29 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     const value = this.state().replace(/-(dark|light)$/, '');
     const tab = value.startsWith('safety-export') || value.startsWith('queue') || value.startsWith('legacy-device-') || value === 'review' || value.startsWith('review-recover') || value === 'review-archived' || value.startsWith('failures') || value === 'dismissed' || value === 'dismiss-failed'
       ? 'queue'
-      : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
+      : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resync-timeout-before', 'resync-timeout-result', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
     if (!this.dashboard) return;
     this.dashboard.setActiveTab(tab);
     if (value === 'failures-focus-result') {
       this.dashboard.conflictRecoveryMessage.set({
         kind: 'success',
-        text: '已保留原操作与云端证据，并采用远端专注快照；原始材料仍可导出。',
+        text: '已采用云端专注版本，双方原始记录仍保留。',
       });
     } else if (value === 'failures-task-replay-result') {
       this.dashboard.conflictRecoveryMessage.set({
         kind: 'success',
-        text: '已保留原 operation/payload，并归档候选后重新排入原操作；候选替换关系已记录。',
+        text: '原操作已重新排队，等待同步。其他版本已留存。',
       });
     } else {
       this.dashboard.conflictRecoveryMessage.set(null);
     }
-    if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。等待其他窗口释放同步权。' });
+    if (value === 'failures-task-write-result') {
+      this.dashboard.manualSyncResult.set({
+        title: '删除操作已重新排队',
+        message: '原始任务删除仍待同步；尚未收到云端成功确认。',
+      });
+    }
+    if (value === 'queue-blocked-result') this.dashboard.manualSyncResult.set({ title: '同步暂未推进', message: '仍有 3 项待同步。另一窗口正在同步，请稍后重试。' });
     if (value === 'queue-completed-result' || value === 'queue-completed-before') {
       this.dashboard.manualSyncResult.set({ title: '本次已同步 1 项',
         message: '另有 1 项冲突、失败或历史记录待核对。', requiresConflictReview: true,
@@ -118,6 +130,18 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
     }
     if (value === 'queue-storage-result') {
       this.dashboard.localStorageCheckMessage.set('本地队列已确认可写；云端同步仍需另行确认。');
+    }
+    if (value === 'resync-timeout-result') {
+      this.dashboard.manualSyncResult.set({
+        title: '同步暂时未完成',
+        message: '云端结果尚未确认，本地数据已保留；请稍后重新同步核对',
+      });
+    }
+    if (value === 'review-sync-result') {
+      this.dashboard.manualSyncResult.set({
+        title: '本轮处理结束',
+        message: '历史记录已核对 1 条：云端匹配 1 条；原始证据仍保留。',
+      });
     }
     if (value === 'queue-retrying') {
       this.dashboard.isRetrying.set(true);

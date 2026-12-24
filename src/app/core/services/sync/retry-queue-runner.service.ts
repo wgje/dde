@@ -37,6 +37,7 @@ import {
 import { getValidRetryQueueSliceItems } from './retry-queue-runner-valid-items.helpers';
 import { RetryQueueSupersessionContinuationController } from './retry-queue-supersession-continuation.controller';
 import { buildMutationFingerprint } from './retry-queue-fingerprint';
+import { RetryQueueDeferredRetryScheduleController, type RetryQueueDetachedDeferResult } from './retry-queue-deferred-retry-schedule.controller';
 import {
   isRetryQueueSliceSettlementCurrent,
   shouldStopRetryQueueSliceForLeaseLoss,
@@ -52,6 +53,7 @@ import {
 } from './retry-queue-runner-error.helpers';
 export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   private readonly ownerSessionsByRuntime = new WeakMap<RetryQueueSliceRuntime, { ownerUserId: string; epoch: number }>();
+  private readonly deferredRetrySchedule = new RetryQueueDeferredRetryScheduleController();
   private ownerSessionFor(runtime: RetryQueueSliceRuntime): { ownerUserId: string; epoch: number } {
     const session = this.ownerSessionsByRuntime.get(runtime) ?? this.captureOwnerSession();
     this.ownerSessionsByRuntime.set(runtime, session); return session;
@@ -66,8 +68,9 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     getOperationHandler: () => this.operationHandler,
     getStorageKey: () => this.STORAGE_KEY,
     touchQueueState: () => this.touchQueueState(),
-    saveToStorageImmediate: () => this.saveToStorageImmediate(),
-    saveToLocalStorage: () => this.saveToLocalStorageForStoragePressure(),
+    saveToStorageImmediate: item => this.persistNow(undefined, { stage: 'queue-persist', entityType: item?.type ?? this.resolveRetryQueuePersistenceEntityType() }),
+    saveToLocalStorage: item => this.saveToLocalStorageForStoragePressure(item),
+    createPersistenceFailureReporter: (item, expectedOwnerUserId) => this.createRetryQueuePersistenceFailureReporter({ stage: 'queue-persist', entityType: item?.type ?? this.resolveRetryQueuePersistenceEntityType() }, { expectedOwnerUserId }),
     isLocalStorageWritable: () => this.isLocalStorageWritable(),
     enterPressureMode: reason => this.enterPressureMode(reason),
     clearPressureMode: () => this.clearPressureMode(),
@@ -219,7 +222,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     operationHandler: RetryOperationHandler,
   ): Promise<RetryQueueSliceRuntime | RetryQueueSliceResult | null> {
     const normalized = this.normalizeQueueSliceOperationIds(itemsSnapshot);
-    if (normalized.changed && !await this.persistNormalizedQueueSliceOperationIds()) {
+    if (normalized.changed && !await this.persistNormalizedQueueSliceOperationIds(normalized.itemsSnapshot)) {
       return createBlockedRetryQueueSliceResult({
         startedAt, completed: false, reason: 'persistence-failed', queue: this.queue,
       });
@@ -269,12 +272,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     this.touchQueueState();
     return { itemsSnapshot: normalizedItemsSnapshot, changed: true };
   }
-  private async persistNormalizedQueueSliceOperationIds(): Promise<boolean> {
+  private async persistNormalizedQueueSliceOperationIds(itemsSnapshot: readonly RetryQueueItem[]): Promise<boolean> {
     try {
-      const persisted = await this.saveToStorageImmediate();
-      if (!persisted) {
-        this.warn('RetryQueue 切片重放前 operationId 修复未能持久化，暂停本轮重放');
-      }
+      const persisted = await this.persistNow(undefined, { stage: 'queue-persist', entityType: this.resolveRetryQueuePersistenceEntityType(itemsSnapshot) });
+      if (!persisted) this.warn('RetryQueue 切片重放前 operationId 修复未能持久化，暂停本轮重放');
       return persisted;
     } catch (error) {
       this.warn('RetryQueue 切片重放前 operationId 修复持久化异常，暂停本轮重放', error);
@@ -312,7 +313,9 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     const validItems = await this.getValidQueueSliceItems(runtime);
     const deferredProjectIds = new Set<string>();
     for (const item of validItems) {
-      if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime)) || this.shouldStopQueueSliceForLeaseLoss(runtime)) {
+      const session = this.ownerSessionFor(runtime);
+      if (!this.isOwnerSessionCurrent(session) || this.shouldStopQueueSliceForLeaseLoss(runtime)) {
+        this.deferredRetrySchedule.clear();
         break;
       }
       if (this.shouldStopQueueSliceForBudget(runtime)) {
@@ -320,26 +323,24 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
         break;
       }
       const projectScopeId = item.projectId ?? (item.type === 'project' ? item.data.id : null);
-      if (projectScopeId && deferredProjectIds.has(projectScopeId)) {
+      if (projectScopeId && deferredProjectIds.has(projectScopeId)) continue;
+      if (this.deferredRetrySchedule.shouldSkip(runtime, session, item)) {
+        this.deferredRetrySchedule.markQueueSliceSuppressed(runtime, deferredProjectIds, projectScopeId);
         continue;
       }
       runtime.processedCount++;
       const result = await this.processQueueSliceItem(runtime, item);
-      if (
-        projectScopeId
-        && this.findPersistedItemByQueueId(item.id)?.lastFailure?.remoteOutcome === 'unknown'
-      ) {
-        deferredProjectIds.add(projectScopeId);
+      if (projectScopeId && this.findPersistedItemByQueueId(item.id)?.lastFailure?.remoteOutcome === 'unknown') deferredProjectIds.add(projectScopeId);
+      if (result === 'defer-entity' || result === 'defer-project') {
+        this.deferredRetrySchedule.markQueueSliceSuppressed(runtime, deferredProjectIds, result === 'defer-project' ? projectScopeId : null);
+        continue;
       }
-      if (result === 'defer-project' && projectScopeId) deferredProjectIds.add(projectScopeId);
-      if (result === 'defer-entity' || result === 'defer-project') continue;
       if (result === 'break') break;
     }
   }
   protected async processQueueSliceItem(
-    runtime: RetryQueueSliceRuntime,
-    item: RetryQueueItem,
-  ): Promise<RetryQueueItemProcessResult | 'defer-entity' | 'defer-project'> {
+    runtime: RetryQueueSliceRuntime, item: RetryQueueItem,
+  ): Promise<RetryQueueItemProcessResult | RetryQueueDetachedDeferResult> {
     // The slice-start owner session and exact row preimages must still belong to
     // every later quarantine/removal; never recapture after dispatch awaits.
     const session = this.ownerSessionFor(runtime);
@@ -364,9 +365,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       return 'break';
     }
     const replay = await this.replayQueueSliceItem(runtime, replayItem);
-    if (replay === 'break' || replay === 'continue') {
-      return replay;
-    }
+    if (replay === 'break' || replay === 'continue' || replay === 'defer-project' || replay === 'defer-entity') return replay;
     if (this.shouldStopQueueSliceForLeaseLoss(runtime)) {
       return 'break';
     }
@@ -392,8 +391,7 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
    * 未命中 → 清除标记按正常路径重放（细节见 retry-queue-unknown-outcome.helpers.ts）。
    */
   protected async settleOrDeferUnknownOutcomeItem(
-    runtime: RetryQueueSliceRuntime,
-    item: RetryQueueItem,
+    runtime: RetryQueueSliceRuntime, item: RetryQueueItem,
   ): Promise<RetryQueueItemProcessResult | null> {
     return await settleOrDeferUnknownOutcomeRetryItem({
       item,
@@ -403,7 +401,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       isSettlementCurrent: () => this.isQueueSliceSettlementCurrent(runtime, item),
       applyRetryAttemptResult: (success, deferred, serverPressure) => this.applyRetryAttemptResult(runtime, item, success, deferred, serverPressure),
       persistQueueStateChange: () => this.unknownOutcomeFenceController.persistStateChange(item),
-      handleReconcileError: (error) => this.handleRetryQueueItemError(runtime, item, error),
+      handleReconcileError: async error => {
+        const result = await this.handleRetryQueueItemError(runtime, item, error);
+        return result === 'defer-project' || result === 'defer-entity' ? 'continue' : result;
+      },
     });
   }
   protected restorePendingUnknownOutcomeFenceAfterStorageLoad(): void {
@@ -484,7 +485,9 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   }
 
   protected shouldStopQueueSliceForLeaseLoss(runtime: RetryQueueSliceRuntime): boolean {
-    return shouldStopRetryQueueSliceForLeaseLoss(runtime, message => this.warn(message));
+    const stopped = shouldStopRetryQueueSliceForLeaseLoss(runtime, message => this.warn(message));
+    if (stopped) this.deferredRetrySchedule.clear();
+    return stopped;
   }
   private isQueueSliceSettlementCurrent(
     runtime: RetryQueueSliceRuntime,
@@ -498,13 +501,12 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
   }
 
   protected async replayQueueSliceItem(
-    runtime: RetryQueueSliceRuntime,
-    item: RetryQueueItem,
+    runtime: RetryQueueSliceRuntime, item: RetryQueueItem,
   ): Promise<{
     success: boolean;
     deferredByBrowserSuspension: boolean;
     serverPressure: boolean;
-  } | 'break' | 'continue'> {
+  } | RetryQueueItemProcessResult | RetryQueueDetachedDeferResult> {
     let success = false, deferredByBrowserSuspension = false, serverPressure = false;
     try {
       const writerLeaseCapability = item.type === 'project' && runtime.leaseHandle
@@ -519,18 +521,15 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     } catch (error) {
       if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) { this.preserveStaleFailureEvidence(runtime, item); return 'break'; }
       const errorResult = await this.handleRetryQueueItemError(runtime, item, error);
-      if (errorResult === 'break' || errorResult === 'continue') {
-        return errorResult;
-      }
+      if (errorResult === 'break' || errorResult === 'continue'
+        || errorResult === 'defer-project' || errorResult === 'defer-entity') return errorResult;
       deferredByBrowserSuspension = errorResult === 'deferred-browser-suspension';
       serverPressure = errorResult === 'deferred-server-pressure';
     }
     return { success, deferredByBrowserSuspension, serverPressure };
   }
   protected async handleRetryQueueItemError(
-    runtime: RetryQueueSliceRuntime,
-    item: RetryQueueItem,
-    error: unknown,
+    runtime: RetryQueueSliceRuntime, item: RetryQueueItem, error: unknown,
   ): Promise<RetryQueueItemErrorResult> {
     return await handleRetryQueueItemErrorWithDeps({
       handlePermanent: (sliceRuntime, failedItem, failure) =>
@@ -538,6 +537,8 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       isSettlementCurrent: sliceRuntime => this.isQueueSliceSettlementCurrent(sliceRuntime),
       deferServerPressure: (sliceRuntime, failedItem, failure) =>
         this.unknownOutcomeFenceController.deferServerPressureRetry(sliceRuntime, failedItem, failure),
+      deferDetachedRetry: (sliceRuntime, failedItem, failure) =>
+        this.deferredRetrySchedule.defer(sliceRuntime, this.ownerSessionFor(sliceRuntime), failedItem, failure),
       classifyErrorType: failure => this.classifyErrorType(failure),
       recordCircuitFailure: errorType => this.recordCircuitFailure(errorType),
       logInfo: (message, data) => this.logger.info(message, data),
@@ -759,12 +760,10 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     }
     return await this.processQueueSlice({
       maxItems: typeof maxItems === 'number' && maxItems > 0 ? maxItems : manualTrigger ? 10 : undefined,
-      ...(manualTrigger ? { maxDurationMs: 15_000 } : {}),
+      ...(manualTrigger ? { maxDurationMs: 15_000, _manualTrigger: true } : {}),
     });
   }
-  /**
-   * 按“条数 + 时间预算”切片处理队列，避免恢复路径阻塞主线程。
-   */
+  /** 按“条数 + 时间预算”切片处理队列，避免恢复路径阻塞主线程。 */
   async processQueueSlice(options: RetryQueueSliceOptions = {}): Promise<RetryQueueSliceResult> { return localBackupUiRestoreWriterQuiescence.runAsync(this.getCurrentOwnerUserId(), 'retry-queue', async () => {
     const startedAt = Date.now();
     const ownerSession = this.captureOwnerSession();

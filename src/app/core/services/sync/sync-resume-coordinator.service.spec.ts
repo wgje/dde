@@ -190,6 +190,46 @@ describe('SyncResumeCoordinatorService recoverAfterResume newest-wins', () => {
     }));
   });
 
+  it('light recovery must finish without waiting for remote reachability', async () => {
+    await expect(service.recoverAfterResume('visibility-threshold', {
+      mode: 'light',
+      allowRemoteProbe: false,
+      sessionValidated: true,
+    })).resolves.toBeUndefined();
+
+    expect(mockConnectivityRecovery.probeRemoteReachability).not.toHaveBeenCalled();
+    expect(mockConnectivityRecovery.cancelScheduledRecovery).toHaveBeenCalledOnce();
+    expect(mockRealtimePolling.resumeTransport).toHaveBeenCalledOnce();
+    expect(mockConnectivityRecovery.flushAttachmentCleanupOutboxAfterResume).toHaveBeenCalledOnce();
+  });
+
+  it('heavy remote-readiness probe should carry the flight guard that a newer recovery invalidates', async () => {
+    let shouldContinue: (() => boolean) | undefined;
+    mockConnectivityRecovery.probeRemoteReachability.mockImplementationOnce(
+      (_reason: string, _timeoutMs: number, _force: boolean, guard: () => boolean) => {
+        shouldContinue = guard;
+        return Promise.resolve(true);
+      },
+    );
+
+    const staleRecovery = service.recoverAfterResume('visibility-threshold', {
+      mode: 'heavy',
+      allowRemoteProbe: true,
+      sessionValidated: true,
+    });
+    await staleRecovery;
+    await vi.waitFor(() => expect(shouldContinue).toBeTypeOf('function'));
+
+    const replacementRecovery = service.recoverAfterResume('online', {
+      mode: 'heavy',
+      allowRemoteProbe: true,
+      sessionValidated: true,
+    });
+    await replacementRecovery;
+
+    expect(shouldContinue!()).toBe(false);
+  });
+
   it('owner reset after a timed-out remote probe must not schedule a stale fallback', async () => {
     let releaseProbe!: (value: boolean) => void;
     mockRealtimePolling.triggerRemoteChange.mockImplementationOnce(

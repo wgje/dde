@@ -1,7 +1,7 @@
 import { Injector, computed, runInInjectionContext, signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { DashboardModalComponent } from './dashboard-modal.component';
+import { DashboardModalComponent, RESYNC_UI_TIMEOUT_MS } from './dashboard-modal.component';
 import { SyncQueueStatusProjectionService } from '../components/sync-queue-status-projection.service';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
@@ -235,6 +235,7 @@ describe('DashboardModalComponent conflict resolution', () => {
       };
     }),
     recoverLegacyTaskUpsertReview: vi.fn(),
+    recoverLegacyBlackBoxReview: vi.fn(),
   };
 
   const authUserId = signal<string | null>('user-1');
@@ -278,6 +279,7 @@ describe('DashboardModalComponent conflict resolution', () => {
   } | null>(null);
   const syncCoordinatorMock = {
     resyncActiveProject: vi.fn(),
+    probeCloudReachability: vi.fn().mockResolvedValue(true),
     captureConflict: vi.fn(),
     conflictData: activeConflict,
   };
@@ -338,6 +340,8 @@ describe('DashboardModalComponent conflict resolution', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    syncCoordinatorMock.probeCloudReachability.mockReset().mockResolvedValue(true);
+    syncCoordinatorMock.resyncActiveProject.mockReset().mockResolvedValue({ success: true, message: '同步完成' });
     retryQueueStateListener = null;
     authUserId.set('user-1');
     actionQueueOwnerLoadState = 'loaded';
@@ -356,6 +360,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     retryQueueMock.getLegacyReviewArchive.mockReset().mockReturnValue([]);
     retryQueueMock.getLegacyReviewExportState.mockReset().mockReturnValue(null);
     retryQueueMock.recoverLegacyTaskUpsertReview.mockReset();
+    retryQueueMock.recoverLegacyBlackBoxReview.mockReset();
     retryQueueMock.archiveLegacyReviewItem.mockReset();
     actionQueueMock.getPendingActionsForProject.mockReset().mockReturnValue([]);
     retryQueueMock.getItems.mockReset().mockReturnValue([]);
@@ -389,6 +394,87 @@ describe('DashboardModalComponent conflict resolution', () => {
     });
 
     component = runInInjectionContext(injector, () => new DashboardModalComponent());
+  });
+
+  it('releases the resync button on a bounded timeout and aborts the operation', async () => {
+    vi.useFakeTimers();
+    try {
+      let signal: AbortSignal | undefined;
+      syncCoordinatorMock.resyncActiveProject.mockImplementationOnce((options?: { signal?: AbortSignal }) => {
+        signal = options?.signal;
+        return new Promise(() => undefined);
+      });
+
+      const operation = component.resyncProject();
+      expect(component.isResyncing()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(RESYNC_UI_TIMEOUT_MS);
+      await operation;
+
+      expect(signal?.aborted).toBe(true);
+      expect(component.isResyncing()).toBe(false);
+      expect(component.manualSyncResult()).toEqual({
+        title: '同步暂时未完成',
+        message: '云端结果尚未确认，本地数据已保留；请稍后重新同步核对',
+      });
+      expect(toastMock.error).toHaveBeenCalledWith(
+        '同步暂时未完成',
+        '云端结果尚未确认，本地数据已保留；请稍后重新同步核对',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows a friendly state when resync returns no result', async () => {
+    syncCoordinatorMock.resyncActiveProject.mockResolvedValueOnce(null);
+
+    await component.resyncProject();
+
+    expect(component.isResyncing()).toBe(false);
+    expect(component.manualSyncResult()).toEqual({
+      title: '同步未完成',
+      message: '云端状态未能确认，本地数据未改动；请稍后重试',
+    });
+    expect(toastMock.error).toHaveBeenCalledWith(
+      '同步未完成',
+      '云端状态未能确认，本地数据未改动；请稍后重试',
+    );
+  });
+
+  it('shows a friendly state when resync rejects', async () => {
+    syncCoordinatorMock.resyncActiveProject.mockRejectedValueOnce(new Error('network suspended'));
+
+    await component.resyncProject();
+
+    expect(component.isResyncing()).toBe(false);
+    expect(component.manualSyncResult()).toEqual({
+      title: '同步错误',
+      message: '重新同步时发生意外错误，本地数据未改动',
+    });
+    expect(toastMock.error).toHaveBeenCalledWith(
+      '同步错误',
+      '重新同步时发生意外错误，本地数据未改动',
+    );
+  });
+
+  it('shows the service failure message and restores the resync button', async () => {
+    syncCoordinatorMock.resyncActiveProject.mockResolvedValueOnce({
+      success: false,
+      message: '同步读取超时，本地数据未改动；请检查网络后重试',
+    });
+
+    await component.resyncProject();
+
+    expect(component.isResyncing()).toBe(false);
+    expect(component.manualSyncResult()).toEqual({
+      title: '同步失败',
+      message: '同步读取超时，本地数据未改动；请检查网络后重试',
+    });
+    expect(toastMock.error).toHaveBeenCalledWith(
+      '同步失败',
+      '同步读取超时，本地数据未改动；请检查网络后重试',
+    );
   });
 
   it('uses the exact active conflict freshness when a restored conflict demotes its persisted snapshot', async () => {
@@ -998,20 +1084,60 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(component.hasPendingProjectRetry(conflict)).toBe(true);
     expect(component.canConfirmAlignedResolution(conflict)).toBe(false);
     expect(blockers).toEqual(expect.arrayContaining([
-      expect.stringContaining('1 个待同步操作'),
-      expect.stringContaining('重试队列'),
+      '还有 1 项本地更改等待同步',
+      '还有 1 项更改等待重试',
     ]));
-    expect(blockers.join(' ')).toContain('action-pending-1');
-    expect(blockers.join(' ')).toContain('task-pending-1');
-    expect(blockers.join(' ')).toContain('网络请求超时');
-    expect(blockers.join(' ')).toContain('retry-project-1');
-    expect(blockers.join(' ')).toContain(projectId);
-    expect(blockers.join(' ')).toContain('项目写入结果未知');
+    expect(blockers.join(' ')).not.toMatch(/action-pending-1|task-pending-1|retry-project-1|项目写入结果未知/);
+    expect((actionQueueMock.getPendingActionsForProject()[0] as { lastError: string }).lastError).toBe('网络请求超时，远端结果未知');
+    expect(retryQueueMock.getItems()[0].lastFailure?.message).toBe('项目写入结果未知');
     expect(component.conflictContentAligned()).toBe(true);
-    expect(component.conflictHeaderState()).toBe('aligned');
+    expect(component.conflictHeaderState()).toBe('pending-review');
     expect(component.conflictTaskSectionTitle(conflict)).toBe('等待同步');
     expect(component.canShowAlignedPendingSyncFooter(conflict)).toBe(true);
     expect(component.canShowWholeProjectFooter(conflict)).toBe(false);
+  });
+
+  it('死信或历史证据存在时，一致内容也不能显示为已对齐', async () => {
+    const record = createAlignedConflictRecord('proj-outstanding-review');
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    projectStoreMock.getProject.mockReturnValue(record.localProject);
+
+    await component.loadConflicts();
+    expect(component.conflictHeaderState()).toBe('aligned');
+
+    actionQueueMock.deadLetterQueue.set([{
+      action: { id: 'failed-review', type: 'update', entityType: 'task', entityId: 'task-1' },
+      failedAt: Date.now(),
+      reason: 'network-error',
+    } as unknown as DeadLetterItem]);
+    try {
+      expect(component.conflictHeaderState()).toBe('pending-review');
+    } finally {
+      actionQueueMock.deadLetterQueue.set([]);
+    }
+
+    component.legacyReviewEntries.set([createLegacyReviewEntry()]);
+    try {
+      expect(component.conflictHeaderState()).toBe('pending-review');
+    } finally {
+      component.legacyReviewEntries.set([]);
+    }
+  });
+
+  it('已对齐快照重新读取失败后，头部必须转为待确认', async () => {
+    const record = createAlignedConflictRecord('proj-reload-unconfirmed');
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([record]);
+    projectStoreMock.getProject.mockReturnValue(record.localProject);
+
+    await component.loadConflicts();
+    expect(component.conflictHeaderState()).toBe('aligned');
+
+    conflictStorageMock.getAllConflicts.mockRejectedValueOnce(new Error('read failed'));
+    await component.loadConflicts();
+
+    expect(component.conflictsReadReady()).toBe(false);
+    expect(component.conflictReadError()).not.toBeNull();
+    expect(component.conflictHeaderState()).toBe('unconfirmed');
   });
 
   it('真实模板在一致待同步时只显示 retryAll 页脚，并把阻塞证据收进处理依据', async () => {
@@ -1060,9 +1186,11 @@ describe('DashboardModalComponent conflict resolution', () => {
     try {
       fixture.detectChanges();
       await fixture.whenStable();
+      fixture.componentInstance.setActiveTab('conflicts');
+      await fixture.whenStable();
       fixture.detectChanges();
       const element = fixture.nativeElement as HTMLElement;
-      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('仍有待核对');
       expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
       const footer = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
       expect(footer).toBeTruthy();
@@ -1075,10 +1203,9 @@ describe('DashboardModalComponent conflict resolution', () => {
       expect(element.querySelector('[data-testid="conflict-project-choices"]')).toBeNull();
       const blockers = element.querySelector('[data-testid="conflict-alignment-blockers"]');
       expect(blockers?.closest('[data-testid="conflict-processing-basis"]')).toBeTruthy();
-      expect(blockers?.textContent).toContain('action-pending-template');
-      expect(blockers?.textContent).toContain('项目快照等待同步确认');
-      expect(blockers?.textContent).toContain('retry-project-template');
-      expect(blockers?.textContent).toContain('项目写入结果未知');
+      expect(blockers?.textContent).toContain('还有 1 项本地更改等待同步');
+      expect(blockers?.textContent).toContain('还有 1 项更改等待重试');
+      expect(blockers?.textContent).not.toMatch(/action-pending-template|retry-project-template|项目写入结果未知/);
     } finally {
       fixture.destroy();
       TestBed.resetTestingModule();
@@ -1108,6 +1235,7 @@ describe('DashboardModalComponent conflict resolution', () => {
 
       expect(dashboard.actionQueueStorageReady()).toBe(false);
       expect(dashboard.queueStorageReady()).toBe(false);
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('状态待确认');
       expect(dashboard.alignmentBlockers(conflict)).toContain('本地操作队列尚未确认');
       expect(dashboard.canConfirmAlignedResolution(conflict)).toBe(false);
       expect(dashboard.canShowWholeProjectFooter(conflict)).toBe(false);
@@ -1247,6 +1375,90 @@ describe('DashboardModalComponent conflict resolution', () => {
       fixture.destroy();
       TestBed.resetTestingModule();
     }
+  });
+
+  it('真实模板把历史证据与活动冲突分开，并提供队列入口', async () => {
+    conflictStorageCount.set(0);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([]);
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([
+      { item: { id: 'legacy-1', operationId: 'legacy-op-1', type: 'task', operation: 'update' }, reason: '保留原操作', quarantinedAt: '2026-12-22T00:00:00.000Z' },
+      { item: { id: 'legacy-2', operationId: 'legacy-op-2', type: 'task', operation: 'update' }, reason: '保留原操作', quarantinedAt: '2026-12-22T00:00:00.000Z' },
+    ]);
+
+    TestBed.configureTestingModule({
+      imports: [DashboardModalComponent],
+      providers: conflictModalProviders(),
+    });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    try {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.componentInstance.setActiveTab('conflicts');
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid=conflict-empty]')).toBeTruthy();
+      expect(element.textContent).toContain('当前没有活动冲突');
+      expect(element.textContent).toContain('2 项历史证据');
+      expect(element.querySelector('[data-testid=conflict-empty-history-link]')).toBeTruthy();
+      expect(element.querySelector('[data-testid=conflict-empty-history-link]')?.textContent).toContain('2 项待核对证据');
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('活动冲突为空时同时展示失败、保留证据和待同步事实', async () => {
+    conflictStorageCount.set(0);
+    conflictStorageMock.getAllConflicts.mockResolvedValue([]);
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([]);
+    actionQueueMock.queueSize.set(1);
+    actionQueueMock.deadLetterQueue.set([
+      { action: { id: 'failed-1', type: 'update', entityType: 'task', entityId: 'task-1' }, failedAt: Date.now(), reason: 'network-error' },
+      { action: { id: 'preserved-1', type: 'update', entityType: 'focus-session', entityId: 'focus-1' }, failedAt: Date.now(), reason: 'remote-newer' },
+    ] as unknown as DeadLetterItem[]);
+    TestBed.configureTestingModule({ imports: [DashboardModalComponent], providers: conflictModalProviders() });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    fixture.componentInstance.activeTab.set('conflicts');
+    try {
+      fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges();
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid=conflict-empty-failure-note]')?.textContent).toContain('1 项失败操作');
+      expect(element.querySelector('[data-testid=conflict-empty-preserved-note]')?.textContent).toContain('1 项保留证据');
+      expect(element.querySelector('[data-testid=conflict-empty-pending-note]')?.textContent).toContain('1 项待同步');
+    } finally { fixture.destroy(); TestBed.resetTestingModule(); }
+  });
+
+  it('冲突读取未完成时不得显示成功空态', async () => {
+    let resolveRead!: (records: ConflictRecord[]) => void;
+    conflictStorageMock.getAllConflicts.mockImplementationOnce(() => new Promise<ConflictRecord[]>(resolve => { resolveRead = resolve; }));
+    TestBed.configureTestingModule({ imports: [DashboardModalComponent], providers: conflictModalProviders() });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    fixture.componentInstance.activeTab.set('conflicts');
+    try {
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-read-pending]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-empty]')).toBeNull();
+      conflictStorageCount.set(0);
+      resolveRead([]);
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-empty]')).toBeTruthy();
+    } finally { fixture.destroy(); TestBed.resetTestingModule(); }
+  });
+
+  it('冲突读取失败时保留可重试状态而不显示空冲突', async () => {
+    conflictStorageMock.getAllConflicts.mockRejectedValueOnce(new Error('read failed'));
+    TestBed.configureTestingModule({ imports: [DashboardModalComponent], providers: conflictModalProviders() });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    fixture.componentInstance.activeTab.set('conflicts');
+    try {
+      fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-read-pending]')).toBeTruthy();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-empty]')).toBeNull();
+      expect(fixture.nativeElement.querySelector('[data-testid=conflict-summary-line]')?.textContent?.trim()).toBe('状态待确认');
+      expect(fixture.nativeElement.textContent).toContain('冲突详情读取失败');
+    } finally { fixture.destroy(); TestBed.resetTestingModule(); }
   });
 
   it('loadConflicts 应把 task 操作级冲突证据映射到任务差异数据源', async () => {
@@ -1936,6 +2148,69 @@ describe('DashboardModalComponent conflict resolution', () => {
     );
   });
 
+  it('never echoes an unknown internal conflict reason into the customer badge', async () => {
+    const record = { ...createConflictRecord(true), reason: 'SYNC_UNKNOWN_REASON task:delete 19b40ce8' };
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].reasonLabel).toBe('需要核对');
+    expect(component.conflictItems()[0].reason).toBe(record.reason);
+  });
+
+  it('background conflict refresh must not take the user away from the queue tab', async () => {
+    conflictStorageMock.getAllConflicts.mockResolvedValue([createConflictRecord(true)]);
+    await component.loadConflicts();
+    component.activeTab.set('queue');
+    await component.loadConflicts();
+    expect(component.activeTab()).toBe('queue');
+  });
+
+  it('preserves unaffected task choices when a different task changes in the conflict round', async () => {
+    const record = createConflictRecord(true);
+    const local = createTask('task-1', '本地一', record.conflictedAt);
+    const remote = createTask('task-1', '云端一', record.conflictedAt);
+    const other = createTask('task-2', '原版本', record.conflictedAt);
+    const first = { ...record, localProject: { ...record.localProject, tasks: [local, other] },
+      remoteProject: { ...record.remoteProject!, tasks: [remote, other] } };
+    const second = { ...first, remoteProject: { ...first.remoteProject,
+      tasks: [remote, { ...other, content: '其他任务新内容' }] } };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([first]).mockResolvedValue([second]);
+    await component.loadConflicts();
+    component.onTaskSelectionChange('proj-1', new Map([['task-1', 'local'], ['task-2', 'remote']]));
+    await component.loadConflicts();
+    expect([...component.conflictItems()[0].taskResolutions!]).toEqual([['task-1', 'local']]);
+  });
+
+  it('does not retain a task choice when its delete baseline changes', async () => {
+    const record = createConflictRecord(true);
+    const local = createTask('task-1', '本地', record.conflictedAt);
+    const remote = createTask('task-1', '云端', record.conflictedAt);
+    const first = { ...record,
+      localProject: { ...record.localProject, tasks: [local] },
+      remoteProject: { ...record.remoteProject!, tasks: [remote] },
+    };
+    const second = { ...first, pendingTaskDeleteIds: ['task-1'],
+      pendingTaskDeleteBaseUpdatedAtMap: { 'task-1': record.conflictedAt } };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([first]).mockResolvedValue([second]);
+    await component.loadConflicts();
+    component.onTaskSelectionChange('proj-1', new Map([['task-1', 'local']]));
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].taskResolutions?.size ?? 0).toBe(0);
+  });
+
+  it('does not retain task choices across different conflict owners', async () => {
+    const record = createConflictRecord(true);
+    const first = { ...record,
+      localProject: { ...record.localProject, tasks: [createTask('task-1', '本地', record.conflictedAt)] },
+      remoteProject: { ...record.remoteProject!, tasks: [createTask('task-1', '云端', record.conflictedAt)] },
+    };
+    conflictStorageMock.getAllConflicts.mockResolvedValueOnce([first])
+      .mockResolvedValue([{ ...first, ownerUserId: 'another-owner' }]);
+    await component.loadConflicts();
+    component.onTaskSelectionChange('proj-1', new Map([['task-1', 'local']]));
+    await component.loadConflicts();
+    expect(component.conflictItems()[0].taskResolutions?.size ?? 0).toBe(0);
+  });
+
   it('applyAutoResolution 执行前应阻止旧 UI 建议覆盖已更新的冲突证据', async () => {
     const originalRecord = createConflictRecord(true);
     const localTask = createTask('task-1', '本地标题', '2026-03-30T00:05:00.000Z');
@@ -2376,10 +2651,11 @@ describe('DashboardModalComponent conflict resolution', () => {
     retryQueueMock.processQueue.mockImplementationOnce(() => new Promise<void>(resolve => { finishRetry = resolve; }));
     const flight = component.retryAll();
     try {
+      await vi.waitFor(() => expect(retryQueueMock.processQueue).toHaveBeenCalledOnce());
       expect(component.isRetrying()).toBe(true);
       expect(component.manualSyncStage()).toBe('正在重试未确认更改…');
       expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
-    } finally { finishRetry(); await flight; }
+    } finally { finishRetry?.(); await flight; }
     expect(component.isRetrying()).toBe(false);
     expect(component.manualSyncStage()).toBeNull();
   });
@@ -2395,6 +2671,74 @@ describe('DashboardModalComponent conflict resolution', () => {
     );
     expect(toastMock.success).not.toHaveBeenCalled();
     expect(component.manualSyncResult()).not.toBeNull();
+    expect(syncCoordinatorMock.probeCloudReachability).toHaveBeenCalledOnce();
+  });
+
+  it('manual retry reconciles exported historical evidence before draining either ordinary queue', async () => {
+    const entry = createLegacyReviewEntry();
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
+    retryQueueMock.getLegacyReviewExportState.mockReturnValue({
+      token: 'export-token', ownerUserId: 'user-1', exportedAt: '2026-12-15T00:00:00.000Z',
+      itemCount: 1, digests: [entry.evidenceDigest],
+    });
+    retryQueueMock.recoverLegacyTaskUpsertReview.mockResolvedValueOnce({
+      status: 'unknown', operationId: entry.item.operationId, evidenceDigest: entry.evidenceDigest,
+      reason: 'remote-state-changed',
+    });
+
+    await component.retryAll();
+
+    expect(retryQueueMock.recoverLegacyTaskUpsertReview).toHaveBeenCalledWith({
+      operationId: entry.item.operationId, evidenceDigest: entry.evidenceDigest,
+    });
+    expect(retryQueueMock.recoverLegacyTaskUpsertReview.mock.invocationCallOrder[0]).toBeLessThan(
+      retryQueueMock.processQueue.mock.invocationCallOrder[0],
+    );
+    expect(component.manualSyncResult()?.message).toContain('历史记录已核对 1 条');
+    expect(component.manualSyncResult()?.message).toContain('仍需核对 1 条');
+  });
+
+  it('the prominent sync button runs the queue pipeline instead of only refreshing the project', async () => {
+    TestBed.configureTestingModule({
+      imports: [DashboardModalComponent],
+      providers: conflictModalProviders(),
+    });
+    const fixture = TestBed.createComponent(DashboardModalComponent);
+    try {
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-retry-all"]') as HTMLButtonElement;
+      expect(button).toBeTruthy();
+      expect(button.disabled).toBe(false);
+      expect(button.textContent).toContain('核对并同步');
+      const retrySpy = vi.spyOn(fixture.componentInstance, 'retryAll');
+      button.click();
+      await vi.waitFor(() => expect(retrySpy).toHaveBeenCalledOnce());
+      await retrySpy.mock.results[0]!.value;
+      await fixture.whenStable();
+      expect(retrySpy).toHaveBeenCalledOnce();
+      expect(fixture.componentInstance.queueStorageReady()).toBe(true);
+      expect(fixture.componentInstance.manualSyncResult()).not.toBeNull();
+      expect(retryQueueMock.processQueue).toHaveBeenCalledOnce();
+      expect(actionQueueMock.processQueue).toHaveBeenCalledOnce();
+      expect(syncCoordinatorMock.resyncActiveProject).not.toHaveBeenCalled();
+      expect(syncCoordinatorMock.resyncActiveProject).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      TestBed.resetTestingModule();
+    }
+  });
+
+  it('手动同步的连通性探测失败时保留队列并停止重放', async () => {
+    syncCoordinatorMock.probeCloudReachability.mockResolvedValueOnce(false);
+
+    await component.retryAll();
+
+    expect(syncCoordinatorMock.probeCloudReachability).toHaveBeenCalledOnce();
+    expect(retryQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(actionQueueMock.processQueue).not.toHaveBeenCalled();
+    expect(component.manualSyncResult()).toMatchObject({ title: '网络尚未恢复' });
   });
 
   it('manual retry never acknowledges isolated or failed operations as successful', async () => {
@@ -2476,7 +2820,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     try {
       await component.retryAll();
       expect(component.manualSyncResult()?.title).toBe('同步暂未推进');
-      expect(component.manualSyncResult()?.message).toContain('等待其他窗口释放同步权');
+      expect(component.manualSyncResult()?.message).toContain('另一窗口正在同步，请稍后重试');
       expect(component.manualSyncResult()?.message).toContain('38');
       expect(toastMock.warning).not.toHaveBeenCalled();
       expect(toastMock.success).not.toHaveBeenCalled();
@@ -2654,6 +2998,40 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(component.isRecoverableLegacyTaskUpsert(foreign)).toBe(false);
   });
 
+  it('offers safe recovery for current-owner legacy BlackBox upserts', async () => {
+    const entry = createLegacyReviewEntry();
+    entry.item = { ...entry.item, type: 'blackbox', projectId: undefined, data: {
+      ...entry.item.data,
+      id: crypto.randomUUID(),
+      userId: 'user-1',
+      content: '保留的速记',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      date: '2026-12-22',
+      isRead: false,
+      isCompleted: false,
+      isArchived: false,
+      deletedAt: null,
+    } as never };
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
+    retryQueueMock.getLegacyReviewExportState.mockReturnValue({
+      token: 't', ownerUserId: 'user-1', exportedAt: new Date().toISOString(),
+      itemCount: 1, digests: [entry.evidenceDigest],
+    });
+    retryQueueMock.recoverLegacyBlackBoxReview.mockResolvedValueOnce({
+      status: 'settled', operationId: entry.item.operationId,
+      evidenceDigest: entry.evidenceDigest, reviewMarked: true,
+      entryId: entry.item.data.id,
+    });
+    await component.loadQueueDiagnostics();
+    expect(component.isRecoverableLegacyBlackBoxUpsert(entry)).toBe(true);
+    await component.recoverLegacyBlackBoxReviewEntry(entry);
+    expect(component.legacyReviewResult()).toMatchObject({ kind: 'recovered' });
+    expect(retryQueueMock.recoverLegacyBlackBoxReview).toHaveBeenCalledWith({
+      operationId: entry.item.operationId, evidenceDigest: entry.evidenceDigest,
+    });
+  });
+
   it('explains an unknown legacy reconciliation without replaying', async () => {
     const entry = createLegacyReviewEntry();
     retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
@@ -2669,7 +3047,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     await component.recoverLegacyReviewEntry(entry);
 
     expect(component.legacyReviewResult()).toMatchObject({ kind: 'unknown' });
-    expect(component.legacyReviewResult()?.message).toContain('未重放');
+    expect(component.legacyReviewResult()?.message).toContain('原记录仍保留');
   });
 
   it('never claims settlement when the reconcile evidence mark was not written', async () => {
@@ -2806,7 +3184,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(focusConflictRecoveryMock.recoverRemoteFocusConflict).toHaveBeenCalledWith(
       item.action.id, item, 'apply-local',
     );
-    expect(component.conflictRecoveryMessage()?.text).toContain('新的本地专注 operation');
+    expect(component.conflictRecoveryMessage()?.text).toContain('本地专注更改已排队等待同步');
     expect(component.hasExplicitConflictRecovery()).toBe(true);
 
     await component.resolveFocusConflict(item, 'keep-remote');
@@ -2867,7 +3245,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(taskReplayConflictRecoveryMock.recoverTaskReplayIdentityConflict).toHaveBeenCalledWith(
       item.action.id, item, 'use-action-payload-preserve-conflict',
     );
-    expect(component.conflictRecoveryMessage()?.text).toContain('原 operation/payload');
+    expect(component.conflictRecoveryMessage()?.text).toContain('原操作已重新排队');
     expect(actionQueueMock.dismissDeadLetter).not.toHaveBeenCalled();
     actionQueueMock.deadLetterQueue.set([]);
   });

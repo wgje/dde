@@ -747,9 +747,10 @@ export class ActionQueueProjectProcessorsService implements OnDestroy {
         mutationContext.actionType, mutationContext.projectId,
       )),
       blocked: () => {
-        // A permanent remote tombstone cannot be replayed with the same local ID.
-        // Retire this queue action without clearing the conflict evidence; the user
-        // must choose cloud deletion or export the local version.
+        // A permanent remote tombstone, or a stale decision that was replaced
+        // against a fresh baseline, cannot be replayed with the same payload.
+        // Retire this queue action without clearing the replacement conflict
+        // evidence published by the direct sync layer.
         this.actionQueue.markActionResolvedWithoutRemote(action.id);
         return true;
       },

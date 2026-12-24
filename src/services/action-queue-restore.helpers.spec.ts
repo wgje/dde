@@ -30,7 +30,8 @@ describe('action-queue-restore.helpers', () => {
       const restored = Object.assign(createQueuedPreferenceAction({ retryCount: 1, errorType: 'deferred',
         syncState: 'retry_scheduled', timestamp: 100, localCommittedAt: 100 }), {
         syncReplayReconciliationRetry: { version: 1, ownerUserId: 'user-1', operationId: current.operationId,
-          nextAutomaticAttemptAt: 450_000 },
+          nextAutomaticAttemptAt: 450_000, rpcReason: 'remote_outcome_unknown',
+          diagnostics: { version: 1, phase: 'remote-row', reason: 'remote-row-incomplete', receipt: 'missing' } },
       });
       const before = structuredClone([current, restored]);
       const result = merge([current], [restored]);
@@ -112,6 +113,7 @@ describe('action-queue-restore.helpers', () => {
     });
     const result = mergeRestoredQueuedActions([current], [restored]);
     expect(getSyncReplayReconciliationRetryDelay(result.queue[0], 'user-1', 100_000)).toBe(0);
+    expect(result.queue[0]).not.toHaveProperty('syncReplayReconciliationRetry');
   });
 
   it('does not revive dead_letter actions from backup actionQueue as pending_sync', () => {

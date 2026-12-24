@@ -54,9 +54,8 @@ describe('real sidebar preview', () => {
       expect(view.nativeElement.querySelector('[data-testid="login-btn"]') !== null).toBe(
         state !== 'expired' && state !== 'mobile-exception-stack',
       );
-      expect(view.nativeElement.textContent).toContain(
-        state === 'mobile' || state === 'mobile-exception-stack' ? '同步状态' : '检查状态',
-      );
+      const expired = state === 'expired' || state === 'mobile-exception-stack';
+      expect(view.nativeElement.textContent).toContain(expired ? '登录已过期' : state === 'mobile' ? '同步状态' : '检查状态');
       expect(view.componentInstance.memory.sessionExpired()).toBe(state === 'expired' || state === 'mobile-exception-stack');
       expect(view.componentInstance.memory.isMobile()).toBe(state === 'mobile' || state === 'mobile-exception-stack');
       expect(view.nativeElement.querySelector('[data-testid="project-selector-backdrop"]') !== null).toBe(state === 'mobile' || state === 'mobile-exception-stack');
@@ -133,6 +132,31 @@ describe('real sidebar preview', () => {
       expect(view.componentInstance.memory.loginModalOpen()).toBe(true);
       expect(view.nativeElement.querySelector('[data-testid="login-modal"]')).not.toBeNull();
       expect(view.componentInstance.memory.result()).toContain('没有请求认证');
+    } finally { view.destroy(); }
+  });
+
+  it('shows one compact recovery action in the dark mobile sidebar and restores the real sync summary', async () => {
+    const view = await render('mobile-session-expired-dark');
+    const host = view.nativeElement as HTMLElement;
+    const relogin = () => host.querySelector<HTMLButtonElement>('[data-testid="session-expired-relogin-button"]');
+    const summary = () => host.querySelector('[data-testid="sync-status-sidebar-summary"]');
+    try {
+      expect(view.debugElement.query(By.directive(WorkspaceSidebarPanelComponent))).not.toBeNull();
+      expect(host.textContent?.match(/登录已过期/g)).toHaveLength(1);
+      expect(summary()).toBeNull();
+      expect(relogin()?.classList.contains('h-11')).toBe(true);
+      relogin()?.click();
+      view.detectChanges();
+      expect(host.querySelector('[data-testid="login-modal"]')).not.toBeNull();
+
+      view.componentRef.setInput('state', 'mobile-session-restored-dark');
+      view.detectChanges();
+      await view.whenStable();
+      view.detectChanges();
+      expect(relogin()).toBeNull();
+      expect(host.textContent).not.toContain('登录已过期');
+      expect(summary()?.textContent).toContain('已保存到云端');
+      expect(host.querySelector('[data-testid="login-modal"]')).toBeNull();
     } finally { view.destroy(); }
   });
 

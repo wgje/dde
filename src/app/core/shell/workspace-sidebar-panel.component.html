@@ -271,17 +271,7 @@
 
   <!-- ====== 底部固定区（工具 + 状态 + 操作） ====== -->
   <div class="shrink-0 min-h-0 flex flex-col border-t border-stone-200/50 dark:border-stone-700/40">
-  <!-- 会话过期警告 — 最高优先级，始终置顶 -->
-  @if (template().state.sessionExpired()) {
-    <div class="mx-3 mt-2 flex items-center gap-2 px-3 py-2 rounded-lg text-xs bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400 border border-red-100 dark:border-red-800/50">
-      <svg class="w-3.5 h-3.5 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
-      </svg>
-      <span class="flex-1">登录已过期</span>
-      <button data-testid="session-expired-relogin-button" (click)="template().interaction.actions.startRelogin(); template().interaction.actions.openLoginModal()" class="shrink-0 text-xs text-red-700 dark:text-red-300 font-medium hover:underline">重新登录</button>
-    </div>
-  }
-  <div data-testid="sidebar-support-stack" class="min-h-0 overflow-y-auto overscroll-contain" [style.max-height]="template().state.sessionExpired() ? 'calc(min(34dvh, 280px) - 42px)' : 'min(34dvh, 280px)'">
+  <div data-testid="sidebar-support-stack" class="min-h-0 overflow-y-auto overscroll-contain" style="max-height: min(34dvh, 280px);">
 
 
   <!-- 配置帮助提示（仅配置错误时显示） -->
@@ -385,7 +375,7 @@
   </div>
 
   <!-- 桌面与手机只保留一行同步摘要；恢复说明与归档动作留在中心面板。 -->
-  @if (!template().state.isMobile()) {
+  @if (!template().state.sessionExpired() && !template().state.isMobile()) {
   <div data-testid="sidebar-desktop-sync" class="shrink-0 px-2">
     @defer (when template().state.focusSyncControllers.mountState.shouldMountDeferredSyncStatus()) {
       <app-sync-status data-testid="sync-status" [embedded]="true" [sidebarSummary]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()" (openQueueCenter)="template().interaction.actions.openDashboardAtQueue()"></app-sync-status>
@@ -433,7 +423,17 @@
 
   </div>
 
-  @if (template().state.isMobile()) {
+  @if (template().state.sessionExpired()) {
+    <div class="shrink-0 px-2">
+      <button type="button" data-testid="session-expired-relogin-button"
+        (click)="template().interaction.actions.startRelogin(); template().interaction.actions.openLoginModal()"
+        class="flex h-11 w-full items-center gap-2 rounded-md px-2 text-left text-[13px] text-stone-700 hover:bg-stone-100/80 dark:text-stone-300 dark:hover:bg-stone-700/40 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-indigo-500">
+        <span aria-hidden="true" class="h-2.5 w-2.5 shrink-0 rounded-full bg-amber-500"></span>
+        <span class="min-w-0 flex-1 truncate">登录已过期</span>
+        <span class="shrink-0 text-indigo-700 dark:text-indigo-300">重新登录</span>
+      </button>
+    </div>
+  } @else if (template().state.isMobile()) {
     <div data-testid="sidebar-sync-summary" class="shrink-0 px-2">
       @defer (when template().state.focusSyncControllers.mountState.shouldMountDeferredSyncStatus()) {
         <app-sync-status data-testid="sync-status" [embedded]="true" [sidebarSummary]="true" (openConflictCenter)="template().interaction.actions.openDashboardAtConflicts()" (openQueueCenter)="template().interaction.actions.openDashboardAtQueue()"></app-sync-status>

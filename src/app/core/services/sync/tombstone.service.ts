@@ -264,7 +264,7 @@ export class TombstoneService {
   async getTombstonesWithCache(
     projectId: string,
     client: SupabaseClient,
-    options: { forceRemote?: boolean } = {},
+    options: { forceRemote?: boolean; signal?: AbortSignal } = {},
   ): Promise<{ data: { task_id: string; deleted_at?: string | null }[] | null; error: Error | null }> {
     const now = Date.now();
     const cached = this.tombstoneCache.get(projectId);
@@ -294,6 +294,7 @@ export class TombstoneService {
               .select(FIELD_SELECT_CONFIG.TOMBSTONE_FIELDS)
               .eq('project_id', projectId);
             if (cursor) query = query.or(buildTaskTombstoneKeysetOrFilter(cursor));
+            if (options.signal) query = query.abortSignal(options.signal);
             return query.order('deleted_at', { ascending: true }).order('task_id', { ascending: true });
           }, { readCursor: readTaskTombstonePageCursor, cursorKey: taskTombstoneCursorKey, isCursorAfter: isTaskTombstoneCursorAfter });
         },

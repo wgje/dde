@@ -75,6 +75,39 @@ describe('conflict field evidence', () => {
     expect(buildConflictFieldEvidence(local, remote)).toEqual([]);
   });
 
+  it('does not report legacy null, undefined, empty-list, and false defaults as conflicts', () => {
+    const local = project([task({
+      id: 'task-1',
+      attachments: undefined,
+      tags: null as unknown as string[],
+      hasIncompleteTask: undefined,
+      dueDate: undefined,
+      displayId: '?',
+    })]);
+    const remote = project([task({
+      id: 'task-1',
+      attachments: [],
+      tags: [],
+      hasIncompleteTask: false,
+      dueDate: null,
+      displayId: '',
+    })]);
+
+    expect(buildConflictFieldEvidence(local, remote)).toEqual([]);
+  });
+
+  it('keeps complete raw values in evidence for real conflicts', () => {
+    const local = project([task({ id: 'task-1', content: 'local', tags: ['work'] })]);
+    const remote = project([task({ id: 'task-1', content: 'remote', tags: ['home'] })]);
+
+    const evidence = buildConflictFieldEvidence(local, remote);
+
+    expect(evidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ field: 'content', localValue: '"local"', remoteValue: '"remote"' }),
+      expect.objectContaining({ field: 'tags', localValue: '["work"]', remoteValue: '["home"]' }),
+    ]));
+  });
+
   it('bounds large values while retaining an explicit truncation flag', () => {
     const text = 'x'.repeat(2000);
     const local = project([task({ id: 'task-1', content: text })]);

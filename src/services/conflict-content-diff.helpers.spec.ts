@@ -15,6 +15,7 @@ import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { ToastService } from './toast.service';
 import {
   analyzeConflictContent,
+  buildConflictProjectContentProjection,
   getConflictTaskContentDiffs,
   getSelectableConflictTaskIds,
   isConflictProjectContentAligned,
@@ -116,6 +117,30 @@ function createConflictResolutionHarness(): ConflictResolutionService {
 }
 
 describe('conflict content diff helpers', () => {
+  it.each(['tags', 'attachments'] as const)('treats omitted/null and empty %s as the same writable value across the shared pipeline', field => {
+    const local = createTask({ [field]: undefined });
+    const remote = createTask({ [field]: [] });
+    const nullable = createTask({ [field]: null } as unknown as Partial<Task>);
+    const localProject = createProject({ tasks: [local] });
+    const remoteProject = createProject({ tasks: [remote] });
+    expect(getConflictTaskContentDiffs(local, remote)).toEqual([]);
+    expect(getConflictTaskContentDiffs(nullable, remote)).toEqual([]);
+    expect(getSelectableConflictTaskIds([local], [remote])).toEqual([]);
+    expect(analyzeConflictContent(localProject, remoteProject).aligned).toBe(true);
+    expect(authoritativeIsAligned(localProject, remoteProject)).toBe(true);
+    expect(buildConflictProjectContentProjection(localProject)).toEqual(buildConflictProjectContentProjection(remoteProject));
+    expect(local[field]).toBeUndefined();
+    expect(remote[field]).toEqual([]);
+  });
+
+  it('keeps real nonempty arrays and unsupported empty-looking values as differences', () => {
+    const local = createTask();
+    expect(getConflictTaskContentDiffs(local, createTask({ tags: ['one'] })).map(d => d.field)).toContain('tags');
+    expect(getConflictTaskContentDiffs(local, createTask({ attachments: [{ id: 'attachment-one', name: 'file' }] } as Partial<Task>)).map(d => d.field)).toContain('attachments');
+    expect(getConflictTaskContentDiffs(local, createTask({ tags: '' } as unknown as Partial<Task>)).map(d => d.field)).toContain('tags');
+    expect(getConflictTaskContentDiffs({ ...local, futureValue: [] } as Task, local).map(d => d.field)).toContain('futureValue');
+  });
+
   it('列出创建时间、完成时间、删除状态和恢复元数据等可裁决差异', () => {
     const local = createTask();
     const remote = createTask({

@@ -55,6 +55,37 @@ describe('ProjectOperationConflictRetrySettlementController', () => {
     expect(complete).not.toHaveBeenCalled();
   });
 
+  it('blocks a stale-decision handoff after the replacement conflict is published', async () => {
+    const settle = vi.fn(async () => 'complete' as const);
+    const complete = vi.fn(() => true);
+    const defer = vi.fn(() => false);
+    const blocked = vi.fn(() => true);
+
+    await expect(runActivatedProjectHandoff({
+      leaseSignal: new AbortController().signal,
+      execute: async () => ({ status: 'review-required', reason: 'stale-decision' }),
+      settle, complete, defer, blocked,
+    })).resolves.toBe(true);
+
+    expect(blocked).toHaveBeenCalledOnce();
+    expect(defer).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(complete).not.toHaveBeenCalled();
+  });
+
+  it('defers archive-pending instead of clearing the original queue payload', async () => {
+    const blocked = vi.fn(() => true);
+    const defer = vi.fn(() => false);
+    await expect(runActivatedProjectHandoff({
+      leaseSignal: new AbortController().signal,
+      execute: async () => ({ status: 'review-required', reason: 'archive-pending' }),
+      settle: vi.fn(async () => 'complete' as const),
+      complete: vi.fn(() => true), defer, blocked,
+    })).resolves.toBe(false);
+    expect(defer).toHaveBeenCalledWith('stale-decision-archive-pending');
+    expect(blocked).not.toHaveBeenCalled();
+  });
+
   it('commits snapshot and publication before completing conflict and removing A', async () => {
     const harness = createHarness();
 

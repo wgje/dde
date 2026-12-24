@@ -5,6 +5,7 @@ import { ConflictStorageService } from '../../../../services/conflict-storage.se
 import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { createRetryQueueServiceSpecHarness, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
 import { createConnection, createProject, createTask } from './retry-queue-test-data.spec-helpers';
+import { capturePermanentRetryConflict } from './retry-queue-conflict-capture';
 
 const OPERATION = '00000000-0000-4000-8000-0000000000a1';
 const teardowns: RetryQueueServiceSpecHarness[] = [];
@@ -31,6 +32,56 @@ function createHarness() {
 }
 
 describe('RetryQueue durable conflict capture and notification', () => {
+  it('persists a validated fresh remote project snapshot alongside local evidence', async () => {
+    const h = createHarness();
+    const local = createTask('remote-proof-local');
+    h.service.add('task', 'upsert', local, h.project.id, 'test-user', undefined, 'task_full_upsert', undefined, OPERATION);
+    const item = h.service.getItems()[0];
+    const remote = { ...h.project, updatedAt: '2026-12-01T11:00:00.000Z', tasks: [createTask('remote-task')] };
+    const error = new PermanentFailureError('Version conflict', Object.assign(new Error('remote newer'), {
+      code: 'TASK_REMOTE_NEWER', details: { remoteUpdatedAt: '2026-12-01T10:00:00.000Z' },
+    }));
+    const saved = await capturePermanentRetryConflict(item, error, {
+      storage: h.storage,
+      project: h.project,
+      loadRemoteProject: vi.fn().mockResolvedValue(remote),
+      warn: vi.fn(),
+      isCurrent: () => true,
+    });
+    expect(saved).toBe(true);
+    expect(h.records.get(h.project.id)).toMatchObject({ remoteProject: remote, remoteSnapshotFresh: true });
+  });
+
+  it('fails closed when remote snapshot is stale, malformed, or owner fence drifts', async () => {
+    const h = createHarness();
+    h.service.add('task', 'upsert', createTask('remote-stale-local'), h.project.id, 'test-user', undefined, 'task_full_upsert', undefined, OPERATION);
+    const item = h.service.getItems()[0];
+    const error = new PermanentFailureError('Version conflict', Object.assign(new Error('remote newer'), {
+      code: 'TASK_REMOTE_NEWER', details: { remoteUpdatedAt: '2026-12-01T10:00:00.000Z' },
+    }));
+    const stale = { ...h.project, updatedAt: '2026-12-01T09:00:00.000Z', tasks: [], connections: [] };
+    await capturePermanentRetryConflict(item, error, {
+      storage: h.storage, project: h.project, loadRemoteProject: vi.fn().mockResolvedValue(stale), warn: vi.fn(), isCurrent: () => true,
+    });
+    expect(h.records.get(h.project.id)?.remoteProject).toBeUndefined();
+
+    h.records.clear();
+    const malformed = { ...h.project, updatedAt: '2026-12-01T11:00:00.000Z', tasks: [{ id: 'missing-content' }] } as unknown as typeof h.project;
+    await capturePermanentRetryConflict(item, error, {
+      storage: h.storage, project: h.project, loadRemoteProject: vi.fn().mockResolvedValue(malformed), warn: vi.fn(), isCurrent: () => true,
+    });
+    expect(h.records.get(h.project.id)?.remoteProject).toBeUndefined();
+
+    h.records.clear();
+    let current = true;
+    await capturePermanentRetryConflict(item, error, {
+      storage: h.storage, project: h.project,
+      loadRemoteProject: vi.fn(async () => { current = false; return { ...h.project, updatedAt: '2026-12-01T11:00:00.000Z', tasks: [], connections: [] }; }),
+      warn: vi.fn(), isCurrent: () => current,
+    });
+    expect(h.records.get(h.project.id)?.remoteProject).toBeUndefined();
+  });
+
   it.each(['task', 'connection', 'project'] as const)('%s permanent conflicts reach the conflict center before terminal archival', async type => {
     const h = createHarness();
     const entity = type === 'task' ? createTask('retry-local') : type === 'connection' ? createConnection('retry-local') : h.project;

@@ -10,6 +10,7 @@ import type { Project } from '../../../models';
 import type { RetryOperationHandler } from './sync';
 import type { SyncWriterLeaseCapability } from '../../../services/sync-writer-lease.service';
 import { isRetryDeferredError } from '../../../utils/retry-deferred-error';
+import type { RetryQueueItem } from './sync/retry-queue.types';
 
 function retryProject(id = 'project-retry'): Project {
   return { id, name: 'Retry project', description: '', createdDate: '2026-12-17T00:00:00.000Z',
@@ -549,6 +550,32 @@ describe('SimpleSyncRuntimeController', () => {
       evidenceDigest: 'sha256:test',
     })).resolves.toMatchObject({ status: 'unknown' });
     expect(reconcileTaskPushUnknownOutcome).toHaveBeenCalledTimes(1);
+  });
+
+  it('所有未覆盖实体的 unknown outcome 都 fail closed，不会回落到 replay', async () => {
+    const reconcileTaskPushUnknownOutcome = vi.fn().mockResolvedValue('replay' as const);
+    (deps as unknown as { reconcileTaskPushUnknownOutcome: typeof reconcileTaskPushUnknownOutcome })
+      .reconcileTaskPushUnknownOutcome = reconcileTaskPushUnknownOutcome;
+    controller.setupRetryQueueHandler();
+    const handler = vi.mocked(deps.retryQueueService.setOperationHandler).mock.calls[0]?.[0] as
+      | RetryOperationHandler
+      | undefined;
+    const base = {
+      id: 'queue-item', operationId: '00000000-0000-4000-8000-000000000909',
+      sourceUserId: 'user-1', createdAt: Date.now(), retryCount: 1, nextRetryAt: Date.now(),
+      lastFailure: { message: 'network outcome unknown', remoteOutcome: 'unknown' },
+    };
+    const items = [
+      { ...base, type: 'project', operation: 'upsert', data: retryProject(), projectId: 'project-retry' },
+      { ...base, type: 'connection', operation: 'upsert', data: { id: 'connection-1', source: 'a', target: 'b' }, projectId: 'project-retry' },
+      { ...base, type: 'blackbox', operation: 'upsert', data: { id: 'blackbox-1', userId: 'user-1' } },
+      { ...base, type: 'task', operation: 'delete', data: { id: 'task-1' }, projectId: 'project-retry' },
+    ] as unknown as RetryQueueItem[];
+
+    for (const item of items) {
+      await expect(handler!.reconcileUnknownOutcome!(item)).resolves.toBe('unknown');
+    }
+    expect(reconcileTaskPushUnknownOutcome).not.toHaveBeenCalled();
   });
 
   it('connection retry handler should require sync RPC to preserve operationId idempotency', async () => {

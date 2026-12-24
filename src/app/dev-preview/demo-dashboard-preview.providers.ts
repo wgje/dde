@@ -48,6 +48,7 @@ export class DemoDashboardMemoryService {
   readonly deadLetterQueue = signal<DeadLetterItem[]>([]);
   private rejectDismiss = false;
   private queueBlocked = false;
+  private resyncPending = false;
   readonly isProcessing = signal(false);
   readonly actionQueueOwnerStorageState = signal<'loading' | 'loaded' | 'unknown'>('loaded');
   private readonly actionQueueOwnerStorageListeners = new Set<() => void>();
@@ -62,6 +63,7 @@ export class DemoDashboardMemoryService {
   private conflict: ConflictRecord | null = null;
   private strictFailure: ReturnType<typeof createStrictV1MergeFailure> | null = null;
   private conflictReadUnavailable = false;
+  private conflictReadError = false;
   readonly syncState = signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false, pendingCount: 0 });
   readonly pendingActions = signal<QueuedAction[]>([]);
   private readonly retryItems = signal<RetryQueueItem[]>([]);
@@ -90,14 +92,16 @@ export class DemoDashboardMemoryService {
 
   private seedQueueDiagnostics(state: string): void {
     const reviewRecoveryState = state.startsWith('review-recover');
-    const reviewState = state === 'review' || state === 'review-archived' || reviewRecoveryState;
+    const reviewSyncBefore = state === 'review-sync-before';
+    const reviewState = state === 'review' || state === 'review-archived' || reviewRecoveryState || reviewSyncBefore;
     const queueState = state === 'queue' || state === 'queue-retrying' || state.startsWith('queue-storage');
     this.queueSize.set(queueState || reviewState ? 2 : 0);
     this.pendingActions.set(queueState || reviewState ? createActionQueueFixture() : []);
     this.retryItems.set(queueState || reviewState ? createRetryQueueFixture() : []);
     this.notifyPendingWriteStateListeners();
-    this.reviewEntries.set(state === 'review' || reviewRecoveryState ? createLegacyReviewFixture() : []);
-    this.reviewArchive.set(state === 'review-archived' ? createLegacyReviewArchiveFixture() : []);
+    const reviewFixture = createLegacyReviewFixture();
+    this.reviewEntries.set(state === 'review' || reviewRecoveryState || reviewSyncBefore ? reviewFixture : []);
+    this.reviewArchive.set(state === 'review-archived' || state === 'review-sync-result' ? createLegacyReviewArchiveFixture() : []);
     this.deviceReview.set(state.startsWith('legacy-device-') ? {
       present: true,
       recordCount: 1,
@@ -106,8 +110,12 @@ export class DemoDashboardMemoryService {
       coverage: 'complete',
       damaged: false,
     } : null);
-    this.reviewExport = null;
-    this.legacyRecoveryMode = state === 'review-recover-settled'
+    this.reviewExport = reviewSyncBefore ? {
+      token: 'preview-exported-evidence', ownerUserId: DEMO_EXPORT_OWNER,
+      exportedAt: '2026-12-22T00:00:00.000Z', itemCount: 1,
+      digests: [reviewFixture[0].evidenceDigest],
+    } : null;
+    this.legacyRecoveryMode = state === 'review-recover-settled' || reviewSyncBefore
       ? 'settled'
       : state === 'review-recover-replay' || state === 'review-recover-mark-failed'
         ? 'replay-queued'
@@ -124,6 +132,7 @@ export class DemoDashboardMemoryService {
     this.queueFreezeReason.set(this.queueFrozen() ? 'backup_failed' : null);
     this.storageRecheckFails = state === 'queue-storage-failed';
     this.queueBlocked = state === 'queue-blocked' || state === 'queue-blocked-result';
+    this.resyncPending = state === 'resync-timeout-before';
     if (state.startsWith('queue-blocked')) {
       this.pendingActions.set(createActionQueueFixture());
       this.queueSize.set(2);
@@ -135,19 +144,26 @@ export class DemoDashboardMemoryService {
     if (state === 'legacy-device-result') this.message.set('已导出');
     this.rejectDismiss = state === 'dismiss-failed';
     this.conflictReadUnavailable = state === 'conflicts-unavailable';
+    this.conflictReadError = state === 'conflicts-read-error';
     const strictBlocked = state === 'conflicts-strict-v1-blocked';
     const metadataOnlyState = state.startsWith('conflicts-metadata-only');
     const connectionOnlyState = state.startsWith('conflicts-connection-only');
     const queueBlockedAlignmentState = state.startsWith('conflicts-queue-blocked');
     const queueUnknownAlignmentState = state === 'conflicts-queue-unknown' || state === 'conflicts-queue-unknown-result';
+    const resyncPreviewState = state === 'resync-timeout-before' || state === 'resync-timeout-result';
     this.conflict = strictBlocked || state.startsWith('conflicts-aligned')
       || metadataOnlyState || connectionOnlyState || queueBlockedAlignmentState || queueUnknownAlignmentState
-      || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
+      || resyncPreviewState || ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-design-result', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'resolution', 'resolution-stale'].includes(state)
       ? (strictBlocked ? createStrictV1ConflictFixture() : createConflictFixture())
       : state === 'conflicts-tombstone' ? createRemoteTombstoneConflictFixture() : null;
     if (state.startsWith('conflicts-design') && this.conflict) this.conflict = createDesignConflictFixture(this.conflict);
     if ((state.startsWith('conflicts-aligned') || queueBlockedAlignmentState || queueUnknownAlignmentState) && this.conflict) {
       this.conflict = createAlignedConflictFixture(this.conflict);
+      // Mirror the real legacy-empty versus server-normalized empty collections.
+      this.conflict.localProject.tasks = this.conflict.localProject.tasks.map(task => ({ ...task, tags: undefined, attachments: undefined }));
+      if (this.conflict.remoteProject) {
+        this.conflict.remoteProject.tasks = this.conflict.remoteProject.tasks.map(task => ({ ...task, tags: [], attachments: [] }));
+      }
     }
     if (state === 'conflicts-queue-unknown') {
       this.actionQueueOwnerStorageState.set('unknown');
@@ -177,7 +193,15 @@ export class DemoDashboardMemoryService {
         actionId: crypto.randomUUID(), operationId: crypto.randomUUID(),
         payloadDigest: 'isolated-preview-original-payload', conflictFingerprint: 'isolated-preview-original-conflict' };
     }
-    const failures = createFailureFixtures(state, this.rejectDismiss);
+    if (state === 'failures-task-write-result') {
+    const retried = createTaskWritePendingDeleteAction();
+    this.pendingActions.set([retried]);
+    this.queueSize.set(1);
+    this.retryItems.set([]);
+    this.notifyPendingWriteStateListeners();
+    this.syncState.update(value => ({ ...value, pendingCount: 0 }));
+  }
+  const failures = createFailureFixtures(state, this.rejectDismiss);
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
     this.conflictCount.set(this.conflict ? 1 : 0);
@@ -516,7 +540,10 @@ export class DemoDashboardMemoryService {
     return structuredClone(this.reviewArchive());
   }
   restoreConflictReadAccess(): void { this.conflictReadUnavailable = false; }
-  async getAllConflicts(): Promise<ConflictRecord[]> { return !this.conflictReadUnavailable && this.conflict ? [structuredClone(this.conflict)] : []; }
+  async getAllConflicts(): Promise<ConflictRecord[]> {
+    if (this.conflictReadError) throw new Error('preview conflict read failed');
+    return !this.conflictReadUnavailable && this.conflict ? [structuredClone(this.conflict)] : [];
+  }
 /** Strict v1 conflict: two v1 connections share endpoints but not IDs; preview only, no real storage/network. */
   readConflictResolutionFailure(projectId: string) {
     return this.strictFailure?.projectId === projectId ? this.strictFailure : null;
@@ -557,6 +584,7 @@ export class DemoDashboardMemoryService {
   }
   async resolveConflictWithPlan(_projectId: string): Promise<boolean> { return false; }
   async resyncActiveProject(): Promise<{ success: boolean; conflictDetected: boolean; message: string }> {
+    if (this.resyncPending) return new Promise(() => undefined);
     return {
       success: false,
       conflictDetected: this.conflict !== null,
@@ -634,6 +662,7 @@ export class DemoDashboardMemoryService {
 }
 
 function createFailureFixtures(state: string, rejectDismiss: boolean): DeadLetterItem[] {
+  if (state === 'failures-task-write') return [createTaskWriteFailureFixture()];
   if (rejectDismiss || state === 'failures') return [createGenericFailureFixture()];
   if (state === 'failures-focus') return [createFocusConflictFixture()];
   if (state === 'failures-focus-identity') {
@@ -654,6 +683,43 @@ function createGenericFailureFixture(): DeadLetterItem {
         order: 0, rank: 0, status: 'active', x: 0, y: 0, displayId: '1', createdDate: new Date().toISOString() },
         projectId }, timestamp: Date.now(), retryCount: 0, syncState: 'dead_letter' },
     failedAt: new Date().toISOString(), reason: '演示保存失败',
+  };
+}
+
+function createTaskWritePendingDeleteAction(): QueuedAction {
+  const failed = createTaskWriteFailureFixture();
+  return {
+    ...failed.action,
+    retryCount: 0,
+    lastError: undefined,
+    errorType: undefined,
+    syncState: 'pending_sync',
+  };
+}
+
+function createTaskWriteFailureFixture(): DeadLetterItem {
+  const actionId = crypto.randomUUID();
+  const operationId = crypto.randomUUID();
+  const taskId = crypto.randomUUID();
+  const projectId = crypto.randomUUID();
+  const failedAt = new Date().toISOString();
+  const lastError = 'SYNC_TASK_WRITE_FAILED | task:delete 未完成，且未发现 RetryQueue 接管项';
+  return {
+    action: {
+      id: actionId,
+      operationId,
+      type: 'delete',
+      entityType: 'task',
+      entityId: taskId,
+      payload: { taskId, projectId, sourceUserId: DEMO_EXPORT_OWNER } as unknown as QueuedAction['payload'],
+      timestamp: Date.now(),
+      retryCount: 5,
+      lastError,
+      syncState: 'dead_letter',
+      errorType: 'unknown',
+    },
+    failedAt,
+    reason: `超过最大重试次数 (5): ${lastError} | project:${projectId} | task:${taskId} | operation:${operationId}`,
   };
 }
 

@@ -336,6 +336,8 @@ export interface BackupLocalState {
   legacyRetryReview?: unknown[];
   /** Owner-scoped non-destructive archive marks for legacy review evidence (digest overlay). */
   legacyRetryReviewArchive?: unknown[];
+  /** Owner-scoped BlackBox reconciliation observations; inspect-only evidence. */
+  legacyRetryReviewReconcileEvidence?: unknown[];
   /** Device-only inspect-only unknown-owner RetryQueue bytes; never owner-assigned or replayed. */
   legacyRetryReviewDevice?: unknown;
   /** Raw-bytes/key/owner receipt for legacy ActionQueue review evidence; inspect-only. */

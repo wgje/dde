@@ -6,6 +6,7 @@ import type {
   OfflineCommandStore,
   OfflineCommandStoreCommandStatus,
 } from '../../../../services/sync/offline-command-store';
+import { OFFLINE_COMMAND_STORE_SCHEMA_VERSION } from '../../../../services/sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
 import {
   replayOfflineSyncCommand,
@@ -71,6 +72,7 @@ export class OfflineSyncCommandReplayProcessor {
       ownerUserId: this.options.ownerUserId,
       records: candidates,
     });
+    if (!await this.quarantineInvalidRecords(frontier.invalidRecords)) return result;
     const replayOptions: OfflineSyncCommandReplayOptions = {
       ...this.options.replayOptions,
       captureRemoteEvidence: true,
@@ -82,6 +84,40 @@ export class OfflineSyncCommandReplayProcessor {
       if (!record || !await this.replayOne(record, frontier, result, replayOptions)) break;
     }
     return result;
+  }
+
+  private async quarantineInvalidRecords(
+    records: readonly OfflineCommandRecord<unknown>[],
+  ): Promise<boolean> {
+    for (const record of records) {
+      if (!this.isCurrent()) return false;
+      const recordKey = record && typeof record === 'object' && typeof record.key === 'string'
+        ? record.key
+        : crypto.randomUUID();
+      try {
+        const candidate = {
+          ownerUserId: this.options.ownerUserId,
+          reason: 'invalid-command-envelope',
+          raw: record,
+          quarantinedAt: this.now(),
+          key: this.options.ownerUserId + ':quarantine:invalid:' + recordKey + ':'
+            + (typeof record?.updatedAt === 'string' ? record.updatedAt : 'unknown'),
+          schemaVersion: OFFLINE_COMMAND_STORE_SCHEMA_VERSION,
+        };
+        const reconcile = this.options.store.quarantineIfAbsentOrEqual;
+        if (!reconcile) return false;
+        const result = await reconcile.call(this.options.store, {
+          candidate,
+          identityKeys: [candidate.key],
+          equivalentEvidence: (retained, incoming) => JSON.stringify(retained.raw) === JSON.stringify(incoming.raw),
+        });
+        if (result.status === 'conflict') return false;
+      } catch {
+        // Do not continue replay while malformed evidence cannot be retained.
+        return false;
+      }
+    }
+    return this.isCurrent();
   }
 
   private async replayOne(

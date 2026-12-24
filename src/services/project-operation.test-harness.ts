@@ -23,6 +23,7 @@ import { ProjectConflictDirectSyncService } from './project-conflict-direct-sync
 import { ProjectOperationConflictService } from './project-operation-conflict.service';
 import { ProjectOperationService } from './project-operation.service';
 import { ProjectStateService } from './project-state.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { SyncCoordinatorService } from './sync-coordinator.service';
 import { ToastService } from './toast.service';
 import { UndoService } from './undo.service';
@@ -130,6 +131,10 @@ export interface ProjectOperationServiceSpecContext {
   };
   mockLoggerService: {
     category: MockFn;
+  };
+  mockSentryLazyLoader: {
+    captureMessage: MockFn;
+    captureException: MockFn;
   };
 }
 
@@ -293,6 +298,10 @@ function createProjectOperationMocks(): ProjectOperationMocks {
       error: vi.fn(),
     },
     mockLoggerService: createLoggerServiceMock(),
+    mockSentryLazyLoader: {
+      captureMessage: vi.fn(),
+      captureException: vi.fn(),
+    },
   };
 }
 
@@ -337,6 +346,7 @@ function createProjectOperationProviders(mocks: ProjectOperationMocks): StaticPr
     { provide: LoggerService, useValue: mocks.mockLoggerService },
     { provide: ChangeTrackerService, useValue: mocks.mockChangeTracker },
     { provide: WriteGuardService, useValue: mocks.mockWriteGuard },
+    { provide: SentryLazyLoaderService, useValue: mocks.mockSentryLazyLoader },
   ];
 }
 

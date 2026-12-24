@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { ActionQueueDurableEnqueueController } from './action-queue-durable-enqueue.controller';
+import { enqueueActionQueueForForeignOwner } from './action-queue-owner-view.helpers';
 import type { EnqueueMutationResult } from './action-queue-enqueue-mutation.service';
 import type { EnqueueParams, QueuedAction } from './action-queue.types';
 
@@ -155,5 +156,79 @@ describe('ActionQueueDurableEnqueueController', () => {
     secondPersist.resolve(null);
     await expect(secondEnqueue).resolves.toBe('');
     expect(currentView).toEqual([firstAction]);
+  });
+});
+
+describe('ActionQueue durable enqueue persistence observations', () => {
+  it('reports a real quota failure once and preserves the original rejection even when telemetry throws', async () => {
+    const quotaError = Object.assign(new Error('quota exhausted'), { name: 'QuotaExceededError' });
+    const ownerFence = vi.fn(() => true);
+    const reportDurableEnqueueFailure = vi.fn(() => {
+      throw new Error('telemetry unavailable');
+    });
+    const controller = new ActionQueueDurableEnqueueController({
+      warnIfQueueFrozen: vi.fn(),
+      createQueuedAction,
+      getCurrentOwnerUserId: () => 'owner-a',
+      persistQueueMutationForOwner: async () => {
+        throw quotaError;
+      },
+      buildCurrentOwnerEnqueueMutation: (queue, _action, queuedAction) =>
+        buildMutation(queue, queuedAction),
+      applyPersistedCurrentOwnerQueue: vi.fn(),
+      runEnqueueSideEffects: vi.fn(),
+      isOnline: () => true,
+      scheduleProcessQueue: vi.fn(),
+      warn: vi.fn(),
+      captureDurableEnqueueOwnerFence: () => ownerFence,
+      reportDurableEnqueueFailure,
+    });
+
+    await expect(controller.enqueueDurably(createAction('quota'), true)).rejects.toBe(quotaError);
+
+    expect(reportDurableEnqueueFailure).toHaveBeenCalledOnce();
+    expect(reportDurableEnqueueFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ownerUserId: 'owner-a',
+        stage: 'queue-enqueue',
+        reason: 'quota-exceeded',
+        entityType: 'preference',
+        status: 'failed',
+      }),
+      ownerFence,
+    );
+  });
+
+  it('reports foreign-owner persistence loss from the actual null outcome without changing the empty-string contract', async () => {
+    const ownerFence = vi.fn(() => true);
+    const reportDurableEnqueueFailure = vi.fn();
+    const action = createAction('foreign-owner');
+
+    await expect(enqueueActionQueueForForeignOwner({
+      ownerUserId: 'owner-a',
+      action,
+      createQueuedAction,
+      persistQueueMutationForOwner: async (_ownerUserId, mutateQueue) => {
+        mutateQueue([]);
+        return null;
+      },
+      buildForeignOwnerEnqueueMutation: (_queue, _action, queuedAction) =>
+        buildMutation([], queuedAction),
+      logInfo: vi.fn(),
+      captureDurableEnqueueOwnerFence: () => ownerFence,
+      reportDurableEnqueueFailure,
+    })).resolves.toBe('');
+
+    expect(reportDurableEnqueueFailure).toHaveBeenCalledOnce();
+    expect(reportDurableEnqueueFailure).toHaveBeenCalledWith(
+      expect.objectContaining({
+        ownerUserId: 'owner-a',
+        stage: 'queue-enqueue',
+        reason: 'storage-failed',
+        entityType: 'preference',
+        status: 'blocked',
+      }),
+      ownerFence,
+    );
   });
 });

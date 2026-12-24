@@ -39,6 +39,8 @@ export class ProjectTaskDataService {
     rowToTask: ProjectTaskRowMapper,
     ownerScope = 'anonymous',
     withAuthRetry?: ProjectTaskAuthRetryHandler,
+    forceFresh = false,
+    signal?: AbortSignal,
   ): Promise<Task[]> {
     this.sentryLazyLoader.addBreadcrumb({
       category: 'sync',
@@ -47,7 +49,7 @@ export class ProjectTaskDataService {
       data: { projectId },
     });
 
-    const loadTaskRows = async () => this.loadTaskRowsWithSchemaFallback(projectId, client);
+    const loadTaskRows = async () => this.loadTaskRowsWithSchemaFallback(projectId, client, signal);
     const executeTaskLoad = withAuthRetry
       ? async () => withAuthRetry('loadFullProject.tasks', async () => {
           const result = await loadTaskRows();
@@ -59,7 +61,8 @@ export class ProjectTaskDataService {
       `tasks-data:${ownerScope}:${projectId}`,
       executeTaskLoad,
       {
-        deduplicate: true,
+        deduplicate: !forceFresh,
+        priority: forceFresh ? 'high' : 'normal',
         timeout: REQUEST_THROTTLE_CONFIG.BATCH_SYNC_TIMEOUT,
       },
     );
@@ -100,6 +103,7 @@ export class ProjectTaskDataService {
   private async loadTaskRowsWithSchemaFallback(
     projectId: string,
     client: SupabaseClient,
+    signal?: AbortSignal,
   ): Promise<{ data: TaskRow[] | null; error: unknown }> {
     const loadTasks = async () => await fetchAllSupabaseKeysetPagesByCursor<
       TaskRow,
@@ -110,6 +114,7 @@ export class ProjectTaskDataService {
         .select(getCompatibleTaskSelectFields(FIELD_SELECT_CONFIG.TASK_LIST_FIELDS))
         .eq('project_id', projectId);
       if (cursor) query = query.or(buildTaskCreatedKeysetOrFilter(cursor));
+      if (signal) query = query.abortSignal(signal);
       return query
         .order('created_at', { ascending: true })
         .order('id', { ascending: true });

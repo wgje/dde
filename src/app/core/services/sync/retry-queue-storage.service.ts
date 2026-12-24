@@ -29,7 +29,13 @@ import {
   type RetryQueueLocalRemovalRawObservation,
   type RetryQueueLocalStorageSaveOptions,
   type RetryQueueOperationIdObservation,
+  type RetryQueuePersistBoundaryContext,
+  type RetryQueuePersistenceFailureReporter,
+  type RetryQueuePersistenceFailureSignal,
 } from './retry-queue-base.service';
+import {
+  type DurableLocalWriteReason,
+} from '../../../../services/durable-local-write-failure-telemetry';
 import { RetryQueueRunnerLayer } from './retry-queue-runner.service';
 
 type RetryQueueLocalStorageEnvelope = { version: number; items: PersistedRetryQueueItem[]; savedAt: number; idbFallbackProof?: unknown };
@@ -339,7 +345,9 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       this.registerLoadedRetryQueueLocalRemoval(entry, generation);
     }
     if (removedCount > 0 || repairedOperationIdCount > 0) {
-      this.saveToStorageSync();
+      // The immediate readback below is the final authority for this repair; report
+      // only its final outcome instead of a preliminary compatibility write failure.
+      this.saveToStorageSync({ reportFailure: false });
       // Keep the synchronous compatibility write, then have `persistNow` consume
       // the debounce handle it just created before the immediate readback path.
       // Once readback settles the removal, storage clears only its pending token:
@@ -505,16 +513,25 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
    * 【2026-02-15 修复】解决 processQueueSlice 循环中每处理一个项就触发一次
    * IndexedDB 全量序列化+写入的性能问题
    */
-  protected saveToStorage(): void {
+  protected saveToStorage(options: { reportFailure?: boolean } = {}): void {
     if (this.saveDebounceTimer !== null) return; // 已有待执行的保存，跳过
+    const ownerSession = this.captureOwnerSession();
     const writer = beginLocalBackupUiRestoreWriterContinuation(this.getCurrentOwnerUserId(), 'retry-queue');
+    const reportFailure = options.reportFailure !== false;
     const saveDebounceTimer = setTimeout(() => {
       if (this.saveDebounceTimer !== saveDebounceTimer) return;
       this.saveDebounceTimer = null;
       const pendingWriter = this.saveDebounceWriter;
+      const pendingOwnerSession = this.saveDebounceOwnerSession;
       this.saveDebounceWriter = null;
+      this.saveDebounceOwnerSession = null;
       if (!pendingWriter) return;
-      void this.saveToStorageImmediate()
+      const ownerCurrent = pendingOwnerSession === null
+        || this.isOwnerSessionCurrent(pendingOwnerSession);
+      const immediateSave = reportFailure && ownerCurrent
+        ? this.saveToStorageImmediate()
+        : this.saveToStorageImmediate(undefined, () => undefined);
+      void immediateSave
         .catch(error => {
           this.logger.warn('RetryQueue 防抖保存失败', error);
         })
@@ -525,56 +542,166 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }, this.SAVE_DEBOUNCE_MS);
     this.saveDebounceTimer = saveDebounceTimer;
     this.saveDebounceWriter = writer;
+    this.saveDebounceOwnerSession = ownerSession;
   }
 
-  async persistNow(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
+  async persistNow(
+    pendingRemovalIds?: ReadonlySet<string>,
+    boundary: RetryQueuePersistBoundaryContext = {
+      stage: 'queue-persist',
+      entityType: this.resolveRetryQueuePersistenceEntityType(),
+    },
+  ): Promise<boolean> {
     if (this.saveDebounceTimer !== null) {
       clearTimeout(this.saveDebounceTimer);
       this.saveDebounceTimer = null;
       const pendingWriter = this.saveDebounceWriter;
       this.saveDebounceWriter = null;
-      if (pendingWriter) return this.saveToStorageImmediateWithHandle(pendingWriter, pendingRemovalIds);
+      this.saveDebounceOwnerSession = null;
+      if (pendingWriter) {
+        return await this.persistWithContext(
+          pendingRemovalIds,
+          boundary,
+          this.captureOwnerSession(),
+          pendingWriter,
+        );
+      }
     }
 
-    return this.saveToStorageImmediate(pendingRemovalIds);
+    return await this.persistWithContext(
+      pendingRemovalIds,
+      boundary,
+      this.captureOwnerSession(),
+      null,
+    );
   }
 
+  private async persistWithContext(
+    pendingRemovalIds: ReadonlySet<string> | undefined,
+    boundary: RetryQueuePersistBoundaryContext,
+    session: { ownerUserId: string; epoch: number },
+    writer: LocalBackupUiRestoreWriterHandle | null,
+  ): Promise<boolean> {
+    const failureState: { latest: RetryQueuePersistenceFailureSignal | null } = { latest: null };
+    const report: RetryQueuePersistenceFailureReporter = failure => {
+      failureState.latest = failure;
+    };
+    const captureFinalFailure = this.createRetryQueuePersistenceFailureReporter(boundary, { session });
+    try {
+      const persisted = writer
+        ? await this.saveToStorageImmediateWithHandle(writer, pendingRemovalIds, report)
+        : await this.saveToStorageImmediate(pendingRemovalIds, report);
+      if (!persisted) {
+        captureFinalFailure(
+          failureState.latest ?? { stage: boundary.stage, reason: 'storage-failed' },
+        );
+      }
+      return persisted;
+    } catch (error) {
+      const errorReason = this.durablePersistenceReasonFromError(error);
+      const genericFailure = errorReason === 'storage-failed'
+        || errorReason === 'generic-error'
+        || errorReason === 'unknown';
+      captureFinalFailure(
+        failureState.latest && genericFailure
+          ? failureState.latest
+          : { stage: boundary.stage, reason: errorReason },
+      );
+      throw error;
+    }
+  }
+
+  private idbTransactionFailureReason(
+    error: unknown,
+    fallback: DurableLocalWriteReason = 'storage-failed',
+  ): DurableLocalWriteReason {
+    const reason = this.durablePersistenceReasonFromError(error, fallback);
+    // IndexedDB transaction/request aborts are storage failures, not user
+    // cancellations. Keep an explicit non-abort classifier result, but never
+    // suppress an engine abort solely because DOMException.name is AbortError.
+    return reason === 'aborted' ? fallback : reason;
+  }
   /**
    * 立即保存队列到存储（无防抖）
    * 用于组件销毁/beforeunload 等关键路径
    * 【P2-17 修复】添加 catch 处理，防止未捕获的 Promise rejection
    * 注意：调用方故意不 await，采用 fire-and-forget 模式以不阻塞主线程
    */
-  protected saveToStorageImmediate(pendingRemovalIds?: ReadonlySet<string>): Promise<boolean> {
-    const descriptorError = this.findQueueDescriptorProofError();
-    if (descriptorError) return Promise.reject(descriptorError);
-    const pendingOwnerUserId = this.getCurrentOwnerUserId();
-    const pendingRemovalTokens = this.capturePendingLocalRemovalTokens();
-    const effectivePendingRemovalIds = new Set(pendingRemovalIds ?? []);
-    for (const itemId of this.capturePendingLocalRemovalIds(pendingRemovalTokens, pendingOwnerUserId)) {
-      effectivePendingRemovalIds.add(itemId);
+  protected async saveToStorageImmediate(
+    pendingRemovalIds?: ReadonlySet<string>,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
+  ): Promise<boolean> {
+    const boundary: RetryQueuePersistBoundaryContext = {
+      stage: 'queue-persist',
+      entityType: this.resolveRetryQueuePersistenceEntityType(),
+    };
+    const defaultCapture = reportFailure
+      ? null
+      : this.createRetryQueuePersistenceFailureReporter(boundary);
+    const failureState: { latest: RetryQueuePersistenceFailureSignal | null } = { latest: null };
+    const collectFailure: RetryQueuePersistenceFailureReporter = failure => {
+      if (reportFailure) {
+        try {
+          reportFailure(failure);
+        } catch {
+          // Telemetry must not alter persistence results or exception propagation.
+        }
+        return;
+      }
+      failureState.latest = failure;
+    };
+    try {
+      const descriptorError = this.findQueueDescriptorProofError();
+      if (descriptorError) throw descriptorError;
+      const pendingOwnerUserId = this.getCurrentOwnerUserId();
+      const pendingRemovalTokens = this.capturePendingLocalRemovalTokens();
+      const effectivePendingRemovalIds = new Set(pendingRemovalIds ?? []);
+      for (const itemId of this.capturePendingLocalRemovalIds(pendingRemovalTokens, pendingOwnerUserId)) {
+        effectivePendingRemovalIds.add(itemId);
+      }
+      const pendingRemovalIdsForCore = effectivePendingRemovalIds.size > 0
+        ? effectivePendingRemovalIds
+        : undefined;
+      const persisted = await trackLocalBackupUiRestoreWriterPromise(
+        this.getCurrentOwnerUserId(),
+        'retry-queue',
+        () => this.saveToStorageImmediateCore(
+          pendingRemovalIdsForCore,
+          pendingRemovalTokens,
+          pendingOwnerUserId,
+          collectFailure,
+        ),
+        { continuation: true },
+      );
+      if (!reportFailure && !persisted) {
+        defaultCapture!(
+          failureState.latest ?? { stage: boundary.stage, reason: 'storage-failed' },
+        );
+      }
+      return persisted;
+    } catch (error) {
+      if (!reportFailure) {
+        const errorReason = this.durablePersistenceReasonFromError(error);
+        const genericFailure = errorReason === 'storage-failed'
+          || errorReason === 'generic-error'
+          || errorReason === 'unknown';
+        defaultCapture!(
+          failureState.latest && genericFailure
+            ? failureState.latest
+            : { stage: boundary.stage, reason: errorReason },
+        );
+      }
+      throw error;
     }
-    const pendingRemovalIdsForCore = effectivePendingRemovalIds.size > 0
-      ? effectivePendingRemovalIds
-      : undefined;
-    return trackLocalBackupUiRestoreWriterPromise(
-      this.getCurrentOwnerUserId(),
-      'retry-queue',
-      () => this.saveToStorageImmediateCore(
-        pendingRemovalIdsForCore,
-        pendingRemovalTokens,
-        pendingOwnerUserId,
-      ),
-      { continuation: true },
-    );
   }
 
   private async saveToStorageImmediateWithHandle(
     writer: LocalBackupUiRestoreWriterHandle,
     pendingRemovalIds?: ReadonlySet<string>,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): Promise<boolean> {
     try {
-      return await this.saveToStorageImmediate(pendingRemovalIds);
+      return await this.saveToStorageImmediate(pendingRemovalIds, reportFailure);
     } finally {
       writer.release();
     }
@@ -584,6 +711,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     pendingRemovalIds?: ReadonlySet<string>,
     pendingRemovalTokens: ReadonlyMap<string, number> = new Map(),
     pendingOwnerUserId: string = this.getCurrentOwnerUserId(),
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): Promise<boolean> {
     const descriptorError = this.findQueueDescriptorProofError();
     if (descriptorError) throw descriptorError;
@@ -599,7 +727,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         const saveCapture: RetryQueueIdbSaveCapture = pendingRemovalIds && pendingRemovalIds.size > 0
           ? { pendingRemovalIds }
           : {};
-        const success = await this.saveToIdb(db, saveCapture);
+        const success = await this.saveToIdb(db, saveCapture, reportFailure);
         if (success) {
           // Record the transaction's committed observation before any later await.
           // Readback can fail after a concurrent commit, but that must not erase what
@@ -614,6 +742,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             pendingRemovalIds,
             pendingRemovalTokens,
             pendingOwnerUserId,
+            reportFailure,
           )) {
             return false;
           }
@@ -622,16 +751,19 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             previousDurableOperations,
             previousDurablePayloads,
             pendingRemovalIds,
+            reportFailure,
           );
           if (hasPendingRemovalReadback && (!mirrorSaved
             || !this.verifyLocalStorageRemovalReadback(
               pendingRemovalIds,
               pendingRemovalTokens,
               { pendingOwnerUserId },
+              reportFailure,
             ))) {
             return false;
           }
           if (!this.clearConfirmedCapturedPendingRemovals(pendingRemovalTokens)) {
+            reportFailure?.({ stage: 'storage-readback', reason: 'storage-failed' });
             return false;
           }
           if ((this.queuePressureReason() ?? '').startsWith('storage_')) {
@@ -642,20 +774,25 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         // IDB 存在但写入失败：localStorage 只是镜像，不能裁掉尚未在 IDB 删除的条目。
         return this.saveToLocalStorage({
           unresolvedIdbFallback: true, applyLocallyRemoved: false, pendingRemovalIds,
-        });
+        }, reportFailure);
       }
 
       // 没有 IndexedDB 时，localStorage 就是唯一存储：本地移除可以直接裁剪。
-      const saved = this.saveToLocalStorage({ unresolvedIdbFallback: true, pendingRemovalIds });
+      const saved = this.saveToLocalStorage(
+        { unresolvedIdbFallback: true, pendingRemovalIds },
+        reportFailure,
+      );
       if (saved) {
         if (hasPendingRemovalReadback && !this.verifyLocalStorageRemovalReadback(
           pendingRemovalIds,
           pendingRemovalTokens,
           { requireEnvelope: true, pendingOwnerUserId },
+          reportFailure,
         )) {
           return false;
         }
         if (!this.clearConfirmedCapturedPendingRemovals(pendingRemovalTokens)) {
+          reportFailure?.({ stage: 'storage-readback', reason: 'storage-failed' });
           return false;
         }
         this.rememberRawRowProvenance(this.getPersistedItems(), this.getPersistedItems());
@@ -674,10 +811,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         throw e;
       }
       this.logger.warn('saveToStorage 失败，降级到 localStorage', e);
+      reportFailure?.({
+        stage: 'storage-write',
+        reason: this.durablePersistenceReasonFromError(e),
+      });
       try {
         return this.saveToLocalStorage({
-        unresolvedIdbFallback: true, applyLocallyRemoved: false, pendingRemovalIds,
-      });
+          unresolvedIdbFallback: true, applyLocallyRemoved: false, pendingRemovalIds,
+        }, reportFailure);
       } catch {
         // 完全静默：localStorage 也失败时只能丢弃
         return false;
@@ -689,6 +830,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     previousDurableOperations: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>,
     previousDurablePayloads: ReadonlyMap<string, string | null>,
     pendingRemovalIds?: ReadonlySet<string>,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): boolean {
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
     // A proof that is still unresolved, or was replaced by a concurrent writer,
@@ -704,7 +846,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       allowCurrentDurableSupersession: true,
       expectedPredecessorPayloads: previousDurablePayloads,
       pendingRemovalIds,
-    });
+    }, reportFailure);
   }
 
   private localStorageMirrorMatchesObservedPredecessor(
@@ -741,16 +883,26 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   /**
    * 同步保存（用于 beforeunload）
    */
-  protected saveToStorageSync(): void {
+  protected saveToStorageSync(options: { reportFailure?: boolean } = {}): void {
+    const session = this.captureOwnerSession();
+    const boundary: RetryQueuePersistBoundaryContext = {
+      stage: 'queue-persist',
+      entityType: this.resolveRetryQueuePersistenceEntityType(),
+    };
     return runLocalBackupUiRestoreWriterContinuationSync(
       this.getCurrentOwnerUserId(), 'retry-queue', () => {
         // beforeunload cannot wait for IndexedDB. Mark this snapshot as an unresolved
         // fallback so the next startup can recover it instead of treating it as stale.
-        this.saveToLocalStorage({
+        const saveOptions: RetryQueueLocalStorageSaveOptions = {
           unresolvedIdbFallback: true,
           applyLocallyRemoved: false,
           preserveExpiredMirrorRows: true,
-        });
+        };
+        if (options.reportFailure === false) {
+          this.saveToLocalStorage(saveOptions, () => undefined);
+          return;
+        }
+        this.saveToLocalStorageWithFinalReport(saveOptions, boundary, session);
       },
     );
   }
@@ -761,8 +913,15 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   protected async saveToIdb(
     db: IDBDatabase,
     capture: RetryQueueIdbSaveCapture = {},
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): Promise<boolean> {
     return new Promise<boolean>((resolve, reject) => {
+      let reported = false;
+      const report: RetryQueuePersistenceFailureReporter = failure => {
+        if (reported) return;
+        reported = true;
+        reportFailure?.(failure);
+      };
       const descriptorError = this.findQueueDescriptorProofError();
       if (descriptorError) {
         reject(descriptorError);
@@ -780,6 +939,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
           this.logger.error('RetryQueue 同一 queue id 对应多个 owner/operation，拒绝写入 IndexedDB 以保留原始行', {
             queueItemIds: [...collisions],
           });
+          report({ stage: 'storage-write', reason: 'contention' });
           resolve(false);
           return;
         }
@@ -799,6 +959,10 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
         transaction.onerror = () => {
           this.logger.error('保存到 IndexedDB 失败', transaction.error);
+          report({
+            stage: 'storage-write',
+            reason: this.idbTransactionFailureReason(transaction.error),
+          });
           resolve(false);
         };
 
@@ -813,6 +977,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             return;
           }
           this.logger.error('保存到 IndexedDB 中止', transaction.error);
+          report({
+            stage: 'storage-write',
+            reason: mergeError !== null
+              ? this.durablePersistenceReasonFromError(mergeError)
+              : this.idbTransactionFailureReason(transaction.error),
+          });
           resolve(false);
         };
 
@@ -838,6 +1008,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             });
             if (!this.validateStorageQueueIds(items)) {
               this.logger.error('RetryQueue 合并后 queue id 冲突，拒绝写入 IndexedDB 以保留原始行');
+              report({ stage: 'storage-write', reason: 'corrupt-metadata' });
               resolve(false);
               return;
             }
@@ -860,9 +1031,13 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
                 || mergeError instanceof RetryQueueIdbPersistedRepresentationError
                 || mergeError instanceof RetryQueueUnprovableDescriptorError
                 || mergeError instanceof RetryQueueLocalRemovalDigestError
-                    || mergeError instanceof RetryQueueRemovalFenceLedgerError) {
+                || mergeError instanceof RetryQueueRemovalFenceLedgerError) {
                 reject(mergeError);
               } else {
+                report({
+                  stage: 'storage-write',
+                  reason: this.durablePersistenceReasonFromError(mergeError),
+                });
                 resolve(false);
               }
             }
@@ -870,10 +1045,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         };
 
         existingItemsRequest.onerror = () => {
-          this.handleIdbMergeReadError(transaction, existingItemsRequest, resolve);
+          this.handleIdbMergeReadError(transaction, existingItemsRequest, resolve, report);
         };
       } catch (err) {
         this.logger.error('IndexedDB 写入异常', err);
+        report({
+          stage: 'storage-write',
+          reason: this.idbTransactionFailureReason(err),
+        });
         resolve(false);
       }
     });
@@ -1005,8 +1184,13 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     transaction: IDBTransaction,
     request: IDBRequest<PersistedRetryQueueItem[]>,
     resolve: (value: boolean) => void,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): void {
     this.logger.error('IndexedDB 合并读取失败', request.error);
+    reportFailure?.({
+      stage: 'storage-readback',
+      reason: this.idbTransactionFailureReason(request.error),
+    });
     try {
       transaction.abort();
     } catch (abortError) {
@@ -1024,16 +1208,30 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
    */
   protected saveToLocalStorage(
     options: RetryQueueLocalStorageSaveOptions = {},
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): boolean {
+    const effectiveReportFailure = reportFailure
+      ?? this.createRetryQueuePersistenceFailureReporter({
+        stage: 'queue-persist',
+        entityType: this.resolveRetryQueuePersistenceEntityType(),
+      });
     const descriptorError = this.findQueueDescriptorProofError();
     if (descriptorError) {
+      effectiveReportFailure({
+        stage: 'storage-write',
+        reason: this.durablePersistenceReasonFromError(descriptorError),
+      });
       this.logger.error('RetryQueue localStorage 写入拒绝不可证明的描述符图', descriptorError);
       return false;
     }
-    if (typeof localStorage === 'undefined') return false;
+    if (typeof localStorage === 'undefined') {
+      effectiveReportFailure({ stage: 'storage-write', reason: 'unsupported' });
+      return false;
+    }
     // Same id-keyed store contract as IndexedDB: a colliding view is never written.
     const collisions = this.getQueueIdCollisions();
     if (collisions.size > 0) {
+      effectiveReportFailure({ stage: 'storage-write', reason: 'contention' });
       this.logger.error('RetryQueue 同一 queue id 对应多个 owner/operation，拒绝写入 localStorage 以保留原始行', {
         queueItemIds: [...collisions],
       });
@@ -1044,6 +1242,9 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     // untouched and report failure for this removal call only.
     if (options.applyLocallyRemoved === false && options.pendingRemovalIds !== undefined
       && options.pendingRemovalIds.size > 0) {
+      if (!reportFailure) {
+        effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
+      }
       return false;
     }
 
@@ -1062,6 +1263,10 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       );
       const unprovableItem = items.find(item => buildMutationFingerprint(item as RetryQueueItem) === null);
       if (unprovableItem || !this.validateStorageQueueIds(items)) {
+        effectiveReportFailure({
+          stage: 'storage-write',
+          reason: unprovableItem ? 'serialization-failed' : 'corrupt-metadata',
+        });
         this.enterPressureMode('storage_unprovable_payload');
         this.logger.error('RetryQueue localStorage 写入会丢弃或覆盖原始证据，已拒绝覆盖', {
           reason: unprovableItem ? 'unprovable-payload' : 'queue-id-collision',
@@ -1087,6 +1292,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
       // 检查大小
       if (json.length > SYNC_CONFIG.RETRY_QUEUE_SIZE_LIMIT_BYTES) {
+        effectiveReportFailure({ stage: 'storage-write', reason: 'payload-overflow' });
         this.enterPressureMode('storage_size_limit');
         this.logger.error('队列数据过大，拒绝覆盖存储以保护历史写入', {
           size: json.length,
@@ -1111,6 +1317,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         const retainedRemoval = readback !== null
           && this.hasRetainedPendingOwnerRemoval(readback.items, options.pendingRemovalIds);
         if (!readback || readbackDigest !== expectedDigest || retainedRemoval) {
+          effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
           this.restoreLocalStorageRawValue(previousRaw);
           this.logger.error('RetryQueue localStorage 写后回读不一致，已恢复原镜像', {
             expectedCount: minifiedItems.length,
@@ -1127,18 +1334,24 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       return true;
     } catch (e) {
       if (e instanceof RetryQueueStorageIdentityConflictError) {
+        effectiveReportFailure({ stage: 'storage-write', reason: 'contention' });
         this.logger.warn('RetryQueue localStorage merge detected a concurrent queue identity; keeping original evidence', {
           code: 'retry-queue-storage-identity-conflict',
         });
         return false;
       }
       if ((e as Error).name === 'QuotaExceededError') {
+        effectiveReportFailure({ stage: 'storage-write', reason: 'quota-exceeded' });
         this.enterPressureMode('storage_quota_exceeded');
         this.logger.error('localStorage 配额超限，拒绝淘汰历史写入', {
           queueSize: this.queue.length
         });
         this.toast.error('存储空间不足', '同步队列写入已冻结，请清理浏览器存储后重试');
       } else {
+        effectiveReportFailure({
+          stage: 'storage-write',
+          reason: this.durablePersistenceReasonFromError(e),
+        });
         this.logger.error('localStorage 保存失败', e);
       }
       return false;
@@ -2176,11 +2389,13 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     pendingRemovalIds?: ReadonlySet<string>,
     pendingRemovalTokens?: ReadonlyMap<string, number>,
     pendingOwnerUserId: string = this.getCurrentOwnerUserId(),
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): Promise<boolean> {
     const pendingRemovalCount = (pendingRemovalIds?.size ?? 0)
       + (pendingRemovalTokens?.size ?? 0);
     if (pendingRemovalCount === 0) return true;
     if (!capture.persistedDigest) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
       this.logger.error('RetryQueue IDB 移除写入后缺少持久化摘要，无法完成回读确认', {
         pendingRemovalCount,
       });
@@ -2188,12 +2403,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
     const reloadedItems = await this.loadFromIdb(db);
     if (reloadedItems === null) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
       this.logger.error('RetryQueue IDB 移除写入后回读失败', {
         pendingRemovalCount,
       });
       return false;
     }
     if (this.computeRetryQueueItemDigest(reloadedItems) !== capture.persistedDigest) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
       this.logger.error('RetryQueue IDB 移除写入后回读摘要不一致', {
         pendingRemovalCount,
         readbackCount: reloadedItems.length,
@@ -2206,6 +2423,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       pendingRemovalTokens,
       pendingOwnerUserId,
     )) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
       this.logger.error('RetryQueue IDB 回读仍包含待移除项', {
         pendingRemovalCount,
       });
@@ -2218,15 +2436,22 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     pendingRemovalIds?: ReadonlySet<string>,
     pendingRemovalTokens?: ReadonlyMap<string, number>,
     options: { requireEnvelope?: boolean; pendingOwnerUserId?: string } = {},
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): boolean {
     const pendingRemovalCount = (pendingRemovalIds?.size ?? 0)
       + (pendingRemovalTokens?.size ?? 0);
     if (pendingRemovalCount === 0) return true;
     if (typeof localStorage === 'undefined') {
+      if (options.requireEnvelope === true) {
+        reportFailure?.({ stage: 'storage-readback', reason: 'unsupported' });
+      }
       return options.requireEnvelope !== true;
     }
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
     if (!envelope) {
+      if (options.requireEnvelope === true) {
+        reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
+      }
       return options.requireEnvelope !== true;
     }
     const pendingOwnerUserId = options.pendingOwnerUserId ?? this.getCurrentOwnerUserId();
@@ -2236,6 +2461,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       pendingRemovalTokens,
       pendingOwnerUserId,
     )) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
       this.logger.error('RetryQueue localStorage 写后回读仍包含待移除项', {
         pendingRemovalCount,
         readbackCount: envelope.items.length,

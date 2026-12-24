@@ -1,6 +1,12 @@
 import type { EnqueueMutationResult } from './action-queue-enqueue-mutation.service';
 import type { DurableEnqueueMutationOutcome } from './action-queue-state.helpers';
 import type { EnqueueParams, QueuedAction } from './action-queue.types';
+import {
+  durableLocalWriteReasonFromError,
+  type DurableLocalWriteBoundaryFailureReporter,
+  type DurableLocalWriteOwnerFence,
+  type DurableLocalWriteReason,
+} from './durable-local-write-failure-telemetry';
 import type { SyncWriterLeaseCapability } from './sync-writer-lease.service';
 
 type PersistQueueMutationForOwner = (
@@ -14,6 +20,7 @@ export type PersistQueueMutationWithRetrySupersession = (
   getCandidateActionIds: () => string[],
   persistWithoutSupersession: () => Promise<QueuedAction[] | null>,
   writerLeaseCapability?: SyncWriterLeaseCapability,
+  onPersistenceFailure?: (reason: DurableLocalWriteReason) => void,
 ) => Promise<QueuedAction[] | null>;
 
 export interface PersistActionQueueCurrentOwnerEnqueueMutationParams {
@@ -23,6 +30,7 @@ export interface PersistActionQueueCurrentOwnerEnqueueMutationParams {
   persistQueueMutationForOwner: PersistQueueMutationForOwner;
   persistQueueMutationWithRetrySupersession?: PersistQueueMutationWithRetrySupersession;
   writerLeaseCapability?: SyncWriterLeaseCapability;
+  onPersistenceFailure?: (reason: DurableLocalWriteReason) => void;
   buildCurrentOwnerEnqueueMutation: (
     queue: QueuedAction[],
     action: EnqueueParams,
@@ -37,6 +45,7 @@ export async function persistActionQueueCurrentOwnerEnqueueMutation({
   persistQueueMutationForOwner,
   persistQueueMutationWithRetrySupersession,
   writerLeaseCapability,
+  onPersistenceFailure,
   buildCurrentOwnerEnqueueMutation,
 }: PersistActionQueueCurrentOwnerEnqueueMutationParams): Promise<DurableEnqueueMutationOutcome> {
   const mutationState: { value: EnqueueMutationResult | null } = { value: null };
@@ -53,7 +62,12 @@ export async function persistActionQueueCurrentOwnerEnqueueMutation({
   };
   const persistWithoutSupersession = () => persistQueueMutationForOwner(ownerUserId, mutateQueue);
   const persistedQueue = persistQueueMutationWithRetrySupersession
-    ? writerLeaseCapability
+    ? onPersistenceFailure
+      ? await persistQueueMutationWithRetrySupersession(
+        ownerUserId, mutateQueue, getCandidateActionIds, persistWithoutSupersession,
+        writerLeaseCapability, onPersistenceFailure,
+      )
+      : writerLeaseCapability
       ? await persistQueueMutationWithRetrySupersession(
         ownerUserId,
         mutateQueue,
@@ -84,6 +98,8 @@ export interface EnqueueActionQueueForForeignOwnerParams {
     ownerUserId: string,
   ) => EnqueueMutationResult;
   logInfo: (message: string, context: Record<string, unknown>) => void;
+  captureDurableEnqueueOwnerFence?: (ownerUserId: string) => DurableLocalWriteOwnerFence;
+  reportDurableEnqueueFailure?: DurableLocalWriteBoundaryFailureReporter;
 }
 
 export async function enqueueActionQueueForForeignOwner({
@@ -93,16 +109,47 @@ export async function enqueueActionQueueForForeignOwner({
   persistQueueMutationForOwner,
   buildForeignOwnerEnqueueMutation,
   logInfo,
+  captureDurableEnqueueOwnerFence,
+  reportDurableEnqueueFailure,
 }: EnqueueActionQueueForForeignOwnerParams): Promise<string> {
   const queuedAction = createQueuedAction(action);
+  const ownerFence = captureDurableEnqueueOwnerFence?.(ownerUserId)
+    ?? (() => true);
+  const report = (
+    status: 'blocked' | 'failed',
+    reason: DurableLocalWriteReason,
+  ): void => {
+    try {
+      reportDurableEnqueueFailure?.({
+        ownerUserId,
+        stage: 'queue-enqueue',
+        reason,
+        entityType: action.entityType,
+        status,
+      }, ownerFence);
+    } catch {
+      // Telemetry must not change the persisted or returned queue outcome.
+    }
+  };
   const mutationState: { value: EnqueueMutationResult | null } = { value: null };
-  const persistedQueue = await persistQueueMutationForOwner(ownerUserId, queue => {
-    const nextMutation = buildForeignOwnerEnqueueMutation(queue, action, queuedAction, ownerUserId);
-    mutationState.value = nextMutation;
-    return nextMutation.nextQueue;
-  });
+  let persistedQueue: QueuedAction[] | null;
+  try {
+    persistedQueue = await persistQueueMutationForOwner(ownerUserId, queue => {
+      const nextMutation = buildForeignOwnerEnqueueMutation(queue, action, queuedAction, ownerUserId);
+      mutationState.value = nextMutation;
+      return nextMutation.nextQueue;
+    });
+  } catch (error) {
+    let current = false;
+    try { current = ownerFence(); } catch { current = false; }
+    report('failed', current ? durableLocalWriteReasonFromError(error) : 'owner-stale');
+    throw error;
+  }
   const mutation = mutationState.value;
   if (!mutation?.resolvedActionId || !persistedQueue) {
+    let current = false;
+    try { current = ownerFence(); } catch { current = false; }
+    report('blocked', !current ? 'owner-stale' : !persistedQueue ? 'storage-failed' : 'invalid-state');
     return '';
   }
 

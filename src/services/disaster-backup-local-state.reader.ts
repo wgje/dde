@@ -33,6 +33,7 @@ import {
   type LegacyRetryReviewArchiveMark,
 } from './legacy-retry-review-backup.helpers';
 import { captureLegacyActionReviewForOwner } from './legacy-action-review-backup.helpers';
+import { readLegacyRetryReviewReconcileEvidence } from './legacy-retry-review-reconcile-evidence';
 import {
   filterConnectionTombstonesByVisibleProjects,
   filterTaskTombstonesByVisibleProjects,
@@ -86,6 +87,7 @@ import {
   type RetryQueueRawInspectField,
   type RetryQueueRemovalFenceJournalEvidence,
 } from './retry-queue-raw-evidence';
+import { projectRetryQueueDiskItemsAfterSettledRemovals } from './retry-queue-settled-removal-projection';
 
 const DOCK_SNAPSHOT_IDB_DB_NAME = 'keyval-store';
 const DOCK_SNAPSHOT_IDB_STORE_NAME = 'keyval';
@@ -170,6 +172,7 @@ interface DisasterBackupLocalStateParts {
   retryQueueCoverage: RetryQueueExportCoverage;
   legacyRetryReview: unknown[];
   legacyRetryReviewArchive: LegacyRetryReviewArchiveMark[];
+  legacyRetryReviewReconcileEvidence: unknown[];
   legacyRetryReviewDevice: BackupLocalState['legacyRetryReviewDevice'];
   legacyActionReview: BackupLocalState['legacyActionReview'];
   actionQueue: unknown;
@@ -278,6 +281,7 @@ export class DisasterBackupLocalStateReader {
       retryQueueRead,
       legacyRetryReview,
       legacyRetryReviewArchive,
+      legacyRetryReviewReconcileEvidence,
       legacyRetryReviewDevice,
       legacyActionReview,
       deadLetterState,
@@ -297,6 +301,7 @@ export class DisasterBackupLocalStateReader {
       this.readRetryQueue(ownerUserId, requireRestorableMemoryCoverage),
       this.readLegacyRetryReview(ownerUserId),
       this.readLegacyRetryReviewArchive(ownerUserId),
+      Promise.resolve(ownerUserId ? readLegacyRetryReviewReconcileEvidence(ownerUserId) : []),
       Promise.resolve(this.readLegacyRetryReviewDevice()),
       this.readLegacyActionReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
@@ -331,6 +336,7 @@ export class DisasterBackupLocalStateReader {
       retryQueueCoverage: retryQueueRead.coverage,
       legacyRetryReview,
       legacyRetryReviewArchive,
+      legacyRetryReviewReconcileEvidence,
       legacyRetryReviewDevice,
       legacyActionReview,
       actionQueue,
@@ -373,6 +379,7 @@ export class DisasterBackupLocalStateReader {
       retryQueueCoverage: parts.retryQueueCoverage,
       legacyRetryReview: parts.legacyRetryReview,
       legacyRetryReviewArchive: parts.legacyRetryReviewArchive,
+      legacyRetryReviewReconcileEvidence: parts.legacyRetryReviewReconcileEvidence,
       ...(parts.legacyRetryReviewDevice === undefined
         ? {}
         : { legacyRetryReviewDevice: parts.legacyRetryReviewDevice }),
@@ -736,7 +743,12 @@ export class DisasterBackupLocalStateReader {
     }
 
     const items = mergeRetryQueueExportItems(indexedDbRead.items, fallbackItems, ownerUserId);
-    const retryQueue = applyRetryQueueUnknownOutcomeFences(items, ownerUserId);
+    const activeDiskItems = projectRetryQueueDiskItemsAfterSettledRemovals(
+      items,
+      removalFenceJournal,
+      ownerUserId,
+    );
+    const retryQueue = applyRetryQueueUnknownOutcomeFences(activeDiskItems, ownerUserId);
     const memoryRead = await this.readRetryQueueMemorySnapshot(ownerUserId);
     const memorySnapshot = memoryRead.snapshot;
     let provider = memoryRead.provider;

@@ -218,3 +218,8 @@ Critical protective flags include:
 - `SYNC_TASK_LEVEL_CALLBACK_ENABLED`
 
 Disabling these flags is a high-risk change and requires explicit verification plus documentation updates.
+## Cloudflare Pages and Sentry Release Identity
+
+For Git-backed Pages builds, `CF_PAGES_COMMIT_SHA` is the authoritative commit identity for the bytes being built. The build derives its Sentry release from that value before any project-level `NG_APP_SENTRY_RELEASE` or `SENTRY_RELEASE` override. The deployed `version.json` carries both `gitSha` and `sentryRelease`, and production validation requires the normalized values to match. This prevents stale Pages variables from attributing production events to a previous release.
+
+For production pushes, GitHub Actions uploads private sourcemaps for the same commit even when Cloudflare Pages performs the actual Git-integrated deployment. This keeps Sentry stack traces resolvable without causing a second Pages upload.

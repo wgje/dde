@@ -336,6 +336,63 @@ function createServiceHarness() {
   };
 }
 
+describe('task reconciliation diagnostics at the authoritative proof boundary', () => {
+  it('does not turn an exact stale no-op receipt into a conflict when fresh proof is incomplete', async () => {
+    const task = createTask(); const operationId = 'exact-unknown-operation';
+    const remote = createSupabaseClient({ taskResults: [
+      { data: null, error: null },
+      { data: { id: task.id, project_id: PROJECT_ID, updated_at: REMOTE_ROW_UPDATED_AT }, error: null },
+    ] });
+    const harness = configureProductionPushHarness({ client: remote.client,
+      rpcResult: createStaleRejection(task, { operationId }), ownerUserId: OWNER_USER_ID, currentTask: task });
+    const outcome = await harness.service.pushTaskFromActionQueue({ actionId: 'exact-unknown-action',
+      actionOperationId: operationId, task, projectId: PROJECT_ID, sourceUserId: OWNER_USER_ID,
+      writeIntent: 'task_attachment_update', leaseSignal: new AbortController().signal, isFenceCurrent: () => true });
+    expect(outcome).toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown',
+      diagnostics: { reason: 'remote-row-incomplete', receipt: 'exact' } });
+    expect(harness.upsertTask).toHaveBeenCalledOnce();
+    expect(harness.commitTaskReplay).not.toHaveBeenCalled();
+    expect(harness.setTask).not.toHaveBeenCalled();
+  });
+
+  function input(client: SupabaseClient): TaskRpcReconciliationProofInput {
+    return { client, task: createTask(), projectId: PROJECT_ID, ownerUserId: OWNER_USER_ID,
+      operationId: 'diagnostic-operation', originalResponsePresent: false, receiptPresent: false,
+      reason: 'preflight_remote_row_match', baselineUpdatedAt: BASELINE_UPDATED_AT };
+  }
+
+  it('preserves a session mismatch without reading or writing remote task data', async () => {
+    const { service } = createServiceHarness();
+    const remote = createSupabaseClient({ sessions: [createSessionPayload('other-owner')] });
+    expect(await service.proveTaskRpcReconciliation(input(remote.client))).toMatchObject({
+      status: 'unknown', diagnostics: { version: 1, phase: 'session', reason: 'session-mismatch' },
+    });
+    expect(remote.queries).toEqual([]);
+  });
+
+  it.each([
+    ['wrong remote identity', { id: 'foreign-task' }, 'remote-identity-mismatch'],
+    ['missing remote field', { content: undefined }, 'remote-row-incomplete'],
+    ['invalid remote timestamp', { updated_at: 'not-a-timestamp' }, 'timestamp-unproven'],
+  ])('retains the exact reason for %s without pretending success', async (_label, patch, reason) => {
+    const { service } = createServiceHarness();
+    const remote = createSupabaseClient({ taskResults: [{
+      data: createRemoteTaskWriteRow(createTask(), PROJECT_ID, REMOTE_ROW_UPDATED_AT, patch), error: null,
+    }] });
+    expect(await service.proveTaskRpcReconciliation(input(remote.client))).toMatchObject({
+      status: 'unknown', diagnostics: { version: 1, reason },
+    });
+  });
+
+  it('identifies a failed remote read without persisting raw error text or customer data', async () => {
+    const { service } = createServiceHarness();
+    const remote = createSupabaseClient({ taskResults: [{ data: null, error: { message: 'private-customer-body' } }] });
+    const result = await service.proveTaskRpcReconciliation(input(remote.client));
+    expect(result).toMatchObject({ status: 'unknown', diagnostics: { phase: 'remote-row', reason: 'proof-read-failed' } });
+    expect(JSON.stringify(result)).not.toContain('private-customer-body');
+  });
+});
+
 function configureProductionPushHarness(options: {
   client: SupabaseClient;
   rpcResult: SyncRpcResult;
@@ -1235,7 +1292,7 @@ describe('queue-only stale attachment replay reconciliation', () => {
     };
 
     await expect(harness.service.pushTaskFromActionQueue(replayInput))
-      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+      .resolves.toEqual({ outcome: 'deferred', reason: 'remote-outcome-unknown', diagnostics: { version: 1, phase: 'comparison', reason: 'unsupported-fields', receipt: 'exact' } });
     expect(harness.upsertTask).toHaveBeenCalledOnce();
     expect(fallbackPushTask).not.toHaveBeenCalled();
     expect(harness.commitTaskReplay).not.toHaveBeenCalled();
@@ -1431,7 +1488,7 @@ describe('stale task attachment reconciliation fail-closed cases', () => {
       rpcResult,
     ));
 
-    expect(outcome).toEqual({ status: 'unknown' });
+    expect(outcome).toEqual({ status: 'unknown', diagnostics: { version: 1, phase: 'input', reason: 'invalid-input' } });
     expect(clockSync.recordServerTimestamp).not.toHaveBeenCalled();
     expect(setTask).not.toHaveBeenCalled();
   });
@@ -1452,7 +1509,7 @@ describe('stale task attachment reconciliation fail-closed cases', () => {
       createStaleRejection(task),
     ));
 
-    expect(outcome).toEqual({ status: 'unknown' });
+    expect(outcome).toEqual({ status: 'unknown', diagnostics: { version: 1, phase: 'remote-row', reason: 'remote-identity-mismatch', receipt: 'exact' } });
     expect(clockSync.recordServerTimestamp).not.toHaveBeenCalled();
     expect(setTask).not.toHaveBeenCalled();
   });
@@ -1477,7 +1534,7 @@ describe('stale task attachment reconciliation fail-closed cases', () => {
       createStaleRejection(task),
     ));
 
-    expect(outcome).toEqual({ status: 'unknown' });
+    expect(outcome).toEqual({ status: 'unknown', diagnostics: { version: 1, phase: 'session', reason: 'session-changed', receipt: 'exact' } });
     expect(clockSync.recordServerTimestamp).not.toHaveBeenCalled();
     expect(setTask).not.toHaveBeenCalled();
   });
@@ -1496,7 +1553,7 @@ describe('stale task attachment reconciliation fail-closed cases', () => {
       { isStillCurrent: () => false },
     ));
 
-    expect(outcome).toEqual({ status: 'unknown' });
+    expect(outcome).toEqual({ status: 'unknown', diagnostics: { version: 1, phase: 'input', reason: 'lease-stale' } });
     expect(queries).toHaveLength(0);
     expect(clockSync.recordServerTimestamp).not.toHaveBeenCalled();
     expect(setTask).not.toHaveBeenCalled();
@@ -1558,7 +1615,7 @@ describe('stale task attachment reconciliation fail-closed cases', () => {
       createStaleRejection(task, { remoteUpdatedAt: responseUpdatedAt }),
     ));
 
-    expect(outcome).toEqual({ status: 'unknown' });
+    expect(outcome).toEqual({ status: 'unknown', diagnostics: { version: 1, phase: 'comparison', reason: 'timestamp-unproven', receipt: 'exact' } });
     expect(clockSync.recordServerTimestamp).not.toHaveBeenCalled();
     expect(setTask).not.toHaveBeenCalled();
   });
@@ -1574,8 +1631,10 @@ describe('stale task attachment reconciliation fail-closed cases', () => {
     };
     const { service } = createServiceHarness();
     const operationId = result.operationId ?? `operation-${task.id}`;
-    const reconcile = vi.fn(async () => ({ status: 'unknown' as const }));
+    const diagnostics = { version: 1 as const, phase: 'remote-row' as const, reason: 'proof-read-failed' as const };
+    const reconcile = vi.fn(async () => ({ status: 'unknown' as const, diagnostics }));
     service.reconcileStaleTaskPayloadNoop = reconcile;
+    const auditRequest = createAuditRequest(task, result, operationId);
 
     await expect(service.handleTaskSyncRpcResult(
       result,
@@ -1586,10 +1645,13 @@ describe('stale task attachment reconciliation fail-closed cases', () => {
       OWNER_USER_ID,
       'task_attachment_update',
       operationId,
-      undefined,
+      auditRequest,
       false,
       task,
-    )).rejects.toSatisfy(isRetryDeferredError);
+    )).rejects.toMatchObject({ name: 'RetryDeferredError', details: { diagnostics } });
+    expect(auditRequest.dataSafetyRpcAudit?.result).toMatchObject({
+      raw: result.raw, reason: 'stale_task_payload', reconciliation: { status: 'pending', diagnostics },
+    });
     expect(reconcile).toHaveBeenCalledOnce();
     expect(reconcile).toHaveBeenCalledWith(expect.objectContaining({
       result,

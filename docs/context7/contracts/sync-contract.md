@@ -9,14 +9,27 @@ source_paths:
   - src/app/core/state/store-persistence.service.ts
   - src/services/conflict-*.ts
   - src/services/local-backup-ui-restore-*.ts
+  - src/services/legacy-retry-review-reconcile-evidence.ts
+  - src/services/black-box-sync-push.service.ts
+  - src/app/core/services/sync/retry-queue-legacy-review.service.ts
   - src/app/shared/modals/settings-modal/local-backup-ui.service.ts
 ---
 
 # Sync Contract
 
+## Unknown outcome contract
+
+`unknown` is a durable state, not a retry suggestion. A timeout or abort after
+dispatch must not be replayed solely because the local queue still contains the
+item. Replay requires an entity specific receipt/entity reconciliation result;
+otherwise the item and its unknown-outcome fence remain pending for export,
+inspection, and a later verified reconciliation.
+
 This contract defines behavior that sync-related code must preserve.
 
 ## Invariant Summary
+
+Deferred retry suppression is owner/payload fenced and never bypasses unknown-outcome reconciliation. Conflict parity normalizes only writable empty task collections; substantive fields remain selectable.
 
 | ID | Invariant | Verification evidence |
 | --- | --- | --- |
@@ -114,6 +127,14 @@ RetryQueue behavior:
 - preserves enough payload for replay or recovery
 - handles capacity using durable-first strategy
 - exposes terminal or rejected states when replay cannot proceed
+
+### BlackBox unknown-outcome reconciliation
+
+An owner-scoped BlackBox legacy review reconciliation returns the decision together with a complete, inspect-only observation: the local preimage, any remote preimage, a digest of the remote business fields, receipt identity/status (or explicit absent/unqueryable/unreadable state), observation time and reason. The reconcile-evidence overlay is keyed by owner and keeps the quarantined queue record bytes and its evidence digest unchanged.
+
+Persist and read back this evidence before settling, replaying or offering a new-operation restore. If the evidence write/readback fails, do not enqueue, replay, archive or restore; retain the original review record. Capacity is bounded at 256 observations per owner; exceeding it blocks further reconciliation rather than evicting prior evidence. Imported observations are inspect-only and never trigger replay. Data Safety export, Disaster Backup and restore rollback preserve the owner-scoped envelope; foreign-owner or malformed evidence fails closed.
+
+Ordinary unknown-outcome queue replay is fail-closed for project, connection, BlackBox and task delete unless that exact operation has a verified receipt/entity reconciliation. A missing or unavailable reconciliation capability is unknown, not replay.
 
 Attachment replay fence tests wait for the observable upload-start call before
 switching owner or releasing a deferred upload. This keeps the test aligned

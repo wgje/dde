@@ -187,6 +187,183 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
       expect(mockProjectSyncOpsConflictStorage.saveConflict).not.toHaveBeenCalled();
     });
 
+    it('resyncActiveProject times out and discards a late remote read', async () => {
+      const localProject = createTestProject({ id: 'proj-resync-timeout', version: 2 });
+      const remoteProject = { ...localProject, version: 3 };
+      let resolveRemote!: (project: Project) => void;
+      let loadSignal: AbortSignal | undefined;
+      const tombstoneReader = vi.fn(async () => new Set<string>());
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(localProject.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockImplementationOnce(
+        (_projectId: string, _userId: string, signal?: AbortSignal) => {
+          loadSignal = signal;
+          return new Promise<Project>(resolve => { resolveRemote = resolve; });
+        },
+      );
+
+      await expect(projectSyncOpsService.resyncActiveProject(tombstoneReader, { timeoutMs: 10 }))
+        .resolves.toEqual({
+          success: false,
+          message: '同步读取超时，本地数据未改动；请检查网络后重试',
+        });
+      expect(loadSignal?.aborted).toBe(true);
+
+      resolveRemote(remoteProject);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(tombstoneReader).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsSyncService.saveProjectSmart).not.toHaveBeenCalled();
+    });
+
+    it('resyncActiveProject discards a late remote read after owner change', async () => {
+      const localProject = createTestProject({ id: 'proj-resync-owner-change', version: 2 });
+      const remoteProject = { ...localProject, version: 3 };
+      let resolveRemote!: (project: Project) => void;
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(localProject.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockImplementationOnce(
+        () => new Promise<Project>(resolve => { resolveRemote = resolve; }),
+      );
+
+      const operation = projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+      mockProjectSyncOpsAuthService.currentUserId.mockReturnValue('user-456');
+      resolveRemote(remoteProject);
+
+      await expect(operation).resolves.toEqual({
+        success: false,
+        message: '账号或项目已切换，本次结果未应用到界面；请重新同步核对云端状态',
+      });
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+    });
+
+    it('resyncActiveProject discards a late remote read after project change', async () => {
+      const localProject = createTestProject({ id: 'proj-resync-project-change', version: 2 });
+      const remoteProject = { ...localProject, version: 3 };
+      let resolveRemote!: (project: Project) => void;
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(localProject.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockImplementationOnce(
+        () => new Promise<Project>(resolve => { resolveRemote = resolve; }),
+      );
+
+      const operation = projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue('proj-other');
+      resolveRemote(remoteProject);
+
+      await expect(operation).resolves.toEqual({
+        success: false,
+        message: '账号或项目已切换，本次结果未应用到界面；请重新同步核对云端状态',
+      });
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+    });
+
+    it('resyncActiveProject aborts a tombstone read at the read deadline', async () => {
+      const localProject = createTestProject({ id: 'proj-tombstone-timeout', version: 2 });
+      const remoteProject = { ...localProject, version: 2 };
+      let tombstoneSignal: AbortSignal | undefined;
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(localProject.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remoteProject);
+
+      await expect(projectSyncOpsService.resyncActiveProject(
+        (_projectId, signal) => {
+          tombstoneSignal = signal;
+          return new Promise(() => undefined);
+        },
+        { timeoutMs: 10 },
+      )).resolves.toEqual({
+        success: false,
+        message: '同步读取超时，本地数据未改动；请检查网络后重试',
+      });
+
+      expect(tombstoneSignal?.aborted).toBe(true);
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+    });
+
+    it('does not apply the read deadline to an in-flight project save', async () => {
+      const localProject = createTestProject({ id: 'proj-write-beyond-read-deadline', version: 3 });
+      const remoteProject = { ...localProject, version: 2 };
+      let resolveSave!: (result: { success: boolean }) => void;
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(localProject.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remoteProject);
+      mockProjectSyncOpsSyncService.saveProjectSmart.mockImplementationOnce(
+        () => new Promise(resolve => { resolveSave = resolve; }),
+      );
+
+      const operation = projectSyncOpsService.resyncActiveProject(
+        async () => new Set<string>(),
+        { timeoutMs: 10 },
+      );
+      await new Promise(resolve => setTimeout(resolve, 30));
+      let settled = false;
+      void operation.then(() => { settled = true; }, () => { settled = true; });
+      await Promise.resolve();
+      expect(settled).toBe(false);
+
+      resolveSave({ success: true });
+      await expect(operation).resolves.toEqual({ success: true, message: '本地更改已推送到云端' });
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).toHaveBeenCalledWith(localProject.id);
+    });
+
+    it('reports an unconfirmed write instead of claiming no change after caller cancellation', async () => {
+      const localProject = createTestProject({ id: 'proj-write-unknown-outcome', version: 3 });
+      const remoteProject = { ...localProject, version: 2 };
+      const controller = new AbortController();
+      let resolveSave!: (result: { success: boolean }) => void;
+      let markWriteStarted!: () => void;
+      const writeStarted = new Promise<void>(resolve => { markWriteStarted = resolve; });
+
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(localProject.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(localProject);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(localProject);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remoteProject);
+      mockProjectSyncOpsSyncService.saveProjectSmart.mockImplementationOnce(() => {
+        markWriteStarted();
+        return new Promise(resolve => { resolveSave = resolve; });
+      });
+
+      const operation = projectSyncOpsService.resyncActiveProject(
+        async () => new Set<string>(),
+        { timeoutMs: 1000, signal: controller.signal },
+      );
+      await writeStarted;
+      controller.abort();
+      resolveSave({ success: true });
+
+      await expect(operation).resolves.toEqual({
+        success: false,
+        message: '云端写入结果尚未确认，本地数据已保留；请重新同步核对云端状态',
+      });
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsLoggerCategory.warn).toHaveBeenCalledWith(
+        '重新同步已停止，未应用迟到结果',
+        expect.objectContaining({
+          reason: 'cancelled',
+          remoteWriteStarted: true,
+          remoteWriteOutcome: 'success',
+        }),
+      );
+    });
+
     it('resyncActiveProject remote-newer 冲突成功后保留本地活动态并持久化字段证据', async () => {
       const localTask = createTestTask({
         id: 'task-success-conflict',
@@ -264,8 +441,7 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
 
       expect(result).toEqual({
         success: false,
-        message: '发现冲突，但冲突证据保存失败，本地数据已保留',
-        conflictDetected: true,
+        message: '账号或项目已切换，本次结果未应用到界面；请重新同步核对云端状态',
       });
       expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
     });

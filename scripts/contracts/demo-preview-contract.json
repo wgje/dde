@@ -184,7 +184,7 @@
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
       "scenario": {
         "widget": "dashboard",
-        "state": "queue-completed-result"
+        "state": "review-sync-before"
       }
     },
     "app-flow-batch-delete-dialog": {
@@ -536,7 +536,7 @@
       "test": "src/app/dev-preview/demo-sidebar-preview.component.spec.ts",
       "scenario": {
         "widget": "sidebar",
-        "state": "mobile-exception-stack"
+        "state": "mobile-session-expired-dark"
       }
     },
     "app-conflict-modal": {

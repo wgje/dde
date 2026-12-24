@@ -23,6 +23,7 @@ import {
   createBrowserNetworkSuspendedError,
   isBrowserNetworkSuspendedError,
   isBrowserNetworkSuspendedWindow,
+  recordBrowserNetworkSuspension,
 } from '../utils/browser-network-suspension';
 import {
   SupabaseAuthAutoRefreshController,
@@ -55,6 +56,9 @@ export interface SupabaseConnectivityChange {
 }
 
 type SupabaseConnectivityListener = (change: SupabaseConnectivityChange) => void;
+
+const DEFAULT_REACHABILITY_PROBE_TIMEOUT_MS = 5_000;
+const MANUAL_REACHABILITY_PROBE_TIMEOUT_MS = 20_000;
 
 @Injectable({
   providedIn: 'root'
@@ -249,7 +253,12 @@ export class SupabaseClientService {
 
     const now = Date.now();
     const force = options?.force === true;
-    const timeoutMs = Math.max(250, options?.timeoutMs ?? 5000);
+    const timeoutMs = Math.max(
+      250,
+      options?.timeoutMs ?? (force
+        ? MANUAL_REACHABILITY_PROBE_TIMEOUT_MS
+        : DEFAULT_REACHABILITY_PROBE_TIMEOUT_MS),
+    );
     const cacheTtlMs = 15_000;
 
     if (!force && this.reachabilityProbePromise) {
@@ -754,6 +763,7 @@ export class SupabaseClientService {
       }
       return response;
     } catch (error: unknown) {
+      recordBrowserNetworkSuspension(error);
       // 【鲁棒性增强】在标记离线前，再次检查当前网络状态，避免瞬时波动误报
       if (this.shouldMarkOfflineFromFetchFailure(error)) {
         // 延迟 100ms 再次确认，过滤一次性网络波动

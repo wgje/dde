@@ -19,17 +19,21 @@ interface TaskRecordTrackingDurableSpecContext {
   mockAuthService: () => TaskRecordTrackingSpecHarness['mockAuthService'];
   mockLoggerCategory: () => TaskRecordTrackingSpecHarness['mockLoggerCategory'];
   mockToastService: () => TaskRecordTrackingSpecHarness['mockToastService'];
+  mockSentryLazyLoader: () => TaskRecordTrackingSpecHarness['mockSentryLazyLoader'];
 }
 
 function createDeferred<T = unknown>(): {
   promise: Promise<T>;
   resolve: (value: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
 } {
   let resolve: ((value: T | PromiseLike<T>) => void) | null = null;
-  const promise = new Promise<T>((res) => {
+  let reject: ((reason?: unknown) => void) | null = null;
+  const promise = new Promise<T>((res, rej) => {
     resolve = res;
+    reject = rej;
   });
-  return { promise, resolve: resolve! };
+  return { promise, resolve: resolve!, reject: reject! };
 }
 
 export function registerTaskRecordTrackingDurableSpecs(
@@ -191,7 +195,23 @@ export function registerTaskRecordTrackingDurableSpecs(
       expect(context.mockUndoService().recordAction).not.toHaveBeenCalled();
       expect(context.mockLoggerCategory().warn).toHaveBeenCalledWith(
         'Local mutation commit failed; original evidence retained',
-        expect.objectContaining({ projectId: 'proj-1', error: expect.any(Error) }),
+        expect.objectContaining({
+          projectId: 'proj-1',
+          stage: 'local-mutation-commit',
+          reason: 'generic-error',
+          error: expect.any(Error),
+        }),
+      );
+      expect(context.mockSentryLazyLoader().captureMessage).toHaveBeenCalledWith(
+        'Local durable mutation failed',
+        expect.objectContaining({
+          tags: expect.objectContaining({
+            operation: 'task-record.durable-commit',
+            stage: 'local-mutation-commit',
+            reason: 'generic-error',
+            entityType: 'task',
+          }),
+        }),
       );
     });
 
@@ -233,7 +253,20 @@ export function registerTaskRecordTrackingDurableSpecs(
         '本地项目快照持久化失败，取消本次 UI 提交',
         expect.objectContaining({
           projectId: 'proj-1',
+          stage: 'offline-snapshot',
+          reason: 'generic-error',
           error: expect.any(Error),
+        }),
+      );
+      expect(context.mockSentryLazyLoader().captureMessage).toHaveBeenCalledWith(
+        'Local durable mutation failed',
+        expect.objectContaining({
+          tags: expect.objectContaining({
+            operation: 'task-record.durable-commit',
+            stage: 'offline-snapshot',
+            reason: 'generic-error',
+            entityType: 'project',
+          }),
         }),
       );
     });
@@ -292,7 +325,7 @@ export function registerTaskRecordTrackingDurableSpecs(
       }
     }, 10000);
 
-    it('keeps stale durable failure classification but suppresses its project A toast in B', async () => {
+    it('keeps a stale durable failure local and suppresses both project A toast and Sentry attribution in B', async () => {
       const queueWrite = createDeferred<string>();
       const project = createProject({ tasks: [createTask({ title: 'Before' })] });
       context.mockProjectState().activeProject.mockReturnValue(project);
@@ -303,13 +336,46 @@ export function registerTaskRecordTrackingDurableSpecs(
         tasks: current.tasks.map(task => ({ ...task, title: 'After' })),
       }));
       await vi.waitFor(() => expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledOnce());
+      context.mockAuthService().currentUserId.mockReturnValue('user-b');
       context.mockProjectState().setActiveProjectOwner('project-b');
-      queueWrite.resolve('');
+      queueWrite.resolve('queued-action-id');
 
       await expect(result).resolves.toBe(false);
       expect(context.mockLoggerCategory().error).toHaveBeenCalledWith(
-        '离线同步队列未能持久化，本地变更未提交', expect.any(Object));
+        '离线同步队列未能持久化，本地变更未提交',
+        expect.objectContaining({ stage: 'prepared', reason: 'owner-stale' }),
+      );
       expect(context.mockToastService().error).not.toHaveBeenCalled();
+      expect(context.mockSentryLazyLoader().captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('keeps a stale local-only snapshot failure in local logs without attributing it to Sentry', async () => {
+      const snapshotWrite = createDeferred<void>();
+      const project = createProject({
+        syncSource: 'local-only',
+        tasks: [createTask({ id: 'task-stale-local-snapshot', title: 'Before' })],
+      });
+      context.mockProjectState().activeProject.mockReturnValue(project);
+      context.mockSyncCoordinator().saveOfflineSnapshotAndWait.mockReturnValueOnce(snapshotWrite.promise);
+
+      const result = context.service().recordAndUpdateDurably(current => ({
+        ...current,
+        tasks: current.tasks.map(task => task.id === 'task-stale-local-snapshot'
+          ? { ...task, title: 'After' }
+          : task),
+      }));
+      await vi.waitFor(() => expect(context.mockSyncCoordinator().saveOfflineSnapshotAndWait).toHaveBeenCalledOnce());
+      context.mockAuthService().currentUserId.mockReturnValue('user-b');
+      context.mockProjectState().setActiveProjectOwner('project-b');
+      snapshotWrite.reject(new Error('stale idb write failed'));
+
+      await expect(result).resolves.toBe(false);
+      expect(context.mockLoggerCategory().warn).toHaveBeenCalledWith(
+        '本地项目快照持久化失败，取消本次 UI 提交',
+        expect.objectContaining({ stage: 'offline-snapshot', reason: 'generic-error' }),
+      );
+      expect(context.mockToastService().error).not.toHaveBeenCalled();
+      expect(context.mockSentryLazyLoader().captureMessage).not.toHaveBeenCalled();
     });
 
     it('should leave local UI unchanged when durable task outbox persistence fails', async () => {

@@ -21,6 +21,8 @@ import type { TaskReplayRemoteEvidenceReadResult } from '../../../../services/qu
 import type { RetryQueueUnknownOutcomeReconcileResult } from './retry-queue.types';
 import { TaskSyncPushFailureController } from './task-sync-push-failure.controller';
 import { captureSyncResponseVersion } from './sync-response-version-guard';
+import type { SyncReconciliationDiagnostics } from '../../../../utils/sync-reconciliation-diagnostics';
+import { captureSyncReconciliationPending } from '../../../../services/sync-reconciliation-telemetry';
 import {
   assertTaskWritePayloadSafe,
   doesRemoteTaskMatchExpectedWrite,
@@ -266,10 +268,10 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       return this.createRemoteTombstoneReplayConflict(fence, preflightProof.tombstone);
     }
     if (preflightProof.status === 'unknown') {
-      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+      return this.deferUnprovenTaskReplay(preflightProof.diagnostics);
     }
     if (!this.shouldUseSyncRpc()) {
-      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+      return this.deferUnprovenTaskReplay({ version: 1, phase: 'protocol', reason: 'protocol-unavailable' });
     }
     let result: SyncRpcResult;
     try {
@@ -314,13 +316,13 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     if (this.isUnsupportedAttachmentStaleTaskPayload(result, fence.writeIntent)) {
       this.recordTaskRpcWriteAudit(request);
       if (!fence.isCurrent()) return { outcome: 'stale' };
-      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+      return this.deferUnprovenTaskReplay({ version: 1, phase: 'comparison', reason: 'unsupported-fields', receipt });
     }
 
     if (this.isStaleTaskPayloadRejection(result, fence.writeIntent)) {
       if (receipt === 'invalid') {
         this.recordTaskRpcWriteAudit(request);
-        return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+        return this.deferUnprovenTaskReplay({ version: 1, phase: 'receipt', reason: 'receipt-invalid', receipt });
       }
       const reconciliation = await this.reconcileStaleTaskPayloadNoop({
         client: activeClient,
@@ -364,11 +366,9 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       if (reconciliation.status === 'tombstoned') {
         return this.createRemoteTombstoneReplayConflict(fence, reconciliation.tombstone);
       }
-      if (receipt === 'exact') {
-        return this.classifyTaskReplayResult(result, fence)
-          ?? { outcome: 'deferred', reason: 'remote-outcome-unknown' };
-      }
-      return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+      // An exact receipt binds the rejected operation, not a fresh losing version.
+      // An inconclusive no-op proof must not manufacture a conflict or dispatch again.
+      return this.deferUnprovenTaskReplay(reconciliation.diagnostics);
     }
 
     const classified = this.classifyTaskReplayResult(result, fence);
@@ -483,7 +483,8 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       proofStatus: proof.status,
       error: dispatch.error === undefined ? undefined : this.describeReplayError(dispatch.error),
     });
-    return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    return this.deferUnprovenTaskReplay(proof.status === 'unknown' ? proof.diagnostics
+      : { version: 1, phase: 'protocol', reason: 'protocol-unavailable', receipt: responseReceipt });
   }
 
   private handleTaskReplayAmbiguousFailure(
@@ -499,7 +500,17 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       stage,
       ...(error === undefined ? {} : { error: this.describeReplayError(error) }),
     });
-    return { outcome: 'deferred', reason: 'remote-outcome-unknown' };
+    return this.deferUnprovenTaskReplay({ version: 1,
+      phase: stage === 'client-unavailable' ? 'client' : stage === 'tombstone-read' ? 'tombstone' : 'session',
+      reason: stage === 'client-unavailable' ? 'client-unavailable'
+        : stage === 'session-mismatch' ? 'session-mismatch' : 'proof-read-failed' });
+  }
+
+  private deferUnprovenTaskReplay(diagnostics: SyncReconciliationDiagnostics = {
+    version: 1, phase: 'comparison', reason: 'proof-inconclusive',
+  }): TaskActionQueueReplayResult {
+    captureSyncReconciliationPending(this.sentryLazyLoader, diagnostics);
+    return { outcome: 'deferred', reason: 'remote-outcome-unknown', diagnostics };
   }
 
   private describeReplayError(error: unknown): string {
@@ -1011,6 +1022,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
         client,
         task,
         projectId,
+        { timeoutMs: REQUEST_THROTTLE_CONFIG.INDIVIDUAL_OPERATION_TIMEOUT },
       );
       if (remoteRow && doesRemoteTaskMatchExpectedWrite(remoteRow, expectedRow)) {
         return 'settled';

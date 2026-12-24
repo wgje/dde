@@ -31,6 +31,19 @@ import type { QueuedAction, TaskPayload } from './action-queue.types';
 
 type RequiredLeaseResult = ActionQueueSyncWriterLeaseHandle | 'retry-later' | null;
 
+interface ManualContinuationScope {
+  ownerUserId: string;
+  queueGeneration: number;
+  leaseIdentity: string;
+  initialActionOperationIds: ReadonlyMap<string, string>;
+  examinedActionIds: Set<string>;
+}
+
+function getLeaseContinuationIdentity(handle: ActionQueueSyncWriterLeaseHandle | null): string {
+  if (!handle) return '';
+  return [handle.tabId, handle.lockName, handle.mode].join('\u0000');
+}
+
 export interface ActionQueueProcessingControllerDeps {
   logger: CategoryLogger;
   toast: ToastService;
@@ -88,6 +101,7 @@ export class ActionQueueProcessingController {
   private retryDueQueueGeneration: number | null = null;
   private readonly retryDueAtByActionId = new Map<string, number>();
   private pendingManualView: { ownerUserId: string; generation: number } | null = null;
+  private manualContinuationScope: ManualContinuationScope | null = null;
 
   constructor(private readonly deps: ActionQueueProcessingControllerDeps) {}
 
@@ -98,8 +112,14 @@ export class ActionQueueProcessingController {
       && this.pendingManualView.generation === generation;
     const manualTrigger = options.trigger === 'manual' || pendingManualMatches;
     if (!pendingManualMatches) this.pendingManualView = null;
+    if (this.manualContinuationScope
+      && (this.manualContinuationScope.ownerUserId !== ownerUserId
+        || this.manualContinuationScope.queueGeneration !== generation)) {
+      this.clearManualContinuationScope();
+    }
     pushStartupTrace('action_queue.processing_invoked');
     if (this.deps.storage.isRecoveryProcessingDeferred(ownerUserId)) {
+      this.clearManualContinuationScope();
       this.debug('ActionQueue processQueue early return', { reason: 'recovery-barrier' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'recovery-barrier' });
       return this.emptyResult('recovery-barrier');
@@ -113,24 +133,28 @@ export class ActionQueueProcessingController {
     }
 
     if (!this.deps.storage.isOnline) {
+      this.clearManualContinuationScope();
       this.debug('ActionQueue processQueue early return', { reason: 'offline' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'offline' });
       return this.emptyResult('offline');
     }
 
     if (this.deps.isQueueFrozen()) {
+      this.clearManualContinuationScope();
       this.debug('ActionQueue processQueue early return', { reason: 'queue-frozen' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'queue-frozen' });
       return this.emptyResult('queue-frozen');
     }
 
     if (this.deps.writeGuard && !this.deps.writeGuard.assertWritable('ActionQueue.processQueue')) {
+      this.clearManualContinuationScope();
       this.debug('ActionQueue processQueue early return', { reason: 'write-guard-blocked' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'write-guard-blocked' });
       return this.emptyResult('write-guard-blocked');
     }
 
     if (this.deps.storage.shouldDeferQueueProcessing()) {
+      this.clearManualContinuationScope();
       this.deps.storage.requestQueueProcessing('processQueue');
       this.debug('ActionQueue processQueue early return', { reason: 'defer-queue-processing' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'defer-queue-processing' });
@@ -142,12 +166,14 @@ export class ActionQueueProcessingController {
       ? await this.acquireRequiredProcessQueueLease()
       : await this.acquireSyncWriterLease();
     if (leaseResult === 'retry-later') {
+      this.clearManualContinuationScope();
       this.scheduleLeaseRetryIfNeeded();
       this.debug('ActionQueue processQueue early return', { reason: 'lease-retry-later' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'lease-retry-later' });
       return this.emptyResult('lease-retry-later');
     }
     if (!leaseResult) {
+      this.clearManualContinuationScope();
       this.debug('ActionQueue processQueue early return', { reason: 'lease-unavailable' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'lease-unavailable' });
       return this.emptyResult('lease-unavailable');
@@ -156,6 +182,7 @@ export class ActionQueueProcessingController {
       ? leaseResult
       : { ...leaseResult, mode: 'memory-only' as const };
     if (this.deps.storage.isRecoveryProcessingDeferred(ownerUserId)) {
+      this.clearManualContinuationScope();
       await this.releaseSyncWriterLease(syncWriterLeaseHandle);
       this.debug('ActionQueue processQueue early return', { reason: 'recovery-barrier' });
       pushStartupTrace('action_queue.processing_early_return', { reason: 'recovery-barrier' });
@@ -180,10 +207,14 @@ export class ActionQueueProcessingController {
 
     const result: ActionQueueProcessResult = this.emptyResult();
     pushStartupTrace('action_queue.processing_begun', { queueCount: context.queue.length });
+    let leaseLostDuringPass = false;
 
     try {
       await this.processQueueActions(context, result);
     } finally {
+      // A normal release aborts the lease validity signal. Capture real lease
+      // loss before releasing so expected cleanup cannot revoke manual intent.
+      leaseLostDuringPass = this.isLeaseLost(context);
       try {
         await this.releaseSyncWriterLease(syncWriterLeaseHandle);
       } finally {
@@ -197,7 +228,9 @@ export class ActionQueueProcessingController {
     }
 
     const rerunRequested = this.consumeRerunRequest();
-    const continuationScheduled = this.scheduleContinuationIfNeeded(context, result, rerunRequested);
+    const continuationScheduled = this.scheduleContinuationIfNeeded(
+      context, result, rerunRequested, leaseLostDuringPass,
+    );
     if (!continuationScheduled) {
       this.scheduleEarliestRetryIfNeeded(context.processOwnerUserId, context.processGeneration);
     }
@@ -321,18 +354,73 @@ export class ActionQueueProcessingController {
     context: QueueProcessContext,
     result: ActionQueueProcessResult,
     rerunRequested: boolean,
+    leaseLostDuringPass: boolean,
   ): boolean {
     const passLimited = result.passStopReason !== undefined;
     const manualRequested = this.pendingManualView?.ownerUserId === context.processOwnerUserId
       && this.pendingManualView.generation === context.processGeneration;
-    if (manualRequested) this.clearContinuationState();
-    if (!passLimited && !rerunRequested) {
+    let manualScope = this.manualContinuationScope
+      && this.manualContinuationScope.ownerUserId === context.processOwnerUserId
+      && this.manualContinuationScope.queueGeneration === context.processGeneration
+      ? this.manualContinuationScope
+      : null;
+    if (this.manualContinuationScope && !manualScope) this.clearManualContinuationScope();
+    let manualExaminedActionIds: string[] = [];
+    if (manualScope) {
+      for (const actionId of context.examinedActionIds) manualScope.examinedActionIds.add(actionId);
+      manualExaminedActionIds = [...manualScope.examinedActionIds];
+    }
+    if (manualRequested) {
+      this.clearContinuationState();
+      this.clearManualContinuationScope();
+      manualScope = null;
+    } else if (manualScope && leaseLostDuringPass) {
+      this.clearManualContinuationScope();
+      manualScope = null;
+    }
+    if (!passLimited && !rerunRequested && manualScope === null) {
       this.clearContinuationState();
       return false;
     }
     if (!this.canScheduleContinuation(context)) {
       this.clearContinuationState();
+      this.clearManualContinuationScope();
       return false;
+    }
+
+    const pending = this.deps.pendingActions();
+    if (manualScope) {
+      const hasUnexaminedManualAction = pending.some(action =>
+        this.isManualContinuationCandidate(manualScope!, action));
+      if (hasUnexaminedManualAction) {
+        try {
+          // Keep the retry reason fail-closed: if the in-memory manual scope is
+          // lost, the next pass falls back to the persisted 10-minute cadence.
+          this.deps.storage.scheduleRetry(0, 'retry-timer');
+          result.continuationScheduled = true;
+          pushStartupTrace('action_queue.processing_continuation_scheduled', {
+            reason: 'manual-continuation',
+            remaining: pending.length,
+            attempted: context.attemptedActionCount,
+            examined: manualExaminedActionIds.length,
+          });
+          return true;
+        } catch (error) {
+          this.clearManualContinuationScope();
+          this.warn('ActionQueue manual continuation schedule failed; pending rows retained', error);
+          return false;
+        }
+      }
+      this.clearManualContinuationScope();
+      manualScope = null;
+      if (!rerunRequested) {
+        this.clearContinuationState();
+        return false;
+      }
+      this.clearContinuationState();
+      for (const actionId of manualExaminedActionIds) {
+        this.continuationExcludedActionIds.add(actionId);
+      }
     }
 
     if (passLimited && !manualRequested) {
@@ -340,7 +428,6 @@ export class ActionQueueProcessingController {
         this.continuationExcludedActionIds.add(actionId);
       }
     }
-    const pending = this.deps.pendingActions();
     const hasUnexaminedAction = pending.some(action =>
       !this.continuationExcludedActionIds.has(action.id),
     );
@@ -471,6 +558,30 @@ export class ActionQueueProcessingController {
     this.continuationExcludedActionIds.clear();
   }
 
+  private clearManualContinuationScope(): void {
+    this.manualContinuationScope = null;
+  }
+
+  private startManualContinuationScope(
+    queueSnapshot: readonly QueuedAction[],
+    ownerUserId: string,
+    queueGeneration: number,
+    leaseIdentity: string,
+  ): void {
+    this.manualContinuationScope = {
+      ownerUserId,
+      queueGeneration,
+      leaseIdentity,
+      initialActionOperationIds: new Map(queueSnapshot.map(action => [action.id, action.operationId])),
+      examinedActionIds: new Set<string>(),
+    };
+  }
+
+  private isManualContinuationCandidate(scope: ManualContinuationScope, action: QueuedAction): boolean {
+    return scope.initialActionOperationIds.get(action.id) === action.operationId
+      && !scope.examinedActionIds.has(action.id);
+  }
+
   private endLifecycleTokenSafely(token: number): void {
     try {
       this.deps.lifecycle.end(token);
@@ -493,13 +604,27 @@ export class ActionQueueProcessingController {
       this.retryDueAtByActionId.clear();
     }
     const leaseSignal = syncWriterLeaseHandle?.signal;
-    if (manualTrigger) this.clearContinuationState();
-    const continuationMatches = this.continuationOwnerUserId === processOwnerUserId
+    const leaseIdentity = getLeaseContinuationIdentity(syncWriterLeaseHandle);
+    if (manualTrigger) {
+      this.clearContinuationState();
+      this.startManualContinuationScope(queueSnapshot, processOwnerUserId, processGeneration, leaseIdentity);
+    } else if (this.manualContinuationScope
+      && (this.manualContinuationScope.ownerUserId !== processOwnerUserId
+        || this.manualContinuationScope.queueGeneration !== processGeneration
+        || this.manualContinuationScope.leaseIdentity !== leaseIdentity)) {
+      this.clearManualContinuationScope();
+    }
+    const manualScope = this.manualContinuationScope;
+    const effectiveManualTrigger = manualScope !== null;
+    const continuationMatches = manualScope === null
+      && this.continuationOwnerUserId === processOwnerUserId
       && this.continuationQueueGeneration === processGeneration;
-    const actionsToProcess = continuationMatches
-      ? queueSnapshot.filter(action => !this.continuationExcludedActionIds.has(action.id))
-      : queueSnapshot;
-    if (!continuationMatches) {
+    const actionsToProcess = manualScope
+      ? queueSnapshot.filter(action => this.isManualContinuationCandidate(manualScope, action))
+      : continuationMatches
+        ? queueSnapshot.filter(action => !this.continuationExcludedActionIds.has(action.id))
+        : queueSnapshot;
+    if (!continuationMatches && manualScope === null) {
       this.clearContinuationState();
     }
 
@@ -545,7 +670,7 @@ export class ActionQueueProcessingController {
       processGeneration,
       processOwnerUserId,
       processLifecycleToken,
-      manualTrigger,
+      manualTrigger: effectiveManualTrigger,
       leaseSignal,
       queue: queueSnapshot,
       actionsToProcess,

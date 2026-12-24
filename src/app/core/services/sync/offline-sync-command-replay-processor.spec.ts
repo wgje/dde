@@ -574,6 +574,31 @@ describe('offline-sync-command-replay-processor', () => {
 
     await expect(processor.drain()).resolves.toEqual({ attempted: 2, acked: 2, rejected: 0, unknown: 0, unsupported: 0 });
     expect(dispatch.mock.calls.map(call => (call as unknown as [OfflineSyncCommandEnvelope])[0].operationId)).toEqual(['parent', 'child']);
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-dependency');
+    expect(exported.quarantine).toContainEqual(expect.objectContaining({
+      reason: 'invalid-command-envelope',
+      raw: expect.objectContaining({ operationId: 'malformed' }),
+    }));
+  });
+
+  it('retains the first malformed evidence when the same quarantine identity is seen again', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-invalid-evidence-history' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    await coordinator.commitEnvelope(dependencyCommand('parent', []), { id: 'entity-parent', content: 'parent' });
+    const malformed = (await store.listCommands<OfflineSyncCommandEnvelope>('owner-dependency'))
+      .find(item => item.operationId === 'parent')!;
+    malformed.command = { ...malformed.command, dependencyOperationIds: [''] };
+    const records = await store.listCommands<OfflineSyncCommandEnvelope>('owner-dependency');
+    vi.spyOn(store, 'listCommands').mockResolvedValue([malformed]);
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store,
+      ownerUserId: 'owner-dependency',
+      handler: handler(),
+    });
+    await processor.drain();
+    await processor.drain();
+    const exported = await store.exportOwner<OfflineSyncCommandEnvelope, unknown>('owner-dependency');
+    expect(exported.quarantine.filter(item => item.reason === 'invalid-command-envelope')).toHaveLength(1);
   });
 
   it('continues independent eligible branches when one branch is blocked by a missing dependency', async () => {

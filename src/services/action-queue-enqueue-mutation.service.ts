@@ -21,6 +21,10 @@ import {
   type PersistQueueMutationWithRetrySupersession,
 } from './action-queue-owner-view.helpers';
 import { getOfflineSyncActionCaptureHooks } from './sync/offline-sync-action-capture-registry';
+import type {
+  DurableLocalWriteBoundaryFailureReporter,
+  DurableLocalWriteOwnerFence,
+} from './durable-local-write-failure-telemetry';
 import type { SyncWriterLeaseCapability } from './sync-writer-lease.service';
 
 export interface EnqueueMutationResult {
@@ -63,6 +67,8 @@ export interface ActionQueueDurableEnqueueRuntime {
   processQueue: () => Promise<unknown>;
   info: (message: string, context: Record<string, unknown>) => void;
   warn: (message: string, context: unknown) => void;
+  captureDurableEnqueueOwnerFence?: (ownerUserId: string) => DurableLocalWriteOwnerFence;
+  reportDurableEnqueueFailure?: DurableLocalWriteBoundaryFailureReporter;
 }
 
 @Injectable({
@@ -140,6 +146,8 @@ export class ActionQueueEnqueueMutationService {
         buildForeignOwnerEnqueueMutation: (queue, currentAction, queuedAction, targetOwnerUserId) =>
           this.buildForeignOwnerEnqueueMutation(queue, currentAction, queuedAction, targetOwnerUserId),
         logInfo: runtime.info,
+        captureDurableEnqueueOwnerFence: runtime.captureDurableEnqueueOwnerFence,
+        reportDurableEnqueueFailure: runtime.reportDurableEnqueueFailure,
       });
     this.captureQueuedActionIfEnabled(ownerUserId, action, resolvedActionId);
     return resolvedActionId;

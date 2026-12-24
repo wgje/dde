@@ -7,6 +7,7 @@ function createRpcLexicalResolver(ts, sourceFile) {
   const writes = new Map();
   const calls = [];
   const allBindings = [];
+  const bindingCache = new WeakMap();
   let nextScopeId = 1;
 
   function unwrap(node) {
@@ -150,14 +151,24 @@ function createRpcLexicalResolver(ts, sourceFile) {
 
   function binding(identifier) {
     if (!identifier || !ts.isIdentifier(identifier)) return null;
+    const cached = bindingCache.get(identifier);
+    if (cached !== undefined) return cached;
     const declared = declarationBindings.get(identifier);
-    if (declared) return declared;
+    if (declared) {
+      bindingCache.set(identifier, declared);
+      return declared;
+    }
     let scope = scopes.get(identifier);
     while (scope) {
       const candidates = bindingsByScope.get(scope)?.get(identifier.text) || [];
-      if (candidates.length !== 0) return candidates.length === 1 ? candidates[0] : null;
+      if (candidates.length !== 0) {
+        const resolved = candidates.length === 1 ? candidates[0] : null;
+        bindingCache.set(identifier, resolved);
+        return resolved;
+      }
       scope = scope.parent;
     }
+    bindingCache.set(identifier, null);
     return null;
   }
 

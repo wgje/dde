@@ -10,6 +10,7 @@ source_paths:
   - src/services/export*.ts
   - src/services/legacy-retry-review-backup.helpers.ts
   - src/services/indexeddb-health*.ts
+  - src/services/legacy-retry-review-reconcile-evidence.ts
   - src/config/sync.config.ts
 ---
 
@@ -135,6 +136,29 @@ Boundaries:
 - Packages without the field keep restoring; absence is not proof that the device held no evidence.
 
 Contract: [../contracts/legacy-retry-device-evidence.md](../contracts/legacy-retry-device-evidence.md).
+
+## BlackBox reconcile evidence
+
+BlackBox legacy review observations are stored under the current owner key
+nanoflow.retry-queue.legacy-review-reconcile-evidence.<owner>. Each observation
+retains the local entry, the remote entry when readable, receipt identity/status,
+decision, reason and stable digests. The overlay is inspect-only evidence; it is
+not a queue and must never be replayed automatically.
+
+Recovery order:
+
+1. verify owner and auth fence;
+2. reconcile receipt and remote row;
+3. persist and read back the observation;
+4. only then settle, queue a verified replay, or present a user-confirmed restore.
+
+If persistence, readback, owner validation, or capacity checks fail, keep the
+original legacy review bytes and do not enqueue or archive. Data Safety and
+Disaster Backup exports include this owner-scoped overlay; restore merges equal
+IDs idempotently and rejects same-ID content conflicts. A missing field in an
+older backup remains compatible. The settings restore pre-image captures the
+raw reconcile-evidence slot only when present and restores the exact bytes on
+rollback; rollback does not normalize, replay, or delete observations.
 ## Recovery Verification
 
 Minimum:

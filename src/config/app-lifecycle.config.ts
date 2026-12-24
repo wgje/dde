@@ -39,7 +39,7 @@ export const APP_LIFECYCLE_CONFIG = {
   /**
    * Service Worker 注册完成后的首次主动版本检查延迟（毫秒）
    */
-  SW_UPDATE_INITIAL_CHECK_DELAY_MS: 10 * 1000,
+  SW_UPDATE_INITIAL_CHECK_DELAY_MS: 1000,
 
   /** Worker 通信失联不能永久占用更新检查或刷新按钮。 */
   SW_UPDATE_CHECK_TIMEOUT_MS: 30 * 1000,
@@ -47,12 +47,12 @@ export const APP_LIFECYCLE_CONFIG = {
   /**
    * 页面保持前台时的版本检查间隔（毫秒）
    */
-  SW_UPDATE_VISIBLE_POLL_INTERVAL_MS: 5 * 60 * 1000,
+  SW_UPDATE_VISIBLE_POLL_INTERVAL_MS: 30 * 1000,
 
   /**
    * visibility/focus/online 连续触发时的版本检查冷却窗口（毫秒）
    */
-  SW_UPDATE_RESUME_CHECK_COOLDOWN_MS: 60 * 1000,
+  SW_UPDATE_RESUME_CHECK_COOLDOWN_MS: 5 * 1000,
 
   /**
    * 恢复场景下黑匣子拉取冷却时间（毫秒）

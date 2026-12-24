@@ -12,6 +12,7 @@ import type { RetryQueueBlockReason } from './retry-queue-processing';
 
 export type { TaskDeleteBaseUpdatedAtMap } from '../../../../services/action-queue.types';
 import type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
+import type { LegacyBlackBoxReconcileEvidenceV1 } from '../../../../services/legacy-retry-review-reconcile-evidence';
 export type { LegacyRetryReviewArchiveMark } from '../../../../services/legacy-retry-review-backup.helpers';
 
 export interface RetryTaskDeleteData {
@@ -164,6 +165,7 @@ export type LegacyReviewArchiveReason =
   | 'archive-corrupt'
   | 'archive-capacity'
   | 'archive-write-failed'
+  | 'identity-conflict'
   | 'review-write-failed';
 
 export interface LegacyReviewArchiveResult {
@@ -192,10 +194,18 @@ export interface LegacyTaskUpsertReviewReconcileInput {
   evidenceDigest: string;
 }
 
+export type LegacyBlackBoxReviewReconcileInput = LegacyTaskUpsertReviewReconcileInput;
+
 export type LegacyTaskUpsertReviewReconcileResult =
   | { status: 'settled'; reason?: string }
   | { status: 'replay'; reason?: string }
   | { status: 'unknown'; reason?: string };
+
+export type LegacyBlackBoxReviewReconcileResult =
+  | { status: 'settled'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+  | { status: 'replay'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+  | { status: 'missing'; receiptConsumed: boolean; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+  | { status: 'unknown'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string };
 
 export interface LegacyTaskUpsertReviewRecoveryInput {
   operationId: string;
@@ -214,6 +224,7 @@ export type LegacyTaskUpsertReviewRecoveryStatus =
   | 'not-exported'
   | 'lease-unavailable'
   | 'persistence-failed'
+  | 'persistence-unknown'
   | 'identity-conflict'
   | 'already-queued'
   | 'storage-unavailable'
@@ -225,6 +236,7 @@ export type LegacyReviewQueueRestoreResult =
   | 'already-present'
   | 'identity-conflict'
   | 'persistence-failed'
+  | 'persistence-unknown'
   | 'owner-changed'
   | 'storage-unavailable';
 
@@ -237,6 +249,17 @@ export interface LegacyTaskUpsertReviewRecoveryResult {
   queued?: boolean;
   reviewMarked?: boolean;
   reason?: string;
+}
+
+export interface LegacyBlackBoxReviewRecoveryInput extends LegacyTaskUpsertReviewRecoveryInput {}
+
+export type LegacyBlackBoxReviewRecoveryStatus = LegacyTaskUpsertReviewRecoveryStatus | 'cloud-missing' | 'restore-queued' | 'already-queued';
+
+export interface LegacyBlackBoxReviewRecoveryResult extends Omit<LegacyTaskUpsertReviewRecoveryResult, 'taskId' | 'status'> {
+  status: LegacyBlackBoxReviewRecoveryStatus;
+  entryId?: string;
+  newOperationId?: string;
+  receiptConsumed?: boolean;
 }
 
 /**
@@ -282,6 +305,10 @@ export interface RetryOperationHandler {
   reconcileLegacyTaskUpsertReview?(
     input: LegacyTaskUpsertReviewReconcileInput,
   ): Promise<LegacyTaskUpsertReviewReconcileResult>;
+  /** Explicit owner-scoped reconciliation for quarantined BlackBox upserts. */
+  reconcileLegacyBlackBoxReview?(
+    input: LegacyBlackBoxReviewReconcileInput,
+  ): Promise<LegacyBlackBoxReviewReconcileResult>;
   isSessionExpired(): boolean;
   isOnline(): boolean;
   onProcessingStateChange(processing: boolean, pendingCount: number): void;
@@ -296,6 +323,8 @@ export interface RetryQueueSliceOptions {
    * 无需再用 tab 隐藏/刚恢复的风险规避去屏蔽这次尝试。
    */
   allowWhileSuspended?: boolean;
+  /** 内部标记：手动触发 slice 仅绕过一次未到期调度检查，不绕过租约/unknown 等门禁。 */
+  _manualTrigger?: boolean;
   /** 内部标记：是否已为超时强制恢复重试，防止无限递归 */
   _forcedRecovery?: boolean;
 }

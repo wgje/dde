@@ -74,8 +74,13 @@ export { TombstoneService } from './app/core/services/sync/tombstone.service';
 
 // RetryQueue removal-fence journal pure contract — 被 retry-queue-raw-evidence 使用
 export {
+  buildMutationFingerprint,
   buildRetryQueueRemovalFenceStorageKey,
+  buildStructuredMutationFingerprint,
+  createRetryQueueLocalRemovalIdentityDigest,
   getRetryQueueRemovalFenceStorageKeyPrefix,
+  inspectRetryQueueValueDescriptors,
+  minifyItem,
   parseRetryQueueRemovalFenceStorageEntry,
   RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY,
   RETRY_QUEUE_REMOVAL_FENCE_STORAGE_KEY_PREFIX,

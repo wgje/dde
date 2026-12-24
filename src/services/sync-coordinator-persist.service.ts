@@ -420,7 +420,15 @@ export class SyncCoordinatorPersistService {
   }
   /** Only the pending-edit path forces the retry queue write to durable storage. */
   async persistRetryQueueForReload(): Promise<void> {
-    if (!(await this.retryQueue.persistNow())) throw new Error('retry queue durability not confirmed');
+    const ownerUserId = this.authService.currentUserId() ?? AUTH_CONFIG.LOCAL_MODE_USER_ID;
+    const ownerFence = this.authService.captureAuthIdentityFence();
+    const barrier = this.assertReloadCheckpointBarrier(ownerUserId, ownerFence);
+    const persisted = await barrier.prepared.runMutationAsync('retry-queue', () => {
+      this.assertReloadWriteFence(ownerUserId, ownerFence, barrier);
+      return this.retryQueue.persistNow();
+    });
+    this.assertReloadWriteFence(ownerUserId, ownerFence, barrier);
+    if (!persisted) throw new Error('retry queue durability not confirmed');
   }
 
   /** Writes the snapshot and cursors only; no localMutationIntent marker or journal write. */

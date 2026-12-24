@@ -15,6 +15,7 @@ export type ProjectOperationSessionRuntimeResetSpecContext = Pick<
   | 'mockActionQueue'
   | 'mockOptimisticState'
   | 'mockToast'
+  | 'mockSentryLazyLoader'
 >;
 
 export function registerProjectOperationSessionRuntimeResetSpecs(
@@ -29,6 +30,7 @@ export function registerProjectOperationSessionRuntimeResetSpecs(
         mockUserSession,
         mockOptimisticState,
         mockToast,
+        mockSentryLazyLoader,
       } = getContext();
       const snapshotWrite = createDeferred<void>();
       mockSyncCoordinator.core.saveOfflineSnapshotAndWait.mockReturnValueOnce(snapshotWrite.promise);
@@ -44,6 +46,7 @@ export function registerProjectOperationSessionRuntimeResetSpecs(
       expect(mockOptimisticState.rollbackSnapshot).not.toHaveBeenCalled();
       expect(mockOptimisticState.discardSnapshot).toHaveBeenCalledWith('snap-1');
       expect(mockToast.error).not.toHaveBeenCalled();
+      expect(mockSentryLazyLoader.captureMessage).not.toHaveBeenCalled();
     });
 
     it('旧会话离线快照晚到失败时不得回滚或提示新会话', async () => {
@@ -54,6 +57,7 @@ export function registerProjectOperationSessionRuntimeResetSpecs(
         mockUserSession,
         mockOptimisticState,
         mockToast,
+        mockSentryLazyLoader,
       } = getContext();
       const snapshotWrite = createDeferred<void>();
       mockSyncCoordinator.core.saveOfflineSnapshotAndWait.mockReturnValueOnce(snapshotWrite.promise);
@@ -67,6 +71,7 @@ export function registerProjectOperationSessionRuntimeResetSpecs(
       expect(mockOptimisticState.rollbackSnapshot).not.toHaveBeenCalled();
       expect(mockOptimisticState.discardSnapshot).toHaveBeenCalledWith('snap-1');
       expect(mockToast.error).not.toHaveBeenCalled();
+      expect(mockSentryLazyLoader.captureMessage).not.toHaveBeenCalled();
     });
 
     it('云端 owner 的 durable enqueue 晚到失败时不得回滚新会话', async () => {
@@ -77,6 +82,7 @@ export function registerProjectOperationSessionRuntimeResetSpecs(
         mockActionQueue,
         mockOptimisticState,
         mockToast,
+        mockSentryLazyLoader,
       } = getContext();
       const enqueue = createDeferred<string>();
       mockUserSession.currentUserId.mockReturnValue('cloud-user');
@@ -91,6 +97,7 @@ export function registerProjectOperationSessionRuntimeResetSpecs(
       expect(mockOptimisticState.rollbackSnapshot).not.toHaveBeenCalled();
       expect(mockOptimisticState.discardSnapshot).toHaveBeenCalledWith('snap-1');
       expect(mockToast.error).not.toHaveBeenCalled();
+      expect(mockSentryLazyLoader.captureMessage).not.toHaveBeenCalled();
     });
   });
 }

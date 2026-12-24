@@ -779,6 +779,11 @@ export class SimpleSyncService {
 
   async loadOfflineSnapshotAsync(): Promise<Project[] | null> { return this.projectDataService.loadOfflineSnapshotAsync(); }
 
+  /** Re-check transport before a user-triggered retry. */
+  async probeCloudReachability(): Promise<boolean> {
+    return this.supabase.probeReachability({ force: true });
+  }
+
   // ==================== 会话管理 ====================
 
   resetSessionExpired(): void {

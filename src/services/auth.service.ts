@@ -75,7 +75,11 @@ export class AuthService {
     isConfigured: () => this.supabase.isConfigured,
     runSignInRequest: (email, password, requestId, canCommitCredentialState) =>
       this.runCredentialRequest(
-        () => this.authCredentialRequests.signIn(email, password, requestId),
+        async () => {
+          // A cold login must observe the accepted SIGNED_IN session, not just the form result.
+          await this.ensureRuntimeAuthReady();
+          return this.authCredentialRequests.signIn(email, password, requestId);
+        },
         canCommitCredentialState,
       ),
     runSignUpRequest: (email, password, canCommitCredentialState, afterSessionCommit) =>

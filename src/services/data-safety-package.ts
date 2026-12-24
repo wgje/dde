@@ -80,6 +80,8 @@ export interface DataSafetyLocalStateSnapshot {
   legacyRetryReview?: LegacyRetryReviewBackupItem[];
   /** Non-destructive archive marks (digest overlay); original review bytes stay in legacyRetryReview. */
   legacyRetryReviewArchive?: LegacyRetryReviewArchiveMark[];
+  /** Owner-scoped BlackBox reconcile observations, inspectable and never replayed automatically. */
+  legacyRetryReviewReconcileEvidence?: unknown[];
   /** Device-only inspect-only unknown-owner review bytes; never owner-assigned or replayed. */
   legacyRetryReviewDevice?: LegacyRetryReviewDeviceEnvelope;
   /** Legacy ActionQueue evidence remains raw/inspect-only and never replays as a queue action. */
@@ -384,6 +386,8 @@ export function buildDataSafetyExportPackage(input: BuildDataSafetyExportPackage
     legacyRetryReview: input.localState.legacyRetryReview ?? [],
     ...(input.localState.legacyRetryReviewArchive === undefined
       ? {} : { legacyRetryReviewArchive: input.localState.legacyRetryReviewArchive }),
+    ...(input.localState.legacyRetryReviewReconcileEvidence === undefined
+      ? {} : { legacyRetryReviewReconcileEvidence: input.localState.legacyRetryReviewReconcileEvidence }),
     ...(input.localState.legacyActionReview === undefined ? {} : { legacyActionReview: input.localState.legacyActionReview }),
   };
   const replaySource = {

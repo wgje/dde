@@ -2,7 +2,7 @@ import { ConflictModalComponent } from '../shared/modals/conflict-modal.componen
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { By } from '@angular/platform-browser';
-import { DashboardModalComponent } from '../shared/modals/dashboard-modal.component';
+import { DashboardModalComponent, RESYNC_UI_TIMEOUT_MS } from '../shared/modals/dashboard-modal.component';
 import { ConflictTaskDiffComponent } from '../shared/components/conflict-task-diff.component';
 import { DemoDashboardPreviewComponent } from './demo-dashboard-preview.component';
 import { DemoDashboardMemoryService } from './demo-dashboard-preview.providers';
@@ -59,6 +59,95 @@ describe('DemoDashboardPreviewComponent', () => {
       fixture.destroy();
     } finally { network.mockRestore(); }
   });
+
+  it('restores the real resync button after the bounded preview timeout', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const fixture = await render('resync-timeout-before');
+    try {
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-conflict-refresh"]') as HTMLButtonElement;
+      expect(button.textContent).toContain('重新读取云端');
+      vi.useFakeTimers();
+      button.click();
+      fixture.detectChanges();
+      expect(button.disabled).toBe(true);
+      expect(button.textContent).toContain('正在读取');
+
+      await vi.advanceTimersByTimeAsync(RESYNC_UI_TIMEOUT_MS);
+      fixture.detectChanges();
+      expect(button.disabled).toBe(false);
+      expect(button.textContent).toContain('重新读取云端');
+      expect(fixture.componentInstance.memory.message()).toContain('云端结果尚未确认');
+      expect(fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]')?.textContent)
+        .toContain('同步暂时未完成');
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+      fixture.destroy();
+      network.mockRestore();
+    }
+  });
+
+  it('mounts the resync-unconfirmed result without starting synchronization', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const fixture = await render('resync-timeout-result');
+    try {
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-conflict-refresh"]') as HTMLButtonElement;
+      expect(button.disabled).toBe(false);
+      expect(button.textContent).toContain('重新读取云端');
+      expect(fixture.componentInstance.memory.message()).toContain('云端结果尚未确认');
+      expect(fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]')?.textContent)
+        .toContain('云端结果尚未确认');
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+    }
+  });
+
+  it('mounts the manual historical-review result without executing a remote write', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const fixture = await render('review-sync-result');
+    try {
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-retry-all"]') as HTMLButtonElement;
+      expect(button).toBeTruthy();
+      expect(button.textContent).toContain('核对并同步');
+      expect(fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]')?.textContent)
+        .toContain('历史记录已核对 1 条');
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+    }
+  });
+
+  it('reconciles exported historical evidence through the real sync button using preview memory only', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('review-sync-before');
+    try {
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      const recovery = vi.spyOn(fixture.componentInstance.memory, 'recoverLegacyTaskUpsertReview');
+      const process = vi.spyOn(fixture.componentInstance.memory, 'processQueue');
+      const button = fixture.nativeElement.querySelector('[data-testid="dashboard-retry-all"]') as HTMLButtonElement;
+      expect(button).toBeTruthy();
+      expect(button.textContent).toContain('核对并同步');
+      button.click();
+      await vi.waitFor(() => expect(dashboard.isRetrying()).toBe(false));
+      fixture.detectChanges();
+      expect(recovery).toHaveBeenCalledOnce();
+      expect(process).toHaveBeenCalledTimes(2);
+      expect(dashboard.manualSyncResult()?.message).toContain('历史记录已核对 1 条');
+      expect(dashboard.manualSyncResult()?.message).toContain('云端匹配 1 条');
+      expect(fixture.componentInstance.memory.getLegacyReviewArchive()).toHaveLength(1);
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      storage.mockRestore();
+    }
+  });
+
   it.each(['conflicts-dark', 'conflicts-empty-dark', 'conflicts-empty-light'])(
     'mounts the themed real conflict surface in %s', async state => {
       const fixture = await render(state);
@@ -79,6 +168,15 @@ describe('DemoDashboardPreviewComponent', () => {
       fixture.destroy();
     },
   );
+  it('renders the real conflict read failure guard without an empty success state', async () => {
+    const fixture = await render('conflicts-read-error');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid="conflict-read-pending"]')).toBeTruthy();
+      expect(element.querySelector('[data-testid="conflict-empty"]')).toBeNull();
+      expect(element.textContent).toContain('冲突详情读取失败');
+    } finally { fixture.destroy(); }
+  });
 
   it.each([
     'safety-export-safe', 'safety-export-identity', 'safety-export-failure', 'safety-export-evidence-failure',
@@ -193,11 +291,7 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(fixture.nativeElement.textContent).not.toContain('解决冲突时发生意外错误');
       expect(fixture.nativeElement.textContent).not.toContain('冲突已处理');
 
-      const endpoint = fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-endpoint"]') as HTMLElement;
-      expect(endpoint).toBeTruthy();
-      const codes = Array.from(endpoint.querySelectorAll('code') as NodeListOf<HTMLElement>)
-        .map(node => node.textContent?.trim() ?? '');
-      expect(codes.filter(Boolean).length).toBeGreaterThanOrEqual(2);
+      expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-endpoint"]')).toBeNull();
 
       // 首屏即三个可达决策 + 导出，且都不需要先执行合并
       expect(fixture.nativeElement.querySelector('[data-testid="conflict-merge-blocked-local"]')).toBeTruthy();
@@ -223,11 +317,10 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(blocked.textContent).not.toContain("智能诊断");
       expect(blocked.textContent).not.toContain("合并保留两边");
 
-      // UUIDs live inside a collapsed technical detail, not on the default surface.
-      const technical = blocked.querySelector('[data-testid="conflict-merge-blocked-technical"]') as HTMLDetailsElement;
-      expect(technical).toBeTruthy();
-      expect(technical.open).toBe(false);
-      expect(codes.every(code => (technical.textContent ?? '').includes(code))).toBe(true);
+      // Connection identifiers and internal diagnostics never appear on the customer surface.
+      const technical = blocked.querySelector('[data-testid="conflict-merge-blocked-technical"]');
+      expect(technical).toBeNull();
+      expect(blocked.textContent).not.toContain('CONNECTION_MERGE_BLOCKED');
 
       // The blocked state uses one compact action grid instead of oversized card controls.
       const actions = blocked.querySelector('.conflict-action-grid--four') as HTMLElement;
@@ -305,7 +398,7 @@ describe('DemoDashboardPreviewComponent', () => {
   it('keeps conflict header actions compact and exposes the queue entry', async () => {
     const fixture = await render('conflicts');
     const close = fixture.nativeElement.querySelector('[data-testid="dashboard-close"]') as HTMLButtonElement;
-    const resync = fixture.nativeElement.querySelector('[data-testid="dashboard-resync"]') as HTMLButtonElement;
+    const resync = fixture.nativeElement.querySelector('[data-testid="dashboard-conflict-refresh"]') as HTMLButtonElement;
     expect(fixture.nativeElement.textContent).toContain('同步冲突');
     expect(close.classList.contains('conflict-icon-button')).toBe(true);
     expect(close.getAttribute('aria-label')).toBe('关闭');
@@ -399,6 +492,7 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(element.querySelector('.conflict-design')).toBeTruthy();
       expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
       expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelectorAll('[data-testid^="conflict-task-resolution-"]').length).toBe(0);
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();
       expect(element.querySelector('[data-testid="conflict-aligned-pending-summary"]')).toBeNull();
       expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
@@ -512,7 +606,7 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(dashboard.canShowAlignedPendingSyncFooter(conflict)).toBe(true);
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeNull();
       expect(element.querySelector('[data-testid="conflict-whole-project-summary"]')).toBeNull();
-      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('仍有待核对');
       expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
       const pendingFooter = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
       expect(pendingFooter).toBeTruthy();
@@ -523,11 +617,13 @@ describe('DemoDashboardPreviewComponent', () => {
       const blockers = blockersElement?.textContent ?? '';
       const action = dashboard.pendingProjectActionItems(conflict)[0];
       const retry = dashboard.pendingProjectRetryItems(conflict)[0];
-      expect(blockers).toContain(action.id);
-      expect(blockers).toContain(conflict.projectId);
-      expect(blockers).toContain('项目快照等待同步确认');
-      expect(blockers).toContain(retry.id);
-      expect(blockers).toContain('项目写入结果未知');
+      expect(blockers).toContain('还有 1 项本地更改等待同步');
+      expect(blockers).toContain('还有 1 项更改等待重试');
+      expect(blockers).not.toContain(action.id);
+      expect(blockers).not.toContain(conflict.projectId);
+      expect(blockers).not.toContain('项目快照等待同步确认');
+      expect(blockers).not.toContain(retry.id);
+      expect(blockers).not.toContain('项目写入结果未知');
       expect(pendingFooter?.textContent).not.toContain(action.id);
       expect(pendingFooter?.textContent).not.toContain('项目写入结果未知');
       expect(pendingFooter?.querySelector('[data-testid="conflict-footer-local"]')).toBeNull();
@@ -716,7 +812,7 @@ describe('DemoDashboardPreviewComponent', () => {
       const element = fixture.nativeElement as HTMLElement;
       expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode')).toBe('dark');
       expect(fixture.componentInstance.memory.queueSize()).toBe(1);
-      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('内容一致');
+      expect(element.querySelector('[data-testid="conflict-summary-line"]')?.textContent?.trim()).toBe('仍有待核对');
       expect(element.querySelector('[data-testid="conflict-task-section-title"]')?.textContent?.trim()).toBe('等待同步');
       const footer = element.querySelector('[data-testid="conflict-aligned-pending-summary"]');
       expect(footer).toBeTruthy();
@@ -893,7 +989,7 @@ describe('DemoDashboardPreviewComponent', () => {
     // Vitest JIT does not run Angular's signal input/output compiler transform.
     originalInputs = diffDefinition.inputs; originalOutputs = diffDefinition.outputs;
     diffDefinition.inputs = { ...originalInputs };
-    for (const name of ['localTasks', 'remoteTasks', 'selectable', 'recommendations', 'conflictKey', 'applyEnabled', 'pendingSelectionCount', 'additionalChoiceCount', 'additionalSelectedCount', 'showFilters', 'showFooter']) {
+    for (const name of ['localTasks', 'remoteTasks', 'selectable', 'recommendations', 'conflictKey', 'selectedResolutions', 'applyEnabled', 'pendingSelectionCount', 'additionalChoiceCount', 'additionalSelectedCount', 'showFilters', 'showFooter']) {
       diffDefinition.inputs[name] = [name, 1, null];
     }
     diffDefinition.outputs = { ...originalOutputs, selectionChange: 'selectionChange', applySelection: 'applySelection' };
@@ -1102,12 +1198,14 @@ describe('DemoDashboardPreviewComponent', () => {
     const fixture = await render('queue');
     const storageWrite = vi.spyOn(Storage.prototype, 'setItem');
     const network = vi.spyOn(globalThis, 'fetch');
+    const process = vi.spyOn(fixture.componentInstance.memory, 'processQueue');
     const button = Array.from(fixture.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>)
       .find(item => item.textContent?.includes('立即同步'));
     expect(button).toBeTruthy();
     expect(fixture.componentInstance.memory.queueSize()).toBe(2);
     button!.click();
-    await fixture.whenStable();
+    await vi.waitFor(() => expect(process).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(fixture.componentInstance.memory.queueSize()).toBe(0));
     fixture.detectChanges();
     expect(fixture.componentInstance.memory.queueSize()).toBe(0);
     expect(fixture.nativeElement.textContent).toContain('当前没有待处理操作');
@@ -1129,7 +1227,7 @@ describe('DemoDashboardPreviewComponent', () => {
   });
   it('renders a ready real failed-operation row and dismisses the clicked action', async () => {
     const fixture = await render('failures');
-    expect(fixture.nativeElement.textContent).toContain('演示保存失败');
+    expect(fixture.nativeElement.textContent).toContain('更新任务未完成');
     expect(fixture.nativeElement.textContent).not.toContain('NaN');
     const selected=fixture.componentInstance.memory.deadLetterQueue()[0];
     const dismiss=vi.spyOn(fixture.componentInstance.memory,'dismissDeadLetter');
@@ -1154,6 +1252,142 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.nativeElement.textContent).toContain('失败记录已保留');
   });
 
+  it('renders the recorded task-delete failure with safe primary copy while retaining raw evidence in memory', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('failures-task-write');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      const item = fixture.componentInstance.memory.deadLetterQueue()[0];
+      expect(dashboard.activeTab()).toBe('queue');
+      expect(item).toBeDefined();
+      expect(item.reason).toContain('SYNC_TASK_WRITE_FAILED');
+      expect(item.reason).toContain(item.action.operationId);
+      expect(item.action.lastError).toContain('task:delete');
+      const article = element.querySelector(`[data-testid="dead-letter-item-${item.action.id}"]`) as HTMLElement;
+      const summary = article.querySelector('.conflict-notice-copy')?.textContent?.trim();
+      expect(summary).toBe('删除任务未完成，原始操作和数据仍保留在本地。');
+      expect(summary).not.toContain('SYNC_TASK_WRITE_FAILED');
+      expect(summary).not.toContain('task:delete');
+      expect(summary).not.toContain(item.action.operationId);
+      expect(article.querySelector('[data-testid="dead-letter-diagnostics"]')).toBeNull();
+      expect(article.textContent).not.toContain('SYNC_TASK_WRITE_FAILED');
+      expect(article.textContent).not.toContain(item.action.operationId);
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
+  it('keeps Task replay raw diagnostics out of customer UI while retaining recovery choices', async () => {
+    const fixture = await render('failures-task-replay');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const item = fixture.componentInstance.memory.deadLetterQueue()[0];
+      const article = element.querySelector(`[data-testid="dead-letter-item-${item.action.id}"]`) as HTMLElement;
+      expect(article.querySelector('[data-testid="dead-letter-diagnostics"]')).toBeNull();
+      expect(article.textContent).not.toContain('operation_id_payload_mismatch');
+      expect(article.textContent).not.toContain(item.action.operationId);
+      expect(article.querySelector('.conflict-notice-copy')?.textContent)
+        .toContain('操作记录需要核对');
+    } finally {
+      fixture.destroy();
+    }
+  });
+
+  it('keeps pending and retry rows customer-safe on initial render', async () => {
+    const fixture = await render('queue');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const pending = fixture.componentInstance.memory.pendingActions()[0];
+      const retry = fixture.componentInstance.memory.getItems()[0];
+      const details = element.querySelector('[data-testid="queue-details"]') as HTMLDetailsElement;
+      expect(details.open).toBe(false);
+      expect(details.querySelector('[data-testid="action-queue-details"]')?.textContent)
+        .not.toContain(pending.lastError);
+      expect(details.querySelector('[data-testid="retry-queue-details"]')?.textContent)
+        .not.toContain(retry.lastFailure?.message);
+      expect(element.querySelector('[data-testid="queue-details"] summary')?.textContent?.trim())
+        .toBe('查看队列明细');
+    } finally {
+      fixture.destroy();
+    }
+  });
+
+  it('fresh failed-record refresh restores safe task-write copy and raw evidence without network or durable writes', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const fixture = await render('failures-task-write');
+    try {
+      const item = fixture.componentInstance.memory.deadLetterQueue()[0];
+      fixture.componentInstance.memory.dismissDeadLetter(item.action.id);
+      expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+      fixture.componentRef.setInput('state', 'dismissed');
+      fixture.detectChanges();
+      fixture.componentRef.setInput('state', 'failures-task-write');
+      fixture.detectChanges();
+      expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
+      const restored = fixture.componentInstance.memory.deadLetterQueue()[0];
+      expect(restored.reason).toContain('SYNC_TASK_WRITE_FAILED');
+      const restoredArticle = fixture.nativeElement.querySelector(
+        `[data-testid="dead-letter-item-${restored.action.id}"]`,
+      ) as HTMLElement;
+      const summary = restoredArticle.querySelector('.conflict-notice-copy')?.textContent?.trim();
+      expect(summary).toBe('删除任务未完成，原始操作和数据仍保留在本地。');
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
+  it('opens failures-task-write-result with the pending original task delete and no retry or cloud work', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const writes = vi.spyOn(Storage.prototype, 'setItem');
+    const retryDeadLetter = vi.spyOn(DemoDashboardMemoryService.prototype, 'retryDeadLetter');
+    const fixture = await render('failures-task-write-result');
+    try {
+      const element = fixture.nativeElement as HTMLElement;
+      const dashboard = fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance as DashboardModalComponent;
+      const pending = fixture.componentInstance.memory.pendingActions();
+      expect(dashboard.activeTab()).toBe('queue');
+      expect(fixture.componentInstance.memory.deadLetterSize()).toBe(0);
+      expect(fixture.componentInstance.memory.queueSize()).toBe(1);
+      expect(dashboard.queueCountMismatch()).toBe(false);
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).toMatchObject({
+        type: 'delete',
+        entityType: 'task',
+        retryCount: 0,
+        syncState: 'pending_sync',
+      });
+      expect(pending[0].payload).toMatchObject({
+        taskId: pending[0].entityId,
+        projectId: expect.any(String),
+        sourceUserId: expect.any(String),
+      });
+      expect(pending[0].lastError).toBeUndefined();
+      const banner = element.querySelector('[data-testid="manual-sync-result"]');
+      expect(banner?.textContent).toContain('删除操作已重新排队');
+      expect(banner?.textContent).toContain('尚未收到云端成功确认');
+      expect(banner?.textContent).not.toContain('本次已同步');
+      expect(retryDeadLetter).not.toHaveBeenCalled();
+      expect(network).not.toHaveBeenCalled();
+      expect(writes).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      retryDeadLetter.mockRestore();
+      network.mockRestore();
+      writes.mockRestore();
+    }
+  });
+
   it.each([
     ['failures-focus', null, 'focus-conflict-recovery'],
     ['failures-focus-dark', 'dark', 'focus-conflict-recovery'],
@@ -1171,6 +1405,9 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(main.querySelector(`[data-testid="${recoveryId}"]`)).toBeTruthy();
       expect(main.querySelector('.bg-red-50, .bg-amber-50, .bg-red-100, .bg-amber-100')).toBeNull();
       expect(main.querySelector('.overflow-y-auto')).toBeNull();
+      const section = main.querySelector('[data-testid="dead-letter-section"]');
+      const renderedRows = section?.querySelectorAll('[data-testid^="dead-letter-item-"]').length ?? 0;
+      expect(section?.querySelector('h3')?.textContent).toContain('(' + renderedRows + ')');
       const recoveryButtons = Array.from(main.querySelectorAll<HTMLButtonElement>(`[data-testid="${recoveryId}"] button`));
       expect(recoveryButtons.length).toBeGreaterThanOrEqual(1);
       expect(recoveryButtons.every(button => button.classList.contains('conflict-button') && !button.classList.contains('min-h-11'))).toBe(true);
@@ -1184,8 +1421,8 @@ describe('DemoDashboardPreviewComponent', () => {
   });
 
   it.each([
-    ['failures-focus-result', '采用远端专注快照'],
-    ['failures-task-replay-result', '原 operation/payload'],
+    ['failures-focus-result', '采用云端专注版本'],
+    ['failures-task-replay-result', '原操作已重新排队'],
   ] as const)('opens %s directly as a retained recovery result without executing actions', async (state, expected) => {
     const network = vi.spyOn(globalThis, 'fetch');
     const writes = vi.spyOn(Storage.prototype, 'setItem');
@@ -1206,8 +1443,8 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
   it.each([
-    ['focus-keep-remote', '采用远端专注快照'],
-    ['focus-apply-local', '新的本地专注 operation'],
+    ['focus-keep-remote', '采用云端专注版本'],
+    ['focus-apply-local', '本地专注更改已排队等待同步'],
   ] as const)('wires Focus recovery choice %s to the Dashboard result surface in memory', async (testId, resultText) => {
     const network = vi.spyOn(globalThis, 'fetch');
     const writes = vi.spyOn(Storage.prototype, 'setItem');
@@ -1234,8 +1471,8 @@ describe('DemoDashboardPreviewComponent', () => {
   });
 
   it.each([
-    ['task-replay-keep-retry', '保留现有 RetryQueue 候选'],
-    ['task-replay-use-action', '原 operation/payload'],
+    ['task-replay-keep-retry', '保留待重试的更改'],
+    ['task-replay-use-action', '原操作已重新排队'],
   ] as const)('inspects Task replay evidence and wires decision %s through visible Dashboard controls', async (testId, resultText) => {
     const network = vi.spyOn(globalThis, 'fetch');
     const writes = vi.spyOn(Storage.prototype, 'setItem');
@@ -1322,7 +1559,7 @@ describe('DemoDashboardPreviewComponent', () => {
   });
 
   it.each([
-    ['review-recover-unknown', '本次核对结果未知', 2],
+    ['review-recover-unknown', '本次核对尚无结果', 2],
     ['review-recover-settled', '已核对为云端已存在', 1],
     ['review-recover-replay', '已安全入队等待重试', 1],
     ['review-recover-mark-failed', '原始隔离记录仍保留', 2],
@@ -1361,7 +1598,7 @@ describe('DemoDashboardPreviewComponent', () => {
       .find(button => button.textContent?.includes('已归档证据'))!.click();
     fixture.detectChanges();
     expect(element.querySelector('[data-testid=legacy-review-archive]')).toBeTruthy();
-    expect(element.textContent).toContain('expired-on-load');
+    expect(element.textContent).not.toContain('expired-on-load');
     fixture.destroy();
   });
 

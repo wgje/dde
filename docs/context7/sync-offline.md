@@ -2,7 +2,7 @@
 title: Sync and Offline Behavior
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-12-17
+last_verified: 2026-12-22
 source_paths:
   - src/config/sync.config.ts
   - src/app/core/services/sync/
@@ -13,6 +13,28 @@ source_paths:
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 # Sync and Offline Behavior
+
+## Unknown outcome replay fence
+
+When a write times out or is aborted after dispatch, the queue must keep the
+operation in `unknown` until a receipt and entity check proves that replay is
+safe. Only task upsert currently has a dedicated reconciliation callback.
+Project, connection, black box, and task delete entries fail closed and remain
+exportable until their entity specific receipt reconciliation is available.
+
+The retry queue fence is persisted before any later attempt. A missing, corrupt,
+or unverified fence is not evidence that the remote write was absent.
+
+The dashboard's manual reconciliation projects every `cloud-missing` black-box
+review into a per-operation restore candidate. The candidate keeps the original
+evidence and exposes a user-confirmed restore action; it never silently creates
+a replacement remote write.
+
+## Deferred retry and conflict parity safeguards
+
+Detached `RetryDeferredError` rows use an in-memory schedule keyed by owner/session epoch, queue generation, queue id, operation id, and payload fingerprint. A deferred project parks only that project so unrelated projects continue; the schedule never mutates durable rows and never suppresses `unknown` outcomes, which must reconcile first. Reconciliation-inconclusive reasons use the normal polling interval, while `operation_in_progress` keeps the short retry delay. Manual retry grants one bounded check and still respects owner, lease, and unknown-outcome fences.
+
+Conflict content comparison normalizes only writable task collections where omitted/null and an empty array are equivalent (`tags`, `attachments`). Non-empty values, malformed identities, duplicate IDs, and actual field differences remain visible and selectable; an aligned summary must not hide a real `createdDate` or other substantive difference.
 
 ## Reload durability witness (2026-12-18)
 
@@ -400,7 +422,7 @@ Settling an active conflict clears only the error captured for that project and 
 
 RetryQueue to ActionQueue local persistence may share the outer writer lease only through an explicit capability bound to that exact live lease. Ordinary processing cannot borrow merely because the service instance already holds a matching owner/global lock. Stale, forged, foreign-owner and released capabilities fail closed; only the outer holder releases the cross-tab lock. Deferred handoff retains the original retry operation without consuming the retry budget.
 
-Conflict resolution persists both snapshots before applying a decision. A stale remote acknowledgement retires the old handoff without treating it as success; the next explicit choice loads a fresh remote baseline and uses a new decision identity. Existing structural write fences still defer the whole project write. Endpoint identity conflicts require an explicit local or remote choice. Conflict exports retain source fingerprints, field differences and retired handoff identity. Structured merge failures are session-scoped; retained snapshots survive reload, but the transient failure view does not.
+Conflict resolution persists both snapshots before applying a decision. A stale remote acknowledgement retires the old handoff without treating it as success; the next explicit choice loads a fresh remote baseline and uses a new decision identity. When a stale response arrives during a durable handoff, `ProjectConflictDirectSyncService` owner-scopes a full project reread that bypasses the short-lived request de-duplication cache, requires the server `remoteUpdatedAt` watermark, and performs a second identical graph read before accepting the snapshot. If the watermark or graph is unstable, the operation remains deferred and the old payload is retained. The refreshed local and remote snapshots are persisted with `remoteSnapshotFresh: true`, the active conflict projection and open modal event are updated together, and only then is `review-required` with `stale-decision` returned. The retired handoff remains exportable dead-letter evidence and is never replayed with its old payload. If transition or dead-letter persistence fails, the operation is `archive-pending`/deferred rather than marked resolved; a retired receipt is replay-safe and recovery retries archival after restart. Existing structural write fences still defer the whole project write. Endpoint identity conflicts require an explicit local or remote choice. Conflict exports retain source fingerprints, field differences, prior complete local/remote snapshots and retired handoff identity. Structured merge failures are session-scoped; retained snapshots survive reload, but the transient failure view does not.
 
 Conflict surfaces inherit the shared theme CSS variables and use the existing `data-color-mode` contract. They do not maintain an independent light/dark palette or font stack. Development previews cover dark content and both light/dark empty states.
 
@@ -477,3 +499,58 @@ Covered entries settle atomically under owner/auth and retirement guards. Their 
 Data-safety downloads preserve explicit undefined fields as JSON-safe path metadata bound to the original persisted digest. Import validates paths and digest before reconstructing those fields; omission never silently changes the original identity.
 
 Reload checkpoint snapshot writes must run through the exact prepared barrier's authorized `offline-snapshot` mutation. The snapshot service awaits durable admission before claiming its continuation, so a boolean continuation option alone cannot grant permission under a quiesced barrier. The outer authorized writer remains active until the asynchronous snapshot commit completes; ordinary writers remain paused and owner/auth fences still apply.
+
+
+## Conflict-center replay and presentation boundary (2026-12-20 candidate)
+
+Task deletion replay uses a detailed purge result instead of collapsing every non-success into a boolean failure. Only an exact task conflict with confirmed durable evidence transfers the ActionQueue item to local resolution; it is never marked remotely synchronized. Missing persistence, a different task identity, owner/session drift or an expired writer fence retain the original operation. RetryQueue handoff and legacy boolean adapters remain compatible.
+
+Background conflict reads retain the selected tab. Task choices survive a new conflict round only when the owner, exact local/remote task pair and deletion basis remain unchanged and that task is still selectable. Changed choices require confirmation; application still validates the fresh whole-conflict fingerprint. Stable project/task tracking preserves mounted rows.
+
+Customer feedback uses a dedicated safe-text formatter rather than raw queue reasons, operation IDs or internal error codes. The dashboard has no technical-details disclosure; queue rows, failure rows, legacy review and merge-blocked states keep actionable copy only. Raw diagnostics remain unchanged in storage, logs and recovery exports. This is presentation isolation, not evidence removal or acknowledgement. Real-component dashboard previews cover failures and background refresh using memory-only services; local tests and preview checks are not production acceptance.
+
+Unknown conflict reasons and legacy-review quarantine codes also use generic customer-safe labels. Active and archived legacy records retain their exact reason in closed details and unchanged exports. The paired dashboard/failures-task-write-result direct preview seeds a pending original delete without invoking retry or claiming cloud success.
+
+## Bounded manual reconciliation continuation (2026-12-22 candidate)
+
+A manual ActionQueue pass retains its initial action-ID/operation-ID membership across the existing eight-item/time-budget slices. Each original operation is examined at most once in that scope. New actions, changed operation identities, owner or queue-generation changes, lease loss, frozen storage and deferred network processing cannot inherit manual retry privileges. Automatic passes still respect the durable reconciliation deadline. No receipt or unknown-outcome proof is relaxed.
+
+Inconclusive task proofs retain versioned, payload-free phase/reason/receipt diagnostics. The task replay processor carries them into the existing owner/operation-bound reconciliation retry metadata; normal user messages remain unchanged. The real IndexedDB disaster export, import and reopened-provider tests exercise preservation of this metadata without ID remapping or cross-owner deadline reuse. Fresh remote comparisons and full losing-version evidence retain their existing independent audit path.
+
+Focused tests establish these internal boundaries, not end-to-end multi-device completion. Production acceptance must still verify the deployed revision, the original queue, a valid full recovery export and the final remote state. A raw evidence download marked non-restorable is not a full recovery package and does not authorize replay.
+
+Full-recovery active RetryQueue disk projection applies only owner-scoped, complete, stable settled removal-journal entries whose runtime strict/structured payload identity digest exactly matches the persisted row. This precedes unknown-outcome annotations; it does not delete source rows, raw bytes or fences. Changed payloads, changed operation IDs, pending/foreign/invalid fences and unprovable identities cannot authorize filtering. This avoids treating a proven settled stale mirror as an active disk/memory divergence while retaining the inspect-only original evidence.
+
+Manual Dashboard retry first forces a Supabase Auth health reachability probe when network state permits. A failed probe leaves both durable queues and their evidence untouched and returns an explicit “network not restored” result. A successful probe can release the Supabase client's stale offline latch through the existing connectivity event path; only then does the dashboard continue the existing owner-scoped RetryQueue and ActionQueue replay, without bypassing lease, frozen-storage, session or conflict-recovery gates. This probe does not reconcile unknown outcomes or mark prior operations as acknowledged.
+
+
+## 手动恢复与黑匣子重放（2026-12-22）
+
+- 用户点击“立即同步”时，连通性探测使用独立的 20 秒上限；后台自动探测仍使用 5 秒，避免慢速 Auth health 响应被误判为离线。
+- 带 operationId 的黑匣子 RetryQueue 项目在 legacy 直写前先执行 sync_check_protocol 能力协商。协商失败或客户端被拒绝时继续保留 pending 事实，不会静默降级为无幂等直写。
+- 该恢复路径必须保持 owner 隔离、可重放和可导出；队列状态只有在持久化确认后才可从 UI 视图移除。
+
+## RetryQueue 冲突证据与远端新鲜度（2026-12-22）
+
+终态 RetryQueue 冲突在进入解决器前必须取得 owner-scoped 的完整远端项目快照。快照的
+`updatedAt` 至少达到 RPC 返回的 `remoteUpdatedAt`，并且项目字段、任务 `content`、任务
+标识及连接引用都必须通过结构校验；缺失、过旧、owner/auth fence 漂移或结构不完整时，
+`remoteSnapshotFresh` 为 false，原始本地操作、RPC 响应和本地/远端证据均保留，不能盲目重放
+或把该状态显示为“冲突已解决”。
+
+冲突字段比较只将明确允许的 `null`/省略/空数组等价情形归一化；真实标题、正文、标签、
+连接端点和删除状态差异仍必须进入可导出证据。Dashboard 的手动同步按钮在成功或失败结算
+前显示阶段状态，结算后重新读取 owner-scoped 队列和证据；仍有积压时显示“仍有待同步”，
+而不是把一次 RPC 返回或旧计数当作全部完成。
+
+## 页面恢复交互优先边界（2026-12-22）
+
+Interaction-first `light` resume must not await remote-readiness probes or cancel an already scheduled connectivity recovery. Heavy resume owns reachability and remote-change probes; the light path may continue the existing durable queue/Realtime restoration work without claiming that a remote sync completed. This keeps network latency out of the foreground interaction path. Heavy reachability probes receive the current recovery-flight guard, and lifecycle timeout invalidates the flight so a late probe cannot start subsequent recovery stages.
+
+Connection RetryQueue replay that receives a `remote-newer` RPC result now performs a fresh owner-scoped full-project read bounded by the server `remoteUpdatedAt` before persisting conflict evidence. A successful read stores the complete remote project and matching remote connection as `remoteSnapshotFresh:true`; a missing, stale, or failed read keeps `remoteSnapshotFresh:false` and preserves the original local operation plus timestamp evidence. The client never invents a remote entity or removes the retry item without durable evidence.
+
+The fresh read is accepted only when the matching remote connection's `updatedAt` is at least the RPC `remoteUpdatedAt`. An older read is treated as unverified evidence and cannot unlock conflict resolution.
+
+Offline command replay validates every owner-scoped command row before building the dependency frontier. Malformed, duplicate-identity, or otherwise invalid rows are retained in an owner quarantine with their raw record; if that quarantine write fails, the drain stops before dispatching further commands. Valid independent branches may still replay after quarantine succeeds, and an invalid row never grants a dependency ACK.
+
+Invalid-row quarantine keys include the original row key and update timestamp so a repeated drain is idempotent while a changed raw row remains separately exportable.

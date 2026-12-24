@@ -22,6 +22,7 @@ import {
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import { createOfflineSyncCommand } from './sync/offline-sync-command-envelope';
 import { createOfflineCommandStore } from './sync/offline-command-store';
+import { legacyBlackBoxReconcileEvidenceId } from './legacy-retry-review-reconcile-evidence';
 import { OfflineSyncCommandCoordinator } from './sync/offline-sync-command-coordinator';
 import { registerDataSafetyMalformedRestoreSpecs } from './data-safety-indexeddb-adapter-malformed-restore.spec-helpers';
 import { registerDataSafetyRestoreRollbackSpecs } from './data-safety-indexeddb-adapter-restore-rollback.spec-helpers';
@@ -154,6 +155,40 @@ describe('data-safety IndexedDB adapter', () => {
       actionQueue: 1,
       deadLetters: 0,
     });
+  });
+
+  it('exports owner-scoped BlackBox reconciliation evidence and excludes foreign evidence', async () => {
+    const evidenceBody = {
+      schemaVersion: 1 as const,
+      ownerUserId: 'user-1',
+      evidenceDigest: 'digest-1',
+      queueItemId: 'queue-1',
+      operationId: 'operation-1',
+      entityType: 'blackbox' as const,
+      entityId: 'entry-1',
+      observedAt: '2026-12-22T00:00:00.000Z',
+      decision: 'unknown' as const,
+      remote: { state: 'absent' as const },
+      receipt: { state: 'absent' as const },
+      localEntry: { id: 'entry-1', projectId: null, userId: 'user-1', content: 'kept', date: '2026-12-22', createdAt: '2026-12-22T00:00:00.000Z', updatedAt: '2026-12-22T00:00:00.000Z', isRead: false, isCompleted: false, isArchived: false, deletedAt: null },
+    };
+    localStorage.setItem('nanoflow.retry-queue.legacy-review-reconcile-evidence.user-1', JSON.stringify({
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      records: [{ ...evidenceBody, id: legacyBlackBoxReconcileEvidenceId(evidenceBody) }],
+    }));
+    const pkg = await exportDataSafetyPackageFromIndexedDb(db, {
+      exportedAt: '2026-12-22T00:00:00.000Z',
+      ownerUserId: 'user-1',
+      app: { appVersion: '1.0.0', syncProtocolVersion: 1, deploymentEpoch: 0 },
+    });
+    expect(pkg.localState.legacyRetryReviewReconcileEvidence).toHaveLength(1);
+    expect(pkg.localState.legacyRetryReviewReconcileEvidence?.[0]).toMatchObject({ ownerUserId: 'user-1', entityType: 'blackbox' });
+    localStorage.removeItem('nanoflow.retry-queue.legacy-review-reconcile-evidence.user-1');
+    const restored = await restoreDataSafetyPackageToIndexedDb(db, pkg);
+    expect(restored.success).toBe(true);
+    expect(JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review-reconcile-evidence.user-1') ?? 'null'))
+      .toMatchObject({ schemaVersion: 1, ownerUserId: 'user-1', records: [{ localEntry: { content: 'kept' } }] });
   });
 
   it('reads all primary stores in one readonly transaction and waits for it', async () => {

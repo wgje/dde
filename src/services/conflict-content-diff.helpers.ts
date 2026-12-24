@@ -156,7 +156,7 @@ export function formatConflictContentValue(field: string, value: unknown): strin
     case 'status': return formatConflictStatus(String(value));
     case 'priority': return formatConflictPriority(String(value));
     case 'content': return truncateConflictText(String(value), 120);
-    case 'tags': return Array.isArray(value) ? value.join(', ') : String(value);
+    case 'tags': return Array.isArray(value) ? (value.length === 0 ? '(空)' : value.join(', ')) : String(value);
     case 'expected_minutes':
     case 'wait_minutes': return value ? `${String(value)} 分钟` : '';
     case 'cognitive_load': return value === 'high' ? '高' : value === 'low' ? '低' : '';
@@ -218,7 +218,13 @@ export function buildConflictProjectContentProjection(project: Project): Conflic
     return {
       project: conflictContentRecord(project as unknown as Record<string, unknown>, CONFLICT_PROJECT_COMPARISON_FIELDS),
       tasks: project.tasks
-        .map(task => conflictContentRecord(task as unknown as Record<string, unknown>, CONFLICT_TASK_SYNC_FIELDS))
+        .map(task => {
+          const comparable = conflictContentRecord(task as unknown as Record<string, unknown>, CONFLICT_TASK_SYNC_FIELDS);
+          for (const field of ['tags', 'attachments']) {
+            if (isEmptyWritableTaskCollection(comparable[field])) comparable[field] = [];
+          }
+          return comparable;
+        })
         .sort(byId),
       connections: project.connections
         .map(connection => conflictContentRecord(connection as unknown as Record<string, unknown>, CONFLICT_CONNECTION_SYNC_FIELDS))
@@ -235,6 +241,25 @@ function conflictFieldValuesEqual(left: unknown, right: unknown): boolean {
   if (left == null && right == null) return true;
   if (left === right) return true;
   return stableConflictContentJson(left) === stableConflictContentJson(right);
+}
+
+/** Match task write normalization: optional collections are sent as empty arrays. */
+function areConflictFieldValuesEquivalent(
+  field: string,
+  left: unknown,
+  right: unknown,
+  entityType: ConflictContentEntityType,
+): boolean {
+  if (entityType === 'task' && (field === 'tags' || field === 'attachments')) {
+    const leftValue = isEmptyWritableTaskCollection(left) ? [] : left;
+    const rightValue = isEmptyWritableTaskCollection(right) ? [] : right;
+    return conflictFieldValuesEqual(leftValue, rightValue);
+  }
+  return conflictFieldValuesEqual(left, right);
+}
+
+function isEmptyWritableTaskCollection(value: unknown): boolean {
+  return value == null || (Array.isArray(value) && value.length === 0);
 }
 
 function compareFieldOrder(entityType: ConflictContentEntityType, left: string, right: string): number {
@@ -264,7 +289,7 @@ function compareConflictFields(
     .flatMap(field => {
       const localValue = local[field];
       const remoteValue = remote[field];
-      if (conflictFieldValuesEqual(localValue, remoteValue)) return [];
+      if (areConflictFieldValuesEquivalent(field, localValue, remoteValue, entityType)) return [];
       return [{
         field,
         label: getConflictContentFieldLabel(entityType, field),

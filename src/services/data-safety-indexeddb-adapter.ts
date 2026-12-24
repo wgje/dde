@@ -28,6 +28,7 @@ import {
   captureLegacyRetryReviewDeviceRecovery,
   type LegacyRetryReviewDeviceEnvelope,
 } from './legacy-retry-review-backup.helpers';
+import { legacyRetryReviewReconcileEvidenceStorageKey, parseLegacyRetryReviewReconcileEvidence } from './legacy-retry-review-reconcile-evidence';
 import {
   buildOfflineCommandDataSafetyPackage,
   extractOfflineCommandStoreExportForRestore,
@@ -100,6 +101,7 @@ export interface IndexedDbDataSafetyExportOptions {
   retryQueue?: DataSafetyRetryQueueItem[];
   legacyRetryReview?: NonNullable<DataSafetyLocalStateSnapshot['legacyRetryReview']>;
   legacyRetryReviewDevice?: LegacyRetryReviewDeviceEnvelope;
+  legacyRetryReviewReconcileEvidence?: NonNullable<DataSafetyLocalStateSnapshot['legacyRetryReviewReconcileEvidence']>;
   /**
    * Owner-bound ActionQueue review envelope already captured by the caller. When omitted the
    * exporter captures it internally after all async IndexedDB reads, so export can never silently
@@ -279,11 +281,16 @@ export async function exportDataSafetyPackageFromIndexedDb(
   }
   const legacyActionReview = options.legacyActionReview
     ?? captureLegacyActionReviewForOwner(options.ownerUserId);
+  const legacyRetryReviewReconcileEvidence = options.legacyRetryReviewReconcileEvidence
+    ?? (() => {
+      const raw = typeof localStorage === 'undefined' ? null : localStorage.getItem(legacyRetryReviewReconcileEvidenceStorageKey(options.ownerUserId));
+      return raw ? parseLegacyRetryReviewReconcileEvidence(JSON.parse(raw), options.ownerUserId) : [];
+    })();
 
   return buildDataSafetyExportPackageFromRows(
     primaryRows,
     { retryQueue, actionQueue, deadLetters, focusConflictArchives, localMutationRecovery },
-    { ...options, offlineSnapshots, legacyActionReview },
+    { ...options, offlineSnapshots, legacyActionReview, legacyRetryReviewReconcileEvidence },
     offlineCommandStoreExport,
   );
 }
@@ -345,6 +352,7 @@ function buildDataSafetyExportPackageFromRows(
   const localState = {
     retryQueue: queues.retryQueue,
     legacyRetryReview: options.legacyRetryReview ?? [],
+    ...(options.legacyRetryReviewReconcileEvidence === undefined ? {} : { legacyRetryReviewReconcileEvidence: options.legacyRetryReviewReconcileEvidence }),
     ...(legacyRetryReviewDevice.snapshots.length > 0 ? { legacyRetryReviewDevice } : {}),
     ...(options.legacyActionReview === undefined
       ? {}
