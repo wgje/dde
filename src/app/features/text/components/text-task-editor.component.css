@@ -46,7 +46,7 @@
 
 .text-task-writing-surface,
 .text-task-writing-surface * {
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+  font-family: inherit !important;
 }
 
 .text-task-writing-header {

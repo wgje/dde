@@ -218,7 +218,7 @@ app-workspace-sidebar-panel {
 .nf-outlined-field,
 .nf-outlined-field *,
 .nf-outlined-input {
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+  font-family: inherit !important;
 }
 
 /* Sidebar search already supplies its own clear action. */
@@ -252,7 +252,7 @@ app-workspace-sidebar-panel input[type="search"]::-webkit-search-cancel-button {
   background: var(--nf-field-surface) !important;
   color: var(--nf-field-text) !important;
   box-shadow: none !important;
-  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+  font-family: inherit !important;
   font-size: var(--nf-field-font-size, 0.8125rem);
   line-height: var(--nf-field-line-height, 1.5);
   transition: border-color 120ms ease, box-shadow 120ms ease;
@@ -317,8 +317,8 @@ app-workspace-sidebar-panel input[type="search"]::-webkit-search-cancel-button {
   :is(input, textarea, select).nf-outlined-input,
   :is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
     :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], textarea, select) {
-    min-height: 2.625rem;
-    font-size: max(1rem, var(--nf-field-font-size, 1rem)) !important;
+    min-height: var(--nf-field-min-height, 2.75rem);
+    font-size: var(--nf-field-font-size, 1rem) !important;
   }
 }
 
