@@ -42,6 +42,27 @@ describe('DemoTaskPreviewComponent isolated real task cards', () => {
     expect(view.componentInstance.memory.task().status).toBe(state === 'completed' || state === 'archived' ? state : 'active');
     if (state === 'sidecar') expect(view.nativeElement.querySelector('app-text-task-editor')).not.toBeNull();
   });
+  it('preserves the card press boundary from the collapsed view to the editor', async () => {
+    const view = await render('active');
+    const card = view.nativeElement.querySelector('[data-testid="task-card"]') as HTMLElement;
+    const title = card.querySelector<HTMLElement>('[data-testid="task-title-label"]')!;
+    expect(card.hasAttribute('data-stable-press')).toBe(true);
+    expect(card.classList.contains('cursor-pointer')).toBe(true);
+    expect(title.classList.contains('cursor-pointer')).toBe(true);
+
+    title.click();
+    view.detectChanges();
+    expect(card.querySelector('[data-testid="task-title-preview"]')?.hasAttribute('data-stable-press')).toBe(true);
+    expect(card.classList.contains('cursor-pointer')).toBe(false);
+
+    const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+    editor.enterEditMode('content', new MouseEvent('click'));
+    view.detectChanges();
+
+    expect(card.hasAttribute('data-stable-press')).toBe(true);
+    expect(card.querySelector('[data-testid="task-content-editor"]')).not.toBeNull();
+    expect(card.querySelector('button[aria-label="完成任务编辑"]')?.hasAttribute('data-stable-press')).toBe(false);
+  });
   it.each(['sidecar-expanded', 'attention-expanded', 'attention-mobile-preview', 'parking-attention', 'parking-planning'])('opens task options explicitly for the expanded editor fixture %s', async state => {
     const view = await render(state);
     const options = view.nativeElement.querySelector('details[data-testid="task-options"]') as HTMLDetailsElement | null;

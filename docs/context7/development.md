@@ -220,3 +220,8 @@ In dark mode, the upper half of each floating label shows the card backdrop.
 The lower half uses the field fill and covers the outline under the label.
 Title and body fills follow the active dark theme. Open
 `text-layout/mobile-editing-dark` to verify both labels and their focus states.
+
+On coarse pointers, the task card and its text surfaces keep their geometry
+through a press. The shared press styles exclude those surfaces from scaling
+and keep local feedback on controls such as completion and the drag handle.
+Use `task-tree/mobile` to check a single tap followed by a double tap.

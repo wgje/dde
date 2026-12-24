@@ -719,9 +719,9 @@ app-workspace-sidebar-panel input[type="search"]::-webkit-search-cancel-button {
     background-color: inherit;
   }
 
-  /* 增加触摸设备上的点击反馈 */
-  button:active,
-  .cursor-pointer:active {
+  /* 稳定的触摸区域禁用整块和文本缩放，独立按钮保留局部反馈。 */
+  button:active:not(:where([data-stable-press])),
+  .cursor-pointer:active:not(:where([data-stable-press], [data-stable-press] *)) {
     transform: scale(0.97);
     transition: transform 0.1s ease;
   }

@@ -27,6 +27,7 @@
           type="button"
           data-testid="task-title-preview"
           data-title-preview-trigger
+          data-stable-press
           (click)="enterEditMode('title', $event); $event.stopPropagation()"
           class="text-task-title-preview w-full text-left font-medium text-retro-dark dark:text-stone-200 transition-colors line-clamp-2"
           title="点击编辑标题">
@@ -48,6 +49,7 @@
             <button
               type="button"
               data-testid="task-content-empty"
+              data-stable-press
               (click)="enterEditMode('content', $event); $event.stopPropagation()"
               class="text-task-content-surface text-task-content-empty w-full text-left text-stone-400 dark:text-stone-500 italic transition-colors"
               [ngClass]="{'px-1 py-0.5 text-xs': !isMobile(), 'px-0.5 py-0.5 text-[11px]': isMobile()}"
