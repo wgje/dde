@@ -7,6 +7,7 @@ import { ProjectStateService } from '../project-state.service';
 import { SyncCoordinatorService } from '../sync-coordinator.service';
 import { UserSessionService } from '../user-session.service';
 import { ToastService } from '../toast.service';
+import { SentryLazyLoaderService } from '../sentry-lazy-loader.service';
 
 describe('projectExistsGuard', () => {
   let projectStateMock: {
@@ -35,10 +36,12 @@ describe('projectExistsGuard', () => {
   };
   let currentUserId: string | null;
   let sessionGeneration: number;
+  let captureMessage: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
     currentUserId = 'owner-a';
     sessionGeneration = 1;
+    captureMessage = vi.fn();
     projectStateMock = {
       projects: vi.fn().mockReturnValue([]),
       getProject: vi.fn().mockReturnValue(null),
@@ -77,6 +80,7 @@ describe('projectExistsGuard', () => {
         { provide: UserSessionService, useValue: userSessionMock },
         { provide: Router, useValue: routerMock },
         { provide: ToastService, useValue: toastMock },
+        { provide: SentryLazyLoaderService, useValue: { captureMessage } },
       ],
     });
   });
@@ -162,10 +166,24 @@ describe('projectExistsGuard', () => {
     expect(toastMock.error).not.toHaveBeenCalled();
   });
 
+  it('目录确认可访问时，本地项目投影暂缺仍保留目标路由', async () => {
+    projectStateMock.projects.mockReturnValue([{ id: 'project-1' }]);
+    projectStateMock.getProject.mockReturnValue(null);
+
+    const route = { params: { projectId: 'project-9' } } as unknown as ActivatedRouteSnapshot;
+    const state = { url: '/projects/project-9/flow' } as RouterStateSnapshot;
+
+    await expect(TestBed.runInInjectionContext(() => projectExistsGuard(route, state))).resolves.toBe(true);
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+    expect(toastMock.error).not.toHaveBeenCalled();
+    expect(captureMessage).not.toHaveBeenCalled();
+  });
+
   it('resolved 目录下目标项目缺失时应回退到 /projects', async () => {
     projectStateMock.projects.mockReturnValue([{ id: 'project-1' }]);
     projectStateMock.getProject.mockReturnValue(null);
     userSessionMock.canAuthoritativelyRejectProjectRoute.mockReturnValue(true);
+    userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(false);
     userSessionMock.startupProjectCatalogStage.mockReturnValue('resolved');
     syncCoordinatorMock.isLoadingRemote.mockReturnValue(false);
 
@@ -182,6 +200,21 @@ describe('projectExistsGuard', () => {
       '请求的项目可能已被删除或您没有访问权限',
     );
     expect(routerMock.navigate).toHaveBeenCalledWith(['/projects']);
+  });
+
+  it('同一轮多个实际拒绝只上报一次项目路由错误，且事件不含路由或实体数据', async () => {
+    projectStateMock.projects.mockReturnValue([{ id: 'project-1' }]);
+    userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(false);
+    const route = { params: { projectId: 'private-project' } } as unknown as ActivatedRouteSnapshot;
+    const state = { url: '/projects/private-project/flow' } as RouterStateSnapshot;
+
+    for (let i = 0; i < 2; i++) {
+      await expect(TestBed.runInInjectionContext(() => projectExistsGuard(route, state))).resolves.toBe(false);
+    }
+    expect(captureMessage.mock.calls).toEqual([[
+      '项目不存在',
+      { level: 'warning', tags: { operation: 'project-route', reason: 'catalog-unavailable' } },
+    ]]);
   });
 
   it('本地仍保留项目壳但 authoritative 目录已判定不可访问时，应拒绝 deep-link', async () => {
@@ -234,6 +267,7 @@ describe('projectExistsGuard', () => {
     projectStateMock.projects.mockReturnValue([]);
     userSessionMock.prehydrateFromSnapshot.mockReturnValue(false);
     userSessionMock.loadProjects.mockResolvedValue(undefined);
+    userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(false);
     syncCoordinatorMock.isLoadingRemote.mockReturnValue(false);
 
     const route = { params: { projectId: 'project-9' } } as unknown as ActivatedRouteSnapshot;
@@ -274,16 +308,14 @@ describe('projectExistsGuard', () => {
       .mockReturnValueOnce([{ id: 'other-project' }])
       .mockReturnValueOnce([])
       .mockReturnValue([{ id: 'project-a' }]);
-    projectStateMock.getProject
-      .mockReturnValueOnce(null)
-      .mockReturnValue({ id: 'project-a' });
+    userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(false);
     syncCoordinatorMock.isLoadingRemote.mockReturnValue(true);
     const route = { params: { projectId: 'project-a' } } as unknown as ActivatedRouteSnapshot;
     const state = { url: '/projects/project-a' } as RouterStateSnapshot;
 
     const guardResult = TestBed.runInInjectionContext(() => projectExistsGuard(route, state));
     await Promise.resolve();
-    expect(projectStateMock.getProject).toHaveBeenCalledTimes(1);
+    expect(userSessionMock.isProjectAuthoritativelyAccessible).toHaveBeenCalledTimes(1);
     currentUserId = 'owner-b';
     sessionGeneration = 2;
     currentUserId = 'owner-a';
@@ -291,7 +323,7 @@ describe('projectExistsGuard', () => {
     await vi.advanceTimersByTimeAsync(1000);
 
     await expect(guardResult).resolves.toBe(false);
-    expect(projectStateMock.getProject).toHaveBeenCalledTimes(1);
+    expect(userSessionMock.isProjectAuthoritativelyAccessible).toHaveBeenCalledTimes(1);
     expect(routerMock.navigate).not.toHaveBeenCalled();
     expect(toastMock.error).not.toHaveBeenCalled();
   });

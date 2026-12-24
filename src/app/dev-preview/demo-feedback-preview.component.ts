@@ -1,6 +1,6 @@
-import type { DeadLetterItem } from '../../services/action-queue.types';
+import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
 import { ChangeDetectionStrategy, Component, Injectable, inject, Input, signal, computed, ViewChild, type AfterViewInit } from '@angular/core';
-import type { ParkingNotice } from '../../models';
+import type { ParkingNotice, Task } from '../../models';
 
 import { SyncStatusComponent } from '../shared/components/sync-status.component';
 import { SyncQueueStatusProjectionService } from '../shared/components/sync-queue-status-projection.service';
@@ -51,7 +51,7 @@ export class DemoFeedbackMemory {
     cloudSyncPausedReason: null as 'no-session' | 'refresh-failed' | 'upgrade-required' | null,
     sessionExpired: false, offlineMode: false, pendingCount: 0, lastSyncTime: null as string | null,
   });
-  readonly pendingActions = signal<never[]>([]);
+  readonly pendingActions = signal<QueuedAction[]>([]);
   readonly queueSize = signal(0);
   readonly deadLetterSize = signal(0);
   readonly deadLetterQueue = signal<DeadLetterItem[]>([]);
@@ -95,6 +95,19 @@ export class DemoFeedbackMemory {
     this.retryQueueSnapshot.set({ status, items });
     this.notifyRetryQueueStateListeners();
   }
+  private seedTaskHandoff(): void {
+    this.accountId.set('preview-user');
+    this.setRetryQueueProjection('ready', 1);
+    const [item] = this.retryQueueSnapshot().items;
+    const writeIntent = 'task_structure_update';
+    this.retryQueueSnapshot.set({ status: 'ready', items: [{ ...item, writeIntent }] });
+    this.pendingActions.set([{
+      id: crypto.randomUUID(), operationId: item.operationId, entityId: item.data.id, entityType: 'task',
+      type: 'update', retryCount: 0, timestamp: item.createdAt, priority: 'normal',
+      payload: { task: item.data as Task, projectId: item.projectId!, sourceUserId: item.sourceUserId, writeIntent },
+    }]);
+  }
+
   private resetRetryQueueProjection(): void { this.retryQueueSnapshot.set({ status: 'ready', items: [] }); this.notifyRetryQueueStateListeners(); }
   private notifyRetryQueueStateListeners(): void {
     for (const listener of [...this.retryQueueStateListeners]) {
@@ -108,6 +121,7 @@ export class DemoFeedbackMemory {
     const isUpgradeRequired = state === 'sync-upgrade-required';
     const isRawInspectState = state === 'sync-raw-inspect' || state === 'sync-raw-inspect-result';
     this.exportMode = state.startsWith('sync-') ? demoRawExportMode(state) : 'safe';
+    this.pendingActions.set([]);
     this.messages.set([]);
     this.activeNotice.set(null);
     this.pendingNotices.set([]);
@@ -128,6 +142,7 @@ export class DemoFeedbackMemory {
     const failures: DeadLetterItem[] = state === 'sync-failures' || isRawInspectState ? [this.deadLetter()] : [];
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
+    if (state === 'sync-compact') this.seedTaskHandoff();
     if (state.startsWith('toast')) this.messages.set([{
       id: crypto.randomUUID(), type: state === 'toast-info' ? 'info' : 'success',
       title: '任务已保存', message: '可以继续编辑。', duration: 0,

@@ -27,7 +27,7 @@ import {
   projectActionQueueDeadLetterCounts,
 } from '../../../services/action-queue-dead-letter-counts.helpers';
 import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
-import { SyncQueueStatusProjectionService } from './sync-queue-status-projection.service';
+import { countTaskHandoffOverlap, SyncQueueStatusProjectionService } from './sync-queue-status-projection.service';
 
 /**
  * 同步状态组件
@@ -187,9 +187,10 @@ export class SyncStatusComponent {
    * 用户可感知的待同步数量。
    * `focus-session` 由停泊坞后台自动快照推送周期性产生，不应把状态条抖成“1 待同步”。
    */
-  readonly actionQueuePendingCount = computed(() =>
-    this.actionQueue.pendingActions().filter(action => this.isUserVisiblePendingAction(action)).length
+  private readonly visiblePendingActions = computed(() =>
+    this.actionQueue.pendingActions().filter(action => this.isUserVisiblePendingAction(action))
   );
+  readonly actionQueuePendingCount = computed(() => this.visiblePendingActions().length);
   readonly retryQueuePendingCount = computed(() => {
     const projection = this.retryQueueProjection.projection();
     if (projection.ownerScoped) {
@@ -198,7 +199,16 @@ export class SyncStatusComponent {
     return this.syncStateService.syncState().pendingCount;
   });
   readonly hasRetryQueueBacklog = computed(() => this.retryQueuePendingCount() > 0);
-  readonly pendingSyncTotal = computed(() => this.pendingCount() + this.retryQueuePendingCount());
+  readonly pendingSyncTotal = computed(() => {
+    const retryCount = this.retryQueuePendingCount();
+    if (retryCount === 0) return this.pendingCount();
+    const projection = this.retryQueueProjection.projection();
+    const actions = this.visiblePendingActions();
+    const overlap = projection.ownerScoped && projection.ready
+      ? countTaskHandoffOverlap(this.authService.currentUserId(), actions, projection.items)
+      : 0;
+    return actions.length + retryCount - overlap;
+  });
   /**
    * 后台交接通道而非单纯积压：worker 空闲时仅保留队列项不能伪装成正在同步。
    * partial-handoff notice 仍使用 quiet 背景通道，避免旧终态 notice 被误显示为绿。
@@ -431,7 +441,7 @@ export class SyncStatusComponent {
    */
   readonly isCriticalState = computed(() => {
     const deadCount = this.actionableDeadLetterFailureCount();
-    const pendingCount = this.pendingCount();
+    const pendingCount = this.pendingSyncTotal();
     const criticalThreshold = Math.floor(SYNC_CONFIG.MAX_RETRY_QUEUE_SIZE * 0.8);
     return deadCount > 0 || pendingCount > criticalThreshold;
   });

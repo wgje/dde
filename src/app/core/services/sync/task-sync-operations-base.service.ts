@@ -106,12 +106,13 @@ export interface TaskRpcReconciliationProofInput {
   responseUpdatedAt?: string | null;
   baselineUpdatedAt?: string | null;
   requireStrictlyNewerThanBaseline?: boolean;
+  allowMatchingOlderStructuralState?: boolean;
   writeIntent?: TaskWriteIntent;
   isStillCurrent?: () => boolean;
 }
 
 export type TaskRpcReconciliationProofOutcome =
-  | { status: 'proven'; evidence: TaskRpcReconciliationEvidence }
+  | { status: 'proven' | 'converged'; evidence: TaskRpcReconciliationEvidence }
   | { status: 'different'; evidence: TaskRpcReconciliationComparisonEvidence }
   | { status: 'deleted'; evidence: TaskRpcReconciliationComparisonEvidence }
   | { status: 'absent' }
@@ -1047,9 +1048,23 @@ export abstract class TaskSyncOperationsBase {
       if (rowMicros === null
         || baselineMicros === null
         || !remoteTimestampMatched
-        || (input.requireStrictlyNewerThanBaseline && rowMicros <= baselineMicros)
-        || rowMicros < baselineMicros) {
+        || (input.requireStrictlyNewerThanBaseline && rowMicros <= baselineMicros)) {
         return unknown('timestamp-unproven');
+      }
+      if (rowMicros < baselineMicros) {
+        if (!input.allowMatchingOlderStructuralState || attachmentIntentScoped
+          || input.originalResponsePresent || input.receiptPresent || input.responseUpdatedAt != null) {
+          return unknown('timestamp-unproven');
+        }
+        // All writable fields already match. The older timestamp proves state equality, not an RPC receipt.
+        return {
+          status: 'converged',
+          evidence: {
+            ...evidence,
+            reason: 'preflight_matching_structural_state',
+            proof: { ...evidence.proof, remoteVersionCoversBaseline: false },
+          },
+        };
       }
 
       return { status: 'proven', evidence };

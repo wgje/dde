@@ -320,6 +320,10 @@ export class ActionQueueTaskFocusProcessorsService {
     if (result.outcome === 'applied') {
       return this.markRemoteActionSuccess(action.id);
     }
+    if (result.outcome === 'converged') {
+      this.actionQueue.markActionResolvedWithoutRemote(action.id);
+      return true;
+    }
     if (result.outcome === 'handoff') return true;
     if (result.outcome === 'blocked') {
       return this.actionQueue.failRetry(buildTaskReplayIdentityConflictError({
