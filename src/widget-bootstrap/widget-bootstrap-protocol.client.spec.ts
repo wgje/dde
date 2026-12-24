@@ -75,7 +75,7 @@ function createClient(errorMode: 'return' | 'throw') {
       })),
     },
     functions: {
-      invoke: vi.fn(async () => {
+      invoke: vi.fn(async (): Promise<{ data: unknown; error: { message: string } | null }> => {
         if (errorMode === 'throw') throw new Error(ERROR_SENTINEL);
         return { data: null, error: { message: ERROR_SENTINEL } };
       }),
@@ -99,6 +99,7 @@ function createProtocol(
   client: ReturnType<typeof createClient>,
   captured: ReturnType<typeof createCaptureLogger>,
   safeDiagnostics = true,
+  loginRevisionReader?: () => number,
 ) {
   return new WidgetBootstrapProtocolClient({
     supabase: {
@@ -107,9 +108,38 @@ function createProtocol(
     } as unknown as SupabaseClientService,
     logger: captured.logger,
     ownerReader: () => OWNER_ID,
+    loginRevisionReader,
     safeDiagnostics,
   });
 }
+
+it.each([false, true])('requires the initiating login throughout ticket redemption (login changed: %s)', async loginChanged => {
+  const client = createClient('return');
+  const capture = createCaptureLogger();
+  let revision = 1;
+  const protocol = createProtocol(client, capture, true, () => revision);
+  client.functions.invoke.mockImplementationOnce(async () => {
+    client.auth.getSession.mockResolvedValue({
+      data: { session: { user: { id: OWNER_ID }, access_token: 'refreshed-token' } },
+      error: null,
+    });
+    if (loginChanged) revision += 1;
+    return {
+      error: null,
+      data: {
+        ok: true, protocolVersion: 3, phase: 'owner-context', ticketId: TICKET_ID,
+        ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+        hostInstanceId: '342', bootstrapNonce: NONCE, instanceId: null,
+      },
+    };
+  });
+  const result = await protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+  if (loginChanged) {
+    expect(result).toMatchObject({ ok: false, error: { code: 'SYNC_AUTH_EXPIRED' } });
+  } else {
+    expect(result).toMatchObject({ ok: true, value: { bootstrapPhase: 'owner-context', ownerUserId: OWNER_ID } });
+  }
+});
 
 function expectNoSentinels(value: unknown): void {
   const serialized = JSON.stringify(value);

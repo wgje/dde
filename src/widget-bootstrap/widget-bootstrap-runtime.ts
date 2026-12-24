@@ -77,6 +77,7 @@ export async function createWidgetBootstrapRuntime(
       supabase,
       logger,
       ownerReader: () => session?.currentUserId() ?? null,
+      loginRevisionReader: session.readLoginRevision,
       // Minimal entry must never forward service error text, tokens, or ticket URLs.
       safeDiagnostics: true,
     });
