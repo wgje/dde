@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as go from 'gojs';
@@ -9,7 +10,7 @@ import { FlowDiagramService } from './flow-diagram.service';
 import { FlowDiagramDataService } from './flow-diagram-data.service';
 import { FlowDragDropService } from './flow-drag-drop.service';
 import { FlowEventRegistrationService } from './flow-event-registration.service';
-import { FlowEventService, type LinkRelinkCallback, type SelectionMovedCallback } from './flow-event.service';
+import { FlowEventService, type LinkRelinkCallback, type NodeClickCallback, type SelectionMovedCallback } from './flow-event.service';
 import { FlowLinkRelinkService } from './flow-link-relink.service';
 import { FlowLinkService } from './flow-link.service';
 import { FlowSelectionService } from './flow-selection.service';
@@ -17,6 +18,7 @@ import { TaskOperationAdapterService } from '../../../../services/task-operation
 import { UiStateService } from '../../../../services/ui-state.service';
 import { ToastService } from '../../../../services/toast.service';
 import { LoggerService } from '../../../../services/logger.service';
+import { ProjectStateService } from '../../../../services/project-state.service';
 
 describe('flow-event-registration.service.ts', () => {
   const sourcePath = join(process.cwd(), 'src/app/features/flow/services/flow-event-registration.service.ts');
@@ -51,6 +53,7 @@ describe('flow-event-registration.service.ts', () => {
 describe('FlowEventRegistrationService', () => {
   let service: FlowEventRegistrationService;
   let capturedLinkRelink: LinkRelinkCallback | null;
+  let capturedNodeClick: NodeClickCallback;
   let capturedSelectionMoved: SelectionMovedCallback | null;
   let mockDiagram: {
     removeLink: ReturnType<typeof vi.fn>;
@@ -111,19 +114,21 @@ describe('FlowEventRegistrationService', () => {
             onLinkRelink: vi.fn((callback: LinkRelinkCallback) => {
               capturedLinkRelink = callback;
             }),
+            onNodeClick: vi.fn((callback: NodeClickCallback) => { capturedNodeClick = callback; }),
             onSelectionMoved: vi.fn((callback: SelectionMovedCallback) => {
               capturedSelectionMoved = callback;
             }),
           },
         },
-        { provide: FlowLinkService, useValue: {} },
+        { provide: ProjectStateService, useValue: { visibleTasks: () => [{ id: 'current-task' }] } },
+        { provide: FlowLinkService, useValue: { isLinkMode: () => false } },
         { provide: FlowLinkRelinkService, useValue: mockRelinkService },
         { provide: FlowDiagramService, useValue: mockDiagram },
         { provide: FlowDiagramDataService, useValue: {} },
         { provide: FlowDragDropService, useValue: {} },
         { provide: FlowSelectionService, useValue: {} },
         { provide: TaskOperationAdapterService, useValue: mockTaskOpsAdapter },
-        { provide: UiStateService, useValue: {} },
+        { provide: UiStateService, useValue: { isFlowDetailOpen: signal(false), isMobile: () => true } },
         { provide: ToastService, useValue: {} },
         {
           provide: LoggerService,
@@ -139,6 +144,23 @@ describe('FlowEventRegistrationService', () => {
 
   afterEach(() => {
     TestBed.resetTestingModule();
+  });
+
+  it('ignores stale diagram nodes without opening mobile detail and still opens current tasks', () => {
+    const selected = signal<string | null>(null);
+    const expand = vi.fn();
+    const ui = TestBed.inject(UiStateService);
+    service.registerNodeClickHandler(() => false, selected, vi.fn(), expand);
+
+    capturedNodeClick('task-from-previous-project', true);
+    expect(selected()).toBeNull();
+    expect(ui.isFlowDetailOpen()).toBe(false);
+    expect(expand).not.toHaveBeenCalled();
+
+    capturedNodeClick('current-task', true);
+    expect(selected()).toBe('current-task');
+    expect(ui.isFlowDetailOpen()).toBe(true);
+    expect(expand).toHaveBeenCalledOnce();
   });
 
   it('cancelled cross-tree relink refreshes the diagram after removing the temporary GoJS link', async () => {

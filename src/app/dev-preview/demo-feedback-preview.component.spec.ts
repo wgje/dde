@@ -38,6 +38,24 @@ describe('real feedback safe fixtures',()=>{
   expect(summary.textContent).toContain('2 项待同步');expect(summary.querySelector('.sidebar-summary-dot')?.classList.contains('bg-stone-400')).toBe(true);
   memory.setRetryQueueProjection('unknown');f.detectChanges();expect(sync.sidebarSummaryText()).toBe('本地队列待确认');expect(summary.textContent).toContain('本地队列待确认');f.destroy();
  });
+ it('counts one task during an exact queue handoff and still counts divergent evidence separately', async () => {
+  const f = await render('sync-compact');
+  const sync = f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
+  const memory = f.componentInstance.memory;
+  expect(sync.actionQueuePendingCount()).toBe(1);
+  expect(sync.retryQueuePendingCount()).toBe(1);
+  expect(sync.detailedStatus()).toBe('1 项待同步');
+
+  const [source] = memory.pendingActions();
+  memory.pendingActions.set([{ ...source, operationId: crypto.randomUUID() }]);
+  f.detectChanges();
+  expect(sync.detailedStatus()).toBe('2 项待同步');
+
+  memory.pendingActions.set([]);
+  f.detectChanges();
+  expect(sync.detailedStatus()).toBe('1 项待同步');
+  f.destroy();
+ });
  it('shows quiet background waiting when the notice is stale and active background while processing',async()=>{
   const f=await render('mobile-sync-review');const memory=f.componentInstance.memory;const sync=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
   memory.legacyReviewCount.set(0);memory.accountId.set('preview-user');memory.syncState.update(value=>({...value,pendingCount:0,isSyncing:false,backgroundSyncNotice:RECOVERABLE_SYNC_ERROR_MESSAGES.PARTIAL_RETRY_HANDOFF}));f.detectChanges();

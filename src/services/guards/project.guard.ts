@@ -1,14 +1,17 @@
-import { inject } from '@angular/core';
+import { Injector, inject } from '@angular/core';
 import { CanActivateFn, Router, ActivatedRouteSnapshot } from '@angular/router';
 import { ProjectStateService } from '../project-state.service';
 import { SyncCoordinatorService } from '../sync-coordinator.service';
 import { UserSessionService } from '../user-session.service';
 import { ToastService } from '../toast.service';
+import { SentryLazyLoaderService } from '../sentry-lazy-loader.service';
 import { GUARD_CONFIG } from '../../config';
 import { guardLogger } from '../../utils/standalone-logger';
 
 /** 等待种子数据稳定（毫秒）- 让 loadProjects 内部初始化完成 */
 const SEED_DATA_STABILIZE_MS = 100;
+const PROJECT_ROUTE_REPORT_INTERVAL_MS = 10 * 60_000;
+const projectRouteLastReportedAt = new WeakMap<SentryLazyLoaderService, number>();
 
 interface ProjectGuardSessionContext {
   sessionGeneration: number;
@@ -171,6 +174,7 @@ async function waitForDataInit(
 }
 
 interface ProjectGuardDependencies {
+  injector: Injector;
   projectState: ProjectStateService;
   syncCoordinator: SyncCoordinatorService;
   userSession: UserSessionService;
@@ -185,6 +189,7 @@ interface ProjectRouteEvaluationContext extends ProjectGuardDependencies {
 
 function injectProjectGuardDependencies(): ProjectGuardDependencies {
   return {
+    injector: inject(Injector),
     projectState: inject(ProjectStateService),
     syncCoordinator: inject(SyncCoordinatorService),
     userSession: inject(UserSessionService),
@@ -193,15 +198,10 @@ function injectProjectGuardDependencies(): ProjectGuardDependencies {
   };
 }
 
-function readProjectRouteAccess(context: ProjectRouteEvaluationContext): {
-  existsAndAccessible: boolean;
-  canReject: boolean;
-} {
-  const project = context.projectState.getProject(context.projectId);
-  const canReject = context.userSession.canAuthoritativelyRejectProjectRoute();
-  const isAccessible = !canReject
-    || context.userSession.isProjectAuthoritativelyAccessible(context.projectId);
-  return { existsAndAccessible: !!project && isAccessible, canReject };
+function isProjectRouteRejected(context: ProjectRouteEvaluationContext): boolean {
+  // The catalog decides access. The workspace waits for the authorized project's local projection.
+  return context.userSession.canAuthoritativelyRejectProjectRoute()
+    && !context.userSession.isProjectAuthoritativelyAccessible(context.projectId);
 }
 
 async function waitForProjectRouteAccess(context: ProjectRouteEvaluationContext): Promise<boolean> {
@@ -215,10 +215,27 @@ async function waitForProjectRouteAccess(context: ProjectRouteEvaluationContext)
     5000,
   );
   if (!context.isSessionCurrent() || !waitResult.loaded) return false;
-  return readProjectRouteAccess(context).existsAndAccessible;
+  return !isProjectRouteRejected(context);
+}
+
+function reportProjectRouteRejection(injector: Injector): void {
+  try {
+    const reporter = injector.get(SentryLazyLoaderService);
+    const now = Date.now();
+    const previous = projectRouteLastReportedAt.get(reporter);
+    if (previous !== undefined && now >= previous && now - previous < PROJECT_ROUTE_REPORT_INTERVAL_MS) return;
+    reporter.captureMessage('项目不存在', {
+      level: 'warning',
+      tags: { operation: 'project-route', reason: 'catalog-unavailable' },
+    });
+    projectRouteLastReportedAt.set(reporter, now);
+  } catch {
+    // Observability cannot change a route decision.
+  }
 }
 
 function rejectProjectRoute(context: ProjectRouteEvaluationContext): false {
+  reportProjectRouteRejection(context.injector);
   context.toast.error('项目不存在', '请求的项目可能已被删除或您没有访问权限');
   void context.router.navigate(['/projects']);
   return false;
@@ -262,8 +279,7 @@ export const projectExistsGuard: CanActivateFn = async (route: ActivatedRouteSna
   );
   if (!isSessionCurrent()) return false;
 
-  const access = readProjectRouteAccess(context);
-  if (access.existsAndAccessible || !access.canReject) return true;
+  if (!isProjectRouteRejected(context)) return true;
   if (dataResult.isFirstLoad) {
     void dependencies.router.navigate(['/projects']);
     return false;

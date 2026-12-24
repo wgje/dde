@@ -18,7 +18,6 @@
 
 import { Injectable, inject, NgZone } from '@angular/core';
 import { LoggerService } from '../../../../services/logger.service';
-import { ProjectStateService } from '../../../../services/project-state.service';
 import { UiStateService } from '../../../../services/ui-state.service';
 import { flowTemplateEventHandlers } from './flow-template-events';
 import {
@@ -26,7 +25,6 @@ import {
   getFlowClickPositionFromEvent,
   getFlowLinkClickPosition,
 } from './flow-event-geometry.helpers';
-import { GOJS_CONFIG } from '../../../../config';
 import type { GoJSLinkData } from '../../../../types/gojs-extended';
 import * as go from 'gojs';
 
@@ -115,7 +113,6 @@ export class FlowEventService {
   private readonly loggerService = inject(LoggerService);
   private readonly logger = this.loggerService.category('FlowEvent');
   private readonly zone = inject(NgZone);
-  private readonly projectState = inject(ProjectStateService);
   private readonly uiState = inject(UiStateService);
   
   // ========== Diagram 引用 ==========
@@ -144,8 +141,6 @@ export class FlowEventService {
   // ========== 监听器追踪 ==========
   private registeredListeners: RegisteredListener[] = [];
   
-  // ========== 定时器 ==========
-  private positionSaveTimer: ReturnType<typeof setTimeout> | null = null;
   
   // ========== 初始化 ==========
   
@@ -153,11 +148,6 @@ export class FlowEventService {
    * 设置 Diagram 引用并初始化事件监听
    */
   setDiagram(diagram: go.Diagram | null, diagramDiv?: HTMLDivElement | null): void {
-    if (this.diagram !== diagram && this.positionSaveTimer !== null) {
-      clearTimeout(this.positionSaveTimer);
-      this.positionSaveTimer = null;
-    }
-
     // 清理旧的监听器和事件处理器
     if (this.diagram) {
       this.removeAllListeners(this.diagram);
@@ -412,36 +402,22 @@ export class FlowEventService {
    * 处理选择移动完成
    */
   private handleSelectionMoved(e: go.DiagramEvent): void {
-    const projectIdAtMove = this.projectState.activeProjectId();
-    
-    if (this.positionSaveTimer !== null) {
-      clearTimeout(this.positionSaveTimer);
-    }
-    
-    this.positionSaveTimer = setTimeout(() => {
-      if (!this.diagram) return;
-      if (this.projectState.activeProjectId() !== projectIdAtMove) return;
-      
-      const movedNodes: Array<{ key: string; x: number; y: number; isUnassigned: boolean }> = [];
-      
-      e.subject.each((part: go.Part) => {
-        if (part instanceof go.Node) {
-          const loc = part.location;
-          const nodeData = part.data;
-          
-          movedNodes.push({
-            key: nodeData.key,
-            x: loc.x,
-            y: loc.y,
-            isUnassigned: nodeData?.isUnassigned || nodeData?.stage === null
-          });
-        }
+    if (!this.diagram || e.diagram !== this.diagram) return;
+
+    const movedNodes: Parameters<SelectionMovedCallback>[0] = [];
+    e.subject.each((part: go.Part) => {
+      if (!(part instanceof go.Node) || !this.isCurrentTemplatePart(part)) return;
+      const data = part.data;
+      const { x, y } = part.location;
+      if (typeof data?.key !== 'string' || !data.key || !Number.isFinite(x) || !Number.isFinite(y)) return;
+      movedNodes.push({
+        key: data.key, x, y,
+        isUnassigned: data.isUnassigned === true || data.stage === null,
       });
-      
-      if (movedNodes.length > 0) {
-        this.emitSelectionMoved(movedNodes);
-      }
-    }, GOJS_CONFIG.POSITION_SAVE_DEBOUNCE);
+    });
+
+    // SelectionMoved fires at drop. Capture it before a later gesture or teardown changes the diagram.
+    if (movedNodes.length > 0) this.emitSelectionMoved(movedNodes);
   }
   
   /**
@@ -777,10 +753,6 @@ export class FlowEventService {
    * 完全清理
    */
   dispose(): void {
-    if (this.positionSaveTimer !== null) {
-      clearTimeout(this.positionSaveTimer);
-      this.positionSaveTimer = null;
-    }
     this.removeAllListeners(this.diagram);
     this.clearCallbacks();
     // 【修复 M-45】dispose 时清理模板事件处理器，防止全局对象残留回调

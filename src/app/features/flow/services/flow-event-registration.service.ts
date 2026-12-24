@@ -10,6 +10,7 @@ import { TaskOperationAdapterService } from '../../../../services/task-operation
 import { UiStateService } from '../../../../services/ui-state.service';
 import { ToastService } from '../../../../services/toast.service';
 import { LoggerService } from '../../../../services/logger.service';
+import { ProjectStateService } from '../../../../services/project-state.service';
 import { isSavedFlowConnectionLink } from './flow-link-delete.helpers';
 import * as go from 'gojs';
 
@@ -54,6 +55,8 @@ export class FlowEventRegistrationService {
     expandDrawerToOptimalHeight: () => void
   ): void {
     this.eventService.onNodeClick((taskId, isDoubleClick) => {
+      const tasks = this.injector.get(ProjectStateService).visibleTasks();
+      if (!tasks.some(task => task.id === taskId)) return;
       if (this.link.isLinkMode()) {
         void this.link.handleLinkModeClick(taskId)
           .then(created => {

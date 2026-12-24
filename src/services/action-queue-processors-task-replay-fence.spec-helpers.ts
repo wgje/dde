@@ -47,7 +47,7 @@ type TaskReplayInput = {
 };
 
 type TaskReplayResult =
-  | { outcome: 'applied' | 'handoff' | 'stale' }
+  | { outcome: 'applied' | 'converged' | 'handoff' | 'stale' }
   | { outcome: 'deferred'; reason?: 'remote-outcome-unknown' | 'handoff-deferred'; diagnostics?: import('../utils/sync-reconciliation-diagnostics').SyncReconciliationDiagnostics }
   | { outcome: 'blocked'; reason: 'invalid-replay-identity' | 'duplicate-retry-candidates' | 'retry-identity-mismatch'; retryCandidates?: RetryQueueItem[] }
   | { outcome: 'conflict'; error: unknown };
@@ -134,6 +134,17 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
       expect(result).toEqual(expect.objectContaining({ outcome: 'defer-retry' }));
       expect(mockPushTaskFromActionQueue).not.toHaveBeenCalled();
       expect(mockActionQueueService.moveToDeadLetter).not.toHaveBeenCalled();
+      expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    });
+
+    it('settles a verified matching state without crediting a remote write', async () => {
+      const action = createTaskAction('structural-state-already-matches');
+      action.payload.writeIntent = 'task_structure_update';
+      mockPushTaskFromActionQueue.mockResolvedValueOnce({ outcome: 'converged' });
+
+      await expect(getProcessor('task:update')(action, createProcessorContext())).resolves.toBe(true);
+
+      expect(mockActionQueueService.markActionResolvedWithoutRemote).toHaveBeenCalledExactlyOnceWith(action.id);
       expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
     });
 

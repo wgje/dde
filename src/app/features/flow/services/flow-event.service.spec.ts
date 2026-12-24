@@ -4,7 +4,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as go from 'gojs';
 
 import { LoggerService } from '../../../../services/logger.service';
-import { ProjectStateService } from '../../../../services/project-state.service';
 import { UiStateService } from '../../../../services/ui-state.service';
 import { FlowEventService } from './flow-event.service';
 import { flowTemplateEventHandlers } from './flow-template-events';
@@ -27,7 +26,6 @@ describe('FlowEventService', () => {
       providers: [
         FlowEventService,
         { provide: LoggerService, useValue: { category: () => logger } },
-        { provide: ProjectStateService, useValue: { activeProjectId: signal('project-1') } },
         { provide: UiStateService, useValue: { isMobile } },
         { provide: NgZone, useValue: new NgZone({ enableLongStackTrace: false }) },
       ],
@@ -64,8 +62,9 @@ describe('FlowEventService', () => {
     }
   }
 
-  function emitSelectionMoved(node: go.Node): void {
+  function emitSelectionMoved(node: go.Node, diagram: go.Diagram): void {
     const event = {
+      diagram,
       subject: {
         each: (callback: (part: go.Part) => void) => callback(node),
       },
@@ -96,14 +95,6 @@ describe('FlowEventService', () => {
       value: diagram,
     });
     return link;
-  }
-
-  function getTimerInternals(): {
-    positionSaveTimer: ReturnType<typeof setTimeout> | null;
-  } {
-    return service as unknown as {
-      positionSaveTimer: ReturnType<typeof setTimeout> | null;
-    };
   }
 
   it('keeps the delete key handler alive across diagram teardown and hard-recovery re-init', () => {
@@ -151,71 +142,44 @@ describe('FlowEventService', () => {
     expect(backgroundClick).toHaveBeenCalledTimes(1);
   });
 
-  it('cancels a pending selection move when the diagram instance changes', () => {
+  it('hands off every completed position before another drop or diagram teardown', () => {
     vi.useFakeTimers();
-    const firstDiagram = createDiagram();
-    const nextDiagram = createDiagram();
+    const diagram = createDiagram();
     const selectionMoved = vi.fn();
-    const movedNode = new go.Node();
+    service.onSelectionMoved(selectionMoved);
+    service.setDiagram(diagram);
 
-    movedNode.data = { key: 'task-1', stage: 0 };
-    movedNode.location = new go.Point(12, 34);
+    for (const [key, x] of [['task-a', 12], ['task-b', 56]] as const) {
+      const node = new go.Node();
+      node.data = { key, stage: 0 };
+      node.location = new go.Point(x, 34);
+      Object.defineProperty(node, 'diagram', { value: diagram });
+      emitSelectionMoved(node, diagram);
+    }
+    service.setDiagram(null);
+
+    expect(selectionMoved.mock.calls).toEqual([
+      [[{ key: 'task-a', x: 12, y: 34, isUnassigned: false }]],
+      [[{ key: 'task-b', x: 56, y: 34, isUnassigned: false }]],
+    ]);
+  });
+
+  it('ignores a move from a diagram that was already replaced', () => {
+    const first = createDiagram();
+    const second = createDiagram();
+    const selectionMoved = vi.fn();
+    const node = new go.Node();
+    node.data = { key: 'old-task', stage: 0 };
+    node.location = new go.Point(12, 34);
+    Object.defineProperty(node, 'diagram', { value: first });
 
     service.onSelectionMoved(selectionMoved);
-    service.setDiagram(firstDiagram);
-
-    emitSelectionMoved(movedNode);
-    service.setDiagram(nextDiagram);
-    vi.runAllTimers();
+    service.setDiagram(first);
+    service.setDiagram(second);
+    emitSelectionMoved(node, first);
+    emitSelectionMoved(node, second);
 
     expect(selectionMoved).not.toHaveBeenCalled();
-  });
-
-  it('clears a pending selection move timer with handle 0 when the diagram changes', () => {
-    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
-    const firstDiagram = createDiagram();
-    const nextDiagram = createDiagram();
-    const internal = getTimerInternals();
-
-    service.setDiagram(firstDiagram);
-    internal.positionSaveTimer = 0 as unknown as ReturnType<typeof setTimeout>;
-
-    service.setDiagram(nextDiagram);
-
-    expect(clearTimeoutSpy).toHaveBeenCalledWith(0);
-    expect(internal.positionSaveTimer).toBeNull();
-  });
-
-  it('clears a pending selection move timer with handle 0 before rescheduling', () => {
-    vi.useFakeTimers();
-    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
-    const diagram = createDiagram();
-    const movedNode = new go.Node();
-    const internal = getTimerInternals();
-
-    movedNode.data = { key: 'task-1', stage: 0 };
-    movedNode.location = new go.Point(12, 34);
-
-    service.setDiagram(diagram);
-    internal.positionSaveTimer = 0 as unknown as ReturnType<typeof setTimeout>;
-
-    emitSelectionMoved(movedNode);
-
-    expect(clearTimeoutSpy).toHaveBeenCalledWith(0);
-    expect(internal.positionSaveTimer).not.toBe(0);
-    expect(internal.positionSaveTimer).not.toBeNull();
-  });
-
-  it('clears a pending selection move timer with handle 0 on dispose', () => {
-    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
-    const internal = getTimerInternals();
-
-    internal.positionSaveTimer = 0 as unknown as ReturnType<typeof setTimeout>;
-
-    service.dispose();
-
-    expect(clearTimeoutSpy).toHaveBeenCalledWith(0);
-    expect(internal.positionSaveTimer).toBeNull();
   });
 
   it('ignores template node clicks from a stale diagram after the active diagram changes', () => {
