@@ -15,7 +15,8 @@ import { WorkspaceStartupHintOverlaysComponent } from '../app/core/shell/workspa
 import type { AndroidWidgetBootstrapRequest } from '../utils/startup-entry-intent';
 import { createWidgetBootstrapRuntime } from './widget-bootstrap-runtime';
 
-type AuthChangeCallback = (event: unknown, next: { user?: { id?: string } } | null) => void;
+type TestSession = { user?: { id?: string }; access_token?: string };
+type AuthChangeCallback = (event: unknown, next: TestSession | null) => void;
 
 function createAuthChangeChannel() {
   const callbacks: AuthChangeCallback[] = [];
@@ -23,7 +24,7 @@ function createAuthChangeChannel() {
     register(callback: AuthChangeCallback): void {
       callbacks.push(callback);
     },
-    emit(event: unknown, next: { user?: { id?: string } } | null): void {
+    emit(event: unknown, next: TestSession | null): void {
       const callback = callbacks[0];
       if (!callback) throw new Error('auth callback not registered');
       callback(event, next);
@@ -82,43 +83,49 @@ describe('widget bootstrap runtime dependency isolation', () => {
     }
   });
 
-  it('completes through the minimal protocol client without constructing AuthService or WidgetBindingService', async () => {
+  it.each([false, true])('produces the native callback for a historical instance (token refresh: %s)', async refresh => {
     const ownerId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
     const installationId = '11111111-1111-4111-8111-111111111111';
     const deviceId = '22222222-2222-4222-8222-222222222222';
     const instanceId = '33333333-3333-4333-8333-333333333333';
+    const historicalInstanceId = '66666666-6666-4666-8666-666666666666';
     const bootstrapNonce = '44444444-4444-4444-8444-444444444444';
     const ticketId = '55555555-5555-4555-8555-555555555555';
     const ticket = 'v1.AAAAAAAAAAAAAAAA.BBBBBBBBBBBBBBBBBBBBBBBB';
-    const invoke = vi.fn(async () => ({
-      data: {
-        ok: true,
-        protocolVersion: 3,
-        phase: 'owner-context',
-        ticketId,
-        ownerUserId: ownerId,
-        deviceId,
-        installationId,
-        hostInstanceId: '342',
-        bootstrapNonce,
-        instanceId,
-      },
-      error: null,
-    }));
+    const authChange = createAuthChangeChannel();
+    let session = { user: { id: ownerId }, access_token: 'synthetic-access-token' };
+    const invoke = vi.fn(async () => {
+      if (refresh) {
+        session = { ...session, access_token: 'synthetic-refreshed-token' };
+        authChange.emit('TOKEN_REFRESHED', session);
+        authChange.emit('SIGNED_IN', session);
+      }
+      return {
+        data: {
+          ok: true,
+          protocolVersion: 3,
+          phase: 'owner-context',
+          ticketId,
+          ownerUserId: ownerId,
+          deviceId,
+          installationId,
+          hostInstanceId: '342',
+          bootstrapNonce,
+          instanceId: historicalInstanceId,
+        },
+        error: null,
+      };
+    });
     const client = {
       auth: {
         getSession: vi.fn(async () => ({
-          data: {
-            session: {
-              user: { id: ownerId },
-              access_token: 'synthetic-access-token',
-            },
-          },
+          data: { session },
           error: null,
         })),
-        onAuthStateChange: vi.fn(() => ({
-          data: { subscription: { unsubscribe: vi.fn() } },
-        })),
+        onAuthStateChange: vi.fn(callback => {
+          authChange.register(callback);
+          return { data: { subscription: { unsubscribe: vi.fn() } } };
+        }),
       },
       functions: { invoke },
     };
@@ -168,6 +175,8 @@ describe('widget bootstrap runtime dependency isolation', () => {
       await vi.waitFor(() => expect(runtime.pendingCallback()).not.toBeNull());
 
       expect(constructed).toEqual([]);
+      expect(invoke).toHaveBeenCalledOnce();
+      expect(runtime.warningMessage()).toBeNull();
       expect(invoke).toHaveBeenCalledWith('widget-bootstrap-ticket', {
         body: {
           action: 'redeem',
@@ -179,6 +188,7 @@ describe('widget bootstrap runtime dependency isolation', () => {
       expect(runtime.pendingCallback()).toMatchObject({
         protocolVersion: 3,
         ownerUserId: ownerId,
+        instanceId: historicalInstanceId,
         ticketId,
         bootstrapPhase: 'owner-context',
         callbackUrl: expect.stringContaining('nanoflow-widget://bootstrap?'),
