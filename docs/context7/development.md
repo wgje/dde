@@ -208,3 +208,10 @@ with content up to their local scroll limits. Floating labels need at least
 `text-layout/editing`, `text-layout/mobile-editing`, `flow/detail-edit`,
 `flow/detail-edit-mobile`, `dock/create`, `inbox/panel`, and
 `sidebar/description-edit`.
+
+The mobile Text task editor keeps the title and completion action as one visual
+row. The title control uses the project display font at 18px, while the
+completion action uses a 56px fixed width and 16px label so the action aligns
+with the title control without expanding the compact task card. Reading mode
+uses a flat title/content surface. Editing mode uses the contextual outlined
+surface and the same warm palette as the task card.

@@ -42,6 +42,10 @@ describe('outlined editing coverage', () => {
 
   it('keeps the shared focus, invalid, disabled and mobile states available', () => {
     const css = readFileSync(resolve(process.cwd(), 'src/styles.css'), 'utf8');
+    const textEditorCss = readFileSync(
+      resolve(process.cwd(), 'src/app/features/text/components/text-task-editor.component.css'),
+      'utf8',
+    );
     expect(css).toContain('.nf-outlined-field:focus-within');
     expect(css).toContain('--nf-field-focus: #5265d9');
     expect(css).toContain('--nf-field-focus: #8190ff');
@@ -49,9 +53,13 @@ describe('outlined editing coverage', () => {
     expect(css).toContain('[aria-invalid="true"]');
     expect(css).toContain('.nf-outlined-field:has(:disabled)');
     expect(css).toContain('@media (pointer: coarse)');
-    expect(css).toContain('font-size: max(1rem, var(--nf-field-font-size, 1rem))');
+    expect(css).toContain('font-size: var(--nf-field-font-size, 1rem) !important');
+    expect(css).toContain('font-family: inherit !important');
     expect(css).not.toContain('resize: vertical');
     expect(css).toContain('height: var(--nf-field-control-height, var(--nf-field-min-height, 2.625rem))');
     expect(css).toContain('--nf-field-min-height: 2.125rem');
+    expect(textEditorCss).toContain('--nf-field-font-size: 1.125rem');
+    expect(textEditorCss).toContain('font-size: 1rem;');
+    expect(textEditorCss).toContain('width: 3.5rem;');
   });
 });
