@@ -91,6 +91,11 @@ export class FlowDiagramDataService {
 
   // ========== GoJS Diagram 引用 ==========
   private diagram: go.Diagram | null = null;
+  private pendingMerge: {
+    timer: ReturnType<typeof setTimeout>;
+    owner: ReturnType<ProjectStateService['captureActiveProjectOwner']>;
+    forceRefresh: boolean;
+  } | null = null;
 
   // ========== 标志 ==========
   private _familyColorLogged = false;
@@ -116,6 +121,7 @@ export class FlowDiagramDataService {
    */
   setDiagram(diagram: go.Diagram | null): void {
     if (this.diagram !== diagram) {
+      this.clearPendingMerge();
       this.zoomService.cancelPendingViewStateSave();
     }
     const wasDetached = this.diagram === null;
@@ -223,7 +229,16 @@ export class FlowDiagramDataService {
       // 每次 signal emission 都执行 O(n) 的 currentNodeMap 构建 + detectStructuralChange。
       // 指纹已覆盖 title/updatedAt/displayId/parentId/stage/status/parkingMeta，再叠加连接与
       // docks/search 指纹，足以判断“任何影响图表显示的字段是否变化”。
+      if (this.pendingMerge && this.projectState.isActiveProjectOwnerCurrent(this.pendingMerge.owner)) {
+        forceRefresh ||= this.pendingMerge.forceRefresh;
+      }
+      this.clearPendingMerge();
       if (this.canSkipByFingerprint(context, forceRefresh)) return true;
+
+      if (this.hasBusyMergeBoundary(context)) {
+        this.deferMerge(context.diagram, forceRefresh);
+        return false;
+      }
 
       // 仅在可能需要重建时才构建 node 映射，并复用为 existingNodeMap（避免两次 O(n) 扫描）
       const maps = collectCurrentDiagramMaps(context.model);
@@ -250,6 +265,28 @@ export class FlowDiagramDataService {
       this.toast.error('流程图错误', '更新流程图失败。请刷新页面重试。');
       return false;
     }
+  }
+
+  private hasBusyMergeBoundary({ diagram, model }: DiagramUpdateContext): boolean {
+    const undo = model.undoManager;
+    return undo.transactionLevel > 0 || undo.currentTransaction !== null
+      || (diagram.currentTool?.isActive === true && (diagram.skipsUndoManager || model.skipsUndoManager));
+  }
+
+  private deferMerge(diagram: go.Diagram, forceRefresh: boolean): void {
+    const owner = this.projectState.captureActiveProjectOwner();
+    const timer = setTimeout(() => {
+      this.pendingMerge = null;
+      if (this.diagram === diagram && this.projectState.isActiveProjectOwnerCurrent(owner)) {
+        this.updateDiagram(this.projectState.tasks(), forceRefresh);
+      }
+    }, 100);
+    this.pendingMerge = { timer, owner, forceRefresh };
+  }
+
+  private clearPendingMerge(): void {
+    if (this.pendingMerge) clearTimeout(this.pendingMerge.timer);
+    this.pendingMerge = null;
   }
 
   private createDiagramUpdateContext(tasks: Task[]): DiagramUpdateContext | null {
@@ -485,6 +522,7 @@ export class FlowDiagramDataService {
    * 销毁时重置状态
    */
   dispose(): void {
+    this.clearPendingMerge();
     this.viewportReadiness.dispose();
     this.diagram = null;
     this._familyColorLogged = false;

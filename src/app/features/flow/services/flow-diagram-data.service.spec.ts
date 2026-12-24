@@ -175,6 +175,7 @@ describe('FlowDiagramDataService', () => {
           useValue: {
             activeProject,
             activeProjectId,
+            tasks: () => activeProject()?.tasks ?? [],
             captureActiveProjectOwner: () => ({
               projectId: activeProjectId(),
               generation: activeProjectGeneration,
@@ -444,6 +445,42 @@ describe('FlowDiagramDataService', () => {
     staleA?.({ diagram } as unknown as go.DiagramEvent);
     expect({ scale: diagram.scale, x: diagram.position.x }).toEqual({ scale: 1.9, x: 19 });
   });
+  it('waits for the GoJS transaction before merging the latest durable projection', () => {
+    vi.useFakeTimers();
+    const model = createGraphLinksModel();
+    const diagram = createDiagram(model);
+    service.setDiagram(diagram);
+    const toast = TestBed.inject(ToastService);
+    const sentry = TestBed.inject(SentryLazyLoaderService);
+    const mergeNodes = vi.spyOn(model, 'mergeNodeDataArray');
+    Object.defineProperty(model.undoManager, 'transactionLevel', { configurable: true, value: 1 });
+
+    expect(service.updateDiagram([rootTask], true)).toBe(false);
+    activeProject.update(current => ({ ...current!, tasks: [{ ...rootTask, title: 'Latest' }] }));
+    vi.advanceTimersByTime(120);
+    expect(mergeNodes).not.toHaveBeenCalled();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(sentry.captureException).not.toHaveBeenCalled();
+
+    Reflect.deleteProperty(model.undoManager, 'transactionLevel');
+    vi.advanceTimersByTime(120);
+    expect(mergeNodes).toHaveBeenCalledOnce();
+    expect(buildDiagramData.mock.lastCall?.[0]).toEqual([{ ...rootTask, title: 'Latest' }]);
+  });
+
+  it('does not merge a deferred projection into a different project or diagram', () => {
+    vi.useFakeTimers();
+    const model = createGraphLinksModel();
+    service.setDiagram(createDiagram(model));
+    const mergeNodes = vi.spyOn(model, 'mergeNodeDataArray');
+    Object.defineProperty(model.undoManager, 'transactionLevel', { configurable: true, value: 1 });
+    expect(service.updateDiagram([rootTask], true)).toBe(false);
+    switchProject('project-b', undefined);
+    Reflect.deleteProperty(model.undoManager, 'transactionLevel');
+    vi.advanceTimersByTime(150);
+    expect(mergeNodes).not.toHaveBeenCalled();
+  });
+
   it('rejects a missing boundary, rolls back a late merge failure, and retries transactionally', () => {
     const model = createGraphLinksModel();
     const diagram = createDiagram(model);
