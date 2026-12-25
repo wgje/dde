@@ -846,9 +846,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     // A blocked startup has not installed the IndexedDB preimage needed by the mirror writer.
     // Capture it from the authoritative read, not from the potentially older mirror.
     this.rememberDurableOperations(durable, []);
-    return !mirror || this.localStorageMirrorMatchesObservedPredecessor(
-      mirror, this.durableOperationByQueueId, this.durablePayloadByQueueId,
-    );
+    // Fallback settlement already proved every row against its JSON representation.
+    // The ordinary mirror guard deliberately compares structured field presence.
+    return !mirror || mirror.idbFallbackProof !== undefined
+      || this.localStorageMirrorMatchesObservedPredecessor(
+        mirror, this.durableOperationByQueueId, this.durablePayloadByQueueId,
+      );
   }
 
   private refreshLocalStorageMirrorAfterIdbCommit(
