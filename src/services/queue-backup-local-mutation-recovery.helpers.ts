@@ -7,9 +7,10 @@
  */
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import type { Project, Task } from '../models';
-import type { QueueBackupLocalMutationJournalEntry } from './queue-backup-local-mutation-journal';
+import type { QueueBackupLocalMutationIntentInput, QueueBackupLocalMutationJournalEntry } from './queue-backup-local-mutation-journal';
 import type { TaskWriteIntent } from './sync-rpc-client.service';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { createTaskStructureToken } from './task-record-tracking-structure-token.helpers';
 
 export type HistoricalLocalMutationCoverage =
   | 'exact-durable-actions'
@@ -170,6 +171,43 @@ export function planHistoricalTaskPositionPatch(
   return { currentTask: task, x: after.x, y: after.y };
 }
 
+/** Construct a new intent from the current projection. No historical IDs are reused. */
+export function buildHistoricalTaskPositionRecovery(
+  original: QueueBackupLocalMutationJournalEntry,
+  project: Project,
+  ownerUserId: string,
+  timestamp: number,
+): { project: Project; intent: QueueBackupLocalMutationIntentInput } | null {
+  const patch = planHistoricalTaskPositionPatch(original, project, ownerUserId);
+  const oldAction = original.intent.actions[0];
+  if (!patch || oldAction.retryQueueSupersessions?.length
+    || !Number.isSafeInteger(timestamp) || !Number.isFinite(new Date(timestamp).getTime())
+    || timestamp <= oldAction.timestamp) return null;
+  const prior = patch.currentTask;
+  const baseUpdatedAt = prior.updatedAt!;
+  if (timestamp <= Date.parse(baseUpdatedAt)) return null;
+  const updated = { ...prior, x: patch.x, y: patch.y, updatedAt: new Date(timestamp).toISOString(),
+    structureToken: createTaskStructureToken() };
+  const action: QueuedAction = {
+    id: crypto.randomUUID(), operationId: crypto.randomUUID(), type: 'update', entityType: 'task', entityId: prior.id,
+    // The queue image keeps the same CAS base even in an older client that
+    // does not yet forward the explicit recoveryBaseUpdatedAt field.
+    payload: { task: { ...updated, updatedAt: baseUpdatedAt }, projectId: project.id, sourceUserId: ownerUserId,
+      writeIntent: 'task_structure_update', recoveryBaseUpdatedAt: baseUpdatedAt },
+    timestamp, localCommittedAt: timestamp, retryCount: 0, syncState: 'pending_sync',
+  };
+  return {
+    project: { ...project, tasks: project.tasks.map(task => task.id === prior.id ? updated : task) },
+    intent: {
+      ownerUserId, projectIds: [project.id], timestamp,
+      operationIds: [action.operationId], actionIds: [action.id], actions: [action],
+      touchedEntities: [{ entityType: 'task', entityId: prior.id, before: prior, after: updated, structuralReceiptBindings: [] }],
+      structuralReceiptBindings: [], baseline: historicalTaskPositionRecoveryBaseline(original.intentIdentity),
+      expectedSnapshot: { candidateId: crypto.randomUUID() },
+    },
+  };
+}
+
 function successorCovers(
   historical: QueueBackupLocalMutationJournalEntry,
   action: QueuedAction,
@@ -207,7 +245,10 @@ function successorCovers(
   if (businessFields.length === 0) return false;
   const exactFields = businessFields.every(field => canonical(state[field]) === canonical(oldEntity[field]));
   const oldTime = typeof oldEntity['updatedAt'] === 'string' ? Date.parse(oldEntity['updatedAt']) : Number.NaN;
-  const newTime = typeof state['updatedAt'] === 'string' ? Date.parse(state['updatedAt']) : Number.NaN;
+  const successorVersion = positionRecovery
+    ? activatedEntry?.intent.touchedEntities[0].after : state;
+  const newTime = isRecord(successorVersion) && typeof successorVersion['updatedAt'] === 'string'
+    ? Date.parse(successorVersion['updatedAt']) : Number.NaN;
   if (Number.isFinite(oldTime) && Number.isFinite(newTime) && newTime < oldTime) return false;
   return exactFields;
 }

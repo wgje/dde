@@ -14,7 +14,7 @@ import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { StartupPlaceholderStateService } from './startup-placeholder-state.service';
 import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
-import { planHistoricalTaskPositionPatch } from './queue-backup-local-mutation-recovery.helpers';
+import { buildHistoricalTaskPositionRecovery, planHistoricalTaskPositionPatch } from './queue-backup-local-mutation-recovery.helpers';
 import type { QueueBackupLocalMutationIntentInput } from './queue-backup-local-mutation-journal';
 import type { Project } from '../models';
 import type { QueuedAction } from './action-queue.types';
@@ -449,20 +449,27 @@ describe('real snapshot/queue local mutation crash cuts', () => {
         { ...previousRevision, stage: 999 },
       ] }, owner)).toBeNull();
       expect(planHistoricalTaskPositionPatch(original, currentProject, 'other-owner')).toBeNull();
-      const recoveredTask = { ...patch!.currentTask, x: mode === 'position-drift' ? 67 : patch!.x, y: patch!.y,
-        updatedAt: '2026-12-07T04:00:00.000Z' };
-      const recoveredAction = { ...move, id: crypto.randomUUID(), operationId: crypto.randomUUID(),
-        timestamp: 2, localCommittedAt: 2, payload: { ...move.payload, task: recoveredTask } };
+      const recoveryTime = '2026-12-07T04:00:00.000Z';
+      const rebuilt = buildHistoricalTaskPositionRecovery(original, currentProject, owner, Date.parse(recoveryTime))!;
+      const [planned] = rebuilt.intent.actions;
+      expect(planned.id).not.toBe(move.id);
+      expect(planned.operationId).not.toBe(move.operationId);
+      expect(planned.payload).toMatchObject({
+        recoveryBaseUpdatedAt: previousRevision.updatedAt,
+        task: { updatedAt: previousRevision.updatedAt, content: previousRevision.content },
+      });
+      expect(rebuilt.project.tasks[0]).toMatchObject({ updatedAt: recoveryTime, content: previousRevision.content });
+      const recoveredTask = { ...rebuilt.project.tasks[0], ...(mode === 'position-drift' ? { x: 67 } : {}) };
+      const recoveredAction = { ...planned, payload: { ...planned.payload, task: {
+        ...recoveredTask, updatedAt: previousRevision.updatedAt,
+      } } };
       if (mode === 'queue-only') {
         expect((await f.queue.updateQueueStrictly(owner, () => [recoveredAction])).status).toBe('committed');
       } else {
-        const linkedBaseline = mode === 'wrong-origin' ? 'unrelated baseline'
-          : 'historical-task-position-recovery-v1:' + original.intentIdentity;
-        const rebased = { ...historical, operationIds: [recoveredAction.operationId],
-          actionIds: [recoveredAction.id], actions: [recoveredAction], baseline: linkedBaseline, timestamp: 2,
-          touchedEntities: [{ entityType: 'task', entityId: move.entityId, before: previousRevision,
-            after: recoveredTask, structuralReceiptBindings: [] }],
-          expectedSnapshot: { candidateId: crypto.randomUUID() } };
+        const rebased = { ...rebuilt.intent, actions: [recoveredAction],
+          baseline: mode === 'wrong-origin' ? 'unrelated baseline' : rebuilt.intent.baseline,
+          touchedEntities: [{ ...rebuilt.intent.touchedEntities[0], after: recoveredTask }],
+        };
         expect((await commitLocalMutation({ projects: [{ ...f.project, tasks: [recoveredTask] }],
           intent: rebased, guard: f.guard, runtime: f.runtime, expectedCurrent: baseline })).status).toBe('committed');
       }

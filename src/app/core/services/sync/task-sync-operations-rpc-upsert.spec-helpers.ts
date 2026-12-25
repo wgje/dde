@@ -1604,6 +1604,35 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     expect(loadDataSafetyAudit('user-1').replayLog).toEqual([]);
   });
 
+  it('sends a recovered position against its verified predecessor version', async () => {
+    const { service, createSyncRpcResult, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'position-recovery', updatedAt: '2026-12-25T18:30:00.000Z' });
+    const recoveryBaseUpdatedAt = '2026-12-25T18:29:03.123456+00:00';
+    const input = { ...createTaskReplayInput(task), writeIntent: 'task_structure_update' as const, recoveryBaseUpdatedAt };
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertTask.mockResolvedValueOnce(createSyncRpcResult({
+      status: 'applied', entityId: task.id, operationId: input.actionOperationId, raw: { task_id: task.id },
+    }));
+
+    await expect(service.pushTaskFromActionQueue(input)).resolves.toEqual({ outcome: 'applied' });
+    expect(mockSyncRpcClient.upsertTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      task: expect.objectContaining({ updatedAt: task.updatedAt }),
+      baseUpdatedAt: recoveryBaseUpdatedAt,
+      writeIntent: 'task_structure_update',
+      operationId: input.actionOperationId,
+    }));
+  });
+
+  it('retains a recovery operation with an invalid cloud baseline without sending', async () => {
+    const { service, mockSyncRpcClient } = getContext();
+    const task = createTask({ id: 'invalid-position-recovery' });
+    const input = { ...createTaskReplayInput(task), writeIntent: 'task_structure_update' as const, recoveryBaseUpdatedAt: 'invalid' };
+
+    await expect(service.pushTaskFromActionQueue(input))
+      .resolves.toEqual({ outcome: 'blocked', reason: 'invalid-replay-identity' });
+    expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
+  });
+
   it('queue-only replay primes sync RPC when feature starts disabled and probe succeeds', async () => {
     const { service, createSyncRpcResult, mockRetryQueue, mockSyncRpcClient } = getContext();
     const task = createTask({ id: 'task-replay-probed' });
