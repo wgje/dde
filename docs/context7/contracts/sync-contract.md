@@ -262,4 +262,4 @@ For descriptor-provable removals, a pending per-generation fence is written befo
 
 ## Dock snapshot hydration
 
-After restoring and normalizing a Dock snapshot, record the hydrated state as the persistence baseline before the next Angular effect. Applying saved state alone retains its original business timestamp and does not enqueue a new Focus operation. Wait expiration and later edits still pass through the ordinary persistence and sync paths.
+After restoring and normalizing a Dock snapshot, record the hydrated state as the persistence baseline before the next Angular effect. Applying saved state alone retains its original business timestamp and does not enqueue a new Focus operation. Hydrating routine slots from the server persists the merged state locally at the existing business timestamp. If a local edit is awaiting the persistence effect, the effect still schedules that edit. Wait expiration and later edits pass through the ordinary persistence and sync paths.

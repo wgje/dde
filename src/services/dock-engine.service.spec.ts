@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DockEngineService } from './dock-engine.service';
 import { DockCloudSyncService } from './dock-cloud-sync.service';
 import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
-import { TaskStore, SimpleSyncService } from '../core-bridge';
+import { TaskStore, SimpleSyncService, FocusConsoleSyncService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
 import { AuthService } from './auth.service';
 import { FocusPreferenceService } from './focus-preference.service';
@@ -326,6 +326,39 @@ describe('DockEngineService', () => {
 
     expect(schedulePush).toHaveBeenCalledOnce();
     expect(schedulePush).toHaveBeenCalledWith('user-1', expect.objectContaining({ muteWaitTone: snapshot.muteWaitTone }));
+  });
+
+  it.each([false, true])('hydrates remote routines with pending local edit=%s', async (localEdit) => {
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(5000);
+    TestBed.flushEffects();
+    const cloud = TestBed.inject(FocusConsoleSyncService);
+    vi.spyOn(cloud, 'loadFocusSession').mockResolvedValue({ ok: true, value: null });
+    const id = crypto.randomUUID();
+    const muted = !service.muteWaitTone();
+    vi.spyOn(cloud, 'listRoutineTasks').mockImplementation(async () => {
+      if (localEdit) service.muteWaitTone.set(muted);
+      return { ok: true, value: [{
+        routineId: id, title: 'Cloud routine', triggerCondition: 'any-blank-period', maxTimesPerDay: 2, isEnabled: true,
+      }] };
+    });
+    const persist = vi.spyOn(TestBed.inject(DockSnapshotPersistenceService), 'scheduleLocalPersist');
+    const push = vi.spyOn(TestBed.inject(DockCloudSyncService), 'scheduleCloudPush');
+    const savedAt = service.exportSnapshot().savedAt;
+
+    service.refreshFocusSessionFromCloud('user-1');
+    await vi.advanceTimersByTimeAsync(1000);
+    TestBed.flushEffects();
+
+    expect(service.exportSnapshot().dailySlots).toEqual(expect.arrayContaining([expect.objectContaining({ id })]));
+    expect(persist).toHaveBeenCalledWith(expect.any(Function), 'user-1', expect.any(Function));
+    if (localEdit) {
+      expect(push).toHaveBeenCalledOnce();
+      expect(push).toHaveBeenCalledWith('user-1', expect.objectContaining({ muteWaitTone: muted }));
+    } else {
+      expect(push).not.toHaveBeenCalled();
+      expect(service.exportSnapshot().savedAt).toBe(savedAt);
+    }
   });
 
   registerDockEngineBasicDockingSpecs({

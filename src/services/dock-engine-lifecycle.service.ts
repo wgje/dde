@@ -345,6 +345,19 @@ export class DockEngineLifecycleService {
     this.lastPersistenceFingerprint = untracked(() => this.buildPersistenceFingerprint(this.ctx.persistenceDeps()));
   }
 
+  applyCloudRoutineHydration(update: () => void): void {
+    const before = this.buildPersistenceFingerprint(this.ctx.persistenceDeps());
+    const hadLocalChanges = before !== this.lastPersistenceFingerprint;
+    update();
+    if (hadLocalChanges) return;
+
+    const after = this.buildPersistenceFingerprint(this.ctx.persistenceDeps());
+    if (after === before) return;
+
+    this.lastPersistenceFingerprint = after;
+    this.ctx.scheduleLocalPersist(null, this.ctx.getCurrentSnapshotUserId());
+  }
+
   private buildPersistenceFingerprint(deps: unknown[]): string {
     try {
       return JSON.stringify(deps);
