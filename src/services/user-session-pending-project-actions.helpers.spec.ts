@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { Connection, Project, Task } from '../models';
-import type { QueuedAction } from './action-queue.types';
+import type { ProjectPayload, QueuedAction } from './action-queue.types';
 import type { TaskWriteIntent } from './sync-rpc-client.service';
 import { applyPendingLocalActionsToSnapshot } from './user-session-pending-project-actions.helpers';
 
@@ -171,6 +171,26 @@ describe('applyPendingLocalActionsToSnapshot', () => {
     expect(result.projects[0]?.connections).toEqual([
       expect.objectContaining({ id: 'connection-1', source: 'task-1', target: 'task-2' }),
     ]);
+  });
+
+  it('metadata-only project actions preserve newer task, connection, and viewport projections', () => {
+    const currentTask = createTask({ id: 'task-1', title: 'Moved', x: 80, y: 120 });
+    const staleTask = createTask({ id: 'task-1', title: 'Old', x: 1, y: 2 });
+    const currentConnection = createConnection({ id: 'connection-1', title: 'Current' });
+    const project = createProject({ id: 'project-snapshot', name: 'Current', tasks: [{ ...currentTask, x: 1, y: 2 }], connections: [currentConnection], viewState: { scale: 1.4, positionX: 14, positionY: 28 } });
+    const metadataAction = createQueuedProjectAction('update', createProject({
+      id: project.id, name: 'Renamed', tasks: [staleTask], connections: [], viewState: { scale: 1, positionX: 0, positionY: 0 },
+    }), 2);
+    (metadataAction.payload as ProjectPayload).writePlan = { taskUpsertIds: [], taskDeleteIds: [], connectionUpsertIds: [], connectionDeleteIds: [], taskWriteIntents: {} };
+
+    const dragAction = createQueuedTaskAction('update', currentTask, project.id, 1, 'task_structure_update');
+    const result = applyPendingLocalActionsToSnapshot([project], [dragAction, metadataAction]);
+
+    expect(result.appliedCount).toBe(2);
+    expect(result.projects[0]).toEqual(expect.objectContaining({ name: 'Renamed', viewState: project.viewState }));
+    expect(result.projects[0]?.tasks).toEqual([currentTask]);
+    expect(result.projects[0]?.connections).toEqual([currentConnection]);
+    expect(applyPendingLocalActionsToSnapshot([], [metadataAction])).toEqual({ projects: [], appliedCount: 0 });
   });
 
   it('旧队列中的不完整 task update 不得覆盖完整启动快照', () => {

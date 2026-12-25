@@ -190,3 +190,5 @@ source_paths:
 - 学习暂存任务：[Parking Dock 停泊坞](../02-use-nanoflow/03-parking-dock.md)。
 - 学习专注流程：[Focus 专注模式](../02-use-nanoflow/04-focus-mode.md)。
 - 学习设置和误删恢复：[项目、设置与回收站](../02-use-nanoflow/09-project-settings-and-recovery.md)。
+
+更改项目名称、说明或流程图图片时，任务和连线会保留当前内容，包括刚移动过的任务位置。

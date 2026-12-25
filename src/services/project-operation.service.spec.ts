@@ -632,19 +632,28 @@ describe('ProjectOperationService', () => {
     expect(mockActionQueue.enqueueDurably).toHaveBeenCalledOnce();
     expect(mockProjectState.updateProjects).not.toHaveBeenCalled();
 
+    const edited = createProject({
+      id: 'proj-rename-order', name: 'Old Name', syncSource: 'synced',
+      description: 'Edited while the queue write was pending',
+      viewState: { scale: 1.2, positionX: 36, positionY: 87 },
+    });
+    mockProjectState.projects.mockReturnValue([edited]);
     queueWrite.resolve('queued-action-id');
     await expect(resultPromise).resolves.toBe(true);
 
     expect(mockProjectState.updateProjects).toHaveBeenCalledOnce();
+    expect(mockSyncCoordinator.core.saveOfflineSnapshotAndWait).toHaveBeenCalledWith([
+      { ...edited, name: 'New Name', pendingSync: true },
+    ], 'user-1');
     const updater = getLastProjectUpdater(mockProjectState.updateProjects);
-    expect(updater([
-      createProject({ id: 'proj-rename-order', name: 'Old Name', syncSource: 'synced' }),
-    ])).toEqual([
+    expect(updater([edited])).toEqual([
       expect.objectContaining({
         id: 'proj-rename-order',
         name: 'New Name',
         pendingSync: true,
         syncSource: 'synced',
+        description: edited.description,
+        viewState: edited.viewState,
       }),
     ]);
     expect(mockOptimisticState.commitSnapshot).toHaveBeenCalledWith('snap-1');

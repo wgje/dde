@@ -377,7 +377,8 @@ export class ActionQueueEnqueueMutationService {
     }
 
     if (existing.entityType === 'project' && action.entityType === 'project'
-      && (action.payload as ProjectPayload).writePlan !== undefined
+      && ((action.payload as ProjectPayload).writePlan !== undefined
+        || (action.type === 'update' && (existing.payload as ProjectPayload).writePlan !== undefined))
       && existing.operationId !== queuedAction.operationId) {
       return null;
     }
