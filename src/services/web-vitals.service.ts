@@ -216,12 +216,11 @@ export class WebVitalsService {
 
     this.initialized = true;
 
-    // 合成监控环境（HeadlessChrome/Lighthouse/WebPageTest 等）不注册 Web Vitals 观察者
-    // 根因: 这些环境的网络指标（TTFB/FCP/LCP）取决于监控节点地理位置，不反映真实用户体验
-    // 跳过注册 = 从根源上杜绝 false-positive 告警，同时节省 PerformanceObserver 开销
+    // 合成监控环境 continue to emit allow-listed samples with synthetic=true so
+    // release acceptance can compare controlled production runs. reportToSentry
+    // still suppresses poor Web Vitals alerts for synthetic traffic.
     if (this.isSyntheticMonitoring()) {
-      this.logger.info('合成监控环境，跳过 Web Vitals 注册');
-      return;
+      this.logger.info('合成监控环境：记录 synthetic 指标但不触发 Web Vitals 告警');
     }
 
     // 注册 Core Web Vitals 回调
