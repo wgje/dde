@@ -9,6 +9,7 @@ source_paths:
   - src/services/import*.ts
   - src/services/export*.ts
   - src/services/legacy-retry-review-backup.helpers.ts
+  - src/services/guards/unsaved-changes.guard.ts
   - src/services/indexeddb-health*.ts
   - src/services/legacy-retry-review-reconcile-evidence.ts
   - src/config/sync.config.ts
@@ -44,6 +45,15 @@ Priority order:
 | Supabase cloud | projects/tasks/connections rows | remote source of truth |
 | tombstones | task/connection tombstone tables | deletion reconciliation |
 | disaster backup | disaster backup services | emergency recovery |
+
+## Project Navigation With Pending Sync
+
+An in-app project switch uses the local pending-edit flag to decide whether to
+attempt a save and show a warning. Entries already waiting in the background queue
+remain available for sync and export while the user navigates. A queued entry for
+the same project cannot prove that a more recent edit was saved. If the save
+attempt fails or times out while the edit still needs persistence, the guard
+keeps the current project unless the user confirms leaving.
 
 ## Missing Task Triage
 
