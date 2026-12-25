@@ -590,6 +590,26 @@ describe('SimpleSyncRuntimeController', () => {
     expect(reconcileTaskPushUnknownOutcome).not.toHaveBeenCalled();
   });
 
+  it('only settles eligible online legacy upserts when the receipt verifier proves success', async () => {
+    const reconcile = vi.fn().mockResolvedValueOnce('settled').mockResolvedValueOnce('replay');
+    deps.reconcileCapturedLegacyUpsert = reconcile;
+    controller.setupRetryQueueHandler();
+    const handler = vi.mocked(deps.retryQueueService.setOperationHandler).mock.calls[0]?.[0] as RetryOperationHandler;
+    const item: RetryQueueItem = {
+      id: 'queue-item', operationId: '00000000-0000-4000-8000-000000000909',
+      sourceUserId: 'user-1', createdAt: 1000, retryCount: 1,
+      type: 'connection', operation: 'upsert', data: { id: 'connection-1' }, projectId: 'project-retry',
+      lastFailure: { errorType: 'timeout', message: 'outcome unknown', recordedAt: 2000, remoteOutcome: 'unknown' },
+    };
+
+    await expect(handler.reconcileUnknownOutcome!(item)).resolves.toBe('settled');
+    await expect(handler.reconcileUnknownOutcome!(item)).resolves.toBe('unknown');
+    await expect(handler.reconcileUnknownOutcome!({ ...item, type: 'project' })).resolves.toBe('unknown');
+    vi.mocked(deps.syncState).mockReturnValue({ ...deps.syncState(), sessionExpired: true });
+    await expect(handler.reconcileUnknownOutcome!(item)).resolves.toBe('unknown');
+    expect(reconcile).toHaveBeenCalledTimes(2);
+  });
+
   it('connection retry handler should require sync RPC to preserve operationId idempotency', async () => {
     controller.setupRetryQueueHandler();
     const handler = vi.mocked(deps.retryQueueService.setOperationHandler).mock.calls[0]?.[0] as

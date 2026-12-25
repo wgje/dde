@@ -18,7 +18,7 @@ export function loadOrCreateOfflineSyncDeviceIdentity(
   storage: OfflineSyncIdentityStorage,
   key = OFFLINE_SYNC_IDENTITY_STORAGE_KEY,
 ): OfflineSyncDeviceIdentity {
-  const existing = readIdentity(storage.getItem(key));
+  const existing = readOfflineSyncDeviceIdentity(storage, key);
   if (existing) return existing;
   const identity: OfflineSyncDeviceIdentity = {
     schemaVersion: OFFLINE_SYNC_IDENTITY_SCHEMA_VERSION,
@@ -29,7 +29,11 @@ export function loadOrCreateOfflineSyncDeviceIdentity(
   return identity;
 }
 
-function readIdentity(raw: string | null): OfflineSyncDeviceIdentity | null {
+export function readOfflineSyncDeviceIdentity(
+  storage: Pick<OfflineSyncIdentityStorage, 'getItem'>,
+  key = OFFLINE_SYNC_IDENTITY_STORAGE_KEY,
+): OfflineSyncDeviceIdentity | null {
+  const raw = storage.getItem(key);
   if (!raw) return null;
   let value: Partial<OfflineSyncDeviceIdentity> | null = null;
   try {
