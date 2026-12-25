@@ -975,6 +975,7 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
     });
     expect(stream).toHaveBeenCalledOnce();
     expect(sample('/projects', 'pageload')).toBe(0.5);
+    expect(sample('acceptance.release_probe', 'observability.probe')).toBe(1);
     expect(sample('resume.recovery', 'resume')).toBe(1);
     expect(sample('GET https://project.supabase.co/rest/v1/tasks', 'http.client')).toBe(0.25);
     expect(sample('resource.img', 'resource.img')).toBe(0.01);
@@ -1135,6 +1136,10 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
         'acceptance.release_probe',
         'acceptance.child_span',
       ]);
+      expect(sentry.startSpan.mock.calls[0]?.[0]).toMatchObject({
+        name: 'acceptance.release_probe',
+        forceTransaction: true,
+      });
       expect(sentry.logger.warn).toHaveBeenCalledWith(
         'Expected state: retrying',
         { eventType: 'expected_state', operation: 'startup.recovery', status: 'retrying' },

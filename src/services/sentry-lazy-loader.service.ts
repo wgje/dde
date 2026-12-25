@@ -443,7 +443,9 @@ export class SentryLazyLoaderService {
       const origin = String(attributes?.['sentry.origin'] ?? '').toLowerCase();
       const text = `${name} ${op} ${origin}`;
       let fallbackRate = 0.05;
-      if (/resource\.(?:script|css|img|font|media)|static\/asset/.test(text)) {
+      if (/acceptance\.release_probe/.test(text)) {
+        fallbackRate = 1;
+      } else if (/resource\.(?:script|css|img|font|media)|static\/asset/.test(text)) {
         fallbackRate = 0.01;
       } else if (/resume|recover|retry|manual.?sync|sync\.round/.test(text)) {
         fallbackRate = 1;
@@ -921,7 +923,12 @@ export class SentryLazyLoaderService {
    * SDK 尚未初始化时不延迟业务执行，自动 fetch Span 仍可覆盖后续请求。
    */
   traceOperation<T>(
-    options: { name: string; op: string; attributes?: Record<string, string | number | boolean> },
+    options: {
+      name: string;
+      op: string;
+      attributes?: Record<string, string | number | boolean>;
+      forceTransaction?: boolean;
+    },
     callback: () => T,
   ): T {
     const sentry = this.sentryModule();
@@ -930,6 +937,7 @@ export class SentryLazyLoaderService {
       name: options.name,
       op: options.op,
       attributes: options.attributes,
+      forceTransaction: options.forceTransaction,
     }, callback);
   }
 
@@ -990,7 +998,11 @@ export class SentryLazyLoaderService {
       }
       return;
     }
-    this.traceOperation({ name: 'acceptance.release_probe', op: 'observability.probe' }, () => {
+    this.traceOperation({
+      name: 'acceptance.release_probe',
+      op: 'observability.probe',
+      forceTransaction: true,
+    }, () => {
       if (nonce) this.captureReleaseAcceptanceError(nonce);
       this.captureExpectedState('startup.recovery', 'retrying', { releaseProbe: true });
       this.traceOperation({ name: 'acceptance.child_span', op: 'observability.child' }, () => undefined);
