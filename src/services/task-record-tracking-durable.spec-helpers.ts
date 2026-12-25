@@ -104,6 +104,35 @@ export function registerTaskRecordTrackingDurableSpecs(
       expect(context.mockSyncCoordinator().schedulePersist).toHaveBeenCalled();
     });
 
+    it.each([false, true])('keeps the position action durable, with a project save only when project metadata also changes (%s)', async changesProject => {
+      const project = createProject({ tasks: [createTask({ id: 'position-task', x: 12, y: 20 })] });
+      context.mockProjectState().activeProject.mockReturnValue(project);
+      context.mockProjectState().updateProjects.mockImplementation((fn: (projects: Project[]) => Project[]) => fn([project]));
+
+      await expect(context.service().recordAndUpdateDurably(current => ({
+        ...current,
+        name: changesProject ? 'Renamed while moving' : current.name,
+        tasks: current.tasks.map(task => ({ ...task, x: 42, y: 55 })),
+      }), { updateType: 'position' })).resolves.toBe(true);
+
+      expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        entityType: 'task',
+        entityId: 'position-task',
+        type: 'update',
+        payload: expect.objectContaining({ writeIntent: 'task_structure_update' }),
+      }));
+      expect(context.mockActionQueue().notifyCommittedLocalMutation).toHaveBeenCalledOnce();
+      expect(context.mockSyncCoordinator().saveOfflineSnapshotAndWait).toHaveBeenCalledWith(
+        [expect.objectContaining({ tasks: [expect.objectContaining({ id: 'position-task', x: 42, y: 55 })] })],
+        'test-user',
+      );
+      expect(context.mockChangeTracker().trackTaskUpdate).toHaveBeenCalledWith(
+        project.id, expect.objectContaining({ id: 'position-task' }), expect.arrayContaining(['x', 'y']),
+      );
+      expect(context.mockSyncCoordinator().markLocalChanges).toHaveBeenCalledTimes(changesProject ? 1 : 0);
+      expect(context.mockSyncCoordinator().schedulePersist).toHaveBeenCalledTimes(changesProject ? 1 : 0);
+    });
+
     it('should serialize overlapping durable updates instead of dropping the later local intent', async () => {
       const firstQueueWrite = createDeferred<string>();
       const secondQueueWrite = createDeferred<string>();
