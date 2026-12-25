@@ -247,6 +247,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"queue-dark","title":"仪表盘 · 待同步队列暗色","steps":"真实队列页跟随项目暗色主题；紧凑摘要，不发送网络请求。"},
   {"widget":"dashboard","state":"review","title":"仪表盘 · 待核对证据","steps":"真实 Dashboard 队列页的隔离证据样例；只操作内存数据，不发送网络请求。"},
   {"widget":"dashboard","state":"review-recover-unknown","title":"仪表盘 · 核对结果未知","steps":"真实 Dashboard 队列页；先导出恢复包，再点重新核对，显示结果未知且不重放。"},
+  {"widget":"dashboard","state":"review-recover-unknown-result","title":"仪表盘 · 保留待核对记录","steps":"打开后显示核对结果未知，原记录仍待核对。此链接不执行核对或同步。"},
   {"widget":"dashboard","state":"review-recover-settled","title":"仪表盘 · 核对已匹配","steps":"真实 Dashboard 队列页；先导出恢复包，再点重新核对，显示已匹配并保留原始证据。"},
   {"widget":"dashboard","state":"review-recover-replay","title":"仪表盘 · 核对后入队","steps":"真实 Dashboard 队列页；先导出恢复包，再点重新核对，显示已入队待重试，不宣称同步成功。"},
   {"widget":"dashboard","state":"review-recover-mark-failed","title":"仪表盘 · 证据标记失败","steps":"真实 Dashboard 队列页；入队成功但核对证据标记未确认时，明确保留原隔离记录。"},

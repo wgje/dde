@@ -137,6 +137,12 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
         message: '云端结果尚未确认，本地数据已保留；请稍后重新同步核对',
       });
     }
+    if (value === 'review-recover-unknown-result') {
+      this.dashboard.legacyReviewResult.set({
+        kind: 'unknown',
+        message: '本次核对尚无结果，原记录仍保留。请稍后重试。',
+      });
+    }
     if (value === 'review-sync-result') {
       this.dashboard.manualSyncResult.set({
         title: '本轮处理结束',

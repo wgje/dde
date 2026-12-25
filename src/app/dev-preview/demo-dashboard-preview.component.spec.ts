@@ -1588,6 +1588,16 @@ describe('DemoDashboardPreviewComponent', () => {
     }
   });
 
+  it('shows a direct unknown review result with the original records still available', async () => {
+    const fixture = await render('review-recover-unknown-result');
+    const element = fixture.nativeElement as HTMLElement;
+    expect(element.querySelector('[data-testid=legacy-review-result]')?.textContent)
+      .toContain('本次核对尚无结果，原记录仍保留');
+    expect(element.querySelectorAll('[data-testid=legacy-review-item]')).toHaveLength(2);
+    expect((element.querySelector('[data-testid=legacy-review-recover]') as HTMLButtonElement).disabled)
+      .toBe(true);
+  });
+
   it('shows archived evidence without pretending the queue synced', async () => {
     const fixture = await render('review-archived');
     const element = fixture.nativeElement as HTMLElement;
