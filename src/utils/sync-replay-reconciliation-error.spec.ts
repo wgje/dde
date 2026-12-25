@@ -60,6 +60,29 @@ describe('receipt reconciliation queue boundary', () => {
     expect(getSyncReplayReconciliationRetryDelay(restarted, 'owner-b', 6000)).toBe(0);
   });
 
+  it.each(['proof-read-failed', 'client-unavailable'] as const)(
+    'shortens the existing durable deadline for %s after upgrading', reason => {
+      const action = {
+        operationId: 'legacy-operation',
+        errorType: 'deferred',
+        syncReplayReconciliationRetry: {
+          version: 1,
+          ownerUserId: 'owner-a',
+          operationId: 'legacy-operation',
+          nextAutomaticAttemptAt: 9000 + SYNC_CONFIG.POLLING_INTERVAL,
+          diagnostics: { version: 1, phase: 'tombstone', reason },
+        },
+      };
+
+      expect(getSyncReplayReconciliationRetryDelay(action, 'owner-a', 9000))
+        .toBe(QUEUE_CONFIG.RETRY_BASE_DELAY);
+      expect(getSyncReplayReconciliationRetryDelay(action, 'owner-a', 10_001)).toBe(0);
+      expect(getSyncReplayReconciliationRetryDelay(action, 'owner-b', 9000)).toBe(0);
+      expect(action.syncReplayReconciliationRetry.nextAutomaticAttemptAt)
+        .toBe(9000 + SYNC_CONFIG.POLLING_INTERVAL);
+    },
+  );
+
   it('keeps immutable missing-row evidence on the slow reconciliation cadence', () => {
     const error = createSyncReplayReconciliationError('operation', {
       reason: 'remote_outcome_unknown',

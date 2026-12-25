@@ -34,9 +34,13 @@ export function isSyncReplayReconciliationError(error: unknown): boolean {
 /** Readback transport failures are recoverable; immutable missing-history evidence is not. */
 export function isTransientSyncReplayReconciliationError(error: unknown): boolean {
   if (!isSyncReplayReconciliationError(error)) return false;
-  const diagnostics = normalizeSyncReconciliationDiagnostics(
+  return isTransientProofDiagnostic(
     (error as { details?: Record<string, unknown> }).details?.['diagnostics'],
   );
+}
+
+function isTransientProofDiagnostic(value: unknown): boolean {
+  const diagnostics = normalizeSyncReconciliationDiagnostics(value);
   return diagnostics?.reason === 'proof-read-failed' || diagnostics?.reason === 'client-unavailable';
 }
 
@@ -150,7 +154,14 @@ export function getSyncReplayReconciliationRetryDelay(
     || !Number.isFinite(state.nextAutomaticAttemptAt)) return 0;
   const remaining = state.nextAutomaticAttemptAt - now;
   // Malformed imports or a backwards clock jump cannot defer an operation indefinitely.
-  return remaining > 0 && remaining <= SYNC_CONFIG.POLLING_INTERVAL ? remaining : 0;
+  if (!(remaining > 0 && remaining <= SYNC_CONFIG.POLLING_INTERVAL)) return 0;
+
+  // Older clients stored a full poll interval for temporary read failures.
+  // Recover the original attempt time without changing the recorded evidence.
+  if (state.transientProofRetryCount === undefined && isTransientProofDiagnostic(state.diagnostics)) {
+    return Math.max(0, remaining - SYNC_CONFIG.POLLING_INTERVAL + QUEUE_CONFIG.RETRY_BASE_DELAY);
+  }
+  return remaining;
 }
 
 
