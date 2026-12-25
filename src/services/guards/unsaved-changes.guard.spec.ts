@@ -144,7 +144,7 @@ describe('UnsavedChangesGuard', () => {
       mockSyncService.syncState.mockReturnValue({ pendingCount: 0, isSyncing: false });
       mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncCoordinator.flushPendingPersistToCloud.mockImplementation(async () => {
-        mockSyncCoordinator.hasPendingChangesForProject.mockReturnValue(true);
+        mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(false);
         return false;
       });
       const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
@@ -158,6 +158,17 @@ describe('UnsavedChangesGuard', () => {
       expect(result).toBe(true);
       expect(confirmSpy).not.toHaveBeenCalled();
       expect(mockSyncCoordinator.flushPendingPersist).toHaveBeenCalledTimes(1);
+      confirmSpy.mockRestore();
+    });
+
+    it('allows navigation while background sync has pending work and local edits are saved', async () => {
+      mockSyncService.syncState.mockReturnValue({ pendingCount: 7, isSyncing: true });
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+      expect(await canDeactivateWithFakeTimers(null, '/projects/project-1/flow', '/projects/project-2/flow'))
+        .toBe(true);
+      expect(mockSyncCoordinator.flushPendingPersistToCloud).not.toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
       confirmSpy.mockRestore();
     });
 
@@ -178,6 +189,7 @@ describe('UnsavedChangesGuard', () => {
     });
     
     it('有未保存更改时应显示确认对话框', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 3,
         isSyncing: false,
@@ -198,6 +210,7 @@ describe('UnsavedChangesGuard', () => {
     });
     
     it('用户取消离开时应返回 false', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 3,
         isSyncing: false,
@@ -237,7 +250,7 @@ describe('UnsavedChangesGuard', () => {
       expect(result).toBe(true);
     });
     
-    it('正在同步时应视为有未保存更改', async () => {
+    it('仅后台同步时不应显示未保存提示', async () => {
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 0,
         isSyncing: true,
@@ -251,7 +264,7 @@ describe('UnsavedChangesGuard', () => {
         '/home'
       );
       
-      expect(confirmSpy).toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
       
       confirmSpy.mockRestore();
     });
@@ -277,6 +290,7 @@ describe('UnsavedChangesGuard', () => {
     });
 
     it('云端 flush 返回 false 时，即使同步计数清空也必须征求确认', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 1,
         isSyncing: false,
@@ -303,6 +317,7 @@ describe('UnsavedChangesGuard', () => {
     });
 
     it('云端 flush 超时后应征求确认', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       vi.useFakeTimers();
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 1,
@@ -358,6 +373,7 @@ describe('UnsavedChangesGuard', () => {
     });
 
     it('真实项目子路由离开前应触发本地与云端 flush，并清理成功路径超时 timer', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       vi.useFakeTimers();
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 2,
@@ -368,6 +384,7 @@ describe('UnsavedChangesGuard', () => {
           pendingCount: 0,
           isSyncing: false,
         });
+        mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(false);
         return true;
       });
       const confirmSpy = vi.spyOn(window, 'confirm');
@@ -392,22 +409,22 @@ describe('UnsavedChangesGuard', () => {
   });
   
   describe('hasPendingChanges', () => {
-    it('pendingCount > 0 时应返回 true', () => {
+    it('仅队列有待同步操作时应返回 false', () => {
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 1,
         isSyncing: false,
       });
       
-      expect(guard.hasPendingChanges()).toBe(true);
+      expect(guard.hasPendingChanges()).toBe(false);
     });
     
-    it('isSyncing 为 true 时应返回 true', () => {
+    it('仅后台同步时应返回 false', () => {
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 0,
         isSyncing: true,
       });
       
-      expect(guard.hasPendingChanges()).toBe(true);
+      expect(guard.hasPendingChanges()).toBe(false);
     });
     
     it('无待处理更改时应返回 false', () => {
@@ -629,7 +646,29 @@ describe('ProjectSwitchGuardService', () => {
       expect(result).toBe('proceed');
     });
     
+    it('switches immediately with only background queue work', async () => {
+      mockSyncService.syncState.mockReturnValue({ pendingCount: 7, isSyncing: true });
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+      expect(await service.canSwitchProject()).toBe('proceed');
+      expect(mockSyncCoordinator.flushPendingPersistToCloud).not.toHaveBeenCalled();
+      expect(confirmSpy).not.toHaveBeenCalled();
+      confirmSpy.mockRestore();
+    });
+
+    it('does not treat an older queued write as proof that a new edit was saved', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
+      mockSyncCoordinator.hasPendingChangesForProject.mockReturnValue(true);
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+
+      expect(await service.canSwitchProject()).toBe('cancel');
+      expect(mockSyncCoordinator.flushPendingPersistToCloud).toHaveBeenCalled();
+      expect(confirmSpy).toHaveBeenCalledTimes(1);
+      confirmSpy.mockRestore();
+    });
+
     it('有未保存更改时应显示确认', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 3,
         isSyncing: false,
@@ -649,15 +688,17 @@ describe('ProjectSwitchGuardService', () => {
     });
 
     it('用户确认切换时应实际触发 flush，并在保存完成后直接 proceed', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 3,
         isSyncing: false,
       });
-      mockSyncCoordinator.flushPendingPersistToCloud.mockImplementation(async () => {
+      mockSyncCoordinator.flushPendingPersistToCloud.mockResolvedValueOnce(false).mockImplementation(async () => {
         mockSyncService.syncState.mockReturnValue({
           pendingCount: 0,
           isSyncing: false,
         });
+        mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(false);
         return true;
       });
       const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
@@ -665,7 +706,7 @@ describe('ProjectSwitchGuardService', () => {
       const result = await service.canSwitchProject();
 
       expect(result).toBe('proceed');
-      expect(mockSyncCoordinator.flushPendingPersist).toHaveBeenCalledTimes(1);
+      expect(mockSyncCoordinator.flushPendingPersist).toHaveBeenCalledTimes(2);
       expect(mockSyncCoordinator.flushPendingPersistToCloud).toHaveBeenCalledWith(
         'project-switch',
         { force: true },
@@ -675,6 +716,7 @@ describe('ProjectSwitchGuardService', () => {
     });
 
     it('取消提示应明确保留当前项目并返回 cancel', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 1,
         isSyncing: false,
@@ -685,14 +727,14 @@ describe('ProjectSwitchGuardService', () => {
 
       expect(result).toBe('cancel');
       expect(confirmSpy).toHaveBeenCalledWith(expect.stringContaining('留在当前项目'));
-      expect(mockSyncCoordinator.flushPendingPersist).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.flushPendingPersist).toHaveBeenCalledTimes(1);
       confirmSpy.mockRestore();
     });
 
     it('durable enqueue resolves the local pending flag so switching proceeds without a confirm', async () => {
       mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncCoordinator.flushPendingPersistToCloud.mockImplementation(async () => {
-        mockSyncCoordinator.hasPendingChangesForProject.mockReturnValue(true);
+        mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(false);
         return false;
       });
       const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
@@ -722,6 +764,7 @@ describe('ProjectSwitchGuardService', () => {
     });
 
     it('云端 flush 返回 false 时应询问是否强制切换', async () => {
+      mockSyncCoordinator.hasPendingLocalChanges.mockReturnValue(true);
       mockSyncService.syncState.mockReturnValue({
         pendingCount: 1,
         isSyncing: false,

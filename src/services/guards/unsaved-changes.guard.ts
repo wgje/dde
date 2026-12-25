@@ -22,7 +22,6 @@ import { SyncStateService } from '../../core-bridge';
 import { LoggerService } from '../logger.service';
 import { BeforeUnloadManagerService } from '../before-unload-manager.service';
 import { SyncCoordinatorService } from '../sync-coordinator.service';
-import { ProjectStateService } from '../project-state.service';
 
 // ============================================
 // 配置
@@ -50,67 +49,23 @@ export const ROUTE_LEAVE_PROTECTION_CONFIG = {
   ] as readonly string[],
 } as const;
 
-interface PendingChangesFlushDependencies {
-  syncState: Pick<SyncStateService, 'syncState'>;
-  syncCoordinator: Pick<
-    SyncCoordinatorService,
-    'flushPendingPersist'
-      | 'flushPendingPersistToCloud'
-      | 'hasPendingLocalChanges'
-      | 'hasPendingChangesForProject'
-  >;
-  projectState?: Pick<ProjectStateService, 'activeProjectId'> | null;
-}
+type LocalPersistence = Pick<
+  SyncCoordinatorService,
+  'flushPendingPersist' | 'flushPendingPersistToCloud' | 'hasPendingLocalChanges'
+>;
 
-function activeProjectIdForSwitch(
-  dependencies: PendingChangesFlushDependencies,
-): string | null {
-  let projectId: string | null = null;
-  try {
-    projectId = dependencies.projectState?.activeProjectId?.() ?? null;
-  } catch {
-    // Project state may be unavailable while the application is tearing down.
-  }
-  return projectId;
-}
-
-function hasDurableProjectQueueHandoff(
-  dependencies: PendingChangesFlushDependencies,
-): boolean {
-  const projectId = activeProjectIdForSwitch(dependencies);
-  if (!projectId) return false;
-  try {
-    return dependencies.syncCoordinator.hasPendingChangesForProject(projectId);
-  } catch {
-    return false;
-  }
-}
-
-async function flushPendingChangesAndWait(
-  dependencies: PendingChangesFlushDependencies,
+async function flushPendingLocalChanges(
+  persistence: LocalPersistence,
   reason: string,
   timeoutMs: number,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
-  dependencies.syncCoordinator.flushPendingPersist();
-  const cloudFlushCompleted = await waitForPromiseUntilDeadline(
-    Promise.resolve().then(() => dependencies.syncCoordinator.flushPendingPersistToCloud(
-      reason,
-      { force: true },
-    )),
+  persistence.flushPendingPersist();
+  await waitForPromiseUntilDeadline(
+    Promise.resolve().then(() => persistence.flushPendingPersistToCloud(reason, { force: true })),
     deadline,
   );
-  // A durable ActionQueue handoff owns the write after flushPendingPersist().
-  // It is safe to leave the route even though the remote/queue drain is not
-  // complete; requiring zero queue work here caused false timeout prompts.
-  if (hasDurableProjectQueueHandoff(dependencies)) {
-    return true;
-  }
-  if (!cloudFlushCompleted) {
-    return false;
-  }
-
-  return waitForSyncStateUntil(dependencies, deadline);
+  return !persistence.hasPendingLocalChanges();
 }
 
 async function waitForPromiseUntilDeadline<T>(operation: Promise<T>, deadline: number): Promise<T> {
@@ -131,27 +86,6 @@ async function waitForPromiseUntilDeadline<T>(operation: Promise<T>, deadline: n
       clearTimeout(timeoutHandle);
     }
   }
-}
-
-async function waitForSyncStateUntil(
-  dependencies: PendingChangesFlushDependencies,
-  deadline: number,
-): Promise<boolean> {
-  const checkInterval = 100;
-  while (Date.now() < deadline) {
-    const state = dependencies.syncState.syncState();
-    if (
-      state.pendingCount === 0
-      && !state.isSyncing
-      && !dependencies.syncCoordinator.hasPendingLocalChanges()
-    ) {
-      return true;
-    }
-
-    const remaining = deadline - Date.now();
-    await new Promise(resolve => setTimeout(resolve, Math.min(checkInterval, remaining)));
-  }
-  return false;
 }
 
 // ============================================
@@ -182,7 +116,6 @@ function hasCanLeave(component: unknown): component is CanLeave {
 export class UnsavedChangesGuard implements CanDeactivate<unknown> {
   private readonly syncService = inject(SyncStateService);
   private readonly syncCoordinator = inject(SyncCoordinatorService);
-  private readonly projectState = inject(ProjectStateService, { optional: true });
   private readonly logger = inject(LoggerService).category('UnsavedChangesGuard');
   
   /**
@@ -247,16 +180,11 @@ export class UnsavedChangesGuard implements CanDeactivate<unknown> {
     return confirmed;
   }
   
-  /**
-   * 检查是否有未同步的变更
-   */
+  /** Only live edits that still need persistence can block an in-app transition. */
   hasPendingChanges(): boolean {
-    const state = this.syncService.syncState();
-    return state.pendingCount > 0
-      || state.isSyncing
-      || this.syncCoordinator.hasPendingLocalChanges();
+    return this.syncCoordinator.hasPendingLocalChanges();
   }
-  
+
   /**
    * 检查路由是否需要保护
    */
@@ -271,12 +199,8 @@ export class UnsavedChangesGuard implements CanDeactivate<unknown> {
    */
   private async tryAutoSave(): Promise<boolean> {
     try {
-      return await flushPendingChangesAndWait(
-        {
-          syncState: this.syncService,
-          syncCoordinator: this.syncCoordinator,
-          projectState: this.projectState,
-        },
+      return await flushPendingLocalChanges(
+        this.syncCoordinator,
         'route-leave',
         ROUTE_LEAVE_PROTECTION_CONFIG.AUTO_SAVE_TIMEOUT,
       );
@@ -366,9 +290,7 @@ export class BeforeUnloadGuardService {
   providedIn: 'root'
 })
 export class ProjectSwitchGuardService {
-  private readonly syncService = inject(SyncStateService);
   private readonly syncCoordinator = inject(SyncCoordinatorService);
-  private readonly projectState = inject(ProjectStateService, { optional: true });
   private readonly logger = inject(LoggerService).category('ProjectSwitchGuard');
   
   /**
@@ -376,51 +298,8 @@ export class ProjectSwitchGuardService {
    * @returns proceed 表示可继续切换，cancel 表示留在当前项目
    */
   async canSwitchProject(): Promise<'proceed' | 'cancel'> {
-    const state = this.syncService.syncState();
-    const dependencies: PendingChangesFlushDependencies = {
-      syncState: this.syncService,
-      syncCoordinator: this.syncCoordinator,
-      projectState: this.projectState,
-    };
-    const hasPendingLocalChanges = this.syncCoordinator.hasPendingLocalChanges();
-    const durableHandoff = hasDurableProjectQueueHandoff(dependencies);
-    if (durableHandoff && hasPendingLocalChanges) {
+    if (!this.syncCoordinator.hasPendingLocalChanges() || await this.tryAutoSave()) {
       return 'proceed';
-    }
-    if (state.pendingCount === 0 && !state.isSyncing && !hasPendingLocalChanges) {
-      return 'proceed';
-    }
-
-    if (await this.tryPreparePendingLocalChanges(
-      dependencies,
-      hasPendingLocalChanges,
-      state,
-    )) {
-      return 'proceed';
-    }
-
-    return await this.confirmPendingProjectSwitch(
-      dependencies,
-      state,
-      hasPendingLocalChanges,
-    );
-  }
-
-  private async confirmPendingProjectSwitch(
-    dependencies: PendingChangesFlushDependencies,
-    state: ReturnType<SyncStateService['syncState']>,
-    hasPendingLocalChanges: boolean,
-  ): Promise<'proceed' | 'cancel'> {
-    this.logger.info('检测到未保存的更改，询问用户', {
-      pendingCount: state.pendingCount,
-      isSyncing: state.isSyncing,
-      hasPendingLocalChanges,
-    });
-    if (state.isSyncing) {
-      const completed = await this.waitForSync(3000);
-      if (completed) {
-        return 'proceed';
-      }
     }
 
     const confirmed = window.confirm(
@@ -428,56 +307,25 @@ export class ProjectSwitchGuardService {
       '点击"确定"将尝试保存更改后切换。\n' +
       '点击"取消"将留在当前项目。'
     );
-    if (confirmed) {
-      let completed = false;
-      try {
-        completed = await flushPendingChangesAndWait(
-          dependencies,
-          'project-switch',
-          5000,
-        );
-      } catch (error) {
-        this.logger.warn('项目切换前保存失败', error);
-      }
-      if (!completed) {
-        const forceSwitch = window.confirm('保存超时，是否强制切换（可能丢失数据）？');
-        return forceSwitch ? 'proceed' : 'cancel';
-      }
+    if (!confirmed) {
+      return 'cancel';
     }
-    return confirmed ? 'proceed' : 'cancel';
-  }
-  
-  private async tryPreparePendingLocalChanges(
-    dependencies: PendingChangesFlushDependencies,
-    hasPendingLocalChanges: boolean,
-    state: ReturnType<SyncStateService['syncState']>,
-  ): Promise<boolean> {
-    if (!hasPendingLocalChanges || state.pendingCount !== 0 || state.isSyncing) {
-      return false;
+    if (!this.syncCoordinator.hasPendingLocalChanges() || await this.tryAutoSave()) {
+      return 'proceed';
     }
-    return await flushPendingChangesAndWait(dependencies, 'project-switch', 5000);
+    return window.confirm('保存超时，是否强制切换（可能丢失数据）？') ? 'proceed' : 'cancel';
   }
 
-  /**
-   * 等待同步完成
-   */
-  private async waitForSync(timeout: number): Promise<boolean> {
-    const checkInterval = 100;
-    let waited = 0;
-    
-    while (waited < timeout) {
-      const state = this.syncService.syncState();
-      if (
-        state.pendingCount === 0
-        && !state.isSyncing
-        && !this.syncCoordinator.hasPendingLocalChanges()
-      ) {
-        return true;
-      }
-      await new Promise(resolve => setTimeout(resolve, checkInterval));
-      waited += checkInterval;
+  private async tryAutoSave(): Promise<boolean> {
+    try {
+      return await flushPendingLocalChanges(
+        this.syncCoordinator,
+        'project-switch',
+        ROUTE_LEAVE_PROTECTION_CONFIG.AUTO_SAVE_TIMEOUT,
+      );
+    } catch (error) {
+      this.logger.warn('项目切换前保存失败', error);
+      return false;
     }
-    
-    return false;
   }
 }
