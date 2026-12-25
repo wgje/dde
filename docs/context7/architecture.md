@@ -118,6 +118,8 @@ The Flow model tracks the last applied task coordinates separately from GoJS's l
 
 On touch devices, the link tool starts when the initial touch is within the edge port's actual bounds. The touch hit area expanded by GoJS can overlap the task body at low zoom. The position mutation path remains available from the task body.
 
+Switching between the mobile and desktop layouts replaces the Flow canvas host. The lifecycle controller disposes the diagram attached to the old host, configures the new host and its input tools, and renders the current project projection.
+
 Tree traversal must be iterative and capped by `FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH = 100`.
 
 ## Persistence Architecture

@@ -6,6 +6,8 @@ import { FlowViewDiagramLifecycleController } from './flow-view-diagram-lifecycl
 interface ControllerHarnessOptions {
   activeProjectId?: () => string | null;
   overviewDiv?: () => ElementRef | undefined;
+  diagramDiv?: () => ElementRef<HTMLDivElement> | undefined;
+  initialDiagram?: { div: HTMLDivElement };
   scheduleTimer?: (callback: () => void, delay: number) => ReturnType<typeof setTimeout>;
   isDestroyed?: () => boolean;
   updateDiagram?: ReturnType<typeof vi.fn>;
@@ -21,6 +23,10 @@ interface ControllerHarnessOptions {
 function createController(harness: ControllerHarnessOptions = {}) {
   const diagram = {
     get activeProjectId() { return harness.activeProjectId?.() ?? 'project-a'; },
+    diagramInstance: harness.initialDiagram ?? null,
+    dispose: vi.fn(() => { diagram.diagramInstance = null; }),
+    initialize: vi.fn((host: HTMLDivElement) => { diagram.diagramInstance = { div: host }; return true; }),
+    setupDropHandler: vi.fn(),
     disposeOverview: vi.fn(),
     refreshOverview: vi.fn(),
     scheduleOverviewInit: vi.fn(),
@@ -34,9 +40,9 @@ function createController(harness: ControllerHarnessOptions = {}) {
   const isOverviewCollapsed = signal(false);
   const controller = new FlowViewDiagramLifecycleController({
     diagram: diagram as never,
-    diagramRetry: (harness.diagramRetry ?? {}) as never,
+    diagramRetry: ({ resetState: vi.fn(), ...harness.diagramRetry }) as never,
     dragDrop: {} as never,
-    eventRegistration: {} as never,
+    eventRegistration: { registerAllEvents: vi.fn() } as never,
     flowCommand: flowCommand as never,
     isOverviewCollapsed,
     isOverviewVisible: signal(true),
@@ -44,12 +50,12 @@ function createController(harness: ControllerHarnessOptions = {}) {
     isMobile: () => false,
     logger: { warn: vi.fn() },
     overviewDiv: harness.overviewDiv ?? (() => undefined),
-    diagramDiv: () => undefined,
+    diagramDiv: harness.diagramDiv ?? (() => undefined),
     projectTasks: () => [],
     scheduleTimer: harness.scheduleTimer ?? ((callback, delay) => setTimeout(callback, delay)),
     selectMode: {} as never,
     selectedTaskId: signal(null),
-    touch: {} as never,
+    touch: { uninstallDiagramDragGhostListeners: vi.fn(), endDiagramNodeDragGhost: vi.fn(), installDiagramDragGhostListeners: vi.fn() } as never,
     useSvgMinimap,
     zone: {} as never,
     bumpDetailLayoutTick: vi.fn(),
@@ -81,6 +87,46 @@ describe('FlowViewDiagramLifecycleController', () => {
     expect(diagram.syncViewportMetrics).toHaveBeenCalledOnce();
     expect(diagram.refreshOverview).toHaveBeenCalledOnce();
     expect(controller.getOverviewResizeTimer()).toBeNull();
+  });
+
+  it('rebuilds the diagram when responsive layout replaces its canvas host', async () => {
+    vi.useFakeTimers();
+    const original = document.body.appendChild(document.createElement('div'));
+    const mobile = document.createElement('div');
+    const nextDesktop = document.createElement('div');
+    let host = new ElementRef(original);
+    const { controller, diagram } = createController({
+      diagramDiv: () => host,
+      initialDiagram: { div: original },
+    });
+
+    try {
+      original.replaceWith(mobile);
+      host = new ElementRef(mobile);
+      controller.handleResize();
+      await vi.advanceTimersByTimeAsync(301);
+
+      expect(diagram.dispose).toHaveBeenCalledOnce();
+      expect(diagram.initialize).toHaveBeenCalledWith(mobile);
+      expect(diagram.updateDiagram).toHaveBeenCalledOnce();
+      expect(diagram.syncViewportMetrics).not.toHaveBeenCalled();
+
+      controller.handleResize();
+      await vi.advanceTimersByTimeAsync(301);
+      expect(diagram.initialize).toHaveBeenCalledOnce();
+      expect(diagram.syncViewportMetrics).toHaveBeenCalledOnce();
+
+      mobile.replaceWith(nextDesktop);
+      host = new ElementRef(nextDesktop);
+      controller.handleOrientationChange();
+      await vi.advanceTimersByTimeAsync(501);
+      expect(diagram.initialize).toHaveBeenNthCalledWith(2, nextDesktop);
+      expect(diagram.updateDiagram).toHaveBeenCalledTimes(2);
+    } finally {
+      original.remove();
+      mobile.remove();
+      nextDesktop.remove();
+    }
   });
 
   it('cancels an existing overview resize timer when its handle is 0', () => {
