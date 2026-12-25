@@ -64,7 +64,10 @@ describe('flow-link-template.service.ts', () => {
     expect(linkingTool.canStart()).toBe(canStart);
   });
 
-  it('does not let a touch on the node body enter linking mode when an overlapping edge port is discoverable', () => {
+  it.each([
+    { hitPortId: '', canStart: false },
+    { hitPortId: 'T', canStart: true },
+  ])('starts a touch link only when the top hit is the edge port ($hitPortId)', ({ hitPortId, canStart }) => {
     const diagram = new go.Diagram();
     const linkingTool = diagram.toolManager.linkingTool;
     linkingTool.diagram = diagram;
@@ -73,10 +76,13 @@ describe('flow-link-template.service.ts', () => {
       documentPoint: new go.Point(10, 10),
       event: { pointerType: 'touch' },
     });
-    diagram.findObjectAt = (point, navig) => {
+    diagram.findObjectAt = <T extends go.GraphObject>(
+      _point: go.Point,
+      navig?: ((object: go.GraphObject) => T | null) | null,
+    ): T | null => {
       const body = new go.Shape();
-      body.portId = '';
-      if (!navig) return body;
+      body.portId = hitPortId;
+      if (!navig) return body as unknown as T;
       const edge = new go.Shape();
       edge.portId = 'T';
       return navig(edge) ?? null;
@@ -89,7 +95,7 @@ describe('flow-link-template.service.ts', () => {
       make: go.GraphObject.make,
     });
 
-    expect(linkingTool.canStart()).toBe(false);
+    expect(linkingTool.canStart()).toBe(canStart);
   });
 
   it('重复配置 LinkingTool 不应叠加包装链', () => {

@@ -36,8 +36,11 @@ function installCanStartGuard(linkingTool: go.LinkingTool, allowedPortIds: strin
     // default hit target is still the movable node body. Letting LinkingTool
     // win that gesture makes a task drag enter link mode and never emit
     // SelectionMoved. On touch, require the actual hit object to be the port.
-    const input = this.diagram?.firstInput;
-    if (input?.event?.pointerType === 'touch' && !isTouchPortHit(this, allowedPortIds)) {
+    const event = this.diagram?.firstInput.event;
+    const touch = event && (
+      event.type === 'touchstart' || ('pointerType' in event && event.pointerType === 'touch')
+    );
+    if (touch && !isTouchPortHit(this, allowedPortIds)) {
       return false;
     }
     return !!port?.portId && allowedPortIds.includes(port.portId);
