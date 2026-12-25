@@ -280,6 +280,25 @@ describe('real snapshot/queue local mutation crash cuts', () => {
     expect(await newer.queue.restoreQueue(owner)).toEqual(newer.intent.actions);
     expect((await newer.queue.readCompleteLocalMutationJournal(owner))?.entries).toHaveLength(2);
   });
+  it('retains a prepared rebase without activating it when a concurrent snapshot changes its base', async () => {
+    const f = fixture();
+    const expectedCurrent = await commitUnmarkedSnapshot(f.project);
+    const concurrent = await commitUnmarkedSnapshot({ ...f.project, description: 'separate edit' });
+    const result = await commitLocalMutation({
+      projects: [f.project], intent: f.intent, guard: f.guard, runtime: f.runtime, expectedCurrent,
+    });
+
+    expect(result).toMatchObject({ status: 'failed', stage: 'prepared', error: { code: 'restore-stale' } });
+    expect(await f.queue.restoreQueue(owner)).toEqual([]);
+    expect((await f.queue.readCompleteLocalMutationJournal(owner))?.entries).toMatchObject([
+      { phase: 'prepared', intent: { expectedSnapshot: { candidateId: f.intent.expectedSnapshot.candidateId } } },
+    ]);
+    const evidence = await inspect().exportOwner(owner);
+    expect(evidence.current).toMatchObject(concurrent);
+    expect(evidence.candidates).toHaveLength(3);
+    expect(evidence.receipts).toHaveLength(2);
+  });
+
   it('holds a committed prepared intent when its current pointer is missing', async () => {
     const f = fixture();
     const result = await commitLocalMutation({ projects: [f.project], intent: f.intent, guard: f.guard,

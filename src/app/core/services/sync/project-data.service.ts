@@ -469,8 +469,9 @@ export class ProjectDataService {
    */
   reserveLocalMutationSnapshot(
     projects: Project[], ownerUserId: string, marker: QueueBackupLocalMutationSnapshotMarker, candidateId: string,
+    ...baseline: [expectedCurrent?: Parameters<ProjectOfflineSnapshotService['reserveLocalMutationSnapshot']>[4]]
   ): Promise<PreparedLocalMutationSnapshot> {
-    return this.offlineSnapshots.reserveLocalMutationSnapshot(projects, ownerUserId, marker, candidateId);
+    return this.offlineSnapshots.reserveLocalMutationSnapshot(projects, ownerUserId, marker, candidateId, ...baseline);
   }
 
   commitLocalMutationSnapshot(prepared: PreparedLocalMutationSnapshot): Promise<CommittedLocalMutationSnapshotProof> {

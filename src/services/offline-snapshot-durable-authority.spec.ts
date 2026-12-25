@@ -129,6 +129,30 @@ describe('SnapshotDurableAuthority reservation and commit', () => {
 });
 
 describe('SnapshotDurableAuthority resident binding and ordering', () => {
+  it('rejects a rebased snapshot when a newer writer changes its verified baseline', async () => {
+    const a = authority();
+    const b = authority();
+    try {
+      const baseline = await a.reserve(candidate('original baseline'));
+      await a.commit(baseline);
+      const concurrent = await b.reserve(candidate('edit from another writer'));
+      const recovery = await a.reserve(candidate('recovery based on the original baseline'));
+      await b.commit(concurrent);
+      expect(recovery.ordinal).toBeGreaterThan(concurrent.ordinal);
+      const before = await a.exportOwner(owner);
+
+      await expect(a.commit(recovery, { expectedCurrent: baseline })).rejects.toMatchObject({ code: 'restore-stale' });
+
+      expect(await a.exportOwner(owner)).toEqual(before);
+      const rebuilt = await a.reserve(candidate('recovery rebuilt from the verified current projection'));
+      await expect(a.commit(rebuilt, { expectedCurrent: concurrent })).resolves.toMatchObject({ status: 'committed' });
+      await expect(a.commit(rebuilt, { expectedCurrent: concurrent })).resolves.toMatchObject({ status: 'already-committed' });
+    } finally {
+      a.close();
+      b.close();
+    }
+  });
+
   it('is idempotent per binding and fails closed on rebinding', async () => {
     const a = authority(); const b = authority();
     try {
