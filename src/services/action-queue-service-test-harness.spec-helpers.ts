@@ -155,6 +155,9 @@ async function restoreMockDeadLetters(ownerUserId = 'test-user'): Promise<DeadLe
 }
 
 export const mockQueueBackupService = {
+  inspectLocalMutationJournalForReload: vi.fn(async () => ({
+    status: 'clear' as const, reason: 'NO_PREPARED_INTENT' as const, entries: [],
+  })),
   appendDeadLettersStrictly: vi.fn(async (incoming: DeadLetterItem[], ownerUserId = 'test-user', seed: DeadLetterItem[] = []) => {
     const state = getMockQueueBackupOwnerState(ownerUserId);
     const id = `dead-letter-backup:${ownerUserId}`;

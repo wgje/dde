@@ -84,4 +84,32 @@ describe('offline snapshot ordering across isolated realm-local controllers (sha
       expect(JSON.parse((await readPayload())!).projects[0].name).toBe('second instance latest');
     } finally { release(); await first.catch(() => undefined); await second?.catch(() => undefined); heldWrite.mockRestore(); }
   });
+
+  it('a snapshot captured first stays older when its chunk hashing finishes last', async () => {
+    const older = service();
+    const newer = service();
+    let enteredHash!: () => void;
+    let releaseHash!: () => void;
+    const started = new Promise<void>(resolve => { enteredHash = resolve; });
+    const held = new Promise<void>(resolve => { releaseHash = resolve; });
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    const hash = vi.spyOn(crypto.subtle, 'digest').mockImplementationOnce(async (algorithm, data) => {
+      enteredHash();
+      await held;
+      return digest(algorithm, data);
+    });
+    const first = older.saveOfflineSnapshotAndWait([project('old projection')], owner);
+    try {
+      await started;
+      await newer.saveOfflineSnapshotAndWait([project('new projection')], owner);
+      releaseHash();
+      await expect(first).rejects.toBeInstanceOf(OfflineSnapshotWriteDeferredError);
+      expect(JSON.parse((await readPayload())!).projects[0].name).toBe('new projection');
+      expect(JSON.parse(localStorage.getItem(getOfflineSnapshotStorageKey(owner))!).projects[0].name).toBe('new projection');
+    } finally {
+      releaseHash();
+      await first.catch(() => undefined);
+      hash.mockRestore();
+    }
+  });
 });
