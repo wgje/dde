@@ -373,21 +373,23 @@ export class SyncRpcClientService {
         return null;
       }
       const parsed = this.parseProtocolInfo(data);
-      if (parsed) {
-        this.serverProtocol.set(parsed);
-        const accepted = parsed.minProtocolVersion <= this.clientProtocolVersion()
-          && parsed.deploymentEpoch <= this.clientDeploymentEpoch();
-        if (!this.featureEnabled() && accepted) {
-          this.featureEnabled.set(true);
-          this.logger.info(
-            `sync_rpc_auto_enabled: server_min=${parsed.minProtocolVersion}, client=${this.clientProtocolVersion()}, server_epoch=${parsed.deploymentEpoch}, client_epoch=${this.clientDeploymentEpoch()}`,
-          );
-        }
-        if (!accepted) {
-          this.logger.info(
-            `sync_protocol_rejected: server_min=${parsed.minProtocolVersion}, client=${this.clientProtocolVersion()}, server_epoch=${parsed.deploymentEpoch}, client_epoch=${this.clientDeploymentEpoch()}`,
-          );
-        }
+      if (!parsed) {
+        this.recordTransientProtocolProbeFailure('invalid protocol response');
+        return null;
+      }
+      this.serverProtocol.set(parsed);
+      const accepted = parsed.minProtocolVersion <= this.clientProtocolVersion()
+        && parsed.deploymentEpoch <= this.clientDeploymentEpoch();
+      if (!this.featureEnabled() && accepted) {
+        this.featureEnabled.set(true);
+        this.logger.info(
+          `sync_rpc_auto_enabled: server_min=${parsed.minProtocolVersion}, client=${this.clientProtocolVersion()}, server_epoch=${parsed.deploymentEpoch}, client_epoch=${this.clientDeploymentEpoch()}`,
+        );
+      }
+      if (!accepted) {
+        this.logger.info(
+          `sync_protocol_rejected: server_min=${parsed.minProtocolVersion}, client=${this.clientProtocolVersion()}, server_epoch=${parsed.deploymentEpoch}, client_epoch=${this.clientDeploymentEpoch()}`,
+        );
       }
       this.protocolProbeResult = parsed;
       this.protocolProbeTransientFailureAtMs = null;
@@ -1008,15 +1010,16 @@ export class SyncRpcClientService {
     if (!raw || typeof raw !== 'object') return null;
     const obj = raw as Record<string, unknown>;
     const min = obj['minProtocolVersion'];
-    const epoch = obj['deploymentEpoch'];
-    if (typeof min !== 'number') return null;
+    const epoch = obj['deploymentEpoch'] ?? 0;
+    if (typeof min !== 'number' || !Number.isSafeInteger(min) || min < 1
+      || typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) return null;
     const rawCapabilities = obj['capabilities'] ?? obj['supportedCapabilities'];
     const capabilities = Array.isArray(rawCapabilities)
       ? rawCapabilities.filter((value): value is string => typeof value === 'string')
       : undefined;
     return {
       minProtocolVersion: min,
-      deploymentEpoch: typeof epoch === 'number' ? epoch : 0,
+      deploymentEpoch: epoch,
       ...(capabilities === undefined ? {} : { capabilities }),
     };
   }

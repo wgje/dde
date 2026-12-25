@@ -279,6 +279,33 @@ describe('SyncRpcClientService', () => {
     }
   });
 
+  it.each([null, {}, { minProtocolVersion: 0 }, { minProtocolVersion: 1, deploymentEpoch: -1 }])(
+    'retries an invalid successful protocol response %j after cooling down',
+    async invalidProtocol => {
+      vi.useFakeTimers();
+      try {
+        syncRpcEnv().syncRpcEnabled = false;
+        const rpc = vi.fn()
+          .mockResolvedValueOnce({ data: invalidProtocol, error: null })
+          .mockResolvedValueOnce({ data: { minProtocolVersion: 1 }, error: null });
+        const service = buildService(rpc as never);
+
+        await expect(service.checkProtocol()).resolves.toBeNull();
+        expect(service.isProtocolProbeTemporarilyUnavailable()).toBe(true);
+        expect(service.isFeatureEnabled()).toBe(false);
+        await expect(service.checkProtocol()).resolves.toBeNull();
+        expect(rpc).toHaveBeenCalledTimes(1);
+
+        vi.advanceTimersByTime(60_001);
+        await expect(service.checkProtocol()).resolves.toEqual({ minProtocolVersion: 1, deploymentEpoch: 0 });
+        expect(rpc).toHaveBeenCalledTimes(2);
+        expect(service.isFeatureEnabled()).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('checkProtocol 对函数缺失类确定性失败应整会话缓存，冷却窗过后也不重探', async () => {
     vi.useFakeTimers();
     try {
