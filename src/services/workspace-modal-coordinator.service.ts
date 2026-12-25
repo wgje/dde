@@ -512,18 +512,27 @@ export class WorkspaceModalCoordinatorService {
 
   // ── Conflict ───────────────────────────────────────────────────────
 
+  private isDashboardActiveOrLoading(): boolean {
+    return this._dashboardModalRef !== null || this.isModalLoading('dashboard');
+  }
+
   async openConflictModal(data: ConflictData): Promise<void> {
+    // The sync center already owns conflict review and can show the stored evidence.
+    if (this.isDashboardActiveOrLoading() || this.isModalLoading('conflict')) return;
     if (this._conflictModalRef) {
       this.toast.info('冲突窗口已打开', '请先在当前窗口完成处理');
       return;
     }
 
     this._pendingConflict = data;
+    this.setModalLoading('conflict', true);
     try {
       const component = await this.modalLoader.loadConflictModal();
+      // A user may open the sync center while the conflict component is loading.
+      if (this.isDashboardActiveOrLoading()) return;
       const modalRef = this.dynamicModal.open(component, {
         inputs: {
-          conflictData: data,
+          conflictData: this._pendingConflict,
           isResolving: false,
           activeResolution: null,
         },
@@ -556,7 +565,11 @@ export class WorkspaceModalCoordinatorService {
         this._isResolvingConflict = false;
       });
     } catch {
-      this.toast.error('冲突解决组件加载失败', '请刷新页面重试');
+      if (!this.isDashboardActiveOrLoading()) {
+        this.toast.error('冲突解决组件加载失败', '请刷新页面重试');
+      }
+    } finally {
+      this.setModalLoading('conflict', false);
     }
   }
 
