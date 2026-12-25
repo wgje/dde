@@ -35,7 +35,7 @@ import { ProjectOperationConflictService } from './project-operation-conflict.se
 import { Project } from '../models';
 import { type ConflictResolutionPlan } from './conflict-resolution.types';
 import { AUTH_CONFIG } from '../config/auth.config';
-import { EnqueueParams } from './action-queue.types';
+import { EnqueueParams, type ProjectSaveWritePlan } from './action-queue.types';
 import { blockProjectMutation } from './project-operation-write-guard.helpers';
 import {
   localBackupUiRestoreWriterQuiescence,
@@ -46,6 +46,12 @@ interface ProjectOperationSessionContext {
   sessionGeneration: number;
   userId: string | null;
 }
+
+type ProjectMetadataPatch = Partial<Pick<Project, 'name' | 'description' | 'createdDate' | 'flowchartUrl' | 'flowchartThumbnailUrl'>>;
+
+const PROJECT_METADATA_WRITE_PLAN: ProjectSaveWritePlan = {
+  taskUpsertIds: [], taskDeleteIds: [], connectionUpsertIds: [], connectionDeleteIds: [], taskWriteIntents: {},
+};
 
 @Injectable({
   providedIn: 'root'
@@ -125,20 +131,22 @@ export class ProjectOperationService {
     project: Project,
     queueErrorMessage: string,
     sessionContext: ProjectOperationSessionContext,
-    updateProjects?: (projects: Project[]) => Project[],
+    patch: ProjectMetadataPatch,
   ): Promise<{ success: boolean; error?: string }> {
     return this.runProjectStateMutation(sessionContext, async continuation => {
       if (!this.isSessionContextCurrent(sessionContext)) {
         return this.discardStaleProjectOperation(snapshotId);
       }
 
-      const nextProjects = updateProjects?.(this.currentProjects());
+      const updateProjects = (projects: Project[]) => projects.map(current => current.id === project.id
+        ? this.buildLocalProjectForUser({ ...current, ...patch }, project.syncSource === 'synced')
+        : current);
       const failure = await this.prepareProjectUpdateCommit(
         snapshotId,
         project,
         queueErrorMessage,
         sessionContext,
-        nextProjects,
+        () => updateProjects(this.currentProjects()),
         'project-operation.update',
       );
       if (failure) {
@@ -148,13 +156,11 @@ export class ProjectOperationService {
       if (!this.isSessionContextCurrent(sessionContext)) {
         return this.discardStaleProjectOperation(snapshotId);
       }
-      if (updateProjects) {
-        this.projectState.updateProjectsForOwner(
-          sessionContext.userId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
-          updateProjects,
-          continuation,
-        );
-      }
+      this.projectState.updateProjectsForOwner(
+        sessionContext.userId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
+        updateProjects,
+        continuation,
+      );
       this.finalizeDurableLocalProjectMutation(snapshotId, sessionContext.userId);
       return { success: true };
     });
@@ -165,17 +171,13 @@ export class ProjectOperationService {
     project: Project,
     queueErrorMessage: string,
     sessionContext: ProjectOperationSessionContext,
-    nextProjects: Project[] | undefined,
+    nextProjects: () => Project[],
     operation: DurableLocalWriteOperation,
   ): Promise<{ success: false; error: string } | null> {
     const userId = sessionContext.userId;
     const isCloudBackedUser = !!userId && userId !== AUTH_CONFIG.LOCAL_MODE_USER_ID;
     if (!isCloudBackedUser) {
-      return nextProjects
-        ? this.persistProjectSnapshotBeforeCommit(
-          snapshotId, nextProjects, sessionContext, { operation },
-        )
-        : null;
+      return this.persistProjectSnapshotBeforeCommit(snapshotId, nextProjects(), sessionContext, { operation });
     }
 
     const actionId = await this.actionQueue.enqueueDurably({
@@ -185,6 +187,7 @@ export class ProjectOperationService {
       payload: {
         project: { ...project, syncSource: 'synced', pendingSync: true },
         sourceUserId: userId,
+        writePlan: PROJECT_METADATA_WRITE_PLAN,
       },
     });
     if (!this.isSessionContextCurrent(sessionContext)) {
@@ -204,24 +207,13 @@ export class ProjectOperationService {
       return { success: false, error: queueErrorMessage };
     }
 
-    return nextProjects
-      ? this.persistProjectSnapshotBeforeCommit(
-        snapshotId,
-        nextProjects,
-        sessionContext,
-        { queuedActionId: actionId, operation },
-      )
-      : null;
+    return this.persistProjectSnapshotBeforeCommit(
+      snapshotId, nextProjects(), sessionContext, { queuedActionId: actionId, operation },
+    );
   }
 
   private findProject(projectId: string): Project | null {
     return this.projectState.getProjectWithCurrentData(projectId) ?? null;
-  }
-
-  private replaceProjectUpdater(project: Project): (projects: Project[]) => Project[] {
-    return projects => projects.map(current =>
-      current.id === project.id ? project : current
-    );
   }
 
   private buildDeleteQueueAction(projectId: string, userId: string | null): EnqueueParams {
@@ -520,7 +512,10 @@ export class ProjectOperationService {
       updatedProject,
       '离线项目更新队列未能写入',
       sessionContext,
-      this.replaceProjectUpdater(updatedProject),
+      {
+        ...(metadata.description !== undefined ? { description: metadata.description } : {}),
+        ...(metadata.createdDate !== undefined ? { createdDate: metadata.createdDate } : {}),
+      },
     );
   }
 
@@ -554,7 +549,7 @@ export class ProjectOperationService {
       updatedProject,
       '离线项目更新队列未能写入',
       sessionContext,
-      this.replaceProjectUpdater(updatedProject),
+      { name: trimmed },
     );
     return result.success;
   }
@@ -727,7 +722,7 @@ export class ProjectOperationService {
       updatedProject,
       '离线项目更新队列未能写入',
       sessionContext,
-      this.replaceProjectUpdater(updatedProject),
+      { flowchartUrl, flowchartThumbnailUrl: thumbnailUrl },
     );
   }
 
