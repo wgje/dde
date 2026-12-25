@@ -64,6 +64,40 @@ describe('flow-link-template.service.ts', () => {
     expect(linkingTool.canStart()).toBe(canStart);
   });
 
+  it.each([
+    { hitPortId: '', canStart: false },
+    { hitPortId: 'T', canStart: true },
+  ])('starts a touch link only when the top hit is the edge port ($hitPortId)', ({ hitPortId, canStart }) => {
+    const diagram = new go.Diagram();
+    const linkingTool = diagram.toolManager.linkingTool;
+    linkingTool.diagram = diagram;
+    linkingTool.canStart = () => true;
+    diagram.firstInput = Object.assign(new go.InputEvent(), {
+      documentPoint: new go.Point(10, 10),
+      event: { pointerType: 'touch' },
+    });
+    diagram.findObjectAt = <T extends go.GraphObject>(
+      _point: go.Point,
+      navig?: ((object: go.GraphObject) => T | null) | null,
+    ): T | null => {
+      const body = new go.Shape();
+      body.portId = hitPortId;
+      if (!navig) return body as unknown as T;
+      const edge = new go.Shape();
+      edge.portId = 'T';
+      return navig(edge) ?? null;
+    };
+
+    configureLinkingTool({
+      diagram,
+      allowedPortIds: ['T'],
+      freeAngleLinkPoint: () => new go.Point(0, 0),
+      make: go.GraphObject.make,
+    });
+
+    expect(linkingTool.canStart()).toBe(canStart);
+  });
+
   it('重复配置 LinkingTool 不应叠加包装链', () => {
     const diagram = new go.Diagram();
     const linkingTool = diagram.toolManager.linkingTool;

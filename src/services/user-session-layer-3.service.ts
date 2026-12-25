@@ -374,6 +374,20 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
   }
 
 
+  refreshCatalogForUnresolvedProjectRoute(projectId: string): void {
+    const userId = this.currentUserId();
+    if (!userId || userId === AUTH_CONFIG.LOCAL_MODE_USER_ID
+      || this.canAuthoritativelyRejectProjectRoute()
+      || this.isProjectAuthoritativelyAccessible(projectId)
+      || this.projectState.getProject(projectId)
+      || this.projectListMetadataSyncInFlight
+      || isBrowserNetworkSuspendedWindow()) return;
+
+    void this.ensureProjectListMetadataSynced(userId, this.captureCurrentSessionGuard()).catch(error => {
+      this.logger.debug('等待项目清单确认深链接', { error });
+    });
+  }
+
   protected async runProjectListMetadataPrime(userId: string, sessionGuard?: SessionGuardContext): Promise<void> {
     if (!(await this.isSupabaseSessionCurrentForUser(userId, 'primeProjectListMetadataSync:session'))) {
       return;

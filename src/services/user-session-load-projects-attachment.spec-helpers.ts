@@ -140,8 +140,36 @@ export function registerUserSessionLoadProjectsAndAttachmentSpecs(getContext: ()
 
         expect(syncProjectListMetadataSpy).not.toHaveBeenCalled();
         expect(startBackgroundSyncSpy).not.toHaveBeenCalled();
-        expect(context.service.canAuthoritativelyRejectProjectRoute()).toBe(true);
+        expect(context.service.canAuthoritativelyRejectProjectRoute()).toBe(false);
         expect(context.service.isProjectAuthoritativelyAccessible('proj-local')).toBe(true);
+
+        const query = {
+          select: vi.fn().mockReturnThis(),
+          eq: vi.fn().mockReturnThis(),
+          is: vi.fn().mockReturnThis(),
+          order: vi.fn().mockReturnThis(),
+          limit: vi.fn().mockResolvedValue({
+            data: [
+              { id: 'proj-local', title: 'Local Project', owner_id: 'user-1', updated_at: '2026-05-26T00:00:00Z' },
+              { id: 'proj-remote', title: 'Remote Project', owner_id: 'user-1', updated_at: '2026-05-27T00:00:00Z' },
+            ],
+            error: null,
+          }),
+        };
+        context.mockSupabaseClientService.clientAsync.mockResolvedValue({
+          from: vi.fn().mockReturnValue(query),
+        });
+
+        context.service.refreshCatalogForUnresolvedProjectRoute('proj-local');
+        expect(syncProjectListMetadataSpy).not.toHaveBeenCalled();
+        context.service.refreshCatalogForUnresolvedProjectRoute('proj-remote');
+        context.service.refreshCatalogForUnresolvedProjectRoute('proj-remote');
+        expect(context.service.canAuthoritativelyRejectProjectRoute()).toBe(false);
+        await context.flushAsyncWork();
+        expect(syncProjectListMetadataSpy).toHaveBeenCalledOnce();
+        expect(context.service.canAuthoritativelyRejectProjectRoute()).toBe(true);
+        expect(context.service.isProjectAuthoritativelyAccessible('proj-remote')).toBe(true);
+        expect(context.service.isProjectAuthoritativelyAccessible('proj-absent')).toBe(false);
 
         Object.defineProperty(window, 'requestIdleCallback', {
           value: originalRic,

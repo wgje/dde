@@ -20,6 +20,7 @@ describe('projectExistsGuard', () => {
   let userSessionMock: {
     prehydrateFromSnapshot: ReturnType<typeof vi.fn>;
     loadProjects: ReturnType<typeof vi.fn>;
+    refreshCatalogForUnresolvedProjectRoute: ReturnType<typeof vi.fn>;
     canAuthoritativelyRejectProjectRoute: ReturnType<typeof vi.fn>;
     isProjectAuthoritativelyAccessible: ReturnType<typeof vi.fn>;
     startupProjectCatalogStage: ReturnType<typeof vi.fn>;
@@ -54,6 +55,7 @@ describe('projectExistsGuard', () => {
     userSessionMock = {
       prehydrateFromSnapshot: vi.fn().mockReturnValue(false),
       loadProjects: vi.fn().mockResolvedValue(undefined),
+      refreshCatalogForUnresolvedProjectRoute: vi.fn(),
       canAuthoritativelyRejectProjectRoute: vi.fn().mockReturnValue(true),
       isProjectAuthoritativelyAccessible: vi.fn().mockReturnValue(true),
       startupProjectCatalogStage: vi.fn().mockReturnValue('resolved'),
@@ -162,6 +164,7 @@ describe('projectExistsGuard', () => {
     const result = await TestBed.runInInjectionContext(() => projectExistsGuard(route, state));
 
     expect(result).toBe(true);
+    expect(userSessionMock.refreshCatalogForUnresolvedProjectRoute).toHaveBeenCalledWith('project-9');
     expect(routerMock.navigate).not.toHaveBeenCalled();
     expect(toastMock.error).not.toHaveBeenCalled();
   });

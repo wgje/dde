@@ -14,6 +14,10 @@ Project deferred results are classified by their structured project error marker
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 # Sync and Offline Behavior
 
+## Project links during startup
+
+A matching project-manifest watermark can reuse local catalog entries for startup. A partial local catalog cannot establish that a project is missing. Opening an unresolved project link requests the owner-scoped catalog in the background. The app keeps the link while the result is pending and can reject a missing project after a complete catalog read for the current session.
+
 ## Unknown outcome replay fence
 
 When a write times out or is aborted after dispatch, the queue must keep the
