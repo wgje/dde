@@ -18,6 +18,8 @@ Project deferred results are classified by their structured project error marker
 
 A matching project-manifest watermark can reuse local catalog entries for startup. A partial local catalog cannot establish that a project is missing. Opening an unresolved project link requests the owner-scoped catalog in the background. The app keeps the link while the result is pending and can reject a missing project after a complete catalog read for the current session.
 
+An ordinary offline NetworkError from the delta cursor is deferred like a suspended browser request. The last durable cursor is retained and the next online pass retries the read; this path does not create a user-facing sync failure.
+
 ## Unknown outcome replay fence
 
 When a write times out or is aborted after dispatch, the queue must keep the
