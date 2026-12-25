@@ -1120,7 +1120,7 @@ describe('DisasterBackupService', () => {
     expect(localStorage.getItem(key)).toBe(rawFence);
   });
 
-  it('keeps an ActionQueue supersession reservation on the exported RetryQueue row', async () => {
+  it.each([false, true])('preserves a RetryQueue reservation with divergent mirror %s', async divergent => {
     const owner = 'user-1';
     const itemId = '11111111-1111-4111-8111-111111111111';
     const taskId = '22222222-2222-4222-8222-222222222222';
@@ -1148,6 +1148,37 @@ describe('DisasterBackupService', () => {
       actionQueueSupersessions: [reservation],
     };
     localStorage.setItem('nanoflow.retry-queue', JSON.stringify({ version: 1, items: [reserved] }));
+
+    if (divergent) {
+      await seedStore('nanoflow-retry-queue', 1, db => {
+        db.createObjectStore('offline_mutation_queue', { keyPath: 'id' });
+      }, db => new Promise<void>((resolve, reject) => {
+        const transaction = db.transaction('offline_mutation_queue', 'readwrite');
+        transaction.oncomplete = () => resolve();
+        transaction.onerror = () => reject(transaction.error);
+        transaction.objectStore('offline_mutation_queue').put(reserved);
+      }));
+      const olderMirror = JSON.stringify({
+        version: 1, items: [{ ...reserved, actionQueueSupersessions: undefined }],
+      });
+      localStorage.setItem('nanoflow.retry-queue', olderMirror);
+      const service = createLocalBackupService();
+      await expect(service.buildLocalBlob([createProject()], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 0,
+      })).rejects.toMatchObject({ code: 'RETRY_QUEUE_EXPORT_DIVERGENCE' });
+      const evidence = await service.readRetryQueueRawEvidenceForFailure(
+        { ownerUserId: owner, authFence: null }, 'retry-queue-export-divergence',
+      );
+      expect(evidence).toMatchObject({
+        restorable: false, selection: 'none',
+        sources: {
+          indexedDB: { items: [expect.objectContaining({ actionQueueSupersessions: [reservation] })] },
+          localStorage: { items: [expect.not.objectContaining({ actionQueueSupersessions: expect.anything() })] },
+        },
+      });
+      expect(localStorage.getItem('nanoflow.retry-queue')).toBe(olderMirror);
+      return;
+    }
 
     const { payload, blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
       autoBackupEnabled: false, autoBackupIntervalMs: 0,

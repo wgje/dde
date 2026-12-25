@@ -1222,6 +1222,46 @@ describe('ActionQueue cross-queue supersession orchestration', () => {
     )).resolves.toBeNull();
     expect(persistQueueMutationStrictlyForOwner).not.toHaveBeenCalled();
   });
+  it('preserves both copies when an older mirror is missing a committed reservation', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    const harness = await createLoadedRetryQueueHarness();
+    try {
+      const task = createTask('reservation-mirror-drift');
+      task.id = ENTITY_ID;
+      harness.service.add(
+        'task', 'upsert', task, 'project-a', OWNER, undefined, 'task_full_upsert', undefined, RETRY_OPERATION_ID,
+      );
+      expect(await harness.service.persistNow()).toBe(true);
+      const original = harness.service.getItems()[0];
+      const first = reservationForItem(original);
+      const signal = new AbortController().signal;
+      expect(await harness.service.reserveActionQueueSupersession(first, signal)).toBe(true);
+      const mirrorKey = 'nanoflow.retry-queue';
+      const mirror = JSON.parse(localStorage.getItem(mirrorKey)!);
+      delete mirror.items[0].actionQueueSupersessions;
+      const olderMirror = JSON.stringify(mirror);
+      localStorage.setItem(mirrorKey, olderMirror);
+
+      const storage = harness.service as unknown as {
+        initDb(): Promise<IDBDatabase>;
+        readPersistedItems(db: IDBDatabase): Promise<RetryQueueItem[]>;
+      };
+      const db = await storage.initDb();
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const newer = { ...first, token: crypto.randomUUID(), actionId: crypto.randomUUID(),
+          actionOperationId: crypto.randomUUID() };
+        expect(await harness.service.reserveActionQueueSupersession(newer, signal)).toBe(false);
+      }
+
+      expect(harness.service.getItems()[0].actionQueueSupersessions).toEqual([first]);
+      expect((await storage.readPersistedItems(db))[0].actionQueueSupersessions).toEqual([first]);
+      expect(localStorage.getItem(mirrorKey)).toBe(olderMirror);
+    } finally {
+      await harness.teardown();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it('keeps the LS mirror missing and IDB unchanged when a reserve persist fails', async () => {
     vi.stubGlobal('indexedDB', new IDBFactory());
     const harness = await createLoadedRetryQueueHarness();
