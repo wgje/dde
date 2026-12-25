@@ -276,10 +276,10 @@ export function createTaskRecordTrackingConnectionTombstone(connection: Connecti
 }
 
 export function getTaskRecordChangedFields(before: Task, after: Task): string[] {
-  const fields = TRACKED_TASK_FIELDS.filter(field => before[field] !== after[field]);
+  const fields = TRACKED_TASK_FIELDS.filter(field => field !== 'attachments' && before[field] !== after[field]);
 
   if (stringArrayChanged(before.tags, after.tags)) fields.push('tags');
-  if (attachmentsChanged(before, after)) fields.push('attachments');
+  if (jsonFieldChanged(before.attachments, after.attachments)) fields.push('attachments');
   if (jsonFieldChanged(before.attentionMeta ?? null, after.attentionMeta ?? null)) {
     fields.push('attentionMeta');
   }
@@ -560,11 +560,6 @@ function sameUuidIdentity(left: string | null | undefined, right: string | null 
 function stringArrayChanged(before?: string[], after?: string[]): boolean {
   return (before?.length ?? 0) !== (after?.length ?? 0) ||
     (before ?? []).some((value, index) => value !== (after ?? [])[index]);
-}
-
-function attachmentsChanged(before: Task, after: Task): boolean {
-  return (before.attachments?.length ?? 0) !== (after.attachments?.length ?? 0) ||
-    (before.attachments ?? []).some((attachment, index) => attachment.id !== (after.attachments ?? [])[index]?.id);
 }
 
 function jsonFieldChanged(before: unknown, after: unknown): boolean {

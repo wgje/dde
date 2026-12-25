@@ -105,14 +105,20 @@ export function registerTaskRecordTrackingDurableSpecs(
     });
 
     it.each([false, true])('keeps the position action durable, with a project save only when project metadata also changes (%s)', async changesProject => {
-      const project = createProject({ tasks: [createTask({ id: 'position-task', x: 12, y: 20 })] });
+      const project = createProject({ tasks: [
+        createTask({ id: 'position-task', x: 12, y: 20, attachments: [{
+          id: 'attachment-1', type: 'link', name: 'Reference',
+          url: 'https://example.com/reference', createdAt: '2026-06-13T00:00:00.000Z',
+        }] }),
+        createTask({ id: 'unmoved-task', attachments: [] }),
+      ] });
       context.mockProjectState().activeProject.mockReturnValue(project);
       context.mockProjectState().updateProjects.mockImplementation((fn: (projects: Project[]) => Project[]) => fn([project]));
 
       await expect(context.service().recordAndUpdateDurably(current => ({
         ...current,
         name: changesProject ? 'Renamed while moving' : current.name,
-        tasks: current.tasks.map(task => ({ ...task, x: 42, y: 55 })),
+        tasks: current.tasks.map(task => task.id === 'position-task' ? { ...task, x: 42, y: 55 } : task),
       }), { updateType: 'position' })).resolves.toBe(true);
 
       expect(context.mockActionQueue().enqueueDurably).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
@@ -123,7 +129,10 @@ export function registerTaskRecordTrackingDurableSpecs(
       }));
       expect(context.mockActionQueue().notifyCommittedLocalMutation).toHaveBeenCalledOnce();
       expect(context.mockSyncCoordinator().saveOfflineSnapshotAndWait).toHaveBeenCalledWith(
-        [expect.objectContaining({ tasks: [expect.objectContaining({ id: 'position-task', x: 42, y: 55 })] })],
+        [expect.objectContaining({ tasks: [
+          expect.objectContaining({ id: 'position-task', x: 42, y: 55, attachments: project.tasks[0].attachments }),
+          expect.objectContaining({ id: 'unmoved-task', attachments: [] }),
+        ] })],
         'test-user',
       );
       if (changesProject) {
