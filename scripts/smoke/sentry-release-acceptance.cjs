@@ -40,6 +40,7 @@ async function main() {
     const page = await context.newPage();
     await page.addInitScript(() => {
       window.__nanoflowSentryProbeBootstrap = false;
+      window.__nanoflowSentryProbeCaptured = false;
       window.addEventListener('nanoflow:bootstrap-complete', () => {
         window.__nanoflowSentryProbeBootstrap = true;
       }, { once: true });
@@ -55,6 +56,9 @@ async function main() {
         throw new Error(`Release acceptance page returned ${response?.status() ?? 'no response'}`);
       }
       await page.waitForFunction(() => window.__nanoflowSentryProbeBootstrap === true, null, { timeout: 45_000 });
+      if (sampleIndex === 0) {
+        await page.waitForFunction(() => window.__nanoflowSentryProbeCaptured === true, null, { timeout: 60_000 });
+      }
       await page.locator('body').click({ position: { x: 12, y: 12 } });
       await page.evaluate(() => {
         const shift = document.createElement('div');
@@ -62,7 +66,7 @@ async function main() {
         shift.style.cssText = 'height:240px;width:100%;display:block';
         document.body.prepend(shift);
       });
-      await page.waitForTimeout(sampleIndex === 0 ? 8_000 : 3_500);
+      await page.waitForTimeout(sampleIndex === 0 ? 3_500 : 3_000);
       if (sampleIndex === 0) {
         strippedSearch = await page.evaluate(() => window.location.search);
         if (strippedSearch.includes('nanoflow_sentry_')) {
