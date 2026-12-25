@@ -631,7 +631,9 @@ export class TaskRecordTrackingService {
     }
 
     const taskQueueOwnsPosition = input.preCommit.notifyCommittedQueue === true && input.taskActionsCoverPosition;
-    if (!this.undoService.isProcessing && !taskQueueOwnsPosition) {
+    if (taskQueueOwnsPosition) {
+      this.protectCommittedPositionFields(input.afterProject, input.beforeTaskMap);
+    } else if (!this.undoService.isProcessing) {
       this.trackChanges(
         input.beforeTaskMap,
         input.beforeConnectionMap,
@@ -654,6 +656,16 @@ export class TaskRecordTrackingService {
         input.afterProject,
         input.ownerUserId,
       );
+    }
+  }
+
+  private protectCommittedPositionFields(project: Project, beforeTaskMap: ReadonlyMap<string, Task>): void {
+    for (const task of project.tasks) {
+      const before = beforeTaskMap.get(task.id);
+      if (!before) continue;
+      for (const field of getTaskRecordChangedFields(before, task)) {
+        this.changeTracker.lockTaskField(task.id, project.id, field);
+      }
     }
   }
 

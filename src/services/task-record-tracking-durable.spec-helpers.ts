@@ -132,6 +132,8 @@ export function registerTaskRecordTrackingDurableSpecs(
         );
       } else {
         expect(context.mockChangeTracker().trackTaskUpdate).not.toHaveBeenCalled();
+        expect(context.mockChangeTracker().lockTaskField).toHaveBeenCalledWith('position-task', project.id, 'x');
+        expect(context.mockChangeTracker().lockTaskField).toHaveBeenCalledWith('position-task', project.id, 'y');
       }
       expect(context.mockSyncCoordinator().markLocalChanges).toHaveBeenCalledTimes(changesProject ? 1 : 0);
       expect(context.mockSyncCoordinator().schedulePersist).toHaveBeenCalledTimes(changesProject ? 1 : 0);

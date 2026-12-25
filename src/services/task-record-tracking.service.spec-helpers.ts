@@ -165,6 +165,7 @@ export function createTaskRecordTrackingSpecHarness(): TaskRecordTrackingSpecHar
   const mockChangeTracker = {
     trackTaskCreate: vi.fn(),
     trackTaskUpdate: vi.fn(),
+    lockTaskField: vi.fn(),
     trackTaskDelete: vi.fn(),
     trackConnectionCreate: vi.fn(),
     trackConnectionUpdate: vi.fn(),
