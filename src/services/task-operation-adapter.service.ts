@@ -290,8 +290,6 @@ export class TaskOperationAdapterService {
     const project = this.projectState.activeProject();
     if (project) {
       this.undoService.endBatch(project);
-      this.syncCoordinator.markLocalChanges('position');
-      this.syncCoordinator.schedulePersist();
     }
   }
 

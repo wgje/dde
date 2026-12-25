@@ -92,6 +92,13 @@ type RecordDurableCommitInput = {
 };
 type PreparedRecordDurableCommit = { localOnlySnapshot: true | 'already-persisted'; notifyCommittedQueue?: boolean };
 
+function hasOnlyTaskStructureUpdates(before: Project, after: Project, actions: EnqueueParams[]): boolean {
+  return actions.length > 0 && actions.every(action =>
+    action.entityType === 'task' && action.type === 'update'
+    && 'writeIntent' in action.payload && action.payload.writeIntent === 'task_structure_update'
+  ) && JSON.stringify({ ...before, tasks: [] }) === JSON.stringify({ ...after, tasks: [] });
+}
+
 @Injectable({
   providedIn: 'root'
 })
@@ -401,6 +408,7 @@ export class TaskRecordTrackingService {
         afterProject, beforeTaskMap, beforeConnectionMap,
         context.ownerUserId, options.structureRestore, options.structureTaskOnlyRestore,
       );
+      const taskActionsCoverPosition = updateType === 'position' && hasOnlyTaskStructureUpdates(project, afterProject, outboxActions);
       const preCommit = await this.prepareDurableCommit({
         afterProject,
         beforeConnectionMap, beforeTaskMap, outboxActions,
@@ -425,6 +433,7 @@ export class TaskRecordTrackingService {
         preCommit,
         targetProjectId,
         updateType,
+        taskActionsCoverPosition,
       });
       return this.isRecordUpdateContextCurrent(context) && (!context.requireCurrentUiOwner
         || this.projectState.isActiveProjectOwnerCurrent(context.uiOwner));
@@ -609,6 +618,7 @@ export class TaskRecordTrackingService {
     preCommit: { localOnlySnapshot: true | 'already-persisted'; notifyCommittedQueue?: boolean };
     targetProjectId: string;
     updateType: NonNullable<RecordAndUpdateDurablyOptions['updateType']>;
+    taskActionsCoverPosition: boolean;
   }): Promise<void> {
     if (input.options.recordUndo !== false && !this.undoService.isProcessing) {
       this.recordDurableUndoAction(
@@ -632,8 +642,11 @@ export class TaskRecordTrackingService {
       // Queue view was conditionally published at seal; wake processing only after ProjectState/undo.
       this.actionQueue.notifyCommittedLocalMutation();
     }
-    this.syncCoordinator.markLocalChanges(input.updateType);
-    this.syncCoordinator.schedulePersist();
+    // A sealed task-only position edit already has its durable cloud write.
+    if (!input.preCommit.notifyCommittedQueue || !input.taskActionsCoverPosition) {
+      this.syncCoordinator.markLocalChanges(input.updateType);
+      this.syncCoordinator.schedulePersist();
+    }
     if (input.preCommit.localOnlySnapshot !== 'already-persisted') {
       await this.persistImmediateOfflineSnapshot(
         input.targetProjectId,

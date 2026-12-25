@@ -215,7 +215,7 @@ const mockChangeTrackerService = {
   trackTaskUpdate: vi.fn(),
   lockTaskField: vi.fn(),
 };
-const mockUndoService = { clearHistory: vi.fn() };
+const mockUndoService = { clearHistory: vi.fn(), beginBatch: vi.fn(), endBatch: vi.fn() };
 const mockUiStateService = { 
   isEditing: false, 
   isMobile: vi.fn(() => false),
@@ -351,6 +351,19 @@ describe('TaskOperationAdapterService - moveTaskToStage', () => {
     mockActionQueueService.enqueueDurably.mockResolvedValue('queued-action-1');
     mockActionQueueService.enqueueDurablyForOwner.mockClear();
     mockAuthService.currentUserId.mockReturnValue('user-1');
+  });
+
+  it('closes the undo batch without scheduling a second project save after durable positions', async () => {
+    service.beginPositionBatch();
+    await expect(service.updateTaskPositionWithRankSync(task1.id, 24, 48)).resolves.toBe(true);
+    await expect(service.updateTaskPositionWithRankSync(task2.id, 36, 72)).resolves.toBe(true);
+    service.endPositionBatch();
+
+    expect(mockUndoService.beginBatch).toHaveBeenCalledWith(project);
+    expect(mockUndoService.endBatch).toHaveBeenCalledWith(project);
+    expect(mockTaskOperationService.updateTaskPositionWithRankSyncDurably).toHaveBeenCalledTimes(2);
+    expect(mockSyncCoordinatorService.markLocalChanges).not.toHaveBeenCalled();
+    expect(mockSyncCoordinatorService.schedulePersist).not.toHaveBeenCalled();
   });
 
   registerTaskOperationAdapterGuardSpecs({
