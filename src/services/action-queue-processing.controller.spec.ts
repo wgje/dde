@@ -131,6 +131,46 @@ function createHarness(options: HarnessOptions = {}): {
   };
 }
 
+describe('pending RetryQueue supersession', () => {
+  it('can drain an independent task while preserving the held action and dependent work', async () => {
+    const { controller, deps, processor, action } = createHarness({ withProcessor: true });
+    const taskPayload = (taskId: string) => ({
+      ...(action.payload as import('./action-queue.types').TaskPayload),
+      task: { ...(action.payload as import('./action-queue.types').TaskPayload).task, id: taskId },
+      projectId: 'project-a',
+      sourceUserId: 'test-user',
+      writeIntent: 'task_structure_update' as const,
+    });
+    const held = createMockAction({ id: 'held', entityId: 'task-a', payload: taskPayload('task-a') });
+    held.retryQueueSupersessions = [{
+      token: 'reservation', ownerUserId: 'test-user', entityType: 'task',
+      entityId: held.entityId, actionId: held.id, actionOperationId: held.operationId,
+      retryItems: [{ id: 'retry', operationId: 'operation' }],
+    }];
+    const dependent = createMockAction({ id: 'dependent', entityId: 'task-a', payload: taskPayload('task-a') });
+    const metadata = createMockAction({
+      id: 'metadata', entityId: 'project-a', entityType: 'project',
+      payload: { project: { id: 'project-a' }, sourceUserId: 'test-user',
+        writePlan: { taskUpsertIds: [], taskDeleteIds: [], connectionUpsertIds: [], connectionDeleteIds: [] },
+      } as QueuedAction['payload'],
+    });
+    const independent = createMockAction({ id: 'independent', entityId: 'task-b', payload: taskPayload('task-b') });
+    const settle = vi.fn(async (current: QueuedAction) => current.id === held.id ? null : current);
+    deps.settleRetrySupersession = settle;
+    deps.pendingActions.set([held, dependent, metadata, independent]);
+
+    await controller.processQueue();
+    expect(processedIds(processor)).toEqual([independent.id]);
+    expect(settle.mock.calls.map(([current]) => current.id)).toEqual([held.id, independent.id]);
+    expect(deps.pendingActions()).toContainEqual(held);
+
+    deps.pendingActions.set([held, { ...metadata, payload: { project: { id: 'project-a' } } as QueuedAction['payload'] }, independent]);
+    processor.mockClear();
+    await controller.processQueue();
+    expect(processor).not.toHaveBeenCalled();
+  });
+});
+
 function processedIds(processor: ReturnType<typeof vi.fn>): string[] {
   return processor.mock.calls.map(([candidate]) => (candidate as QueuedAction).id);
 }

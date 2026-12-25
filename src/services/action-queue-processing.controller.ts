@@ -27,7 +27,7 @@ import {
   type QueueProcessContext,
   type QueueProcessor,
 } from './action-queue-processing.types';
-import type { QueuedAction, TaskPayload } from './action-queue.types';
+import { isStructuralTaskPayload, type QueuedAction, type TaskPayload } from './action-queue.types';
 
 type RequiredLeaseResult = ActionQueueSyncWriterLeaseHandle | 'retry-later' | null;
 
@@ -675,6 +675,7 @@ export class ActionQueueProcessingController {
       queue: queueSnapshot,
       actionsToProcess,
       failedCreateEntities: new Set<string>(),
+      deferredSupersessionTaskIds: new Set<string>(),
       passStartedAt: Date.now(),
       attemptedActionCount: 0,
       examinedActionIds: new Set<string>(),
@@ -771,6 +772,11 @@ export class ActionQueueProcessingController {
       return { skip: true, reason: 'persistence-failed', detail: 'storage-frozen' };
     }
 
+    if (context.deferredSupersessionTaskIds.size > 0
+      && !this.isIndependentOfDeferredSupersession(action, context)) {
+      return { skip: true, reason: 'stale', detail: 'supersession-dependent-work' };
+    }
+
     const decision = getQueuedActionSkipDecision({
       action,
       currentPendingActions: this.deps.pendingActions(),
@@ -793,6 +799,36 @@ export class ActionQueueProcessingController {
       default:
         return { skip: true, reason: 'stale', detail: String(decision.reason) };
     }
+  }
+
+  private scopedOrdinaryTaskUpdate(action: QueuedAction, owner: string): TaskPayload | null {
+    const payload = action.payload as TaskPayload | undefined;
+    return action.entityType === 'task' && action.type === 'update'
+      && !action.localHandoff && !isStructuralTaskPayload(payload)
+      && payload?.sourceUserId === owner && payload.task?.id === action.entityId
+      && typeof payload.projectId === 'string' && payload.projectId.length > 0
+      && !payload.task.deletedAt && payload.writeIntent !== 'task_soft_delete'
+      ? payload : null;
+  }
+
+  private isIndependentOfDeferredSupersession(action: QueuedAction, context: QueueProcessContext): boolean {
+    const payload = this.scopedOrdinaryTaskUpdate(action, context.processOwnerUserId);
+    if (!payload || action.retryQueueSupersessions?.length
+      || context.deferredSupersessionTaskIds.has(action.entityId)) return false;
+
+    return !this.deps.pendingActions().some(candidate => {
+      if (candidate.entityType === 'project' && candidate.entityId === payload.projectId) {
+        if (candidate.type !== 'update' || candidate.localHandoff || !('writePlan' in candidate.payload)) return true;
+        const plan = candidate.payload.writePlan;
+        return !Array.isArray(plan?.taskUpsertIds) || !Array.isArray(plan?.taskDeleteIds)
+          || plan.taskUpsertIds.includes(action.entityId) || plan.taskDeleteIds.includes(action.entityId)
+          || ('taskIdsToDelete' in candidate.payload
+            && candidate.payload.taskIdsToDelete?.includes(action.entityId) === true);
+      }
+      if (candidate.entityType !== 'task' || !isStructuralTaskPayload(candidate.payload)) return false;
+      return !('projectId' in candidate.payload) || !candidate.payload.projectId
+        || candidate.payload.projectId === payload.projectId;
+    });
   }
 
   private async handleMissingActionProcessor(
@@ -883,7 +919,15 @@ export class ActionQueueProcessingController {
       : action;
     if (!settledAction) {
       this.recordBlocked(result, action, 'stale', 'supersession-null');
-      return true;
+      if (!this.scopedOrdinaryTaskUpdate(action, context.processOwnerUserId)
+        || !action.retryQueueSupersessions?.length || this.activePersistenceFence?.() !== true) {
+        return true;
+      }
+      context.deferredSupersessionTaskIds.add(action.entityId);
+      // Recheck the held predecessor if the pass continues under a fresh lease.
+      context.examinedActionIds.delete(action.id);
+      pushStartupTrace('action_queue.processing_supersession_deferred', { entityType: action.entityType });
+      return false;
     }
     if (settledAction.localHandoff && (!context.leaseSignal
       || this.activeWriterLease?.handle?.mode === 'memory-only')) {
