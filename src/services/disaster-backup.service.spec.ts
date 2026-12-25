@@ -23,6 +23,7 @@ import { QueueBackupService } from './queue-backup.service';
 import { ToastService } from './toast.service';
 import { createMockDestroyRef } from '../test-setup.mocks';
 import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
+import { buildRetryQueueRemovalFenceStorageKey } from '../utils/retry-queue-removal-fence';
 import type { RetryQueueSupersessionReservation } from './action-queue.types';
 import { createRetryQueueServiceSpecHarness, resetRetryQueueServiceSpecEnvironment } from '../app/core/services/sync/retry-queue-service.spec-fixture';
 import { createOfflineCommandStore } from './sync/offline-command-store';
@@ -1035,6 +1036,44 @@ describe('DisasterBackupService', () => {
       resetRetryQueueServiceSpecEnvironment();
     }
   });
+  it('exports the retained retry row and pending removal evidence together', async () => {
+    const item: RetryQueueItem = {
+      id: crypto.randomUUID(),
+      type: 'task',
+      operation: 'delete',
+      data: { id: crypto.randomUUID(), baseUpdatedAt: '2026-12-12T00:00:05.000Z' },
+      projectId: 'project-1',
+      sourceUserId: 'user-1',
+      operationId: crypto.randomUUID(),
+      createdAt: Date.now(),
+      retryCount: 0,
+    };
+    const fence = {
+      schemaVersion: 1,
+      ownerUserId: 'user-1',
+      queueId: item.id,
+      digest: 'd'.repeat(64),
+      generation: 1,
+      state: 'pending' as const,
+      recordedAt: Date.now(),
+    };
+    const key = buildRetryQueueRemovalFenceStorageKey(fence);
+    const raw = JSON.stringify(fence, null, 2);
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify({ version: 1, items: [item] }));
+    localStorage.setItem(key, raw);
+
+    const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 0,
+    });
+
+    const serialized = JSON.parse(await blob.text()) as BackupData;
+    expect(serialized.localState?.retryQueue).toContainEqual(item);
+    expect(serialized.localState?.retryQueueRemovalFenceJournal).toMatchObject({
+      entries: [{ storageKey: key, raw, record: fence }],
+    });
+    expect(localStorage.getItem(key)).toBe(raw);
+  });
+
   it('keeps an ActionQueue supersession reservation on the exported RetryQueue row', async () => {
     const owner = 'user-1';
     const itemId = '11111111-1111-4111-8111-111111111111';

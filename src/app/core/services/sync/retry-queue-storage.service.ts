@@ -425,7 +425,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     return { clean: raw, dirtyKeys: [] };
   }
 
-  private readRawLocalStorageItemsForPendingConfirmation(): PersistedRetryQueueItem[] | null {
+  protected readRawLocalStorageItemsForPendingConfirmation(): PersistedRetryQueueItem[] | null {
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(this.STORAGE_KEY);
     if (raw === null) return [];
