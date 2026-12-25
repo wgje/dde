@@ -18,9 +18,10 @@ export function computeFlowNodeLocation(
     parentId?: unknown;
     canonicalStage?: unknown;
     canonicalParentId?: unknown;
+    canonicalPosition?: unknown;
   }>,
   newNodeIndex: number,
-  canonicalTask: Pick<Task, 'stage' | 'parentId'> = task,
+  canonicalTask: Pick<Task, 'stage' | 'parentId' | 'x' | 'y'> = task,
 ): string {
   const existingNode = existingNodeMap.get(task.id);
   const topologyChanged = existingNode !== undefined && (
@@ -28,6 +29,12 @@ export function computeFlowNodeLocation(
     || 'parentId' in existingNode && ('canonicalParentId' in existingNode ? existingNode.canonicalParentId : existingNode.parentId) !== canonicalTask.parentId
   );
 
+  // GoJS updates loc during gestures. Compare the incoming projection with the
+  // last applied durable coordinates so remote moves can replace that live loc.
+  const canonicalPosition = `${canonicalTask.x} ${canonicalTask.y}`;
+  if (typeof existingNode?.canonicalPosition === 'string' && existingNode.canonicalPosition !== canonicalPosition) {
+    return canonicalPosition;
+  }
   if (!topologyChanged && typeof existingNode?.loc === 'string' && existingNode.loc.length > 0) {
     return existingNode.loc;
   }

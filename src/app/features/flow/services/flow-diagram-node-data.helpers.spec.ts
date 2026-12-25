@@ -81,6 +81,15 @@ describe('flow diagram node data helpers', () => {
     )).toBe('320 240');
   });
 
+  it('uses changed durable coordinates even when the node stayed in the same stage', () => {
+    const existing = new Map([
+      ['existing', { loc: '10 20', stage: 1, parentId: null, canonicalPosition: '10 20' }],
+    ]);
+
+    expect(computeFlowNodeLocation(task('existing', { x: 40, y: 50 }), existing, 0)).toBe('40 50');
+    expect(computeFlowNodeLocation(task('existing', { x: 0, y: 0 }), existing, 0)).toBe('0 0');
+  });
+
   it('uses the current stage slot when parent changes without stored coordinates', () => {
     const existingNodeMap = new Map([
       ['moved-parent', { loc: '10 20', stage: 2, parentId: 'old-parent' }],

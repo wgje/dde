@@ -50,6 +50,7 @@ export interface GoJSNodeData {
   rank?: number;
   /** Canonical topology keeps display-only archive promotion from relocating nodes. */
   canonicalStage?: number | null;
+  canonicalPosition?: string;
   canonicalParentId?: string | null;
   loc: string;
   color: string;
@@ -308,7 +309,7 @@ export class FlowDiagramConfigService {
         displayId: compressFlowDisplayId(resolveFlowDisplayId(task, resolvedDisplayIds)),
         stage: task.stage,
         parentId: task.parentId,
-        canonicalStage: canonical.stage, canonicalParentId: canonical.parentId,
+        canonicalStage: canonical.stage, canonicalParentId: canonical.parentId, canonicalPosition: `${canonical.x} ${canonical.y}`,
         status: task.status,
         rank: task.rank,
         loc,

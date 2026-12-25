@@ -114,6 +114,8 @@ FlowTemplateService -> flow-template-events.ts -> FlowEventService
 
 Flow view must not mutate sync or persistence behavior directly. It should emit domain-level events that services handle.
 
+The Flow model tracks the last applied task coordinates separately from GoJS's live drag coordinates. Both coordinates are included in the projection fingerprint because a reconciled task can move without a new timestamp. Once the same project is ready, a coordinate-only reconciliation updates the graph on the existing canvas without rerunning viewport initialization.
+
 Tree traversal must be iterative and capped by `FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH = 100`.
 
 ## Persistence Architecture
