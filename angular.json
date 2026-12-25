@@ -42,6 +42,12 @@
           "configurations": {
             "production": {
               "aot": true,
+              "sourceMap": {
+                "scripts": true,
+                "styles": false,
+                "hidden": true,
+                "vendor": true
+              },
               "outputHashing": "all",
               "serviceWorker": "ngsw-config.json",
               "optimization": {

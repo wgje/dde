@@ -211,4 +211,6 @@ npm run docs:validate
 > **Sentry release identity**
 > Git-backed Cloudflare Pages builds use `CF_PAGES_COMMIT_SHA` as the release identity. Do not rely on a stale project-level `NG_APP_SENTRY_RELEASE`; the generated `version.json` must report `sentryRelease` equal to `gitSha` for production.
 
-> 生产 push 由 Cloudflare Pages Git 集成执行页面部署；GitHub Actions 仍会为同一 commit 上传私有 Sentry sourcemap，不会重复上传页面。
+> 生产 `main` push 由 GitHub Actions 构建并通过 Cloudflare Pages Direct Upload 发布同一份产物；Cloudflare Git 集成只用于 preview。这样私有 Source Map、Debug ID、公开 JavaScript 与部署 URL 都绑定同一 receipt，避免两套生产构建产生不同字节。
+>
+> Actions 会校验暂存 receipt 与公开 JavaScript，上传 release commit 和私有地图，记录 deploy 并 finalize，再运行受控浏览器 probe、读取 Sentry API 验证源码还原、Span/日志/指标关联、核心 Web Vitals、dropped policy 与告警触发。生产验收 receipt 保留为 Actions artifact；缺少任一项时工作流失败。

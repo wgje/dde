@@ -11,19 +11,26 @@ source_paths:
   - src/services/sentry-lazy-loader.service.ts
   - src/services/sentry-metrics-policy.ts
   - src/services/web-vitals.service.ts
-  - vercel.json
-  - .github/workflows/vercel-prebuilt-recovery.yml
+  - scripts/prepare-sentry-artifacts.cjs
+  - scripts/check-deployed-sentry-assets.cjs
+  - scripts/verify-sentry-release-quality.cjs
+  - scripts/smoke/sentry-release-acceptance.cjs
+  - .github/workflows/deploy-cloudflare-pages.yml
 ---
 
 # Operations and Security
 
 ## Sentry coverage and budget
 
-Production uses `sampleRate: 1` for error events, bounded offline diagnostic storage, and a 5% transaction trace sample. `captureMessage` events explicitly enable `attachStacktrace` so caught sync decisions retain a source-mappable call site; operational logs and Application Metrics remain allow-listed and budgeted. Sentry DSN validation is performed in CI, private sourcemaps upload before a production deployment, and sourcemaps are rejected from the public artifact. An empty Sentry search is not proof of no error: check dropped-event outcomes and client-side filters.
+Production uses `sampleRate: 1` for error events and bounded offline diagnostic storage. Tracing uses streamed spans (`traceLifecycle: 'stream'`) with flow-specific `tracesSampler` values: page load/navigation 50%, recovery/retry/manual sync 100%, Supabase/API requests 25%, ordinary work 5%, and static resources excluded. `SentryLazyLoaderService.traceOperation()` creates root-capable spans, and streamed spans are sanitized through `withStreamedSpan`. Span names normalize Supabase routes and remove identifiers, query values, and payloads. A successful trace search must still check `no_parent_span` and other dropped-event reasons; an empty Sentry search is not proof of no error.
+
+Production builds inject Debug IDs, stage JavaScript plus private Source Maps outside the public tree, remove all public `.map` files, refresh the service-worker manifest, and write `.tmp/sentry-artifacts.receipt.json`. Runtime `Sentry.init()` binds the same release and deployment `dist` that private map upload uses. CI verifies that receipt before deployment, verifies public JavaScript Debug IDs and full-file SHA-256 values after deployment, attaches local commits and private maps to the exact release/dist, records the deployment, and finalizes the release only after deployment exists. A CDN that ignores `Range` may return full JavaScript only after a bounded read and exact receipt SHA-256 match; if the CDN honors `Range`, CI checks the Debug ID tail and still reads one bounded full body for SHA verification. The controlled browser acceptance probe performs 20 production page loads, and `verify-sentry-release-quality.cjs` requires source-mapped TypeScript frames, linked cause, root/child Span correlation, structured log and metric correlation, at least 20 samples for each core Web Vital, computed P50/P95/P99 summaries, dropped-event policy, and alert dispatch. Any missing evidence fails the release gate.
 
 A module fetch failure that reaches the terminal startup screen keeps its Sentry error event under the normal event budget. The startup entry supplies its fatal recovery classification. Automatically recovered imports and unclassified asset-load noise continue through the existing filter.
 
-Application Metrics require `@sentry/angular >= 10.25.0`; the lockfile currently resolves 10.57.0 and uses the existing `Sentry.init()` lifecycle. Metric names, types, units, value bounds, and low-cardinality attributes are defined in `src/services/sentry-metrics-policy.ts`. `beforeSendMetric` drops unregistered names and type/unit mismatches and strips enriched `user.*`, Replay IDs, tokens, task identifiers, and arbitrary attributes. SDK-created metrics are best-effort: pre-initialization calls are capped at 50, failures never affect business operations, and an empty `search_metrics` result is a coverage observation rather than proof that no metric was produced.
+Application Metrics and streamed spans require `@sentry/angular >= 10.66.0`; the lockfile pins 10.77.1 and uses the existing `Sentry.init()` lifecycle. Metric names, types, units, value bounds, and low-cardinality attributes are defined in `src/services/sentry-metrics-policy.ts`. Supported metric families are Web Vitals, resume recovery, `sync.round_duration_ms`, `sync.round_total`, and `operation.expected_state_total`. `beforeSendMetric` drops unregistered names and type/unit mismatches and strips enriched `user.*`, Replay IDs, tokens, task identifiers, and arbitrary attributes. SDK-created metrics are best-effort: pre-initialization calls are capped at 50, failures never affect business operations, and an empty `search_metrics` result is a coverage observation rather than proof that no metric was produced.
+
+Expected states such as remote-newer conflicts, stale skips, optimistic conflicts, rate limits, offline handling, cancellation, and retryable intermediate states call `captureExpectedState()`. They emit an allow-listed warning log and metric without creating an Issue. Pending sync reconciliation and poor Web Vitals thresholds are deduplicated warning logs, and filtered offline/cancellation exceptions are converted to the same expected-state telemetry in `beforeSend`. Uncaught errors, terminal persistence failures, final retry exhaustion, and resource-load failures remain error events. Error fingerprints contain only `nanoflow + surface + operation + exception class/error code + release family`, and raw `[object Object]` or identifier-bearing messages are rejected or redacted.
 
 NanoFlow's cloud features rely on Supabase and static frontend deployment. Security and recoverability are part of the core architecture.
 
@@ -33,11 +40,9 @@ Recommended deployment target:
 
 - Cloudflare Pages Direct Upload through GitHub Actions
 
-Supported or fallback targets:
+Current production target:
 
-- Vercel
-- Netlify
-- Railway
+- Cloudflare Pages
 
 Vercel Git-triggered deployments are paused in `vercel.json` with
 `git.deploymentEnabled: false`. This disables automatic deployments for all
@@ -118,12 +123,14 @@ Application Metrics reuse that lazy loader. Web Vitals send allowlisted `browser
 
 Use categorized logging and breadcrumbs for:
 
-- sync transitions
+- sync transitions and retry rounds
 - cloud load failures
-- conflict handling
+- conflict handling, with expected conflicts recorded as structured logs rather than Issues
 - IndexedDB integrity failures
 - permission denied isolation
 - recovery events
+
+`captureException()` normalizes non-Error throws into real `Error` objects with readable messages, stacks, and redacted causes. It preserves allow-listed stable error codes as `errorCode` so fingerprints and Sentry filters do not depend on random IDs or object coercion.
 
 Global error severity levels:
 

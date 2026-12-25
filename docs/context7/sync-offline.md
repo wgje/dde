@@ -263,6 +263,10 @@ sync-status warning must call this a remote-newer conflict, not data loss, and i
 download action must export complete pending actions and dead-letter payloads.
 Do not dismiss the dead letter or clear browser storage automatically.
 
+Remote-newer, deleted-remote-newer, local optimistic conflicts, stale delete skips, and conservative merge skips are expected outcomes. They call `SentryLazyLoaderService.captureExpectedState()` with an allow-listed operation and status, emit `operation.expected_state_total` plus a structured warning Log, and do not create a Sentry Issue. The original conflict evidence and local intent still stay persisted for user recovery. Terminal persistence failure, replay exhaustion, unclassified rejection, and permission failure remain error events.
+
+Retry queue rounds run inside `runObservedRetryQueueRound()` and `SentryLazyLoaderService.traceOperation('sync.retry_queue', 'sync.round')`. Each completed round emits `sync.round_duration_ms` and `sync.round_total` with only `trigger=manual|auto` and `result=success|partial|blocked|failed`. Child Supabase requests inherit the active root Span so performance queries preserve parent-child relationships instead of dropping `no_parent_span`.
+
 Full and compact-expanded sync panels must provide the same retained-focus conflict explanation and ActionQueue export as the embedded panel. The export includes complete queued operations, not account-wide project entities, sync cursors or attachments.
 
 Queue recovery is a prerequisite for claiming cloud-save status, not a prerequisite for editing. Sync status subscribes to the current-owner ActionQueue storage load state and retains neutral/unknown status until loaded; an empty in-memory queue during hydration does not prove there are no dead letters. Unsubscribe on component teardown and re-evaluate when the auth owner changes.

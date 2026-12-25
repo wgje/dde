@@ -2,7 +2,7 @@
 title: 快速开始
 status: canonical
 audience: user, operator
-last_verified: 2026-07-15
+last_verified: 2026-12-25
 category: get-started
 source_paths:
   - README.md
@@ -117,4 +117,7 @@ npm start -- --port 3000
 受控演练可以显式使用 `NG_APP_ORIGIN_GATE_MODE=off`，但必须同时显式设置 `NG_APP_READ_ONLY_PREVIEW=true`。不要通过关闭写入保护排查连接问题。本地默认构建与正式构建保留原有配置行为。
 
 > **Sentry release identity**
-> Git-backed Cloudflare Pages builds use `CF_PAGES_COMMIT_SHA` as the release identity. Do not rely on a stale project-level `NG_APP_SENTRY_RELEASE`; the generated `version.json` must report `sentryRelease` equal to `gitSha` for production.
+> Cloudflare Pages builds prefer `CF_PAGES_COMMIT_SHA` as the release identity, while Actions production builds use the exact deployed `GITHUB_SHA`. Do not rely on a stale project-level `NG_APP_SENTRY_RELEASE`; the generated `version.json` must report `sentryRelease` equal to `gitSha` for production.
+
+> **本地 Sentry DSN 隔离**
+> 本地开发只读取 `NG_APP_DEV_SENTRY_DSN` 或 `.env.local` 中的 `DEV_SENTRY_DSN`。未配置时开发环境关闭 Sentry 上报，不会回退到线上 `SENTRY_DSN`。生产构建仍读取线上浏览器 DSN，并在生成的页头 CSP 中加入对应 Sentry ingest 域名。需要单独验证本地上报时使用开发项目的浏览器 DSN，不要复用上传 Release/Source Map 的 auth token。

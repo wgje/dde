@@ -31,6 +31,7 @@ export interface SimpleSyncCoreRpcSpecContext {
   mockCaptureMessage(): any;
   mockCaptureException(): any;
   mockThrottle(): any;
+  mockSentryLazyLoader(): any;
 }
 
 export function registerSimpleSyncCoreRpcSpecs(context: SimpleSyncCoreRpcSpecContext): void {
@@ -44,6 +45,7 @@ export function registerSimpleSyncCoreRpcSpecs(context: SimpleSyncCoreRpcSpecCon
   let mockRetryQueueService: any;
   let mockToast: any;
   let mockCaptureMessage: any;
+  let mockSentryLazyLoader: any;
 
   function loadContext(): void {
     service = context.service();
@@ -56,6 +58,7 @@ export function registerSimpleSyncCoreRpcSpecs(context: SimpleSyncCoreRpcSpecCon
     mockRetryQueueService = context.mockRetryQueueService();
     mockToast = context.mockToast();
     mockCaptureMessage = context.mockCaptureMessage();
+    mockSentryLazyLoader = context.mockSentryLazyLoader();
   }
 
   beforeEach(loadContext);
@@ -314,11 +317,15 @@ export function registerSimpleSyncCoreRpcSpecs(context: SimpleSyncCoreRpcSpecCon
 
         expect(mockRetryQueueService.addDurably).not.toHaveBeenCalled();
         expect(mockToast.warning).not.toHaveBeenCalled();
-        expect(mockCaptureMessage).toHaveBeenCalledWith(
-          'sync_rpc_project_remote_newer',
+        expect(mockSentryLazyLoader.captureExpectedState).toHaveBeenCalledWith(
+          'pushProject',
+          'conflict',
           expect.objectContaining({
-            level: 'warning',
-            tags: expect.objectContaining({ entityType: 'project', status: 'remote-newer' }),
+            entityType: 'project',
+            projectId: project.id,
+            remoteUpdatedAt: '2026-04-30T06:30:00.000Z',
+            reason: 'cas_mismatch',
+            resultStatus: 'remote-newer',
           }),
         );
       });

@@ -96,14 +96,12 @@ export class ProjectPushRpcResultHandlerService {
       remoteUpdatedAt: input.result.remoteUpdatedAt,
       reason: input.result.reason,
     });
-    this.sentryLazyLoader.captureMessage('sync_rpc_project_remote_newer', {
-      level: 'warning',
-      tags: { operation: 'pushProject', entityType: 'project', status: input.result.status },
-      extra: {
-        projectId: input.project.id,
-        remoteUpdatedAt: input.result.remoteUpdatedAt,
-        reason: input.result.reason,
-      },
+    this.sentryLazyLoader.captureExpectedState('pushProject', 'conflict', {
+      entityType: 'project',
+      projectId: input.project.id,
+      remoteUpdatedAt: input.result.remoteUpdatedAt,
+      reason: input.result.reason,
+      resultStatus: input.result.status,
     });
     throw buildProjectRpcConflictError(input.project.id, input.result);
   }
