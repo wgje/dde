@@ -6,10 +6,14 @@ import { ensureBrowserNetworkSuspensionTracking } from './src/utils/browser-netw
 import { applyStartupVersionAction, decideStartupVersionAction } from './src/utils/startup-version-policy';
 import {
   WIDGET_BOOTSTRAP_URL_TELEMETRY_LABEL,
+  buildStartupModuleFailureRecoveryUrl,
   buildStartupWorkerBypassUrl,
+  isStartupModuleFetchFailure,
   formatStartupErrorLog,
   isWidgetBootstrapEntryLocation,
   resolveSensitiveStartupUrlLabel,
+  takeDeferredStartupModuleFailure,
+  deferStartupModuleFailure,
   resolveStartupRecoveryDecision,
 } from './src/utils/startup-recovery';
 import { forceClearCacheImpl, type ForceClearCacheDeps } from './src/utils/force-clear-cache-impl';
@@ -144,7 +148,7 @@ function flushStartupSentryQueue(reporter: StartupSentryReporter): void {
   }
 }
 
-async function flushStartupSentryQueueWithoutInjector(): Promise<void> {
+async function flushStartupSentryQueueWithoutInjector(moduleFetchFailure: boolean): Promise<void> {
   if (startupSentryReporter) {
     return;
   }
@@ -154,6 +158,13 @@ async function flushStartupSentryQueueWithoutInjector(): Promise<void> {
     flushStartupSentryQueue(new module.SentryLazyLoaderService());
   } catch (error) {
     logError('启动失败错误上报初始化失败', error);
+    if (moduleFetchFailure && !sensitiveStartupUrlLoggingBlocked) {
+      try {
+        deferStartupModuleFailure(window.sessionStorage, BUILD_ID);
+      } catch {
+        // Browser storage can be unavailable during startup.
+      }
+    }
   }
 }
 
@@ -527,11 +538,15 @@ async function startApplication() {
     ...readStartupTraceLocationSummary(),
   });
   
+  let recoveryNavigationStarted = false;
+
   // 添加启动超时保护（15秒）
   const startupTimeout = setTimeout(() => {
     logError('Angular 启动超时！');
     const recoveryDecision = resolveStartupRecoveryDecision(window.location.href);
-    const recoveryUrl = buildStartupWorkerBypassUrl(window.location.href);
+    const recoveryUrl = navigator.onLine && !sensitiveStartupUrlLoggingBlocked
+      ? buildStartupWorkerBypassUrl(window.location.href)
+      : null;
     pushStartupTrace('app.startup_timeout', {
       buildId: BUILD_ID,
       elapsedMs: Date.now() - START_TIME,
@@ -551,10 +566,11 @@ async function startApplication() {
         buildId: BUILD_ID,
         elapsedMs: Date.now() - START_TIME,
       });
+      recoveryNavigationStarted = true;
       window.location.replace(recoveryUrl);
       return;
     }
-    showStartupError('启动超时', '应用启动时间过长，可能是缓存问题导致。', new Error('Startup timeout'));
+    showStartupError('启动超时', '请检查网络后重试。');
   }, 15000);
   
   let startupPhase: 'module-imports' | 'angular-bootstrap' = 'module-imports';
@@ -651,7 +667,24 @@ async function startApplication() {
     
     clearTimeout(startupTimeout);
     pushStartupTrace('app.start_phase_complete', { phase: startupPhase, atMs: Date.now() - START_TIME });
-    flushStartupSentryQueue(appRef.injector.get(SentryLazyLoaderService));
+    const startupReporter = appRef.injector.get(SentryLazyLoaderService);
+    flushStartupSentryQueue(startupReporter);
+    if (!sensitiveStartupUrlLoggingBlocked && startupReporter.isConfigured()) {
+      let failedBuild: string | null = null;
+      try {
+        failedBuild = takeDeferredStartupModuleFailure(window.sessionStorage);
+      } catch {
+        // Browser storage can be unavailable during startup.
+      }
+      if (failedBuild) {
+        startupReporter.captureException(new Error('Startup module failed to load'), {
+          component: 'main',
+          mechanism: 'startup-module-fetch-failed',
+          failedBuild,
+          delayedCapture: true,
+        });
+      }
+    }
     
     const elapsed = Date.now() - START_TIME;
     log('✅ Angular 启动成功! 耗时: ' + elapsed + 'ms');
@@ -703,17 +736,26 @@ async function startApplication() {
     });
   } catch (err: unknown) {
     clearTimeout(startupTimeout);
+    if (recoveryNavigationStarted) return;
     logError('❌ 启动失败', err);
+    const moduleFetchFailure = startupPhase === 'module-imports' && isStartupModuleFetchFailure(err);
+    if (moduleFetchFailure && !sensitiveStartupUrlLoggingBlocked) {
+      const recoveryUrl = buildStartupModuleFailureRecoveryUrl(window.location.href, err, navigator.onLine);
+      if (recoveryUrl) {
+        pushStartupTrace('app.startup_worker_bypass', { startupPhase, reason: 'module-fetch-failed' });
+        window.location.replace(recoveryUrl);
+        return;
+      }
+    }
     captureStartupSentryError(toSentryError(err, 'Bootstrap failed'), {
       component: 'main',
-      mechanism: 'bootstrap-failed',
+      mechanism: moduleFetchFailure ? 'startup-module-fetch-failed' : 'bootstrap-failed',
       isFatal: true,
+      startupPhase,
     });
-    void flushStartupSentryQueueWithoutInjector();
-    pushStartupTrace('app.bootstrap_failed', {
-      message: err instanceof Error ? err.message : String(err),
-    });
-    showStartupError('启动失败', '应用无法正常启动', err);
+    void flushStartupSentryQueueWithoutInjector(moduleFetchFailure);
+    pushStartupTrace('app.bootstrap_failed', { startupPhase, moduleFetchFailure });
+    showStartupError('启动失败', '请检查网络后重试。');
   }
 }
 
@@ -735,71 +777,22 @@ async function runPostBootstrapMaintenance(): Promise<void> {
 // SW 生命周期由 Angular provideServiceWorker() + ngsw-config.json 统一管理
 // 版本升级时的缓存清理仍保留在 checkAndClearCacheIfNeeded() 中
 
-// ========== XSS 安全：HTML 转义 ==========
-function escapeHtml(str: string): string {
-  const div = document.createElement('div');
-  div.textContent = str;
-  return div.innerHTML;
-}
-
-// ========== 显示启动错误界面 ==========
-function showStartupError(title: string, _description: string, err: unknown) {
-  // 详细错误分析
-  const errObj = err as Record<string, unknown> | null | undefined;
-  const errStr = String(errObj?.message || err);
-  let diagnosis = '未知错误';
-  let suggestion = '请尝试清除浏览器缓存并刷新';
-  
-  if (errStr.includes('NG0908')) {
-    diagnosis = 'Zone.js 冲突 (NG0908) - 可能存在多个 Zone.js 实例';
-    suggestion = '请确保只有一个 Zone.js 加载';
-  } else if (errStr.includes('inject') || errStr.includes('NullInjector')) {
-    diagnosis = '依赖注入错误 - 某个服务无法注入';
-    suggestion = '检查所有服务是否正确配置';
-  } else if (errStr.includes('chunk') || errStr.includes('Loading chunk')) {
-    diagnosis = '代码块加载失败 - 网络问题或文件缺失';
-    suggestion = '检查网络连接，或清除缓存重试';
-  } else if (errStr.includes('Template') || errStr.includes('template')) {
-    diagnosis = '模板编译错误';
-    suggestion = '请检查组件模板语法';
-  } else if (errStr.includes('Cannot read') || errStr.includes('undefined')) {
-    diagnosis = '运行时空指针错误';
-    suggestion = '某个对象为 undefined';
-  } else if (errStr.includes('timeout') || errStr.includes('Timeout')) {
-    diagnosis = '加载超时 - 可能是旧缓存导致';
-    suggestion = '点击下方按钮清除缓存';
-  }
-  
-  log('📋 诊断: ' + diagnosis);
-  log('💡 建议: ' + suggestion);
-
-  // 所有动态内容必须 escapeHtml 转义，防止 XSS（SEC-1 修复）
-  const safeTitle = escapeHtml(title);
-  const safeBuildId = escapeHtml(BUILD_ID);
-  const safeDiagnosis = escapeHtml(diagnosis);
-  const safeSuggestion = escapeHtml(suggestion);
-  const safeError = escapeHtml(String(errObj?.stack || errObj?.message || err));
-  
-  // 显示用户可见的错误界面
-  const errorDiv = document.createElement('div');
-  errorDiv.style.cssText = 'position:fixed;inset:0;background:#fff;color:#333;padding:2rem;font-family:"LXGW WenKai Screen", sans-serif;z-index:99998;overflow:auto;';
-  errorDiv.innerHTML = `
-    <div style="max-width:600px;margin:0 auto;">
-      <h1 style="color:#dc2626;margin-bottom:1rem;font-size:1.5rem;">${safeTitle}</h1>
-      <p style="margin-bottom:0.5rem;color:#666;">Build: ${safeBuildId}</p>
-      <p style="margin-bottom:1rem;color:#666;">诊断: ${safeDiagnosis}</p>
-      <div style="background:#fef2f2;border:1px solid #fecaca;padding:1rem;border-radius:8px;margin-bottom:1rem;">
-        <p style="font-size:0.9rem;color:#991b1b;margin:0;">💡 ${safeSuggestion}</p>
-      </div>
-      <pre style="background:#f5f5f5;padding:1rem;overflow:auto;font-size:11px;max-height:200px;margin-bottom:1rem;white-space:pre-wrap;word-break:break-all;border-radius:8px;">${safeError}</pre>
-      <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
-        <button onclick="location.reload()" style="padding:0.75rem 1.5rem;background:#4f46e5;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:1rem;">刷新页面</button>
-        <button onclick="window.__NANOFLOW_FORCE_CLEAR_CACHE__()" style="padding:0.75rem 1.5rem;background:#dc2626;color:#fff;border:none;border-radius:8px;cursor:pointer;font-size:1rem;">清除缓存并刷新</button>
-      </div>
-      <p style="margin-top:1rem;font-size:0.8rem;color:#999;">如果问题持续，请检查浏览器控制台获取更多信息</p>
-    </div>
-  `;
-  document.body.appendChild(errorDiv);
+// Bootstrap failures must still render when Angular components cannot load.
+function showStartupError(title: string, description: string): void {
+  document.getElementById('initial-loader')?.remove();
+  const screen = document.createElement('main');
+  screen.style.cssText = 'position:fixed;inset:0;background:Canvas;color:CanvasText;color-scheme:light dark;padding:2rem;font-family:system-ui,sans-serif;z-index:99998;overflow:auto;display:grid;place-content:center;';
+  const heading = document.createElement('h1');
+  heading.textContent = title;
+  heading.style.cssText = 'font-size:1.5rem;margin:0;';
+  const message = document.createElement('p');
+  message.textContent = description;
+  const retry = document.createElement('button');
+  retry.textContent = '重试';
+  retry.style.cssText = 'background:ButtonFace;color:ButtonText;min-height:48px;border:1px solid ButtonBorder;border-radius:6px;cursor:pointer;';
+  retry.addEventListener('click', () => window.location.reload());
+  screen.append(heading, message, retry);
+  document.body.appendChild(screen);
 }
 
 // Direct development previews have a separate, memory-only composition root.
@@ -820,8 +813,7 @@ if (isWidgetBootstrapEntryLocation(window.location.href)) {
       document.getElementById('initial-loader')?.remove();
       showStartupError(
         '小组件初始化启动失败',
-        '无法加载小组件初始化入口。',
-        new Error('widget-bootstrap-entry-load-failed'),
+        '请检查网络后重试。',
       );
     });
 } else if (directDevelopmentPreview) {
