@@ -16,7 +16,7 @@ import {
   createRetryQueueServiceSpecHarness,
   type RetryQueueServiceSpecHarness,
 } from './retry-queue-service.spec-fixture';
-import { createTask, stableUUID } from './retry-queue-test-data.spec-helpers';
+import { createProject, createTask, stableUUID } from './retry-queue-test-data.spec-helpers';
 import { pendingUnknownOutcomeFenceKey } from './retry-queue-pending-unknown-outcome-fence';
 import type {
   RetryQueueLastFailure,
@@ -688,6 +688,47 @@ describe('RetryQueue unknown-outcome 对账', () => {
       expect.objectContaining({ data: expect.objectContaining({ id: followingTask.id }), retryCount: 0 }),
     ]);
   });
+
+  it.each(['settled', 'unknown'] as const)(
+    'handles same-project position writes after project reconciliation returns %s',
+    async (outcome) => {
+      const project = createProject('same-slice-project-reconciliation');
+      const task = createTask('same-slice-position');
+      const projectOperationId = stableUUID('same-slice-project-operation');
+      const taskOperationId = stableUUID('same-slice-position-operation');
+      harness.service.add(
+        'project', 'upsert', project, project.id, 'test-user', undefined,
+        undefined, undefined, projectOperationId, createUnknownOutcomeLastFailure(),
+      );
+      harness.service.add(
+        'task', 'upsert', task, project.id, 'test-user', undefined,
+        'task_structure_update', undefined, taskOperationId,
+      );
+      const reconcile = setReconcileMock(outcome);
+      const pushTask = harness.handler.pushTask as ReturnType<typeof vi.fn>;
+      pushTask.mockResolvedValue(true);
+
+      const result = await harness.service.processQueueSlice({ maxItems: 2, maxDurationMs: 1_000 });
+
+      expect(reconcile).toHaveBeenCalledOnce();
+      expect(harness.handler.pushProject).not.toHaveBeenCalled();
+      if (outcome === 'settled') {
+        expect(pushTask).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ id: task.id }),
+          project.id, 'test-user', 'task_structure_update', taskOperationId,
+        );
+        expect(result.remoteSuccessCount).toBe(2);
+        expect(harness.service.getItems()).toEqual([]);
+      } else {
+        expect(pushTask).not.toHaveBeenCalled();
+        expect(result.remoteSuccessCount).toBe(0);
+        expect(harness.service.getItems()).toEqual([
+          expect.objectContaining({ operationId: projectOperationId, lastFailure: createUnknownOutcomeLastFailure() }),
+          expect.objectContaining({ operationId: taskOperationId, retryCount: 0 }),
+        ]);
+      }
+    },
+  );
 
   it('明确不可重试的对账错误应进入终态分类而不是永久保留 unknown', async () => {
     const denied = Object.assign(new Error('row access denied'), {

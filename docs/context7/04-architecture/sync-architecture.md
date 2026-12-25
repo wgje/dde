@@ -50,3 +50,6 @@ Key architecture pages:
 - [../contracts/sync-contract.md](../contracts/sync-contract.md)
 - [../contracts/legacy-retry-device-evidence.md](../contracts/legacy-retry-device-evidence.md)
 - [../adr/0002-offline-first-lww-sync.md](../adr/0002-offline-first-lww-sync.md)
+
+
+Unknown outcome 对账成功的队列项在当前切片立即视为已处理，避免旧失败状态在持久删除前重复压住后续同项目操作；真正未知的项目继续 fail-closed。
