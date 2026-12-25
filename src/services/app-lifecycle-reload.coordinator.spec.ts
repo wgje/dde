@@ -224,6 +224,31 @@ describe('AppLifecycleReloadCoordinator', () => {
     expect(resetVersionPrompt).toHaveBeenCalledOnce();
   });
 
+  it('checks the durable snapshot and queue before recovering a failed deferred view', async () => {
+    const navigate = vi.fn();
+    Object.assign(coordinator, { reloadAssetRecoveryPage: navigate });
+
+    await coordinator.triggerAssetRecovery();
+
+    expect(disasterBackup.buildLocalReloadCheckpoint).toHaveBeenCalledOnce();
+    expect(reloadBarrierRelease.mock.invocationCallOrder[0])
+      .toBeLessThan(navigate.mock.invocationCallOrder[0]);
+    expect(beforeUnload.suppressNextConfirmation).toHaveBeenCalledOnce();
+    expect(reloadViaForceClearCacheMock).not.toHaveBeenCalled();
+  });
+
+  it('keeps the deferred view on its page when the witness changes during barrier release', async () => {
+    const navigate = vi.fn();
+    Object.assign(coordinator, { reloadAssetRecoveryPage: navigate });
+    syncCoordinator.isReloadWitnessStillCurrentAfterBarrierRelease.mockReturnValue(false);
+
+    await coordinator.triggerAssetRecovery();
+
+    expect(navigate).not.toHaveBeenCalled();
+    expect(beforeUnload.suppressNextConfirmation).not.toHaveBeenCalled();
+    expect(toast.warning).toHaveBeenCalled();
+  });
+
   it('applies a ready version by reloading without deleting application caches', async () => {
     swUpdate.isEnabled = true;
     const reload = vi.fn();
