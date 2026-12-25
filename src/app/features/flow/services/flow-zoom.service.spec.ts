@@ -5,7 +5,6 @@ import * as go from 'gojs';
 import { FlowZoomService } from './flow-zoom.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
-import { SyncCoordinatorService } from '../../../../services/sync-coordinator.service';
 
 describe('FlowZoomService', () => {
   let service: FlowZoomService;
@@ -14,12 +13,6 @@ describe('FlowZoomService', () => {
   const mockProjectState = {
     activeProjectId: vi.fn(() => activeProjectId),
     updateViewState: vi.fn(),
-  };
-
-  const mockSyncCoordinator = {
-    markLocalChanges: vi.fn(),
-    persistViewportLocally: vi.fn(),
-    schedulePersist: vi.fn(),
   };
 
   beforeEach(() => {
@@ -32,7 +25,6 @@ describe('FlowZoomService', () => {
         FlowZoomService,
         { provide: LoggerService, useValue: { category: () => ({ debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() }) } },
         { provide: ProjectStateService, useValue: mockProjectState },
-        { provide: SyncCoordinatorService, useValue: mockSyncCoordinator },
       ],
     });
 
@@ -48,9 +40,9 @@ describe('FlowZoomService', () => {
     attachDiagram(1.4, new go.Point(14, 28));
     service.saveViewState();
     service.saveViewState();
-    expect(mockSyncCoordinator.persistViewportLocally).toHaveBeenCalledOnce();
-    expect(mockSyncCoordinator.markLocalChanges).not.toHaveBeenCalled();
-    expect(mockSyncCoordinator.schedulePersist).not.toHaveBeenCalled();
+    expect(mockProjectState.updateViewState).toHaveBeenCalledExactlyOnceWith(
+      'project-1', { scale: 1.4, positionX: 14, positionY: 28 },
+    );
   });
 
   function attachDiagram(initialScale = 1, initialPosition = new go.Point(0, 0)) {
@@ -93,7 +85,6 @@ describe('FlowZoomService', () => {
     service.saveViewState();
 
     expect(mockProjectState.updateViewState).not.toHaveBeenCalled();
-    expect(mockSyncCoordinator.markLocalChanges).not.toHaveBeenCalled();
   });
 
   it('取消待执行保存后不应再把缩放结果写回 store', () => {
@@ -105,7 +96,6 @@ describe('FlowZoomService', () => {
     vi.advanceTimersByTime(400);
 
     expect(mockProjectState.updateViewState).not.toHaveBeenCalled();
-    expect(mockSyncCoordinator.schedulePersist).not.toHaveBeenCalled();
   });
 
   it('取消待执行保存时即使浏览器 timer handle 为 0 也应清理，防止 teardown 后 stale 保存写回', () => {

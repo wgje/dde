@@ -106,6 +106,24 @@ function createService(): ProjectStateService {
 }
 
 describe('ProjectStateService data safety', () => {
+  it('persists viewport preferences without replacing the entity projection or advancing its fence', () => {
+    const service = createService();
+    const original = project([task('task-1')], [], { id: crypto.randomUUID() });
+    service.setProjects([original]);
+    const before = service.captureMutationFence();
+    const viewport = { scale: 1.4, positionX: 14, positionY: 28 };
+    service.updateViewState(original.id, viewport);
+
+    expect(service.isMutationFenceCurrent(before)).toBe(true);
+    expect(service.getProjectsWithCurrentData()).toEqual([{ ...original, viewState: viewport }]);
+
+    const reopened = createService();
+    reopened.setProjects([original]);
+    reopened.setActiveProjectId(original.id);
+    expect(reopened.getViewState()).toEqual(viewport);
+    expect(reopened.getProjectWithCurrentData(original.id)?.tasks).toEqual(original.tasks);
+  });
+
   it('invalidates a startup fence across empty authoritative catalog changes, including ABA', () => {
     const service = createService();
     const beforeAuthority = service.captureMutationFence();

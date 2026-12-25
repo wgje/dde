@@ -48,7 +48,6 @@ interface FlowDiagramViewportReadinessOptions {
   fitToContents: (owner: FlowViewportOwner) => void;
   markViewDestroyed: () => void;
   markViewReady: (owner: ActiveProjectOwner) => void;
-  persistViewportLocally: () => void;
   updateViewState: (projectId: string, viewState: ViewState) => void;
 }
 
@@ -202,7 +201,6 @@ export class FlowDiagramViewportReadinessController {
           && previous.state.positionY === viewState.positionY) return;
         this.options.updateViewState(token.projectId, viewState);
         this.savedViewportByProject.set(token.projectId, { ownerGeneration: token.owner.generation, state: viewState });
-        this.options.persistViewportLocally();
       } finally {
         if (this.viewStateSaveTimer === timer) this.viewStateSaveTimer = null;
       }

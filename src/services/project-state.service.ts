@@ -1,7 +1,7 @@
 import { FLOATING_TREE_CONFIG } from '../config/layout.config';
 import { projectVisibleTaskHierarchy, collectTaskSubtreeIds } from '../utils/task-visible-hierarchy';
-import { Injectable, computed, inject } from '@angular/core';
-import { Project, Task, Connection, UnfinishedItem } from '../models';
+import { Injectable, computed, inject, signal } from '@angular/core';
+import { Project, Task, Connection, UnfinishedItem, ViewState } from '../models';
 import { LayoutService } from './layout.service';
 import { UiStateService } from './ui-state.service';
 import { TaskStore, ProjectStore, ConnectionStore } from '../core-bridge';
@@ -58,6 +58,15 @@ export type ProjectStateMutationFence = Readonly<{
   projectRevision: number;
   authoritativeCatalogRevision: number;
 }>;
+
+const VIEWPORT_STORAGE_PREFIX = 'nanoflow.flow-viewport.v1';
+
+function isViewport(value: unknown): value is ViewState {
+  if (!value || typeof value !== 'object') return false;
+  const view = value as Partial<ViewState>;
+  return typeof view.scale === 'number' && Number.isFinite(view.scale) && view.scale > 0
+    && Number.isFinite(view.positionX) && Number.isFinite(view.positionY);
+}
 
 function assertUniqueAuthoritativeIds(projects: Project[]): void {
   const projectIds = new Set<string>();
@@ -119,6 +128,7 @@ export class ProjectStateService {
   private readonly projectStore = inject(ProjectStore);
   private readonly connectionStore = inject(ConnectionStore);
   private readonly beforeActiveProjectChangeListeners = new Set<BeforeActiveProjectChangeListener>();
+  private readonly localViewports = signal(new Map<string, ViewState>());
   private activeProjectGeneration = 0;
   private authoritativeCatalogOwnerUserId: string | null = null;
   private authoritativeCatalogRevision = 0;
@@ -423,6 +433,7 @@ export class ProjectStateService {
 
     return {
       ...project,
+      ...this.readViewportOverride(projectId),
       tasks: this.taskStore.getTasksByProject(projectId),
       connections: this.connectionStore.getConnectionsByProject(projectId),
     };
@@ -438,6 +449,7 @@ export class ProjectStateService {
   getProjectsWithCurrentData(): Project[] {
     return this.projectStore.projects().map(p => ({
       ...p,
+      ...this.readViewportOverride(p.id),
       tasks: this.taskStore.getTasksByProject(p.id),
       connections: this.connectionStore.getConnectionsByProject(p.id),
     }));
@@ -803,22 +815,42 @@ export class ProjectStateService {
     return true;
   }
   
-  /**
-   * 更新项目视图状态（缩放、位置）
-   */
-  updateViewState(projectId: string, viewState: { scale?: number; positionX?: number; positionY?: number }): void {
-    this.updateProjects(projects => projects.map(p => {
-      if (p.id === projectId) {
-        return {
-          ...p,
-          viewState: {
-            scale: viewState.scale ?? p.viewState?.scale ?? 1,
-            positionX: viewState.positionX ?? p.viewState?.positionX ?? 0,
-            positionY: viewState.positionY ?? p.viewState?.positionY ?? 0
-          }
-        };
-      }
-      return p;
-    }));
+  /** The viewport is a device preference. Persisting it must not commit a project snapshot. */
+  updateViewState(projectId: string, viewState: Partial<ViewState>): void {
+    const project = this.projectStore.getProject(projectId);
+    if (!project) return;
+    const previous = this.readViewportOverride(projectId).viewState ?? project.viewState;
+    const next = {
+      scale: viewState.scale ?? previous?.scale ?? 1,
+      positionX: viewState.positionX ?? previous?.positionX ?? 0,
+      positionY: viewState.positionY ?? previous?.positionY ?? 0,
+    };
+    if (!isViewport(next)) return;
+    const key = this.viewportStorageKey(projectId);
+    this.localViewports.update(views => new Map(views).set(key, next));
+    try {
+      localStorage.setItem(key, JSON.stringify(next));
+    } catch {
+      // Retain the preference in memory when browser storage is unavailable.
+    }
+  }
+
+  private readViewportOverride(projectId: string): { viewState?: ViewState } {
+    const key = this.viewportStorageKey(projectId);
+    const value = this.localViewports().get(key);
+    if (value) return { viewState: { ...value } };
+    try {
+      const raw = localStorage.getItem(key);
+      const stored: unknown = raw === null ? null : JSON.parse(raw);
+      if (isViewport(stored)) return { viewState: stored };
+    } catch {
+      // Older snapshots still carry their original viewState.
+    }
+    return {};
+  }
+
+  private viewportStorageKey(projectId: string): string {
+    const owner = encodeURIComponent(this.resolveProjectStateOwnerUserId());
+    return `${VIEWPORT_STORAGE_PREFIX}:${owner}:${encodeURIComponent(projectId)}`;
   }
 }

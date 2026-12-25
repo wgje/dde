@@ -86,7 +86,6 @@ function createHarness() {
     fitToContents,
     markViewDestroyed,
     markViewReady: owner => readyOwners.push(owner),
-    persistViewportLocally: vi.fn(),
     updateViewState: vi.fn(),
   });
   const switchProject = (nextProjectId: string): void => {

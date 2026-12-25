@@ -1,5 +1,5 @@
 import { IDBFactory } from 'fake-indexeddb';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SnapshotDurableAuthority, verifySnapshotLocalMutationProof, type SnapshotCandidate } from './offline-snapshot-durable-authority';
 let factory: IDBFactory;
 let owner: string;
@@ -135,5 +135,29 @@ describe('snapshot-backed local mutation proof (not cross-database atomicity)', 
       intentIdentity: binding.intentIdentity, payloadBinding: binding.payloadBinding })).resolves.toMatchObject({
       status: 'unreadable', reason: 'corrupt-metadata',
     });
+  });
+
+  it('keeps a verified committed candidate historical when another writer advances current during inspection', async () => {
+    const binding = await committed();
+    const successor = instance();
+    const savedAt = '2026-12-06T01:00:00.000Z';
+    const next = await successor.reserve({
+      id: crypto.randomUUID(), ownerUserId: owner, savedAt,
+      payload: JSON.stringify({ ownerUserId: owner, savedAt, projects: [] }),
+    });
+    const readCurrent = authority.readCommittedCurrent.bind(authority);
+    vi.spyOn(authority, 'readCommittedCurrent').mockImplementationOnce(async userId => {
+      await successor.commit(next);
+      return readCurrent(userId);
+    });
+
+    await expect(authority.inspectLocalMutationCommitLineage(binding)).resolves.toMatchObject({
+      status: 'committed-historical',
+      candidateId: binding.candidateId,
+      ordinal: binding.ordinal,
+      currentCandidateId: next.candidateId,
+      currentOrdinal: next.ordinal,
+    });
+    await expect(authority.issueLocalMutationProof(binding)).rejects.toMatchObject({ code: 'restore-stale' });
   });
 });
