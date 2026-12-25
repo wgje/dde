@@ -28,11 +28,16 @@ function sha256(value: string): string {
 }
 
 function receiptAsset(javascript: string, debugId: string) {
+  const deployedBody = javascript === 'main.js'
+    ? MAIN_JS
+    : javascript === 'chunk-A.js'
+      ? CHUNK_JS
+      : javascript;
   return {
     javascript,
     sourceMap: `${javascript}.map`,
     debugId,
-    javascriptSha256: sha256(javascript),
+    javascriptSha256: sha256(deployedBody),
     sourceMapSha256: sha256(`${javascript}.map`),
   };
 }
@@ -178,7 +183,7 @@ describe('deployed Sentry asset integrity', () => {
       checkedDebugIdAssets: 2,
       blockingFailures: [],
       debugIdVerification: {
-        status: 'matched-current-javascript-tails',
+        status: 'matched-current-javascript-bytes',
         receiptAssetCount: 2,
         provesSentryArtifactAcceptance: false,
       },
@@ -393,21 +398,57 @@ describe('deployed Sentry asset integrity', () => {
     })).rejects.toThrow(/version\.json target preview does not match production/i);
   });
 
-  it('fails closed when a large JavaScript response ignores the bounded suffix range', async () => {
+  it('accepts a full JavaScript response when the CDN ignores Range and the bounded SHA matches', async () => {
     const largeJavaScript = `${' '.repeat(1024)}\n//# debugId=${MAIN_DEBUG_ID}`;
-    await expect(checkDeployedReleaseAssets({
+    const receipt = defaultReceipt({
+      assets: [
+        { ...receiptAsset('main.js', MAIN_DEBUG_ID), javascriptSha256: sha256(largeJavaScript) },
+        receiptAsset('chunk-A.js', CHUNK_DEBUG_ID),
+      ],
+    });
+    const result = await checkDeployedReleaseAssets({
       origin: ORIGIN,
       expectedSha: SHA,
       expectedRelease: RELEASE,
       expectedDist: 'production',
-      expectedReceiptPath: writeReceipt(),
+      expectedReceiptPath: writeReceipt(receipt),
       fetchImpl: currentReleaseRoutes({
         '/main.js': () => response(largeJavaScript, {
           contentType: 'application/javascript',
           headers: { 'content-length': String(Buffer.byteLength(largeJavaScript)) },
         }),
       }),
-    })).rejects.toThrow(/main\.js.*ignored the bounded suffix range/i);
+    });
+    expect(result).toMatchObject({
+      status: 'ok',
+      checkedCurrentAssets: 2,
+      checkedDebugIdAssets: 2,
+      checkedJavascriptSha256Assets: 2,
+      blockingFailures: [],
+    });
+  });
+
+  it('rejects a full JavaScript response whose bytes do not match the receipt SHA-256', async () => {
+    const largeJavaScript = `${' '.repeat(1024)}\n//# debugId=${MAIN_DEBUG_ID}`;
+    const receipt = defaultReceipt({
+      assets: [
+        { ...receiptAsset('main.js', MAIN_DEBUG_ID), javascriptSha256: sha256(`${largeJavaScript}\nstale`) },
+        receiptAsset('chunk-A.js', CHUNK_DEBUG_ID),
+      ],
+    });
+    await expect(checkDeployedReleaseAssets({
+      origin: ORIGIN,
+      expectedSha: SHA,
+      expectedRelease: RELEASE,
+      expectedDist: 'production',
+      expectedReceiptPath: writeReceipt(receipt),
+      fetchImpl: currentReleaseRoutes({
+        '/main.js': () => response(largeJavaScript, {
+          contentType: 'application/javascript',
+          headers: { 'content-length': String(Buffer.byteLength(largeJavaScript)) },
+        }),
+      }),
+    })).rejects.toThrow(/main\.js.*full JavaScript SHA-256.*does not match build receipt/i);
   });
 
   it('accepts a small full JavaScript response without exceeding the bounded tail limit', async () => {
@@ -425,6 +466,7 @@ describe('deployed Sentry asset integrity', () => {
       }),
     });
     expect(result.checkedDebugIdAssets).toBe(2);
+    expect(result.checkedJavascriptSha256Assets).toBe(2);
   });
 
   it('rejects range headers and bodies that exceed the bounded contract', async () => {

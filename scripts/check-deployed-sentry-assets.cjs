@@ -3,10 +3,12 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 
 const DEFAULT_TIMEOUT_MS = 10000;
 const DEFAULT_CONCURRENCY = 8;
 const DEBUG_ID_TAIL_BYTES = 512;
+const MAX_JAVASCRIPT_BYTES = 16 * 1024 * 1024;
 const MAX_DOCUMENT_BYTES = 2 * 1024 * 1024;
 const MAX_RECEIPT_BYTES = 4 * 1024 * 1024;
 const MAX_RECEIPT_ASSETS = 4096;
@@ -324,17 +326,6 @@ function parseContentRange(value, asset) {
   return { start, end, total };
 }
 
-function readDeclaredLength(response, asset) {
-  const raw = response.headers.get('content-length');
-  if (raw === null || !/^\d+$/.test(String(raw).trim())) {
-    throw new Error(`${asset} ignored the bounded suffix range without a valid Content-Length`);
-  }
-  const total = Number(raw);
-  if (!Number.isSafeInteger(total) || total < 1) {
-    throw new Error(`${asset} ignored the bounded suffix range without a valid Content-Length`);
-  }
-  return total;
-}
 
 function extractTailDebugId(body, asset) {
   const ids = [...body.matchAll(/\/\/[#@]\s*debugId=([0-9a-fA-F-]+)\b/g)]
@@ -343,6 +334,30 @@ function extractTailDebugId(body, asset) {
     throw new Error(`${asset} has no single valid JavaScript Debug ID in its bounded tail`);
   }
   return ids[0];
+}
+
+async function verifyFullJavaScriptResponse(response, signal, asset, expected) {
+  const bodyBytes = await readBoundedBytes(response, signal, MAX_JAVASCRIPT_BYTES, asset);
+  const declaredLength = response.headers.get('content-length');
+  if (declaredLength !== null) {
+    const rawLength = String(declaredLength).trim();
+    const expectedLength = Number(rawLength);
+    if (!/^\d+$/.test(rawLength) || !Number.isSafeInteger(expectedLength) || expectedLength !== bodyBytes.length) {
+      throw new Error(`${asset} full JavaScript Content-Length does not match the received body`);
+    }
+  }
+  if (bodyBytes.length < 1 || bodyBytes.length > MAX_JAVASCRIPT_BYTES) {
+    throw new Error(`${asset} returned an invalid full JavaScript length`);
+  }
+  const body = bodyBytes.toString('utf8');
+  if (isHtmlFallback(response.headers.get('content-type') || '', body)) {
+    throw new Error(`${asset} returned an HTML fallback instead of JavaScript`);
+  }
+  const actualSha256 = createHash('sha256').update(bodyBytes).digest('hex');
+  if (actualSha256 !== expected.javascriptSha256) {
+    throw new Error(`${asset} full JavaScript SHA-256 ${actualSha256} does not match build receipt ${expected.javascriptSha256}`);
+  }
+  return { body, bodyBytes };
 }
 
 async function checkJavaScriptDebugId(origin, asset, expected, fetchImpl, timeoutMs) {
@@ -363,7 +378,7 @@ async function checkJavaScriptDebugId(origin, asset, expected, fetchImpl, timeou
       if (!response.ok) throw new Error(`${asset} returned HTTP ${response.status}`);
       const contentType = response.headers.get('content-type') || '';
 
-      let bodyBytes;
+      let body;
       if (response.status === 206) {
         const range = parseContentRange(response.headers.get('content-range'), asset);
         const expectedStart = Math.max(0, range.total - DEBUG_ID_TAIL_BYTES);
@@ -371,34 +386,48 @@ async function checkJavaScriptDebugId(origin, asset, expected, fetchImpl, timeou
           throw new Error(`${asset} did not honor the bounded suffix range bytes=-${DEBUG_ID_TAIL_BYTES}`);
         }
         const expectedLength = range.total < DEBUG_ID_TAIL_BYTES ? range.total : DEBUG_ID_TAIL_BYTES;
-        bodyBytes = await readBoundedBytes(response, signal, expectedLength, asset);
-        if (bodyBytes.length !== expectedLength) {
+        const tailBytes = await readBoundedBytes(response, signal, expectedLength, asset);
+        if (tailBytes.length !== expectedLength) {
           throw new Error(`${asset} returned a truncated bounded tail`);
         }
-      } else if (response.status === 200) {
-        const total = readDeclaredLength(response, asset);
-        if (total > DEBUG_ID_TAIL_BYTES) {
-          throw new Error(`${asset} ignored the bounded suffix range of ${DEBUG_ID_TAIL_BYTES} bytes`);
+        const tail = tailBytes.toString('utf8');
+        if (isHtmlFallback(contentType, tail)) {
+          throw new Error(`${asset} returned an HTML fallback instead of JavaScript`);
         }
-        bodyBytes = await readBoundedBytes(response, signal, DEBUG_ID_TAIL_BYTES, asset);
-        if (bodyBytes.length !== total) {
-          throw new Error(`${asset} returned a truncated full JavaScript body`);
+        const debugId = extractTailDebugId(tail, asset);
+        if (debugId !== expected.debugId) {
+          throw new Error(`${asset} tail Debug ID ${debugId} does not match build receipt ${expected.debugId}`);
         }
+
+        // Range support is optional on edge CDNs. Read one bounded full body as
+        // well so the deployed bytes, not only the tail marker, match the receipt.
+        const fullResponse = await fetchImpl(url, {
+          method: 'GET',
+          redirect: 'follow',
+          cache: 'no-store',
+          headers: { 'Accept-Encoding': 'identity' },
+          signal,
+        });
+        if (!fullResponse.ok || fullResponse.status !== 200) {
+          throw new Error(`${asset} full JavaScript verification returned HTTP ${fullResponse.status}`);
+        }
+        ({ body } = await verifyFullJavaScriptResponse(fullResponse, signal, asset, expected));
+        return { response, contentType, body, debugId, javascriptSha256Verified: true };
+      }
+
+      if (response.status === 200) {
+        // Cloudflare Pages currently ignores Range and returns the complete JS.
+        // That is safe to accept only after bounded reading and an exact receipt SHA match.
+        ({ body } = await verifyFullJavaScriptResponse(response, signal, asset, expected));
       } else {
         throw new Error(`${asset} returned unsupported HTTP ${response.status} for a bounded tail range`);
       }
 
-      // A suffix range can begin in the middle of a UTF-8 code point. Debug IDs
-      // and HTML fallbacks are ASCII, so replacement of the leading fragment is safe.
-      const body = bodyBytes.toString('utf8');
-      if (isHtmlFallback(contentType, body)) {
-        throw new Error(`${asset} returned an HTML fallback instead of JavaScript`);
-      }
       const debugId = extractTailDebugId(body, asset);
       if (debugId !== expected.debugId) {
         throw new Error(`${asset} tail Debug ID ${debugId} does not match build receipt ${expected.debugId}`);
       }
-      return { response, contentType, debugId };
+      return { response, contentType, body, debugId, javascriptSha256Verified: true };
     });
   } catch (error) {
     if (/timed out after/i.test(error?.message || '')) throw error;
@@ -410,9 +439,9 @@ async function checkJavaScriptDebugId(origin, asset, expected, fetchImpl, timeou
     httpStatus: checked.response.status,
     contentType: checked.contentType,
     debugIdVerified: true,
+    javascriptSha256Verified: checked.javascriptSha256Verified,
   };
 }
-
 async function mapLimit(items, limit, callback) {
   const results = new Array(items.length);
   let next = 0;
@@ -516,6 +545,7 @@ async function checkDeployedReleaseAssets(options = {}) {
       release: expectedRelease,
       checkedCurrentAssets: currentAssets.length,
       checkedDebugIdAssets: 0,
+      checkedJavascriptSha256Assets: 0,
       blockingFailures,
       legacyDiagnostics: [],
     };
@@ -542,6 +572,7 @@ async function checkDeployedReleaseAssets(options = {}) {
       release: expectedRelease,
       checkedCurrentAssets: currentAssets.length,
       checkedDebugIdAssets: checks.filter(check => check.debugIdVerified).length,
+      checkedJavascriptSha256Assets: checks.filter(check => check.javascriptSha256Verified).length,
       blockingFailures,
       legacyDiagnostics: [],
     };
@@ -566,10 +597,11 @@ async function checkDeployedReleaseAssets(options = {}) {
     release: expectedRelease,
     checkedCurrentAssets: currentAssets.length,
     checkedDebugIdAssets: checks.filter(check => check.debugIdVerified).length,
+    checkedJavascriptSha256Assets: checks.filter(check => check.javascriptSha256Verified).length,
     currentAssets: checks,
     blockingFailures: [],
     debugIdVerification: {
-      status: 'matched-current-javascript-tails',
+      status: 'matched-current-javascript-bytes',
       receiptAssetCount: expectedReceipt.assets.length,
       provesSentryArtifactAcceptance: false,
     },

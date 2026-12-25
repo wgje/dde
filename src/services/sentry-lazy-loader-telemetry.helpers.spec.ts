@@ -127,12 +127,14 @@ describe('Sentry actionable failure filtering', () => {
     expect(JSON.stringify(safe)).not.toContain('private-');
     expect(safe?.contexts?.sync_delta).toMatchObject({ cursor_lag_ms: 120 });
   });
-  it('builds stable fingerprints from surface, operation, exception class, and error code', () => {
+  it('builds stable fingerprints from surface, operation, exception class, error code, and release family', () => {
     const event: {
       tags: Record<string, string>;
       exception: { values: Array<{ type: string; value: string }> };
+      release?: string;
       fingerprint?: string[];
     } = {
+      release: `nanoflow@${'a'.repeat(40)}`,
       tags: {
         surface: 'project-load',
         operation: 'loadFullProject',
@@ -147,8 +149,13 @@ describe('Sentry actionable failure filtering', () => {
       'project-load',
       'loadfullproject',
       'supabaseerror:pgrst000',
+      `nanoflow-${'a'.repeat(40)}`,
     ]);
     expect(JSON.stringify(sanitizeBeforeSendEvent(event))).not.toContain('private-task');
+
+    const nextReleaseEvent = { ...event, fingerprint: undefined, release: `nanoflow@${'b'.repeat(40)}` };
+    ensureStableSentryFingerprint(nextReleaseEvent);
+    expect(nextReleaseEvent.fingerprint).not.toEqual(event.fingerprint);
   });
 
   it('normalizes Web Vitals warnings to fixed logs and drops unsafe dimensions', () => {

@@ -471,7 +471,8 @@ jobs:
           nonce="${GITHUB_SHA:0:16}"
           node scripts/smoke/sentry-release-acceptance.cjs \
             --origin "${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url }}" \
-            --nonce "$nonce"
+            --nonce "$nonce" \
+            --samples 20
 
       - name: Verify Sentry release quality
         if: success() && env.DEPLOYMENT_TARGET == 'production' && (steps.deploy.outputs.deploy_url != '')
@@ -485,6 +486,7 @@ jobs:
           SENTRY_ACCEPTANCE_NONCE: ${{ github.sha }}
           SENTRY_ACCEPTANCE_TIMEOUT_MS: '240000'
           SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'
+          SENTRY_MIN_WEB_VITAL_SAMPLES: '20'
           SENTRY_ALERT_RULE_ID: '6545543'
         run: node scripts/verify-sentry-release-quality.cjs
 

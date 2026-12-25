@@ -29,6 +29,7 @@ export type SentryBeforeSendEventLike = {
   level?: string | null;
   message?: string | null;
   fingerprint?: string[];
+  release?: string | null;
   environment?: string | null;
   tags?: unknown;
   extra?: Record<string, unknown> | null;
@@ -176,11 +177,13 @@ export function ensureStableSentryFingerprint(event: SentryBeforeSendEventLike):
   const operation = normalizeTelemetryLabel(tags.operation ?? tags.eventType) || 'unknown';
   const errorType = normalizeTelemetryLabel(exceptions[0]?.type) || 'Error';
   const errorCode = normalizeTelemetryLabel(tags.errorCode ?? tags['nanoflow.error_code']);
+  const releaseFamily = normalizeTelemetryLabel(event.release) || 'unknown-release';
   event.fingerprint = [
     'nanoflow',
     surface,
     operation,
     errorCode ? `${errorType}:${errorCode}` : errorType,
+    releaseFamily,
   ];
 }
 

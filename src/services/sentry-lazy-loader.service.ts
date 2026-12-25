@@ -356,6 +356,7 @@ export class SentryLazyLoaderService {
     return {
       dsn: this.sentryDsn,
       release: this.buildRelease(),
+      dist: environment.deploymentTarget,
       integrations: this.buildSentryIntegrations(Sentry),
       // Keep only bounded diagnostic envelopes while offline; business data never enters this store.
       transport,

@@ -26,7 +26,7 @@ function response(value: unknown): Response {
   });
 }
 
-function createFixture(options: { vitals?: string[] } = {}) {
+function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-sentry-quality-'));
   tempRoots.push(root);
   const buildReceipt = path.join(root, 'build.json');
@@ -43,6 +43,7 @@ function createFixture(options: { vitals?: string[] } = {}) {
     'browser.web_vitals.cls',
     'browser.web_vitals.ttfb',
   ];
+  const vitalSamples = options.vitalSamples ?? 20;
   const traceId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
     const url = new URL(String(input));
@@ -83,6 +84,7 @@ function createFixture(options: { vitals?: string[] } = {}) {
           ],
         },
         release: { version: RELEASE },
+        fingerprint: ['nanoflow', 'automation', 'release.acceptance', 'sentryacceptanceprobeerror:nanoflow_acceptance', `nanoflow-${SHA}`],
       });
     }
     if (pathname.endsWith('/events-dropped/')) {
@@ -131,7 +133,15 @@ function createFixture(options: { vitals?: string[] } = {}) {
       }] });
     }
     if (dataset === 'tracemetrics') {
-      return response({ data: vitals.map(name => ({ 'metric.name': name, 'metric.type': 'distribution' })) });
+      return response({ data: vitals.flatMap((name, nameIndex) => Array.from({ length: vitalSamples }, (_, sampleIndex) => ({
+        timestamp: '2026-12-25T10:00:04.000Z',
+        'metric.name': name,
+        'metric.type': 'distribution',
+        'metric.unit': name === 'browser.web_vitals.cls' ? null : 'millisecond',
+        value: (nameIndex + 1) * 100 + sampleIndex,
+        trace: traceId,
+        'sentry.release': RELEASE,
+      }))) });
     }
     if (pathname.endsWith('/rules/6545543/')) {
       return response({
@@ -200,11 +210,25 @@ describe('verifySentryReleaseQuality', () => {
         root: { description: 'acceptance.release_probe', parentSpanId: null },
         child: { description: 'acceptance.child_span' },
         metric: { name: 'operation.expected_state_total', type: 'counter', unit: null },
+        webVitalSummary: {
+          minimumSamples: 20,
+          lowConfidenceCoreMetrics: [],
+          lowConfidenceBucketRatio: 0,
+          metrics: {
+            'browser.web_vitals.lcp': { samples: 20, sufficientSamples: true, p50: 109.5, p95: 118.05, p99: 118.81 },
+          },
+        },
       },
       droppedEvents: { unexpectedReasons: [], noParentSpanRatio: 0 },
       alert: { ruleId: '6545543', status: 'enabled', actionTypes: ['email'] },
     });
     expect(fs.existsSync(fixture.outputReceipt)).toBe(true);
+  });
+
+  it('fails closed when a core Web Vital has fewer samples than the release comparison threshold', async () => {
+    const fixture = createFixture({ vitalSamples: 19 });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/sample coverage is insufficient.*require at least 20 samples each/i);
   });
 
   it('fails closed when a required core Web Vital is absent', async () => {
@@ -256,7 +280,9 @@ describe('verifySentryReleaseQuality', () => {
     expect(edgeBlock).toContain('origins+=("$canonical_origin")');
     expect(probeBlock).toContain("env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url");
     expect(workflow).toContain('scripts/smoke/sentry-release-acceptance.cjs');
+    expect(probeBlock).toContain('--samples 20');
     expect(workflow).toContain("SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'");
+    expect(workflow).toContain("SENTRY_MIN_WEB_VITAL_SAMPLES: '20'");
     expect(workflow).toContain('sentry-release-quality-production-${{ github.sha }}');
   });
 

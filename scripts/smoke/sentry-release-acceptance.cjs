@@ -29,6 +29,10 @@ async function main() {
   const nonce = readArg('nonce').trim().toLowerCase();
   if (!isDeployedSmokeOrigin(origin)) throw new Error('--origin must be an http(s) deployed origin');
   if (!/^[a-f0-9]{16,32}$/.test(nonce)) throw new Error('--nonce must be 16-32 hexadecimal characters');
+  const requestedSamples = Number(readArg('samples') || '1');
+  if (!Number.isSafeInteger(requestedSamples) || requestedSamples < 1 || requestedSamples > 50) {
+    throw new Error('--samples must be an integer between 1 and 50');
+  }
 
   const browser = await chromium.launch(proxyOptions() ? { proxy: proxyOptions() } : undefined);
   try {
@@ -40,33 +44,43 @@ async function main() {
         window.__nanoflowSentryProbeBootstrap = true;
       }, { once: true });
     });
-    const url = `${origin}/?nanoflow_sentry_error_probe=${nonce}&nanoflow_sentry_trace_probe=1#/projects`;
-    const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
-    if (!response || response.status() !== 200) {
-      throw new Error(`Release acceptance page returned ${response?.status() ?? 'no response'}`);
+    let strippedSearch = '';
+    for (let sampleIndex = 0; sampleIndex < requestedSamples; sampleIndex += 1) {
+      const query = sampleIndex === 0
+        ? `?nanoflow_sentry_error_probe=${nonce}&nanoflow_sentry_trace_probe=1`
+        : '';
+      const url = `${origin}/${query}#/projects`;
+      const response = await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+      if (!response || response.status() !== 200) {
+        throw new Error(`Release acceptance page returned ${response?.status() ?? 'no response'}`);
+      }
+      await page.waitForFunction(() => window.__nanoflowSentryProbeBootstrap === true, null, { timeout: 45_000 });
+      await page.locator('body').click({ position: { x: 12, y: 12 } });
+      await page.evaluate(() => {
+        const shift = document.createElement('div');
+        shift.setAttribute('aria-hidden', 'true');
+        shift.style.cssText = 'height:240px;width:100%;display:block';
+        document.body.prepend(shift);
+      });
+      await page.waitForTimeout(sampleIndex === 0 ? 8_000 : 3_500);
+      if (sampleIndex === 0) {
+        strippedSearch = await page.evaluate(() => window.location.search);
+        if (strippedSearch.includes('nanoflow_sentry_')) {
+          throw new Error(`Release probe query was not stripped: ${strippedSearch}`);
+        }
+        await page.screenshot({ path: '.tmp/sentry-release-acceptance.png' }).catch(() => undefined);
+      }
     }
-    await page.waitForFunction(() => window.__nanoflowSentryProbeBootstrap === true, null, { timeout: 45_000 });
-    await page.locator('body').click({ position: { x: 12, y: 12 } });
-    await page.evaluate(() => {
-      const shift = document.createElement('div');
-      shift.setAttribute('aria-hidden', 'true');
-      shift.style.cssText = 'height:240px;width:100%;display:block';
-      document.body.prepend(shift);
-    });
-    await page.waitForTimeout(8_000);
-    const strippedSearch = await page.evaluate(() => window.location.search);
-    if (strippedSearch.includes('nanoflow_sentry_')) {
-      throw new Error(`Release probe query was not stripped: ${strippedSearch}`);
-    }
-    await page.screenshot({ path: '.tmp/sentry-release-acceptance.png' }).catch(() => undefined);
     await page.goto('about:blank');
     await page.waitForTimeout(1_000);
     console.log(JSON.stringify({
       status: 'pass',
       origin,
       nonce,
-      probes: ['error', 'linked-cause', 'root-span', 'child-span', 'expected-state-log', 'metric'],
+      samples: requestedSamples,
+      probes: ['error', 'linked-cause', 'root-span', 'child-span', 'expected-state-log', 'metric', 'web-vitals'],
       strippedQuery: true,
+      finalSearch: strippedSearch,
     }));
   } finally {
     await browser.close();

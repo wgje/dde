@@ -8,6 +8,12 @@ const DEFAULT_API_BASE_URL = 'https://us.sentry.io';
 const DEFAULT_POLL_MS = 10_000;
 const DEFAULT_TIMEOUT_SECONDS = 240;
 const ALLOWED_DROP_REASONS = new Set(['sample_rate', 'before_send', 'event_processor', 'network_error']);
+const CORE_WEB_VITAL_NAMES = [
+  'browser.web_vitals.lcp',
+  'browser.web_vitals.inp',
+  'browser.web_vitals.cls',
+  'browser.web_vitals.ttfb',
+];
 
 class SentryApiError extends Error {
   constructor(label, status, body) {
@@ -46,6 +52,10 @@ function resolveOptions(overrides = {}) {
     timeoutMs: readPositiveNumber(overrides.timeoutMs ?? process.env.SENTRY_ACCEPTANCE_TIMEOUT_MS,
       DEFAULT_TIMEOUT_SECONDS * 1000),
     requireCoreWebVitals: overrides.requireCoreWebVitals ?? process.env.SENTRY_REQUIRE_CORE_WEB_VITALS !== 'false',
+    minWebVitalSamples: Math.max(1, Math.floor(readPositiveNumber(
+      overrides.minWebVitalSamples ?? process.env.SENTRY_MIN_WEB_VITAL_SAMPLES,
+      20,
+    ))),
     now: overrides.now || (() => Date.now()),
     sleep: overrides.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms))),
     fetchImpl: overrides.fetchImpl || fetch,
@@ -221,9 +231,56 @@ async function findMappedProbeError(options) {
     && value.exceptions.includes('SentryAcceptanceCause')
     && value.tags.operation === 'release.acceptance'
     && value.tags.surface === 'automation'
-    && value.tags.errorCode === 'NANOFLOW_ACCEPTANCE'));
+    && value.tags.errorCode === 'NANOFLOW_ACCEPTANCE'
+    && Array.isArray(value.fingerprint)
+    && value.fingerprint.includes(`nanoflow-${options.sha}`)));
 }
 
+function percentile(sortedValues, percentileValue) {
+  if (sortedValues.length === 0) return null;
+  const position = (sortedValues.length - 1) * percentileValue;
+  const lower = Math.floor(position);
+  const upper = Math.ceil(position);
+  if (lower === upper) return sortedValues[lower];
+  return sortedValues[lower] + (sortedValues[upper] - sortedValues[lower]) * (position - lower);
+}
+
+function summarizeWebVitals(rows, minimumSamples) {
+  const coreNames = CORE_WEB_VITAL_NAMES;
+
+  const allowedNames = new Set([...coreNames, 'browser.web_vitals.fcp']);
+  const valuesByName = new Map([...allowedNames].map(name => [name, []]));
+  for (const row of rows) {
+    const name = String(row?.['metric.name'] || row?.name || '');
+    if (!allowedNames.has(name)) continue;
+    const rawValue = row.value ?? row['metric.value'];
+    const value = Number(rawValue);
+    if (rawValue !== null && rawValue !== undefined && Number.isFinite(value)) {
+      valuesByName.get(name).push(value);
+    }
+  }
+  const metrics = {};
+  for (const name of allowedNames) {
+    const values = valuesByName.get(name).sort((left, right) => left - right);
+    metrics[name] = {
+      samples: values.length,
+      sufficientSamples: values.length >= minimumSamples,
+      min: values.length > 0 ? values[0] : null,
+      p50: percentile(values, 0.5),
+      p95: percentile(values, 0.95),
+      p99: percentile(values, 0.99),
+      max: values.length > 0 ? values[values.length - 1] : null,
+    };
+  }
+  const lowConfidenceCoreMetrics = coreNames.filter(name => !metrics[name].sufficientSamples);
+  return {
+    minimumSamples,
+    names: Object.keys(metrics).filter(name => metrics[name].samples > 0).sort(),
+    metrics,
+    lowConfidenceCoreMetrics,
+    lowConfidenceBucketRatio: lowConfidenceCoreMetrics.length / coreNames.length,
+  };
+}
 function flattenTraceNodes(nodes, depth = 0, rows = []) {
   for (const node of nodes || []) {
     rows.push({ node, depth });
@@ -274,9 +331,10 @@ async function verifyTraceCorrelation(options, errorEvidence) {
     const vitalsPayload = await requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, spansPath, {
       dataset: 'tracemetrics', project: options.project, environment: options.dist, statsPeriod: '30m',
       per_page: 100, query: `release:"${options.release}"`,
-      field: ['timestamp', 'metric.name', 'metric.type', 'metric.unit', 'trace', 'sentry.release'],
+      field: ['timestamp', 'metric.name', 'metric.type', 'metric.unit', 'value', 'trace', 'sentry.release'],
     }), options.token, 'web vital metric search');
     const metricRows = columnsToRecords(vitalsPayload);
+    const webVitalSummary = summarizeWebVitals(metricRows, options.minWebVitalSamples);
     return {
       traceId: row.trace,
       root: {
@@ -294,16 +352,31 @@ async function verifyTraceCorrelation(options, errorEvidence) {
         name: metric['metric.name'], type: metric['metric.type'], unit: metric['metric.unit'] ?? null,
         traceId: metric.trace,
       } : null,
-      webVitals: [...new Set(metricRows.map(item => item['metric.name'])
-        .filter(name => /^browser\.web_vitals\.(?:lcp|inp|cls|ttfb|fcp)$/.test(String(name))))].sort(),
+      webVitals: webVitalSummary.names,
+      webVitalSummary,
     };
-  }, value => Boolean(value?.root.description === 'acceptance.release_probe'
-    && value.root.parentSpanId == null
-    && value.child?.description === 'acceptance.child_span'
-    && value.log?.message === 'Expected state: retrying'
-    && value.metric?.name === 'operation.expected_state_total'
-    && value.metric?.type === 'counter'
-    && value.traceId === errorEvidence.traceId));
+  }, value => {
+    const baseEvidenceReady = Boolean(value?.root.description === 'acceptance.release_probe'
+      && value.root.parentSpanId == null
+      && value.child?.description === 'acceptance.child_span'
+      && value.log?.message === 'Expected state: retrying'
+      && value.metric?.name === 'operation.expected_state_total'
+      && value.metric?.type === 'counter'
+      && value.traceId === errorEvidence.traceId);
+    if (!baseEvidenceReady) return false;
+    if (options.requireCoreWebVitals) {
+      const missing = CORE_WEB_VITAL_NAMES.filter(name => !value.webVitals?.includes(name));
+      if (missing.length > 0) {
+        throw new Error(`Core Web Vitals metrics are missing for ${options.release}: ${missing.join(', ')}`);
+      }
+      if (value.webVitalSummary?.lowConfidenceBucketRatio > 0.01) {
+        throw new Error(`Core Web Vitals sample coverage is insufficient for ${options.release}: `
+          + `${value.webVitalSummary.lowConfidenceCoreMetrics.join(', ')} require at least `
+          + `${options.minWebVitalSamples} samples each`);
+      }
+    }
+    return true;
+  });
 }
 
 async function verifyAlertDispatch(options) {
@@ -327,7 +400,7 @@ async function readDroppedEvents(options) {
     }), options.token, 'dropped event stats');
   const droppedEvents = Array.isArray(payload?.droppedEvents) ? payload.droppedEvents : [];
   const acceptedEvents = Array.isArray(payload?.acceptedEvents) ? payload.acceptedEvents : [];
-  const inWindow = row => Number(row.end || row.start || 0) >= options.deploymentStartedAt - 60_000;
+  const inWindow = row => Number(row.end || row.start || 0) >= options.deploymentStartedAt;
   const dropped = droppedEvents.filter(inWindow);
   const accepted = acceptedEvents.filter(inWindow).reduce((sum, row) => sum + Number(row.count || 0), 0);
   const byReason = {};
@@ -367,10 +440,14 @@ async function verifySentryReleaseQuality(overrides = {}) {
   const errorEvidence = await findMappedProbeError(scopedOptions);
   const traceEvidence = await verifyTraceCorrelation(scopedOptions, errorEvidence);
   if (options.requireCoreWebVitals) {
-    const missing = ['browser.web_vitals.lcp', 'browser.web_vitals.inp', 'browser.web_vitals.cls',
-      'browser.web_vitals.ttfb'].filter(name => !traceEvidence.webVitals.includes(name));
+    const missing = CORE_WEB_VITAL_NAMES.filter(name => !traceEvidence.webVitals.includes(name));
     if (missing.length > 0) {
       throw new Error(`Core Web Vitals metrics are missing for ${options.release}: ${missing.join(', ')}`);
+    }
+    const insufficient = traceEvidence.webVitalSummary.lowConfidenceCoreMetrics;
+    if (insufficient.length > 0) {
+      throw new Error(`Core Web Vitals sample coverage is insufficient for ${options.release}: `
+        + `${insufficient.join(', ')} require at least ${options.minWebVitalSamples} samples each`);
     }
   }
   const droppedEvents = await verifyDroppedEvents(scopedOptions);
@@ -413,6 +490,8 @@ if (require.main === module) {
       eventId: receipt.error.eventId,
       traceId: receipt.trace.traceId,
       webVitals: receipt.trace.webVitals,
+      webVitalMinimumSamples: receipt.trace.webVitalSummary.minimumSamples,
+      webVitalLowConfidenceBucketRatio: receipt.trace.webVitalSummary.lowConfidenceBucketRatio,
       noParentSpanRatio: receipt.droppedEvents.noParentSpanRatio,
       alertTriggered: receipt.alert.lastTriggered,
       receipt: path.resolve(process.env.SENTRY_ACCEPTANCE_RECEIPT || '.tmp/sentry-release-quality.receipt.json'),

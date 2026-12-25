@@ -140,6 +140,21 @@ describe('SentryLazyLoaderService', () => {
     expect('error' in pendingEvents[0]).toBe(false);
   });
 
+  it('binds runtime events to the same deployment dist used by private source-map uploads', () => {
+    const originalTarget = environment.deploymentTarget;
+    (environment as { deploymentTarget: string }).deploymentTarget = 'production';
+    try {
+      const options = mut(service).buildSentryInitOptions({
+        browserTracingIntegration: vi.fn(), spanStreamingIntegration: vi.fn(),
+        withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback),
+        replayIntegration: vi.fn(), makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
+      });
+      expect(options.dist).toBe('production');
+    } finally {
+      (environment as { deploymentTarget: string }).deploymentTarget = originalTarget;
+    }
+  });
+
   it('enables unsampled errors and bounded privacy-safe structured logs', () => {
     const options = mut(service).buildSentryInitOptions({
       browserTracingIntegration: vi.fn(), spanStreamingIntegration: vi.fn(), withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback), replayIntegration: vi.fn(),
