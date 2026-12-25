@@ -15,6 +15,7 @@ import { ConflictAutoResolverService } from '../../../services/conflict-auto-res
 import { ProjectStore } from '../../core/state/stores';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
+import { HistoricalTaskPositionRecoveryService } from '../../../services/historical-task-position-recovery.service';
 import { UserSessionService } from '../../../services/user-session.service';
 import type {
   LegacyRetryReviewArchiveRecord,
@@ -215,6 +216,7 @@ describe('DashboardModalComponent real queue template', () => {
         { provide: ProjectStore, useValue: {} },
         { provide: ProjectStateService, useValue: projectStateMock },
         { provide: DisasterBackupService, useValue: disasterBackupMock },
+        { provide: HistoricalTaskPositionRecoveryService, useValue: { list: vi.fn().mockResolvedValue([]) } },
         { provide: UserSessionService, useValue: { getCurrentSessionGeneration: () => 1 } },
       ],
     }).compileComponents();
@@ -600,14 +602,15 @@ describe('DashboardModalComponent real queue template', () => {
     expect(fixture.componentInstance.queueStorageReady()).toBe(false);
   });
 
-  it('preserves known dead-letter evidence in the unknown queue badge as a lower bound', async () => {
+  it('keeps retained failures visible without using them as the pending count', async () => {
     actionQueueOwnerLoadState = 'unknown';
     render();
     await fixture.whenStable(); fixture.detectChanges();
     const element = fixture.nativeElement as HTMLElement;
     const badge = element.querySelector('[data-testid=queue-badge-unknown]') as HTMLElement | null;
-    expect(badge?.textContent?.trim()).toBe('1+');
-    expect(badge?.getAttribute('aria-label')).toContain('已知至少 1 项');
+    expect(badge?.textContent?.trim()).toBe('待确认');
+    expect(badge?.getAttribute('aria-label')).toBe('本地队列待确认');
+    expect(element.textContent).toContain('失败的操作 (1)');
   });
 
   it('pauses recheck when only the actual RetryQueue worker lock is busy', async () => {

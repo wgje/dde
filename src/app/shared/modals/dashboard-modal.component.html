@@ -68,10 +68,10 @@
         <span>队列</span>
         @if (queueBadgeLabel()) {
           <b class="dashboard-tab-count"
-            [attr.data-testid]="queueStorageReady() ? null : 'queue-badge-unknown'"
-            [attr.aria-label]="!queueStorageReady()
-              ? (queueBadgeCount() > 0 ? '本地队列待确认，已知至少 ' + queueBadgeCount() + ' 项' : '本地队列待确认')
-              : null">{{ queueBadgeLabel() }}</b>
+            [attr.data-testid]="queueStorageReady() ? 'queue-pending-badge' : 'queue-badge-unknown'"
+            [attr.aria-label]="queueStorageReady()
+              ? queueBadgeCount() + ' 项待同步'
+              : (queueBadgeCount() > 0 ? '本地队列待确认，已知至少 ' + queueBadgeCount() + ' 项待同步' : '本地队列待确认')">{{ queueBadgeLabel() }}</b>
         }
       </button>
       <button type="button" data-tab="status" class="dashboard-tab"

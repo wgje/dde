@@ -1554,6 +1554,9 @@ describe('DemoDashboardPreviewComponent', () => {
     expect(fixture.debugElement.query(By.directive(DashboardModalComponent)).componentInstance.activeTab()).toBe('queue');
     expect(element.querySelectorAll('[data-testid=legacy-review-item]')).toHaveLength(2);
     expect(element.querySelector('[data-testid=legacy-review-count]')?.textContent).toContain('2');
+    const badge = element.querySelector('[data-testid=queue-pending-badge]');
+    expect(badge?.textContent?.trim()).toBe('3');
+    expect(badge?.getAttribute('aria-label')).toBe('3 项待同步');
     expect(element.querySelector('[data-testid=action-queue-count]')?.textContent).toContain('2');
     expect(element.querySelector('[data-testid=retry-queue-count]')?.textContent).toContain('1');
     expect(element.querySelector('[data-testid=sync-state-count]')?.textContent).toContain('1');
