@@ -26,7 +26,7 @@ const loaderBlock = indexHtml.slice(markerStart, markerEnd);
 const script = loaderBlock.match(/<script>([\s\S]*?)<\/script>/)?.[1];
 if (!script) throw new Error('Launch loader script is missing');
 
-function createHarness(href: string): LoaderHarness {
+function createHarness(href: string, online = true): LoaderHarness {
   let now = 1_000;
   class FakeDate extends Date {
     static now(): number {
@@ -54,6 +54,7 @@ function createHarness(href: string): LoaderHarness {
   const context = vm.createContext({
     URL,
     Date: FakeDate,
+    navigator: { onLine: online },
     document,
     window: windowStub,
     setTimeout: vi.fn((callback: () => void) => {
@@ -113,9 +114,29 @@ describe('launch loader worker recovery', () => {
 
     expect(harness.location.replace).not.toHaveBeenCalled();
     expect(harness.getLoader().innerHTML).toContain('加载超时');
-    expect(harness.getLoader().innerHTML).toContain('未被清理');
+    expect(harness.getLoader().innerHTML).toContain('location.reload()');
+    expect(harness.getLoader().innerHTML).not.toMatch(/caches\.delete|清除缓存/);
     expect(harness.pushTrace).toHaveBeenCalledWith('loader.handoff_timeout', expect.objectContaining({ recoveryAttempted: true }));
     expect(harness.window).not.toHaveProperty('caches');
     expect(harness.document).not.toHaveProperty('cookie');
   });
+
+  it('keeps the offline document and offers a plain retry after timeout', () => {
+    const harness = createHarness('https://nanoflow.pages.dev/#/projects/p/text', false);
+    harness.getPendingTimer()?.();
+
+    expect(harness.location.replace).not.toHaveBeenCalled();
+    expect(harness.getLoader().innerHTML).toContain('location.reload()');
+    expect(harness.getLoader().innerHTML).not.toMatch(/caches\.delete|清除缓存/);
+  });
+
+  it('does not initiate a second recovery after main rendered a terminal screen', () => {
+    const harness = createHarness('https://nanoflow.pages.dev/#/projects/p/text');
+    harness.document.getElementById.mockReturnValue(null);
+    harness.getPendingTimer()?.();
+
+    expect(harness.location.replace).not.toHaveBeenCalled();
+    expect(harness.pushTrace).not.toHaveBeenCalled();
+  });
+
 });

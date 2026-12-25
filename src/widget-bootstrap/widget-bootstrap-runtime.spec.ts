@@ -285,7 +285,7 @@ describe('widget bootstrap runtime dependency isolation', () => {
     expect(mainSource).toContain('resolveSensitiveStartupUrlLabel');
     expect(mainSource).toContain('formatStartupErrorLog');
     expect(mainSource).not.toContain('resolveStartupEntryIntent(window.location.href)?.androidWidgetBootstrap');
-    expect(mainSource).toContain("new Error('widget-bootstrap-entry-load-failed')");
+    expect(mainSource).toContain("pushStartupTrace('widget-bootstrap-entry-load-failed')");
     const staticImportBlock = mainSource.slice(0, mainSource.indexOf('\nconst '));
     expect(staticImportBlock).not.toContain('consumeWidgetBootstrapWorkerBypass');
     expect(mainSource).toContain("import('./src/utils/widget-bootstrap-worker-bypass')");

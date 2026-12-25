@@ -33,4 +33,31 @@ export function buildStartupWorkerBypassUrl(href: string): string | null {
   return parsed.url.href;
 }
 
+export function isStartupModuleFetchFailure(error: unknown): boolean {
+  return error instanceof Error && /^(?:Failed to fetch dynamically imported module\b|Importing a module script failed\b|error loading dynamically imported module\b|Loading chunk [\w-]+ failed\b)/i.test(error.message);
+}
+
+export function buildStartupModuleFailureRecoveryUrl(
+  href: string,
+  error: unknown,
+  online: boolean,
+): string | null {
+  return online && isStartupModuleFetchFailure(error) ? buildStartupWorkerBypassUrl(href) : null;
+}
+
+const DEFERRED_STARTUP_MODULE_FAILURE_KEY = 'nanoflow.startup-module-failure.v1';
+const STARTUP_BUILD_ID = /^[\d.A-Za-z-]+:\/main-[\w-]+\.js$/;
+
+export function deferStartupModuleFailure(storage: Pick<Storage, 'setItem'>, buildId: string): void {
+  // Keep one safe build fingerprint per tab. Never retain the URL, error text or stack.
+  if (STARTUP_BUILD_ID.test(buildId)) storage.setItem(DEFERRED_STARTUP_MODULE_FAILURE_KEY, buildId);
+}
+
+export function takeDeferredStartupModuleFailure(storage: Pick<Storage, 'getItem' | 'removeItem'>): string | null {
+  const buildId = storage.getItem(DEFERRED_STARTUP_MODULE_FAILURE_KEY);
+  if (buildId === null) return null;
+  storage.removeItem(DEFERRED_STARTUP_MODULE_FAILURE_KEY);
+  return STARTUP_BUILD_ID.test(buildId) ? buildId : null;
+}
+
 export * from './widget-bootstrap-entry-location';
