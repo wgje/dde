@@ -1324,6 +1324,49 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
     }
   });
 
+  it('admits an unrelated task update while preserving a retry row with an unconfirmed removal', async () => {
+    const blockedTask = createTask(crypto.randomUUID());
+    const otherTask = createTask(crypto.randomUUID());
+    const oldRetry = createItem(blockedTask.id, OLD_OPERATION, crypto.randomUUID());
+    await seedRetryQueueDb([oldRetry]);
+    writeLocalMirror([oldRetry]);
+
+    const harness = await createLoadedHarness(1);
+    harness.service.removeByEntityId(blockedTask.id);
+    await harness.service.reloadFromStorageForCurrentOwner();
+
+    const action = {
+      type: 'update' as const,
+      entityType: 'task' as const,
+      entityId: otherTask.id,
+      operationId: crypto.randomUUID(),
+      payload: { task: otherTask, projectId: PROJECT_ID, sourceUserId: OWNER, writeIntent: 'task_structure_update' as const },
+    };
+    const signal = new AbortController().signal;
+
+    await expect(harness.service.inspectActionQueueSupersessionTargets(action, OWNER, signal))
+      .resolves.toEqual({ status: 'ready', retryItems: [] });
+    await expect(harness.service.inspectActionQueueSupersessionTargets({
+      ...action, entityId: blockedTask.id, payload: { ...action.payload, task: blockedTask },
+    }, OWNER, signal)).resolves.toEqual({ status: 'unknown' });
+    expect(harness.service.getItems()).toEqual([]);
+    expect(await readRetryQueueDb()).toEqual([oldRetry]);
+    expect(readLocalMirror().items).toEqual([oldRetry]);
+
+    const mirrorOnlyRetry = createItem(otherTask.id, crypto.randomUUID(), crypto.randomUUID());
+    writeLocalMirror([oldRetry, mirrorOnlyRetry]);
+    await expect(harness.service.inspectActionQueueSupersessionTargets(action, OWNER, signal))
+      .resolves.toEqual({ status: 'unknown' });
+    expect(await readRetryQueueDb()).toEqual([oldRetry]);
+    expect(readLocalMirror().items).toEqual([oldRetry, mirrorOnlyRetry]);
+
+    writeLocalMirror([oldRetry]);
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await expect(harness.service.inspectActionQueueSupersessionTargets(action, OWNER, cancelled.signal))
+      .resolves.toEqual({ status: 'unknown' });
+  });
+
   it.each(STRUCTURED_TOP_LEVEL_CASES)(
     'preserves a top-level $label replacement during a removed-row IndexedDB persist',
     async (testCase) => {

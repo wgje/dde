@@ -21,7 +21,7 @@ import type {
   RetryQueueSupersessionItemIdentity,
   RetryQueueSupersessionReservation,
 } from '../../../../services/action-queue.types';
-import { RetryQueueStorageLayer } from './retry-queue-storage.service';
+import { RetryQueuePendingLocalRemovalUnconfirmedError, RetryQueueStorageLayer } from './retry-queue-storage.service';
 import type {
   PersistedRetryQueueItem,
   RetryQueueItem,
@@ -109,6 +109,7 @@ export { RetryQueueClearPersistenceError } from './retry-queue-items.service';
 export class RetryQueueService extends RetryQueueStorageLayer {
   private actionQueueSupersessionBridge: RetryQueueActionQueueSupersessionBridge | null = null;
   private readonly locallyClearedSupersessionTokens = new Set<string>();
+  private pendingRemovalLoadBlock: { ownerUserId: string; epoch: number } | null = null;
   private readonly actionQueueSupersession = new RetryQueueActionQueueSupersessionController({
     getBridge: () => this.actionQueueSupersessionBridge,
     clearOrphanReservations: (item, tokens, signal) =>
@@ -247,7 +248,17 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       this.getCurrentOwnerUserId(),
       'retry-queue',
       async () => {
-        await super.loadFromStorage();
+        const loadToken = this.captureStorageLoadToken();
+        this.pendingRemovalLoadBlock = null;
+        try {
+          await super.loadFromStorage();
+        } catch (error) {
+          if (error instanceof RetryQueuePendingLocalRemovalUnconfirmedError
+            && this.isStorageLoadTokenCurrent(loadToken)) {
+            this.pendingRemovalLoadBlock = this.captureOwnerSession();
+          }
+          throw error;
+        }
         this.restorePendingUnknownOutcomeFenceAfterStorageLoad();
       },
     );
@@ -296,10 +307,11 @@ export class RetryQueueService extends RetryQueueStorageLayer {
   async inspectActionQueueSupersessionTargets(action: Pick<
     QueuedAction,
     'entityType' | 'entityId' | 'operationId'
-  >, ownerUserId: string, signal: AbortSignal): Promise<RetryQueueSupersessionSelection> {
-    if (!this.isSupersessionEntityType(action.entityType)
-      || !this.isOwnerStorageLoadConfirmed(ownerUserId)) {
-      return { status: 'unknown' };
+  > & Partial<Pick<QueuedAction, 'type' | 'payload'>>,
+  ownerUserId: string, signal: AbortSignal): Promise<RetryQueueSupersessionSelection> {
+    if (!this.isSupersessionEntityType(action.entityType)) return { status: 'unknown' };
+    if (!this.isOwnerStorageLoadConfirmed(ownerUserId)) {
+      return await this.inspectUnrelatedTaskDuringPendingRemoval(action, ownerUserId, signal);
     }
     const authoritative = await this.readAuthoritativeSupersessionItems(ownerUserId, signal);
     if (!authoritative) return { status: 'unknown' };
@@ -313,6 +325,55 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       .map(item => ({ id: item.id, operationId: item.operationId }))
       .sort((left, right) => left.id.localeCompare(right.id));
     return { status: 'ready', retryItems };
+  }
+
+  /**
+   * A retained removal blocks normal RetryQueue restore. An unrelated task edit can
+   * still prove absence of a predecessor without admitting or changing any retry row.
+   */
+  private async inspectUnrelatedTaskDuringPendingRemoval(
+    action: Parameters<RetryQueueService['inspectActionQueueSupersessionTargets']>[0],
+    ownerUserId: string,
+    signal: AbortSignal,
+  ): Promise<RetryQueueSupersessionSelection> {
+    const blockedLoad = this.pendingRemovalLoadBlock;
+    const payload = action.payload;
+    if (!blockedLoad || blockedLoad.ownerUserId !== ownerUserId
+      || action.entityType !== 'task' || action.type !== 'update'
+      || !payload || !('task' in payload) || !('projectId' in payload)
+      || !('writeIntent' in payload) || payload.writeIntent !== 'task_structure_update'
+      || payload.task?.id !== action.entityId
+      || typeof payload.projectId !== 'string' || !payload.projectId
+      || !('sourceUserId' in payload) || payload.sourceUserId !== ownerUserId) {
+      return { status: 'unknown' };
+    }
+
+    const context = this.captureSupersessionContext(ownerUserId);
+    const isCurrent = () => this.pendingRemovalLoadBlock === blockedLoad
+      && this.isOwnerSessionCurrent(blockedLoad)
+      && this.isSupersessionContextCurrent(context, ownerUserId, signal, false);
+    if (!isCurrent()) return { status: 'unknown' };
+
+    try {
+      const db = await this.initDb();
+      if (!db || !isCurrent()) return { status: 'unknown' };
+      const stored = await this.readPersistedItems(db);
+      if (!stored || !isCurrent()) return { status: 'unknown' };
+      const mirror = this.readRawLocalStorageItemsForPendingConfirmation();
+      const projectId = payload.projectId;
+      if (!mirror || [...stored, ...mirror, ...this.getPersistedItems()].some(item => {
+        if (!item || typeof item.sourceUserId !== 'string' || !item.sourceUserId) return true;
+        if (item.sourceUserId !== ownerUserId) return false;
+        if (!item.data || typeof item.data.id !== 'string' || !item.data.id) return true;
+        if (item.type === 'project') return item.data.id === projectId;
+        if (item.type === 'task' && item.data.id === action.entityId) return true;
+        if (!item.projectId) return true;
+        return item.projectId === projectId && (item.type !== 'task' || item.operation !== 'upsert');
+      })) return { status: 'unknown' };
+      return { status: 'ready', retryItems: [] };
+    } catch {
+      return { status: 'unknown' };
+    }
   }
 
   private async readAuthoritativeSupersessionItems(
@@ -611,11 +672,12 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     token: RetryQueueSupersessionContext | null,
     ownerUserId: string,
     signal: AbortSignal,
+    requireLoaded = true,
   ): boolean {
     if (!token || signal.aborted
       || token.storageLoad.ownerUserId !== ownerUserId
       || !this.isStorageLoadTokenCurrent(token.storageLoad)
-      || !this.isOwnerStorageLoadConfirmed(ownerUserId)
+      || (requireLoaded && !this.isOwnerStorageLoadConfirmed(ownerUserId))
       || token.bridge !== this.actionQueueSupersessionBridge) return false;
     try {
       return token.bridge === null
