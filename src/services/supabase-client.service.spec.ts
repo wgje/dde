@@ -276,6 +276,44 @@ async function flushAuthAutoRefresh(service: SupabaseClientService): Promise<voi
       expect(() => service.client()).toThrow('Supabase 客户端尚未就绪');
     });
 
+    it('coalesces an offline gate recheck and leaves the original write for the queue', async () => {
+      const client = service as unknown as {
+        canInitialize: boolean;
+        supabaseUrl: string;
+        supabaseAnonKey: string;
+        supabaseFetch(url: string, options: RequestInit): Promise<Response>;
+      };
+      client.canInitialize = true;
+      client.supabaseUrl = 'https://example.supabase.co';
+      client.supabaseAnonKey = 'anon-key';
+      service.isOfflineMode.set(true);
+      let completeHealth!: (response: Response) => void;
+      fetchSpy.mockReturnValueOnce(new Promise<Response>(resolve => {
+        completeHealth = resolve;
+      }));
+      const operation = 'https://example.supabase.co/rest/v1/rpc/sync_upsert_task';
+      const request = { method: 'POST', body: '{"operation_id":"same-operation"}' };
+
+      const blocked = await Promise.allSettled([
+        client.supabaseFetch(operation, request),
+        client.supabaseFetch(operation, request),
+      ]);
+      expect(blocked.every(result => result.status === 'rejected'
+        && isBrowserNetworkSuspendedError(result.reason))).toBe(true);
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://example.supabase.co/auth/v1/health');
+      expect(service.isOfflineMode()).toBe(true);
+
+      completeHealth(new Response(null, { status: 204 }));
+      await expect(service.probeReachability()).resolves.toBe(true);
+      expect(service.isOfflineMode()).toBe(false);
+      fetchSpy.mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+      await expect(client.supabaseFetch(operation, request)).resolves.toMatchObject({ status: 204 });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy.mock.calls[1]).toEqual([operation, expect.objectContaining(request)]);
+    });
+
     it('probeReachability 成功时应清除连接中断状态', async () => {
       const mutable = service as unknown as {
         canInitialize: boolean;
@@ -485,7 +523,7 @@ async function flushAuthAutoRefresh(service: SupabaseClientService): Promise<voi
       unsubscribe();
     });
 
-    it('连接中断模式内请求级 fetch 应短路且不打真实 Supabase 网络请求', async () => {
+    it('keeps business reads blocked when the offline health recheck fails', async () => {
       const mutable = service as unknown as {
         canInitialize: boolean;
         supabaseUrl: string;
@@ -496,14 +534,16 @@ async function flushAuthAutoRefresh(service: SupabaseClientService): Promise<voi
       mutable.supabaseUrl = 'https://example.supabase.co';
       mutable.supabaseAnonKey = 'anon-key';
       service.isOfflineMode.set(true);
+      fetchSpy.mockResolvedValueOnce(new Response(null, { status: 503 }));
 
-      const error = await mutable.buildClientOptions().global
-        .fetch('https://example.supabase.co/rest/v1/projects')
-        .catch((caught: unknown) => caught);
+      const fetchClient = mutable.buildClientOptions().global.fetch;
+      const projectUrl = 'https://example.supabase.co/rest/v1/projects';
+      await expect(fetchClient(projectUrl)).rejects.toMatchObject({ name: 'BrowserNetworkSuspendedError' });
+      await expect(service.probeReachability()).resolves.toBe(false);
+      await expect(fetchClient(projectUrl)).rejects.toMatchObject({ name: 'BrowserNetworkSuspendedError' });
 
-      expect(error).toMatchObject({ name: 'BrowserNetworkSuspendedError' });
-
-      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(fetchSpy.mock.calls[0]?.[0]).toBe('https://example.supabase.co/auth/v1/health');
       expect(service.isOfflineMode()).toBe(true);
     });
 

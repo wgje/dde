@@ -510,6 +510,12 @@ export class SupabaseClientService {
     }
 
     if (this.isOfflineMode()) {
+      // A late failure can latch the SDK offline after the browser's online
+      // event. Reuse the bounded health probe so a queued request can recover
+      // the connection without dispatching the held request from this layer.
+      void this.probeReachability().catch(() => {
+        this.logger.debug('Could not schedule the offline connection recheck');
+      });
       throw createBrowserNetworkSuspendedError();
     }
     // 【鲁棒性 8】请求去重：5s 内的重复读取请求复用前一个结果（GET/HEAD + 只读 RPC，写操作不去重）
