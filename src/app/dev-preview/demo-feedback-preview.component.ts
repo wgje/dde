@@ -140,6 +140,7 @@ export class DemoFeedbackMemory {
       ? (demoRawExportResultMessage(state) ?? '')
       : state === 'sync-exported' ? '完整恢复包已模拟：包含待核对与冲突；未读取真实数据或下载文件' : state === 'sync-panel-result' ? '同步结果面板入口（演示），未执行队列' : '');
     const failures: DeadLetterItem[] = state === 'sync-failures' || isRawInspectState ? [this.deadLetter()] : [];
+    if (state === 'mobile-sync-review') failures.push({ ...this.deadLetter(), reason: 'operation_id_payload_mismatch' });
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
     if (state === 'sync-compact') this.seedTaskHandoff();

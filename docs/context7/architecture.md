@@ -59,6 +59,8 @@ Stages, unassigned tasks, root-task options, unfinished Markdown items, and task
 
 Regression coverage lives in `project-state-task-visibility.spec.ts` and the isolated real-component `demo-task-archive-preview.component.spec.ts`.
 
+The sidebar sync summary counts owner-scoped legacy review entries and ActionQueue records requiring explicit conflict recovery. The dashboard uses the same ActionQueue classification. Its queue badge also includes pending writes and ordinary failures.
+
 ## Core Service Areas
 
 | Area | Key paths | Responsibility |
