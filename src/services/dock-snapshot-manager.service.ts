@@ -196,6 +196,7 @@ export class DockSnapshotManagerService {
     this.hydrateSignalsFromSnapshot(normalized, recoveredWithMain);
     
     this.lifecycle.refreshSuspendRecommendationLock();
+    this.lifecycle.recordHydratedSnapshotBaseline();
     this.lifecycle.checkWaitExpiry();
   }
 

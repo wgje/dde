@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { signal } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DockEngineService } from './dock-engine.service';
+import { DockCloudSyncService } from './dock-cloud-sync.service';
 import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
 import { TaskStore, SimpleSyncService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
@@ -303,6 +304,28 @@ describe('DockEngineService', () => {
     TestBed.resetTestingModule();
     vi.runOnlyPendingTimers();
     vi.useRealTimers();
+  });
+
+  it('uses restored Dock state as the persistence baseline before the next effect flush', async () => {
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(5000);
+    TestBed.flushEffects();
+    const schedulePush = vi.spyOn(TestBed.inject(DockCloudSyncService), 'scheduleCloudPush');
+    const snapshot = service.exportSnapshot();
+    const restored = { ...snapshot, savedAt: new Date(Date.now() + 1000).toISOString(), muteWaitTone: !snapshot.muteWaitTone };
+
+    service.restoreSnapshot(restored);
+    TestBed.flushEffects();
+
+    expect(service.exportSnapshot().muteWaitTone).toBe(restored.muteWaitTone);
+    expect(service.exportSnapshot().savedAt).toBe(restored.savedAt);
+    expect(schedulePush).not.toHaveBeenCalled();
+
+    service.muteWaitTone.set(snapshot.muteWaitTone);
+    TestBed.flushEffects();
+
+    expect(schedulePush).toHaveBeenCalledOnce();
+    expect(schedulePush).toHaveBeenCalledWith('user-1', expect.objectContaining({ muteWaitTone: snapshot.muteWaitTone }));
   });
 
   registerDockEngineBasicDockingSpecs({

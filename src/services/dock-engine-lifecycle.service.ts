@@ -340,6 +340,11 @@ export class DockEngineLifecycleService {
       document.addEventListener('visibilitychange', this.visibilityListener);
   }
 
+  /** Capture hydration synchronously, before the persistence effect can observe it. */
+  recordHydratedSnapshotBaseline(): void {
+    this.lastPersistenceFingerprint = untracked(() => this.buildPersistenceFingerprint(this.ctx.persistenceDeps()));
+  }
+
   private buildPersistenceFingerprint(deps: unknown[]): string {
     try {
       return JSON.stringify(deps);
