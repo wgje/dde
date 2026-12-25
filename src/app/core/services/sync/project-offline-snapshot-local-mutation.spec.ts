@@ -61,6 +61,25 @@ it('does not publish a retired checkpoint as a localStorage fallback', async () 
 });
 
 describe('actual snapshot service local mutation admission -> durable proof', () => {
+  it('cannot activate a rebased prepared snapshot after its projection baseline changes', async () => {
+    const service = makeService();
+    const concurrent = makeService();
+    const row = project();
+    await service.saveOfflineSnapshotAndWait([row], owner);
+    const authority = inspect();
+    const original = (await authority.readCommittedCurrent(owner))!;
+    await concurrent.saveOfflineSnapshotAndWait([{ ...row, name: 'newer committed edit' }], owner);
+    const prepared = await service.reserveLocalMutationSnapshot(
+      [{ ...row, name: 'candidate based on the earlier projection' }],
+      owner, marker, crypto.randomUUID(), original,
+    );
+    const evidence = await authority.exportOwner(owner);
+
+    await expect(service.commitLocalMutationSnapshot(prepared)).rejects.toMatchObject({ code: 'restore-stale' });
+    expect(await authority.exportOwner(owner)).toEqual(evidence);
+    await expect(service.recoverLocalMutationSnapshotProof(prepared.binding)).rejects.toMatchObject({ code: 'restore-stale' });
+  });
+
   it('reserves immutable bytes without publishing a current snapshot or mirror', async () => {
     const service = makeService(); const prepared = await service.reserveLocalMutationSnapshot([project()], owner, marker, crypto.randomUUID());
     expect(prepared.binding).toMatchObject({ ownerUserId: owner, intentIdentity: marker.intentIdentity, payloadBinding: marker.payloadBinding });

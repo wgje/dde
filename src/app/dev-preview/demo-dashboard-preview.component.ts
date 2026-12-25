@@ -96,6 +96,9 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
       : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resync-timeout-before', 'resync-timeout-result', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
     if (!this.dashboard) return;
     this.dashboard.setActiveTab(tab);
+    if (value === 'queue-position-recovery-result') {
+      this.dashboard.manualSyncResult.set({ title: '位置已保存', message: '重新打开流程图可查看。联网后会继续同步。' });
+    }
     if (value === 'failures-focus-result') {
       this.dashboard.conflictRecoveryMessage.set({
         kind: 'success',

@@ -1455,6 +1455,12 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
 
     await expect(harness.service.inspectActionQueueSupersessionTargets(action, OWNER, signal))
       .resolves.toEqual({ status: 'ready', retryItems: [] });
+    await expect(harness.service.verifyHistoricalPositionRecoveryScope(OWNER, PROJECT_ID, otherTask.id, () => true))
+      .resolves.toBe(true);
+    await expect(harness.service.verifyHistoricalPositionRecoveryScope(OWNER, PROJECT_ID, blockedTask.id, () => true))
+      .resolves.toBe(false);
+    await expect(harness.service.verifyHistoricalPositionRecoveryScope(OWNER, PROJECT_ID, otherTask.id, () => false))
+      .resolves.toBe(false);
     await expect(harness.service.inspectActionQueueSupersessionTargets({
       ...action, entityId: blockedTask.id, payload: { ...action.payload, task: blockedTask },
     }, OWNER, signal)).resolves.toEqual({ status: 'unknown' });
@@ -1464,6 +1470,8 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
 
     const mirrorOnlyRetry = createItem(otherTask.id, crypto.randomUUID(), crypto.randomUUID());
     writeLocalMirror([oldRetry, mirrorOnlyRetry]);
+    await expect(harness.service.verifyHistoricalPositionRecoveryScope(OWNER, PROJECT_ID, otherTask.id, () => true))
+      .resolves.toBe(false);
     await expect(harness.service.inspectActionQueueSupersessionTargets(action, OWNER, signal))
       .resolves.toEqual({ status: 'unknown' });
     expect(await readRetryQueueDb()).toEqual([oldRetry]);

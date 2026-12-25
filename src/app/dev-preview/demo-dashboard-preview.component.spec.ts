@@ -25,6 +25,37 @@ async function settleExport(): Promise<void> {
 }
 
 describe('DemoDashboardPreviewComponent', () => {
+  it('mounts the historical position recovery choice and shows local completion only after a click', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const fixture = await render('queue-position-recovery');
+    try {
+      const row = fixture.nativeElement.querySelector('[data-testid="historical-position-recovery"]');
+      const button = row?.querySelector('button');
+      expect(row?.textContent).toContain('检查流程图');
+      expect(button?.disabled).toBe(false);
+      button!.click();
+      await settleExport();
+      fixture.detectChanges();
+      expect(fixture.nativeElement.querySelector('[data-testid="historical-position-recovery"]')).toBeNull();
+      const result = fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]');
+      expect(result?.textContent).toContain('位置已保存');
+      expect(network).not.toHaveBeenCalled();
+    } finally {
+      fixture.destroy();
+      network.mockRestore();
+    }
+  });
+
+  it('opens the historical recovery result without running the action', async () => {
+    const fixture = await render('queue-position-recovery-result');
+    try {
+      expect(fixture.nativeElement.querySelector('[data-testid="manual-sync-result"]')?.textContent).toContain('位置已保存');
+      expect(fixture.nativeElement.querySelector('[data-testid="historical-position-recovery"]')).toBeNull();
+    } finally {
+      fixture.destroy();
+    }
+  });
+
   it('mounts a completed pass with current counts and never replays on a result link', async () => {
     const network = vi.spyOn(globalThis, 'fetch');
     const fixture = await render('queue-completed-result');

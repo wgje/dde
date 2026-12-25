@@ -14,6 +14,7 @@ import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { StartupPlaceholderStateService } from './startup-placeholder-state.service';
 import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
+import { buildHistoricalTaskPositionRecovery, planHistoricalTaskPositionPatch } from './queue-backup-local-mutation-recovery.helpers';
 import type { QueueBackupLocalMutationIntentInput } from './queue-backup-local-mutation-journal';
 import type { Project } from '../models';
 import type { QueuedAction } from './action-queue.types';
@@ -37,7 +38,7 @@ function fixture() {
   const runtime: LocalMutationCommitRuntime = {
     reserve: (...args) => snapshot.reserveLocalMutationSnapshot(...args),
     prepare: (...args) => queue.prepareLocalMutationJournal(...args),
-    commit: value => snapshot.commitLocalMutationSnapshot(value),
+    commit: (...args) => snapshot.commitLocalMutationSnapshot(...args),
     activate: (scope, identity, proof, guard) => queue.activateLocalMutationJournal(scope, identity, proof.binding, proof.token, guard),
   };
   const project: Project = { id: crypto.randomUUID(), name: 'retained original project', description: '', createdDate: '2026-12-07', tasks: [], connections: [] };
@@ -280,6 +281,25 @@ describe('real snapshot/queue local mutation crash cuts', () => {
     expect(await newer.queue.restoreQueue(owner)).toEqual(newer.intent.actions);
     expect((await newer.queue.readCompleteLocalMutationJournal(owner))?.entries).toHaveLength(2);
   });
+  it('retains a prepared rebase without activating it when a concurrent snapshot changes its base', async () => {
+    const f = fixture();
+    const expectedCurrent = await commitUnmarkedSnapshot(f.project);
+    const concurrent = await commitUnmarkedSnapshot({ ...f.project, description: 'separate edit' });
+    const result = await commitLocalMutation({
+      projects: [f.project], intent: f.intent, guard: f.guard, runtime: f.runtime, expectedCurrent,
+    });
+
+    expect(result).toMatchObject({ status: 'failed', stage: 'prepared', error: { code: 'restore-stale' } });
+    expect(await f.queue.restoreQueue(owner)).toEqual([]);
+    expect((await f.queue.readCompleteLocalMutationJournal(owner))?.entries).toMatchObject([
+      { phase: 'prepared', intent: { expectedSnapshot: { candidateId: f.intent.expectedSnapshot.candidateId } } },
+    ]);
+    const evidence = await inspect().exportOwner(owner);
+    expect(evidence.current).toMatchObject(concurrent);
+    expect(evidence.candidates).toHaveLength(3);
+    expect(evidence.receipts).toHaveLength(2);
+  });
+
   it('holds a committed prepared intent when its current pointer is missing', async () => {
     const f = fixture();
     const result = await commitLocalMutation({ projects: [f.project], intent: f.intent, guard: f.guard,
@@ -403,6 +423,116 @@ describe('real snapshot/queue local mutation crash cuts', () => {
     expect((await f.queue.readCompleteLocalMutationJournal(owner))?.entries.find(entry => entry.phase === 'prepared'))
       .toBeDefined();
   });
+  it.each(['verified', 'wrong-origin', 'position-drift', 'queue-only'] as const)(
+    'settles historical position evidence only after the linked recovery is durable (%s)', async mode => {
+      const f = fixture();
+      const seed = taskMutationScenario(f);
+      const previous = { ...seed.project.tasks[0], x: 10, y: 20 };
+      const moved = { ...previous, x: 42, y: 60, updatedAt: '2026-12-07T02:00:00.000Z' };
+      const move = { ...seed.action, payload: { task: moved, projectId: f.project.id,
+        sourceUserId: owner, writeIntent: 'task_structure_update' as const } };
+      const historical = { ...seed.intent, actions: [move], touchedEntities: [
+        { entityType: 'task', entityId: move.entityId, before: previous, after: moved, structuralReceiptBindings: [] },
+      ] };
+      await commitLocalMutation({ projects: [{ ...f.project, tasks: [moved] }], intent: historical, guard: f.guard,
+        runtime: { ...f.runtime, activate: async () => { throw new Error('crash before queue seal'); } } });
+      const original = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries[0];
+      const previousRevision = { ...previous, content: 'Later text', updatedAt: '2026-12-07T03:00:00.000Z' };
+      const currentProject = { ...f.project, tasks: [previousRevision] };
+      const baseline = await commitUnmarkedSnapshot(currentProject);
+      const patch = planHistoricalTaskPositionPatch(original, currentProject, owner);
+      expect(patch).toEqual({ currentTask: previousRevision, x: moved.x, y: moved.y });
+      expect(planHistoricalTaskPositionPatch(original, { ...currentProject, tasks: [
+        { ...previousRevision, x: 100 },
+      ] }, owner)).toBeNull();
+      expect(planHistoricalTaskPositionPatch(original, { ...currentProject, tasks: [
+        { ...previousRevision, stage: 999 },
+      ] }, owner)).toBeNull();
+      expect(planHistoricalTaskPositionPatch(original, currentProject, 'other-owner')).toBeNull();
+      const recoveryTime = '2026-12-07T04:00:00.000Z';
+      const rebuilt = buildHistoricalTaskPositionRecovery(original, currentProject, owner, Date.parse(recoveryTime))!;
+      const [planned] = rebuilt.intent.actions;
+      expect(planned.id).not.toBe(move.id);
+      expect(planned.operationId).not.toBe(move.operationId);
+      expect(planned.payload).toMatchObject({
+        recoveryBaseUpdatedAt: previousRevision.updatedAt,
+        task: { updatedAt: previousRevision.updatedAt, content: previousRevision.content },
+      });
+      expect(rebuilt.project.tasks[0]).toMatchObject({ updatedAt: recoveryTime, content: previousRevision.content });
+      const recoveredTask = { ...rebuilt.project.tasks[0], ...(mode === 'position-drift' ? { x: 67 } : {}) };
+      const recoveredAction = { ...planned, payload: { ...planned.payload, task: {
+        ...recoveredTask, updatedAt: previousRevision.updatedAt,
+      } } };
+      if (mode === 'queue-only') {
+        expect((await f.queue.updateQueueStrictly(owner, () => [recoveredAction])).status).toBe('committed');
+      } else {
+        const rebased = { ...rebuilt.intent, actions: [recoveredAction],
+          baseline: mode === 'wrong-origin' ? 'unrelated baseline' : rebuilt.intent.baseline,
+          touchedEntities: [{ ...rebuilt.intent.touchedEntities[0], after: recoveredTask }],
+        };
+        expect((await commitLocalMutation({ projects: [{ ...f.project, tasks: [recoveredTask] }],
+          intent: rebased, guard: f.guard, runtime: f.runtime, expectedCurrent: baseline })).status).toBe('committed');
+      }
+      const recovery = await f.recovery.recover({ ownerUserId: owner, isCurrent: f.guard.isCurrent });
+      const retained = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries.find(entry =>
+        entry.intentIdentity === original.intentIdentity);
+      expect(retained?.intent).toEqual(original.intent);
+      expect(retained?.phase).toBe(mode === 'verified' ? 'blocked' : 'prepared');
+      expect(recovery.status).toBe(mode === 'verified' ? 'CLEAR' : 'HOLD');
+      expect(await f.queue.restoreQueue(owner)).toEqual([recoveredAction]);
+    },
+  );
+
+  it('reapplies a selected historical drag only under an active writer with a cleared retry scope', async () => {
+    const f = fixture();
+    const seed = taskMutationScenario(f);
+    const baseTask = { ...seed.project.tasks[0], x: 10, y: 20 };
+    const originalTask = { ...baseTask, x: 40, y: 60 };
+    const originalAction = { ...seed.action, payload: {
+      task: originalTask, projectId: f.project.id, sourceUserId: owner, writeIntent: 'task_structure_update' as const,
+    } };
+    const historical = { ...seed.intent, actions: [originalAction], touchedEntities: [
+      { entityType: 'task', entityId: originalTask.id, before: baseTask, after: originalTask, structuralReceiptBindings: [] },
+    ] };
+    await commitLocalMutation({ projects: [{ ...f.project, tasks: [originalTask] }],
+      intent: historical, guard: f.guard, runtime: { ...f.runtime, activate: async () => { throw new Error('interrupted'); } } });
+    const original = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries[0];
+    const currentTask = { ...baseTask, content: 'Keep this latest text', updatedAt: '2026-12-07T03:00:00.000Z' };
+    await commitUnmarkedSnapshot({ ...f.project, tasks: [currentTask] });
+    const input = { ownerUserId: owner, intentIdentity: original.intentIdentity, isCurrent: f.guard.isCurrent,
+      snapshots: f.runtime, verifyRetryScopeClear: vi.fn(async () => true) };
+
+    await expect(f.recovery.listHistoricalPositionRecoveryChoices(owner)).resolves.toEqual([{
+      intentIdentity: original.intentIdentity, projectName: f.project.name, taskTitle: currentTask.title,
+    }]);
+    await expect(f.recovery.listHistoricalPositionRecoveryChoices('different-owner')).resolves.toEqual([]);
+    await expect(f.recovery.recoverHistoricalTaskPosition({ ...input, isCurrent: () => false }))
+      .resolves.toMatchObject({ status: 'held' });
+    await expect(f.recovery.recoverHistoricalTaskPosition({ ...input, verifyRetryScopeClear: async () => false }))
+      .resolves.toMatchObject({ status: 'held', reason: 'related-operations-unconfirmed' });
+    expect(await f.queue.restoreQueue(owner)).toEqual([]);
+    await expect(f.recovery.recoverHistoricalTaskPosition(input)).resolves.toEqual({ status: 'committed', queueReady: true });
+    await expect(f.recovery.listHistoricalPositionRecoveryChoices(owner)).resolves.toEqual([]);
+
+    const [action] = (await f.queue.restoreQueue(owner))!;
+    expect(action.operationId).not.toBe(originalAction.operationId);
+    expect(action.payload).toMatchObject({
+      recoveryBaseUpdatedAt: currentTask.updatedAt,
+      task: { x: 40, y: 60, content: currentTask.content },
+    });
+    const authority = inspect();
+    const current = (await authority.readCommittedCurrent(owner))!;
+    expect(JSON.parse(current.payload).projects[0].tasks[0]).toMatchObject({ x: 40, y: 60, content: currentTask.content });
+    const retained = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries.find(entry =>
+      entry.intentIdentity === original.intentIdentity);
+    expect(retained?.intent).toEqual(original.intent);
+    expect(retained?.phase).toBe('blocked');
+    const beforeRetry = await authority.exportOwner(owner);
+    await expect(f.recovery.recoverHistoricalTaskPosition(input)).resolves.toMatchObject({ status: 'held' });
+    expect(await authority.exportOwner(owner)).toEqual(beforeRetry);
+    expect(await f.queue.restoreQueue(owner)).toEqual([action]);
+  });
+
   it('validates an activated full-upsert successor that carries the identical historical content even when the queue is empty', async () => {
     const f = fixture();
     const original = taskMutationScenario(f, { content: 'same durable content',

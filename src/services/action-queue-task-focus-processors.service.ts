@@ -313,6 +313,7 @@ export class ActionQueueTaskFocusProcessorsService {
       projectId: payload.projectId,
       sourceUserId: payload.sourceUserId ?? '',
       writeIntent: payload.writeIntent,
+      ...(payload.recoveryBaseUpdatedAt !== undefined ? { recoveryBaseUpdatedAt: payload.recoveryBaseUpdatedAt } : {}),
       leaseSignal,
       isFenceCurrent,
     });

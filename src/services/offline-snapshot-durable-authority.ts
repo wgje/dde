@@ -323,9 +323,16 @@ export class SnapshotDurableAuthority {
   }
 
   /** Commit only if newer than the last SUCCESSFUL ordinal; reservations never supersede. */
-  async commit(target: SnapshotCommitTarget, options: { canCommit?: () => boolean } = {}): Promise<SnapshotCommitResult> {
+  async commit(target: SnapshotCommitTarget, options: {
+    canCommit?: () => boolean;
+    /** Exact committed baseline used to build a rebased projection. */
+    expectedCurrent?: SnapshotRestoreExpectedCurrent | null;
+  } = {}): Promise<SnapshotCommitResult> {
     const owner = this.assertOwnerScope(target?.ownerUserId);
     if (!isUuid(target.candidateId)) throw invalid('Candidate ID must be a client-generated UUID');
+    const expected = options.expectedCurrent;
+    const accepted = expected === undefined ? undefined
+      : expected === null ? null : validateAcceptedLineage([expected], undefined);
     const assertGuard = (): void => {
       if (options.canCommit && !options.canCommit()) throw new SnapshotAuthorityError('restore-stale', 'Snapshot owner incarnation was retired before commit');
     };
@@ -341,6 +348,15 @@ export class SnapshotDurableAuthority {
       const currentRaw = await requestResult(store.get(currentKey(owner)));
       const current = currentRaw === undefined ? null : readCurrent(currentRaw, owner);
       assertGuard();
+      if (accepted !== undefined && current?.candidateId !== candidate.candidateId) {
+        // Check lineage in the same transaction that would publish the new
+        // projection. A high reservation ordinal does not imply a fresh base.
+        const live = await this.readCommittedInStore(store, owner);
+        const matches = live === null ? accepted === null
+          : accepted?.some(base => base.candidateId === live.candidateId && base.ordinal === live.ordinal);
+        if (!matches) throw new SnapshotAuthorityError('restore-stale', 'Rebased snapshot baseline changed before commit');
+        assertGuard();
+      }
       if (current !== null && current.ordinal > candidate.ordinal) {
         await this.journal(store, owner, candidate, 'stale', null);
         assertGuard();

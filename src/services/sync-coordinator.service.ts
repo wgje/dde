@@ -443,8 +443,9 @@ export class SyncCoordinatorService {
 
   reserveLocalMutationSnapshot(
     projects: Project[], ownerUserId: string, marker: QueueBackupLocalMutationSnapshotMarker, candidateId: string,
+    ...baseline: [expectedCurrent?: Parameters<ProjectDataService['reserveLocalMutationSnapshot']>[4]]
   ): Promise<PreparedLocalMutationSnapshot> {
-    return this.projectData.reserveLocalMutationSnapshot(projects, ownerUserId, marker, candidateId);
+    return this.projectData.reserveLocalMutationSnapshot(projects, ownerUserId, marker, candidateId, ...baseline);
   }
 
   commitLocalMutationSnapshot(prepared: PreparedLocalMutationSnapshot): Promise<CommittedLocalMutationSnapshotProof> {

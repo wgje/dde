@@ -36,6 +36,7 @@ export type TaskActionQueueReplayInput = {
   projectId: string;
   sourceUserId: string;
   writeIntent?: TaskWriteIntent;
+  recoveryBaseUpdatedAt?: string;
   leaseSignal: AbortSignal;
   isFenceCurrent: () => boolean;
 };

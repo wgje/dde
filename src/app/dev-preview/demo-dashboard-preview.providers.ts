@@ -19,6 +19,8 @@ import type {
 } from '../../services/retry-queue-raw-evidence';
 import { UserSessionService } from '../../services/user-session.service';
 import { FocusConflictRecoveryService } from '../../services/focus-conflict-recovery.service';
+import { HistoricalTaskPositionRecoveryService } from '../../services/historical-task-position-recovery.service';
+import type { HistoricalPositionRecoveryChoice } from '../../services/local-mutation-startup-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService } from '../../services/task-replay-identity-conflict-recovery.service';
 import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
 import type { Connection, Project, Task } from '../../models';
@@ -43,6 +45,8 @@ import {
 /** Every Dashboard dependency is local to one preview; no root service is instantiated. */
 @Injectable()
 export class DemoDashboardMemoryService {
+  private positionChoice: HistoricalPositionRecoveryChoice | null = null;
+  readonly storage = { beginRecoveryProcessingBarrier: () => () => undefined };
   readonly queueSize = signal(0);
   readonly deadLetterSize = signal(0);
   readonly deadLetterQueue = signal<DeadLetterItem[]>([]);
@@ -125,6 +129,9 @@ export class DemoDashboardMemoryService {
   }
 
   reset(state: string): void {
+    this.positionChoice = state === 'queue-position-recovery'
+      ? { intentIdentity: crypto.randomUUID(), projectName: '移动端验收', taskTitle: '检查流程图' }
+      : null;
     this.actionQueueOwnerStorageState.set('loaded');
     this.retryQueueProjectionStatus.set('ready');
     this.seedQueueDiagnostics(state);
@@ -306,6 +313,17 @@ export class DemoDashboardMemoryService {
   getCurrentOwnerStorageLoadState(): 'loading' | 'loaded' | 'unknown' {
     return this.actionQueueOwnerStorageState();
   }
+  async list(owner: string): Promise<HistoricalPositionRecoveryChoice[]> {
+    return owner === this.currentUserId() && this.positionChoice ? [this.positionChoice] : [];
+  }
+  async recover(owner: string, identity: string, isCurrent: () => boolean) {
+    if (!isCurrent() || owner !== this.currentUserId() || identity !== this.positionChoice?.intentIdentity) {
+      return { status: 'held' as const, reason: 'preview-choice-missing' };
+    }
+    this.positionChoice = null;
+    return { status: 'committed' as const, queueReady: true };
+  }
+  notifyCommittedLocalMutation(): void {}
   subscribeToOwnerStorageLoadStateChanges(listener: () => void): () => void {
     this.actionQueueOwnerStorageListeners.add(listener);
     return () => { this.actionQueueOwnerStorageListeners.delete(listener); };
@@ -1171,6 +1189,6 @@ export const DEMO_DASHBOARD_PROVIDERS: Provider[] = [
   ...[ActionQueueService, SyncStateService, RetryQueueService, AuthService,
     ConflictStorageService, ProjectOperationService, SyncCoordinatorService,
     ConflictAutoResolverService, ToastService, ProjectStore, ProjectStateService, DisasterBackupService, UserSessionService,
-    FocusConflictRecoveryService, TaskReplayIdentityConflictRecoveryService]
+    FocusConflictRecoveryService, TaskReplayIdentityConflictRecoveryService, HistoricalTaskPositionRecoveryService]
     .map(provide => ({ provide, useExisting: DemoDashboardMemoryService })),
 ];

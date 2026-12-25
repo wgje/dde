@@ -162,6 +162,11 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     assertTaskWritePayloadSafe(input.task, input.projectId);
     const fence = this.createTaskReplayFence(input);
     if (!fence.isCurrent()) return { outcome: 'stale' };
+    const recoveryBase = fence.recoveryBaseUpdatedAt;
+    if (recoveryBase !== undefined && (fence.writeIntent !== 'task_structure_update'
+      || typeof recoveryBase !== 'string' || !Number.isFinite(Date.parse(recoveryBase)))) {
+      return { outcome: 'blocked', reason: 'invalid-replay-identity' };
+    }
 
     let client: SupabaseClient | null = null;
     let clientError: unknown;
@@ -220,6 +225,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     // 每次 ActionQueue 重放前先核对完整远端快照：只有 owner/session/fence/tombstone
     // 与完整 normalized row 全部成立时，才允许把“上一轮响应缺失”结算为 applied。
     const requestVersion = captureSyncResponseVersion(fence.durableTask);
+    requestVersion.updatedAt = recoveryBase ?? requestVersion.updatedAt;
     const requestTaskSnapshot = structuredClone(fence.durableTask);
     const preflightProof = await this.proveTaskRpcReconciliation({
       client: activeClient,
@@ -419,7 +425,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       receiptPresent: responseReceipt === 'exact',
       reason: 'post_dispatch_remote_row_match',
       responseUpdatedAt,
-      baselineUpdatedAt: fence.durableTask.updatedAt ?? null,
+      baselineUpdatedAt: fence.recoveryBaseUpdatedAt ?? fence.durableTask.updatedAt ?? null,
       requireStrictlyNewerThanBaseline: false,
       allowMatchingOlderStructuralState: fence.writeIntent === 'task_structure_update',
       isStillCurrent: fence.isCurrent,

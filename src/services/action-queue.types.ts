@@ -153,6 +153,8 @@ export interface TaskPayload {
   projectId: string;
   sourceUserId?: string;
   writeIntent?: TaskWriteIntent;
+  /** Exact predecessor version for an explicitly rebased position mutation. */
+  recoveryBaseUpdatedAt?: string;
   /** Exact inverse of an applied keep-children manifest; never a generic upsert. */
   structureRestore?: TaskStructureRestorePlan;
   /** Root-only recovery when the original structure is no longer safely invertible. */

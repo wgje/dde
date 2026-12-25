@@ -184,7 +184,7 @@
       "test": "src/app/dev-preview/demo-dashboard-preview.component.spec.ts",
       "scenario": {
         "widget": "dashboard",
-        "state": "review-sync-before"
+        "state": "queue-position-recovery"
       }
     },
     "app-flow-batch-delete-dialog": {

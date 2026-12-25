@@ -277,3 +277,7 @@ Snapshot admission allocates the owner ordinal before asynchronous chunk encodin
 Startup projection respects the entity write set of queued project updates. Metadata operations preserve current tasks, connections and viewport, and a planned update cannot recreate an absent or deleted project during startup. Distinct queued project edits retain their operation IDs when either update carries a frozen plan.
 
 A captured ordinary offline checkpoint is bound to its auth incarnation through IndexedDB commit and mirror publication. After owner retirement its original reservation remains exportable. A delayed write or fallback from the retired incarnation cannot publish a new current snapshot or acknowledge a cursor.
+
+A recovery mutation rebuilt from a verified current snapshot must pass that exact baseline to the snapshot write transaction. On lineage mismatch retain the reserved candidate and prepared evidence without changing current, minting a receipt, or activating outbox actions. This guard is a prerequisite for explicit historical intent recovery.
+
+The queue panel offers explicit recovery for a selected owner-scoped committed historical position edit. Recovery holds the writer barrier, verifies the original receipt and current snapshot baseline, and proves related predecessors absent across retry stores. It seals a new position operation before settling the original receipt as retained history. The UI reports local durability separately from cloud sync.
