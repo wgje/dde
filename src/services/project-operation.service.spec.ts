@@ -467,6 +467,8 @@ describe('ProjectOperationService', () => {
     ]);
     expect(mockSyncCoordinator.core.saveProjectSmart).not.toHaveBeenCalled();
     expect(mockActionQueue.enqueueDurably).toHaveBeenCalledOnce();
+    expect(mockSyncCoordinator.markLocalChanges).not.toHaveBeenCalled();
+    expect(mockSyncCoordinator.schedulePersist).not.toHaveBeenCalled();
   });
 
   it('认证用户创建项目本地持久成功后应立即保存离线快照', async () => {
@@ -795,8 +797,8 @@ describe('ProjectOperationService', () => {
         }),
       }),
     }));
-    expect(mockSyncCoordinator.markLocalChanges).toHaveBeenCalledWith('structure');
-    expect(mockSyncCoordinator.schedulePersist).toHaveBeenCalled();
+    expect(mockSyncCoordinator.markLocalChanges).not.toHaveBeenCalled();
+    expect(mockSyncCoordinator.schedulePersist).not.toHaveBeenCalled();
     expect(mockSyncCoordinator.core.saveOfflineSnapshot).toHaveBeenCalled();
   });
 
@@ -858,7 +860,7 @@ describe('ProjectOperationService', () => {
     expect(mockSyncCoordinator.core.saveOfflineSnapshot).toHaveBeenCalled();
   });
 
-  it('认证用户导入项目本地持久成功后应标记并调度后台持久化', async () => {
+  it('认证用户导入项目由耐久队列同步，不再触发通用自动保存', async () => {
     mockUserSession.currentUserId.mockReturnValue('user-1');
     setProjectStateData([], []);
 
@@ -867,8 +869,8 @@ describe('ProjectOperationService', () => {
     expect(result).toEqual({ success: true });
     expect(mockActionQueue.enqueueDurably).toHaveBeenCalledOnce();
     expect(mockOptimisticState.commitSnapshot).toHaveBeenCalledWith('snap-1');
-    expect(mockSyncCoordinator.markLocalChanges).toHaveBeenCalledWith('structure');
-    expect(mockSyncCoordinator.schedulePersist).toHaveBeenCalled();
+    expect(mockSyncCoordinator.markLocalChanges).not.toHaveBeenCalled();
+    expect(mockSyncCoordinator.schedulePersist).not.toHaveBeenCalled();
     expect(mockSyncCoordinator.core.saveOfflineSnapshot).toHaveBeenCalled();
   });
 
