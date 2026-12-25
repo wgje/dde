@@ -810,6 +810,7 @@ if (isWidgetBootstrapEntryLocation(window.location.href)) {
     .then(module => module.startWidgetBootstrapEntry())
     .catch(error => {
       logError('小组件初始化入口启动失败', error);
+      pushStartupTrace('widget-bootstrap-entry-load-failed');
       document.getElementById('initial-loader')?.remove();
       showStartupError(
         '小组件初始化启动失败',
