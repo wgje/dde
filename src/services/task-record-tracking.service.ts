@@ -630,7 +630,8 @@ export class TaskRecordTrackingService {
       );
     }
 
-    if (!this.undoService.isProcessing) {
+    const taskQueueOwnsPosition = input.preCommit.notifyCommittedQueue === true && input.taskActionsCoverPosition;
+    if (!this.undoService.isProcessing && !taskQueueOwnsPosition) {
       this.trackChanges(
         input.beforeTaskMap,
         input.beforeConnectionMap,
@@ -642,8 +643,8 @@ export class TaskRecordTrackingService {
       // Queue view was conditionally published at seal; wake processing only after ProjectState/undo.
       this.actionQueue.notifyCommittedLocalMutation();
     }
-    // A sealed task-only position edit already has its durable cloud write.
-    if (!input.preCommit.notifyCommittedQueue || !input.taskActionsCoverPosition) {
+    // A sealed task position has no second project-level synchronization intent.
+    if (!taskQueueOwnsPosition) {
       this.syncCoordinator.markLocalChanges(input.updateType);
       this.syncCoordinator.schedulePersist();
     }

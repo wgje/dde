@@ -19,7 +19,7 @@ cloud pull -> mapper -> LWW merge -> stores -> IndexedDB
 
 ## Task positions
 
-With a committed task-only position mutation, the ActionQueue owns cloud replay. The recorder still publishes the atomic local snapshot and tracks changed task fields. It schedules a whole-project save when the same mutation also changes project metadata or is not covered by durable task structure actions. Ending a drag batch groups undo history without scheduling a second project save.
+With a committed task-only position mutation, the ActionQueue owns cloud replay. The recorder publishes the atomic local snapshot. It only records a legacy dirty change when another write still needs that path. The durable task itself remains visible to local persistence and sync recovery through its original action, including on reconnect. It schedules a whole-project save when the same mutation also changes project metadata or is not covered by durable task structure actions. Ending a drag batch groups undo history without scheduling a second project save.
 
 ## Queue completion semantics
 
