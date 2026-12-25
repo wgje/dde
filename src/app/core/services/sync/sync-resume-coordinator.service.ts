@@ -200,13 +200,13 @@ export class SyncResumeCoordinatorService {
       const sessionGate = await this.resolveRecoverySession(context, flightGeneration);
       if (this.isRecoveryFlightSuperseded(flightGeneration, context, 'session-gate')) return;
       if (!sessionGate.shouldContinue) return;
-      this.connectivityRecovery.cancelScheduledRecovery();
       // Interaction-first light recovery must not block on network readiness.
       // Heavy recovery owns the remote probe; light recovery keeps the existing
       // queued retry/Realtime work. Skipping only the blocking probe
       // prevents a 5s probe plus teardown from consuming
       // the resume interaction budget and the outer 10s lifecycle timeout.
-      if (context.mode === 'heavy' && context.allowRemoteProbe) {
+      if (willRunOwnRemoteProbe) {
+        this.connectivityRecovery.cancelScheduledRecovery();
         const remoteReady = await this.ensureRecoveryRemoteReady(context, flightGeneration);
         if (this.isRecoveryFlightSuperseded(flightGeneration, context, 'remote-ready')) return;
         if (!remoteReady) return;
