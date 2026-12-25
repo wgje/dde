@@ -1012,6 +1012,7 @@ describe('DisasterBackupService', () => {
     // Restore must preserve the original payload, IDs, CAS baseline and retry metadata.
     const harness = createRetryQueueServiceSpecHarness({ clearLocalStorage: false });
     harness.authServiceMock.currentUserId.mockReturnValue(owner);
+    harness.initDbSpy.mockRestore();
     try {
       const restoredCount = await (harness.service as unknown as {
         restoreFromBackupItems(
@@ -1031,6 +1032,15 @@ describe('DisasterBackupService', () => {
         retryCount: 2,
         data: { id: parkedTaskId, baseUpdatedAt },
       });
+
+      const recoveryWriterCurrent = () => true;
+      await expect(harness.service.verifyHistoricalPositionRecoveryScope(
+        owner, 'project-parked', parkedTaskId, recoveryWriterCurrent,
+      )).resolves.toBe(false);
+      await expect(harness.service.verifyHistoricalPositionRecoveryScope(
+        owner, 'project-unrelated', unrelatedTaskId, recoveryWriterCurrent,
+      )).resolves.toBe(true);
+      expect(harness.service.getItems()).toEqual([firstParked]);
     } finally {
       await harness.teardown();
       resetRetryQueueServiceSpecEnvironment();
