@@ -28,7 +28,7 @@ Production builds use AOT explicitly. Standalone signal inputs are declared with
 | Local persistence | IndexedDB, `idb-keyval`, localStorage fallback for emergency paths |
 | Cloud backend | Supabase Auth, PostgreSQL, Storage, Edge Functions |
 | Graph rendering | GoJS 3.1 |
-| Error monitoring | Sentry 10, lazy-loaded |
+| Error monitoring | Sentry `@sentry/angular` 10.57, lazy-loaded; errors, logs, traces, and allowlisted Application Metrics |
 | Tests | Vitest 4, Playwright 1.48 |
 | Language | TypeScript 5.8 strict mode |
 
@@ -69,7 +69,13 @@ Regression coverage lives in `project-state-task-visibility.spec.ts` and the iso
 | Focus and Black Box | `src/services/black-box*.ts`, `src/app/features/focus/` | capture, Gate, Strata, Focus preferences, offline audio cache |
 | Parking Dock | `src/services/dock-*.ts`, `src/app/features/parking/` | dock entries, scheduling, focus console, reminders |
 | Flow | `src/app/features/flow/` | GoJS templates, layout, events, diagram lifecycle |
-| Observability | `src/services/sentry-lazy-loader.service.ts`, `src/services/logger.service.ts` | lazy Sentry capture, categorized logging |
+| Observability | `src/services/sentry-lazy-loader.service.ts`, `src/services/sentry-metrics-policy.ts`, `src/services/web-vitals.service.ts`, `src/services/logger.service.ts` | lazy Sentry capture, allowlisted Application Metrics, categorized logging |
+
+## Sentry Application Metrics
+
+`SentryLazyLoaderService` owns metric emission and the top-level `Sentry.init()` lifecycle. Before SDK initialization, distribution and counter calls enter a bounded 50-item queue; after initialization they are dispatched through `@sentry/angular.metrics`. `beforeSendMetric` validates the typed allowlist in `sentry-metrics-policy.ts`, enforces metric type/unit/value constraints, and removes user identity, Replay IDs, tokens, task identifiers, and arbitrary attributes.
+
+Web Vitals emit `browser.web_vitals.*` distributions with `rating` and `synthetic`, plus the existing transaction measurements. App lifecycle recovery emits `resume.interaction_ready_ms`, `resume.background_refresh_ms`, and one `resume.fast_path` counter per recovery ticket. Metrics remain best-effort and cannot change sync, persistence, or recovery outcomes.
 
 ## Recovery package export
 

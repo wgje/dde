@@ -4,9 +4,24 @@ import type {
   LifecycleRecoveryTicket,
   RecoveryMetricsSnapshot,
 } from './app-lifecycle-orchestrator.types';
+import type {
+  SentryMetricAttributeValue,
+  SentryMetricCounterName,
+  SentryMetricDistributionName,
+} from './sentry-metrics-policy';
 
 export interface AppLifecycleRecoveryMetricsReporter {
   setMeasurement(name: string, value: number, unit: string): void;
+  recordMetricDistribution(
+    name: SentryMetricDistributionName,
+    value: number,
+    attributes?: Readonly<Record<string, SentryMetricAttributeValue>>,
+  ): void;
+  recordMetricCount(
+    name: SentryMetricCounterName,
+    value?: number,
+    attributes?: Readonly<Record<string, SentryMetricAttributeValue>>,
+  ): void;
 }
 
 export interface RecoveryCompensationReportInput {
@@ -30,6 +45,7 @@ export function mergeRecoveryMetrics(
 export function publishRecoveryMetrics(
   metrics: RecoveryMetricsSnapshot,
   reporter: AppLifecycleRecoveryMetricsReporter,
+  previousMetrics?: RecoveryMetricsSnapshot | null,
 ): void {
   if (FEATURE_FLAGS.RESUME_METRICS_GATE_V1) {
     reporter.setMeasurement('resume.interaction_ready_ms', metrics.interactionReadyMs, 'millisecond');
@@ -38,6 +54,35 @@ export function publishRecoveryMetrics(
     }
     if (typeof metrics.fastPathHit === 'boolean') {
       reporter.setMeasurement('resume.fast_path_hit', metrics.fastPathHit ? 1 : 0, 'none');
+    }
+
+    const sameTicket = previousMetrics?.ticketId === metrics.ticketId;
+    const metricAttributes = { reason: metrics.reason };
+    if (!sameTicket || typeof previousMetrics?.interactionReadyMs !== 'number') {
+      reporter.recordMetricDistribution(
+        'resume.interaction_ready_ms',
+        metrics.interactionReadyMs,
+        metricAttributes,
+      );
+    }
+    if (
+      typeof metrics.backgroundRefreshMs === 'number'
+      && (!sameTicket || typeof previousMetrics?.backgroundRefreshMs !== 'number')
+    ) {
+      reporter.recordMetricDistribution(
+        'resume.background_refresh_ms',
+        metrics.backgroundRefreshMs,
+        metricAttributes,
+      );
+    }
+    if (
+      typeof metrics.fastPathHit === 'boolean'
+      && (!sameTicket || typeof previousMetrics?.fastPathHit !== 'boolean')
+    ) {
+      reporter.recordMetricCount('resume.fast_path', 1, {
+        ...metricAttributes,
+        hit: metrics.fastPathHit,
+      });
     }
   }
 

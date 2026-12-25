@@ -178,6 +178,11 @@ const sentryMock = (() => {
     setTag: vi.fn(),
     setExtra: vi.fn(),
     setContext: vi.fn(),
+    metrics: {
+      count: vi.fn(),
+      gauge: vi.fn(),
+      distribution: vi.fn(),
+    },
     browserTracingIntegration: vi.fn(() => ({})),
     replayIntegration: vi.fn(() => ({})),
     ErrorBoundary: vi.fn(({ children }: { children: unknown }) => children),
@@ -206,6 +211,8 @@ export const mockSentryLazyLoaderService = {
   setTag: vi.fn().mockResolvedValue(undefined),
   setUser: vi.fn().mockResolvedValue(undefined),
   setMeasurement: vi.fn(),  // 新增：Web Vitals 使用
+  recordMetricDistribution: vi.fn(),
+  recordMetricCount: vi.fn(),
   loadSentry: vi.fn().mockResolvedValue(sentryMock),
 };
 

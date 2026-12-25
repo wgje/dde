@@ -65,6 +65,8 @@ describe('AppLifecycleOrchestratorService', () => {
   let mockSentry: {
     addBreadcrumb: ReturnType<typeof vi.fn>;
     setMeasurement: ReturnType<typeof vi.fn>;
+    recordMetricDistribution: ReturnType<typeof vi.fn>;
+    recordMetricCount: ReturnType<typeof vi.fn>;
     captureException: ReturnType<typeof vi.fn>;
     captureMessage: ReturnType<typeof vi.fn>;
   };
@@ -156,6 +158,8 @@ describe('AppLifecycleOrchestratorService', () => {
     mockSentry = {
       addBreadcrumb: vi.fn(),
       setMeasurement: vi.fn(),
+      recordMetricDistribution: vi.fn(),
+      recordMetricCount: vi.fn(),
       captureException: vi.fn(),
       captureMessage: vi.fn(),
     };

@@ -771,9 +771,10 @@ export class AppLifecycleOrchestratorService {
   }
 
   private reportRecoveryMetrics(metrics: RecoveryMetricsSnapshot): void {
-    const next = mergeRecoveryMetrics(this.lastRecoveryMetricsSignal(), metrics);
+    const previous = this.lastRecoveryMetricsSignal();
+    const next = mergeRecoveryMetrics(previous, metrics);
     this.lastRecoveryMetricsSignal.set(next);
-    publishRecoveryMetrics(next, this.sentryLazyLoader);
+    publishRecoveryMetrics(next, this.sentryLazyLoader, previous);
   }
 
   private resetSessionRuntime(): void {

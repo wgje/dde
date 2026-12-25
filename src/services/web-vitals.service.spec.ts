@@ -69,6 +69,7 @@ describe('WebVitalsService - TTFB 优化测试', () => {
 
     // Reset Sentry mocks
     mockSentryLazyLoaderService.setMeasurement.mockClear();
+    mockSentryLazyLoaderService.recordMetricDistribution.mockClear();
     mockSentryLazyLoaderService.captureMessage.mockClear();
 
     // Mock LoggerService
@@ -251,7 +252,7 @@ describe('WebVitalsService - TTFB 优化测试', () => {
       isDevModeMock.mockReturnValue(false);
     });
 
-    it('开发环境 poor 指标只记录 measurement，不发送 Sentry 告警', () => {
+    it('开发环境 poor 指标只记录 measurement 与 Application Metric，不发送 Sentry 告警', () => {
       isDevModeMock.mockReturnValue(true);
 
       const clsMetric = {
@@ -267,6 +268,11 @@ describe('WebVitalsService - TTFB 优化测试', () => {
       service['reportToSentry'](clsMetric, 'poor');
 
       expect(mockSentryLazyLoaderService.setMeasurement).toHaveBeenCalledWith('CLS', 0.3, '');
+      expect(mockSentryLazyLoaderService.recordMetricDistribution).toHaveBeenCalledWith(
+        'browser.web_vitals.cls',
+        0.3,
+        expect.objectContaining({ rating: 'poor' }),
+      );
       expect(mockSentryLazyLoaderService.captureMessage).not.toHaveBeenCalled();
     });
 
@@ -290,6 +296,11 @@ describe('WebVitalsService - TTFB 优化测试', () => {
       
       // 应该调用 setMeasurement（记录指标）
       expect(mockSentryLazyLoaderService.setMeasurement).toHaveBeenCalledWith('TTFB', 2861, 'millisecond');
+      expect(mockSentryLazyLoaderService.recordMetricDistribution).toHaveBeenCalledWith(
+        'browser.web_vitals.ttfb',
+        2861,
+        expect.objectContaining({ rating: 'poor' }),
+      );
     });
 
     it('4G 网络下的 poor TTFB 应该触发告警', () => {
@@ -520,6 +531,11 @@ describe('WebVitalsService - TTFB 优化测试', () => {
             'rating': 'poor',
           }),
         })
+      );
+      expect(mockSentryLazyLoaderService.recordMetricDistribution).toHaveBeenCalledWith(
+        'browser.web_vitals.lcp',
+        5000,
+        expect.objectContaining({ rating: 'poor' }),
       );
     });
   });
