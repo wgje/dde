@@ -563,6 +563,7 @@ export async function resetMocks() {
   // SentryLazyLoaderService mock
   mockSentryLazyLoaderService.captureException.mockClear();
   mockSentryLazyLoaderService.captureMessage.mockClear();
+  mockSentryLazyLoaderService.captureExpectedState.mockClear();
   mockSentryLazyLoaderService.addBreadcrumb.mockClear();
   mockSentryLazyLoaderService.withScope.mockClear();
   mockSentryLazyLoaderService.setUser.mockClear();
