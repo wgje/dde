@@ -272,4 +272,6 @@ After restoring and normalizing a Dock snapshot, record the hydrated state as th
 
 When an IndexedDB removal commits but its normal localStorage mirror retains the old row, the same owner session may retry mirror settlement. Require the current captured removal generation and exact row identity, and match the rest of the owner mirror against the observed IndexedDB predecessor. Archive the old row and confirm that the mirror preimage is unchanged before using the normal mirror writer and readback. Independent operation or payload drift keeps the evidence pending.
 
+Snapshot admission allocates the owner ordinal before asynchronous chunk encoding. An unused ordinal has no receipt and grants no authority. Startup checks the prepared journal when the current pointer is absent. Committed evidence with unreadable lineage keeps recovery pending.
+
 A captured ordinary offline checkpoint is bound to its auth incarnation through IndexedDB commit and mirror publication. After owner retirement its original reservation remains exportable. A delayed write or fallback from the retired incarnation cannot publish a new current snapshot or acknowledge a cursor.
