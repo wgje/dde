@@ -25,6 +25,41 @@ function makeService() {
 }
 function project(): Project { return { id: crypto.randomUUID(), name: 'recoverable edit', description: '', createdDate: '2026-12-07', tasks: [], connections: [] }; }
 function inspect() { const value = new SnapshotDurableAuthority({ indexedDB: factory }); inspectors.push(value); return value; }
+
+it('retains an ordinary checkpoint captured in a retired session without promoting it', async () => {
+  const service = makeService();
+  const current = project();
+  await service.saveOfflineSnapshotAndWait([current], owner);
+  const retired = { ...current, name: 'checkpoint captured before account switch' };
+  const mirrorKey = localStorage.key(0)!;
+  const originalMirror = localStorage.getItem(mirrorKey);
+  const commit = SnapshotDurableAuthority.prototype.commit;
+  vi.spyOn(SnapshotDurableAuthority.prototype, 'commit').mockImplementationOnce(function (
+    this: SnapshotDurableAuthority, ...args: Parameters<SnapshotDurableAuthority['commit']>
+  ) {
+    generation += 2;
+    return commit.call(this, ...args);
+  });
+
+  await expect(service.saveOfflineSnapshotAndWait([retired], owner))
+    .rejects.toMatchObject({ reason: 'owner-retired' });
+  const evidence = await inspect().exportOwner(owner);
+  expect(evidence.receipts).toHaveLength(1);
+  expect(evidence.candidates).toHaveLength(2);
+  expect(evidence.candidates.some(candidate => JSON.parse(candidate.payload).projects[0].name === retired.name)).toBe(true);
+  expect(JSON.parse(evidence.snapshot!.payload).projects[0].name).toBe(current.name);
+  expect(localStorage.getItem(mirrorKey)).toBe(originalMirror);
+});
+
+it('does not publish a retired checkpoint as a localStorage fallback', async () => {
+  vi.stubGlobal('indexedDB', undefined);
+  const service = makeService();
+  const pending = service.saveOfflineSnapshotAndWait([project()], owner);
+  generation += 2;
+  await expect(pending).rejects.toMatchObject({ reason: 'owner-retired' });
+  expect(localStorage.length).toBe(0);
+});
+
 describe('actual snapshot service local mutation admission -> durable proof', () => {
   it('reserves immutable bytes without publishing a current snapshot or mirror', async () => {
     const service = makeService(); const prepared = await service.reserveLocalMutationSnapshot([project()], owner, marker, crypto.randomUUID());
