@@ -134,6 +134,10 @@ RetryQueue behavior:
 - handles capacity using durable-first strategy
 - exposes terminal or rejected states when replay cannot proceed
 
+### Historical task upsert reconciliation
+
+A historical task review can confirm an exact cloud state match. The active RetryQueue's replay verdict alone cannot authorize a historical write. A divergent or absent cloud row leaves the original exported record available for review without sending the operation again.
+
 ### BlackBox unknown-outcome reconciliation
 
 An owner-scoped BlackBox legacy review reconciliation returns the decision together with a complete, inspect-only observation: the local preimage, any remote preimage, a digest of the remote business fields, receipt identity/status (or explicit absent/unqueryable/unreadable state), observation time and reason. The reconcile-evidence overlay is keyed by owner and keeps the quarantined queue record bytes and its evidence digest unchanged.

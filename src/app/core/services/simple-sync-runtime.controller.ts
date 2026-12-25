@@ -316,9 +316,9 @@ export class SimpleSyncRuntimeController {
   }
 
   /**
-   * Explicit capability for legacy-review recovery. Do not route this through
-   * reconcileUnknownOutcome: a missing task capability must stay unknown instead
-   * of inheriting its optimistic replay fallback.
+   * A historical review can confirm matching cloud state. A replay suggestion
+   * for an active retry only means the RPC is available when its read differs
+   * or is empty. It cannot authorize another send of a historical operation.
    */
   private async reconcileLegacyTaskUpsertReview(
     input: LegacyTaskUpsertReviewReconcileInput,
@@ -338,6 +338,9 @@ export class SimpleSyncRuntimeController {
       item.data as Task,
       item.projectId,
     );
+    if (status === 'replay') {
+      return { status: 'unknown', reason: 'legacy-replay-unproven' };
+    }
     return { status };
   }
 

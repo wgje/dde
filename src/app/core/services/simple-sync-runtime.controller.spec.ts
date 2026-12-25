@@ -550,6 +550,18 @@ describe('SimpleSyncRuntimeController', () => {
       evidenceDigest: 'sha256:test',
     })).resolves.toMatchObject({ status: 'unknown' });
     expect(reconcileTaskPushUnknownOutcome).toHaveBeenCalledTimes(1);
+    reconcileTaskPushUnknownOutcome.mockResolvedValueOnce('replay');
+    await expect(handler!.reconcileLegacyTaskUpsertReview!({
+      item: taskItem,
+      ownerUserId: 'user-1',
+      operationId,
+      evidenceDigest: 'sha256:test',
+    })).resolves.toEqual({ status: 'unknown', reason: 'legacy-replay-unproven' });
+
+    // The active queue still owns the original send attempt and uses its normal reconciliation contract.
+    reconcileTaskPushUnknownOutcome.mockResolvedValueOnce('replay');
+    const activeHandler = handler as RetryOperationHandler;
+    await expect(activeHandler.reconcileUnknownOutcome?.(taskItem as RetryQueueItem)).resolves.toBe('replay');
   });
 
   it('所有未覆盖实体的 unknown outcome 都 fail closed，不会回落到 replay', async () => {
