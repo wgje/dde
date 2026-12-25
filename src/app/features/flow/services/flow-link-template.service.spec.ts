@@ -20,7 +20,7 @@ describe('flow-link-template.service.ts', () => {
     const sourcePath = join(process.cwd(), 'src/app/features/flow/services/flow-link-template-linking-tool.helpers.ts');
     const source = readFileSync(sourcePath, 'utf8');
 
-    expect(source).toContain('const pointerPort = findEdgePortAtPointer(this, allowedPortIds);');
+    expect(source).toContain('const pointerPort = findEdgePortAtGestureStart(this, allowedPortIds);');
     expect(source).toContain('toolExt.startPort = null;');
     expect(source).toContain('toolExt.fromPort = null;');
     expect(source).toContain('toolExt.originalFromPort = null;');
@@ -33,6 +33,35 @@ describe('flow-link-template.service.ts', () => {
     expect(source).toContain('adjusting: go.Link.End');
     expect(source).toContain("new go.Binding('curviness', 'curviness')");
     expect(source).toContain("new go.Binding('points').makeTwoWay()");
+  });
+
+  it.each([
+    { startPort: '', currentPort: 'L', canStart: false },
+    { startPort: 'L', currentPort: '', canStart: true },
+  ])('only starts links using the gesture origin ($startPort → $currentPort)', ({ startPort, currentPort, canStart }) => {
+    const diagram = new go.Diagram();
+    const linkingTool = diagram.toolManager.linkingTool;
+    linkingTool.diagram = diagram;
+    linkingTool.canStart = () => true;
+
+    const startPoint = new go.Point(10, 10);
+    const currentPoint = new go.Point(30, 10);
+    diagram.firstInput = Object.assign(new go.InputEvent(), { documentPoint: startPoint });
+    diagram.lastInput = Object.assign(new go.InputEvent(), { documentPoint: currentPoint });
+    diagram.findObjectAt = (point, navig) => {
+      const port = new go.Shape();
+      port.portId = point.x === startPoint.x ? startPort : currentPort;
+      return navig?.(port) ?? null;
+    };
+
+    configureLinkingTool({
+      diagram,
+      allowedPortIds: ['L'],
+      freeAngleLinkPoint: () => new go.Point(0, 0),
+      make: go.GraphObject.make,
+    });
+
+    expect(linkingTool.canStart()).toBe(canStart);
   });
 
   it('重复配置 LinkingTool 不应叠加包装链', () => {

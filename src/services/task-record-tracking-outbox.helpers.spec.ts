@@ -92,6 +92,18 @@ describe('task record tracking outbox helpers', () => {
     ]));
   });
 
+  it('tracks changed attachment metadata once even when attachment identity is unchanged', () => {
+    const before = createTask({ attachments: [{
+      id: 'attachment-1', type: 'link', name: 'Before',
+      url: 'https://example.com/reference', createdAt: '2026-06-13T00:00:00.000Z',
+    }] });
+    const after = structuredClone(before);
+    after.attachments![0].name = 'After';
+
+    expect(getTaskRecordChangedFields(before, after)).toEqual(['attachments']);
+    expect(getTaskRecordChangedFields(before, structuredClone(before))).toEqual([]);
+  });
+
   it('marks a stage-to-unassigned task update as an explicit structure write', () => {
     const beforeTask = createTask({
       id: 'task-stage-change',

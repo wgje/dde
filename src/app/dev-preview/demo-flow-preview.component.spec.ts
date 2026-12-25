@@ -96,6 +96,26 @@ describe('DemoFlowPreviewComponent fixture and lifetime', () => {
     expect(data.nodes.every(node => typeof node.key === 'string' && /^[0-9a-f-]{36}$/i.test(node.key))).toBe(true);
   });
 
+  it.each([
+    { state: 'normal', location: '160 140' },
+    { state: 'drag-moved', location: '160 245' },
+  ])('mounts an isolated Flow drag preview at $state', async ({ state, location }) => {
+    vi.spyOn(DemoFlowPreviewComponent.prototype, 'ngAfterViewInit').mockImplementation(() => {});
+    await TestBed.configureTestingModule({ imports: [DemoFlowPreviewComponent] }).compileComponents();
+    const fixture = TestBed.createComponent(DemoFlowPreviewComponent);
+    fixture.componentRef.setInput('state', state);
+    fixture.detectChanges();
+
+    const before = createDemoFlowData(state);
+    const reopened = createDemoFlowData(state);
+    expect(fixture.nativeElement.querySelector('[data-testid="demo-flow-preview"]')).not.toBeNull();
+    expect(before.nodes[0].loc).toBe(location);
+    expect(before.links).toHaveLength(2);
+    expect(reopened.nodes[0].key).not.toBe(before.nodes[0].key);
+    expect(reopened.nodes[0].loc).toBe(location);
+    fixture.destroy();
+  });
+
   it('maps each supported state to the expected real Flow model marker', () => {
     expect(createDemoFlowData('parked').nodes[0].isParked).toBe(true);
     expect(createDemoFlowData('focused').nodes[0].isDockFocused).toBe(true);

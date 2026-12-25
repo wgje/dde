@@ -19,6 +19,7 @@ import { createFlowConnectionLabelConfig, createFlowLinkMainShapesConfig, create
 import { createFlowNodeSidecarTemplateParts } from '../features/flow/services/flow-template-sidecar.helpers';
 import { createFlowNodeSidecarBadgeItems, createFlowNodeSidecarBadgeSlots } from '../features/flow/services/flow-diagram-sidecar-data.helpers';
 import { computeFlowNodeColors } from '../features/flow/services/flow-diagram-node-data.helpers';
+import { configureLinkingTool } from '../features/flow/services/flow-link-template-linking-tool.helpers';
 
 function createDenseFlowData(): { nodes: go.ObjectData[]; links: go.ObjectData[] } {
     const nodes: go.ObjectData[] = [];
@@ -46,7 +47,7 @@ export function createDemoFlowData(state: string): { nodes: go.ObjectData[]; lin
   const tasks: Task[] = ['规划下一步', '完成核心任务', '整理验证结果'].map((title, index) => ({
     id: index === 0 ? firstId : crypto.randomUUID(), title, content: '这是可操作的虚拟流程任务。', stage: index + 1,
     parentId: index === 1 ? firstId : null, order: index, rank: index * 10000, status: index === 2 ? 'completed' : 'active',
-    x: 160 + index * 250, y: index === 2 ? 260 : 140, createdDate: '2026-01-01T00:00:00Z', displayId: `${index + 1}`,
+    x: 160 + index * 250, y: index === 2 ? 260 : state === 'drag-moved' && index === 0 ? 245 : 140, createdDate: '2026-01-01T00:00:00Z', displayId: `${index + 1}`,
     expected_minutes: 25, cognitive_load: 'high',
     ...(state === 'sidecar' && index === 0 ? { attentionMeta: { items: [{ id: crypto.randomUUID(),
       text: '先确认接口约定', level: 'warning' as const, done: false, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }] } } : {}),
@@ -148,6 +149,14 @@ export class DemoFlowPreviewComponent implements AfterViewInit, OnDestroy {
       diagram.linkTemplate = $(go.Link, { routing: go.Routing.AvoidsNodes, curve: go.Curve.JumpOver, corner: 20 },
         ...createFlowLinkMainShapesConfig($, false, { mobileStrokeWidth: 24, desktopStrokeWidth: 14, visibleStrokeWidth: 6, arrowType: 'Standard', arrowScale: 0.9, arrowStrokeWidth: 7 }, this.memory.currentStyles()),
         createFlowConnectionLabelConfig($));
+      if (this.state() === 'normal' || this.state() === 'drag-moved') {
+        configureLinkingTool({
+          diagram,
+          allowedPortIds: ['T', 'B', 'L', 'R'],
+          freeAngleLinkPoint: go.Link.prototype.getLinkPoint,
+          make: $,
+        });
+      }
       diagram.addDiagramListener('InitialLayoutCompleted', () => this.applyFixtureView(diagram));
       initializeFlowDiagramModel(diagram);
       this.memory.diagramInstance = diagram;

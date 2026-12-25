@@ -31,7 +31,7 @@ function installCanStartGuard(linkingTool: go.LinkingTool, allowedPortIds: strin
   const originalCanStart = linkingTool.canStart;
   linkingTool.canStart = function() {
     if (!originalCanStart.call(this)) return false;
-    const port = findEdgePortAtPointer(this, allowedPortIds);
+    const port = findEdgePortAtGestureStart(this, allowedPortIds);
     return !!port?.portId && allowedPortIds.includes(port.portId);
   };
 }
@@ -42,7 +42,7 @@ function installMainPortActivation(linkingTool: go.LinkingTool, allowedPortIds: 
     originalDoActivate.call(this);
 
     const toolExt = this as go.LinkingTool & GojsLinkingToolExt;
-    const pointerPort = findEdgePortAtPointer(this, allowedPortIds);
+    const pointerPort = findEdgePortAtGestureStart(this, allowedPortIds);
     const startPort = pointerPort ||
       toolExt.startPort ||
       toolExt.originalFromPort ||
@@ -53,12 +53,12 @@ function installMainPortActivation(linkingTool: go.LinkingTool, allowedPortIds: 
   };
 }
 
-function findEdgePortAtPointer(
+function findEdgePortAtGestureStart(
   tool: go.LinkingTool,
   allowedPortIds: string[]
 ): EdgePort | null {
   const dia = tool.diagram;
-  const input = dia?.lastInput;
+  const input = dia?.firstInput;
   if (!dia || !input) return null;
 
   return dia.findObjectAt(input.documentPoint, (obj: go.GraphObject | null) => {

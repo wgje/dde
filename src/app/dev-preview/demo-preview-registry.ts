@@ -212,6 +212,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dock","state":"mobile-focus-open","title":"手机 Focus · 停泊坞","steps":"真实抽屉直接展开，主任务留在背后；拖动和列表滚动只影响本页。"},
   {"widget":"dock","state":"mobile-focus-preview","title":"手机 Focus · 贴墙预览","steps":"真实抽屉直接展示候选详情；关闭后回到主任务，不执行切换。"},
   {"widget":"flow","state":"normal","title":"流程图 · 任务关系","steps":"拖动节点、缩放与编辑虚拟图；刷新恢复样例。"},
+  {"widget":"flow","state":"drag-moved","title":"流程图 · 节点移动后","steps":"打开后直接显示移动后的节点位置，保留原有连接。"},
   {"widget":"flow","state":"sidecar","title":"流程图 · 节点规划","steps":"拖动节点、缩放与编辑虚拟图；刷新恢复样例。"},
   {"widget":"flow","state":"parked","title":"流程图 · 停泊节点","steps":"拖动节点、缩放与编辑虚拟图；刷新恢复样例。"},
   {"widget":"flow","state":"focused","title":"流程图 · 专注节点","steps":"拖动节点、缩放与编辑虚拟图；刷新恢复样例。"},
