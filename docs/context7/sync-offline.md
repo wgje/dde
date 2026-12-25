@@ -298,6 +298,8 @@ A project save without an existing operation ID first creates a durable owner-sc
 
 The write plan is derived from ChangeTracker evidence. Unchanged snapshot entities are excluded, while existing durable leaf operations with an owner and operation ID are not duplicated by the project plan. Replay keeps the original parent operation and derives child operations through the existing batch path. Historical project actions without a write plan remain frozen and continue fail-closed legacy review. Backup validation checks the plan shape and accepted intent values; it does not invent intent for old payloads.
 
+Explicit cloud-backed project create, metadata update, import, and delete already enqueue a durable owner-scoped action before publishing local state. Finalization retains the local snapshot and delegates cloud replay to that action. It does not mark the active project dirty or schedule a second project save. Deleting the active project therefore does not enqueue a write for its replacement.
+
 Viewport fit, pan and zoom are local owner-scoped metadata only. They do not dirty tasks or schedule a project cloud save. A real task position edit remains a task mutation with its own durable identity.
 
 ### Save ingress safety follow-up
