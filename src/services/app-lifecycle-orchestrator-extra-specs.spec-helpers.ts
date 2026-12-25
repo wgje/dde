@@ -20,6 +20,8 @@ export interface AppLifecycleOrchestratorExtraSpecsContext {
   sentry: () => {
     addBreadcrumb: SpecMock;
     setMeasurement: SpecMock;
+    recordMetricDistribution: SpecMock;
+    recordMetricCount: SpecMock;
     captureException: SpecMock;
     captureMessage: SpecMock;
   };

@@ -18,6 +18,7 @@ import { Injectable, inject, isDevMode } from '@angular/core';
 import { onLCP, onCLS, onINP, onTTFB, onFCP, type Metric } from 'web-vitals';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { LoggerService } from './logger.service';
+import type { SentryMetricDistributionName } from './sentry-metrics-policy';
 
 /** Web Vitals 阈值配置 (基于 Google 推荐值) */
 export const WEB_VITALS_THRESHOLDS = {
@@ -55,6 +56,14 @@ const MOBILE_MODERATE_NETWORK_TTFB_THRESHOLDS = { good: 1500, needsImprovement: 
  * TTFB 是服务器响应时间，不是客户端代码问题
  */
 const DEV_TTFB_THRESHOLDS = { good: 3000, needsImprovement: 5000 };
+
+const WEB_VITAL_METRIC_NAMES: Readonly<Record<string, SentryMetricDistributionName>> = {
+  LCP: 'browser.web_vitals.lcp',
+  FCP: 'browser.web_vitals.fcp',
+  CLS: 'browser.web_vitals.cls',
+  INP: 'browser.web_vitals.inp',
+  TTFB: 'browser.web_vitals.ttfb',
+};
 
 /** 指标评级 */
 export type MetricRating = 'good' | 'needs-improvement' | 'poor';
@@ -309,7 +318,16 @@ export class WebVitalsService {
     // 使用 Sentry 的 transaction 记录性能指标
     this.sentryLazyLoader.setMeasurement(metric.name, metric.value, metric.name === 'CLS' ? '' : 'millisecond');
 
-    // 开发环境只保留 measurement，不创建 warning issue，避免 localhost/Electron 指标污染 Sentry 告警。
+    const applicationMetricName = WEB_VITAL_METRIC_NAMES[metric.name];
+    if (applicationMetricName) {
+      this.sentryLazyLoader.recordMetricDistribution(
+        applicationMetricName,
+        metric.value,
+        { rating, synthetic: this.isSyntheticMonitoring() },
+      );
+    }
+
+    // 开发环境只保留 measurement 与运维指标，不创建 warning issue，避免 localhost/Electron 指标污染 Sentry 告警。
     if (isDevMode()) {
       return;
     }

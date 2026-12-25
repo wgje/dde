@@ -2,12 +2,15 @@
 title: Operations and Security
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-11-09
+last_verified: 2026-12-25
 source_paths:
   - .env.template
   - supabase/migrations/
   - supabase/functions/
   - scripts/contracts/check-secrets.cjs
+  - src/services/sentry-lazy-loader.service.ts
+  - src/services/sentry-metrics-policy.ts
+  - src/services/web-vitals.service.ts
   - vercel.json
   - .github/workflows/vercel-prebuilt-recovery.yml
 ---
@@ -16,7 +19,9 @@ source_paths:
 
 ## Sentry coverage and budget
 
-Production uses `sampleRate: 1` for error events, bounded offline diagnostic storage, and a 5% transaction trace sample. `captureMessage` events explicitly enable `attachStacktrace` so caught sync decisions retain a source-mappable call site; operational logs remain allow-listed and budgeted. Sentry DSN validation is performed in CI, private sourcemaps upload before a production deployment, and sourcemaps are rejected from the public artifact. An empty Sentry search is not proof of no error: check dropped-event outcomes and client-side filters.
+Production uses `sampleRate: 1` for error events, bounded offline diagnostic storage, and a 5% transaction trace sample. `captureMessage` events explicitly enable `attachStacktrace` so caught sync decisions retain a source-mappable call site; operational logs and Application Metrics remain allow-listed and budgeted. Sentry DSN validation is performed in CI, private sourcemaps upload before a production deployment, and sourcemaps are rejected from the public artifact. An empty Sentry search is not proof of no error: check dropped-event outcomes and client-side filters.
+
+Application Metrics require `@sentry/angular >= 10.25.0`; the lockfile currently resolves 10.57.0 and uses the existing `Sentry.init()` lifecycle. Metric names, types, units, value bounds, and low-cardinality attributes are defined in `src/services/sentry-metrics-policy.ts`. `beforeSendMetric` drops unregistered names and type/unit mismatches and strips enriched `user.*`, Replay IDs, tokens, task identifiers, and arbitrary attributes. SDK-created metrics are best-effort: pre-initialization calls are capped at 50, failures never affect business operations, and an empty `search_metrics` result is a coverage observation rather than proof that no metric was produced.
 
 NanoFlow's cloud features rely on Supabase and static frontend deployment. Security and recoverability are part of the core architecture.
 
@@ -106,6 +111,8 @@ Rules:
 ## Observability
 
 Sentry is lazy-loaded. Do not eagerly load monitoring in the startup critical path.
+
+Application Metrics reuse that lazy loader. Web Vitals send allowlisted `browser.web_vitals.*` distributions with rating/synthetic attributes, while lifecycle recovery sends bounded duration distributions and a per-ticket fast-path counter. Transport remains best-effort and metrics never gate persistence, sync, or recovery.
 
 Use categorized logging and breadcrumbs for:
 

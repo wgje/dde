@@ -7,6 +7,15 @@ import {
 } from '../utils/browser-network-suspension';
 import * as sentryTelemetry from './sentry-lazy-loader-telemetry.helpers';
 import { SentryEventBudget } from './sentry-event-budget';
+import {
+  getSentryMetricUnit,
+  isSentryMetricName,
+  normalizeSentryMetricAttributes,
+  prepareSentryMetric,
+  type SentryMetricAttributeValue,
+  type SentryMetricCounterName,
+  type SentryMetricDistributionName,
+} from './sentry-metrics-policy';
 
 /**
  * Sentry 客户端类型定义
@@ -27,6 +36,7 @@ interface SentryModule {
   setExtra: typeof import('@sentry/angular').setExtra;
   addBreadcrumb: typeof import('@sentry/angular').addBreadcrumb;
   setMeasurement: typeof import('@sentry/angular').setMeasurement;
+  metrics: typeof import('@sentry/angular').metrics;
   logger: typeof import('@sentry/angular').logger;
 }
 
@@ -117,6 +127,9 @@ export class SentryLazyLoaderService {
   
   /** 待发送事件队列（初始化前捕获的消息/异常） */
   private pendingEvents: PendingSentryEvent[] = [];
+
+  /** SDK 初始化前待发送的 Application Metrics，复用事件队列上限。 */
+  private pendingMetricUpdates: Array<(sentry: SentryModule) => void> = [];
   
   /** 待发送事件队列最大长度（防止内存泄漏） */
   private readonly MAX_PENDING_EVENTS = 50;
@@ -356,6 +369,7 @@ export class SentryLazyLoaderService {
         if (!safe) return null;
         return this.logBudget.admit(JSON.stringify(safe.attributes)).allowed ? safe : null;
       },
+      beforeSendMetric: metric => prepareSentryMetric(metric),
       replaysSessionSampleRate: 0,
       replaysOnErrorSampleRate: 0.1,
       environment: this.resolveSentryEnvironment(),
@@ -584,6 +598,10 @@ export class SentryLazyLoaderService {
       sentry.setUser(this.pendingUser);
     }
 
+    if (this.pendingMetricUpdates.length > 0) {
+      for (const update of this.pendingMetricUpdates.splice(0)) update(sentry);
+    }
+
     if (this.pendingEvents.length === 0) {
       return;
     }
@@ -651,6 +669,67 @@ export class SentryLazyLoaderService {
     if (sentry) {
       sentry.setMeasurement(name, value, unit);
     }
+  }
+
+  /**
+   * 记录已注册的分布型 Application Metric。
+   * SDK 初始化前的调用进入有界队列，初始化后由 beforeSendMetric 再做最终过滤。
+   */
+  recordMetricDistribution(
+    name: SentryMetricDistributionName,
+    value: number,
+    attributes?: Readonly<Record<string, SentryMetricAttributeValue>>,
+  ): void {
+    if (!isSentryMetricName(name) || !Number.isFinite(value) || value < 0 || this.disposed) return;
+    const unit = getSentryMetricUnit(name);
+    const normalizedAttributes = normalizeSentryMetricAttributes(name, attributes);
+    const update = (sentry: SentryModule): void => {
+      try {
+        sentry.metrics.distribution(name, value, {
+          ...(unit ? { unit } : {}),
+          ...(normalizedAttributes ? { attributes: normalizedAttributes } : {}),
+        });
+      } catch {
+        // Application metrics are best-effort and must not alter user flows.
+      }
+    };
+    this.enqueueMetricUpdate(update);
+  }
+
+  /**
+   * 记录已注册的计数型 Application Metric。
+   */
+  recordMetricCount(
+    name: SentryMetricCounterName,
+    value = 1,
+    attributes?: Readonly<Record<string, SentryMetricAttributeValue>>,
+  ): void {
+    if (!isSentryMetricName(name) || !Number.isFinite(value) || value < 0 || this.disposed) return;
+    const normalizedAttributes = normalizeSentryMetricAttributes(name, attributes);
+    const update = (sentry: SentryModule): void => {
+      try {
+        sentry.metrics.count(name, value, normalizedAttributes
+          ? { attributes: normalizedAttributes }
+          : undefined);
+      } catch {
+        // Application metrics are best-effort and must not alter user flows.
+      }
+    };
+    this.enqueueMetricUpdate(update);
+  }
+
+  private enqueueMetricUpdate(update: (sentry: SentryModule) => void): void {
+    if (!this.isConfigured()) return;
+    const sentry = this.sentryModule();
+    if (sentry) {
+      update(sentry);
+      return;
+    }
+    if (this.pendingMetricUpdates.length >= this.MAX_PENDING_EVENTS) {
+      this.pendingMetricUpdates.shift();
+    }
+    this.pendingMetricUpdates.push(update);
+    this.triggerLazyInit();
   }
 
   /**

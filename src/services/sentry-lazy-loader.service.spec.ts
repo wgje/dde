@@ -76,6 +76,17 @@ const createSentryMock = (scope: ScopeMock) => ({
   setExtra: vi.fn(),
   addBreadcrumb: vi.fn(),
   setMeasurement: vi.fn(),
+  metrics: {
+    count: vi.fn(),
+    gauge: vi.fn(),
+    distribution: vi.fn(),
+  },
+  makeBrowserOfflineTransport: vi.fn(() => vi.fn()),
+  makeFetchTransport: vi.fn(),
+  replayIntegration: vi.fn(),
+  logger: {
+    error: vi.fn(),
+  },
 });
 
 function setVisibilityState(state: DocumentVisibilityState): void {
@@ -247,6 +258,95 @@ describe('SentryLazyLoaderService', () => {
     expect(sentryMock.captureMessage).not.toHaveBeenCalled();
     expect(scope.setExtra).toHaveBeenCalledWith('operation', 'sync');
     expect(scope.setExtra).toHaveBeenCalledWith('delayedCapture', true);
+  });
+
+  it('queues allowlisted application metrics until SDK initialization', () => {
+    service.recordMetricDistribution('browser.web_vitals.lcp', 1820, {
+      rating: 'good',
+      synthetic: false,
+    });
+    service.recordMetricDistribution('browser.web_vitals.cls', 0.3, {
+      rating: 'poor',
+      synthetic: false,
+    });
+    service.recordMetricCount('resume.fast_path', 1, {
+      reason: 'online',
+      hit: true,
+    });
+
+    const sentry = createSentryMock(createScopeMock());
+    mut(service).sentryModule.set(sentry);
+    mut(service).flushPendingEvents();
+
+    expect(sentry.metrics.distribution).toHaveBeenCalledWith(
+      'browser.web_vitals.lcp',
+      1820,
+      {
+        unit: 'millisecond',
+        attributes: { rating: 'good', synthetic: false },
+      },
+    );
+    expect(sentry.metrics.distribution).toHaveBeenCalledWith(
+      'browser.web_vitals.cls',
+      0.3,
+      { attributes: { rating: 'poor', synthetic: false } },
+    );
+    expect(sentry.metrics.count).toHaveBeenCalledWith(
+      'resume.fast_path',
+      1,
+      { attributes: { reason: 'online', hit: true } },
+    );
+
+    sentry.metrics.distribution.mockClear();
+    sentry.metrics.count.mockClear();
+    mut(service).flushPendingEvents();
+    expect(sentry.metrics.distribution).not.toHaveBeenCalled();
+    expect(sentry.metrics.count).not.toHaveBeenCalled();
+  });
+
+  it('filters metrics to registered names, units, and privacy-safe attributes', () => {
+    const sentry = createSentryMock(createScopeMock());
+    const options = mut(service).buildSentryInitOptions(sentry);
+    const beforeSendMetric = options.beforeSendMetric as unknown as (
+      metric: Record<string, unknown>,
+    ) => Record<string, unknown> | null;
+
+    const accepted = beforeSendMetric({
+      name: 'browser.web_vitals.lcp',
+      type: 'distribution',
+      value: 1820,
+      unit: 'millisecond',
+      attributes: {
+        rating: 'good',
+        network_quality: 'fast',
+        synthetic: false,
+        'sentry.release': 'nanoflow@abc',
+        'sentry.environment': 'production',
+        'user.id': 'user-1',
+        'user.email': 'user@example.invalid',
+        'sentry.replay_id': 'replay-1',
+        token: 'secret',
+      },
+    });
+
+    expect(accepted?.attributes).toEqual({
+      rating: 'good',
+      network_quality: 'fast',
+      synthetic: false,
+      'sentry.release': 'nanoflow@abc',
+      'sentry.environment': 'production',
+    });
+    expect(beforeSendMetric({
+      name: 'unregistered.metric',
+      type: 'counter',
+      value: 1,
+    })).toBeNull();
+    expect(beforeSendMetric({
+      name: 'browser.web_vitals.lcp',
+      type: 'distribution',
+      value: 1820,
+      unit: 'second',
+    })).toBeNull();
   });
 
   it('attributes buffered errors to their capture-time user across account switches', () => {
