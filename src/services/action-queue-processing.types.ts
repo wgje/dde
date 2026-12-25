@@ -97,6 +97,7 @@ export type QueueProcessContext = {
   queue: QueuedAction[];
   actionsToProcess: QueuedAction[];
   failedCreateEntities: Set<string>;
+  deferredSupersessionTaskIds: Set<string>;
   passStartedAt: number;
   attemptedActionCount: number;
   examinedActionIds: Set<string>;
