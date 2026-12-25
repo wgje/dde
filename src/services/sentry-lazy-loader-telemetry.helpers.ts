@@ -215,7 +215,9 @@ export function shouldDropNonActionableSentryEvent(event: SentryBeforeSendEventL
   }
   // Recovery has already failed: never hide the terminal report behind the
   // same chunk/JIT filter used for the initial automatically recovered event.
-  if (eventType === 'chunk_load_recovery_failed'
+  const terminalStartupModuleFailure = event.extra?.component === 'main'
+    && event.extra?.mechanism === 'startup-module-fetch-failed' && event.extra?.isFatal === true;
+  if (eventType === 'chunk_load_recovery_failed' || terminalStartupModuleFailure
     || (event.extra?.component === 'GlobalErrorHandler' && event.extra?.isFatal === true)) {
     return false;
   }

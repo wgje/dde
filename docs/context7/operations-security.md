@@ -21,6 +21,8 @@ source_paths:
 
 Production uses `sampleRate: 1` for error events, bounded offline diagnostic storage, and a 5% transaction trace sample. `captureMessage` events explicitly enable `attachStacktrace` so caught sync decisions retain a source-mappable call site; operational logs and Application Metrics remain allow-listed and budgeted. Sentry DSN validation is performed in CI, private sourcemaps upload before a production deployment, and sourcemaps are rejected from the public artifact. An empty Sentry search is not proof of no error: check dropped-event outcomes and client-side filters.
 
+A module fetch failure that reaches the terminal startup screen keeps its Sentry error event under the normal event budget. The startup entry supplies its fatal recovery classification. Automatically recovered imports and unclassified asset-load noise continue through the existing filter.
+
 Application Metrics require `@sentry/angular >= 10.25.0`; the lockfile currently resolves 10.57.0 and uses the existing `Sentry.init()` lifecycle. Metric names, types, units, value bounds, and low-cardinality attributes are defined in `src/services/sentry-metrics-policy.ts`. `beforeSendMetric` drops unregistered names and type/unit mismatches and strips enriched `user.*`, Replay IDs, tokens, task identifiers, and arbitrary attributes. SDK-created metrics are best-effort: pre-initialization calls are capped at 50, failures never affect business operations, and an empty `search_metrics` result is a coverage observation rather than proof that no metric was produced.
 
 NanoFlow's cloud features rely on Supabase and static frontend deployment. Security and recoverability are part of the core architecture.
