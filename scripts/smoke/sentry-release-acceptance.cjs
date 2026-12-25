@@ -70,9 +70,11 @@ async function main() {
         }
         await page.screenshot({ path: '.tmp/sentry-release-acceptance.png' }).catch(() => undefined);
       }
+      // A same-document hash navigation is not a new page-view sample. Leaving
+      // the document also flushes CLS/INP Web Vitals before the next sample.
+      await page.goto('about:blank');
+      await page.waitForTimeout(1_000);
     }
-    await page.goto('about:blank');
-    await page.waitForTimeout(1_000);
     console.log(JSON.stringify({
       status: 'pass',
       origin,
