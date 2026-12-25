@@ -264,7 +264,7 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
   /** 同步项目列表元数据（不加载完整数据） */
   protected async syncProjectListMetadata(
     userId: string,
-    sessionGuard?: SessionGuardContext,
+    sessionGuard = this.captureCurrentSessionGuard(),
     forceSnapshotPersist = false,
   ): Promise<Set<string>> {
     this.lastProjectListMetadataSyncSucceededState.set(false);
@@ -317,6 +317,7 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
       userId,
       authoritativeMetadataSnapshotProjectIds,
     );
+    if (this.shouldAbortStaleSession(sessionGuard, 'syncProjectListMetadata:after-snapshot')) return new Set();
     this.completeProjectListMetadataSync(accessibleProjectIds, metadataSnapshotDurable);
 
     return accessibleProjectIds;
@@ -328,6 +329,7 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
     sessionGuard?: SessionGuardContext,
     manifestWatermark?: string | null,
   ): Promise<Set<string>> {
+    const resultGuard = sessionGuard ?? this.captureCurrentSessionGuard();
     const scopeKey = this.buildProjectListMetadataSyncScopeKey(userId, sessionGuard, manifestWatermark);
     if (
       this.projectListMetadataSyncLastCompletedScopeKey === scopeKey
@@ -350,7 +352,8 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
     )
       .then((accessibleProjectIds) => {
         if (
-          this.lastProjectListMetadataSyncSucceededState()
+          !this.shouldAbortStaleSession(resultGuard, 'syncProjectListMetadata:cache-result')
+          && this.lastProjectListMetadataSyncSucceededState()
           && this.lastProjectListMetadataSyncDurableState()
         ) {
           this.projectListMetadataSyncLastCompletedScopeKey = scopeKey;

@@ -89,7 +89,7 @@ The IndexedDB data-safety export reads the primary `projects`, `tasks`, `connect
 
 The isolated offline projection pull adapter distinguishes malformed RPC envelopes/rows from an empty result. It retains malformed current-owner material in owner-scoped quarantine before any valid row from that response is applied; failure to persist the evidence rejects the pull. Explicitly foreign rows are excluded rather than copied into the current owner's evidence. This shadow projection path still does not hydrate domain Stores or advance an atomic domain cursor.
 
-When a project route appears inaccessible during a catalog refresh, wait for the target project's decision. Other loaded project rows do not settle that decision. If the refresh is still pending at the deadline, cancel the attempted navigation quietly. Report a missing project only after the current-session catalog can reject it.
+When a project route appears inaccessible during a catalog refresh, wait for the target project's decision. Other loaded project rows do not settle that decision. If the refresh is still pending at the deadline, cancel the attempted navigation quietly. Report a missing project only after the current-session catalog can reject it. The metadata sync checks its captured session again after the snapshot write and before publishing catalog authority or caching the result. A write that finishes after an account change cannot settle project routes for the new account.
 
 ## Rendering Model
 
