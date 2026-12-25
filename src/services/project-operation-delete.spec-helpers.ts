@@ -87,23 +87,28 @@ export function registerProjectOperationDeleteSpecs(
       expect(mockSyncCoordinator.core.saveOfflineSnapshot).toHaveBeenCalled();
     });
 
-    it('认证用户删除项目本地持久成功后应标记并调度后台持久化', async () => {
+    it('删除活动项目后切换项目，不为接替项目生成同步写入', async () => {
       const {
         service,
         mockActionQueue,
         mockOptimisticState,
+        mockProjectState,
         mockSyncCoordinator,
         mockUserSession,
       } = getContext();
       mockUserSession.currentUserId.mockReturnValue('user-1');
+      const fallback = createProject({ id: 'proj-fallback' });
+      mockProjectState.projects.mockReturnValue([createProject({ id: 'proj-delete-persist' }), fallback]);
+      mockProjectState.activeProjectId.mockReturnValue('proj-delete-persist');
 
       const result = await service.deleteProject('proj-delete-persist');
 
       expect(result).toEqual({ success: true });
       expect(mockActionQueue.enqueueDurably).toHaveBeenCalledOnce();
       expect(mockOptimisticState.commitSnapshot).toHaveBeenCalledWith('snap-1');
-      expect(mockSyncCoordinator.markLocalChanges).toHaveBeenCalledWith('structure');
-      expect(mockSyncCoordinator.schedulePersist).toHaveBeenCalled();
+      expect(mockProjectState.setActiveProjectId).toHaveBeenCalledWith(fallback.id);
+      expect(mockSyncCoordinator.markLocalChanges).not.toHaveBeenCalled();
+      expect(mockSyncCoordinator.schedulePersist).not.toHaveBeenCalled();
       expect(mockSyncCoordinator.core.saveOfflineSnapshot).toHaveBeenCalled();
     });
 

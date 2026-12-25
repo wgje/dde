@@ -299,8 +299,12 @@ export class ProjectOperationService {
 
   private finalizeDurableLocalProjectMutation(snapshotId: string, ownerUserId: string | null): void {
     this.optimisticState.commitSnapshot(snapshotId);
-    this.syncCoordinator.markLocalChanges('structure');
-    this.syncCoordinator.schedulePersist();
+    if (!ownerUserId || ownerUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
+      this.syncCoordinator.markLocalChanges('structure');
+      this.syncCoordinator.schedulePersist();
+    }
+    // Cloud project mutations already have a durable action. Scheduling a save
+    // here would write the active project again, which may now be a different project.
     this.projectData.saveOfflineSnapshot(
       this.currentProjects(),
       ownerUserId ?? AUTH_CONFIG.LOCAL_MODE_USER_ID,
