@@ -284,21 +284,40 @@ export class SnapshotDurableAuthority {
   async reserve(candidate: SnapshotCandidate): Promise<SnapshotReservation> {
     const owner = this.assertOwnerScope(candidate?.ownerUserId);
     const next = validateCandidate(candidate, owner, this.maxPayloadBytes);
+    const id = candidateKey(owner, next.id);
+    // Record admission order before chunk hashing can let a later capture
+    // overtake this write. An unused ordinal has no candidate or receipt.
+    const admission = await this.txn('readwrite', async store => {
+      const existing = await requestResult(store.get(id));
+      if (existing !== undefined) {
+        const row = await materializeCandidate(store, existing, owner, next.id);
+        assertSameBinding(row, next);
+        return { reservation: reservationOf(row) };
+      }
+      const counterRaw = await requestResult(store.get(counterKey(owner)));
+      const ordinal = counterRaw === undefined ? 1 : readCounter(counterRaw, owner).nextOrdinal;
+      if (!isOrdinal(ordinal) || ordinal >= Number.MAX_SAFE_INTEGER) {
+        throw new SnapshotAuthorityError('ordinal-overflow', 'Per-owner snapshot ordinal exhausted');
+      }
+      await requestResult(store.put({
+        id: counterKey(owner), kind: 'counter', schemaVersion: 1, ownerUserId: owner, nextOrdinal: ordinal + 1,
+      } satisfies CounterRow));
+      return { ordinal };
+    });
+    if (admission.reservation) return admission.reservation;
+
     const encoded = await encodeSnapshotChunkPayload(next.payload);
     return this.txn('readwrite', async store => {
-      const counterRaw = await requestResult(store.get(counterKey(owner))); const existingRaw = await requestResult(store.get(candidateKey(owner, next.id)));
+      const existingRaw = await requestResult(store.get(id));
       if (existingRaw !== undefined) {
         const existing = await materializeCandidate(store, existingRaw, owner, next.id);
         assertSameBinding(existing, next);
         return reservationOf(existing);
       }
-      const ordinal = counterRaw === undefined ? 1 : readCounter(counterRaw, owner).nextOrdinal;
-      if (!isOrdinal(ordinal) || ordinal >= Number.MAX_SAFE_INTEGER) throw new SnapshotAuthorityError('ordinal-overflow', 'Per-owner snapshot ordinal exhausted');
       const row = await writeEncodedCandidate(store, {
-        id: candidateKey(owner, next.id), kind: 'candidate', schemaVersion: 1, ownerUserId: owner,
-        candidateId: next.id, savedAt: next.savedAt, ordinal, origin: 'reservation',
+        id, kind: 'candidate', schemaVersion: 1, ownerUserId: owner,
+        candidateId: next.id, savedAt: next.savedAt, ordinal: admission.ordinal, origin: 'reservation',
       }, encoded);
-      await requestResult(store.put({ id: counterKey(owner), kind: 'counter', schemaVersion: 1, ownerUserId: owner, nextOrdinal: ordinal + 1 } satisfies CounterRow));
       return reservationOf(row);
     });
   }
