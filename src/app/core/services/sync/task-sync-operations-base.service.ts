@@ -677,10 +677,13 @@ export abstract class TaskSyncOperationsBase {
       remoteUpdatedAt: result.remoteUpdatedAt,
       reason: result.reason,
     });
-    this.sentryLazyLoader.captureMessage('sync_rpc_task_remote_newer', {
-      level: 'warning',
-      tags: { operation: 'pushTask', entityType: 'task', status: result.status },
-      extra: { taskId: task.id, projectId, remoteUpdatedAt: result.remoteUpdatedAt, reason: result.reason },
+    this.sentryLazyLoader.captureExpectedState('pushTask', 'conflict', {
+      entityType: 'task',
+      taskId: task.id,
+      projectId,
+      remoteUpdatedAt: result.remoteUpdatedAt,
+      reason: result.reason,
+      resultStatus: result.status,
     });
     const conflictError = reconciliation.status === 'conflict'
       ? this.createTaskRpcReconciliationConflictError(
@@ -1331,10 +1334,10 @@ export abstract class TaskSyncOperationsBase {
     projectId: string,
   ): never {
     this.logger.warn('推送任务版本冲突', { taskId: task.id, projectId });
-    this.sentryLazyLoader.captureMessage('Optimistic lock conflict in pushTask', {
-      level: 'warning',
-      tags: { operation: 'pushTask', taskId: task.id, projectId },
-      extra: { taskUpdatedAt: task.updatedAt }
+    this.sentryLazyLoader.captureExpectedState('pushTask', 'conflict', {
+      taskId: task.id,
+      projectId,
+      taskUpdatedAt: task.updatedAt,
     });
     throw new PermanentFailureError(
       'Version conflict',

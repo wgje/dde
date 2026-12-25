@@ -258,9 +258,9 @@ export class ConnectionPushErrorHandlerService {
     projectId: string,
   ): never {
     this.logger.warn('推送连接版本冲突', { connectionId: connection.id, projectId });
-    this.sentryLazyLoader.captureMessage('Optimistic lock conflict in pushConnection', {
-      level: 'warning',
-      tags: { operation: 'pushConnection', connectionId: connection.id, projectId },
+    this.sentryLazyLoader.captureExpectedState('pushConnection', 'conflict', {
+      connectionId: connection.id,
+      projectId,
     });
     throw new PermanentFailureError(
       'Version conflict',

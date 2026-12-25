@@ -2,7 +2,7 @@
 title: 生产排障
 status: canonical
 audience: operator
-last_verified: 2026-12-21
+last_verified: 2026-12-25
 category: deploy-operate
 source_paths:
   - docs/handbook/01-get-started/06-pwa-offline-and-error-recovery.md
@@ -35,9 +35,11 @@ source_paths:
 
 生产保存失败先在 `dde-tj/nanoflow` 按生产环境、版本和发生时间查询。`local_persistence_failure` 用操作、阶段和原因区分存储失败；“释放空间后重试”的旧提示本身不能证明配额已满。没有查到事件也不代表没有问题，应继续检查客户端是否实际发送、网络拦截、过滤、丢弃和配额。保留本地队列与导出，不要为排障清站点数据。
 
-手动生产发布必须有有效的浏览器 DSN。源码映射仅通过 CI 的 step-scoped `SENTRY_AUTH_TOKEN` 上传至 Sentry，不进入网页或仓库；上传失败或缺失凭据会阻断部署。公开产物必须没有 `.map`，上传后仍需按版本检查堆栈是否能还原。浏览器 OAuth 的只读 MCP 登录不等于 CI 已有上传权限。
+手动生产发布必须有有效的浏览器 DSN。构建会为生产 JavaScript 注入 Debug ID，并把 JavaScript 与私有 Source Map 暂存到公开目录之外；最终部署目录不得出现 `.map`。CI 先核对 `.tmp/sentry-artifacts.receipt.json`，再创建 release、关联本地提交、上传私有地图、部署页面、核对线上 JavaScript Debug ID/SHA、记录 deploy 并 finalize。任何一步失败都会阻止发布继续。源码映射与发布操作只使用 step-scoped `SENTRY_AUTH_TOKEN`，浏览器 OAuth 的只读 MCP 登录不具备上传权限。
 
-错误去重与每页每分钟上限限制重复上报；性能追踪保留 5% 采样，错误 Replay 为 10%，普通会话 Replay 为 0%。本地持久化日志只含受控分类，不上传正文和实体 ID；预期离线、主动取消和旧账号的晚到结果不重复占用额度。离线诊断缓冲最多 30 个信封，是尽力而为而非业务数据备份。浏览器崩溃、上报被拦截或服务端额度耗尽仍需要其他证据，不能承诺捕获所有未来错误。
+发布完成后，工作流会打开受控生产 probe，验证原始错误类型、链接 cause、Source Map 源码路径和行号、root/child Span、相同 trace 的日志与指标、核心 Web Vitals、dropped event 原因以及项目告警规则是否已派发。结果写入 `.tmp/sentry-release-quality.receipt.json` 并作为 Actions artifact 保留。缺少提交/deploy、出现压缩文件名、缺少指标、出现未允许的 drop 原因或 `no_parent_span` 比例超限时，验收会失败。
+
+错误去重与每页每分钟上限限制重复上报；streamed spans 使用按流程采样：页面首载/导航 50%，恢复/重试/手动同步 100%，Supabase/API 请求 25%，普通工作 5%，静态资源不生成 Span。错误 Replay 为 10%，普通会话 Replay 为 0%。本地持久化日志只含受控分类，不上传正文和实体 ID。远端版本更新、陈旧跳过、乐观锁冲突、429、离线与主动取消会写入结构化警告日志和预期状态指标，不创建 Issue；持久化失败、最终重试耗尽和未分类异常才保留为错误事件。离线诊断缓冲最多 30 个信封，是尽力而为而非业务数据备份。浏览器崩溃、上报被拦截或服务端额度耗尽仍需要其他证据，不能承诺捕获所有未来错误。
 
 这页只写当前仓库里已经能从源码或相邻手册核对到的生产排障路径。目标不是给出“理论上也许能行”的建议，而是明确三件事：
 

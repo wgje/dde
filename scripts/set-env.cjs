@@ -8,6 +8,7 @@ const {
 const {
   resolveCloudflareOriginGateEnv,
 } = require('./lib/cloudflare-origin-gate-env.cjs');
+const { configureSentryCsp } = require('./lib/sentry-browser-config.cjs');
 
 const processSupabaseUrl = process.env.NG_APP_SUPABASE_URL;
 const processSupabaseAnonKey = process.env.NG_APP_SUPABASE_ANON_KEY;
@@ -65,6 +66,11 @@ const sentryDsn = process.env.NG_APP_SENTRY_DSN
   || process.env.SENTRY_DSN
   || localEnv.NG_APP_SENTRY_DSN
   || localEnv.SENTRY_DSN
+  || '';
+const devSentryDsn = process.env.NG_APP_DEV_SENTRY_DSN
+  || process.env.DEV_SENTRY_DSN
+  || localEnv.NG_APP_DEV_SENTRY_DSN
+  || localEnv.DEV_SENTRY_DSN
   || '';
 
 /**
@@ -301,15 +307,15 @@ export const environment = {
   supabaseUrl: ${tsStringLiteral(finalUrl)},
   supabaseAnonKey: ${tsStringLiteral(finalKey)},
   // Sentry DSN - 用于错误监控
-  SENTRY_DSN: ${tsStringLiteral(sentryDsn)},
+  SENTRY_DSN: ${tsStringLiteral(devSentryDsn)},
   // GoJS License Key - 生产环境需要配置以移除水印
   gojsLicenseKey: ${tsStringLiteral(gojsLicenseKey)},
   // === Cloudflare 迁移：部署 / Sentry / Origin Gate 标识符 ===
-  sentryEnvironment: ${tsStringLiteral(sentryEnvironment || 'development')},
+  sentryEnvironment: 'development',
   canonicalOrigin: ${tsStringLiteral(canonicalOrigin)},
   originGateMode: ${tsStringLiteral(originGateMode)} as 'off' | 'redirect' | 'read-only' | 'export-only',
   readOnlyPreview: ${readOnlyPreview ? 'true' : 'false'},
-  deploymentTarget: ${tsStringLiteral(deploymentTarget)},
+  deploymentTarget: 'local',
   supabaseProjectAlias: ${tsStringLiteral(supabaseProjectAlias)},
   sentryRelease: ${tsStringLiteral(sentryRelease)},
   syncRpcEnabled: ${syncRpcEnabled ? 'true' : 'false'},
@@ -361,6 +367,7 @@ console.log(`   - ${targetPathProd} (production)`);
 // 使用正则匹配，支持幂等执行；只写入 .tmp 生成文件，避免污染仓库模板 index.html。
 const indexHtmlPath = sourceIndexHtmlPath;
 try {
+  if (fs.existsSync(generatedIndexHtmlPath)) fs.unlinkSync(generatedIndexHtmlPath);
   let indexHtml = fs.readFileSync(indexHtmlPath, 'utf-8');
   const urlPattern = /var supabaseUrl = '[^']*';/;
   const keyPattern = /var supabaseAnonKey = '[^']*';/;
@@ -685,6 +692,8 @@ try {
       `var ORIGIN_GATE_MODE = ${htmlScriptStringLiteral(originGateMode)};`
     );
   }
+  indexHtml = configureSentryCsp(indexHtml, sentryDsn);
+  indexHtml = configureSentryCsp(indexHtml, devSentryDsn);
   indexHtml = indexHtml.replace(
     /var DEV_DEMO_WORKSPACE_ENABLED = false;/,
     `var DEV_DEMO_WORKSPACE_ENABLED = ${process.env.NG_APP_DEMO_WORKSPACE === '1' && deploymentTarget === 'local' && process.env.NODE_ENV !== 'production' && process.env.NANOFLOW_STRICT_ENV !== '1'};`,
@@ -694,5 +703,10 @@ try {
   writeTextFileIfChanged(generatedIndexHtmlPath, indexHtml);
   console.log(`   - ${generatedIndexHtmlPath} (generated index: 预加载脚本 Supabase + Boot Flags + Origin Gate 配置)`);
 } catch (e) {
-  console.warn('⚠️ 无法生成 index.html 预加载脚本配置:', e.message);
+  if (/Sentry CSP requires/i.test(e.message || '')) {
+    console.error(`❌ Sentry CSP 配置失败: ${e.message}`);
+    process.exitCode = 1;
+  } else {
+    console.warn('⚠️ 无法生成 index.html 预加载脚本配置:', e.message);
+  }
 }

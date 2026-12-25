@@ -10,6 +10,7 @@ import { SupabaseClientService } from './supabase-client.service';
 type MockSentry = {
   addBreadcrumb: ReturnType<typeof vi.fn>;
   captureMessage: ReturnType<typeof vi.fn>;
+  captureExpectedState: ReturnType<typeof vi.fn>;
 };
 
 type MockSyncRpcClient = {
@@ -377,10 +378,16 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
       isCompleted: true,
       syncStatus: 'synced',
     }));
-    expect(mockSentry.captureMessage).toHaveBeenCalledWith(
-      'sync_rpc_blackbox_remote_newer',
-      expect.objectContaining({ level: 'warning' }),
+    expect(mockSentry.captureExpectedState).toHaveBeenCalledWith(
+      'pushBlackBoxEntry',
+      'conflict',
+      expect.objectContaining({
+        entityType: 'blackbox',
+        entryId: entry.id,
+        resultStatus: 'remote-newer',
+      }),
     );
+    expect(mockSentry.captureMessage).not.toHaveBeenCalled();
 
     const audit = new DataSafetyAuditPersistence().load('user-1');
     expect(audit.lastWriteExplain).toMatchObject({

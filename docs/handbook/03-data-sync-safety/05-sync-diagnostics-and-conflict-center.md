@@ -2,7 +2,7 @@
 title: 同步诊断与冲突中心
 status: canonical
 audience: user, operator
-last_verified: 2026-12-22
+last_verified: 2026-12-25
 category: data-sync-safety
 source_paths:
   - src/app/shared/modals/dashboard-modal.component.ts
@@ -15,6 +15,9 @@ source_paths:
   - src/services/focus-conflict-*.ts
   - src/services/preference.service.ts
   - src/services/conflict-auto-resolver.service.ts
+  - src/services/sentry-lazy-loader.service.ts
+  - src/app/core/services/sync/retry-queue-runner.service.ts
+  - src/app/core/services/sync/retry-queue-round-telemetry.helpers.ts
 ---
 
 # 同步诊断与冲突中心
@@ -30,6 +33,8 @@ source_paths:
 任务写入响应丢失时，系统先读取完整云端任务核对，不能确认就保留原操作；云端已匹配的写入不会重复提交。任务回放身份不一致会保留到失败记录中供核对，不能靠反复点击改变原载荷。冲突中心保存失败时，双方快照随原操作保留，恢复时先保存证据再继续，普通错误状态更新不会覆盖这些材料。暂时无法获得同步权会按递增间隔重试有限次数，之后等待网络、前台或手动触发，避免后台持续空转。
 
 连接或黑匣子更新没有收到响应时，系统会尝试核对同一笔更新的云端回执。只有回执能确认原操作已完成时，待同步项才会结算；回执缺失或无法匹配时，系统继续保留原记录。
+
+同步中心里的“远端版本更新”“删除意图已过时”和“保守模式跳过”属于需要保留证据的正常冲突结果。操作者查 Sentry 时应看到结构化警告日志和预期状态指标，不应看到新建错误 Issue；这不会改变应用内仍要求用户核对、重试或导出原始记录的行为。只有本地持久化失败、最终重试耗尽或无法分类的异常才进入错误 Issue。手动同步和自动重试每轮都会记录耗时与结果分类，性能诊断可据此比较 manual 与 auto 轮次。
 
 候选的失败记录恢复入口会按错误类型提供明确操作。远端专注会话更新时，可以读取同一账号的当前云端会话后选择保留远端，或把本地快照作为全新的操作重新提交；两种选择都会归档原操作、本地载荷和远端证据。任务回放身份冲突会先展示失败操作、重试候选和云端任务摘要，再选择保留唯一候选或继续原操作。没有候选、候选身份不一致、远端不可读或账号发生变化时，恢复会停止并保留原记录；不要通过重试、忽略或清空来绕过身份核对。
 

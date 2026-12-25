@@ -47,6 +47,7 @@ import {
   type RetryQueueOwnerSessionToken,
 } from './retry-queue-unprovable-quarantine.controller';
 import { RetryQueueRunnerTerminalRemovalController } from './retry-queue-runner-terminal-removal.controller';
+import { runObservedRetryQueueRound } from './retry-queue-round-telemetry.helpers';
 import {
   handleRetryQueueItemErrorWithDeps,
   type RetryQueueItemErrorResult,
@@ -742,27 +743,26 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
    * 真正结束后再进入正常切片，避免把下层网络门禁整体放开。
    */
   async processQueue(maxItems?: number, manualTrigger = false): Promise<RetryQueueSliceResult> {
+    return runObservedRetryQueueRound(this.sentryLazyLoader, manualTrigger,
+      () => this.processQueueEntry(maxItems, manualTrigger));
+  }
+  private async processQueueEntry(maxItems?: number, manualTrigger = false): Promise<RetryQueueSliceResult> {
     const startedAt = Date.now();
-    if (this.lifecycleClosed) {
+    if (this.lifecycleClosed)
       return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'lifecycle-closed', queue: this.queue });
-    }
     // 【Cloudflare 迁移 §3 / §16.26】 export-only / read-only 部署禁止 flush 云端写入
-    if (this.writeGuard && !this.writeGuard.assertWritable('RetryQueue.processQueue')) {
+    if (this.writeGuard && !this.writeGuard.assertWritable('RetryQueue.processQueue'))
       return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'write-guard-blocked', queue: this.queue });
-    }
     if (manualTrigger) {
       const resumeWindowResult = await waitForManualRetryQueueResumeWindow({
-        isManualTrigger: true,
-        isLifecycleClosed: () => this.lifecycleClosed,
+        isManualTrigger: true, isLifecycleClosed: () => this.lifecycleClosed,
       });
       if (resumeWindowResult === 'closed') {
         return createBlockedRetryQueueSliceResult({ startedAt, completed: true, reason: 'manual-window-closed', queue: this.queue });
       }
     }
-    return await this.processQueueSlice({
-      maxItems: typeof maxItems === 'number' && maxItems > 0 ? maxItems : manualTrigger ? 10 : undefined,
-      ...(manualTrigger ? { maxDurationMs: 15_000, _manualTrigger: true } : {}),
-    });
+    return await this.processQueueSlice({ maxItems: typeof maxItems === 'number' && maxItems > 0 ? maxItems
+      : manualTrigger ? 10 : undefined, ...(manualTrigger ? { maxDurationMs: 15_000, _manualTrigger: true } : {}) });
   }
   /** 按“条数 + 时间预算”切片处理队列，避免恢复路径阻塞主线程。 */
   async processQueueSlice(options: RetryQueueSliceOptions = {}): Promise<RetryQueueSliceResult> { return localBackupUiRestoreWriterQuiescence.runAsync(this.getCurrentOwnerUserId(), 'retry-queue', async () => {

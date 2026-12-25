@@ -68,6 +68,10 @@ function makeFixture(
       path.join(root, 'scripts/write-file-if-changed.cjs'),
       path.join(scriptsDir, 'write-file-if-changed.cjs'),
     );
+    fs.copyFileSync(
+      path.join(root, 'scripts/lib/sentry-browser-config.cjs'),
+      path.join(libDir, 'sentry-browser-config.cjs'),
+    );
     fs.writeFileSync(path.join(fixtureRoot, 'index.html'), indexHtml, 'utf8');
   }
   return fixtureRoot;
@@ -80,6 +84,10 @@ function cleanEnv(): NodeJS.ProcessEnv {
   };
   delete env.NG_APP_SUPABASE_URL;
   delete env.NG_APP_SUPABASE_ANON_KEY;
+  delete env.NG_APP_SENTRY_DSN;
+  delete env.NG_APP_DEV_SENTRY_DSN;
+  delete env.DEV_SENTRY_DSN;
+  delete env.SENTRY_DSN;
   return env;
 }
 

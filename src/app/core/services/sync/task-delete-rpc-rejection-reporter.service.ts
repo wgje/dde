@@ -75,10 +75,12 @@ export class TaskDeleteRpcRejectionReporterService {
       operation,
       skippedIds: skipped,
     });
-    this.sentryLazyLoader.captureMessage('sync_rpc_task_delete_skipped_stale', {
-      level: 'warning',
-      tags: { operation, entityType: 'task', status: result.status },
-      extra: { projectId, skippedIds: skipped },
+    this.sentryLazyLoader.captureExpectedState('deleteTasks', 'stale', {
+      operation,
+      entityType: 'task',
+      projectId,
+      skippedIds: skipped,
+      resultStatus: result.status,
     });
   }
 
@@ -131,19 +133,24 @@ export class TaskDeleteRpcRejectionReporterService {
     operation: string,
     isConflict: boolean,
   ): void {
-    this.sentryLazyLoader.captureMessage(
-      isConflict ? 'sync_rpc_task_delete_remote_newer' : 'sync_rpc_task_delete_rejected',
-      {
-        level: 'warning',
-        tags: { operation, entityType: 'task', status: result.status },
-        extra: {
-          projectId,
-          taskIds,
-          remoteUpdatedAt: result.remoteUpdatedAt,
-          reason: result.reason,
-          minProtocolVersion: result.minProtocolVersion,
-        },
-      },
-    );
+    const extra = {
+      operation,
+      entityType: 'task',
+      projectId,
+      taskIds,
+      remoteUpdatedAt: result.remoteUpdatedAt,
+      reason: result.reason,
+      minProtocolVersion: result.minProtocolVersion,
+      resultStatus: result.status,
+    };
+    if (isConflict) {
+      this.sentryLazyLoader.captureExpectedState('deleteTasks', 'conflict', extra);
+      return;
+    }
+    this.sentryLazyLoader.captureMessage('sync_rpc_task_delete_rejected', {
+      level: 'warning',
+      tags: { operation, entityType: 'task', status: result.status },
+      extra,
+    });
   }
 }

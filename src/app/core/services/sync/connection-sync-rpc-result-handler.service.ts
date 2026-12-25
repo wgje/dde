@@ -119,10 +119,13 @@ export class ConnectionSyncRpcResultHandlerService {
       remoteUpdatedAt: result.remoteUpdatedAt,
       reason: result.reason,
     });
-    this.sentryLazyLoader.captureMessage('sync_rpc_connection_remote_newer', {
-      level: 'warning',
-      tags: { operation: 'pushConnection', entityType: 'connection', status: result.status },
-      extra: { connectionId: connection.id, projectId, remoteUpdatedAt: result.remoteUpdatedAt, reason: result.reason },
+    this.sentryLazyLoader.captureExpectedState('pushConnection', 'conflict', {
+      entityType: 'connection',
+      connectionId: connection.id,
+      projectId,
+      remoteUpdatedAt: result.remoteUpdatedAt,
+      reason: result.reason,
+      resultStatus: result.status,
     });
     if (fromRetryQueue) {
       const conflictError = createRemoteNewerConflictError(

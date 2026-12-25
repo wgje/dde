@@ -109,6 +109,42 @@ describe('supabase-error', () => {
       expect(result.isRetryable).toBeDefined();
       expect(result.errorType).toBeDefined();
     });
+
+    it('should recover nested object messages and preserve a sanitized cause', () => {
+      const original = {
+        name: 'Error',
+        code: 'PGRST000',
+        message: {
+          message: 'pending local removal is not durably confirmed',
+          code: 'PGRST000',
+          token: 'must-not-reach-cause',
+        },
+      };
+      const result = supabaseErrorToError(original);
+
+      expect(result).toBeInstanceOf(Error);
+      expect(result.message).toBe('pending local removal is not durably confirmed');
+      expect(result.message).not.toContain('[object Object]');
+      expect(result.errorType).toBe('SupabaseError');
+      expect(result.cause).toMatchObject({
+        code: 'PGRST000',
+        name: 'Error',
+        message: {
+          code: 'PGRST000',
+          message: 'pending local removal is not durably confirmed',
+        },
+      });
+      expect(JSON.stringify(result.cause)).not.toContain('must-not-reach-cause');
+    });
+
+    it('should never coerce an opaque object into [object Object]', () => {
+      const result = supabaseErrorToError({ opaque: true });
+
+      expect(result).toBeInstanceOf(Error);
+      expect(result.message).toBe('Supabase request failed. 服务器响应异常，请稍后重试');
+      expect(result.message).not.toContain('[object Object]');
+      expect(result.errorType).toBe('UnknownServerError');
+    });
     
     it('应该识别 Error 实例中的 "Failed to fetch" 错误', () => {
       const error = new Error('TypeError: Failed to fetch');

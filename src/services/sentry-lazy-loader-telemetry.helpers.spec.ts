@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { sanitizeBeforeSendEvent, sanitizeBeforeSendLog } from './sentry-lazy-loader-telemetry.helpers';
+import {
+  ensureStableSentryFingerprint,
+  normalizeSentrySpanName,
+  sanitizeBeforeSendEvent,
+  sanitizeBeforeSendLog,
+  sanitizeStreamedSpan,
+  sanitizeTelemetryString,
+} from './sentry-lazy-loader-telemetry.helpers';
 
 describe('Sentry actionable failure filtering', () => {
   it('allows recovery export failures in issues and logs while stripping inherited payloads', () => {
@@ -87,6 +94,18 @@ describe('Sentry actionable failure filtering', () => {
     expect(sanitizeBeforeSendEvent({ exception: { values: [{ type: 'Error', value: 'duplicate key value violates unique constraint tasks_pkey' }] } })).not.toBeNull();
   });
 
+  it('filters explicit offline and localized cancellation states, but not storage failures', () => {
+    expect(sanitizeBeforeSendEvent({
+      exception: { values: [{ type: 'NetworkError', value: 'NetworkError: Device is offline' }] },
+    })).toBeNull();
+    expect(sanitizeBeforeSendEvent({
+      exception: { values: [{ type: 'Error', value: '请求被取消' }] },
+    })).toBeNull();
+    expect(sanitizeBeforeSendEvent({
+      exception: { values: [{ type: 'AbortError', value: 'IndexedDB transaction aborted unexpectedly' }] },
+    })).not.toBeNull();
+  });
+
   it('filters an offline fetch failure without hiding a storage or lifecycle failure offline', () => {
     const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
     try {
@@ -108,4 +127,107 @@ describe('Sentry actionable failure filtering', () => {
     expect(JSON.stringify(safe)).not.toContain('private-');
     expect(safe?.contexts?.sync_delta).toMatchObject({ cursor_lag_ms: 120 });
   });
+  it('builds stable fingerprints from surface, operation, exception class, error code, and release family', () => {
+    const event: {
+      tags: Record<string, string>;
+      exception: { values: Array<{ type: string; value: string }> };
+      release?: string;
+      fingerprint?: string[];
+    } = {
+      release: `nanoflow@${'a'.repeat(40)}`,
+      tags: {
+        surface: 'project-load',
+        operation: 'loadFullProject',
+        errorCode: 'PGRST000',
+        taskId: 'private-task',
+      },
+      exception: { values: [{ type: 'SupabaseError', value: 'Failed request' }] },
+    };
+    ensureStableSentryFingerprint(event);
+    expect(event.fingerprint).toEqual([
+      'nanoflow',
+      'project-load',
+      'loadfullproject',
+      'supabaseerror:pgrst000',
+      `nanoflow-${'a'.repeat(40)}`,
+    ]);
+    expect(JSON.stringify(sanitizeBeforeSendEvent(event))).not.toContain('private-task');
+
+    const nextReleaseEvent = { ...event, fingerprint: undefined, release: `nanoflow@${'b'.repeat(40)}` };
+    ensureStableSentryFingerprint(nextReleaseEvent);
+    expect(nextReleaseEvent.fingerprint).not.toEqual(event.fingerprint);
+  });
+
+  it('normalizes Web Vitals warnings to fixed logs and drops unsafe dimensions', () => {
+    expect(sanitizeBeforeSendLog({
+      message: '性能告警: LCP 超出阈值',
+      attributes: {
+        eventType: 'performance_warning',
+        'web-vital': 'LCP',
+        rating: 'poor',
+        'network-quality': 'fast',
+        taskId: 'private-task',
+      },
+    })).toEqual({
+      message: 'Performance warning: LCP exceeded threshold',
+      attributes: {
+        eventType: 'performance_warning',
+        'web-vital': 'LCP',
+        rating: 'poor',
+        'network-quality': 'fast',
+      },
+    });
+    expect(sanitizeBeforeSendLog({
+      message: '性能告警',
+      attributes: {
+        eventType: 'performance_warning',
+        'web-vital': 'private-task',
+        rating: 'poor',
+        'network-quality': 'fast',
+      },
+    })).toBeNull();
+  });
+
+  it('normalizes expected-state logs to fixed messages and rejects unknown statuses', () => {
+    expect(sanitizeBeforeSendLog({
+      message: 'raw dynamic message',
+      attributes: { eventType: 'expected_state', operation: 'pushTask', status: 'conflict', taskId: 'private-task' },
+    })).toEqual({
+      message: 'Expected state: conflict',
+      attributes: { eventType: 'expected_state', operation: 'pushTask', status: 'conflict' },
+    });
+    expect(sanitizeBeforeSendLog({
+      message: 'raw',
+      attributes: { eventType: 'expected_state', operation: 'pushTask', status: 'private-status' },
+    })).toBeNull();
+  });
+
+  it('normalizes Supabase span names and removes private path, query, and body data', () => {
+    expect(normalizeSentrySpanName(
+      'GET https://project.supabase.co/rest/v1/tasks/123e4567-e89b-12d3-a456-426614174000?project_id=private&token=secret',
+    )).toBe('GET https://project.supabase.co/rest/v1/tasks/:record');
+    expect(normalizeSentrySpanName('/projects/123e4567-e89b-12d3-a456-426614174000/tasks/project123abc45'))
+      .toBe('/projects/:id/tasks/:id');
+    expect(normalizeSentrySpanName('GET https://release-abc.nanoflow.pages.dev/rest/v1/tasks'))
+      .toBe('GET https://nanoflow.pages.dev/rest/v1/tasks');
+    const span = sanitizeStreamedSpan({
+      name: 'POST https://project.supabase.co/functions/v1/backup-restore?token=secret',
+      attributes: {
+        'sentry.op': 'http.client',
+        'http.url': 'https://project.supabase.co/functions/v1/backup-restore?token=secret',
+        payload: 'private-body',
+      },
+    });
+    expect(span.name).toBe('POST https://project.supabase.co/functions/v1/backup-restore');
+    expect(span.attributes).toMatchObject({
+      'http.route': 'https://project.supabase.co/functions/v1/backup-restore',
+    });
+    expect(JSON.stringify(span)).not.toContain('secret');
+    expect(JSON.stringify(span)).not.toContain('private-body');
+  });
+
+  it('never forwards the literal object-coercion message', () => {
+    expect(sanitizeTelemetryString('Error: [object Object]')).toBe('Error: [unserializable-object]');
+  });
+
 });

@@ -88,6 +88,7 @@ describe('SyncOperationHelperService', () => {
           useValue: {
             captureException: vi.fn(),
             captureMessage: vi.fn(),
+            captureExpectedState: vi.fn(),
           },
         },
       ],

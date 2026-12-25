@@ -4,6 +4,7 @@ import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { environment } from '../environments/environment';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../utils/browser-network-suspension';
 import { buildDurableLocalWriteFailureTelemetry } from './durable-local-write-failure-telemetry';
+import { buildSyncReconciliationTelemetry } from './sync-reconciliation-telemetry';
 
 type MutableService = {
   pendingEvents: Array<Record<string, unknown>>;
@@ -67,6 +68,9 @@ const createScopeMock = (): ScopeMock => ({
 const createSentryMock = (scope: ScopeMock) => ({
   init: vi.fn(),
   browserTracingIntegration: vi.fn(),
+  spanStreamingIntegration: vi.fn(),
+  withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback),
+  startSpan: vi.fn((_options: unknown, callback: () => unknown) => callback()),
   captureException: vi.fn(),
   captureMessage: vi.fn(),
   withScope: vi.fn((callback: (mockScope: ScopeMock) => void) => callback(scope)),
@@ -86,6 +90,7 @@ const createSentryMock = (scope: ScopeMock) => ({
   replayIntegration: vi.fn(),
   logger: {
     error: vi.fn(),
+    warn: vi.fn(),
   },
 });
 
@@ -135,9 +140,24 @@ describe('SentryLazyLoaderService', () => {
     expect('error' in pendingEvents[0]).toBe(false);
   });
 
+  it('binds runtime events to the same deployment dist used by private source-map uploads', () => {
+    const originalTarget = environment.deploymentTarget;
+    (environment as { deploymentTarget: string }).deploymentTarget = 'production';
+    try {
+      const options = mut(service).buildSentryInitOptions({
+        browserTracingIntegration: vi.fn(), spanStreamingIntegration: vi.fn(),
+        withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback),
+        replayIntegration: vi.fn(), makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
+      });
+      expect(options.dist).toBe('production');
+    } finally {
+      (environment as { deploymentTarget: string }).deploymentTarget = originalTarget;
+    }
+  });
+
   it('enables unsampled errors and bounded privacy-safe structured logs', () => {
     const options = mut(service).buildSentryInitOptions({
-      browserTracingIntegration: vi.fn(), replayIntegration: vi.fn(),
+      browserTracingIntegration: vi.fn(), spanStreamingIntegration: vi.fn(), withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback), replayIntegration: vi.fn(),
       makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
     });
     expect(options.sampleRate).toBe(1);
@@ -159,7 +179,7 @@ describe('SentryLazyLoaderService', () => {
 
   it('scrubs sampled transactions without removing trace correlation or account attribution', () => {
     const options = mut(service).buildSentryInitOptions({
-      browserTracingIntegration: vi.fn(), replayIntegration: vi.fn(),
+      browserTracingIntegration: vi.fn(), spanStreamingIntegration: vi.fn(), withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback), replayIntegration: vi.fn(),
       makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
     });
     const safe = options.beforeSendTransaction?.({
@@ -191,9 +211,65 @@ describe('SentryLazyLoaderService', () => {
     expect(mut(service).pendingEvents).toHaveLength(0);
   });
 
+  it('records poor Web Vitals thresholds as stable warning logs without creating message Issues', () => {
+    const sentry = createSentryMock(createScopeMock());
+    mut(service).sentryModule.set(sentry);
+
+    service.captureMessage('性能告警: CLS 超出阈值', {
+      level: 'warning',
+      tags: {
+        eventType: 'performance_warning',
+        'web-vital': 'CLS',
+        rating: 'poor',
+        'network-quality': 'fast',
+      },
+      extra: { value: 0.3, id: 'private-metric-id' },
+    });
+
+    expect(sentry.captureMessage).not.toHaveBeenCalled();
+    expect(sentry.logger.warn).toHaveBeenCalledWith(
+      'Performance warning: CLS exceeded threshold',
+      {
+        eventType: 'performance_warning',
+        'web-vital': 'CLS',
+        rating: 'poor',
+        'network-quality': 'fast',
+      },
+    );
+    expect(JSON.stringify(sentry.logger.warn.mock.calls)).not.toContain('private-metric-id');
+  });
+
+  it('records pending sync reconciliation as a warning log and expected-state metric without an Issue', () => {
+    const telemetry = buildSyncReconciliationTelemetry({
+      version: 1,
+      phase: 'remote-row',
+      reason: 'remote-row-incomplete',
+      receipt: 'missing',
+    });
+    const sentry = createSentryMock(createScopeMock());
+    mut(service).sentryModule.set(sentry);
+
+    service.captureMessage(telemetry.message, telemetry.options);
+
+    expect(sentry.captureMessage).not.toHaveBeenCalled();
+    expect(sentry.logger.warn).toHaveBeenCalledWith('Sync reconciliation needs evidence', {
+      eventType: 'sync_reconciliation_pending',
+      operation: 'task-replay',
+      entityType: 'task',
+      phase: 'remote-row',
+      reason: 'remote-row-incomplete',
+      receipt: 'missing',
+    });
+    expect(sentry.metrics.count).toHaveBeenCalledWith(
+      'operation.expected_state_total',
+      1,
+      { attributes: { operation: 'task-replay', status: 'retrying' } },
+    );
+  });
+
   it('folds repeated serialized issues and logs while preserving a different root reason', () => {
     const options = mut(service).buildSentryInitOptions({
-      browserTracingIntegration: vi.fn(), replayIntegration: vi.fn(),
+      browserTracingIntegration: vi.fn(), spanStreamingIntegration: vi.fn(), withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback), replayIntegration: vi.fn(),
       makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
     });
     const telemetry = buildDurableLocalWriteFailureTelemetry({ operation: 'task-record.durable-commit',
@@ -211,7 +287,7 @@ describe('SentryLazyLoaderService', () => {
     const online = { send: vi.fn().mockResolvedValue({ statusCode: 200 }), flush: vi.fn().mockResolvedValue(true) };
     const offline = { send: vi.fn().mockResolvedValue({}), flush: vi.fn().mockResolvedValue(true) };
     const options = mut(service).buildSentryInitOptions({
-      browserTracingIntegration: vi.fn(), replayIntegration: vi.fn(),
+      browserTracingIntegration: vi.fn(), spanStreamingIntegration: vi.fn(), withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback), replayIntegration: vi.fn(),
       makeBrowserOfflineTransport: vi.fn(() => () => offline), makeFetchTransport: vi.fn(() => online),
     });
     const transport = options.transport?.({ url: 'https://dsn.example.invalid/envelope/', recordDroppedEvent: vi.fn() });
@@ -256,7 +332,7 @@ describe('SentryLazyLoaderService', () => {
 
     expect(sentryMock.captureException).toHaveBeenCalledWith(error);
     expect(sentryMock.captureMessage).not.toHaveBeenCalled();
-    expect(scope.setExtra).toHaveBeenCalledWith('operation', 'sync');
+    expect(scope.setTag).toHaveBeenCalledWith('operation', 'sync');
     expect(scope.setExtra).toHaveBeenCalledWith('delayedCapture', true);
   });
 
@@ -347,6 +423,116 @@ describe('SentryLazyLoaderService', () => {
       value: 1820,
       unit: 'second',
     })).toBeNull();
+  });
+
+
+  it('converts filtered offline and cancellation exceptions into expected-state logs and metrics', () => {
+    const service = createService();
+    const sentry = createSentryMock(createScopeMock());
+    const options = mut(service).buildSentryInitOptions(sentry);
+    const online = vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    try {
+      expect(options.beforeSend?.({
+        exception: { values: [{ type: 'TypeError', value: 'Failed to fetch' }] },
+      } as never, {})).toBeNull();
+      expect(sentry.metrics.count).toHaveBeenCalledWith(
+        'operation.expected_state_total',
+        1,
+        { attributes: { operation: 'network.request', status: 'offline' } },
+      );
+      expect(sentry.logger.warn).toHaveBeenCalledWith(
+        'Expected state: offline',
+        { eventType: 'expected_state', operation: 'network.request', status: 'offline' },
+      );
+
+      online.mockReturnValue(true);
+      expect(options.beforeSend?.({
+        exception: { values: [{ type: 'AbortError', value: 'The user aborted a request.' }] },
+      } as never, {})).toBeNull();
+      expect(sentry.metrics.count).toHaveBeenCalledWith(
+        'operation.expected_state_total',
+        1,
+        { attributes: { operation: 'network.request', status: 'aborted' } },
+      );
+      expect(options.beforeSend?.({
+        exception: { values: [{ type: 'NetworkError', value: 'NetworkError: Device is offline' }] },
+      } as never, {})).toBeNull();
+      expect(options.beforeSend?.({
+        exception: { values: [{ type: 'Error', value: '请求被取消' }] },
+      } as never, {})).toBeNull();
+      expect(sentry.metrics.count).toHaveBeenCalledTimes(4);
+    } finally {
+      online.mockRestore();
+    }
+  });
+
+  it('normalizes non-Error captures into stacked errors with a redacted cause', () => {
+    const scope = createScopeMock();
+    const sentry = createSentryMock(scope);
+    mut(service).sentryModule.set(sentry);
+    service.captureException({
+      name: 'SupabaseAdapterFailure',
+      code: 'PGRST000',
+      message: { message: 'pending local removal is not durably confirmed' },
+      accessToken: 'secret-token-value',
+    }, { operation: 'loadFullProject' });
+
+    const captured = sentry.captureException.mock.calls[0]?.[0] as Error;
+    expect(captured).toBeInstanceOf(Error);
+    expect(captured.name).toBe('SupabaseAdapterFailure');
+    expect(captured.message).toBe('pending local removal is not durably confirmed');
+    expect(captured.stack).toContain('pending local removal is not durably confirmed');
+    expect(captured.cause).toMatchObject({
+      errorCode: 'PGRST000',
+      message: { message: 'pending local removal is not durably confirmed' },
+    });
+    expect(JSON.stringify(captured.cause)).not.toContain('PGRST000,"accessToken"');
+    expect(JSON.stringify(captured.cause)).toContain('[REDACTED]');
+    expect(JSON.stringify(captured.cause)).not.toContain('secret-token-value');
+    expect((captured as Error & { code?: string }).code).toBe('PGRST000');
+    expect(scope.setTag).toHaveBeenCalledWith('errorCode', 'PGRST000');
+  });
+
+  it('replaces a stack-bearing Error with an unreadable object message instead of sending object coercion', () => {
+    const sentry = createSentryMock(createScopeMock());
+    const error = new Error('[object Object]');
+    error.name = 'AdapterFailure';
+    mut(service).sentryModule.set(sentry);
+
+    service.captureException(error);
+
+    const captured = sentry.captureException.mock.calls[0]?.[0] as Error;
+    expect(captured).not.toBe(error);
+    expect(captured.message).toBe('Unreadable AdapterFailure payload');
+    expect(captured.name).toBe('AdapterFailure');
+    expect(captured.stack).toBe(error.stack);
+    expect(captured.message).not.toContain('[object Object]');
+  });
+
+  it('attaches a sanitized cause object and stable error code to normal Error captures', () => {
+    const scope = createScopeMock();
+    const sentry = createSentryMock(scope);
+    const cause = Object.assign(new Error('socket closed before response'), {
+      name: 'NetworkCause',
+      code: 'ECONNRESET',
+      accessToken: 'cause-secret',
+    });
+    const error = Object.assign(new Error('network request failed'), { cause });
+    mut(service).sentryModule.set(sentry);
+
+    service.captureException(error, { tags: { operation: 'loadProjectsFromCloud' } });
+
+    expect(sentry.captureException).toHaveBeenCalledWith(error);
+    expect(scope.setTag).toHaveBeenCalledWith('operation', 'loadProjectsFromCloud');
+    expect(scope.setTag).toHaveBeenCalledWith('errorCode', 'ECONNRESET');
+    const extraCalls = scope.setExtra.mock.calls as Array<[string, unknown]>;
+    const causeExtra = extraCalls.find(([key]) => key === 'cause')?.[1];
+    expect(causeExtra).toEqual({
+      name: 'NetworkCause',
+      message: 'socket closed before response',
+      errorCode: 'ECONNRESET',
+    });
+    expect(JSON.stringify(causeExtra)).not.toContain('cause-secret');
   });
 
   it('attributes buffered errors to their capture-time user across account switches', () => {
@@ -607,6 +793,19 @@ describe('SentryLazyLoaderService setUser', () => {
 });
 
 describe('SentryLazyLoaderService telemetry scrubber', () => {
+  const originalTelemetryDsn = environment.SENTRY_DSN;
+  beforeEach(() => {
+    localStorage.clear();
+    (environment as { SENTRY_DSN: string }).SENTRY_DSN = 'https://dsn.example.invalid/1';
+    resetBrowserNetworkSuspensionTrackingForTests();
+    setVisibilityState('visible');
+  });
+  afterEach(() => {
+    resetBrowserNetworkSuspensionTrackingForTests();
+    setVisibilityState('visible');
+    (environment as { SENTRY_DSN: string }).SENTRY_DSN = originalTelemetryDsn;
+  });
+
   it('应丢弃可恢复的 chunk/JIT/NG0750 版本偏移事件', () => {
     expect(sentryStatic.shouldDropNonActionableSentryEvent({
       exception: {
@@ -747,4 +946,149 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
 
     expect(sanitized).toEqual({ id: 'user-1', plan: 'pro' });
   });
+  it('enables streamed spans, excludes static resources, and samples critical flows separately', () => {
+    const service = createService();
+    const surface = vi.fn(() => ({ name: 'surface' }));
+    const stream = vi.fn(() => ({ name: 'SpanStreaming' }));
+    const options = mut(service).buildSentryInitOptions({
+      browserTracingIntegration: surface,
+      spanStreamingIntegration: stream,
+      withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback),
+      replayIntegration: vi.fn(),
+      makeBrowserOfflineTransport: vi.fn(() => vi.fn()),
+      makeFetchTransport: vi.fn(),
+    });
+    const sampler = options.tracesSampler as (context: {
+      name: string;
+      attributes?: Record<string, unknown>;
+      inheritOrSampleWith: (fallback: number) => number;
+    }) => number;
+    const sample = (name: string, op: string) => sampler({
+      name,
+      attributes: { 'sentry.op': op },
+      inheritOrSampleWith: fallback => fallback,
+    });
+
+    expect(options.traceLifecycle).toBe('stream');
+    expect(surface).toHaveBeenCalledWith({
+      ignoreResourceSpans: ['resource.script', 'resource.css', 'resource.img', 'resource.font', 'resource.media'],
+    });
+    expect(stream).toHaveBeenCalledOnce();
+    expect(sample('/projects', 'pageload')).toBe(0.5);
+    expect(sample('resume.recovery', 'resume')).toBe(1);
+    expect(sample('GET https://project.supabase.co/rest/v1/tasks', 'http.client')).toBe(0.25);
+    expect(sample('resource.img', 'resource.img')).toBe(0.01);
+  });
+
+  it('sanitizes streamed span names, adds stable routes, and removes private identifiers', () => {
+    const service = createService();
+    const options = mut(service).buildSentryInitOptions(createSentryMock(createScopeMock()));
+    const safe = options.beforeSendSpan?.({
+      trace_id: 'trace-id',
+      span_id: 'span-id',
+      name: 'GET https://project.supabase.co/rest/v1/tasks/123e4567-e89b-12d3-a456-426614174000?project_id=private-project&email=user%40example.com',
+      attributes: {
+        'sentry.op': 'http.client',
+        'http.url': 'https://project.supabase.co/rest/v1/tasks?token=secret-value',
+        'nanoflow.operation': 'task-sync',
+        payload: 'private-body',
+      },
+    } as never);
+    expect(safe).toMatchObject({
+      name: 'GET https://project.supabase.co/rest/v1/tasks/:record',
+      attributes: {
+        'sentry.op': 'http.client',
+        'http.route': 'https://project.supabase.co/rest/v1/tasks/:record',
+      },
+    });
+    expect(JSON.stringify(safe)).not.toContain('private-project');
+    expect(JSON.stringify(safe)).not.toContain('secret-value');
+    expect(JSON.stringify(safe)).not.toContain('private-body');
+  });
+
+  it('records expected states as structured warnings and low-cardinality metrics without creating issues', () => {
+    const service = createService();
+    const sentry = createSentryMock(createScopeMock());
+    mut(service).sentryModule.set(sentry);
+    service.captureExpectedState('pushTask', 'conflict', { taskId: 'private-task' });
+
+    expect(sentry.captureMessage).not.toHaveBeenCalled();
+    expect(sentry.logger.warn).toHaveBeenCalledWith(
+      'Expected state: conflict',
+      { eventType: 'expected_state', operation: 'pushTask', status: 'conflict' },
+    );
+    expect(sentry.metrics.count).toHaveBeenCalledWith(
+      'operation.expected_state_total',
+      1,
+      { attributes: { operation: 'pushTask', status: 'conflict' } },
+    );
+  });
+
+  it('runs traced operations through Sentry startSpan while preserving synchronous fallback', () => {
+    const service = createService();
+    const sentry = createSentryMock(createScopeMock());
+    sentry.startSpan.mockImplementation((_options: unknown, callback: () => unknown) => callback());
+    mut(service).sentryModule.set(sentry);
+
+    expect(service.traceOperation({ name: 'sync.retry_queue', op: 'sync.round' }, () => 42)).toBe(42);
+    expect(sentry.startSpan).toHaveBeenCalledWith({
+      name: 'sync.retry_queue',
+      op: 'sync.round',
+      attributes: undefined,
+    }, expect.any(Function));
+
+    mut(service).sentryModule.set(null);
+    expect(service.traceOperation({ name: 'sync.retry_queue', op: 'sync.round' }, () => 7)).toBe(7);
+  });
+
+  it('emits a one-shot release error and trace probe without leaking the probe token in the URL', () => {
+    const service = createService();
+    const sentry = createSentryMock(createScopeMock());
+    sentry.startSpan.mockImplementation((options: unknown, callback: () => unknown) => {
+      void options;
+      return callback();
+    });
+    mut(service).sentryModule.set(sentry);
+    const mutableEnvironment = environment as typeof environment & {
+      production: boolean;
+      deploymentTarget: string;
+    };
+    const previousProduction = mutableEnvironment.production;
+    const previousTarget = mutableEnvironment.deploymentTarget;
+    mutableEnvironment.production = true;
+    mutableEnvironment.deploymentTarget = 'production';
+    window.history.replaceState(
+      null,
+      '',
+      '/?nanoflow_sentry_error_probe=1234567890abcdef&nanoflow_sentry_trace_probe=1#/projects',
+    );
+
+    try {
+      service.runReleaseAcceptanceProbeFromLocation();
+
+      const captured = sentry.captureException.mock.calls[0]?.[0] as Error;
+      expect(captured).toBeInstanceOf(Error);
+      expect(captured.name).toBe('SentryAcceptanceProbeError');
+      expect(captured.message).toBe('NANOFLOW release acceptance error 1234567890abcdef');
+      expect(captured.stack).toContain('runReleaseAcceptanceProbeFromLocation');
+      expect(captured.cause).toBeInstanceOf(Error);
+      expect(sentry.startSpan.mock.calls.map(call => (call[0] as { name: string }).name)).toEqual([
+        'acceptance.release_probe',
+        'acceptance.child_span',
+      ]);
+      expect(sentry.logger.warn).toHaveBeenCalledWith(
+        'Expected state: retrying',
+        { eventType: 'expected_state', operation: 'startup.recovery', status: 'retrying' },
+      );
+      expect(window.location.search).toBe('');
+      expect(window.location.hash).toBe('#/projects');
+      service.runReleaseAcceptanceProbeFromLocation();
+      expect(sentry.captureException).toHaveBeenCalledOnce();
+    } finally {
+      mutableEnvironment.production = previousProduction;
+      mutableEnvironment.deploymentTarget = previousTarget;
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
 });

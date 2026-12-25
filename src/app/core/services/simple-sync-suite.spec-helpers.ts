@@ -62,6 +62,7 @@ function createRemoteSyncSpecContext(context: SimpleSyncSuiteSpecContext) {
     mockCaptureMessage: context.mockCaptureMessage,
     mockCaptureException: context.mockCaptureException,
     mockThrottle: context.mockThrottle,
+    mockSentryLazyLoader: context.mockSentryLazyLoader,
   };
 }
 

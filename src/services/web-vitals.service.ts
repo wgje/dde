@@ -363,6 +363,7 @@ export class WebVitalsService {
       this.sentryLazyLoader.captureMessage(`性能告警: ${metric.name} 超出阈值`, {
         level: 'warning',
         tags: {
+          eventType: 'performance_warning',
           'web-vital': metric.name,
           'rating': rating,
           'network-quality': networkQuality,

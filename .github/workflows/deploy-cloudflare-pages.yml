@@ -30,6 +30,7 @@ permissions:
 env:
   NODE_VERSION: '22'
   WRANGLER_VERSION: '3.112.0'
+  ENABLE_SENTRY_SOURCEMAPS: 'true'
   CANONICAL_PRODUCTION_ORIGIN: ${{ vars.CANONICAL_PRODUCTION_ORIGIN || 'https://nanoflow.pages.dev' }}
   READ_ONLY_PREVIEW: ${{ vars.READ_ONLY_PREVIEW || 'true' }}
   LANG: 'zh-CN'
@@ -81,10 +82,10 @@ jobs:
     env:
       DEPLOYMENT_TARGET: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'production' || (github.event_name == 'workflow_dispatch' && inputs.target == 'production' && 'production' || 'preview') }}
       GITHUB_ENVIRONMENT_NAME: ${{ (github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.target == 'preview')) && 'NanoFlow-Preview' || '' }}
-      # Quota hold: push and pull_request events build and validate, but never
-      # upload to Cloudflare. A workflow_dispatch with deploy=true is the only
-      # remaining upload path until automatic deployment is explicitly resumed.
-      SHOULD_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true' }}
+      # Production main pushes deploy the exact Actions-built artifact so private
+      # Source Maps and public JavaScript share one receipt. Preview deployments
+      # remain on Cloudflare's Git integration unless manually dispatched.
+      SHOULD_DEPLOY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true') }}
 
     steps:
       - name: Checkout
@@ -149,37 +150,6 @@ jobs:
       - name: Validate env flags drift
         run: npm run quality:guard:env-flags
 
-      - name: Configure Sentry CSP
-        env:
-          NG_APP_SENTRY_DSN: ${{ secrets.NG_APP_SENTRY_DSN || vars.NG_APP_SENTRY_DSN || '' }}
-        run: |
-          set -euo pipefail
-          node <<'NODE'
-          const fs = require('node:fs');
-          const dsn = process.env.NG_APP_SENTRY_DSN;
-          if (dsn) {
-            const origin = new URL(dsn).origin;
-            const file = 'index.html';
-            const source = fs.readFileSync(file, 'utf8');
-            if (!source.includes('connect-src ')) throw new Error('CSP connect-src directive missing');
-            const updated = source.replace(/connect-src ([^;]+);/, (directive, sources) => {
-              return sources.split(/\s+/).includes(origin) ? directive : 'connect-src ' + sources + ' ' + origin + ';';
-            });
-            fs.writeFileSync(file, updated);
-          }
-          NODE
-
-      - name: Enable private production sourcemaps
-        if: env.DEPLOYMENT_TARGET == 'production' && (env.SHOULD_DEPLOY == 'true' || github.event_name == 'push')
-        run: |
-          node <<'NODE'
-          const fs = require('node:fs');
-          const file = 'angular.json';
-          const config = JSON.parse(fs.readFileSync(file, 'utf8'));
-          config.projects.app.architect.build.configurations.production.sourceMap = { scripts: true, styles: false, vendor: true, hidden: true };
-          fs.writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
-          NODE
-
       - name: Build
         env:
           NG_APP_SUPABASE_URL: ${{ secrets.NG_APP_SUPABASE_URL }}
@@ -198,33 +168,11 @@ jobs:
           SENTRY_RELEASE: ${{ github.sha }}
         run: npm run build:strict
 
-      - name: Stage private sourcemaps without changing runtime bytes
-        if: env.DEPLOYMENT_TARGET == 'production' && (env.SHOULD_DEPLOY == 'true' || github.event_name == 'push')
-        run: |
-          set -euo pipefail
-          node scripts/ci/prepare-sentry-sourcemaps.cjs
-          node scripts/generate-artifact-manifest.cjs
-
-      # A push to main is deployed by the connected Cloudflare Pages Git integration.
-      # Upload its private sourcemaps here even when SHOULD_DEPLOY=false so the
-      # release attached to the live Pages bytes remains debuggable.
-      - name: Upload private Sentry sourcemaps before deployment
-        if: env.DEPLOYMENT_TARGET == 'production' && (env.SHOULD_DEPLOY == 'true' || github.event_name == 'push')
+      - name: Verify Sentry source-map receipt
         env:
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          SENTRY_ORG: dde-tj
-          SENTRY_PROJECT: nanoflow
           SENTRY_RELEASE: ${{ github.sha }}
-          SENTRY_SOURCEMAP_DIR: tmp/sentry-sourcemaps
-        run: |
-          set -euo pipefail
-          if [ -z "${SENTRY_AUTH_TOKEN:-}" ]; then
-            echo "::error::SENTRY_AUTH_TOKEN is required for private production sourcemap upload"
-            exit 1
-          fi
-          npm run sentry:release:new
-          npm run sentry:sourcemaps:upload -- --validate --wait
-          npm run sentry:release:finalize
+          SENTRY_DIST: ${{ env.DEPLOYMENT_TARGET }}
+        run: node scripts/prepare-sentry-artifacts.cjs --verify-receipt
 
       - name: Run deployment quality guards
         run: |
@@ -322,8 +270,38 @@ jobs:
             dist/browser/_headers
             dist/browser/index.html
             dist/browser/ngsw.json
+            .tmp/sentry-artifacts.receipt.json
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Upload private Sentry source maps and release metadata
+        if: success() && env.SHOULD_DEPLOY == 'true'
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: dde-tj
+          SENTRY_PROJECT: nanoflow
+          SENTRY_RELEASE: ${{ github.sha }}
+          SENTRY_DIST: ${{ env.DEPLOYMENT_TARGET }}
+          SENTRY_SOURCEMAP_UPLOAD_DIR: .tmp/sentry-artifacts
+        run: |
+          set -euo pipefail
+          if [ "$ENABLE_SENTRY_SOURCEMAPS" != "true" ]; then
+            echo "::error::ENABLE_SENTRY_SOURCEMAPS must remain true for release integrity"
+            exit 1
+          fi
+          if [ -z "${SENTRY_AUTH_TOKEN:-}" ]; then
+            echo "::error::SENTRY_AUTH_TOKEN is required when deployment is requested"
+            exit 1
+          fi
+          npm run sentry:release:new
+          npm run sentry:release:set-commits:local
+          for attempt in 1 2 3; do
+            if npm run sentry:sourcemaps:upload -- --validate --strict --wait-for 120; then
+              break
+            fi
+            if [ "$attempt" = "3" ]; then exit 1; fi
+            sleep $((attempt * 5))
+          done
 
       - name: Deploy to Cloudflare Pages
         id: deploy
@@ -422,20 +400,106 @@ jobs:
         if: steps.deploy.outputs.deploy_url != ''
         run: |
           set -euo pipefail
-          origin="${{ steps.deploy.outputs.deploy_url }}"
+          deployment_origin="${{ steps.deploy.outputs.deploy_url }}"
+          origins=("$deployment_origin")
+          if [ "$DEPLOYMENT_TARGET" = "production" ] && [ -n "${CANONICAL_PRODUCTION_ORIGIN:-}" ]; then
+            canonical_origin="${CANONICAL_PRODUCTION_ORIGIN%/}"
+            if [ "$canonical_origin" != "$deployment_origin" ]; then
+              origins+=("$canonical_origin")
+            fi
+          fi
           for attempt in $(seq 1 30); do
-            root_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$origin/" || echo 000)"
-            version_json="$(curl -sS --max-time 10 "$origin/version.json" || true)"
-            deployed_sha="$(printf '%s' "$version_json" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s); process.stdout.write(typeof j.gitSha === 'string' ? j.gitSha : '')}catch{process.exit(1)}})" 2>/dev/null || true)"
-            if [ "$root_code" = "200" ] && [ "$deployed_sha" = "$GITHUB_SHA" ]; then
-              echo "Edge health OK at $origin"
+            healthy=true
+            summary=""
+            for origin in "${origins[@]}"; do
+              root_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 "$origin/" || echo 000)"
+              version_json="$(curl -sS --max-time 10 "$origin/version.json" || true)"
+              deployed_sha="$(printf '%s' "$version_json" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{const j=JSON.parse(s); process.stdout.write(typeof j.gitSha === 'string' ? j.gitSha : '')}catch{process.exit(1)}})" 2>/dev/null || true)"
+              summary="$summary $origin(/:${root_code},sha:${deployed_sha:0:12})"
+              if [ "$root_code" != "200" ] || [ "$deployed_sha" != "$GITHUB_SHA" ]; then
+                healthy=false
+              fi
+            done
+            if [ "$healthy" = "true" ]; then
+              echo "Edge health OK for $GITHUB_SHA:$summary"
               exit 0
             fi
-            echo "Waiting for edge health ($attempt/30): /=$root_code sha=${deployed_sha:0:12} version=${version_json:0:80}"
+            echo "Waiting for edge health ($attempt/30):$summary"
             sleep 5
           done
           echo "::error::Cloudflare Pages deployment did not become healthy for GITHUB_SHA=$GITHUB_SHA"
           exit 1
+
+      - name: Verify deployed JavaScript asset integrity
+        if: steps.deploy.outputs.deploy_url != ''
+        env:
+          SENTRY_RELEASE: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          node scripts/check-deployed-sentry-assets.cjs \
+            --origin "${{ steps.deploy.outputs.deploy_url }}" \
+            --expected-sha "$GITHUB_SHA" \
+            --expected-release "$SENTRY_RELEASE" \
+            --expected-receipt .tmp/sentry-artifacts.receipt.json \
+            --expected-dist "$DEPLOYMENT_TARGET"
+
+      - name: Record Sentry deploy
+        if: success() && (steps.deploy.outputs.deploy_url != '')
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: dde-tj
+          SENTRY_PROJECT: nanoflow
+          SENTRY_RELEASE: ${{ github.sha }}
+          SENTRY_ENVIRONMENT: ${{ env.DEPLOYMENT_TARGET }}
+          SENTRY_DEPLOY_URL: ${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url }}
+        run: |
+          if [ -z "${SENTRY_AUTH_TOKEN:-}" ]; then
+            echo "::error::SENTRY_AUTH_TOKEN became unavailable before Sentry deploy attribution"
+            exit 1
+          fi
+          npm run sentry:release:deploy
+          npm run sentry:release:finalize
+
+      - name: Install Playwright Chromium for Sentry release acceptance
+        if: success() && env.DEPLOYMENT_TARGET == 'production' && (steps.deploy.outputs.deploy_url != '')
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Sentry production release probe
+        if: success() && env.DEPLOYMENT_TARGET == 'production' && (steps.deploy.outputs.deploy_url != '')
+        run: |
+          set -euo pipefail
+          nonce="${GITHUB_SHA:0:16}"
+          node scripts/smoke/sentry-release-acceptance.cjs \
+            --origin "${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url }}" \
+            --nonce "$nonce" \
+            --samples 20
+
+      - name: Verify Sentry release quality
+        if: success() && env.DEPLOYMENT_TARGET == 'production' && (steps.deploy.outputs.deploy_url != '')
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: dde-tj
+          SENTRY_PROJECT: nanoflow
+          SENTRY_RELEASE: ${{ github.sha }}
+          SENTRY_DIST: ${{ env.DEPLOYMENT_TARGET }}
+          SENTRY_DEPLOY_URL: ${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url }}
+          SENTRY_ACCEPTANCE_NONCE: ${{ github.sha }}
+          SENTRY_ACCEPTANCE_TIMEOUT_MS: '240000'
+          SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'
+          SENTRY_MIN_WEB_VITAL_SAMPLES: '20'
+          SENTRY_ALERT_RULE_ID: '6545543'
+        run: node scripts/verify-sentry-release-quality.cjs
+
+      - name: Upload Sentry release quality receipt
+        if: always() && env.DEPLOYMENT_TARGET == 'production'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sentry-release-quality-production-${{ github.sha }}
+          path: |
+            .tmp/sentry-release-quality.receipt.json
+            .tmp/sentry-release-acceptance.png
+          if-no-files-found: ignore
+          retention-days: 30
 
       - name: Post-deploy header smoke
         if: steps.deploy.outputs.deploy_url != ''
