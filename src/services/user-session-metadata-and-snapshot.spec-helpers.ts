@@ -92,6 +92,35 @@ export function registerUserSessionMetadataAndSnapshotSpecs(getContext: () => Us
         return { createQuery, ranges, limitCursors };
       }
 
+      it('does not publish account A catalog after a snapshot write completes in account B', async () => {
+        context.userIdSignal.set('user-1');
+        setupSupabaseQuery([{
+          id: 'proj-account-a', title: 'A', owner_id: 'user-1',
+          updated_at: '2026-06-09T03:00:00.000Z',
+        }]);
+
+        const catalog = context.service as unknown as {
+          persistProjectListMetadataSnapshotIfNeeded: () => Promise<boolean>;
+          syncProjectListMetadata: (userId: string) => Promise<Set<string>>;
+        };
+        let completeSnapshot!: (durable: boolean) => void;
+        const persist = vi.spyOn(catalog, 'persistProjectListMetadataSnapshotIfNeeded')
+          .mockImplementationOnce(() => new Promise(resolve => { completeSnapshot = resolve; }));
+
+        try {
+          const loading = catalog.syncProjectListMetadata('user-1');
+          await vi.waitFor(() => expect(persist).toHaveBeenCalledOnce());
+          context.userIdSignal.set('user-2');
+          completeSnapshot(true);
+          await loading;
+
+          expect(context.service.canAuthoritativelyRejectProjectRoute()).toBe(false);
+          expect(context.service.isProjectAuthoritativelyAccessible('proj-account-a')).toBe(false);
+        } finally {
+          persist.mockRestore();
+        }
+      });
+
       it('浏览器网络挂起导致项目列表查询失败时应保留本地项目且不告警', async () => {
         const localProject = context.createProject({ id: 'proj-local', name: 'Local', syncSource: 'synced' });
         (context.mockProjectState['setProjects'] as (projects: Project[]) => void)([localProject]);
