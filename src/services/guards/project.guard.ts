@@ -10,6 +10,7 @@ import { guardLogger } from '../../utils/standalone-logger';
 
 /** 等待种子数据稳定（毫秒）- 让 loadProjects 内部初始化完成 */
 const SEED_DATA_STABILIZE_MS = 100;
+const PROJECT_ROUTE_CATALOG_WAIT_MS = 5000;
 const PROJECT_ROUTE_REPORT_INTERVAL_MS = 10 * 60_000;
 const projectRouteLastReportedAt = new WeakMap<SentryLazyLoaderService, number>();
 
@@ -102,77 +103,6 @@ async function ensureDataAvailable(
   return { loaded: true, isFirstLoad: false };
 }
 
-/**
- * 【保留】传统等待函数（仅在特殊场景使用）
- * 用于需要确保数据加载完成的场景（如深链接直接访问项目）
- */
-async function waitForDataInit(
-  projectState: ProjectStateService,
-  syncCoordinator: SyncCoordinatorService,
-  userSession: UserSessionService,
-  toast: ToastService,
-  isSessionCurrent: () => boolean,
-  maxWaitMs: number = GUARD_CONFIG.DATA_INIT_TIMEOUT
-): Promise<{ loaded: boolean; reason?: string }> {
-  const startTime = Date.now();
-  const checkInterval = GUARD_CONFIG.CHECK_INTERVAL;
-  let lastCheckReason = '';
-  let slowNetworkWarningShown = false;
-  let loadTriggered = false;
-  
-  while (Date.now() - startTime < maxWaitMs) {
-    if (!isSessionCurrent()) return { loaded: false, reason: '会话已切换' };
-    const projectCount = projectState.projects().length;
-    const isLoadingRemote = syncCoordinator.isLoadingRemote();
-
-    // 如果已有项目数据，初始化完成
-    if (projectCount > 0) {
-      return { loaded: true };
-    }
-
-    // 有时导航触发得比数据加载更早：此时 isLoadingRemote 仍为 false。
-    // 为避免误判"项目不存在"，主动触发一次加载（只触发一次）。
-    if (!loadTriggered && !isLoadingRemote) {
-      loadTriggered = true;
-      try {
-        await userSession.loadProjects();
-        if (!isSessionCurrent()) return { loaded: false, reason: '会话已切换' };
-      } catch (e) {
-        if (!isSessionCurrent()) return { loaded: false, reason: '会话已切换' };
-        // 降级处理：loadProjects 内部已有兜底
-        guardLogger.warn('ProjectGuard loadProjects 调用失败', e);
-      }
-      continue;
-    }
-
-    // 已触发过加载且当前不在加载中，说明初始化流程已经走完（即使项目列表为空）
-    if (loadTriggered && !isLoadingRemote) {
-      return { loaded: true };
-    }
-
-    lastCheckReason = '数据正在加载中';
-    
-    // 超过慢网络阈值时显示提示（只显示一次）
-    const elapsed = Date.now() - startTime;
-    if (!slowNetworkWarningShown && elapsed >= GUARD_CONFIG.SLOW_NETWORK_THRESHOLD) {
-      slowNetworkWarningShown = true;
-      toast.info('正在加载', '网络较慢，请稍候...');
-    }
-    
-    // 等待一小段时间再检查
-    await new Promise(resolve => setTimeout(resolve, checkInterval));
-  }
-
-  if (!isSessionCurrent()) return { loaded: false, reason: '会话已切换' };
-  
-  // 超时，返回失败原因
-  const elapsedSeconds = Math.round((Date.now() - startTime) / 1000);
-  return { 
-    loaded: false, 
-    reason: `数据加载超时 (${elapsedSeconds}秒)，${lastCheckReason || '请检查网络连接'}` 
-  };
-}
-
 interface ProjectGuardDependencies {
   injector: Injector;
   projectState: ProjectStateService;
@@ -204,18 +134,12 @@ function isProjectRouteRejected(context: ProjectRouteEvaluationContext): boolean
     && !context.userSession.isProjectAuthoritativelyAccessible(context.projectId);
 }
 
-async function waitForProjectRouteAccess(context: ProjectRouteEvaluationContext): Promise<boolean> {
-  if (!context.syncCoordinator.isLoadingRemote()) return false;
-  const waitResult = await waitForDataInit(
-    context.projectState,
-    context.syncCoordinator,
-    context.userSession,
-    context.toast,
-    context.isSessionCurrent,
-    5000,
-  );
-  if (!context.isSessionCurrent() || !waitResult.loaded) return false;
-  return !isProjectRouteRejected(context);
+async function waitForProjectRouteCatalog(context: ProjectRouteEvaluationContext): Promise<void> {
+  const deadline = Date.now() + PROJECT_ROUTE_CATALOG_WAIT_MS;
+  while (context.syncCoordinator.isLoadingRemote() && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, GUARD_CONFIG.CHECK_INTERVAL));
+    if (!context.isSessionCurrent() || !isProjectRouteRejected(context)) return;
+  }
 }
 
 function reportProjectRouteRejection(injector: Injector): void {
@@ -247,7 +171,7 @@ function rejectProjectRoute(context: ProjectRouteEvaluationContext): false {
  * 【重构】本地优先策略：
  * - 优先使用本地缓存数据放行
  * - 项目不存在时，等待云端同步（给深链接一个机会）
- * - 超时后才认定项目不存在
+ * - 仅在目录加载结束且能确认当前项目不可访问时拒绝路由
  * 
  * 单用户场景：直接注入子服务获取项目数据
  */
@@ -280,12 +204,17 @@ export const projectExistsGuard: CanActivateFn = async (route: ActivatedRouteSna
   if (!isSessionCurrent()) return false;
 
   if (!isProjectRouteRejected(context)) return true;
+  if (dependencies.syncCoordinator.isLoadingRemote()) {
+    await waitForProjectRouteCatalog(context);
+    if (!isSessionCurrent()) return false;
+    if (!isProjectRouteRejected(context)) return true;
+    // An in-flight refresh may still confirm this project. Keep the current route.
+    if (dependencies.syncCoordinator.isLoadingRemote()) return false;
+  }
   if (dataResult.isFirstLoad) {
     void dependencies.router.navigate(['/projects']);
     return false;
   }
-  if (await waitForProjectRouteAccess(context)) return true;
-  if (!isSessionCurrent()) return false;
   return rejectProjectRoute(context);
 };
 

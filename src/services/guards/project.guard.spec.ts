@@ -239,6 +239,7 @@ describe('projectExistsGuard', () => {
   });
 
   it('远端加载后的二次检查若 authoritative 判定不可访问，仍应拒绝 deep-link', async () => {
+    vi.useFakeTimers();
     projectStateMock.projects.mockReturnValue([{ id: 'project-1' }]);
     projectStateMock.getProject
       .mockReturnValueOnce(null)
@@ -252,14 +253,57 @@ describe('projectExistsGuard', () => {
     } as unknown as ActivatedRouteSnapshot;
     const state = { url: '/projects/project-9' } as RouterStateSnapshot;
 
-    const result = await TestBed.runInInjectionContext(() => projectExistsGuard(route, state));
+    const result = TestBed.runInInjectionContext(() => projectExistsGuard(route, state));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(toastMock.error).not.toHaveBeenCalled();
 
-    expect(result).toBe(false);
+    syncCoordinatorMock.isLoadingRemote.mockReturnValue(false);
+    await vi.advanceTimersByTimeAsync(250);
+
+    await expect(result).resolves.toBe(false);
     expect(routerMock.navigate).toHaveBeenCalledWith(['/projects']);
     expect(toastMock.error).toHaveBeenCalledWith(
       '项目不存在',
       '请求的项目可能已被删除或您没有访问权限',
     );
+  });
+
+  it('waits for the target catalog entry even when another project is already loaded', async () => {
+    vi.useFakeTimers();
+    projectStateMock.projects.mockReturnValue([{ id: 'other-project' }]);
+    syncCoordinatorMock.isLoadingRemote.mockReturnValue(true);
+    userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(false);
+    const route = { params: { projectId: 'target-project' } } as unknown as ActivatedRouteSnapshot;
+    const state = { url: '/projects/target-project/flow' } as RouterStateSnapshot;
+
+    const result = TestBed.runInInjectionContext(() => projectExistsGuard(route, state));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(toastMock.error).not.toHaveBeenCalled();
+
+    userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(true);
+    syncCoordinatorMock.isLoadingRemote.mockReturnValue(false);
+    await vi.advanceTimersByTimeAsync(250);
+
+    await expect(result).resolves.toBe(true);
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+    expect(captureMessage).not.toHaveBeenCalled();
+  });
+
+  it('cancels an unconfirmed navigation without reporting an absent project on refresh timeout', async () => {
+    vi.useFakeTimers();
+    projectStateMock.projects.mockReturnValue([{ id: 'other-project' }]);
+    syncCoordinatorMock.isLoadingRemote.mockReturnValue(true);
+    userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(false);
+    const route = { params: { projectId: 'target-project' } } as unknown as ActivatedRouteSnapshot;
+    const state = { url: '/projects/target-project/flow' } as RouterStateSnapshot;
+
+    const result = TestBed.runInInjectionContext(() => projectExistsGuard(route, state));
+    await vi.runAllTimersAsync();
+
+    await expect(result).resolves.toBe(false);
+    expect(toastMock.error).not.toHaveBeenCalled();
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+    expect(captureMessage).not.toHaveBeenCalled();
   });
 
   it('首次加载无项目时静默返回项目列表，不显示删除或权限错误', async () => {
