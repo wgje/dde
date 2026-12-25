@@ -1139,6 +1139,7 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
       expect(sentry.startSpan.mock.calls[0]?.[0]).toMatchObject({
         name: 'acceptance.release_probe',
         forceTransaction: true,
+        parentSpan: null,
       });
       expect(sentry.logger.warn).toHaveBeenCalledWith(
         'Expected state: retrying',
