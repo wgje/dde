@@ -278,6 +278,29 @@ describe('ProjectSyncCursorService', () => {
     await expect(service.checkForDrift('project-1')).rejects.toThrow('current client failure');
   });
 
+  it('defers a current offline client error without throwing or reporting a delta failure', async () => {
+    const { service } = createService();
+    const lastSyncTime = '2026-06-09T00:00:00.000Z';
+    service.setLastSyncTime('project-1', lastSyncTime);
+    service.getSupabaseClientHandler = async () => {
+      throw Object.assign(new Error('NetworkError: NetworkError: Device is offline'), { name: 'NetworkError' });
+    };
+
+    await expect(service.checkForDrift('project-1')).resolves.toEqual({
+      tasks: [], connections: [], nextCursor: null,
+    });
+    expect(service.getLastSyncTime('project-1')).toBe(lastSyncTime);
+  });
+
+  it('reports an unclassified network failure without treating it as confirmed offline', async () => {
+    const { service } = createService();
+    service.getSupabaseClientHandler = async () => {
+      throw new Error('NetworkError: Failed to fetch');
+    };
+
+    await expect(service.checkForDrift('project-1')).rejects.toThrow('Failed to fetch');
+  });
+
   it('a late null cursor load preserves a newer same-owner committed cursor', async () => {
     const { service, syncCursorPersistence } = createService();
     const pendingLoad = createDeferred<ProjectSyncCursor | null>();

@@ -144,7 +144,10 @@ export class ProjectSyncCursorService {
     } catch (e) {
       if (!this.isCursorSessionContextCurrent(context)) return createEmptyProjectDeltaDrift();
       const enhanced = supabaseErrorToError(e);
-      if (isBrowserNetworkSuspendedError(enhanced) || isBrowserNetworkSuspendedWindow()) {
+      if (isBrowserNetworkSuspendedError(enhanced)
+        || isBrowserNetworkSuspendedWindow()
+        || enhanced.errorType === 'OfflineError'
+        || (enhanced.errorType === 'NetworkError' && /\bdevice is offline\b/i.test(enhanced.message))) {
         return this.deferDeltaSyncDuringNetworkSuspension(projectId);
       }
 
