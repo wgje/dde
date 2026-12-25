@@ -65,15 +65,16 @@ describe('flow-link-template.service.ts', () => {
   });
 
   it.each([
-    { hitPortId: '', canStart: false },
-    { hitPortId: 'T', canStart: true },
-  ])('starts a touch link only when the top hit is the edge port ($hitPortId)', ({ hitPortId, canStart }) => {
+    { hitPortId: '', y: 10, canStart: false },
+    { hitPortId: 'T', y: 10, canStart: true },
+    { hitPortId: 'T', y: 32, canStart: false },
+  ])('honors the physical port bounds for touch ($hitPortId at y=$y)', ({ hitPortId, y, canStart }) => {
     const diagram = new go.Diagram();
     const linkingTool = diagram.toolManager.linkingTool;
     linkingTool.diagram = diagram;
     linkingTool.canStart = () => true;
     diagram.firstInput = Object.assign(new go.InputEvent(), {
-      documentPoint: new go.Point(10, 10),
+      documentPoint: new go.Point(10, y),
       event: { pointerType: 'touch' },
     });
     diagram.findObjectAt = <T extends go.GraphObject>(
@@ -82,6 +83,9 @@ describe('flow-link-template.service.ts', () => {
     ): T | null => {
       const body = new go.Shape();
       body.portId = hitPortId;
+      body.getDocumentPoint = spot => spot instanceof go.Spot && spot.x === 0 && spot.y === 0
+        ? new go.Point(0, 0)
+        : new go.Point(20, 20);
       if (!navig) return body as unknown as T;
       const edge = new go.Shape();
       edge.portId = 'T';

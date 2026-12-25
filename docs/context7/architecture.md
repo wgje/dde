@@ -116,7 +116,7 @@ Flow view must not mutate sync or persistence behavior directly. It should emit 
 
 The Flow model tracks the last applied task coordinates separately from GoJS's live drag coordinates. Both coordinates are included in the projection fingerprint because a reconciled task can move without a new timestamp. Once the same project is ready, a coordinate-only reconciliation updates the graph on the existing canvas without rerunning viewport initialization.
 
-On touch devices, the link tool only starts when the initial hit is the visible edge port. A touch on the task body remains a node drag, so it reaches the durable position mutation path.
+On touch devices, the link tool starts when the initial touch is within the edge port's actual bounds. The touch hit area expanded by GoJS can overlap the task body at low zoom. The position mutation path remains available from the task body.
 
 Tree traversal must be iterative and capped by `FLOATING_TREE_CONFIG.MAX_SUBTREE_DEPTH = 100`.
 

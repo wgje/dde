@@ -11,6 +11,8 @@ interface ConfigureLinkingToolInput {
 type EdgePort = go.GraphObject & { portId?: string };
 
 const configuredLinkingTools = new WeakSet<go.LinkingTool>();
+const PORT_TOP_LEFT = new go.Spot(0, 0);
+const PORT_BOTTOM_RIGHT = new go.Spot(1, 1);
 
 export function configureLinkingTool(input: ConfigureLinkingToolInput): void {
   const linkingTool = input.diagram.toolManager.linkingTool;
@@ -32,28 +34,8 @@ function installCanStartGuard(linkingTool: go.LinkingTool, allowedPortIds: strin
   linkingTool.canStart = function() {
     if (!originalCanStart.call(this)) return false;
     const port = findEdgePortAtGestureStart(this, allowedPortIds);
-    // Android touch events can resolve the invisible edge port while the
-    // default hit target is still the movable node body. Letting LinkingTool
-    // win that gesture makes a task drag enter link mode and never emit
-    // SelectionMoved. On touch, require the actual hit object to be the port.
-    const event = this.diagram?.firstInput.event;
-    const touch = event && (
-      event.type === 'touchstart' || ('pointerType' in event && event.pointerType === 'touch')
-    );
-    if (touch && !isTouchPortHit(this, allowedPortIds)) {
-      return false;
-    }
     return !!port?.portId && allowedPortIds.includes(port.portId);
   };
-}
-
-function isTouchPortHit(tool: go.LinkingTool, allowedPortIds: string[]): boolean {
-  const diagram = tool.diagram;
-  const input = diagram?.firstInput;
-  if (!diagram || !input) return false;
-  const hit = diagram.findObjectAt(input.documentPoint);
-  const portId = readPortId(hit);
-  return portId.length > 0 && allowedPortIds.includes(portId);
 }
 
 function installMainPortActivation(linkingTool: go.LinkingTool, allowedPortIds: string[]): void {
@@ -81,10 +63,27 @@ function findEdgePortAtGestureStart(
   const input = dia?.firstInput;
   if (!dia || !input) return null;
 
+  const event = input.event;
+  if (event && (event.type === 'touchstart' || ('pointerType' in event && event.pointerType === 'touch'))) {
+    return findTouchEdgePort(dia, input.documentPoint, allowedPortIds);
+  }
+
   return dia.findObjectAt(input.documentPoint, (obj: go.GraphObject | null) => {
     const portId = readPortId(obj);
     return portId.length > 0 && allowedPortIds.includes(portId) ? obj : null;
   }, null) as EdgePort | null;
+}
+
+function findTouchEdgePort(diagram: go.Diagram, point: go.Point, allowedPortIds: string[]): EdgePort | null {
+  const hit = diagram.findObjectAt(point);
+  const portId = readPortId(hit);
+  if (!hit || !portId || !allowedPortIds.includes(portId)) return null;
+  // GoJS expands touch hits in screen space. At low zoom a reported port
+  // can overlap the task body even when the touch is outside the port.
+  const topLeft = hit.getDocumentPoint(PORT_TOP_LEFT);
+  const bottomRight = hit.getDocumentPoint(PORT_BOTTOM_RIGHT);
+  const bounds = new go.Rect(topLeft.x, topLeft.y, bottomRight.x - topLeft.x, bottomRight.y - topLeft.y);
+  return bounds.containsPoint(point) ? hit : null;
 }
 
 function resolveEdgePortObject(
