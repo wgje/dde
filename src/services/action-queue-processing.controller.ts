@@ -1,5 +1,6 @@
 import {
   getSyncReplayReconciliationRetryDelay,
+  resolveSyncReplayReconciliationRetryDelay,
   scheduleSyncReplayReconciliationRetry,
 } from '../utils/sync-replay-reconciliation-error';
 import type { WritableSignal } from '@angular/core';
@@ -527,9 +528,14 @@ export class ActionQueueProcessingController {
   ): void {
     const settlement = createFailedActionSettlement(action, retryError);
     if (settlement.syncState !== 'retry_scheduled') return;
-    const delay = settlement.errorType === 'deferred'
+    const syncReconciliationDelay = settlement.errorType === 'deferred'
+      ? resolveSyncReplayReconciliationRetryDelay(
+        action, context.processOwnerUserId, retryError,
+      )
+      : null;
+    const delay = syncReconciliationDelay ?? (settlement.errorType === 'deferred'
       ? resolveDeferredRetryDelay(retryError)
-      : resolveQueueRetryDelay(settlement.errorType, action.retryCount);
+      : resolveQueueRetryDelay(settlement.errorType, action.retryCount));
     this.retryDueOwnerUserId = context.processOwnerUserId;
     this.retryDueQueueGeneration = context.processGeneration;
     this.retryDueAtByActionId.set(action.id, Date.now() + Math.max(0, delay));

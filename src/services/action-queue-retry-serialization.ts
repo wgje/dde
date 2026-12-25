@@ -12,7 +12,10 @@
  * 为什么抽离：AGENTS.md §12 单文件 ≤ 800 行硬线；ActionQueueStorageService 长期越界，
  * 这些纯序列化/分类工具自洽且零依赖服务态，适合先行下切。
  */
-import { isSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
+import {
+  isSyncReplayReconciliationError,
+  isTransientSyncReplayReconciliationError,
+} from '../utils/sync-replay-reconciliation-error';
 import { QUEUE_CONFIG, SYNC_CONFIG } from '../config';
 import { getRemainingBrowserNetworkResumeDelayMs } from '../utils/browser-network-suspension';
 import { isDatabaseTransactionRetrySqlState } from '../utils/supabase-error';
@@ -219,9 +222,10 @@ export function resolveDeferredRetryDelay(error: QueueRetryError): number {
   }
 
   if (isSyncReplayReconciliationError(error)) {
-    // Immutable legacy evidence cannot become provable by resending it every second.
-    // Busy operations can settle shortly; manual/network events can still retry either kind.
+    // Readback transport failures and busy operations can settle shortly. Immutable
+    // legacy evidence cannot become provable by retrying it every second.
     return error.details?.['rpcReason'] === 'operation_in_progress'
+      || isTransientSyncReplayReconciliationError(error)
       ? QUEUE_CONFIG.RETRY_BASE_DELAY
       : SYNC_CONFIG.POLLING_INTERVAL;
   }

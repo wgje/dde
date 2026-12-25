@@ -13,6 +13,7 @@ import {
 import type { ActionQueueTransitionReason } from './action-queue-durable-removal.controller';
 import type { ActionQueueProcessResult, QueueProcessor } from './action-queue-processing.types';
 import { buildDeferredActionQueueRetry } from './action-queue-processor-result.helpers';
+import { createSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
 import { buildAuthPendingRetryError, buildTaskSyncRetryError } from './action-queue-retry-errors';
 import { createFailedActionSettlement } from './action-queue-owner-storage-failed-settlement.helpers';
 import { classifyQueueRetryError, type QueueRetryError } from './action-queue-storage.service';
@@ -486,6 +487,43 @@ describe('ActionQueueProcessingController trace boundary', () => {
       event: 'action_queue.processing_fence_stale',
       data: expect.objectContaining({ entityType: 'task', actionType: 'update' }),
     });
+  });
+
+  it('aligns in-memory retry timing with persisted transient reconciliation backoff', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    try {
+      const { controller, deps, action, processor } = createHarness({ withProcessor: true });
+      Object.assign(action, {
+        errorType: 'deferred' as const,
+        syncState: 'retry_scheduled' as const,
+        syncReplayReconciliationRetry: { version: 1, ownerUserId: 'test-user',
+          operationId: action.operationId, nextAutomaticAttemptAt: 11_000, transientProofRetryCount: 2 },
+      });
+      deps.pendingActions.set([action]);
+      const error = createSyncReplayReconciliationError(action.operationId, {
+        reason: 'remote_outcome_unknown',
+        diagnostics: { version: 1, phase: 'tombstone', reason: 'proof-read-failed' },
+      });
+      processor.mockResolvedValue(buildDeferredActionQueueRetry(error));
+      vi.mocked(deps.storage.handleRetryDurably).mockImplementation(async candidate => {
+        deps.pendingActions.update(queue => queue.map(item => item.id === candidate.id ? {
+          ...item,
+          errorType: 'deferred' as const,
+          syncState: 'retry_scheduled' as const,
+          syncReplayReconciliationRetry: { version: 1, ownerUserId: 'test-user',
+            operationId: item.operationId, nextAutomaticAttemptAt: 14_000, transientProofRetryCount: 3 },
+        } : item));
+        return 'retry';
+      });
+
+      const result = await controller.processQueue({ trigger: 'manual' });
+
+      expect(result.failed).toBe(1);
+      expect(deps.storage.scheduleRetry).toHaveBeenCalledWith(4_000, 'retry-timer');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('records processor rejection and final failure count', async () => {

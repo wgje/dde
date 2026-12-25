@@ -1,4 +1,4 @@
-import { SYNC_CONFIG } from '../config';
+import { QUEUE_CONFIG, REQUEST_THROTTLE_CONFIG, SYNC_CONFIG } from '../config';
 import { createRetryDeferredError } from './retry-deferred-error';
 import { normalizeSyncReconciliationDiagnostics, type SyncReconciliationDiagnostics } from './sync-reconciliation-diagnostics';
 
@@ -31,19 +31,100 @@ export function isSyncReplayReconciliationError(error: unknown): boolean {
     && details?.['deferred'] === true && details?.['retryable'] === true;
 }
 
+/** Readback transport failures are recoverable; immutable missing-history evidence is not. */
+export function isTransientSyncReplayReconciliationError(error: unknown): boolean {
+  if (!isSyncReplayReconciliationError(error)) return false;
+  const diagnostics = normalizeSyncReconciliationDiagnostics(
+    (error as { details?: Record<string, unknown> }).details?.['diagnostics'],
+  );
+  return diagnostics?.reason === 'proof-read-failed' || diagnostics?.reason === 'client-unavailable';
+}
+
 
 interface ReplayRetryActionIdentity {
   operationId: string;
   errorType?: string;
 }
 
-interface SyncReplayReconciliationRetry {
+export interface SyncReplayReconciliationRetry {
   version: 1;
   ownerUserId: string;
   operationId: string;
   nextAutomaticAttemptAt: number;
   diagnostics?: SyncReconciliationDiagnostics;
   rpcReason?: string;
+  /** Persisted transient proof failures keep their identity while backing off. */
+  transientProofRetryCount?: number;
+}
+
+export interface SyncReplayReconciliationRetryUpdate {
+  state: SyncReplayReconciliationRetry;
+  delay: number;
+}
+
+function readBoundRetryState(
+  action: ReplayRetryActionIdentity,
+  ownerUserId: string,
+): Partial<SyncReplayReconciliationRetry> | null {
+  const state = (action as ReplayRetryActionIdentity & {
+    syncReplayReconciliationRetry?: Partial<SyncReplayReconciliationRetry>;
+  }).syncReplayReconciliationRetry;
+  return state && state.version === 1 && state.ownerUserId === ownerUserId
+    && state.operationId === action.operationId ? state : null;
+}
+
+function normalizeTransientProofRetryCount(value: unknown): number {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0
+    ? Math.min(value, 20)
+    : 0;
+}
+
+function resolveTransientProofRetryDelay(attempt: number): number {
+  return Math.min(
+    REQUEST_THROTTLE_CONFIG.RETRY_MAX_DELAY,
+    QUEUE_CONFIG.RETRY_BASE_DELAY * 2 ** Math.min(attempt, 20),
+  );
+}
+
+/** One durable backoff algorithm used by settlement, retry timers and restarts. */
+export function resolveSyncReplayReconciliationRetryUpdate(
+  action: ReplayRetryActionIdentity,
+  ownerUserId: string,
+  error: unknown,
+  now = Date.now(),
+): SyncReplayReconciliationRetryUpdate | null {
+  if (!isSyncReplayReconciliationError(error)) return null;
+  const details = (error as { details?: Record<string, unknown> }).details;
+  const busy = details?.['rpcReason'] === 'operation_in_progress';
+  const transient = isTransientSyncReplayReconciliationError(error);
+  const previousTransientCount = transient
+    ? normalizeTransientProofRetryCount(readBoundRetryState(action, ownerUserId)?.transientProofRetryCount)
+    : 0;
+  const nextTransientCount = transient ? Math.min(previousTransientCount + 1, 20) : undefined;
+  const delay = busy
+    ? QUEUE_CONFIG.RETRY_BASE_DELAY
+    : transient
+      ? resolveTransientProofRetryDelay(previousTransientCount)
+      : SYNC_CONFIG.POLLING_INTERVAL;
+  return {
+    delay,
+    state: {
+      version: 1, ownerUserId, operationId: action.operationId,
+      nextAutomaticAttemptAt: now + delay,
+      diagnostics: normalizeSyncReconciliationDiagnostics(details?.['diagnostics']),
+      ...(typeof details?.['rpcReason'] === 'string' ? { rpcReason: details['rpcReason'].slice(0, 160) } : {}),
+      ...(nextTransientCount !== undefined ? { transientProofRetryCount: nextTransientCount } : {}),
+    },
+  };
+}
+
+export function resolveSyncReplayReconciliationRetryDelay(
+  action: ReplayRetryActionIdentity,
+  ownerUserId: string,
+  error: unknown,
+  now = Date.now(),
+): number | null {
+  return resolveSyncReplayReconciliationRetryUpdate(action, ownerUserId, error, now)?.delay ?? null;
 }
 
 /** Retain a per-operation automatic poll deadline in the existing durable queue item. */
@@ -52,17 +133,10 @@ export function bindSyncReplayReconciliationRetry<T extends ReplayRetryActionIde
 ): T {
   const next = { ...action };
   Reflect.deleteProperty(next, 'syncReplayReconciliationRetry');
-  const details = (error as { details?: Record<string, unknown> } | null)?.details;
-  if (action.errorType === 'deferred' && isSyncReplayReconciliationError(error)
-    && details?.['rpcReason'] !== 'operation_in_progress') {
-    const state: SyncReplayReconciliationRetry = {
-      version: 1, ownerUserId, operationId: action.operationId,
-      nextAutomaticAttemptAt: now + SYNC_CONFIG.POLLING_INTERVAL,
-      diagnostics: normalizeSyncReconciliationDiagnostics(details?.['diagnostics']),
-      ...(typeof details?.['rpcReason'] === 'string' ? { rpcReason: details['rpcReason'].slice(0, 160) } : {}),
-    };
-    Object.assign(next, { syncReplayReconciliationRetry: state });
-  }
+  const update = action.errorType === 'deferred'
+    ? resolveSyncReplayReconciliationRetryUpdate(action, ownerUserId, error, now)
+    : null;
+  if (update) Object.assign(next, { syncReplayReconciliationRetry: update.state });
   return next;
 }
 
@@ -71,11 +145,8 @@ export function getSyncReplayReconciliationRetryDelay(
   action: ReplayRetryActionIdentity, ownerUserId: string, now = Date.now(),
 ): number {
   if (action.errorType !== 'deferred') return 0;
-  const state = (action as ReplayRetryActionIdentity & {
-    syncReplayReconciliationRetry?: Partial<SyncReplayReconciliationRetry>;
-  }).syncReplayReconciliationRetry;
-  if (!state || state.version !== 1 || state.ownerUserId !== ownerUserId
-    || state.operationId !== action.operationId || typeof state.nextAutomaticAttemptAt !== 'number'
+  const state = readBoundRetryState(action, ownerUserId);
+  if (!state || typeof state.nextAutomaticAttemptAt !== 'number'
     || !Number.isFinite(state.nextAutomaticAttemptAt)) return 0;
   const remaining = state.nextAutomaticAttemptAt - now;
   // Malformed imports or a backwards clock jump cannot defer an operation indefinitely.

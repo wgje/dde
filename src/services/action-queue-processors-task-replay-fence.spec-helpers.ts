@@ -21,7 +21,7 @@ import {
 import type { QueueRetryError } from './action-queue-storage.service';
 import { classifyQueueRetryError } from './action-queue-storage.helpers';
 import { resolveDeferredRetryDelay } from './action-queue-retry-serialization';
-import { SYNC_CONFIG } from '../config';
+import { QUEUE_CONFIG, SYNC_CONFIG } from '../config';
 import type { QueuedAction as PersistedQueuedAction, TaskPayload } from './action-queue.types';
 import {
   getProcessor,
@@ -306,6 +306,22 @@ export function registerActionQueueProcessorsTaskReplayFenceSpecs(): void {
           }),
         }),
       }));
+      expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
+    });
+
+    it('keeps unknown-outcome evidence after a transient proof failure while shortening its wait', async () => {
+      const action = createTaskAction('unknown-proof-read-failed');
+      mockPushTaskFromActionQueue.mockResolvedValueOnce({ outcome: 'deferred',
+        reason: 'remote-outcome-unknown', diagnostics: {
+          version: 1, phase: 'tombstone', reason: 'proof-read-failed',
+        } });
+
+      const result = await getProcessor('task:update')(action, createProcessorContext());
+      const error = (result as { error: QueueRetryError }).error;
+
+      expect(error.code).toBe('SYNC_REPLAY_RECONCILIATION_PENDING');
+      expect(classifyQueueRetryError(error)).toBe('deferred');
+      expect(resolveDeferredRetryDelay(error)).toBe(QUEUE_CONFIG.RETRY_BASE_DELAY);
       expect(mockActionQueueService.markActionSyncedRemotely).not.toHaveBeenCalled();
     });
 
