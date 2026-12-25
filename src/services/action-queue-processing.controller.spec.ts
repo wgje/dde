@@ -17,7 +17,7 @@ import { buildAuthPendingRetryError, buildTaskSyncRetryError } from './action-qu
 import { createFailedActionSettlement } from './action-queue-owner-storage-failed-settlement.helpers';
 import { classifyQueueRetryError, type QueueRetryError } from './action-queue-storage.service';
 import { createMockAction } from './action-queue-storage.spec-helpers';
-import type { QueuedAction } from './action-queue.types';
+import type { ProjectPayload, QueuedAction, TaskPayload } from './action-queue.types';
 
 type TraceSpy = ReturnType<typeof vi.fn>;
 
@@ -135,8 +135,8 @@ describe('pending RetryQueue supersession', () => {
   it('can drain an independent task while preserving the held action and dependent work', async () => {
     const { controller, deps, processor, action } = createHarness({ withProcessor: true });
     const taskPayload = (taskId: string) => ({
-      ...(action.payload as import('./action-queue.types').TaskPayload),
-      task: { ...(action.payload as import('./action-queue.types').TaskPayload).task, id: taskId },
+      ...(action.payload as TaskPayload),
+      task: { ...(action.payload as TaskPayload).task, id: taskId },
       projectId: 'project-a',
       sourceUserId: 'test-user',
       writeIntent: 'task_structure_update' as const,
@@ -148,11 +148,15 @@ describe('pending RetryQueue supersession', () => {
       retryItems: [{ id: 'retry', operationId: 'operation' }],
     }];
     const dependent = createMockAction({ id: 'dependent', entityId: 'task-a', payload: taskPayload('task-a') });
+    const project: ProjectPayload['project'] = {
+      id: 'project-a', name: 'Project A', description: '',
+      createdDate: '2026-12-25T00:00:00.000Z', tasks: [], connections: [],
+    };
     const metadata = createMockAction({
       id: 'metadata', entityId: 'project-a', entityType: 'project',
-      payload: { project: { id: 'project-a' }, sourceUserId: 'test-user',
+      payload: { project, sourceUserId: 'test-user',
         writePlan: { taskUpsertIds: [], taskDeleteIds: [], connectionUpsertIds: [], connectionDeleteIds: [] },
-      } as QueuedAction['payload'],
+      },
     });
     const independent = createMockAction({ id: 'independent', entityId: 'task-b', payload: taskPayload('task-b') });
     const settle = vi.fn(async (current: QueuedAction) => current.id === held.id ? null : current);
@@ -164,7 +168,7 @@ describe('pending RetryQueue supersession', () => {
     expect(settle.mock.calls.map(([current]) => current.id)).toEqual([held.id, independent.id]);
     expect(deps.pendingActions()).toContainEqual(held);
 
-    deps.pendingActions.set([held, { ...metadata, payload: { project: { id: 'project-a' } } as QueuedAction['payload'] }, independent]);
+    deps.pendingActions.set([held, { ...metadata, payload: { project } }, independent]);
     processor.mockClear();
     await controller.processQueue();
     expect(processor).not.toHaveBeenCalled();
