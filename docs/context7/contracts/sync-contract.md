@@ -23,7 +23,7 @@ source_paths:
 dispatch must not be replayed solely because the local queue still contains the
 item. Replay requires an entity specific receipt/entity reconciliation result;
 otherwise the item and its unknown-outcome fence remain pending for export,
-inspection, and a later verified reconciliation.
+inspection, and a later verified reconciliation. Task and connection writes with a classified unknown outcome leave inline backoff immediately. Server-confirmed transaction rollbacks can still retry within the budget.
 
 This contract defines behavior that sync-related code must preserve.
 
@@ -114,6 +114,8 @@ Dropping fields is a data-loss risk.
 ## Tombstone Contract
 
 Tombstones exist to prevent deleted entities from resurrecting.
+
+Batch preloads share results only for the same project set and current cache revisions. Account changes and project invalidations retire older reads. Incomplete or out-of-scope batches cannot seed empty caches. Full-project hydration requests fresh deletion evidence.
 
 Required behavior:
 

@@ -21,7 +21,7 @@ import { ProjectDataService } from './project-data.service';
 import type { Connection } from '../../../../models';
 import { PermanentFailureError } from '../../../../utils/permanent-failure-error';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../../../../utils/browser-network-suspension';
-import { buildConnectionUpsertQuery, createMockSyncRpcClient, expectConnectionRetryEnqueued, resetMockSyncRpcClient, setVisibilityState, type ConnectionEndpointTombstoneResult, type ConnectionFreshnessResult, type ConnectionTombstoneResult, type ConnectionWriteResult, type EndpointDedupResponse, type LegacyConnectionTombstoneResult, type ProjectConnectionState, type TaskExistenceResult } from './connection-sync-operations.test-harness';
+import { buildConnectionUpsertQuery, createMockSyncRpcClient, createSyncRpcResult, expectConnectionRetryEnqueued, resetMockSyncRpcClient, setVisibilityState, type ConnectionEndpointTombstoneResult, type ConnectionFreshnessResult, type ConnectionTombstoneResult, type ConnectionWriteResult, type EndpointDedupResponse, type LegacyConnectionTombstoneResult, type ProjectConnectionState, type TaskExistenceResult } from './connection-sync-operations.test-harness';
 import {
   registerConnectionSyncCanonicalRecoverySpecs,
   type ConnectionSyncCanonicalRecoverySpecContext,
@@ -413,6 +413,31 @@ describe('ConnectionSyncOperationsService', () => {
       getMockProjects: () => mockProjects,
     };
   }
+
+  it('does not normalize a cancelled connection from a late RPC response', async () => {
+    const controller = new AbortController();
+    const throttle = TestBed.inject(RequestThrottleService);
+    vi.mocked(throttle.execute).mockImplementationOnce(async (_key, run) => await run(controller.signal));
+    const connection: Connection = {
+      id: 'cancelled-connection-upsert', source: 'task-a', target: 'task-b',
+      updatedAt: '2026-07-15T00:00:00.000Z',
+    };
+    const serverUpdatedAt = '2026-07-15T00:01:00.000Z';
+    mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+    mockSyncRpcClient.upsertConnection.mockImplementationOnce(async () => {
+      controller.abort();
+      return createSyncRpcResult({ entityId: connection.id, serverUpdatedAt });
+    });
+
+    const outcome = await service.pushConnection(
+      connection, 'project-1', true, true, false, 'user-1', crypto.randomUUID(),
+    ).catch(() => false);
+
+    expect(mockSyncRpcClient.upsertConnection).toHaveBeenCalledOnce();
+    expect(outcome).toBe(false);
+    expect(connection.updatedAt).toBe('2026-07-15T00:00:00.000Z');
+    expect(mockRetryQueue.recordCircuitSuccess).not.toHaveBeenCalled();
+  });
 
   registerConnectionSyncRpcUpsertSpecs(getRpcUpsertSpecContext);
   registerConnectionSyncActionQueueReplaySpecs(() => ({

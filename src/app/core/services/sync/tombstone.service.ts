@@ -62,6 +62,8 @@ export class TombstoneService {
   private readonly attachmentCleanupOutbox = inject(AttachmentCleanupOutboxService);
   private readonly sessionRuntimeReset = inject(SessionRuntimeResetRegistry);
   private attachmentCleanupGeneration = 0;
+  private tombstoneCacheGeneration = 0;
+  private readonly tombstoneProjectRevisions = new Map<string, number>();
   
   /** 
    * 本地 tombstone 缓存 
@@ -95,6 +97,8 @@ export class TombstoneService {
 
   private resetSessionRuntime(): void {
     this.attachmentCleanupGeneration += 1;
+    this.tombstoneCacheGeneration += 1;
+    this.tombstoneProjectRevisions.clear();
     this.tombstoneCache.clear();
     this.connectionTombstoneCache.clear();
   }
@@ -282,10 +286,13 @@ export class TombstoneService {
       return { data: null, error: createBrowserNetworkSuspendedError() };
     }
     
+    const scope = this.tombstoneReadScope([projectId]);
     try {
       const result = await this.throttle.execute(
-        `task-tombstones:${projectId}`,
-        async () => {
+        `task-tombstones:${scope}`,
+        async throttleSignal => {
+          const signal = options.signal ?? throttleSignal;
+          signal?.throwIfAborted();
           return await fetchAllSupabaseKeysetPagesByCursor<
             TaskTombstonePageRow, TaskTombstonePageCursor, unknown
           >((cursor) => {
@@ -294,17 +301,19 @@ export class TombstoneService {
               .select(FIELD_SELECT_CONFIG.TOMBSTONE_FIELDS)
               .eq('project_id', projectId);
             if (cursor) query = query.or(buildTaskTombstoneKeysetOrFilter(cursor));
-            if (options.signal) query = query.abortSignal(options.signal);
+            if (signal) query = query.abortSignal(signal);
             return query.order('deleted_at', { ascending: true }).order('task_id', { ascending: true });
           }, { readCursor: readTaskTombstonePageCursor, cursorKey: taskTombstoneCursorKey, isCursorAfter: isTaskTombstoneCursorAfter });
         },
         { 
-          deduplicate: true,
+          deduplicate: !options.forceRemote && !options.signal,
           timeout: REQUEST_THROTTLE_CONFIG.BATCH_SYNC_TIMEOUT 
         }
       );
       
-      // 更新缓存
+      if (scope !== this.tombstoneReadScope([projectId]) || options.signal?.aborted) {
+        return { data: null, error: new DOMException('Tombstone read was superseded', 'AbortError') };
+      }
       if (!result.error && result.data) {
         this.updateTaskTombstoneCache(projectId, result.data, now);
       }
@@ -331,6 +340,8 @@ export class TombstoneService {
    * 清除 Tombstone 缓存（当有新的删除操作时）
    */
   invalidateTombstoneCache(projectId: string): void {
+    const revision = this.tombstoneProjectRevisions.get(projectId) ?? 0;
+    this.tombstoneProjectRevisions.set(projectId, revision + 1);
     this.tombstoneCache.delete(projectId);
     this.connectionTombstoneCache.delete(projectId);
   }
@@ -390,7 +401,7 @@ export class TombstoneService {
   ): Promise<boolean> {
     if (projectIds.length === 0) return true;
 
-    const staleIds = this.getProjectsWithStaleTombstoneCache(projectIds);
+    const staleIds = [...new Set(this.getProjectsWithStaleTombstoneCache(projectIds))].sort();
 
     if (staleIds.length === 0) {
       this.logger.debug('批量 tombstone 预热：全部缓存有效，跳过', { count: projectIds.length });
@@ -402,8 +413,10 @@ export class TombstoneService {
       return false;
     }
 
+    const scope = this.tombstoneReadScope(staleIds);
     try {
-      const { data, error } = await this.fetchBatchTombstones(client, staleIds);
+      const { data, error } = await this.fetchBatchTombstones(client, staleIds, scope);
+      if (scope !== this.tombstoneReadScope(staleIds)) return false;
 
       if (error) {
         if (isBrowserNetworkSuspendedError(error) || isBrowserNetworkSuspendedWindow()) {
@@ -420,7 +433,7 @@ export class TombstoneService {
         return false;
       }
 
-      const cacheData = buildBatchTombstoneCacheData(data as BatchTombstoneResult);
+      const cacheData = buildBatchTombstoneCacheData(data);
       this.writeBatchTombstoneCaches(staleIds, cacheData);
 
       if (cacheData.taskProjectsMissingDeletedAt.size > 0) {
@@ -457,12 +470,20 @@ export class TombstoneService {
     });
   }
 
+  private tombstoneReadScope(projectIds: string[]): string {
+    return JSON.stringify([
+      this.tombstoneCacheGeneration,
+      projectIds.map(id => [id, this.tombstoneProjectRevisions.get(id) ?? 0]),
+    ]);
+  }
+
   private async fetchBatchTombstones(
     client: SupabaseClient,
     staleIds: string[],
-  ): Promise<{ data: unknown; error: unknown }> {
+    scope: string,
+  ): Promise<{ data: BatchTombstoneResult | null; error: unknown }> {
     return await this.throttle.execute(
-      'batch-tombstones',
+      `batch-tombstones:${scope}`,
       async () => {
         const merged: BatchTombstoneResult = {
           task_tombstones: [],
@@ -479,12 +500,16 @@ export class TombstoneService {
           }
 
           const batch = data as BatchTombstoneResult;
-          if (Array.isArray(batch.task_tombstones)) {
-            merged.task_tombstones!.push(...batch.task_tombstones);
+          if (!Array.isArray(batch.task_tombstones) || !Array.isArray(batch.connection_tombstones)) {
+            return { data: null, error: new Error('Incomplete batch tombstone response') };
           }
-          if (Array.isArray(batch.connection_tombstones)) {
-            merged.connection_tombstones!.push(...batch.connection_tombstones);
+          const requested = new Set(projectIds);
+          if (batch.task_tombstones.some(row => !row || !requested.has(row.project_id) || !row.task_id)
+            || batch.connection_tombstones.some(row => !row || !requested.has(row.project_id) || !row.connection_id)) {
+            return { data: null, error: new Error('Batch tombstone result is outside the request scope') };
           }
+          merged.task_tombstones!.push(...batch.task_tombstones);
+          merged.connection_tombstones!.push(...batch.connection_tombstones);
         }
 
         return { data: merged, error: null };
