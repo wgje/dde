@@ -33,6 +33,7 @@ import {
   resetActionQueueTaskReplayMocks,
 } from './action-queue-processors-task-replay-fence.spec-helpers';
 import type { QueueRetryError } from './action-queue-storage.helpers';
+import { createSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
 function action(): QueuedAction {
   return { id: crypto.randomUUID(), operationId: crypto.randomUUID(), type: 'update', entityType: 'task', entityId: crypto.randomUUID(),
     payload: { projectId: crypto.randomUUID(), task: { id: crypto.randomUUID(), content: 'original' } } as TaskPayload,
@@ -173,6 +174,44 @@ describe('project readiness durable retry settlement', () => {
     },
   );
 });
+describe('transient reconciliation retry backoff', () => {
+  it('uses the same persisted exponential delay for settlement scheduling and the durable marker', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(10_000);
+    try {
+      const original = action() as QueuedAction & {
+        syncReplayReconciliationRetry: Record<string, unknown>;
+      };
+      Object.assign(original, {
+        errorType: 'deferred',
+        syncState: 'retry_scheduled',
+        syncReplayReconciliationRetry: {
+          version: 1, ownerUserId: 'owner-a', operationId: original.operationId,
+          nextAutomaticAttemptAt: 11_000, transientProofRetryCount: 2,
+        },
+      });
+      const error = createSyncReplayReconciliationError(original.operationId, {
+        reason: 'remote_outcome_unknown',
+        diagnostics: { version: 1, phase: 'tombstone', reason: 'proof-read-failed' },
+      });
+      const h = harness([original]);
+
+      expect(await h.controller.handleRetryDurably(original, error)).toBe('retry');
+
+      expect(h.scheduleRetry).toHaveBeenCalledWith(4_000);
+      const persisted = h.queue()[0] as QueuedAction & {
+        syncReplayReconciliationRetry: Record<string, unknown>;
+      };
+      expect(persisted.syncReplayReconciliationRetry).toMatchObject({
+        version: 1, ownerUserId: 'owner-a', operationId: original.operationId,
+        nextAutomaticAttemptAt: 14_000, transientProofRetryCount: 3,
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('task auth-pending recovery settlement', () => {
   it.each(['create', 'update'] as const)(
     'keeps exact task:%s auth-pending retryable at the base delay without burning budget',

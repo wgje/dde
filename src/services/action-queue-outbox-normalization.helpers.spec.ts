@@ -68,6 +68,31 @@ describe('action-queue-outbox-normalization.helpers', () => {
     expect((normalized as typeof heldAction).localHandoff).toEqual(localHandoff);
   });
 
+  it('preserves reconciliation evidence and its transient retry count through outbox normalization', () => {
+    const action = Object.assign(createQueuedPreferenceAction({
+      id: 'retry-action',
+      operationId: '44444444-4444-4444-8444-444444444444',
+      errorType: 'deferred',
+      syncState: 'retry_scheduled',
+    }), {
+      syncReplayReconciliationRetry: {
+        version: 1, ownerUserId: 'user-1', operationId: '44444444-4444-4444-8444-444444444444',
+        nextAutomaticAttemptAt: 10_000, transientProofRetryCount: 4,
+      },
+    });
+
+    const [normalized] = normalizeQueueForOutbox([action]);
+
+    expect(normalized).toMatchObject({
+      errorType: 'deferred',
+      syncState: 'retry_scheduled',
+      syncReplayReconciliationRetry: {
+        version: 1, ownerUserId: 'user-1', operationId: action.operationId,
+        nextAutomaticAttemptAt: 10_000, transientProofRetryCount: 4,
+      },
+    });
+  });
+
   it('preserves syncing so a persistence rewrite cannot make an in-flight action mergeable', () => {
     const syncingAction = createQueuedPreferenceAction({
       id: 'syncing-action',

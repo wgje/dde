@@ -16,7 +16,8 @@ describe('action-queue-restore.helpers', () => {
     const action = Object.assign(createQueuedPreferenceAction({
       id: '77777777-7777-4777-8777-777777777777', syncState: 'retry_scheduled', errorType: 'deferred',
     }), { syncReplayReconciliationRetry: { version: 1, ownerUserId: 'user-1',
-      operationId: '33333333-3333-4333-8333-333333333333', nextAutomaticAttemptAt: 450_000 } });
+      operationId: '33333333-3333-4333-8333-333333333333', nextAutomaticAttemptAt: 450_000,
+      transientProofRetryCount: 2 } });
     const exported = JSON.parse(buildActionQueueEscapeExportJson({ pendingActions: [action], deadLetterQueue: [],
       ownerUserId: 'user-1', frozenState: true, freezeReason: 'quota', exportedAt: '2026-12-01T00:00:00Z' }));
     expect(extractBackupActionQueueActionsForRestore(exported)).toEqual([action]);
@@ -31,7 +32,8 @@ describe('action-queue-restore.helpers', () => {
         syncState: 'retry_scheduled', timestamp: 100, localCommittedAt: 100 }), {
         syncReplayReconciliationRetry: { version: 1, ownerUserId: 'user-1', operationId: current.operationId,
           nextAutomaticAttemptAt: 450_000, rpcReason: 'remote_outcome_unknown',
-          diagnostics: { version: 1, phase: 'remote-row', reason: 'remote-row-incomplete', receipt: 'missing' } },
+          diagnostics: { version: 1, phase: 'remote-row', reason: 'remote-row-incomplete', receipt: 'missing' },
+          transientProofRetryCount: 3 },
       });
       const before = structuredClone([current, restored]);
       const result = merge([current], [restored]);

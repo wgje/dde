@@ -21,7 +21,7 @@ function action(overrides: Partial<QueuedAction> = {}): QueuedAction {
 }
 function waiting(deadline = now + 450_000): QueuedAction {
   return Object.assign(action(), { syncReplayReconciliationRetry: { version: 1, ownerUserId: owner,
-    operationId: operation, nextAutomaticAttemptAt: deadline } });
+    operationId: operation, nextAutomaticAttemptAt: deadline, transientProofRetryCount: 3 } });
 }
 function source(pending = [waiting()], explicitOwner: string | undefined = owner) {
   return buildActionQueueEscapeExportJson({ pendingActions: pending, ownerUserId: explicitOwner,
@@ -54,6 +54,7 @@ describe('escape JSON to owner-scoped durable queue recovery', () => {
       focusConflictArchiveStatus: 'unavailable', metadata: { version: 1, source: 'action-queue-escape' } });
     const reopened = await provider().restoreQueue(owner);
     expect(reopened).toEqual([waiting()]);
+    expect(reopened![0]).toMatchObject({ syncReplayReconciliationRetry: { transientProofRetryCount: 3 } });
     expect(getSyncReplayReconciliationRetryDelay(reopened![0], owner, now + 100_000)).toBe(350_000);
     expect(await provider().restoreQueue('foreign-owner')).toBeNull();
   });

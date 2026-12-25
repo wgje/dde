@@ -4,7 +4,7 @@ import { classifyQueueRetryError } from '../services/action-queue-storage.helper
 import { describeDeferredRetryReason, resolveDeferredRetryDelay } from '../services/action-queue-retry-serialization';
 import { createFailedActionSettlement } from '../services/action-queue-owner-storage-failed-settlement.helpers';
 import type { QueuedAction } from '../services/action-queue.types';
-import { bindSyncReplayReconciliationRetry, getSyncReplayReconciliationRetryDelay, createSyncReplayReconciliationError, isSyncReplayReconciliationError } from './sync-replay-reconciliation-error';
+import { bindSyncReplayReconciliationRetry, getSyncReplayReconciliationRetryDelay, createSyncReplayReconciliationError, isSyncReplayReconciliationError, isTransientSyncReplayReconciliationError } from './sync-replay-reconciliation-error';
 
 const pending = () => createSyncReplayReconciliationError('original-operation', { reason: 'legacy_receipt_identity_unproven' }) as Error & { code: string; details: Record<string, unknown> };
 describe('receipt reconciliation queue boundary', () => {
@@ -33,6 +33,76 @@ describe('receipt reconciliation queue boundary', () => {
     expect(resolveDeferredRetryDelay(error)).toBe(QUEUE_CONFIG.RETRY_BASE_DELAY);
     expect(classifyQueueRetryError(error)).toBe('deferred');
   });
+  it('short-polls recoverable readback failures, then backs off with a persisted count', () => {
+    const error = createSyncReplayReconciliationError('operation', {
+      reason: 'remote_outcome_unknown',
+      diagnostics: { version: 1, phase: 'tombstone', reason: 'proof-read-failed' },
+    });
+    expect(isTransientSyncReplayReconciliationError(error)).toBe(true);
+    expect(resolveDeferredRetryDelay(error)).toBe(QUEUE_CONFIG.RETRY_BASE_DELAY);
+    let action = bindSyncReplayReconciliationRetry(
+      { operationId: 'operation', errorType: 'deferred' }, 'owner-a', error, 1000);
+    expect(action).toMatchObject({ syncReplayReconciliationRetry: {
+      version: 1, ownerUserId: 'owner-a', operationId: 'operation',
+      nextAutomaticAttemptAt: 2000, rpcReason: 'remote_outcome_unknown', transientProofRetryCount: 1,
+    } });
+    action = bindSyncReplayReconciliationRetry(action, 'owner-a', error, 3000);
+    expect(action).toMatchObject({ syncReplayReconciliationRetry: {
+      nextAutomaticAttemptAt: 5000, transientProofRetryCount: 2,
+    } });
+    action = bindSyncReplayReconciliationRetry(action, 'owner-a', error, 6000);
+    expect(action).toMatchObject({ syncReplayReconciliationRetry: {
+      nextAutomaticAttemptAt: 10000, transientProofRetryCount: 3,
+    } });
+
+    const restarted = JSON.parse(JSON.stringify(action));
+    expect(getSyncReplayReconciliationRetryDelay(restarted, 'owner-a', 6000)).toBe(4000);
+    expect(getSyncReplayReconciliationRetryDelay(restarted, 'owner-b', 6000)).toBe(0);
+  });
+
+  it.each(['proof-read-failed', 'client-unavailable'] as const)(
+    'shortens the existing durable deadline for %s after upgrading', reason => {
+      const action = {
+        operationId: 'legacy-operation',
+        errorType: 'deferred',
+        syncReplayReconciliationRetry: {
+          version: 1,
+          ownerUserId: 'owner-a',
+          operationId: 'legacy-operation',
+          nextAutomaticAttemptAt: 9000 + SYNC_CONFIG.POLLING_INTERVAL,
+          diagnostics: { version: 1, phase: 'tombstone', reason },
+        },
+      };
+
+      expect(getSyncReplayReconciliationRetryDelay(action, 'owner-a', 9000))
+        .toBe(QUEUE_CONFIG.RETRY_BASE_DELAY);
+      expect(getSyncReplayReconciliationRetryDelay(action, 'owner-a', 10_001)).toBe(0);
+      expect(getSyncReplayReconciliationRetryDelay(action, 'owner-b', 9000)).toBe(0);
+      expect(action.syncReplayReconciliationRetry.nextAutomaticAttemptAt)
+        .toBe(9000 + SYNC_CONFIG.POLLING_INTERVAL);
+    },
+  );
+
+  it('keeps immutable missing-row evidence on the slow reconciliation cadence', () => {
+    const error = createSyncReplayReconciliationError('operation', {
+      reason: 'remote_outcome_unknown',
+      diagnostics: { version: 1, phase: 'remote-row', reason: 'remote-row-incomplete' },
+    });
+    expect(isTransientSyncReplayReconciliationError(error)).toBe(false);
+    expect(resolveDeferredRetryDelay(error)).toBe(SYNC_CONFIG.POLLING_INTERVAL);
+    const action = bindSyncReplayReconciliationRetry(
+      { operationId: 'operation', errorType: 'deferred' }, 'owner-a', error, 1000);
+    expect(action).toMatchObject({ syncReplayReconciliationRetry: {
+      nextAutomaticAttemptAt: 1000 + SYNC_CONFIG.POLLING_INTERVAL,
+      operationId: 'operation',
+    } });
+    expect((action as unknown as { syncReplayReconciliationRetry: Record<string, unknown> })
+      .syncReplayReconciliationRetry).not.toHaveProperty('transientProofRetryCount');
+    expect(getSyncReplayReconciliationRetryDelay(action, 'owner-a', 1000))
+      .toBe(SYNC_CONFIG.POLLING_INTERVAL);
+    expect(getSyncReplayReconciliationRetryDelay(action, 'owner-b', 1000)).toBe(0);
+  });
+
   it.each([undefined, 'future-reconciliation-reason'])('slow-polls unknown reconciliation reason %s', reason => {
     const error = pending();
     error.details['rpcReason'] = reason;
@@ -52,7 +122,10 @@ describe('receipt reconciliation queue boundary', () => {
     const busy = pending();
     busy.details['rpcReason'] = 'operation_in_progress';
     expect(bindSyncReplayReconciliationRetry(action, 'owner-a', busy, 1000))
-      .not.toHaveProperty('syncReplayReconciliationRetry');
+      .toMatchObject({ syncReplayReconciliationRetry: {
+        nextAutomaticAttemptAt: 1000 + QUEUE_CONFIG.RETRY_BASE_DELAY,
+        rpcReason: 'operation_in_progress',
+      } });
     expect(bindSyncReplayReconciliationRetry(action, 'owner-a', new Error('network'), 1000))
       .not.toHaveProperty('syncReplayReconciliationRetry');
   });

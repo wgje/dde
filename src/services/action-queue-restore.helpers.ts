@@ -253,6 +253,7 @@ interface BoundReconciliationRetry {
   nextAutomaticAttemptAt: number;
   diagnostics?: SyncReconciliationDiagnostics;
   rpcReason?: string;
+  transientProofRetryCount?: number;
 }
 
 function getBoundReconciliationRetry(action: QueuedAction): BoundReconciliationRetry | null {
@@ -264,11 +265,16 @@ function getBoundReconciliationRetry(action: QueuedAction): BoundReconciliationR
     || typeof state.nextAutomaticAttemptAt !== 'number' || !Number.isFinite(state.nextAutomaticAttemptAt)
     || state.nextAutomaticAttemptAt < 0
     || state.nextAutomaticAttemptAt - Date.now() > SYNC_CONFIG.POLLING_INTERVAL) return null;
+  const transientProofRetryCount = typeof state.transientProofRetryCount === 'number'
+    && Number.isInteger(state.transientProofRetryCount)
+    && state.transientProofRetryCount > 0
+    ? Math.min(state.transientProofRetryCount, 20) : undefined;
   return { version: 1, ownerUserId: owners[0], operationId: action.operationId,
     nextAutomaticAttemptAt: state.nextAutomaticAttemptAt,
     ...(normalizeSyncReconciliationDiagnostics(state.diagnostics)
       ? { diagnostics: normalizeSyncReconciliationDiagnostics(state.diagnostics) } : {}),
-    ...(typeof state.rpcReason === 'string' ? { rpcReason: state.rpcReason.slice(0, 160) } : {}) };
+    ...(typeof state.rpcReason === 'string' ? { rpcReason: state.rpcReason.slice(0, 160) } : {}),
+    ...(transientProofRetryCount !== undefined ? { transientProofRetryCount } : {}) };
 }
 
 function selectPreferredDuplicateActionForRestore(
