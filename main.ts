@@ -40,6 +40,15 @@ const sensitiveStartupUrlLabel = resolveSensitiveStartupUrlLabel(
 const widgetBootstrapTelemetryBlocked =
   sensitiveStartupUrlLabel === WIDGET_BOOTSTRAP_URL_TELEMETRY_LABEL;
 const sensitiveStartupUrlLoggingBlocked = sensitiveStartupUrlLabel !== null;
+// Router initialization normalizes the URL before bootstrap completes. Capture only
+// the allow-listed release-probe parameters so production acceptance can still run.
+const INITIAL_SENTRY_RELEASE_PROBE = (() => {
+  const url = new URL(window.location.href);
+  return {
+    errorNonce: url.searchParams.get('nanoflow_sentry_error_probe')?.trim() ?? '',
+    traceProbe: url.searchParams.get('nanoflow_sentry_trace_probe') === '1',
+  };
+})();
 // ============= 【P0 启动优化 2026-03-26】受控 dynamic import + head modulepreload =============
 // 关键模块改回 dynamic import，以缩小 main 静态闭包并通过 perf-startup-guard。
 // 配套保障：
@@ -669,7 +678,7 @@ async function startApplication() {
     pushStartupTrace('app.start_phase_complete', { phase: startupPhase, atMs: Date.now() - START_TIME });
     const startupReporter = appRef.injector.get(SentryLazyLoaderService);
     flushStartupSentryQueue(startupReporter);
-    startupReporter.runReleaseAcceptanceProbeFromLocation();
+    startupReporter.runReleaseAcceptanceProbeFromLocation(INITIAL_SENTRY_RELEASE_PROBE);
     if (!sensitiveStartupUrlLoggingBlocked && startupReporter.isConfigured()) {
       let failedBuild: string | null = null;
       try {

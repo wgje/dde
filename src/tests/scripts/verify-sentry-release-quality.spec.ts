@@ -281,6 +281,10 @@ describe('verifySentryReleaseQuality', () => {
     expect(probeBlock).toContain("env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url");
     expect(workflow.split('\n').filter(line => line.trim().startsWith('runs-on:')))
       .toEqual(['    runs-on: ubuntu-24.04', '    runs-on: ubuntu-24.04']);
+    const mainSource = fs.readFileSync(path.join(repoRoot, 'main.ts'), 'utf8');
+    expect(mainSource.indexOf('const INITIAL_SENTRY_RELEASE_PROBE'))
+      .toBeLessThan(mainSource.indexOf('bootstrapApplication(AppComponent'));
+    expect(mainSource).toContain('startupReporter.runReleaseAcceptanceProbeFromLocation(INITIAL_SENTRY_RELEASE_PROBE)');
     expect(workflow).toContain('scripts/smoke/sentry-release-acceptance.cjs');
     expect(probeBlock).toContain('--samples 20');
     expect(workflow).toContain("SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'");
