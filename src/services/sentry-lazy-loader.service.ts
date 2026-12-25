@@ -442,10 +442,9 @@ export class SentryLazyLoaderService {
       const op = String(attributes?.['sentry.op'] ?? attributes?.op ?? '').toLowerCase();
       const origin = String(attributes?.['sentry.origin'] ?? '').toLowerCase();
       const text = `${name} ${op} ${origin}`;
+      if (/acceptance\.release_probe/.test(text)) return 1;
       let fallbackRate = 0.05;
-      if (/acceptance\.release_probe/.test(text)) {
-        fallbackRate = 1;
-      } else if (/resource\.(?:script|css|img|font|media)|static\/asset/.test(text)) {
+      if (/resource\.(?:script|css|img|font|media)|static\/asset/.test(text)) {
         fallbackRate = 0.01;
       } else if (/resume|recover|retry|manual.?sync|sync\.round/.test(text)) {
         fallbackRate = 1;
@@ -928,6 +927,7 @@ export class SentryLazyLoaderService {
       op: string;
       attributes?: Record<string, string | number | boolean>;
       forceTransaction?: boolean;
+      parentSpan?: null;
     },
     callback: () => T,
   ): T {
@@ -938,6 +938,7 @@ export class SentryLazyLoaderService {
       op: options.op,
       attributes: options.attributes,
       forceTransaction: options.forceTransaction,
+      parentSpan: options.parentSpan,
     }, callback);
   }
 
@@ -1002,6 +1003,7 @@ export class SentryLazyLoaderService {
       name: 'acceptance.release_probe',
       op: 'observability.probe',
       forceTransaction: true,
+      parentSpan: null,
     }, () => {
       if (nonce) this.captureReleaseAcceptanceError(nonce);
       this.captureExpectedState('startup.recovery', 'retrying', { releaseProbe: true });
