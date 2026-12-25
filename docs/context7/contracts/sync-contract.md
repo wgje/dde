@@ -274,4 +274,6 @@ When an IndexedDB removal commits but its normal localStorage mirror retains the
 
 Snapshot admission allocates the owner ordinal before asynchronous chunk encoding. An unused ordinal has no receipt and grants no authority. Startup checks the prepared journal when the current pointer is absent. Committed evidence with unreadable lineage keeps recovery pending.
 
+Startup projection respects the entity write set of queued project updates. Metadata operations preserve current tasks, connections and viewport, and a planned update cannot recreate an absent or deleted project during startup. Distinct queued project edits retain their operation IDs when either update carries a frozen plan.
+
 A captured ordinary offline checkpoint is bound to its auth incarnation through IndexedDB commit and mirror publication. After owner retirement its original reservation remains exportable. A delayed write or fallback from the retired incarnation cannot publish a new current snapshot or acknowledge a cursor.

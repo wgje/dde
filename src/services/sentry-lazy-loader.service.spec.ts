@@ -1041,6 +1041,36 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
     expect(service.traceOperation({ name: 'sync.retry_queue', op: 'sync.round' }, () => 7)).toBe(7);
   });
 
+  it('keeps waiting for delayed Sentry initialization before emitting the trace probe', () => {
+    vi.useFakeTimers();
+    const service = createService();
+    const sentry = createSentryMock(createScopeMock());
+    sentry.startSpan.mockImplementation((_options: unknown, callback: () => unknown) => callback());
+    const mutableEnvironment = environment as typeof environment & {
+      production: boolean;
+      deploymentTarget: string;
+    };
+    const previousProduction = mutableEnvironment.production;
+    const previousTarget = mutableEnvironment.deploymentTarget;
+    mutableEnvironment.production = true;
+    mutableEnvironment.deploymentTarget = 'production';
+    window.history.replaceState(null, '', '/?nanoflow_sentry_error_probe=deadbeefcafebabe&nanoflow_sentry_trace_probe=1#/projects');
+    try {
+      service.runReleaseAcceptanceProbeFromLocation();
+      vi.advanceTimersByTime(15_000);
+      expect(sentry.captureException).not.toHaveBeenCalled();
+      mut(service).sentryModule.set(sentry);
+      vi.advanceTimersByTime(500);
+      expect(sentry.captureException).toHaveBeenCalledOnce();
+      expect((window as unknown as Record<string, unknown>).__nanoflowSentryProbeCaptured).toBe(true);
+    } finally {
+      vi.clearAllTimers();
+      mutableEnvironment.production = previousProduction;
+      mutableEnvironment.deploymentTarget = previousTarget;
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
   it('emits a one-shot release error and trace probe without leaking the probe token in the URL', () => {
     const service = createService();
     const sentry = createSentryMock(createScopeMock());
@@ -1082,6 +1112,7 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
       );
       expect(window.location.search).toBe('');
       expect(window.location.hash).toBe('#/projects');
+      expect((window as unknown as Record<string, unknown>).__nanoflowSentryProbeCaptured).toBe(true);
       service.runReleaseAcceptanceProbeFromLocation();
       expect(sentry.captureException).toHaveBeenCalledOnce();
     } finally {

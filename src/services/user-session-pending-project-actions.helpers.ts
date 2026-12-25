@@ -59,6 +59,50 @@ function upsertProject(projects: Project[], project: Project): Project[] {
   return projects.map((candidate, index) => index === existingIndex ? project : candidate);
 }
 
+function applyProjectWritePlan(existing: Project | undefined, incoming: Project, writePlan: NonNullable<ProjectPayload['writePlan']>): Project {
+  const base = existing ?? incoming;
+  const deletedTasks = new Set(writePlan.taskDeleteIds);
+  const nextTasks = (base.tasks ?? []).filter(task => !deletedTasks.has(task.id));
+  const incomingTasks = new Map((incoming.tasks ?? []).map(task => [task.id, task]));
+  for (const taskId of writePlan.taskUpsertIds) {
+    const task = incomingTasks.get(taskId);
+    if (!task || deletedTasks.has(taskId) || getUnsafeTaskWriteFields(task).length > 0) continue;
+    const index = nextTasks.findIndex(candidate => candidate.id === taskId);
+    const intent = writePlan.taskWriteIntents[taskId];
+    const nextTask = index >= 0 && intent ? mergeTaskByWriteIntent(nextTasks[index], task, intent) : task;
+    if (index >= 0) nextTasks[index] = nextTask;
+    else nextTasks.push(nextTask);
+  }
+  const deletedConnections = new Set(writePlan.connectionDeleteIds);
+  const keepsConnection = (connection: Connection) => !deletedConnections.has(connection.id)
+    && !deletedTasks.has(connection.source) && !deletedTasks.has(connection.target);
+  const nextConnections = (base.connections ?? []).filter(keepsConnection);
+  const incomingConnections = new Map((incoming.connections ?? []).map(connection => [connection.id, connection]));
+  for (const connectionId of writePlan.connectionUpsertIds) {
+    const connection = incomingConnections.get(connectionId);
+    if (!connection || !keepsConnection(connection)) continue;
+    const index = nextConnections.findIndex(candidate => candidate.id === connectionId);
+    if (index >= 0) nextConnections[index] = connection;
+    else nextConnections.push(connection);
+  }
+  const { tasks: _ignoredTasks, connections: _ignoredConnections, viewState: _ignoredViewState, ...metadata } = incoming;
+  return { ...base, ...metadata, tasks: nextTasks, connections: nextConnections, viewState: base.viewState };
+}
+
+function applyProjectAction(
+  projects: Project[],
+  action: QueuedAction<ProjectPayload | ProjectDeletePayload>,
+): { projects: Project[]; applied: boolean } {
+  if (action.type === 'delete') return { projects: projects.filter(project => project.id !== resolveDeletedProjectId(action)), applied: true };
+  const incoming = resolveQueuedProject(action);
+  if (!incoming || incoming.id !== action.entityId) return { projects, applied: false };
+  const writePlan = (action.payload as ProjectPayload).writePlan;
+  const current = projects.find(project => project.id === incoming.id);
+  if (writePlan === undefined) return { projects: upsertProject(projects, incoming), applied: true };
+  if (action.type === 'update' && (!current || current.deletedAt)) return { projects, applied: false };
+  return { projects: upsertProject(projects, applyProjectWritePlan(current, incoming, writePlan)), applied: true };
+}
+
 function resolveTaskProjectId(action: QueuedAction<TaskPayload | TaskDeletePayload>): string | null {
   const payload = action.payload as Partial<TaskPayload & TaskDeletePayload>;
   return payload.projectId ?? null;
@@ -236,19 +280,9 @@ export function applyPendingLocalActionsToSnapshot(
 
   for (const action of actions) {
     if (isReplayableProjectAction(action)) {
-      if (action.type === 'delete') {
-        projects = projects.filter(project => project.id !== resolveDeletedProjectId(action));
-        appliedCount += 1;
-        continue;
-      }
-
-      const project = resolveQueuedProject(action);
-      if (!project) {
-        continue;
-      }
-
-      projects = upsertProject(projects, project);
-      appliedCount += 1;
+      const result = applyProjectAction(projects, action);
+      projects = result.projects;
+      if (result.applied) appliedCount += 1;
       continue;
     }
 
