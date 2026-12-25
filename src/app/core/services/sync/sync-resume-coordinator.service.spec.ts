@@ -190,15 +190,15 @@ describe('SyncResumeCoordinatorService recoverAfterResume newest-wins', () => {
     }));
   });
 
-  it('light recovery must finish without waiting for remote reachability', async () => {
+  it.each(['light', 'heavy'] as const)('%s recovery without a remote probe preserves scheduled connectivity recovery', async mode => {
     await expect(service.recoverAfterResume('visibility-threshold', {
-      mode: 'light',
+      mode,
       allowRemoteProbe: false,
       sessionValidated: true,
     })).resolves.toBeUndefined();
 
     expect(mockConnectivityRecovery.probeRemoteReachability).not.toHaveBeenCalled();
-    expect(mockConnectivityRecovery.cancelScheduledRecovery).toHaveBeenCalledOnce();
+    expect(mockConnectivityRecovery.cancelScheduledRecovery).not.toHaveBeenCalled();
     expect(mockRealtimePolling.resumeTransport).toHaveBeenCalledOnce();
     expect(mockConnectivityRecovery.flushAttachmentCleanupOutboxAfterResume).toHaveBeenCalledOnce();
   });
