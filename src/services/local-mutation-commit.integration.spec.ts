@@ -280,6 +280,30 @@ describe('real snapshot/queue local mutation crash cuts', () => {
     expect(await newer.queue.restoreQueue(owner)).toEqual(newer.intent.actions);
     expect((await newer.queue.readCompleteLocalMutationJournal(owner))?.entries).toHaveLength(2);
   });
+  it('holds a committed prepared intent when its current pointer is missing', async () => {
+    const f = fixture();
+    const result = await commitLocalMutation({ projects: [f.project], intent: f.intent, guard: f.guard,
+      runtime: { ...f.runtime, activate: async () => { throw new Error('crash before queue seal'); } } });
+    expect(result).toMatchObject({ status: 'failed', stage: 'snapshot-committed' });
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('nanoflow-offline-snapshots', 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction('snapshots', 'readwrite');
+        tx.objectStore('snapshots').delete('__snapshot-authority:current:' + owner);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error ?? new Error('current pointer removal aborted'));
+      });
+    } finally { db.close(); }
+    await expect(f.recovery.recover({ ownerUserId: owner, isCurrent: f.guard.isCurrent }))
+      .resolves.toEqual({ status: 'HOLD', reason: 'LOCAL_MUTATION_EVIDENCE_UNREADABLE' });
+    expect((await f.queue.readCompleteLocalMutationJournal(owner))?.entries).toMatchObject([{ phase: 'prepared' }]);
+    expect(await f.queue.restoreQueue(owner)).toEqual([]);
+  });
+
   it('retains a superseded committed-but-prepared intent and reports an explainable reload state', async () => {
     const f = fixture();
     await commitLocalMutation({ projects: [f.project], intent: f.intent, guard: f.guard,

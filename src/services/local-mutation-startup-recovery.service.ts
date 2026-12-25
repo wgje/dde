@@ -39,7 +39,8 @@ export class LocalMutationStartupRecoveryService {
     try {
       const current = await authority.readCommittedCurrent(input.ownerUserId);
       if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
-      if (!current) return { status: 'CLEAR', recovered: false };
+      // A missing current pointer alone cannot rule out a committed prepared intent.
+      if (!current) return this.reconcileHistoricalCommittedPreparedIntent(input, false, guardCurrent);
       const value = currentMutationMarker(current.payload);
       if (!value) return this.reconcileHistoricalCommittedPreparedIntent(input, false, guardCurrent);
       const guard = { isCurrent: guardCurrent };
