@@ -669,10 +669,7 @@ export class DashboardModalComponent implements OnInit {
   readonly legacyDeviceReviewVisible = computed(() => this.legacyDeviceReview()?.present === true);
   readonly isExportingLegacyDeviceReview = signal(false);
   readonly queueBadgeCount = computed(() =>
-    this.pendingCount()
-      + (this.retryQueueProjectionReady() ? this.retryQueueItems().length : 0)
-      + this.legacyReviewCount()
-      + this.deadLetterCount());
+    this.retryQueueProjectionReady() ? this.totalPendingCount() : this.pendingCount());
   readonly queueBadgeLabel = computed(() => {
     const count = this.queueBadgeCount();
     if (!this.queueStorageReady()) return count > 0 ? count + '+' : '待确认';
