@@ -22,7 +22,9 @@ on:
 
 concurrency:
   group: cf-pages-${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
-  cancel-in-progress: true
+  # Pull request runs may supersede stale commits. Main production runs stay
+  # serialized so a new merge cannot cancel an in-flight deploy or acceptance probe.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
