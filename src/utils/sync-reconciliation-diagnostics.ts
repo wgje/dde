@@ -5,7 +5,7 @@ export const SYNC_RECONCILIATION_PHASES = [
 export const SYNC_RECONCILIATION_REASONS = [
   'invalid-input', 'lease-stale', 'client-unavailable', 'session-mismatch', 'session-changed',
   'proof-read-failed', 'remote-identity-mismatch', 'expected-row-invalid', 'remote-row-incomplete',
-  'timestamp-unproven', 'receipt-invalid', 'protocol-unavailable', 'unsupported-fields',
+  'timestamp-unproven', 'receipt-invalid', 'protocol-unavailable', 'protocol-probe-deferred', 'unsupported-fields',
   'remote-absent', 'proof-inconclusive',
 ] as const;
 export interface SyncReconciliationDiagnostics {

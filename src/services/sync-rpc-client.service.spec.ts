@@ -264,6 +264,7 @@ describe('SyncRpcClientService', () => {
       const service = buildService(rpc as never);
 
       await expect(service.checkProtocol()).resolves.toBeNull();
+      expect(service.isProtocolProbeTemporarilyUnavailable()).toBe(true);
       // 冷却窗内不重复探测（保护写入路径不被每写一探拖慢）
       await expect(service.checkProtocol()).resolves.toBeNull();
       expect(rpc).toHaveBeenCalledTimes(1);
@@ -291,6 +292,7 @@ describe('SyncRpcClientService', () => {
       const service = buildService(rpc as never);
 
       await expect(service.checkProtocol()).resolves.toBeNull();
+      expect(service.isProtocolProbeTemporarilyUnavailable()).toBe(false);
       vi.advanceTimersByTime(120_000);
       await expect(service.checkProtocol()).resolves.toBeNull();
 

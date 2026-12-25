@@ -316,6 +316,10 @@ export class SyncRpcClientService {
     return this.protocolProbePromise;
   }
 
+  isProtocolProbeTemporarilyUnavailable(): boolean {
+    return this.protocolProbeResult === undefined && this.protocolProbeTransientFailureAtMs !== null;
+  }
+
   private isWithinProtocolProbeRetryCooldown(): boolean {
     return this.protocolProbeTransientFailureAtMs !== null
       && Date.now() - this.protocolProbeTransientFailureAtMs

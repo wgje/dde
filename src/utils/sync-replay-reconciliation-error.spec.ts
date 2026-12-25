@@ -83,6 +83,21 @@ describe('receipt reconciliation queue boundary', () => {
     },
   );
 
+  it.each([
+    ['protocol-probe-deferred', QUEUE_CONFIG.RETRY_BASE_DELAY],
+    ['protocol-unavailable', SYNC_CONFIG.POLLING_INTERVAL],
+  ] as const)('keeps the original operation and applies the expected delay for %s', (reason, delay) => {
+    const error = createSyncReplayReconciliationError('original-operation', {
+      diagnostics: { version: 1, phase: 'protocol', reason },
+    });
+    const action = bindSyncReplayReconciliationRetry({
+      operationId: 'original-operation', errorType: 'deferred',
+    }, 'original-owner', error, 1_000);
+
+    expect(getSyncReplayReconciliationRetryDelay(action, 'original-owner', 1_000)).toBe(delay);
+    expect(getSyncReplayReconciliationRetryDelay(action, 'other-owner', 1_000)).toBe(0);
+  });
+
   it('keeps immutable missing-row evidence on the slow reconciliation cadence', () => {
     const error = createSyncReplayReconciliationError('operation', {
       reason: 'remote_outcome_unknown',
