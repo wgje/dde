@@ -422,6 +422,49 @@ describe('real snapshot/queue local mutation crash cuts', () => {
     expect((await f.queue.readCompleteLocalMutationJournal(owner))?.entries.find(entry => entry.phase === 'prepared'))
       .toBeDefined();
   });
+  it.each(['verified', 'wrong-origin', 'position-drift', 'queue-only'] as const)(
+    'settles historical position evidence only after the linked recovery is durable (%s)', async mode => {
+      const f = fixture();
+      const seed = taskMutationScenario(f);
+      const previous = { ...seed.project.tasks[0], x: 10, y: 20 };
+      const moved = { ...previous, x: 42, y: 60, updatedAt: '2026-12-07T02:00:00.000Z' };
+      const move = { ...seed.action, payload: { task: moved, projectId: f.project.id,
+        sourceUserId: owner, writeIntent: 'task_structure_update' as const } };
+      const historical = { ...seed.intent, actions: [move], touchedEntities: [
+        { entityType: 'task', entityId: move.entityId, before: previous, after: moved, structuralReceiptBindings: [] },
+      ] };
+      await commitLocalMutation({ projects: [{ ...f.project, tasks: [moved] }], intent: historical, guard: f.guard,
+        runtime: { ...f.runtime, activate: async () => { throw new Error('crash before queue seal'); } } });
+      const original = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries[0];
+      const previousRevision = { ...previous, content: 'Later text', updatedAt: '2026-12-07T03:00:00.000Z' };
+      const baseline = await commitUnmarkedSnapshot({ ...f.project, tasks: [previousRevision] });
+      const recoveredTask = { ...previousRevision, x: mode === 'position-drift' ? 67 : moved.x, y: moved.y,
+        updatedAt: '2026-12-07T04:00:00.000Z' };
+      const recoveredAction = { ...move, id: crypto.randomUUID(), operationId: crypto.randomUUID(),
+        timestamp: 2, localCommittedAt: 2, payload: { ...move.payload, task: recoveredTask } };
+      if (mode === 'queue-only') {
+        expect((await f.queue.updateQueueStrictly(owner, () => [recoveredAction])).status).toBe('committed');
+      } else {
+        const linkedBaseline = mode === 'wrong-origin' ? 'unrelated baseline'
+          : 'historical-task-position-recovery-v1:' + original.intentIdentity;
+        const rebased = { ...historical, operationIds: [recoveredAction.operationId],
+          actionIds: [recoveredAction.id], actions: [recoveredAction], baseline: linkedBaseline, timestamp: 2,
+          touchedEntities: [{ entityType: 'task', entityId: move.entityId, before: previousRevision,
+            after: recoveredTask, structuralReceiptBindings: [] }],
+          expectedSnapshot: { candidateId: crypto.randomUUID() } };
+        expect((await commitLocalMutation({ projects: [{ ...f.project, tasks: [recoveredTask] }],
+          intent: rebased, guard: f.guard, runtime: f.runtime, expectedCurrent: baseline })).status).toBe('committed');
+      }
+      const recovery = await f.recovery.recover({ ownerUserId: owner, isCurrent: f.guard.isCurrent });
+      const retained = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries.find(entry =>
+        entry.intentIdentity === original.intentIdentity);
+      expect(retained?.intent).toEqual(original.intent);
+      expect(retained?.phase).toBe(mode === 'verified' ? 'blocked' : 'prepared');
+      expect(recovery.status).toBe(mode === 'verified' ? 'CLEAR' : 'HOLD');
+      expect(await f.queue.restoreQueue(owner)).toEqual([recoveredAction]);
+    },
+  );
+
   it('validates an activated full-upsert successor that carries the identical historical content even when the queue is empty', async () => {
     const f = fixture();
     const original = taskMutationScenario(f, { content: 'same durable content',

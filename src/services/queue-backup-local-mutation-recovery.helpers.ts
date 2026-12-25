@@ -115,17 +115,45 @@ function successorEntityState(action: QueuedAction): unknown {
   return undefined;
 }
 
+const POSITION_MUTATION_FIELDS = new Set(['x', 'y', 'updatedAt', 'structureToken']);
+
+export function historicalTaskPositionRecoveryBaseline(originalIntentIdentity: string): string {
+  return 'historical-task-position-recovery-v1:' + originalIntentIdentity;
+}
+
+function isPositionOnlyEntry(entry: QueueBackupLocalMutationJournalEntry, action: QueuedAction): boolean {
+  if (entry.intent.actions.length !== 1 || entry.intent.touchedEntities.length !== 1
+    || action.type !== 'update' || taskWriteIntent(action) !== 'task_structure_update') return false;
+  const payload = isRecord(action.payload) ? action.payload : null;
+  if (!payload || payload['structureRestore'] !== undefined || payload['structureTaskOnlyRestore'] !== undefined
+    || payload['structureKeepChildren'] !== undefined) return false;
+  const delta = entry.intent.touchedEntities[0];
+  const before = delta.before;
+  const after = delta.after;
+  if (delta.entityType !== 'task' || delta.entityId !== action.entityId || !isRecord(before) || !isRecord(after)
+    || before['id'] !== action.entityId || after['id'] !== action.entityId
+    || before['deletedAt'] || after['deletedAt']
+    || ![before['x'], before['y'], after['x'], after['y']].every(Number.isFinite)) return false;
+  const fields = changedFields(before, after);
+  return !!fields && fields.some(field => field === 'x' || field === 'y')
+    && fields.every(field => POSITION_MUTATION_FIELDS.has(field));
+}
+
 function successorCovers(
   historical: QueueBackupLocalMutationJournalEntry,
   action: QueuedAction,
   successor: QueuedAction,
   fields: readonly string[],
+  activatedEntry?: QueueBackupLocalMutationJournalEntry,
 ): boolean {
-  // First release is intentionally narrow: only same-owner, same-project full task
-  // upserts may supersede a historical task write. Partial intents (for example
-  // task_attachment_update) must never clear a content change.
   if (action.entityType !== 'task' || successor.entityType !== 'task') return false;
-  if (successor.entityId !== action.entityId || taskWriteIntent(successor) !== 'task_full_upsert') return false;
+  if (successor.entityId !== action.entityId) return false;
+  // A partial action cannot settle history merely because it remains in the queue.
+  // Require the exact recovery link and an independently verified activated entry.
+  const positionRecovery = !!activatedEntry
+    && activatedEntry.intent.baseline === historicalTaskPositionRecoveryBaseline(historical.intentIdentity)
+    && isPositionOnlyEntry(historical, action) && isPositionOnlyEntry(activatedEntry, successor);
+  if (taskWriteIntent(successor) !== 'task_full_upsert' && !positionRecovery) return false;
   if (!Number.isFinite(successor.timestamp) || !Number.isFinite(action.timestamp)
     || successor.timestamp <= action.timestamp) return false;
   if (actionConflict(action, successor)) return false;
@@ -139,10 +167,11 @@ function successorCovers(
   const oldEntity = historical.intent.touchedEntities.find(entity =>
     entity.entityType === action.entityType && entity.entityId === action.entityId)?.after;
   if (!isRecord(state) || !isRecord(oldEntity) || fields.length === 0) return false;
+  if (positionRecovery && (state['deletedAt'] || state['id'] !== action.entityId)) return false;
   if (!fields.every(field => Object.prototype.hasOwnProperty.call(state, field))) return false;
   // Exact business-field handoff: metadata timestamp may advance, but every field the
   // historical task intent changed must still carry the historical after-value in the
-  // full-upsert successor. Do not infer coverage for a different later value.
+  // matching successor. Do not infer coverage for a different later value.
   const businessFields = fields.filter(field => field !== 'updatedAt');
   if (businessFields.length === 0) return false;
   const exactFields = businessFields.every(field => canonical(state[field]) === canonical(oldEntity[field]));
@@ -156,13 +185,13 @@ function validSuccessorActions(
   historical: QueueBackupLocalMutationJournalEntry,
   historicalOrdinal: number,
   successors: readonly HistoricalLocalMutationDurableSuccessor[],
-): { action: QueuedAction; intentIdentity: string }[] {
+): { action: QueuedAction; entry: QueueBackupLocalMutationJournalEntry }[] {
   return successors.flatMap(successor => {
     if (successor.ordinal <= historicalOrdinal || successor.entry.phase !== 'activated'
       || successor.entry.proof === null || successor.entry.intentIdentity === historical.intentIdentity
       || successor.entry.intent.ownerUserId !== historical.intent.ownerUserId) return [];
     return successor.entry.intent.actions.map(action => ({
-      action, intentIdentity: successor.entry.intentIdentity,
+      action, entry: successor.entry,
     }));
   });
 }
@@ -213,10 +242,10 @@ export function classifyHistoricalLocalMutationCoverage(
       continue;
     }
     const journalSuccessor = snapshotSuccessors.find(item => !matchedActionIds.includes(item.action.id)
-      && successorCovers(entry, expected, item.action, fields));
+      && successorCovers(entry, expected, item.action, fields, item.entry));
     if (journalSuccessor) {
       successorActionIds.add(journalSuccessor.action.id);
-      successorIntentIdentities.add(journalSuccessor.intentIdentity);
+      successorIntentIdentities.add(journalSuccessor.entry.intentIdentity);
       continue;
     }
     return { covered: false, reason: context.durableActions.length === 0 && snapshotSuccessors.length === 0
