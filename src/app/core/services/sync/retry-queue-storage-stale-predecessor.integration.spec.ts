@@ -18,7 +18,7 @@ import {
   RetryQueueUnprovableDescriptorError,
   type RetryQueuePersistedRemovalFenceRecord,
 } from './retry-queue-fingerprint';
-import { createTask } from './retry-queue-test-data.spec-helpers';
+import { createBlackBoxEntry, createTask } from './retry-queue-test-data.spec-helpers';
 import { isSyncOperationId } from '../../../../utils/sync-operation-id';
 import type { RetryQueueItem } from './retry-queue.types';
 
@@ -565,8 +565,8 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
     const saveSpy = vi.spyOn(internals, 'saveToIdb').mockImplementationOnce(async (...args) => {
       const saved = await realSaveToIdb(...args);
       if (saved) {
-        // A second writer commits after this transaction but before its readback runs.
-        await seedRetryQueueDb([itemZ]);
+        // Reintroduce the exact removed operation so the removal postcondition fails.
+        await seedRetryQueueDb([itemX, itemZ]);
       }
       return saved;
     });
@@ -574,7 +574,7 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
     await expect(harness.service.persistNow(new Set([itemX.id]))).resolves.toBe(false);
     saveSpy.mockRestore();
     expect(new Set((await readRetryQueueDb()).map(item => item.data.id))).toEqual(
-      new Set([taskY.id, taskZ.id]),
+      new Set([taskX.id, taskY.id, taskZ.id]),
     );
 
     // External deletion removes the row this writer just committed while another row remains.
@@ -1133,6 +1133,96 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
     await expect(harness.service.persistNow()).resolves.toBe(true);
     expect((await readRetryQueueDb()).map(item => item.id)).toEqual([itemA.id]);
     expect(internals.pendingLocallyRemovedRetryItemIds.has(foreignPendingKey)).toBe(false);
+  });
+
+  it('confirms removal when a different operation commits before the IDB readback', async () => {
+    const settledEntry = createBlackBoxEntry('settled-before-concurrent-write');
+    const settledRow: RetryQueueItem = {
+      ...createItem(settledEntry.id, OLD_OPERATION),
+      type: 'blackbox',
+      data: settledEntry,
+    };
+    const concurrent = createItem(crypto.randomUUID(), crypto.randomUUID());
+    await seedRetryQueueDb([settledRow]);
+    writeLocalMirror([settledRow]);
+
+    const harness = await createLoadedHarness(1);
+    const storage = harness.service as unknown as {
+      saveToIdb(db: IDBDatabase, capture?: unknown): Promise<boolean>;
+    };
+    const originalSave = storage.saveToIdb.bind(storage);
+    vi.spyOn(storage, 'saveToIdb').mockImplementationOnce(async (db, capture) => {
+      const saved = await originalSave(db, capture);
+      if (saved) await seedRetryQueueDb([concurrent]);
+      return saved;
+    });
+
+    await expect(harness.service.clear()).resolves.toBeUndefined();
+
+    const persisted = await readRetryQueueDb();
+    expect(persisted).toEqual([concurrent]);
+    expect(harness.sentryLazyLoaderMock.captureMessage).not.toHaveBeenCalled();
+    await harness.service.reloadFromStorageForCurrentOwner();
+    expect(harness.service.getItems().map(item => item.id)).toEqual([concurrent.id]);
+  });
+
+  it('aborts the removal and retains the old queue when the transaction writes different data', async () => {
+    const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
+    const kept = createItem(crypto.randomUUID(), crypto.randomUUID(), crypto.randomUUID(), 'other-user');
+    await seedRetryQueueDb([removed, kept]);
+    writeLocalMirror([removed, kept]);
+
+    const harness = await createLoadedHarness(1);
+    const originalPut = IDBObjectStore.prototype.put;
+    const put = vi.spyOn(IDBObjectStore.prototype, 'put').mockImplementation(function (
+      this: IDBObjectStore, value, key,
+    ) {
+      const candidate = this.name === RETRY_QUEUE_STORE && value.id === kept.id
+        ? { ...value, data: { ...value.data, content: 'changed during write' } }
+        : value;
+      return originalPut.call(this, candidate, key);
+    });
+
+    await expect(harness.service.clear()).rejects.toThrow(/RetryQueue\.clear 持久化失败/);
+    put.mockRestore();
+
+    const persisted = await readRetryQueueDb();
+    expect(persisted).toHaveLength(2);
+    expect(persisted).toEqual(expect.arrayContaining([removed, kept]));
+    expect(harness.service.getItems().map(item => item.id)).toEqual([removed.id]);
+  });
+
+  it('keeps a concurrent localStorage snapshot when removal readback differs', async () => {
+    const settled = createItem(crypto.randomUUID(), OLD_OPERATION);
+    const concurrent = createItem(crypto.randomUUID(), crypto.randomUUID());
+    writeLocalMirror([settled]);
+
+    const harness = createRetryQueueServiceSpecHarness({
+      clearLocalStorage: false,
+      initDb: async () => null,
+      useRealLoadFromStorage: true,
+    });
+    harnesses.push(harness);
+    await vi.waitFor(() => expect(harness.service.getItems()).toHaveLength(1));
+
+    // Simulate a second writer persisting its operation between setItem and getItem.
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const setItem = vi.spyOn(localStorage, 'setItem').mockImplementation((
+      key, value,
+    ) => {
+      originalSetItem(key, value);
+      if (key === RETRY_QUEUE_LOCAL_STORAGE_KEY && JSON.parse(value).items.length === 0) {
+        originalSetItem(key, JSON.stringify({
+          version: 1,
+          items: [concurrent],
+          savedAt: Date.now(),
+        }));
+      }
+    });
+
+    await expect(harness.service.clear()).rejects.toThrow(/RetryQueue\.clear 持久化失败/);
+    setItem.mockRestore();
+    expect(readLocalMirror().items).toEqual([concurrent]);
   });
 
   it('fails readback when a foreign-owner removed row is reinserted after commit', async () => {

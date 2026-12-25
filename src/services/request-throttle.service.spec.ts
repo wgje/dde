@@ -154,6 +154,42 @@ describe('RequestThrottleService', () => {
     });
   });
 
+  describe('账户切换时的待启动请求', () => {
+    it('does not start a queued request when resetting an active request with the same key', async () => {
+      let activeSignal: AbortSignal | undefined;
+      const active = service.execute('same-old-session-key', signal => new Promise<string>(() => {
+        activeSignal = signal;
+      }));
+      const queuedExecutor = vi.fn().mockResolvedValue('stale write');
+      const queued = service.execute('same-old-session-key', queuedExecutor);
+      const settlements = Promise.allSettled([active, queued]);
+
+      await Promise.resolve();
+      expect(activeSignal).toBeDefined();
+      expect(service.queueLength()).toBe(1);
+      sessionRuntimeReset.resetAll('owner-change');
+
+      expect((await settlements).map(result => result.status)).toEqual(['rejected', 'rejected']);
+      expect(queuedExecutor).not.toHaveBeenCalled();
+      expect(activeSignal?.aborted).toBe(true);
+      await expect(service.execute('same-old-session-key', async () => 'new session')).resolves.toBe('new session');
+    });
+
+    it('does not call an executor cancelled before its first microtask', async () => {
+      const executor = vi.fn().mockResolvedValue('stale write');
+      const request = service.execute('scheduled-old-session-key', executor);
+      const settlement = Promise.allSettled([request]);
+      expect(executor).not.toHaveBeenCalled();
+
+      sessionRuntimeReset.resetAll('owner-change');
+
+      expect(await settlement).toEqual([
+        expect.objectContaining({ status: 'rejected' }),
+      ]);
+      expect(executor).not.toHaveBeenCalled();
+    });
+  });
+
   describe('并发限制', () => {
     it('应该限制同时执行的请求数量为 4', async () => {
       vi.useFakeTimers();

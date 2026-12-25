@@ -1697,3 +1697,72 @@ it('reconciles an already matching structural replay from a fresh full row witho
       },
     });
 });
+
+describe('structural replay after an uncertain dispatch', () => {
+  function setup(postDispatchResponse: 'missing' | 'invalid') {
+    const ownerUserId = 'owner-older-structure-post-dispatch';
+    const actionOperationId = 'operation-older-structure-post-dispatch';
+    const task = { ...createTask(), x: 120, y: 240 };
+    const olderRemoteTime = '2026-12-17T16:54:40.000000Z';
+    const { client } = createSupabaseClient({
+      sessions: [createSessionPayload(ownerUserId)],
+      taskResults: [
+        { data: createRemoteTaskWriteRow(task, PROJECT_ID, olderRemoteTime, { x: 50 }), error: null },
+        { data: createRemoteTaskWriteRow(task, PROJECT_ID, olderRemoteTime), error: null },
+      ],
+    });
+    const harness = configureProductionPushHarness({
+      client,
+      rpcResult: { status: 'applied', operationId: 'unrelated-operation', raw: null },
+      ownerUserId,
+      currentTask: task,
+    });
+    if (postDispatchResponse === 'missing') {
+      harness.upsertTask.mockRejectedValueOnce(new Error('network timeout'));
+    }
+    return {
+      harness,
+      ownerUserId,
+      olderRemoteTime,
+      replay: () => harness.service.pushTaskFromActionQueue({
+        actionId: 'action-older-structure-post-dispatch', actionOperationId,
+        task, projectId: PROJECT_ID, sourceUserId: ownerUserId,
+        writeIntent: 'task_structure_update',
+        leaseSignal: new AbortController().signal, isFenceCurrent: () => true,
+      }),
+    };
+  }
+
+  it('records full state convergence after losing the response without claiming the write', async () => {
+    const { harness, ownerUserId, olderRemoteTime, replay } = setup('missing');
+
+    await expect(replay()).resolves.toEqual({ outcome: 'converged' });
+    expect(harness.upsertTask).toHaveBeenCalledOnce();
+    expect(harness.commitTaskReplay).not.toHaveBeenCalled();
+    expect(harness.setTask).not.toHaveBeenCalled();
+    expect(harness.clockSync.recordServerTimestamp).not.toHaveBeenCalled();
+    expect(new DataSafetyAuditPersistence().loadForExport(ownerUserId).lastWriteExplain?.rpcResult)
+      .toMatchObject({
+        raw: null,
+        reconciliation: {
+          status: 'reconciled', reason: 'post_dispatch_matching_structural_state',
+          originalResponsePresent: false, remoteUpdatedAt: olderRemoteTime,
+          receipt: { present: false },
+          fieldCoverage: { mode: 'full-write-row', complete: true },
+          proof: { normalizedRowMatched: true, remoteVersionCoversBaseline: false },
+        },
+      });
+  });
+
+  it('preserves an invalid receipt diagnosis and defers if the remote timestamp is older', async () => {
+    const { harness, replay } = setup('invalid');
+
+    await expect(replay()).resolves.toMatchObject({
+      outcome: 'deferred',
+      diagnostics: { version: 1, phase: 'comparison', reason: 'timestamp-unproven', receipt: 'invalid' },
+    });
+    expect(harness.upsertTask).toHaveBeenCalledOnce();
+    expect(harness.commitTaskReplay).not.toHaveBeenCalled();
+    expect(harness.setTask).not.toHaveBeenCalled();
+  });
+});

@@ -28,18 +28,23 @@ export interface BatchSyncSessionGenerationSpecContext {
 export function registerBatchSyncSessionGenerationSpecs(
   getContext: () => BatchSyncSessionGenerationSpecContext,
 ): void {
-  it('project push 在途发生 session reset 时旧批次应停止并按原 owner 入队，不得覆盖新会话同步状态', async () => {
+  it.each(['late success', 'late cancellation'] as const)('preserves the original owner and ignores %s after session reset', async outcome => {
     const { service, callbacks, mockClient, mockSyncState, mockCircuitBreaker, sessionResetCallbacks } = getContext();
     const project = createProject({ id: 'project-session-generation-guard' });
     let resolveProjectPush!: (result: { success: boolean }) => void;
-    callbacks.pushProject = vi.fn().mockReturnValue(new Promise(resolve => { resolveProjectPush = resolve; }));
+    let rejectProjectPush!: (error: Error) => void;
+    callbacks.pushProject = vi.fn().mockReturnValue(new Promise((resolve, reject) => {
+      resolveProjectPush = resolve;
+      rejectProjectPush = reject;
+    }));
     service.setCallbacks(callbacks);
     mockClient.auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'user-a' } } } });
 
     const pending = service.saveProjectToCloud(project, 'user-a');
     await vi.waitFor(() => expect(callbacks.pushProject).toHaveBeenCalledTimes(1));
     resetSessionRuntimes(sessionResetCallbacks);
-    resolveProjectPush({ success: true });
+    if (outcome === 'late cancellation') rejectProjectPush(new Error('请求被取消'));
+    else resolveProjectPush({ success: true });
 
     const result = await pending;
     expect(result.success).toBe(false);

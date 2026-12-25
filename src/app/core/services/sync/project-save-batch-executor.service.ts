@@ -638,10 +638,16 @@ export class ProjectSaveBatchExecutorService {
     error: unknown,
     context: ProjectSaveBatchContext,
   ): Promise<BatchSyncResult> {
+    if (!context.isSessionCurrent()) {
+      return this.createProjectSessionChangedResult(context);
+    }
     if (!context.state.retryEnqueued.includes(`project:${context.project.id}`)) {
       await context.retryTracker.enqueueProjectRetry();
     }
     await context.retryTracker.confirmAccumulatedRetryMarkers();
+    if (!context.isSessionCurrent()) {
+      return this.createProjectSessionChangedResult(context);
+    }
     this.logger.error('保存项目失败', error);
     this.sentryLazyLoader.captureException(error, {
       tags: { operation: 'saveProjectToCloud' },
