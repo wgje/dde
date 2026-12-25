@@ -96,6 +96,25 @@ describe('SyncOperationHelperService', () => {
     service = TestBed.inject(SyncOperationHelperService);
   });
 
+  it('keeps an uncertain write for reconciliation instead of dispatching it again inline', async () => {
+    const operation = vi.fn().mockRejectedValueOnce(new Error('response timed out')).mockResolvedValueOnce(true);
+
+    await expect(service.retryWithBackoff(operation, 2, 0)).rejects.toMatchObject({
+      errorType: 'TimeoutError',
+      remoteOutcome: 'unknown',
+    });
+    expect(operation).toHaveBeenCalledOnce();
+  });
+
+  it('can retry a database transaction that the server confirmed was rolled back', async () => {
+    const operation = vi.fn()
+      .mockRejectedValueOnce({ code: '40001', message: 'could not serialize access' })
+      .mockResolvedValueOnce(true);
+
+    await expect(service.retryWithBackoff(operation, 2, 0)).resolves.toBe(true);
+    expect(operation).toHaveBeenCalledTimes(2);
+  });
+
   it('客户端不可用时应先持久化重试项，再返回跳过结果', async () => {
     supabaseClientService.isConfigured = false;
     const retryData = { id: 'task-no-client' };

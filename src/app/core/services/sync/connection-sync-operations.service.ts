@@ -526,6 +526,7 @@ export class ConnectionSyncOperationsService {
     let result = createPendingConnectionPushExecutionResult();
 
     await this.syncOpHelper.retryWithBackoff(async () => {
+      abortSignal?.throwIfAborted();
       assertConnectionReplayFenceCurrent(request.replayFence);
       if (shouldUseConnectionSyncRpc(this.syncRpcClient)) {
         if (request.operationId === undefined) {
@@ -629,6 +630,7 @@ export class ConnectionSyncOperationsService {
     });
 
     try {
+      abortSignal?.throwIfAborted();
       const pushed = await this.connectionRpcResultHandler.handleConnectionSyncRpcResult(
         result,
         request.connection,

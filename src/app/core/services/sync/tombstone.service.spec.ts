@@ -1,4 +1,4 @@
-import { Injector } from '@angular/core';
+import { DestroyRef, Injector } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LoggerService } from '../../../../services/logger.service';
 import { RequestThrottleService } from '../../../../services/request-throttle.service';
@@ -48,6 +48,105 @@ describe('TombstoneService', () => {
 
   afterEach(() => {
     resetBrowserNetworkSuspensionTrackingForTests();
+  });
+
+  describe('batch tombstone request scope', () => {
+    const cleanup: Array<() => void> = [];
+
+    function createService() {
+      const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      return Injector.create({
+        providers: [
+          TombstoneService,
+          RequestThrottleService,
+          SessionRuntimeResetRegistry,
+          { provide: DestroyRef, useValue: { onDestroy: (callback: () => void) => cleanup.push(callback) } },
+          { provide: LoggerService, useValue: { category: () => logger } },
+          { provide: AttachmentCleanupOutboxService, useValue: {} },
+        ],
+      }).get(TombstoneService);
+    }
+
+    afterEach(() => cleanup.splice(0).forEach(dispose => dispose()));
+
+    function batchResponse(projectId: string, taskId: string) {
+      return {
+        data: {
+          task_tombstones: [{ project_id: projectId, task_id: taskId, deleted_at: '2026-12-24T09:00:00Z' }],
+          connection_tombstones: [{ project_id: projectId, connection_id: 'removed-' + projectId }],
+        },
+        error: null,
+      };
+    }
+
+    it('does not merge requests for different project sets into the same result', async () => {
+      const service = createService();
+      const rpc = vi.fn(async (_name: string, { p_project_ids: [projectId] }: { p_project_ids: string[] }) =>
+        batchResponse(projectId, 'removed-task-' + projectId));
+      const client = { rpc } as never;
+
+      await expect(Promise.all([
+        service.batchPreloadTombstones(['project-a'], client),
+        service.batchPreloadTombstones(['project-b'], client),
+      ])).resolves.toEqual([true, true]);
+
+      expect(rpc.mock.calls.map(([, args]) => args.p_project_ids)).toEqual([['project-a'], ['project-b']]);
+      expect(service.getCachedTombstoneIds('project-b')).toEqual(new Set(['removed-task-project-b']));
+      expect(service.getConnectionTombstoneCache('project-b')).toEqual(new Set(['removed-project-b']));
+    });
+
+    it('does not cache an empty project from a partial batch response', async () => {
+      const service = createService();
+      const rpc = vi.fn().mockResolvedValue({ data: { task_tombstones: [] }, error: null });
+
+      await expect(service.batchPreloadTombstones(['project-a'], { rpc } as never)).resolves.toBe(false);
+      expect(service.getCachedTombstoneIds('project-a')).toBeNull();
+      expect(service.getConnectionTombstoneCache('project-a')).toBeNull();
+    });
+
+    it('does not cache an empty project from another project’s response', async () => {
+      const service = createService();
+      const rpc = vi.fn().mockResolvedValue(batchResponse('other-project', 'removed-task'));
+
+      await expect(service.batchPreloadTombstones(['project-a'], { rpc } as never)).resolves.toBe(false);
+      expect(service.getCachedTombstoneIds('project-a')).toBeNull();
+      expect(service.getConnectionTombstoneCache('project-a')).toBeNull();
+    });
+
+    it('reads tombstones again when a full-project read requires fresh evidence', async () => {
+      const service = createService();
+      const deletedAt = '2026-12-24T09:00:00Z';
+      const from = vi.fn()
+        .mockReturnValueOnce(createPagedTombstoneQuery([], []))
+        .mockReturnValueOnce(createPagedTombstoneQuery([{ task_id: 'newly-deleted', deleted_at: deletedAt }], []));
+      const client = { from } as never;
+
+      await expect(service.getTombstonesWithCache('project-a', client))
+        .resolves.toEqual({ data: [], error: null });
+      await expect(service.getTombstonesWithCache('project-a', client, { forceRemote: true }))
+        .resolves.toEqual({ data: [{ task_id: 'newly-deleted', deleted_at: deletedAt }], error: null });
+      expect(from).toHaveBeenCalledTimes(2);
+    });
+
+    it('does not publish or cache a result captured before invalidation', async () => {
+      const service = createService();
+      let releaseOld!: (result: ReturnType<typeof batchResponse>) => void;
+      const firstReply = new Promise<ReturnType<typeof batchResponse>>(resolve => { releaseOld = resolve; });
+      const rpc = vi.fn()
+        .mockReturnValueOnce(firstReply)
+        .mockResolvedValueOnce(batchResponse('project-a', 'newly-deleted'));
+      const client = { rpc } as never;
+
+      const oldRead = service.batchPreloadTombstones(['project-a'], client);
+      await vi.waitFor(() => expect(rpc).toHaveBeenCalledOnce());
+      service.invalidateTombstoneCache('project-a');
+      const newRead = service.batchPreloadTombstones(['project-a'], client);
+      releaseOld(batchResponse('project-a', 'deleted-before-invalidation'));
+
+      await expect(Promise.all([oldRead, newRead])).resolves.toEqual([false, true]);
+      expect(rpc).toHaveBeenCalledTimes(2);
+      expect(service.getCachedTombstoneIds('project-a')).toEqual(new Set(['newly-deleted']));
+    });
   });
 
   it('getTombstonesWithCache 应分页加载超过 1000 条 task tombstones', async () => {

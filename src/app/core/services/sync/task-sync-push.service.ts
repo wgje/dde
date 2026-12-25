@@ -845,7 +845,9 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
     request: TaskPushRequest,
     signal?: AbortSignal,
   ): Promise<TaskPushExecutionOutcome> {
+    signal?.throwIfAborted();
     await this.primeTaskSyncRpcCapability();
+    signal?.throwIfAborted();
 
     if (this.syncRpcClient?.isClientRejected() === true) {
       return await this.blockTaskPushForRejectedClient(request);
@@ -963,6 +965,7 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
 
     this.beginTaskRpcWriteAudit(request, operationId, result, requestVersion);
     try {
+      signal?.throwIfAborted();
       const pushed = await this.handleTaskSyncRpcResult(
         result,
         request.task,

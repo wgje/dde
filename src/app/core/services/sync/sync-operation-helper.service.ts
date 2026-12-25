@@ -492,7 +492,8 @@ export class SyncOperationHelperService {
         // Auth 错误（例如 401 会话过期）不可通过简单重试恢复，立即抛出。
         // 注意：token 刷新失败也会出现 AuthError；调用方 executeWithAuthRetry 已在外层
         // 尝试过一次 refreshSession，此处再重试无意义。
-        if (!enhanced.isRetryable || enhanced.errorType === 'AuthError') {
+        // An ambiguous write must reach the outbox reconciliation path before another dispatch.
+        if (enhanced.remoteOutcome === 'unknown' || !enhanced.isRetryable || enhanced.errorType === 'AuthError') {
           throw enhanced;
         }
         

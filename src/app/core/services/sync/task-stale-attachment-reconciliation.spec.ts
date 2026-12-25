@@ -1698,6 +1698,33 @@ it('reconciles an already matching structural replay from a fresh full row witho
     });
 });
 
+it('keeps a late task RPC receipt inspectable without applying it to the cancelled view', async () => {
+  const controller = new AbortController();
+  const task = createTask();
+  const ownerUserId = 'owner-cancelled-task-push';
+  const operationId = 'operation-cancelled-task-push';
+  const { client } = createSupabaseClient({ sessions: [createSessionPayload(ownerUserId)] });
+  const rpcResult: SyncRpcResult = { status: 'applied', serverUpdatedAt: REMOTE_UPDATED_AT, raw: null };
+  const harness = configureProductionPushHarness({ client, rpcResult, ownerUserId, currentTask: task });
+  harness.service.throttle.execute = async (_key, run) =>
+    (run as (signal: AbortSignal) => Promise<unknown>)(controller.signal);
+  harness.upsertTask.mockImplementationOnce(async () => {
+    controller.abort();
+    return rpcResult;
+  });
+
+  const outcome = await harness.service.pushTask(
+    task, PROJECT_ID, true, true, ownerUserId, false, 'task_structure_update', operationId,
+  ).catch(() => false);
+
+  expect(outcome).toBe(false);
+  expect(harness.clockSync.recordServerTimestamp).not.toHaveBeenCalled();
+  expect(harness.setTask).not.toHaveBeenCalled();
+  expect(task.updatedAt).toBe(BASELINE_UPDATED_AT);
+  expect(new DataSafetyAuditPersistence().loadForExport(ownerUserId).lastWriteExplain?.rpcResult)
+    .toMatchObject({ status: 'applied', serverUpdatedAt: REMOTE_UPDATED_AT });
+});
+
 describe('structural replay after an uncertain dispatch', () => {
   function setup(postDispatchResponse: 'missing' | 'invalid') {
     const ownerUserId = 'owner-older-structure-post-dispatch';
