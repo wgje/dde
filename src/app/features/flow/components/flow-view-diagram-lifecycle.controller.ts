@@ -208,7 +208,7 @@ export class FlowViewDiagramLifecycleController {
     }, delayMs);
   }
 
-  private initDiagram(): void {
+  private initDiagram(replaceExisting = false): void {
     const divRef = this.options.diagramDiv();
     if (!divRef?.nativeElement) {
       this.options.logger.warn('[FlowView] diagramDiv 未准备好，跳过初始化');
@@ -218,6 +218,7 @@ export class FlowViewDiagramLifecycleController {
     this.options.touch.uninstallDiagramDragGhostListeners(this.options.diagram.diagramInstance);
     this.options.touch.endDiagramNodeDragGhost();
 
+    if (replaceExisting) this.options.diagram.dispose();
     const success = this.options.diagram.initialize(divRef.nativeElement);
     if (!success) return;
 
@@ -253,9 +254,17 @@ export class FlowViewDiagramLifecycleController {
   }
 
   private syncDiagramViewportMetrics(): void {
-    const diagramService = this.options.diagram as FlowDiagramService & {
-      syncViewportMetrics: () => void;
-    };
+    const diagramService = this.options.diagram;
+    const host = this.options.diagramDiv()?.nativeElement as HTMLDivElement | undefined;
+    const current = diagramService.diagramInstance;
+    if (host?.isConnected && current && current.div !== host) {
+      // The layout has replaced the canvas container. Recreate the diagram and
+      // its input handlers on that host, then render from the project projection.
+      this.options.diagramRetry.resetState();
+      this.initDiagram(true);
+      this.onDiagramInitialized(0);
+      return;
+    }
     diagramService.syncViewportMetrics();
   }
 }
