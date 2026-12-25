@@ -413,27 +413,44 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     const isCurrent = () => this.pendingRemovalLoadBlock === blockedLoad
       && this.isOwnerSessionCurrent(blockedLoad)
       && this.isSupersessionContextCurrent(context, ownerUserId, signal, false);
-    if (!isCurrent()) return { status: 'unknown' };
+    return await this.verifyNoTaskRecoveryPredecessor(ownerUserId, payload.projectId, action.entityId, isCurrent)
+      ? { status: 'ready', retryItems: [] } : { status: 'unknown' };
+  }
 
+  /** Historical recovery requires absence in all retry stores, even if the in-memory view is unavailable. */
+  verifyHistoricalPositionRecoveryScope(
+    ownerUserId: string, projectId: string, taskId: string, isWriterCurrent: () => boolean,
+  ): Promise<boolean> {
+    const session = this.captureOwnerSession();
+    const storageLoad = this.captureStorageLoadToken();
+    const authFence = this.authService.captureAuthIdentityFence?.();
+    const isCurrent = () => !!authFence && session.ownerUserId === ownerUserId
+      && this.isOwnerSessionCurrent(session) && this.isStorageLoadTokenCurrent(storageLoad)
+      && this.authService.captureAuthIdentityFence?.() === authFence && isWriterCurrent();
+    return this.verifyNoTaskRecoveryPredecessor(ownerUserId, projectId, taskId, isCurrent);
+  }
+
+  private async verifyNoTaskRecoveryPredecessor(
+    ownerUserId: string, projectId: string, taskId: string, isCurrent: () => boolean,
+  ): Promise<boolean> {
     try {
+      if (!ownerUserId || !projectId || !taskId || !isCurrent()) return false;
       const db = await this.initDb();
-      if (!db || !isCurrent()) return { status: 'unknown' };
+      if (!db || !isCurrent()) return false;
       const stored = await this.readPersistedItems(db);
-      if (!stored || !isCurrent()) return { status: 'unknown' };
+      if (!stored || !isCurrent()) return false;
       const mirror = this.readRawLocalStorageItemsForPendingConfirmation();
-      const projectId = payload.projectId;
-      if (!mirror || [...stored, ...mirror, ...this.getPersistedItems()].some(item => {
+      return !!mirror && ![...stored, ...mirror, ...this.getPersistedItems()].some(item => {
         if (!item || typeof item.sourceUserId !== 'string' || !item.sourceUserId) return true;
         if (item.sourceUserId !== ownerUserId) return false;
         if (!item.data || typeof item.data.id !== 'string' || !item.data.id) return true;
         if (item.type === 'project') return item.data.id === projectId;
-        if (item.type === 'task' && item.data.id === action.entityId) return true;
+        if (item.type === 'task' && item.data.id === taskId) return true;
         if (!item.projectId) return true;
         return item.projectId === projectId && (item.type !== 'task' || item.operation !== 'upsert');
-      })) return { status: 'unknown' };
-      return { status: 'ready', retryItems: [] };
+      }) && isCurrent();
     } catch {
-      return { status: 'unknown' };
+      return false;
     }
   }
 

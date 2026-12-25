@@ -474,8 +474,10 @@ export class ProjectDataService {
     return this.offlineSnapshots.reserveLocalMutationSnapshot(projects, ownerUserId, marker, candidateId, ...baseline);
   }
 
-  commitLocalMutationSnapshot(prepared: PreparedLocalMutationSnapshot): Promise<CommittedLocalMutationSnapshotProof> {
-    return this.offlineSnapshots.commitLocalMutationSnapshot(prepared);
+  commitLocalMutationSnapshot(
+    prepared: PreparedLocalMutationSnapshot, ...writer: [canCommit?: () => boolean]
+  ): Promise<CommittedLocalMutationSnapshotProof> {
+    return this.offlineSnapshots.commitLocalMutationSnapshot(prepared, ...writer);
   }
 
   recoverLocalMutationSnapshotProof(request: LocalMutationSnapshotProofRequest): Promise<CommittedLocalMutationSnapshotProof> {

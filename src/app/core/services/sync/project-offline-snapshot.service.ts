@@ -90,6 +90,7 @@ interface PreparedOfflineSnapshotWrite {
   localMutationAuthFence?: string;
   /** A rebased local mutation may only replace the current it was built from. */
   expectedCurrent?: SnapshotRestoreExpectedCurrent | null;
+  localMutationWriterCurrent?: () => boolean;
   /** Durable admission captured BEFORE any quiescence/lease wait; reused verbatim on retry. */
   authorityReservation?: SnapshotAuthorityReservation | null;
 }
@@ -216,12 +217,18 @@ export class ProjectOfflineSnapshotService {
   }
 
   /** Commit using the existing quiescence/order/mirror boundary, then mint a real lineage proof. */
-  async commitLocalMutationSnapshot(prepared: PreparedLocalMutationSnapshot): Promise<CommittedLocalMutationSnapshotProof> {
+  async commitLocalMutationSnapshot(
+    prepared: PreparedLocalMutationSnapshot, canCommit?: () => boolean,
+  ): Promise<CommittedLocalMutationSnapshotProof> {
     const snapshot = this.localMutationSnapshots.get(prepared);
     if (!snapshot?.authorityReservation) throw new SnapshotAuthorityError('invalid-request', 'Unknown local mutation snapshot handle');
     this.assertLocalMutationAuthFence(snapshot);
-    await this.persistPreparedOfflineSnapshot(snapshot, { requireIndexedDB: true, admission: snapshot.authorityReservation });
+    await this.persistPreparedOfflineSnapshot(
+      { ...snapshot, localMutationWriterCurrent: canCommit },
+      { requireIndexedDB: true, admission: snapshot.authorityReservation },
+    );
     this.assertLocalMutationAuthFence(snapshot);
+    if (canCommit && !canCommit()) throw new SnapshotAuthorityError('restore-stale', 'Local mutation writer was retired');
     const authority = this.getAdmissionAuthority();
     if (!authority) throw new OfflineSnapshotWriteDeferredError('no-durable-authority');
     const token = await authority.issueLocalMutationProof(prepared.binding);
@@ -559,7 +566,10 @@ export class ProjectOfflineSnapshotService {
         // One readwrite commit (snapshot + receipt + current); a stale attempt never ACKs.
         if (rawSnapshot.localMutationAuthFence) {
           await this.saveSnapshotToIDB(payload, ownerUserId, admission, () => {
-            try { this.assertLocalMutationAuthFence(rawSnapshot); return true; } catch { return false; }
+            try {
+              this.assertLocalMutationAuthFence(rawSnapshot);
+              return rawSnapshot.localMutationWriterCurrent?.() ?? true;
+            } catch { return false; }
           }, rawSnapshot.expectedCurrent);
         } else if (rawSnapshot.checkpointAuthFence !== undefined) {
           await this.saveSnapshotToIDB(payload, ownerUserId, admission, checkpointCurrent);
@@ -567,7 +577,9 @@ export class ProjectOfflineSnapshotService {
           await this.saveSnapshotToIDB(payload, ownerUserId, admission);
         }
         indexedDbSaved = true;
-        mirrorStatus = await this.mirrorCommittedSnapshot(admission, checkpointCurrent);
+        mirrorStatus = await this.mirrorCommittedSnapshot(
+          admission, () => checkpointCurrent() && (rawSnapshot.localMutationWriterCurrent?.() ?? true),
+        );
       } catch (error) {
         assertCheckpointCurrent();
         // A superseded/older attempt must NEVER touch the localStorage mirror: the newer committed

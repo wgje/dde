@@ -15,7 +15,7 @@ export interface LocalMutationCommitRuntime {
   reserve(projects: Project[], owner: string, marker: ReturnType<typeof createQueueBackupLocalMutationSnapshotMarker>,
     candidateId: string, expectedCurrent?: SnapshotRestoreExpectedCurrent | null): Promise<PreparedLocalMutationSnapshot>;
   prepare(owner: string, input: QueueBackupLocalMutationIntentInput): Promise<QueueBackupLocalMutationPrepareResult>;
-  commit(prepared: PreparedLocalMutationSnapshot): Promise<CommittedLocalMutationSnapshotProof>;
+  commit(prepared: PreparedLocalMutationSnapshot, canCommit?: () => boolean): Promise<CommittedLocalMutationSnapshotProof>;
   activate(owner: string, identity: { intentIdentity: string; payloadBinding: string }, proof: CommittedLocalMutationSnapshotProof, guard: QueueBackupLocalMutationAuthGuard): Promise<QueueBackupLocalMutationActivateResult>;
 }
 
@@ -57,7 +57,9 @@ export async function commitLocalMutation(input: {
     if (prepared.identity !== built.intentIdentity) return { status: 'blocked', stage, reason: 'intent-identity-mismatch' };
     stage = 'prepared';
     if (!input.guard.isCurrent()) return { status: 'blocked', stage, reason: 'owner-incarnation-retired' };
-    const proof = await input.runtime.commit(reserved);
+    const proof = expectedCurrent === undefined
+      ? await input.runtime.commit(reserved)
+      : await input.runtime.commit(reserved, () => input.guard.isCurrent());
     stage = 'snapshot-committed';
     if (!input.guard.isCurrent()) return { status: 'blocked', stage, reason: 'owner-incarnation-retired' };
     const sealed = await input.runtime.activate(built.intent.ownerUserId, built, proof, input.guard);

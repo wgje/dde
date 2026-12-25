@@ -38,7 +38,7 @@ function fixture() {
   const runtime: LocalMutationCommitRuntime = {
     reserve: (...args) => snapshot.reserveLocalMutationSnapshot(...args),
     prepare: (...args) => queue.prepareLocalMutationJournal(...args),
-    commit: value => snapshot.commitLocalMutationSnapshot(value),
+    commit: (...args) => snapshot.commitLocalMutationSnapshot(...args),
     activate: (scope, identity, proof, guard) => queue.activateLocalMutationJournal(scope, identity, proof.binding, proof.token, guard),
   };
   const project: Project = { id: crypto.randomUUID(), name: 'retained original project', description: '', createdDate: '2026-12-07', tasks: [], connections: [] };
@@ -482,6 +482,51 @@ describe('real snapshot/queue local mutation crash cuts', () => {
       expect(await f.queue.restoreQueue(owner)).toEqual([recoveredAction]);
     },
   );
+
+  it('reapplies a selected historical drag only under an active writer with a cleared retry scope', async () => {
+    const f = fixture();
+    const seed = taskMutationScenario(f);
+    const baseTask = { ...seed.project.tasks[0], x: 10, y: 20 };
+    const originalTask = { ...baseTask, x: 40, y: 60 };
+    const originalAction = { ...seed.action, payload: {
+      task: originalTask, projectId: f.project.id, sourceUserId: owner, writeIntent: 'task_structure_update' as const,
+    } };
+    const historical = { ...seed.intent, actions: [originalAction], touchedEntities: [
+      { entityType: 'task', entityId: originalTask.id, before: baseTask, after: originalTask, structuralReceiptBindings: [] },
+    ] };
+    await commitLocalMutation({ projects: [{ ...f.project, tasks: [originalTask] }],
+      intent: historical, guard: f.guard, runtime: { ...f.runtime, activate: async () => { throw new Error('interrupted'); } } });
+    const original = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries[0];
+    const currentTask = { ...baseTask, content: 'Keep this latest text', updatedAt: '2026-12-07T03:00:00.000Z' };
+    await commitUnmarkedSnapshot({ ...f.project, tasks: [currentTask] });
+    const input = { ownerUserId: owner, intentIdentity: original.intentIdentity, isCurrent: f.guard.isCurrent,
+      snapshots: f.runtime, verifyRetryScopeClear: vi.fn(async () => true) };
+
+    await expect(f.recovery.recoverHistoricalTaskPosition({ ...input, isCurrent: () => false }))
+      .resolves.toMatchObject({ status: 'held' });
+    await expect(f.recovery.recoverHistoricalTaskPosition({ ...input, verifyRetryScopeClear: async () => false }))
+      .resolves.toMatchObject({ status: 'held', reason: 'related-operations-unconfirmed' });
+    expect(await f.queue.restoreQueue(owner)).toEqual([]);
+    await expect(f.recovery.recoverHistoricalTaskPosition(input)).resolves.toEqual({ status: 'committed', queueReady: true });
+
+    const [action] = (await f.queue.restoreQueue(owner))!;
+    expect(action.operationId).not.toBe(originalAction.operationId);
+    expect(action.payload).toMatchObject({
+      recoveryBaseUpdatedAt: currentTask.updatedAt,
+      task: { x: 40, y: 60, content: currentTask.content },
+    });
+    const authority = inspect();
+    const current = (await authority.readCommittedCurrent(owner))!;
+    expect(JSON.parse(current.payload).projects[0].tasks[0]).toMatchObject({ x: 40, y: 60, content: currentTask.content });
+    const retained = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries.find(entry =>
+      entry.intentIdentity === original.intentIdentity);
+    expect(retained?.intent).toEqual(original.intent);
+    expect(retained?.phase).toBe('blocked');
+    const beforeRetry = await authority.exportOwner(owner);
+    await expect(f.recovery.recoverHistoricalTaskPosition(input)).resolves.toMatchObject({ status: 'held' });
+    expect(await authority.exportOwner(owner)).toEqual(beforeRetry);
+    expect(await f.queue.restoreQueue(owner)).toEqual([action]);
+  });
 
   it('validates an activated full-upsert successor that carries the identical historical content even when the queue is empty', async () => {
     const f = fixture();
