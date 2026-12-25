@@ -502,12 +502,17 @@ describe('real snapshot/queue local mutation crash cuts', () => {
     const input = { ownerUserId: owner, intentIdentity: original.intentIdentity, isCurrent: f.guard.isCurrent,
       snapshots: f.runtime, verifyRetryScopeClear: vi.fn(async () => true) };
 
+    await expect(f.recovery.listHistoricalPositionRecoveryChoices(owner)).resolves.toEqual([{
+      intentIdentity: original.intentIdentity, projectName: f.project.name, taskTitle: currentTask.title,
+    }]);
+    await expect(f.recovery.listHistoricalPositionRecoveryChoices('different-owner')).resolves.toEqual([]);
     await expect(f.recovery.recoverHistoricalTaskPosition({ ...input, isCurrent: () => false }))
       .resolves.toMatchObject({ status: 'held' });
     await expect(f.recovery.recoverHistoricalTaskPosition({ ...input, verifyRetryScopeClear: async () => false }))
       .resolves.toMatchObject({ status: 'held', reason: 'related-operations-unconfirmed' });
     expect(await f.queue.restoreQueue(owner)).toEqual([]);
     await expect(f.recovery.recoverHistoricalTaskPosition(input)).resolves.toEqual({ status: 'committed', queueReady: true });
+    await expect(f.recovery.listHistoricalPositionRecoveryChoices(owner)).resolves.toEqual([]);
 
     const [action] = (await f.queue.restoreQueue(owner))!;
     expect(action.operationId).not.toBe(originalAction.operationId);

@@ -3,6 +3,8 @@ import { CommonModule } from '@angular/common';
 import { buildSyncFailureUserFeedback, buildPendingActionUserFeedback, buildRetryQueueUserFeedback } from '../../../utils/sync-user-feedback';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
+import { HistoricalTaskPositionRecoveryService } from '../../../services/historical-task-position-recovery.service';
+import type { HistoricalPositionRecoveryChoice } from '../../../services/local-mutation-startup-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService, type TaskReplayIdentityConflictInspection } from '../../../services/task-replay-identity-conflict-recovery.service';
 import type { DeadLetterItem, QueuedAction, TaskPayload } from '../../../services/action-queue.types';
 import {
@@ -387,9 +389,19 @@ export class DashboardModalComponent implements OnInit {
   private readonly injector = inject(Injector);
   private readonly destroyRef = inject(DestroyRef, { optional: true });
   private readonly actionQueueOwnerStorageRevision = signal(0);
+  private readonly historicalPositionRead = signal<{ owner: string; fence: string; choices: HistoricalPositionRecoveryChoice[] } | null>(null);
+  private historicalPositionReadGeneration = 0;
+  private historicalPositionViewDestroyed = false;
+  readonly historicalPositionChoices = computed(() => {
+    const read = this.historicalPositionRead();
+    return read && read.owner === this.authService.currentUserId()
+      && read.fence === this.authService.captureAuthIdentityFence() ? read.choices : [];
+  });
+  readonly isRecoveringHistoricalPosition = signal(false);
   readonly isExportingSafetyPackage = signal(false);
 
   constructor() {
+    this.destroyRef?.onDestroy(() => { this.historicalPositionViewDestroyed = true; });
     const source = this.actionQueue as unknown as {
       subscribeToOwnerStorageLoadStateChanges?: (listener: () => void) => (() => void) | void;
     };
@@ -808,6 +820,7 @@ export class DashboardModalComponent implements OnInit {
 
   private isQueueProcessorBusy(): boolean {
     return this.isRetrying()
+      || this.isRecoveringHistoricalPosition()
       || this.isProcessing()
       || this.isRetryQueueProcessing()
       || this.isSyncing()
@@ -1661,11 +1674,68 @@ export class DashboardModalComponent implements OnInit {
     }
   }
 
+  private async loadHistoricalPositionChoices(): Promise<void> {
+    const owner = this.authService.currentUserId();
+    if (!owner || this.activeTab() !== 'queue' || this.isRecoveringHistoricalPosition()) return;
+    const generation = ++this.historicalPositionReadGeneration;
+    this.historicalPositionRead.set(null);
+    try {
+      const fence = this.authService.captureAuthIdentityFence();
+      const choices = await this.injector.get(HistoricalTaskPositionRecoveryService).list(owner);
+      if (generation === this.historicalPositionReadGeneration
+        && !this.historicalPositionViewDestroyed && this.activeTab() === 'queue' && owner === this.authService.currentUserId()
+        && fence === this.authService.captureAuthIdentityFence()) this.historicalPositionRead.set({ owner, fence, choices });
+    } catch (error) {
+      this.logger.warn('Historical position recovery choices could not be read', error);
+    }
+  }
+
+  async recoverHistoricalPosition(intentIdentity: string): Promise<void> {
+    const owner = this.authService.currentUserId();
+    if (!owner || this.isQueueRechecking() || this.isQueueProcessorBusy()
+      || !this.historicalPositionChoices().some(choice => choice.intentIdentity === intentIdentity)) return;
+    const fence = this.authService.captureAuthIdentityFence();
+    const isCurrent = () => !this.historicalPositionViewDestroyed && this.authService.currentUserId() === owner
+      && this.authService.captureAuthIdentityFence() === fence;
+    const release = this.actionQueue.storage.beginRecoveryProcessingBarrier(owner);
+    if (!release) return;
+    this.historicalPositionReadGeneration++;
+    this.isRecoveringHistoricalPosition.set(true);
+    this.manualSyncResult.set(null);
+    let startSync = false;
+    try {
+      const result = await this.injector.get(HistoricalTaskPositionRecoveryService).recover(owner, intentIdentity, isCurrent);
+      if (!isCurrent()) return;
+      if (result.status !== 'committed') {
+        this.manualSyncResult.set({ title: '位置仍待核对', message: '本地记录仍保留，请重新读取队列后再试。' });
+        return;
+      }
+      this.historicalPositionRead.update(read => read && ({
+        ...read, choices: read.choices.filter(choice => choice.intentIdentity !== intentIdentity),
+      }));
+      this.manualSyncResult.set({ title: '位置已保存', message: '重新打开流程图可查看。联网后会继续同步。' });
+      if (result.queueReady) {
+        await this.actionQueue.reloadFromStorageForCurrentOwner();
+        startSync = isCurrent() && this.actionQueue.getCurrentOwnerStorageLoadState() === 'loaded';
+      }
+    } catch (error) {
+      this.logger.warn('Historical position recovery did not complete', error);
+      if (isCurrent() && !this.manualSyncResult()) {
+        this.manualSyncResult.set({ title: '位置仍待核对', message: '本地记录仍保留，请重新读取队列后再试。' });
+      }
+    } finally {
+      this.isRecoveringHistoricalPosition.set(false);
+      release();
+      if (startSync && isCurrent()) this.actionQueue.notifyCommittedLocalMutation();
+    }
+  }
+
   /**
    * 队列诊断：两个队列分别显示实际条目，旧版隔离证据单独列出。
    * 归档只是“证据已核对并留存”，绝不在 UI 上表述为云端同步成功。
    */
   async loadQueueDiagnostics(options: { preserveExportedDigests?: boolean } = {}): Promise<void> {
+    void this.loadHistoricalPositionChoices();
     const generation = ++this.legacyReviewLoadGeneration;
     const owner = this.authService.currentUserId();
     const legacyDeviceReview = this.readLegacyDeviceReviewState();

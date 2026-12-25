@@ -306,3 +306,7 @@ The real Dashboard queue center now has `dashboard/queue-storage`, `queue-storag
 - `dashboard/review-sync-result` mounts the memory-only result directly and does not execute reconciliation or queue processing.
 - `dashboard/resync-timeout-before` and `dashboard/resync-timeout-result` cover the separate conflict-tab 重新读取云端 action and its bounded unconfirmed result; this read-only refresh does not claim to retry queue evidence.
 - `demo-dashboard-preview.component.spec.ts` verifies the prominent sync button interaction, direct result link, bounded conflict-refresh transition, and zero network or durable-storage calls.
+
+## Historical task position recovery preview
+
+The real Dashboard renders the recovery choice at dashboard/queue-position-recovery. Select **恢复拖动位置** to apply the fixture action in memory and show the local-save result. The dashboard/queue-position-recovery-result fixture opens the result directly. Both fixtures use the same production component with a memory-only recovery service.

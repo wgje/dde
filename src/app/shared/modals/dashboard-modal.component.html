@@ -606,6 +606,21 @@
             </button>
           </section>
         }
+        @if (historicalPositionChoices().length) {
+          <section class="conflict-notice" data-testid="historical-position-recovery">
+            @for (choice of historicalPositionChoices(); track choice.intentIdentity) {
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <span class="min-w-0 break-words">{{ choice.projectName }} · {{ choice.taskTitle }}</span>
+                <button type="button" class="conflict-button conflict-button--secondary"
+                  [disabled]="isRecoveringHistoricalPosition() || isQueueRechecking() || isProcessing()"
+                  [attr.aria-label]="'恢复拖动位置：' + choice.taskTitle"
+                  (click)="recoverHistoricalPosition(choice.intentIdentity)">
+                  {{ isRecoveringHistoricalPosition() ? '正在恢复…' : '恢复拖动位置' }}
+                </button>
+              </div>
+            }
+          </section>
+        }
         @if (legacyDeviceReviewVisible()) {
           <div class="legacy-device-row" data-testid="legacy-device-review-row">
             <span class="legacy-device-label">本机旧记录</span>

@@ -10,7 +10,7 @@ import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
 import type { Project } from '../models';
 import type { QueuedAction } from './action-queue.types';
 import { commitLocalMutation, type LocalMutationCommitRuntime } from './local-mutation-commit';
-import { buildHistoricalTaskPositionRecovery, historicalTaskPositionRecoveryBaseline } from './queue-backup-local-mutation-recovery.helpers';
+import { buildHistoricalTaskPositionRecovery, historicalTaskPositionRecoveryBaseline, planHistoricalTaskPositionPatch } from './queue-backup-local-mutation-recovery.helpers';
 import { localBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
 import { getLocalBackupUiRestoreQuiescenceSentinelStorageKey } from './local-backup-ui-restore-writer-quiescence-tracker';
 
@@ -18,9 +18,15 @@ export type LocalMutationStartupRecoveryResult =
   | { status: 'CLEAR'; recovered: boolean }
   | { status: 'HOLD'; reason: string };
 
-type HistoricalPositionRecoveryResult =
+export type HistoricalPositionRecoveryResult =
   | { status: 'committed'; queueReady: boolean }
   | { status: 'held'; reason: string };
+
+export interface HistoricalPositionRecoveryChoice {
+  intentIdentity: string;
+  taskTitle: string;
+  projectName: string;
+}
 
 interface HistoricalPositionRecoveryInput {
   ownerUserId: string;
@@ -28,7 +34,7 @@ interface HistoricalPositionRecoveryInput {
   /** Caller scope, such as the current settings dialog and owner session. */
   isCurrent(): boolean;
   /** Prove absence of relevant RetryQueue work under the same writer barrier. */
-  verifyRetryScopeClear(projectId: string, taskId: string): Promise<boolean>;
+  verifyRetryScopeClear(projectId: string, taskId: string, isWriterCurrent: () => boolean): Promise<boolean>;
   snapshots: Pick<LocalMutationCommitRuntime, 'reserve' | 'commit'>;
 }
 
@@ -65,6 +71,43 @@ export class LocalMutationStartupRecoveryService {
   private readonly auth = inject(AuthService);
   private readonly queue = inject(QueueBackupService);
   private readonly log = inject(LoggerService).category('LocalMutationRecovery');
+
+  async listHistoricalPositionRecoveryChoices(ownerUserId: string): Promise<HistoricalPositionRecoveryChoice[]> {
+    if (!ownerUserId || this.auth.currentUserId() !== ownerUserId || typeof indexedDB === 'undefined') return [];
+    const authFence = this.auth.captureAuthIdentityFence();
+    const authority = new SnapshotDurableAuthority({ indexedDB, ownerUserId });
+    try {
+      const [current, inspection, journal] = await Promise.all([
+        authority.readCommittedCurrent(ownerUserId),
+        this.queue.inspectLocalMutationJournalForReload(ownerUserId),
+        this.queue.readCompleteLocalMutationJournal(ownerUserId),
+      ]);
+      if (!current || !journal || inspection.status !== 'pending'
+        || this.auth.currentUserId() !== ownerUserId || this.auth.captureAuthIdentityFence() !== authFence) return [];
+      const envelope = JSON.parse(current.payload) as { projects?: Project[] };
+      if (!Array.isArray(envelope.projects)) return [];
+      const eligible = inspection.entries.filter(entry => entry.disposition === 'historical-committed-retained'
+        && entry.currentCandidateId === current.candidateId && entry.currentOrdinal === current.ordinal);
+      const byIdentity = new Map(journal.entries.map(entry => [entry.intentIdentity, entry]));
+      const existingRecovery = new Set(journal.entries.map(entry => entry.intent.baseline));
+      const choices: HistoricalPositionRecoveryChoice[] = [];
+      for (const entry of eligible) {
+        const original = byIdentity.get(entry.intentIdentity);
+        if (!original || existingRecovery.has(historicalTaskPositionRecoveryBaseline(original.intentIdentity))
+          || original.intent.actions[0]?.retryQueueSupersessions?.length) continue;
+        const project = envelope.projects.find(item => item?.id === original.intent.projectIds[0]);
+        const plan = project && planHistoricalTaskPositionPatch(original, project, ownerUserId);
+        if (project && plan) choices.push({
+          intentIdentity: original.intentIdentity, taskTitle: plan.currentTask.title, projectName: project.name,
+        });
+      }
+      return choices;
+    } catch {
+      return [];
+    } finally {
+      authority.close();
+    }
+  }
 
   /** Explicit recovery of a selected drag. Startup itself never creates replacement actions. */
   async recoverHistoricalTaskPosition(input: HistoricalPositionRecoveryInput): Promise<HistoricalPositionRecoveryResult> {
@@ -135,7 +178,7 @@ export class LocalMutationStartupRecoveryService {
       const dead = witness.deadLetters.status === 'verified-present' ? witness.deadLetters.items : [];
       if (pending.some(candidate => touchesRecoveryScope(candidate, recovery.project.id, action.entityId))
         || dead.some(item => touchesRecoveryScope(item.action, recovery.project.id, action.entityId))
-        || !await input.verifyRetryScopeClear(recovery.project.id, action.entityId)
+        || !await input.verifyRetryScopeClear(recovery.project.id, action.entityId, isCurrent)
         || !isCurrent()) return held('related-operations-unconfirmed');
 
       const result = await commitLocalMutation({
