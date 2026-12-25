@@ -242,7 +242,7 @@ export function registerSimpleSyncResumeProjectDeleteSpecs(
       vi.useRealTimers();
     });
 
-    it('挂起恢复期间触发 recoverAfterResume 时应吸收旧计时器', async () => {
+    it('轻量恢复先完成交互路径，并保留已安排的可达性探测', async () => {
       vi.useFakeTimers();
       startRuntime();
       mockSupabase.probeReachability.mockResolvedValue(true);
@@ -255,10 +255,13 @@ export function registerSimpleSyncResumeProjectDeleteSpecs(
         force: true,
         sessionValidated: true,
       });
+      expect(mockSupabase.probeReachability).not.toHaveBeenCalled();
+      expect(mockRealtimePolling.resumeTransport).toHaveBeenCalledOnce();
+
       await vi.runAllTimersAsync();
 
-      expect(mockSupabase.probeReachability).not.toHaveBeenCalled();
-      expect(mockRealtimePolling.resumeTransport).toHaveBeenCalledTimes(1);
+      expect(mockSupabase.probeReachability).toHaveBeenCalledOnce();
+      expect(mockRealtimePolling.resumeTransport).toHaveBeenCalledTimes(2);
       vi.useRealTimers();
     });
 
