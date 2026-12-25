@@ -440,7 +440,7 @@ export class DockCloudSyncService implements OnDestroy {
 
     try {
       const routineTasks = await this.loadRoutineTasksForHydration(userId);
-      if (this.isDestroyed) return;
+      if (this.isDestroyed || !this.isCurrentUser(userId)) return;
       if (routineTasks.length === 0) return;
       cb.updateDailySlots(prev => this.mergeRoutineTasksIntoSlots(prev, routineTasks));
     } catch (rawError) {
