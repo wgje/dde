@@ -51,6 +51,18 @@ describe('Sentry actionable failure filtering', () => {
     })).not.toBeNull();
   });
 
+  it('reports terminal boot module failures while filtering the same error outside terminal startup', () => {
+    const failure = { exception: { values: [{
+      type: 'TypeError',
+      value: 'Failed to fetch dynamically imported module: https://nanoflow.pages.dev/chunk-ABC.js',
+    }] } };
+    const context = { component: 'main', mechanism: 'startup-module-fetch-failed' };
+
+    expect(sanitizeBeforeSendEvent({ ...failure, extra: { ...context, isFatal: true } })).not.toBeNull();
+    expect(sanitizeBeforeSendEvent({ ...failure, extra: { ...context, isFatal: false } })).toBeNull();
+    expect(sanitizeBeforeSendEvent({ ...failure, extra: { component: 'main', isFatal: true } })).toBeNull();
+  });
+
   it('removes inherited business context from a local persistence issue at serialization', () => {
     const event = sanitizeBeforeSendEvent({
       message: 'Local durable mutation failed',
