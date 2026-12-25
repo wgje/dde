@@ -230,7 +230,7 @@ describe('real sidebar preview', () => {
       expect(parseFloat(style.height)).toBeCloseTo(44, 0);
       expect(style.borderTopWidth).toBe('0px');
       expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(style.backgroundColor);
-      expect(sync.textContent).toContain('3 项待核对');
+      expect(sync.textContent).toContain('4 项待核对');
       expect(sync.closest('[data-testid="sidebar-sync-summary"]')).not.toBeNull();
       expect(sync.closest('[data-testid="sidebar-support-stack"]')).toBeNull();
       expect(view.nativeElement.querySelector('[data-testid="workspace-settings-button"]')).not.toBeNull();
@@ -246,6 +246,7 @@ describe('real sidebar preview', () => {
     try {
       const feedback = view.componentInstance.feedback;
       feedback.legacyReviewCount.set(0);
+      feedback.deadLetterQueue.set([]);
       feedback.accountId.set('preview-user');
       feedback.syncState.update(value => ({ ...value, pendingCount: 0 }));
       feedback.setRetryQueueProjection('ready', 2);
@@ -268,6 +269,7 @@ describe('real sidebar preview', () => {
     try {
       const feedback = view.componentInstance.feedback;
       feedback.legacyReviewCount.set(0);
+      feedback.deadLetterQueue.set([]);
       feedback.accountId.set('preview-user');
       feedback.syncState.update(value => ({
         ...value,
@@ -304,7 +306,7 @@ describe('real sidebar preview', () => {
       expect(summary).not.toBeNull();
       expect(summary.classList.contains('sidebar-summary')).toBe(true);
       expect(parseFloat(getComputedStyle(summary).height)).toBeCloseTo(44, 0);
-      expect(summary.textContent).toContain('3 项待核对');
+      expect(summary.textContent).toContain('4 项待核对');
       expect(container.querySelector('[data-testid="sync-status-embedded-panel"]')).toBeNull();
       expect(container.querySelector('[data-testid="sync-status-export-safety-package-legacy-review"]')).toBeNull();
       expect(container.querySelector('[data-testid="sync-status-export-focus-conflict"]')).toBeNull();

@@ -25,14 +25,14 @@ describe('real feedback safe fixtures',()=>{
     expect(parseFloat(style.height)).toBeCloseTo(44, 0);
     expect(style.borderTopWidth).toBe('0px');
     expect(['transparent', 'rgba(0, 0, 0, 0)']).toContain(style.backgroundColor);
-    expect(summary!.textContent).toContain('3 项待核对');
+    expect(summary!.textContent).toContain('4 项待核对');
     const label = summary!.querySelector('.sidebar-summary-label') as HTMLElement;
     expect(parseFloat(getComputedStyle(label).fontSize)).toBeCloseTo(13, 0);
     expect(getComputedStyle(label).fontWeight).toBe('500');
     expect(f.nativeElement.querySelector('[data-testid=sync-status-export-safety-package-legacy-review]')).toBeNull();f.destroy();});
  it('shows owner-scoped retry backlog in the mobile sidebar row when the cached counter is stale',async()=>{
   const f=await render('mobile-sync-review');const sync=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;const memory=f.componentInstance.memory;
-  memory.legacyReviewCount.set(0);memory.accountId.set('preview-user');memory.syncState.update(value=>({...value,pendingCount:0}));memory.setRetryQueueProjection('ready',2);f.detectChanges();
+  memory.legacyReviewCount.set(0);memory.deadLetterQueue.set([]);memory.accountId.set('preview-user');memory.syncState.update(value=>({...value,pendingCount:0}));memory.setRetryQueueProjection('ready',2);f.detectChanges();
   const summary=f.nativeElement.querySelector('[data-testid=sync-status-sidebar-summary]') as HTMLButtonElement;
   expect(memory.getOwnerItemsSnapshot('preview-user').status).toBe('ready');expect(sync.pendingCount()).toBe(0);expect(sync.retryQueuePendingCount()).toBe(2);expect(sync.pendingSyncTotal()).toBe(2);expect(sync.sidebarSummaryText()).toBe('2 项待同步');
   expect(summary.textContent).toContain('2 项待同步');expect(summary.querySelector('.sidebar-summary-dot')?.classList.contains('bg-stone-400')).toBe(true);
@@ -71,7 +71,7 @@ describe('real feedback safe fixtures',()=>{
  });
  it('shows quiet background waiting when the notice is stale and active background while processing',async()=>{
   const f=await render('mobile-sync-review');const memory=f.componentInstance.memory;const sync=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;
-  memory.legacyReviewCount.set(0);memory.accountId.set('preview-user');memory.syncState.update(value=>({...value,pendingCount:0,isSyncing:false,backgroundSyncNotice:RECOVERABLE_SYNC_ERROR_MESSAGES.PARTIAL_RETRY_HANDOFF}));f.detectChanges();
+  memory.legacyReviewCount.set(0);memory.deadLetterQueue.set([]);memory.accountId.set('preview-user');memory.syncState.update(value=>({...value,pendingCount:0,isSyncing:false,backgroundSyncNotice:RECOVERABLE_SYNC_ERROR_MESSAGES.PARTIAL_RETRY_HANDOFF}));f.detectChanges();
   const summary=f.nativeElement.querySelector('[data-testid=sync-status-sidebar-summary]') as HTMLButtonElement;
   expect(sync.isBackgroundRetrying()).toBe(false);expect(sync.sidebarSummaryText()).toBe('后台同步待确认');expect(summary.textContent).toContain('后台同步待确认');expect(summary.textContent).not.toContain('后台同步中');expect(summary.textContent).not.toContain('已保存到云端');
   memory.isProcessing.set(true);f.detectChanges();expect(sync.isBackgroundRetrying()).toBe(true);expect(sync.sidebarSummaryText()).toBe('后台同步中');expect(summary.textContent).toContain('后台同步中');f.destroy();

@@ -550,7 +550,9 @@ export class SyncStatusComponent {
     if (this.isSyncing()) return '同步中';
     if (this.queueFrozen()) return '队列已暂停';
     if (this.conflictCount() > 0) return `${this.conflictCount()} 个冲突待处理`;
-    if (this.legacyReviewCount() > 0) return `${this.legacyReviewCount()} 项待核对`;
+    const deadLettersNeedingReview = this.deadLetterCount() - this.actionableDeadLetterFailureCount();
+    const reviewCount = this.legacyReviewCount() + deadLettersNeedingReview;
+    if (reviewCount > 0) return `${reviewCount} 项待核对`;
     if (this.legacyReviewProjectionHasError()) return '同步错误';
     if (this.actionableDeadLetterFailureCount() > 0) {
       return `${this.actionableDeadLetterFailureCount()} 项同步失败`;
