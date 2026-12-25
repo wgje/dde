@@ -329,8 +329,16 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
         continue;
       }
       runtime.processedCount++;
+      const successesBeforeItem = runtime.successfulReplayCount;
       const result = await this.processQueueSliceItem(runtime, item);
-      if (projectScopeId && this.findPersistedItemByQueueId(item.id)?.lastFailure?.remoteOutcome === 'unknown') deferredProjectIds.add(projectScopeId);
+      // Confirmed items can retain their old failure until the slice persists removal.
+      if (
+        projectScopeId
+        && runtime.successfulReplayCount === successesBeforeItem
+        && this.findPersistedItemByQueueId(item.id)?.lastFailure?.remoteOutcome === 'unknown'
+      ) {
+        deferredProjectIds.add(projectScopeId);
+      }
       if (result === 'defer-entity' || result === 'defer-project') {
         this.deferredRetrySchedule.markQueueSliceSuppressed(runtime, deferredProjectIds, result === 'defer-project' ? projectScopeId : null);
         continue;

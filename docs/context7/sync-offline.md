@@ -562,3 +562,6 @@ The fresh read is accepted only when the matching remote connection's `updatedAt
 Offline command replay validates every owner-scoped command row before building the dependency frontier. Malformed, duplicate-identity, or otherwise invalid rows are retained in an owner quarantine with their raw record; if that quarantine write fails, the drain stops before dispatching further commands. Valid independent branches may still replay after quarantine succeeds, and an invalid row never grants a dependency ACK.
 
 Invalid-row quarantine keys include the original row key and update timestamp so a repeated drain is idempotent while a changed raw row remains separately exportable.
+
+
+Unknown outcome 对账成功的队列项在当前切片立即视为已处理，避免旧失败状态在持久删除前重复压住后续同项目操作；真正未知的项目继续 fail-closed。
