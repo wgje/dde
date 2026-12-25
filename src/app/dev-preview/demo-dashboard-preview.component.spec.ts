@@ -766,7 +766,7 @@ describe('DemoDashboardPreviewComponent', () => {
       await fixture.whenStable();
       fixture.detectChanges();
 
-      expect(reload).toHaveBeenCalledOnce();
+      expect(reload).toHaveBeenCalledExactlyOnceWith({ recoverPendingRemovals: true });
       expect(dashboard.queueStorageReady()).toBe(true);
       expect(element.querySelector('[data-testid="conflict-queue-unknown-summary"]')).toBeNull();
       expect(element.querySelector('[data-testid="conflict-aligned-summary"]')).toBeTruthy();

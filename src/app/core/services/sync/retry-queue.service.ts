@@ -264,6 +264,67 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     );
   }
 
+  override async reloadFromStorageForCurrentOwner(
+    options?: { recoverPendingRemovals?: boolean },
+  ): Promise<void> {
+    const ownerUserId = this.getCurrentOwnerUserId();
+    const authFence = this.authService.captureAuthIdentityFence?.();
+    await super.reloadFromStorageForCurrentOwner();
+    const blocked = this.pendingRemovalLoadBlock;
+    if (!options?.recoverPendingRemovals || !blocked || blocked.ownerUserId !== ownerUserId || !authFence) return;
+
+    const token = this.captureStorageLoadToken();
+    const isCurrent = () => this.pendingRemovalLoadBlock === blocked
+      && this.isOwnerSessionCurrent(blocked)
+      && this.isStorageLoadTokenCurrent(token)
+      && this.authService.captureAuthIdentityFence?.() === authFence;
+    const recovered = await localBackupUiRestoreWriterQuiescence.runAsync(
+      ownerUserId, 'retry-queue', () => this.recoverInterruptedRemovals(ownerUserId, isCurrent),
+    );
+    if (recovered && isCurrent()) {
+      await super.reloadFromStorageForCurrentOwner();
+    }
+  }
+
+  private async recoverInterruptedRemovals(ownerUserId: string, isCurrent: () => boolean): Promise<boolean> {
+    if (!isCurrent()) return false;
+    const requiresLease = this.isSyncWriterLeaseRequired();
+    const lease = requiresLease ? await this.acquireSyncWriterLease() : null;
+    const canWrite = () => isCurrent() && !lease?.signal?.aborted;
+    try {
+      if (!canWrite() || (requiresLease && (!lease || lease.mode === 'memory-only'))) return false;
+      return await this.runQueueMutation(async () => {
+        if (!canWrite() || this.getPersistedItems().length > 0) return false;
+
+        const db = await this.initDb();
+        const durable = db ? await this.readPersistedItems(db) : null;
+        if (!durable || !canWrite()) return false;
+
+        this.loadPersistedRemovalFences();
+        const tokens = this.capturePendingLocalRemovalTokens();
+        const prefix = ownerUserId + '\u0000';
+        if (tokens.size === 0 || [...tokens.keys()].some(key => !key.startsWith(prefix))) return false;
+
+        const mirror = this.readRawLocalStorageItemsForPendingConfirmation();
+        if (!mirror || !this.prepareInterruptedRemovalWrite(durable)) return false;
+        const retained = [...durable, ...mirror].filter(item => item?.sourceUserId === ownerUserId
+          && this.isCapturedPendingLocalRemovalCurrent(tokens, prefix + item.id)
+          && this.isRetryQueueItemLocallyRemoved(item));
+        // Retain an exportable, owner-bound copy before resuming the interrupted local removal.
+        if (!retained.every(item => canWrite()
+          && this.quarantineLegacyRetryItem(item as RetryQueueItem, 'unconfirmed-local-removal', false))) {
+          return false;
+        }
+        return canWrite() && await this.persistNow();
+      });
+    } catch (error) {
+      this.logger.warn('RetryQueue interrupted local removal remains unconfirmed', error);
+      return false;
+    } finally {
+      if (lease) await lease.release().catch(() => undefined);
+    }
+  }
+
   protected override saveToStorage(options?: { reportFailure?: boolean }): void {
     super.saveToStorage(options);
   }

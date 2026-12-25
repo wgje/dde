@@ -1074,6 +1074,52 @@ describe('DisasterBackupService', () => {
     expect(localStorage.getItem(key)).toBe(raw);
   });
 
+  it('exports a recovered removal as historical evidence with its settled fence', async () => {
+    const owner = 'user-1';
+    const item: RetryQueueItem = {
+      id: crypto.randomUUID(),
+      type: 'task',
+      operation: 'upsert',
+      data: { id: crypto.randomUUID(), content: 'original pending edit' } as RetryQueueItem['data'],
+      projectId: crypto.randomUUID(),
+      sourceUserId: owner,
+      operationId: crypto.randomUUID(),
+      createdAt: Date.now(),
+      retryCount: 2,
+    };
+    const fence = {
+      schemaVersion: 1,
+      ownerUserId: owner,
+      queueId: item.id,
+      digest: 'd'.repeat(64),
+      generation: 1,
+      state: 'settled' as const,
+      recordedAt: Date.now(),
+    };
+    const key = buildRetryQueueRemovalFenceStorageKey(fence);
+    const reviewKey = 'nanoflow.retry-queue.legacy-review.' + owner;
+    const review = {
+      item, ownerUserId: owner, reason: 'unconfirmed-local-removal',
+      quarantinedAt: new Date().toISOString(),
+    };
+    const rawFence = JSON.stringify(fence);
+    const rawReview = JSON.stringify([review]);
+    localStorage.setItem(key, rawFence);
+    localStorage.setItem(reviewKey, rawReview);
+
+    const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 0,
+    });
+    const { localState } = JSON.parse(await blob.text()) as BackupData;
+    expect(localState?.legacyRetryReview).toEqual([review]);
+    expect(localState?.retryQueue ?? []).not.toContainEqual(item);
+    expect(localState?.retryQueueRemovalFenceJournal?.entries).toContainEqual({
+      source: 'per-key', storageKey: key, raw: rawFence, record: fence,
+    });
+    expect(localStorage.getItem(reviewKey)).toBe(rawReview);
+    expect(localStorage.getItem(key)).toBe(rawFence);
+  });
+
   it('keeps an ActionQueue supersession reservation on the exported RetryQueue row', async () => {
     const owner = 'user-1';
     const itemId = '11111111-1111-4111-8111-111111111111';

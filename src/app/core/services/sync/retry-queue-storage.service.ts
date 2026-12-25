@@ -9,6 +9,7 @@ import {
 } from '../../../../services/local-backup-ui-restore-writer-quiescence-tracker';
 import {
   buildMutationFingerprint,
+  buildStrictJsonMirrorSignature,
   buildStructuredMutationFingerprint,
   inspectRetryQueueValueDescriptors,
   minifyItem as minifyItemPure,
@@ -826,6 +827,28 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         return false;
       }
     }
+  }
+
+  protected prepareInterruptedRemovalWrite(durable: PersistedRetryQueueItem[]): boolean {
+    const mirror = this.readLocalStorageEnvelope({ logErrors: false });
+    if (mirror?.idbFallbackProof !== undefined) {
+      if (!this.readIdbFallbackEnvelopeSnapshot()) return false;
+      // The fallback writer replaces the entire mirror. Prove that it has no independent rows,
+      // including rows for other owners, before using the normal IDB readback path.
+      const signature = (item: PersistedRetryQueueItem) => buildStrictJsonMirrorSignature(this.minifyItem(item as RetryQueueItem));
+      const prior = new Map(durable.map(item => [item.id, signature(item)]));
+      if (prior.size !== durable.length || !this.validateStorageQueueIds(mirror.items as RetryQueueItem[])
+        || mirror.items.length !== durable.length || mirror.items.some(item => {
+          const expected = prior.get(item.id);
+          return !expected || expected !== signature(item);
+        })) return false;
+    }
+    // A blocked startup has not installed the IndexedDB preimage needed by the mirror writer.
+    // Capture it from the authoritative read, not from the potentially older mirror.
+    this.rememberDurableOperations(durable, []);
+    return !mirror || this.localStorageMirrorMatchesObservedPredecessor(
+      mirror, this.durableOperationByQueueId, this.durablePayloadByQueueId,
+    );
   }
 
   private refreshLocalStorageMirrorAfterIdbCommit(

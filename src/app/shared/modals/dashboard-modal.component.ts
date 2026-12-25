@@ -870,7 +870,7 @@ export class DashboardModalComponent implements OnInit {
       reloadFromStorageForCurrentOwner?: () => Promise<void>;
     };
     const retryQueueSource = this.retryQueue as unknown as {
-      reloadFromStorageForCurrentOwner?: () => Promise<void>;
+      reloadFromStorageForCurrentOwner?: (options: { recoverPendingRemovals: boolean }) => Promise<void>;
     };
     const needsActionReload = !this.actionQueueStorageReady();
     const needsRetryReload = !this.retryQueueProjectionReady();
@@ -895,7 +895,7 @@ export class DashboardModalComponent implements OnInit {
     this.manualSyncResult.set(null);
     try {
       if (needsRetryReload && !this.retryQueueProjectionReady()) {
-        await retryQueueSource.reloadFromStorageForCurrentOwner!.call(this.retryQueue);
+        await retryQueueSource.reloadFromStorageForCurrentOwner!.call(this.retryQueue, { recoverPendingRemovals: true });
         if (!isCurrent()) return;
         if (this.isQueueProcessorBusy()) {
           this.setQueueRecheckPaused();

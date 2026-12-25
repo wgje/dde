@@ -313,6 +313,18 @@ async function createLoadedHarness(expectedItems: number): Promise<RetryQueueSer
   return created;
 }
 
+async function restartWithInterruptedRemoval(original: RetryQueueServiceSpecHarness): Promise<RetryQueueServiceSpecHarness> {
+  await original.service.closeStorageConnections();
+  const restarted = createRetryQueueServiceSpecHarness({
+    clearLocalStorage: false,
+    initDb: openRetryQueueDb,
+    useRealLoadFromStorage: true,
+  });
+  harnesses.push(restarted);
+  await restarted.storageInitializationPromise;
+  return restarted;
+}
+
 async function runLoadTimeRemovalReplacementRace(
   replacementItem: RetryQueueItem,
 ): Promise<RetryQueueItem[]> {
@@ -1322,6 +1334,99 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
     if (!reloadFailed) {
       expect(harness.service.getItems().map(item => item.id)).not.toContain(itemA.id);
     }
+  });
+
+  it.each([false, true])('rechecks a blocked removal with fallback=%s after retaining evidence', async withFallback => {
+    const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
+    const unrelated = createItem(crypto.randomUUID(), crypto.randomUUID());
+    await seedRetryQueueDb([removed, unrelated]);
+    writeLocalMirror([removed, unrelated]);
+    const original = await createLoadedHarness(2);
+    original.service.removeByEntityId(removed.data.id);
+    if (withFallback) {
+      const writer = original.service as unknown as { saveToStorageSync(): void };
+      writer.saveToStorageSync();
+      expect(readLocalMirror()).toHaveProperty('idbFallbackProof');
+    }
+    const harness = await restartWithInterruptedRemoval(original);
+    expect(harness.service.getOwnerItemsSnapshot(OWNER)).toEqual({ status: 'unknown' });
+
+    await harness.service.reloadFromStorageForCurrentOwner({ recoverPendingRemovals: true });
+
+    const expectedUnrelatedRow = expect.objectContaining({
+      id: unrelated.id, operationId: unrelated.operationId, sourceUserId: OWNER,
+      data: expect.objectContaining({ id: unrelated.data.id, content: 'original content' }),
+    });
+    expect(harness.service.getOwnerItemsSnapshot(OWNER)).toEqual({ status: 'ready', items: [expectedUnrelatedRow] });
+    expect(await readRetryQueueDb()).toEqual([expectedUnrelatedRow]);
+    expect(readLocalMirror().items).toEqual([expectedUnrelatedRow]);
+    const evidence = JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review.' + OWNER) ?? '[]');
+    expect(evidence).toContainEqual(expect.objectContaining({
+      item: removed, reason: 'unconfirmed-local-removal', ownerUserId: OWNER,
+    }));
+    expect(harness.handler.pushTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps the durable removal row and fence when review evidence cannot be read back', async () => {
+    const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
+    await seedRetryQueueDb([removed]);
+    writeLocalMirror([removed]);
+    const original = await createLoadedHarness(1);
+    original.service.removeByEntityId(removed.data.id);
+    const harness = await restartWithInterruptedRemoval(original);
+    const setItem = localStorage.setItem.bind(localStorage);
+    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key !== 'nanoflow.retry-queue.legacy-review.' + OWNER) setItem(key, value);
+    });
+
+    await harness.service.reloadFromStorageForCurrentOwner({ recoverPendingRemovals: true });
+
+    expect(harness.service.getOwnerItemsSnapshot(OWNER)).toEqual({ status: 'unknown' });
+    expect(await readRetryQueueDb()).toEqual([removed]);
+    expect(readLocalMirror().items).toEqual([removed]);
+    expect(harness.handler.pushTask).not.toHaveBeenCalled();
+  });
+
+  it('preserves a divergent mirror during an explicit removal recheck', async () => {
+    const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
+    const newer = { ...removed, data: { ...removed.data, content: 'newer edit in mirror' } } as RetryQueueItem;
+    await seedRetryQueueDb([removed]);
+    writeLocalMirror([removed]);
+    const original = await createLoadedHarness(1);
+    original.service.removeByEntityId(removed.data.id);
+    const harness = await restartWithInterruptedRemoval(original);
+    writeLocalMirror([newer]);
+
+    await harness.service.reloadFromStorageForCurrentOwner({ recoverPendingRemovals: true });
+
+    expect(harness.service.getOwnerItemsSnapshot(OWNER)).toEqual({ status: 'unknown' });
+    expect(await readRetryQueueDb()).toEqual([removed]);
+    expect(readLocalMirror().items).toEqual([newer]);
+    expect(harness.handler.pushTask).not.toHaveBeenCalled();
+  });
+
+  it('does not archive or remove the previous owner row when the account switches during recheck', async () => {
+    const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
+    await seedRetryQueueDb([removed]);
+    writeLocalMirror([removed]);
+    const original = await createLoadedHarness(1);
+    original.service.removeByEntityId(removed.data.id);
+    const harness = await restartWithInterruptedRemoval(original);
+    const reader = harness.service as unknown as {
+      readPersistedItems(db: IDBDatabase): Promise<RetryQueueItem[] | null>;
+    };
+    vi.spyOn(reader, 'readPersistedItems').mockImplementationOnce(async () => {
+      harness.authServiceMock.currentUserId.mockReturnValue('other-user');
+      harness.authServiceMock.captureAuthIdentityFence.mockReturnValue('other-auth-fence');
+      return [removed];
+    });
+
+    await harness.service.reloadFromStorageForCurrentOwner({ recoverPendingRemovals: true });
+
+    expect(await readRetryQueueDb()).toEqual([removed]);
+    expect(readLocalMirror().items).toEqual([removed]);
+    expect(localStorage.getItem('nanoflow.retry-queue.legacy-review.' + OWNER)).toBeNull();
+    expect(harness.handler.pushTask).not.toHaveBeenCalled();
   });
 
   it('admits an unrelated task update while preserving a retry row with an unconfirmed removal', async () => {
