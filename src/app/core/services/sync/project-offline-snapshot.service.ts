@@ -83,6 +83,8 @@ interface PreparedOfflineSnapshotWrite {
   payload: string;
   savedAt: string;
   requestId: number;
+  /** Fence ordinary checkpoints across deferred writes and account A-B-A. */
+  checkpointAuthFence?: string;
   /** Runtime auth incarnation, never a persisted or caller-supplied approval. */
   localMutationAuthFence?: string;
   /** Durable admission captured BEFORE any quiescence/lease wait; reused verbatim on retry. */
@@ -370,6 +372,7 @@ export class ProjectOfflineSnapshotService {
     ownerUserId?: string | null,
     localMutationIntent?: QueueBackupLocalMutationSnapshotMarker,
   ): PreparedOfflineSnapshotWrite {
+    const checkpointAuthFence = localMutationIntent ? undefined : this.authService?.captureAuthIdentityFence?.();
     const cleanedProjects = projects.map(project => normalizeOfflineSnapshotProjectPure(project));
     const snapshotOwnerUserId = ownerUserId
       ?? this.authService?.currentUserId()
@@ -398,6 +401,7 @@ export class ProjectOfflineSnapshotService {
       ownerUserId: snapshotOwnerUserId,
       payload,
       savedAt,
+      checkpointAuthFence,
       requestId: this.writeOrder.capture(snapshotOwnerUserId, payload, savedAt),
     };
   }
@@ -444,7 +448,7 @@ export class ProjectOfflineSnapshotService {
       );
     try { await persist; }
     catch (error) {
-      this.writeOrder.markFailure(snapshot.requestId, error instanceof OfflineSnapshotWriteDeferredError ? 'superseded'
+      this.writeOrder.markFailure(snapshot.requestId, error instanceof OfflineSnapshotWriteDeferredError && error.reason !== 'owner-retired' ? 'superseded'
         : error instanceof LocalBackupUiRestoreWriterPausedError ? 'writer-paused' : 'write-failed');
       throw error;
     }
@@ -531,8 +535,14 @@ export class ProjectOfflineSnapshotService {
   ): Promise<void> {
     void options.requireIndexedDB;
     const { ownerUserId, payload, savedAt } = rawSnapshot;
+    const checkpointCurrent = () => rawSnapshot.checkpointAuthFence === undefined
+      || this.authService?.captureAuthIdentityFence?.() === rawSnapshot.checkpointAuthFence;
+    const assertCheckpointCurrent = () => {
+      if (!checkpointCurrent()) throw new OfflineSnapshotWriteDeferredError('owner-retired');
+    };
 
     if (rawSnapshot.authorityReservation === undefined) rawSnapshot.authorityReservation = await this.admitSnapshotAttempt(rawSnapshot);
+    assertCheckpointCurrent();
     const admission = rawSnapshot.authorityReservation;
     let indexedDbSaved = false;
     let mirrorStatus: 'mirrored' | 'mirror-unavailable' | 'skipped-newer-current' = 'mirror-unavailable';
@@ -544,12 +554,15 @@ export class ProjectOfflineSnapshotService {
           await this.saveSnapshotToIDB(payload, ownerUserId, admission, () => {
             try { this.assertLocalMutationAuthFence(rawSnapshot); return true; } catch { return false; }
           });
+        } else if (rawSnapshot.checkpointAuthFence !== undefined) {
+          await this.saveSnapshotToIDB(payload, ownerUserId, admission, checkpointCurrent);
         } else {
           await this.saveSnapshotToIDB(payload, ownerUserId, admission);
         }
         indexedDbSaved = true;
-        mirrorStatus = await this.mirrorCommittedSnapshot(admission);
+        mirrorStatus = await this.mirrorCommittedSnapshot(admission, checkpointCurrent);
       } catch (error) {
+        assertCheckpointCurrent();
         // A superseded/older attempt must NEVER touch the localStorage mirror: the newer committed
         // realm owns it, and a late write here would clobber that newer image.
         if (error instanceof OfflineSnapshotWriteDeferredError && error.reason === 'superseded') throw error;
@@ -560,6 +573,7 @@ export class ProjectOfflineSnapshotService {
     }
 
     if (indexedDbSaved) {
+      assertCheckpointCurrent();
       // The durable receipt/candidate/current lineage verifies; the mirror was published only inside
       // the authoritative CAS transaction. No second, unprotected localStorage write may follow it.
       this.recordOfflineSnapshotWriteAudit(ownerUserId, savedAt, {
@@ -580,6 +594,7 @@ export class ProjectOfflineSnapshotService {
     if (!this.admissionUnavailable && await this.ownerHasDurableCandidate(ownerUserId, rawSnapshot)) {
       throw new OfflineSnapshotWriteDeferredError('superseded');
     }
+    assertCheckpointCurrent();
     const localFallbackSaved = this.saveSnapshotToLocalStorage(payload, ownerUserId);
     if (localFallbackSaved) {
       this.recordOfflineSnapshotWriteAudit(ownerUserId, savedAt, {
@@ -607,12 +622,13 @@ export class ProjectOfflineSnapshotService {
   }
   private async mirrorCommittedSnapshot(
     admission: SnapshotAuthorityReservation,
+    canPublish: () => boolean,
   ): Promise<'mirrored' | 'mirror-unavailable' | 'skipped-newer-current'> {
     const authority = this.getAdmissionAuthority();
     if (!authority) return 'mirror-unavailable';
     try {
       const result = await authority.mirrorCurrent(admission, (candidatePayload) =>
-        this.saveSnapshotToLocalStorage(candidatePayload, admission.ownerUserId));
+        canPublish() && this.saveSnapshotToLocalStorage(candidatePayload, admission.ownerUserId));
       return result.status;
     } catch (error) {
       this.logger.warn('离线快照 localStorage 镜像发布失败', error);
