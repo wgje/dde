@@ -155,7 +155,9 @@ describe('pending RetryQueue supersession', () => {
     const metadata = createMockAction({
       id: 'metadata', entityId: 'project-a', entityType: 'project',
       payload: { project, sourceUserId: 'test-user',
-        writePlan: { taskUpsertIds: [], taskDeleteIds: [], connectionUpsertIds: [], connectionDeleteIds: [] },
+        writePlan: {
+          taskUpsertIds: [], taskDeleteIds: [], connectionUpsertIds: [], connectionDeleteIds: [], taskWriteIntents: {},
+        },
       },
     });
     const independent = createMockAction({ id: 'independent', entityId: 'task-b', payload: taskPayload('task-b') });
