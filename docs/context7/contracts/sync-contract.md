@@ -134,6 +134,10 @@ RetryQueue behavior:
 - handles capacity using durable-first strategy
 - exposes terminal or rejected states when replay cannot proceed
 
+### Foreground conflict review
+
+The sync center owns foreground review while its window is open or loading. A background conflict event keeps its stored evidence available to the sync center. The modal coordinator checks foreground ownership before and after loading the separate conflict dialog so it cannot make the current review controls inert.
+
 ### Historical task upsert reconciliation
 
 A historical task review can confirm an exact cloud state match. The active RetryQueue's replay verdict alone cannot authorize a historical write. A divergent or absent cloud row leaves the original exported record available for review without sending the operation again.

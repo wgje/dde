@@ -449,6 +449,34 @@ describe('WorkspaceModalCoordinatorService', () => {
 
   // ── resolveConflictLocal ───────────────────────────────────
 
+  it('keeps the open sync center interactive when a background conflict arrives', async () => {
+    await service.openDashboard({ initialTab: 'queue' });
+    const conflict = { projectId: 'p-1' } as ConflictData;
+    service.setPendingConflict(conflict);
+
+    await service.openConflictModal(conflict);
+
+    expect(mockModalLoader.loadConflictModal).not.toHaveBeenCalled();
+    expect(mockDynamicModal.open).toHaveBeenCalledOnce();
+    expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
+  });
+
+  it('does not stack a conflict modal when the sync center opens during its lazy load', async () => {
+    let resolveLoad!: (component: Awaited<ReturnType<ModalLoaderService['loadConflictModal']>>) => void;
+    mockModalLoader.loadConflictModal.mockImplementationOnce(() => new Promise(resolve => {
+      resolveLoad = resolve;
+    }));
+    const conflict = { projectId: 'p-1' } as ConflictData;
+    const opening = service.openConflictModal(conflict);
+    await service.openConflictModal(conflict);
+    await service.openDashboard({ initialTab: 'queue' });
+    resolveLoad(await mockModalLoader.loadDashboardModal());
+    await opening;
+
+    expect(mockModalLoader.loadConflictModal).toHaveBeenCalledOnce();
+    expect(mockDynamicModal.open).toHaveBeenCalledOnce();
+    expect(mockSyncCoordinator.clearActiveConflict).not.toHaveBeenCalled();
+  });
   it('should resolve conflict and close modal', async () => {
     await service.openConflictModal({ projectId: 'p-1' } as ConflictData);
 
