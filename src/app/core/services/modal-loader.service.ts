@@ -17,13 +17,14 @@
  * ```
  */
 
-import { Injectable, inject, Type } from '@angular/core';
+import { Injectable, Injector, inject, Type } from '@angular/core';
 import { UI_CONFIG } from '../../../config';
 import { LoggerService } from '../../../services/logger.service';
 import { ToastService } from '../../../services/toast.service';
 import { DynamicModalService, ModalRef } from '../../../services/dynamic-modal.service';
 import { SentryLazyLoaderService } from '../../../services/sentry-lazy-loader.service';
-import { classifyModalLoadFailure, getModalLoadFailureToast } from './modal-loader-flow';
+import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
+import { classifyModalLoadFailure, getModalLoadFailureToast, MODAL_ASSET_RECOVERY_NOTICE } from './modal-loader-flow';
 
 /**
  * 模态框类型映射
@@ -50,6 +51,8 @@ export class ModalLoaderService {
   private readonly toast = inject(ToastService);
   private readonly dynamicModal = inject(DynamicModalService);
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
+  private readonly injector = inject(Injector);
+  private reportedModalAssetFailure = false;
   
   /** 已加载的模态框缓存 */
   private readonly loadedModals = new Map<ModalType, Type<unknown>>();
@@ -264,23 +267,22 @@ export class ModalLoaderService {
 
   private handleStaleChunkLoadFailure(type: ModalType): void {
     this.logger.warn(`模态框 ${type} 命中 stale-chunk，停止重试并提示用户刷新`);
-    this.toast.warning(
-      '版本已更新',
-      '请刷新页面以加载最新组件',
-      {
-        duration: 0,
-        action: {
-          label: '立即刷新',
-          onClick: () => {
-            try {
-              location.reload();
-            } catch {
-              // SSR/测试环境无 location，忽略
-            }
-          },
-        },
-      }
-    );
+    if (!this.reportedModalAssetFailure && globalThis.navigator?.onLine !== false) {
+      this.reportedModalAssetFailure = true;
+      this.sentryLazyLoader.captureMessage('Modal component assets unavailable', {
+        level: 'warning',
+        tags: { operation: 'loadModal', modalType: type, reason: 'asset-chunk-load' },
+      });
+    }
+    const { title, message, duration, label, pendingLabel } = MODAL_ASSET_RECOVERY_NOTICE;
+    this.toast.warning(title, message, {
+      duration,
+      action: {
+        label,
+        pendingLabel,
+        onClick: () => this.injector.get(AppLifecycleReloadCoordinator).triggerAssetRecovery(),
+      },
+    });
   }
 
   private recordExhaustedModalLoadFailure(type: ModalType, lastError: unknown): void {

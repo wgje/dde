@@ -24,6 +24,7 @@ import { SimpleReminderService } from '../../services/simple-reminder.service';
 import { DisasterBackupService } from '../../services/disaster-backup.service';
 import { GateService } from '../../services/gate.service';
 import { AppLifecycleReloadCoordinator } from '../../services/app-lifecycle-reload.coordinator';
+import { MODAL_ASSET_RECOVERY_NOTICE } from '../core/services/modal-loader-flow';
 import type {
   RetryQueueRawEvidencePackage,
   RetryQueueRawInspectReason,
@@ -154,6 +155,13 @@ export class DemoFeedbackMemory {
       duration: 0, createdAt: Date.now(), action: { label: '立即刷新', pendingLabel: '正在刷新…',
         onClick: async () => { this.setUpdateDeferred(); } },
     }]);
+    if (state === 'update-asset-recovery') {
+      const { title, message, duration, label, pendingLabel } = MODAL_ASSET_RECOVERY_NOTICE;
+      this.messages.set([{
+        id: crypto.randomUUID(), type: 'warning', title, message, duration, createdAt: Date.now(),
+        action: { label, pendingLabel, onClick: async () => { this.setUpdateDeferred(); } },
+      }]);
+    }
     if (state === 'update-deferred') this.setUpdateDeferred();
     if (state === 'update-deferred-result') this.result.set('更新已暂缓：本地改动与待同步队列已保留');
     if (state === 'update-applied') this.result.set('新版本已应用');

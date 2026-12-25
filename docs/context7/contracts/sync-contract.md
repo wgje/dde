@@ -264,6 +264,8 @@ For descriptor-provable removals, a pending per-generation fence is written befo
 
 A transient protocol capability probe failure is recorded separately from a confirmed unavailable protocol. The former keeps the exact operation and uses the short recovery backoff; the latter remains on the slower reconciliation cadence. An invalid successful response is inconclusive and is eligible for a new probe after cooldown. Keep the default deployment epoch for a valid legacy response that omits it.
 
+A lazy modal asset load failure offers the same durable checkpoint as an explicit asset recovery. The page reload is allowed only after the owner-scoped evidence is verified and the post-release fence is current. The warning is reported once per online page with the affected modal type and without the request URL or user data.
+
 ## Dock snapshot hydration
 
 After restoring and normalizing a Dock snapshot, record the hydrated state as the persistence baseline before the next Angular effect. Applying saved state alone retains its original business timestamp and does not enqueue a new Focus operation. Hydrating routine slots from the server persists the merged state locally at the existing business timestamp. If a local edit is awaiting the persistence effect, the effect still schedules that edit. Wait expiration and later edits pass through the ordinary persistence and sync paths.
