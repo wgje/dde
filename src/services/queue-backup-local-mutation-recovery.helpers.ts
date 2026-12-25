@@ -6,6 +6,7 @@
  * the historical write intent was allowed to change.
  */
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import type { Project, Task } from '../models';
 import type { QueueBackupLocalMutationJournalEntry } from './queue-backup-local-mutation-journal';
 import type { TaskWriteIntent } from './sync-rpc-client.service';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
@@ -137,6 +138,36 @@ function isPositionOnlyEntry(entry: QueueBackupLocalMutationJournalEntry, action
   const fields = changedFields(before, after);
   return !!fields && fields.some(field => field === 'x' || field === 'y')
     && fields.every(field => POSITION_MUTATION_FIELDS.has(field));
+}
+
+/**
+ * Extract the position patch that can be applied to a verified current project.
+ * The caller must bind this read to the snapshot CAS and create a new operation.
+ */
+export function planHistoricalTaskPositionPatch(
+  original: QueueBackupLocalMutationJournalEntry,
+  project: Project,
+  ownerUserId: string,
+): { currentTask: Task; x: number; y: number } | null {
+  const action = original.intent.actions[0];
+  if (original.phase !== 'prepared' || original.intent.ownerUserId !== ownerUserId || project.deletedAt
+    || !action || !isPositionOnlyEntry(original, action)
+    || original.intent.projectIds.length !== 1 || original.intent.projectIds[0] !== project.id) return null;
+  const payload = action.payload;
+  if (!isRecord(payload) || payload['projectId'] !== project.id || payload['sourceUserId'] !== ownerUserId) return null;
+  const matchingTasks = project.tasks.filter(candidate => candidate.id === action.entityId);
+  const task = matchingTasks[0];
+  if (matchingTasks.length !== 1 || task.deletedAt || !task.updatedAt || !Number.isFinite(Date.parse(task.updatedAt))) return null;
+  const { before, after } = original.intent.touchedEntities[0] as { before: Task; after: Task };
+  const postedTask = payload['task'];
+  if (!isRecord(postedTask) || postedTask['id'] !== task.id
+    || postedTask['x'] !== after.x || postedTask['y'] !== after.y) return null;
+  // Stage, ancestry and order form one structural write in the legacy RPC.
+  // When they diverge, matching coordinates alone are insufficient.
+  const structureFields = ['stage', 'parentId', 'order', 'rank'] as const;
+  if (structureFields.some(field => canonical(task[field]) !== canonical(before[field]))) return null;
+  if (task.x !== before.x || task.y !== before.y) return null;
+  return { currentTask: task, x: after.x, y: after.y };
 }
 
 function successorCovers(

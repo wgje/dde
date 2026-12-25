@@ -14,6 +14,7 @@ import { LoggerService } from './logger.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { StartupPlaceholderStateService } from './startup-placeholder-state.service';
 import { SnapshotDurableAuthority } from './offline-snapshot-durable-authority';
+import { planHistoricalTaskPositionPatch } from './queue-backup-local-mutation-recovery.helpers';
 import type { QueueBackupLocalMutationIntentInput } from './queue-backup-local-mutation-journal';
 import type { Project } from '../models';
 import type { QueuedAction } from './action-queue.types';
@@ -437,8 +438,18 @@ describe('real snapshot/queue local mutation crash cuts', () => {
         runtime: { ...f.runtime, activate: async () => { throw new Error('crash before queue seal'); } } });
       const original = (await f.queue.readCompleteLocalMutationJournal(owner))!.entries[0];
       const previousRevision = { ...previous, content: 'Later text', updatedAt: '2026-12-07T03:00:00.000Z' };
-      const baseline = await commitUnmarkedSnapshot({ ...f.project, tasks: [previousRevision] });
-      const recoveredTask = { ...previousRevision, x: mode === 'position-drift' ? 67 : moved.x, y: moved.y,
+      const currentProject = { ...f.project, tasks: [previousRevision] };
+      const baseline = await commitUnmarkedSnapshot(currentProject);
+      const patch = planHistoricalTaskPositionPatch(original, currentProject, owner);
+      expect(patch).toEqual({ currentTask: previousRevision, x: moved.x, y: moved.y });
+      expect(planHistoricalTaskPositionPatch(original, { ...currentProject, tasks: [
+        { ...previousRevision, x: 100 },
+      ] }, owner)).toBeNull();
+      expect(planHistoricalTaskPositionPatch(original, { ...currentProject, tasks: [
+        { ...previousRevision, stage: 999 },
+      ] }, owner)).toBeNull();
+      expect(planHistoricalTaskPositionPatch(original, currentProject, 'other-owner')).toBeNull();
+      const recoveredTask = { ...patch!.currentTask, x: mode === 'position-drift' ? 67 : patch!.x, y: patch!.y,
         updatedAt: '2026-12-07T04:00:00.000Z' };
       const recoveredAction = { ...move, id: crypto.randomUUID(), operationId: crypto.randomUUID(),
         timestamp: 2, localCommittedAt: 2, payload: { ...move.payload, task: recoveredTask } };
