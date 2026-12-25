@@ -316,13 +316,17 @@ export class SyncOperationHelperService {
     this.logger.warn(`${context.operationName}: 版本冲突`, { entityId: context.entityId });
     this.toast.warning('版本冲突', '数据已被修改，请刷新后重试');
 
-    this.sentryLazyLoader.captureMessage(`Optimistic lock conflict in ${context.operationName}`, {
-      level: 'warning',
-      tags: {
-        operation: context.operationName,
-        entityId: context.entityId,
-        projectId: context.projectId ?? 'unknown'
-      }
+    const operation = context.operationName === 'pushProject'
+      ? 'pushProject'
+      : context.operationName === 'pushConnection'
+        ? 'pushConnection'
+        : context.operationName.toLowerCase().includes('delete')
+          ? 'deleteTasks'
+          : 'pushTask';
+    this.sentryLazyLoader.captureExpectedState(operation, 'conflict', {
+      detailedOperation: context.operationName,
+      entityId: context.entityId,
+      projectId: context.projectId ?? 'unknown',
     });
 
     return { success: false, error: enhanced };

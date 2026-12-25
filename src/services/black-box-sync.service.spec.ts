@@ -40,7 +40,7 @@ describe('BlackBoxSyncService', () => {
   let service: BlackBoxSyncService;
   let initDbSpy: ReturnType<typeof vi.spyOn>;
   let setupNetworkSpy: ReturnType<typeof vi.spyOn>;
-  let mockSentry: { addBreadcrumb: ReturnType<typeof vi.fn>; captureMessage: ReturnType<typeof vi.fn> };
+  let mockSentry: { addBreadcrumb: ReturnType<typeof vi.fn>; captureMessage: ReturnType<typeof vi.fn>; captureExpectedState: ReturnType<typeof vi.fn> };
   let directWidgetNotifyOutbox: DockDirectWidgetNotifyOutboxService;
   let mockSyncRpcClient: {
     isFeatureEnabled: ReturnType<typeof vi.fn>;
@@ -71,6 +71,7 @@ describe('BlackBoxSyncService', () => {
     mockSentry = {
       addBreadcrumb: vi.fn(),
       captureMessage: vi.fn(),
+      captureExpectedState: vi.fn(),
     };
     mockSyncRpcClient = {
       isFeatureEnabled: vi.fn(() => false),

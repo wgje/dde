@@ -418,6 +418,7 @@ describe('TaskSyncOperationsService', () => {
           useValue: {
             captureException: vi.fn(),
             captureMessage: vi.fn(),
+            captureExpectedState: vi.fn(),
           },
         },
       ],
@@ -438,7 +439,12 @@ describe('TaskSyncOperationsService', () => {
     await expect(service.pushTask(task, 'project-1', false, false, 'user-1', false, 'task_full_upsert', 'op-task-notification'))
       .rejects.toMatchObject({ isPermanentFailure: true, originalError: conflict, context: { taskId: task.id, projectId: 'project-1' } });
     expect(TestBed.inject(ToastService).warning).not.toHaveBeenCalled();
-    expect(TestBed.inject(SentryLazyLoaderService).captureMessage).toHaveBeenCalledWith('Optimistic lock conflict in pushTask', expect.any(Object));
+    expect(TestBed.inject(SentryLazyLoaderService).captureExpectedState).toHaveBeenCalledWith(
+      'pushTask',
+      'conflict',
+      expect.objectContaining({ taskId: task.id, projectId: 'project-1' }),
+    );
+    expect(TestBed.inject(SentryLazyLoaderService).captureMessage).not.toHaveBeenCalled();
     expect(mockRetryQueue.addDurably).not.toHaveBeenCalled();
   });
 

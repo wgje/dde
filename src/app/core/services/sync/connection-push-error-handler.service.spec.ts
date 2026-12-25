@@ -41,6 +41,7 @@ describe('ConnectionPushErrorHandlerService', () => {
   const sentry = {
     captureException: vi.fn(),
     captureMessage: vi.fn(),
+    captureExpectedState: vi.fn(),
   };
   const toast = {
     warning: vi.fn(),
@@ -132,17 +133,11 @@ describe('ConnectionPushErrorHandlerService', () => {
     )).rejects.toThrow(PermanentFailureError);
 
     expect(toast.warning).not.toHaveBeenCalled();
-    expect(sentry.captureMessage).toHaveBeenCalledWith(
-      'Optimistic lock conflict in pushConnection',
-      expect.objectContaining({
-        level: 'warning',
-        tags: expect.objectContaining({
-          operation: 'pushConnection',
-          connectionId: 'connection-1',
-          projectId: 'project-1',
-        }),
-      }),
-    );
+    expect(sentry.captureExpectedState).toHaveBeenCalledWith('pushConnection', 'conflict', {
+      connectionId: 'connection-1',
+      projectId: 'project-1',
+    });
+    expect(sentry.captureMessage).not.toHaveBeenCalled();
     expect(enqueueRetry).not.toHaveBeenCalled();
   });
 

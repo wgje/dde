@@ -7,9 +7,35 @@ export type SentryMetricDistributionName =
   | 'browser.web_vitals.lcp'
   | 'browser.web_vitals.ttfb'
   | 'resume.interaction_ready_ms'
-  | 'resume.background_refresh_ms';
+  | 'resume.background_refresh_ms'
+  | 'sync.round_duration_ms';
 
-export type SentryMetricCounterName = 'resume.fast_path';
+export type SentryExpectedStateOperation =
+  | 'pushConnection'
+  | 'pushProject'
+  | 'pushTask'
+  | 'deleteTasks'
+  | 'deleteProjectFromCloud'
+  | 'sync.retry_queue'
+  | 'sync.pulse'
+  | 'network.request'
+  | 'startup.recovery'
+  | 'task-replay'
+  | 'pushBlackBoxEntry'
+  | 'smartMerge'
+  | 'mergeTaskFields';
+export type SentryExpectedStateStatus =
+  | 'conflict'
+  | 'rate-limited'
+  | 'offline'
+  | 'aborted'
+  | 'retrying'
+  | 'stale'
+  | 'superseded';
+export type SentryMetricCounterName =
+  | 'resume.fast_path'
+  | 'sync.round_total'
+  | 'operation.expected_state_total';
 export type SentryMetricName = SentryMetricDistributionName | SentryMetricCounterName;
 export type SentryMetricAttributeValue = string | number | boolean;
 export type SentryMetricAttributes = Readonly<Record<string, SentryMetricAttributeValue>>;
@@ -67,6 +93,19 @@ const SENTRY_METRIC_DEFINITIONS: Record<SentryMetricName, SentryMetricDefinition
     type: 'counter',
     attributes: ['reason', 'hit'],
   },
+  'sync.round_duration_ms': {
+    type: 'distribution',
+    unit: 'millisecond',
+    attributes: ['trigger', 'result'],
+  },
+  'sync.round_total': {
+    type: 'counter',
+    attributes: ['trigger', 'result'],
+  },
+  'operation.expected_state_total': {
+    type: 'counter',
+    attributes: ['operation', 'status'],
+  },
 };
 
 const SAFE_STANDARD_METRIC_ATTRIBUTES = new Set([
@@ -84,6 +123,10 @@ const ALLOWED_ATTRIBUTE_VALUES: Record<string, readonly string[] | 'boolean'> = 
   reason: ['visibility-threshold', 'visibility-quick', 'pageshow', 'online', 'manual'],
   synthetic: 'boolean',
   hit: 'boolean',
+  trigger: ['manual', 'auto'],
+  result: ['success', 'partial', 'blocked', 'failed'],
+  operation: ['pushConnection', 'pushProject', 'pushTask', 'deleteTasks', 'deleteProjectFromCloud', 'sync.retry_queue', 'sync.pulse', 'network.request', 'startup.recovery', 'task-replay', 'pushBlackBoxEntry', 'smartMerge', 'mergeTaskFields'],
+  status: ['conflict', 'rate-limited', 'offline', 'aborted', 'retrying', 'stale', 'superseded'],
 };
 
 const MAX_METRIC_ATTRIBUTE_STRING_LENGTH = 128;

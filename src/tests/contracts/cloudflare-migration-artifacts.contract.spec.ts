@@ -104,7 +104,7 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(beforeDeploy).not.toContain('CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}');
   });
 
-  it('keeps push and pull request builds testable while only allowing an opted-in manual upload', () => {
+  it('keeps pull request builds testable and gates uploads to main pushes or opt-in manual dispatch', () => {
     const workflow = read('.github/workflows/deploy-cloudflare-pages.yml');
     const dispatchStart = workflow.indexOf('  workflow_dispatch:');
     const dispatchEnd = workflow.indexOf('\nconcurrency:', dispatchStart);
@@ -131,7 +131,7 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(dispatch).toMatch(/^        default: false\s*$/m);
     expect(dispatch).toMatch(/^        type: boolean\s*$/m);
     expect(normalizedWorkflow.slice(buildDeployStart)).toContain(
-      "SHOULD_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true' }}",
+      "SHOULD_DEPLOY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true') }}",
     );
   });
 
@@ -152,7 +152,7 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(deployStep).toContain('BRANCH_FLAG="--branch=main"');
   });
 
-  it('keeps the sole Pages upload command inside the manual-deploy-gated step', () => {
+  it('keeps the sole Pages upload command inside the main-push or manual-deploy-gated step', () => {
     const workflow = read('.github/workflows/deploy-cloudflare-pages.yml');
     const deployStep = extractWorkflowStep(workflow, 'Deploy to Cloudflare Pages');
     const uploadCommand = 'npx --yes wrangler@${WRANGLER_VERSION} pages deploy dist/browser';
@@ -160,7 +160,7 @@ describe('Cloudflare migration artifact contracts', () => {
     const deployGates = Array.from(deployStep.matchAll(/^\s*if:\s*(.+)$/gm), match => match[1].trim());
     expect(deployGates).toEqual(["success() && env.SHOULD_DEPLOY == 'true'"]);
     expect(workflow).toContain(
-      "SHOULD_DEPLOY: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true' }}",
+      "SHOULD_DEPLOY: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.event.inputs.deploy == 'true') }}",
     );
     expect(deployStep).toContain(uploadCommand);
     expect(workflow.match(/npx --yes wrangler@\$\{WRANGLER_VERSION\} pages deploy dist\/browser/g)).toHaveLength(1);
@@ -209,7 +209,9 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(workflow).toContain('Wrangler finished without a deployment URL for commit $short_sha on branch $expected_branch');
     expect(workflow).not.toContain('deploy_url="https://${CLOUDFLARE_PAGES_PROJECT_NAME}.pages.dev"');
     expect(workflow).toContain('deployed_sha="$(printf \'%s\' "$version_json"');
-    expect(workflow).toContain('[ "$deployed_sha" = "$GITHUB_SHA" ]');
+    expect(workflow).toContain('if [ "$root_code" != "200" ] || [ "$deployed_sha" != "$GITHUB_SHA" ]; then');
+    expect(workflow).toContain('canonical_origin="${CANONICAL_PRODUCTION_ORIGIN%/}"');
+    expect(workflow).toContain('origins+=("$canonical_origin")');
     expect(workflow).toContain('Cloudflare Pages deployment did not become healthy for GITHUB_SHA=$GITHUB_SHA');
     expect(workflow).toContain('if: steps.deploy.outputs.deploy_url != \'\'');
     expect(workflow).toContain('origin="${{ steps.deploy.outputs.deploy_url }}"');

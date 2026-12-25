@@ -213,7 +213,7 @@ describe('TaskSyncPushService unknown-outcome 对账判定', () => {
             syncState: vi.fn(() => ({ lastSyncTime: null })),
           },
         },
-        { provide: SentryLazyLoaderService, useValue: { captureException: vi.fn(), captureMessage: vi.fn() } },
+        { provide: SentryLazyLoaderService, useValue: { captureException: vi.fn(), captureMessage: vi.fn(), captureExpectedState: vi.fn() } },
       ],
     });
 

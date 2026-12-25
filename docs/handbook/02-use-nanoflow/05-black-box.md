@@ -2,7 +2,7 @@
 title: Black Box 黑匣子
 status: canonical
 audience: user
-last_verified: 2026-07-15
+last_verified: 2026-12-25
 category: use-nanoflow
 source_paths:
   - src/app/core/shell/workspace-sidebar-panel.component.ts
@@ -15,6 +15,7 @@ source_paths:
   - src/app/features/focus/components/gate/gate-actions.component.ts
   - src/services/black-box.service.ts
   - src/services/black-box-sync.service.ts
+  - src/services/black-box-sync-push.service.ts
   - src/services/black-box-sync-queue-realtime.service.ts
   - src/services/speech-to-text-offline-cache.store.ts
   - src/services/speech-to-text-offline-replay.controller.ts
@@ -125,6 +126,8 @@ Black Box 面板和移动抽屉当前是“本地先可见，再做远端刷新�
 4. 是历史上做完、现在又要继续的内容，就从 [Focus 专注模式](04-focus-mode.md#strata-怎么看和怎么恢复) 里的 Strata 恢复回来。
 
 ## 怎么看同步状态
+
+若维护者查看 Sentry，远端版本更新或陈旧推送不会创建新的错误 Issue，而是记录为预期冲突日志和指标；本机的“冲突/待核对”仍按原规则保留，不能因此忽略或清空。只有最终写入失败、持久化失败或无法分类的异常才进入错误报告。
 
 Black Box 条目自身有两种最重要的同步提示：
 

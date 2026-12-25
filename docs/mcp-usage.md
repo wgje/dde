@@ -101,19 +101,50 @@ Official: [Cloudflare API MCP repository/setup/tool behavior](https://github.com
 
 ### Sentry
 
-The official Sentry CLI is configured as the project-scoped `sentry` MCP for `dde-tj/nanoflow` in the US region. Use it before source investigation for every error review, production incident, bug investigation, and release verification. Establish organization, project, environment, release, and bounded time range first, then use issues/events, stack traces, breadcrumbs, logs, traces, replays, dropped events, releases, and metrics. Preserve the returned regional URL and separate observed telemetry from inferred cause. Absence of matching data is a coverage gap unless the SDK, environment, release, and time window are known to report.
+The official Sentry CLI is configured as the project-scoped `sentry` MCP for `dde-tj/nanoflow` in the US region. Use it before source investigation for every error review, production incident, bug investigation, and release verification. Establish organization, project, environment, release, and bounded time range first, then use issues/events, stack traces, breadcrumbs, logs, traces, replays, releases, and metrics. Preserve the returned regional URL and separate observed telemetry from inferred cause. Absence of matching data is a coverage gap unless the SDK, environment, release, and time window are known to report.
 
-Interactive MCP investigation uses Sentry browser OAuth (`sentry auth login`) and the read-only `inspect,docs` skills. CI uses a separate step-scoped `SENTRY_AUTH_TOKEN` for release and private source-map upload. Never commit a token or put one in the MCP URL. See [Sentry MCP](https://docs.sentry.io/ai/mcp/) and [Angular source maps](https://docs.sentry.io/platforms/javascript/guides/angular/sourcemaps/uploading/cli/).
+Interactive MCP investigation uses Sentry browser OAuth (`sentry auth login`) and the read-only `inspect,docs` skills. CI uses a separate step-scoped `SENTRY_AUTH_TOKEN` for release metadata, private source-map upload, and the release quality verifier. Never commit a token or put one in the MCP URL. Use `fresh:true` when re-querying after a deployment.
+
+#### Release identity, private Source Maps, and acceptance
+
+Production builds use a hidden production configuration and `scripts/prepare-sentry-artifacts.cjs`. The script injects Debug IDs, verifies JavaScript/map Debug ID equality, copies JavaScript and private maps to `.tmp/sentry-artifacts`, removes public `.map` files, refreshes `ngsw.json`, and writes `.tmp/sentry-artifacts.receipt.json` with release, dist, paths, Debug IDs, SHA-256 values, and byte sizes.
+
+The production workflow runs these stages in order:
+
+1. `npm run build:strict` creates and privately stages the release artifacts.
+2. `node scripts/prepare-sentry-artifacts.cjs --verify-receipt` verifies the local receipt.
+3. `sentry:release:new`, `sentry:release:set-commits:local`, and `sentry:sourcemaps:upload --validate --strict` attach files to the exact commit and dist.
+4. Cloudflare deploys the manifest, then `scripts/check-deployed-sentry-assets.cjs` compares public JavaScript tails with the receipt.
+5. `sentry:release:deploy` records the production URL, and `sentry:release:finalize` closes the release after the real deployment exists.
+6. `scripts/smoke/sentry-release-acceptance.cjs` loads the deployed page with the controlled `nanoflow_sentry_error_probe` and `nanoflow_sentry_trace_probe` parameters. The application strips both parameters before capture and records a fatal `SentryAcceptanceProbeError` with a linked `SentryAcceptanceCause`, one root Span, one child Span, a correlated structured log, and an allow-listed metric.
+7. `scripts/smoke/sentry-release-acceptance.cjs` performs 20 controlled production page loads. `scripts/verify-sentry-release-quality.cjs` then polls the Sentry API for commit/deploy attribution, the release-family error fingerprint, a source-mapped TypeScript frame, cause, root/child Span correlation, log and metric trace correlation, at least 20 samples for each core Web Vital with P50/P95/P99 summaries and low-confidence bucket ratio, dropped-event policy, and alert dispatch. Its receipt is uploaded as an Actions artifact.
+
+The verifier fails closed if commits or deploys are empty, source map paths remain minified, required metrics are absent, unexpected drop reasons appear, `no_parent_span` exceeds the configured threshold, or the project alert has not dispatched for the deployment. A successful build or upload alone is not production proof.
+
+Official references: [Angular Source Maps](https://docs.sentry.io/platforms/javascript/guides/angular/sourcemaps/) · [Sentry CLI Source Maps](https://docs.sentry.io/platforms/javascript/sourcemaps/uploading/cli/) · [Releases](https://docs.sentry.io/product/releases/) · [Sentry REST API](https://docs.sentry.io/api/).
+
+#### Streamed Spans, sampling, and context correlation
+
+`@sentry/angular` is pinned to `10.77.1`; streamed Spans require `>=10.66.0`. `spanStreamingIntegration()` and `traceLifecycle: 'stream'` let background fetch and business operations emit root Spans without recording `no_parent_span`. `SentryLazyLoaderService.traceOperation()` creates root-capable Spans for operations such as `sync.retry_queue`. Streamed spans are sanitized by `beforeSendSpan` through `withStreamedSpan`.
+
+Sampling is flow-specific through `tracesSampler`: page load and navigation use 50%, recovery, retry, and manual sync use 100%, Supabase/API requests use 25%, ordinary work uses 5%, and static resource spans are ignored. `inheritOrSampleWith()` preserves an existing distributed trace decision. Supabase span names are normalized to origin plus stable resource route, with identifiers, query values, and payload fields removed before transmission.
+
+Operational expectations such as `remote-newer`, stale skips, local optimistic conflicts, rate limits, offline states, cancellation, and retryable statuses use `captureExpectedState()`. They emit `operation.expected_state_total` plus an allow-listed `expected_state` warning Log and do not create an Issue. Pending sync reconciliation and poor Web Vitals thresholds likewise stay as deduplicated warning Logs and metrics rather than message Issues. Filtered offline fetch and cancellation exceptions are converted to the same warning Log and metric at `beforeSend`. Terminal persistence failures, final retry exhaustion, uncaught exceptions, and resource-load failure remain `captureException()` errors. Error fingerprints use `nanoflow + surface + operation + exception class/error code`; random IDs, URLs, task text, and minified function names are excluded.
+
+Official references: [Configure Sampling](https://docs.sentry.io/platforms/javascript/guides/angular/tracing/configure-sampling/) · [Streamed Spans](https://docs.sentry.io/platforms/javascript/guides/angular/tracing/streamed-spans__v10.x/) · [Automatic Instrumentation](https://docs.sentry.io/platforms/javascript/guides/angular/tracing/instrumentation/automatic-instrumentation/) · [Logs](https://docs.sentry.io/platforms/javascript/guides/angular/logs/).
 
 #### Application Metrics
 
-`@sentry/angular` `10.57.0` satisfies the documented minimum of `10.25.0`. Metrics use the existing `Sentry.init()` lifecycle and require no second SDK. Application code calls `SentryLazyLoaderService.recordMetricDistribution()` or `recordMetricCount()` so pre-initialization calls enter the bounded queue and every metric passes through `beforeSendMetric`.
+Application code calls `SentryLazyLoaderService.recordMetricDistribution()` or `recordMetricCount()` so pre-initialization calls enter the bounded queue and every metric passes through `beforeSendMetric`.
 
-- Web Vitals `lcp`, `fcp`, `inp`, and `ttfb` are millisecond distributions; `cls` is dimensionless. They carry `rating` and `synthetic`.
+- Web Vitals `lcp`, `fcp`, `inp`, and `ttfb` are millisecond distributions; `cls` is dimensionless. They carry `rating`, `network_quality`, and `synthetic`.
 - `resume.interaction_ready_ms` and `resume.background_refresh_ms` are millisecond distributions with recovery `reason`.
-- `resume.fast_path` is a counter with `reason` and boolean `hit`, emitted at most once per recovery ticket.
+- `resume.fast_path` is a counter with `reason` and boolean `hit`.
+- `sync.round_duration_ms` is a millisecond distribution with fixed `trigger` and `result` values.
+- `sync.round_total` is a counter with the same fixed dimensions.
+- `operation.expected_state_total` is a counter with allow-listed `operation` and `status` values.
 
-`beforeSendMetric` drops unregistered names, type/unit mismatches, invalid values, and unsafe attributes, including enriched `user.*`, Replay IDs, tokens, and task identifiers. Extend the typed allowlist when adding a metric. Use `search_metrics` with project, environment, release, metric name/type/unit, and a bounded time window. Metrics are buffered by the browser SDK, so production acceptance requires deployment or an explicit synthetic probe followed by readback. `bfcacheMetricsIntegration` requires SDK `11.0.0` and is not enabled here. See the [Angular Application Metrics guide](https://docs.sentry.io/platforms/javascript/guides/angular/metrics/).
+`beforeSendMetric` drops unregistered names, type/unit mismatches, invalid values, and unsafe attributes, including enriched `user.*`, Replay IDs, tokens, and task identifiers. Extend the typed allowlist when adding a metric. Use `search_metrics` with project, environment, release, metric name/type/unit, and a bounded time window. Metrics are buffered by the browser SDK, so production acceptance requires deployment or the controlled probe followed by readback. `bfcacheMetricsIntegration` requires SDK `11.0.0` and is not enabled here. See the [Angular Application Metrics guide](https://docs.sentry.io/platforms/javascript/guides/angular/metrics/).
 
 ### Global auxiliary MCP and plugin boundaries
 

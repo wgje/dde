@@ -91,6 +91,7 @@ function ensureEnvFiles() {
     || 'YOUR_SUPABASE_ANON_KEY';
 
   const sentryDsn = process.env.NG_APP_SENTRY_DSN || process.env.SENTRY_DSN || localEnv.NG_APP_SENTRY_DSN || localEnv.SENTRY_DSN || '';
+  const devSentryDsn = process.env.NG_APP_DEV_SENTRY_DSN || process.env.DEV_SENTRY_DSN || localEnv.NG_APP_DEV_SENTRY_DSN || localEnv.DEV_SENTRY_DSN || '';
   const gojsLicenseKey = process.env.NG_APP_GOJS_LICENSE_KEY || localEnv.NG_APP_GOJS_LICENSE_KEY || '';
   const devAutoLoginEmail = process.env.NG_APP_DEV_AUTO_LOGIN_EMAIL || localEnv.NG_APP_DEV_AUTO_LOGIN_EMAIL;
   const devAutoLoginPassword = process.env.NG_APP_DEV_AUTO_LOGIN_PASSWORD || localEnv.NG_APP_DEV_AUTO_LOGIN_PASSWORD;
@@ -129,14 +130,14 @@ function ensureEnvFiles() {
       production: false,
       supabaseUrl,
       supabaseAnonKey,
-      sentryDsn,
+      sentryDsn: devSentryDsn,
       gojsLicenseKey,
       devAutoLogin,
-      sentryEnvironment: sentryEnvironment || 'development',
+      sentryEnvironment: 'development',
       canonicalOrigin,
       originGateMode,
       readOnlyPreview,
-      deploymentTarget,
+      deploymentTarget: 'local',
       supabaseProjectAlias,
       sentryRelease,
       syncRpcEnabled,

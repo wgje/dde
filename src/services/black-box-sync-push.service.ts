@@ -140,10 +140,12 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
       remoteUpdatedAt: result.remoteUpdatedAt,
       reason: result.reason,
     });
-    this.sentryLazyLoader.captureMessage('sync_rpc_blackbox_remote_newer', {
-      level: 'warning',
-      tags: { operation: 'pushBlackBoxEntry', entityType: 'blackbox', status: result.status },
-      extra: { entryId: entry.id, remoteUpdatedAt: result.remoteUpdatedAt, reason: result.reason },
+    this.sentryLazyLoader.captureExpectedState('pushBlackBoxEntry', 'conflict', {
+      entityType: 'blackbox',
+      entryId: entry.id,
+      remoteUpdatedAt: result.remoteUpdatedAt,
+      reason: result.reason,
+      resultStatus: result.status,
     });
     return await this.reconcileAuthoritativeRemoteEntry(
       client,
