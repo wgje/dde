@@ -951,6 +951,7 @@ export class SentryLazyLoaderService {
     url.searchParams.delete('nanoflow_sentry_trace_probe');
     window.history.replaceState(window.history.state, '', url.toString());
     if (traceProbe) {
+      (window as unknown as Record<string, unknown>).__nanoflowSentryProbeCaptured = false;
       this.scheduleReleaseAcceptanceTraceProbe(0, validNonce ? errorNonce : '');
     } else if (validNonce) {
       this.captureReleaseAcceptanceError(errorNonce);
@@ -977,7 +978,7 @@ export class SentryLazyLoaderService {
   private scheduleReleaseAcceptanceTraceProbe(attempt: number, nonce: string): void {
     if (this.disposed) return;
     if (!this.sentryModule()) {
-      if (attempt < 20) {
+      if (attempt < 120) {
         setTimeout(() => this.scheduleReleaseAcceptanceTraceProbe(attempt + 1, nonce), 500);
       }
       return;
@@ -987,6 +988,7 @@ export class SentryLazyLoaderService {
       this.captureExpectedState('startup.recovery', 'retrying', { releaseProbe: true });
       this.traceOperation({ name: 'acceptance.child_span', op: 'observability.child' }, () => undefined);
     });
+    (window as unknown as Record<string, unknown>).__nanoflowSentryProbeCaptured = true;
   }
 
   /**
