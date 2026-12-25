@@ -855,7 +855,7 @@ describe('RetryQueue storage to strict export mirror', () => {
     );
   });
 
-  it('keeps pending removal intent when IndexedDB commits but the mirror refresh fails', async () => {
+  it.each([false, true])('rechecks an interrupted mirror removal with an independent mirror edit=%s', async diverged => {
     const taskA = createTask('mirror-fail-a');
     const taskB = createTask('mirror-fail-b');
     const itemA = createItem(
@@ -900,6 +900,27 @@ describe('RetryQueue storage to strict export mirror', () => {
     expect(service.queuePressure()).toBe(true);
     expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
     expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(pendingGeneration);
+
+    if (diverged) {
+      const independentEdit = { ...itemA, data: { ...itemA.data, content: 'independent mirror edit' } } as RetryQueueItem;
+      writeLocalMirror([independentEdit, itemB]);
+      const divergentPreimage = localStorage.getItem('nanoflow.retry-queue');
+      await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(false);
+      expect(localStorage.getItem('nanoflow.retry-queue')).toBe(divergentPreimage);
+      expect((await readRetryQueueDb()).map(item => item.id)).toEqual([itemA.id]);
+      expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(pendingGeneration);
+      return;
+    }
+
+    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(true);
+    expect((await readRetryQueueDb()).map(item => item.id)).toEqual([itemA.id]);
+    expect(readLocalMirror().items.map(item => item.id)).toEqual([itemA.id]);
+    expect(service.pendingLocallyRemovedRetryItemIds.has(pendingKey)).toBe(false);
+    const evidence = JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review.' + OWNER) ?? '[]');
+    expect(evidence).toContainEqual(expect.objectContaining({
+      ownerUserId: OWNER, reason: 'unconfirmed-local-removal',
+      item: expect.objectContaining({ id: itemB.id, operationId: itemB.operationId, data: itemB.data }),
+    }));
   });
 
   it('keeps a newer pending removal generation when an older persist settles', async () => {

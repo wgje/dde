@@ -741,6 +741,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   ): Promise<boolean> {
     const descriptorError = this.findQueueDescriptorProofError();
     if (descriptorError) throw descriptorError;
+    const mirrorRecoverySession = this.captureOwnerSession();
     try {
       const db = await this.initDb();
       const hasPendingRemovalReadback = (pendingRemovalIds?.size ?? 0) > 0
@@ -776,6 +777,9 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             previousDurablePayloads,
             pendingRemovalIds,
             reportFailure,
+            mirrorRecoverySession.ownerUserId === pendingOwnerUserId
+              ? { tokens: pendingRemovalTokens, session: mirrorRecoverySession }
+              : undefined,
           );
           if (hasPendingRemovalReadback && (!mirrorSaved
             || !this.verifyLocalStorageRemovalReadback(
@@ -880,14 +884,30 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     previousDurablePayloads: ReadonlyMap<string, string | null>,
     pendingRemovalIds?: ReadonlySet<string>,
     reportFailure?: RetryQueuePersistenceFailureReporter,
+    recovery?: {
+      tokens: ReadonlyMap<string, number>;
+      session: { ownerUserId: string; epoch: number };
+    },
   ): boolean {
+    const rawPreimage = recovery?.tokens.size && typeof localStorage !== 'undefined'
+      ? localStorage.getItem(this.STORAGE_KEY)
+      : null;
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
     // A proof that is still unresolved, or was replaced by a concurrent writer,
     // is evidence and must not be overwritten by this IDB success path.
     if (!envelope || envelope.idbFallbackProof !== undefined) return true;
     if (!this.localStorageMirrorMatchesObservedPredecessor(
       envelope, previousDurableOperations, previousDurablePayloads,
-    )) return true;
+    )) {
+      if (!recovery || rawPreimage === null || !this.isOwnerSessionCurrent(recovery.session)
+        || localStorage.getItem(this.STORAGE_KEY) !== rawPreimage
+        || !this.canResumeInterruptedMirrorRemoval(
+          envelope, previousDurableOperations, previousDurablePayloads, recovery.tokens,
+          recovery.session.ownerUserId,
+        )
+        || !this.isOwnerSessionCurrent(recovery.session)
+        || localStorage.getItem(this.STORAGE_KEY) !== rawPreimage) return true;
+    }
     // Only a mirror whose observed operations match the predecessor we loaded
     // may be refreshed from the newly confirmed IDB state.
     return this.saveToLocalStorage({
@@ -896,6 +916,35 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       expectedPredecessorPayloads: previousDurablePayloads,
       pendingRemovalIds,
     }, reportFailure);
+  }
+
+  private canResumeInterruptedMirrorRemoval(
+    envelope: RetryQueueLocalStorageEnvelope,
+    previousDurableOperations: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>,
+    previousDurablePayloads: ReadonlyMap<string, string | null>,
+    pendingRemovalTokens: ReadonlyMap<string, number>,
+    ownerUserId: string,
+  ): boolean {
+    if (!pendingRemovalTokens.size
+      || !this.validateStorageQueueIds(envelope.items as RetryQueueItem[])) return false;
+    const tokens = new Map(this.collectPendingLocalRemovalTokens(pendingRemovalTokens, ownerUserId)
+      .filter(token => token.ownerUserId === ownerUserId)
+      .map(token => [token.queueId, token]));
+    const retained: RetryQueueItem[] = [];
+    const items = envelope.items.filter(item => {
+      const token = tokens.get(item.id);
+      if (!token || !this.isCapturedPendingLocalRemovalCurrent(pendingRemovalTokens, token.key)
+        || !this.pendingRemovalTokenMatchesItem(token, item)
+        || previousDurableOperations.has(this.getQueueOperationKey(item as RetryQueueItem))) return true;
+      retained.push(item as RetryQueueItem);
+      return false;
+    });
+    // Allow only exact old rows covered by the still-pending removal fence.
+    // Other owner rows and divergent operation or payload versions stay intact.
+    if (retained.length === 0 || !this.localStorageMirrorMatchesObservedPredecessor(
+      { ...envelope, items }, previousDurableOperations, previousDurablePayloads,
+    )) return false;
+    return retained.every(item => this.quarantineLegacyRetryItem(item, 'unconfirmed-local-removal', false));
   }
 
   private localStorageMirrorMatchesObservedPredecessor(
