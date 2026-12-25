@@ -3,7 +3,6 @@ import { Injectable, Injector, inject } from '@angular/core';
 import { ProjectStateService } from '../../../../services/project-state.service';
 import { UiStateService } from '../../../../services/ui-state.service';
 import { TaskOperationAdapterService } from '../../../../services/task-operation-adapter.service';
-import { SyncCoordinatorService } from '../../../../services/sync-coordinator.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { ToastService } from '../../../../services/toast.service';
 import { DockEngineService } from '../../../../services/dock-engine.service';
@@ -58,7 +57,6 @@ export class FlowDiagramDataService {
   private readonly sentryLazyLoader = inject(SentryLazyLoaderService);
   private readonly projectState = inject(ProjectStateService);
   private readonly uiState = inject(UiStateService);
-  private readonly syncCoordinator = inject(SyncCoordinatorService);
   private readonly loggerService = inject(LoggerService);
   private readonly logger = this.loggerService.category('FlowDiagramData');
   private readonly toast = inject(ToastService);
@@ -73,7 +71,6 @@ export class FlowDiagramDataService {
     fitToContents: owner => this.zoomService.fitToContents(owner),
     markViewDestroyed: () => this.flowCommand.markViewDestroyed(),
     markViewReady: owner => this.flowCommand.markViewReady(owner),
-    persistViewportLocally: () => this.syncCoordinator.persistViewportLocally(),
     updateViewState: (projectId, viewState) => this.projectState.updateViewState(projectId, viewState),
   });
   private readonly sidecarExpansion = new FlowDiagramSidecarExpansionController();

@@ -422,10 +422,12 @@ export class SnapshotDurableAuthority {
       }
       await verifyCandidateWholeDigest(snapshot.candidate);
       const currentNow = await this.readCommittedCurrent(owner);
-      if (currentNow === null || currentNow.candidateId !== snapshot.current.candidateId
-        || currentNow.ordinal !== snapshot.current.ordinal || currentNow.savedAt !== snapshot.current.savedAt) {
-        return { status: 'not-committed', ownerUserId: owner, candidateId, ordinal: snapshot.candidate.ordinal,
-          reason: 'current-changed-during-inspection', currentOrdinal: currentNow?.ordinal, currentCandidateId: currentNow?.candidateId };
+      // A newer verified projection cannot undo the immutable receipt. Continue
+      // to classify historical coverage, without authorizing historical replay.
+      if (currentNow === null || currentNow.ordinal < snapshot.current.ordinal
+        || (currentNow.ordinal === snapshot.current.ordinal
+          && (currentNow.candidateId !== snapshot.current.candidateId || currentNow.savedAt !== snapshot.current.savedAt))) {
+        return { status: 'unreadable', ownerUserId: owner, candidateId, reason: 'current-changed-during-inspection' };
       }
       const candidateMarker = inspectSnapshotLocalMutationMarker(snapshot.candidate.payload, candidateId);
       if (candidateMarker.status === 'malformed') {

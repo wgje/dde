@@ -13,7 +13,6 @@
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from '../../../../services/logger.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
-import { SyncCoordinatorService } from '../../../../services/sync-coordinator.service';
 import * as go from 'gojs';
 
 /**
@@ -38,7 +37,6 @@ export class FlowZoomService {
   private readonly loggerService = inject(LoggerService);
   private readonly logger = this.loggerService.category('FlowZoom');
   private readonly projectState = inject(ProjectStateService);
-  private readonly syncCoordinator = inject(SyncCoordinatorService);
   
   /** 外部注入的 Diagram 引用 */
   private diagram: go.Diagram | null = null;
@@ -298,7 +296,6 @@ export class FlowZoomService {
       && previous.state.positionY === viewState.positionY) return;
     this.projectState.updateViewState(owner.projectId, viewState);
     this.lastSavedViewport = { projectId: owner.projectId, diagram: owner.diagram, state: { ...viewState } };
-    this.syncCoordinator.persistViewportLocally();
     this.logger.debug('视图状态已保存', viewState);
   }
 

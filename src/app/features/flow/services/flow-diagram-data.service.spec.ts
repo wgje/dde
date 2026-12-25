@@ -10,7 +10,6 @@ import { FlowZoomService } from './flow-zoom.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
 import { UiStateService } from '../../../../services/ui-state.service';
 import { TaskOperationAdapterService } from '../../../../services/task-operation-adapter.service';
-import { SyncCoordinatorService } from '../../../../services/sync-coordinator.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { ToastService } from '../../../../services/toast.service';
 import { DockEngineService } from '../../../../services/dock-engine.service';
@@ -113,9 +112,6 @@ describe('FlowDiagramDataService', () => {
   let activeProjectGeneration: number;
   let activeView: ReturnType<typeof signal<'text' | 'flow'>>;
   let updateViewState: ReturnType<typeof vi.fn>;
-  let markLocalChanges: ReturnType<typeof vi.fn>;
-  let schedulePersist: ReturnType<typeof vi.fn>;
-  let persistViewportLocally: ReturnType<typeof vi.fn>;
   let fitToContents: ReturnType<typeof vi.fn>;
   let searchQuery: ReturnType<typeof signal<string>>;
 
@@ -152,9 +148,6 @@ describe('FlowDiagramDataService', () => {
     activeProjectGeneration = 1;
     activeView = signal<'text' | 'flow'>('flow');
     updateViewState = vi.fn();
-    markLocalChanges = vi.fn();
-    schedulePersist = vi.fn();
-    persistViewportLocally = vi.fn();
     fitToContents = vi.fn(applyFitToContents);
     searchQuery = signal('');
     buildDiagramData = vi.fn(() => ({
@@ -190,7 +183,6 @@ describe('FlowDiagramDataService', () => {
         },
         { provide: UiStateService, useValue: { searchQuery, activeView } },
         { provide: TaskOperationAdapterService, useValue: { getLastUpdateType } },
-        { provide: SyncCoordinatorService, useValue: { markLocalChanges, schedulePersist, persistViewportLocally } },
         { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
         { provide: ToastService, useValue: { error: vi.fn(), info: vi.fn(), success: vi.fn(), warning: vi.fn() } },
         { provide: DockEngineService, useValue: { dockedTaskIds: vi.fn(() => new Set<string>()), focusingEntry: vi.fn(() => null) } },
@@ -396,10 +388,7 @@ describe('FlowDiagramDataService', () => {
     diagram.scale = 1.4; diagram.position = new go.Point(14, 28); service.saveViewState();
     diagram.scale = 2.8; diagram.position = new go.Point(280, 560);
     vi.advanceTimersByTime(1000);
-    expect(updateViewState).toHaveBeenLastCalledWith('project-1', { scale: 1.4, positionX: 14, positionY: 28 });
-    expect(persistViewportLocally).toHaveBeenCalledOnce();
-    expect(markLocalChanges).not.toHaveBeenCalled();
-    expect(schedulePersist).not.toHaveBeenCalled();
+    expect(updateViewState).toHaveBeenCalledExactlyOnceWith('project-1', { scale: 1.4, positionX: 14, positionY: 28 });
     updateViewState.mockClear();
     service.saveViewState();
     switchProject('project-b', undefined); service.updateDiagram([rootTask]);
