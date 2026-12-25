@@ -2,11 +2,12 @@
  * ModalLoaderService 单元测试
  *
  * 重点覆盖 2026-05-15 新增的 stale-chunk 识别：当 import() 因为部署窗口拿到
- * MIME=text/html 的 chunk 时，跳过重试、不上报 Sentry、给出"刷新"CTA toast。
+ * MIME=text/html 的 chunk 时，跳过重试并给出"刷新"CTA toast。
  */
 import { Injector, runInInjectionContext } from '@angular/core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ModalLoaderService } from './modal-loader.service';
+import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
 import { UI_CONFIG } from '../../../config';
 import { LoggerService } from '../../../services/logger.service';
 import { ToastService } from '../../../services/toast.service';
@@ -18,6 +19,8 @@ describe('ModalLoaderService stale-chunk handling', () => {
   const toastWarn = vi.fn();
   const toastError = vi.fn();
   const captureException = vi.fn();
+  const captureMessage = vi.fn();
+  const triggerAssetRecovery = vi.fn().mockResolvedValue(undefined);
   const dynamicModalOpen = vi.fn();
   const loggerStub = {
     debug: vi.fn(),
@@ -35,7 +38,8 @@ describe('ModalLoaderService stale-chunk handling', () => {
         { provide: LoggerService, useValue: { category: () => loggerStub } },
         { provide: ToastService, useValue: { warning: toastWarn, error: toastError, success: vi.fn(), info: vi.fn() } },
         { provide: DynamicModalService, useValue: { open: dynamicModalOpen, close: vi.fn() } },
-        { provide: SentryLazyLoaderService, useValue: { captureException } },
+        { provide: SentryLazyLoaderService, useValue: { captureException, captureMessage } },
+        { provide: AppLifecycleReloadCoordinator, useValue: { triggerAssetRecovery } },
       ],
     });
 
@@ -46,7 +50,7 @@ describe('ModalLoaderService stale-chunk handling', () => {
     vi.useRealTimers();
   });
 
-  it('"Failed to fetch dynamically imported module" 命中后应跳过重试，不调用 Sentry，并给出刷新 CTA', async () => {
+  it('"Failed to fetch dynamically imported module" 命中后仅上报一次且刷新须通过数据保护', async () => {
     const loader = vi.fn().mockRejectedValue(
       new TypeError('Failed to fetch dynamically imported module: https://x.dev/chunk-AAA.js')
     );
@@ -57,7 +61,15 @@ describe('ModalLoaderService stale-chunk handling', () => {
 
     // 关键断言：只调用一次（不再重试 MAX_RETRIES 次）
     expect(loader).toHaveBeenCalledTimes(1);
-    // 不上报 Sentry——这是预期内的部署窗口
+    await expect(loadModal('dashboard', loader)).rejects.toBeInstanceOf(TypeError);
+    expect(captureMessage).toHaveBeenCalledExactlyOnceWith('Modal component assets unavailable', {
+      level: 'warning',
+      tags: { operation: 'loadModal', modalType: 'trash', reason: 'asset-chunk-load' },
+    });
+    const action = toastWarn.mock.calls.at(-1)?.[2].action;
+    expect(action.pendingLabel).toBe('正在刷新…');
+    await action.onClick();
+    expect(triggerAssetRecovery).toHaveBeenCalledOnce();
     expect(captureException).not.toHaveBeenCalled();
     // 提示用户刷新页面
     expect(toastWarn).toHaveBeenCalledWith(

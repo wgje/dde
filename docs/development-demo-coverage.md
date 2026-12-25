@@ -65,6 +65,8 @@ All links use `/#/dev-preview/<widget>/<state>`. Names below are exact registry 
 
 ## Current integration checkpoint
 
+The asset recovery warning uses the real Toast at feedback/update-asset-recovery. Selecting 立即刷新 shows the memory-only deferred outcome also available at feedback/update-deferred. Direct result links take no action.
+
 - Direct links: `/#/dev-preview/<widget>/<state>`; changing scenario remounts the fixture, refresh restores its in-memory baseline.
 - Aligned-conflict direct links: `/#/dev-preview/dashboard/conflicts-aligned` shows one task with no substantive differences plus retained historical operation evidence and the normal “确认一致并归档” action; clicking it only reports that the memory-only preview did not claim cloud settlement. `/#/dev-preview/dashboard/conflicts-aligned-result` opens the retained-evidence result directly and never performs the action on load.
 - Unknown scenario renders explicit not-found and never loads a workspace.

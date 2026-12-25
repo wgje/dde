@@ -1,3 +1,11 @@
+export const MODAL_ASSET_RECOVERY_NOTICE = {
+  title: '版本已更新',
+  message: '请刷新页面以加载最新组件',
+  duration: 0,
+  label: '立即刷新',
+  pendingLabel: '正在刷新…',
+} as const;
+
 export type ModalLoadFailureDecision =
   | { kind: 'retry'; delayMs: number }
   | { kind: 'stale-chunk' }

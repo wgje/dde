@@ -297,6 +297,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"feedback","state":"sync-raw-inspect-result","title":"同步状态 · 队列原始证据导出结果","steps":"直接展示读取不完整、仅供检查的原始证据提示；打开不下载、不恢复队列。"},
   {"widget":"feedback","state":"sync-cleared","title":"页面反馈 · sync-cleared","steps":"真实反馈组件，虚拟结果；不触发安装、权限或网络。"},
   {"widget":"feedback","state":"update-ready","title":"页面反馈 · 发现新版本","steps":"真实反馈组件，虚拟结果；不触发安装、权限或网络。"},
+  {"widget":"feedback","state":"update-asset-recovery","title":"组件加载后的安全刷新","steps":"点击立即刷新会显示内存模拟的暂缓结果。"},
   {"widget":"feedback","state":"update-deferred","title":"页面反馈 · 更新暂缓","steps":"真实 Toast，隔离内存反馈；不刷新或修改本地队列。"},
   {"widget":"feedback","state":"update-deferred-result","title":"页面反馈 · 更新暂缓结果","steps":"直接展示暂缓结果，打开不会代执行更新。"},
   {"widget":"feedback","state":"update-applied","title":"页面反馈 · 新版本已应用","steps":"真实反馈组件，虚拟结果；不触发安装、权限或网络。"},
