@@ -400,6 +400,11 @@ describe('WebVitalsService - TTFB 优化测试', () => {
       // @ts-ignore
       service['reportToSentry'](metric, 'poor');
 
+      expect(mockSentryLazyLoaderService.recordMetricDistribution).toHaveBeenCalledWith(
+        'browser.web_vitals.ttfb',
+        3136,
+        { rating: 'poor', synthetic: true },
+      );
       expect(mockSentryLazyLoaderService.captureMessage).not.toHaveBeenCalled();
     });
 
@@ -634,8 +639,8 @@ describe('WebVitalsService - TTFB 优化测试', () => {
     });
   });
 
-  describe('init() 合成环境绕过', () => {
-    it('合成环境下 init() 不应注册 web-vitals 回调', () => {
+  describe('init() controlled synthetic sampling', () => {
+    it('合成环境下 init() 仍注册 web-vitals 指标采样回调', () => {
       Object.defineProperty(navigator, 'userAgent', {
         configurable: true,
         value: 'Mozilla/5.0 HeadlessChrome/145.0.7632.6',
@@ -644,12 +649,11 @@ describe('WebVitalsService - TTFB 优化测试', () => {
 
       service.init();
 
-      // web-vitals 回调不应被注册
-      expect(mockOnLCP).not.toHaveBeenCalled();
-      expect(mockOnFCP).not.toHaveBeenCalled();
-      expect(mockOnCLS).not.toHaveBeenCalled();
-      expect(mockOnINP).not.toHaveBeenCalled();
-      expect(mockOnTTFB).not.toHaveBeenCalled();
+      expect(mockOnLCP).toHaveBeenCalledTimes(1);
+      expect(mockOnFCP).toHaveBeenCalledTimes(1);
+      expect(mockOnCLS).toHaveBeenCalledTimes(1);
+      expect(mockOnINP).toHaveBeenCalledTimes(1);
+      expect(mockOnTTFB).toHaveBeenCalledTimes(1);
     });
 
     it('正常浏览器下 init() 应注册所有 web-vitals 回调', () => {

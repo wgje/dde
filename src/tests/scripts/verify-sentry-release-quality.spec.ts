@@ -279,6 +279,8 @@ describe('verifySentryReleaseQuality', () => {
     expect(edgeBlock).toContain('canonical_origin="${CANONICAL_PRODUCTION_ORIGIN%/}"');
     expect(edgeBlock).toContain('origins+=("$canonical_origin")');
     expect(probeBlock).toContain("env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url");
+    expect(workflow.split('\n').filter(line => line.trim().startsWith('runs-on:')))
+      .toEqual(['    runs-on: ubuntu-24.04', '    runs-on: ubuntu-24.04']);
     expect(workflow).toContain('scripts/smoke/sentry-release-acceptance.cjs');
     expect(probeBlock).toContain('--samples 20');
     expect(workflow).toContain("SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'");

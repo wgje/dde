@@ -38,7 +38,8 @@ env:
 jobs:
   test:
     name: Test Without Deploy Secrets
-    runs-on: ubuntu-latest
+    # Playwright 1.60 supports Ubuntu 24.04, not the newer ubuntu-latest image.
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -65,7 +66,8 @@ jobs:
   build-deploy:
     name: Build, Validate, Deploy
     needs: test
-    runs-on: ubuntu-latest
+    # The production release probe installs Playwright 1.60 with OS dependencies.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
