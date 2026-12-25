@@ -301,3 +301,5 @@ Production follow-up: retained legacy review evidence can make status red while 
 The initial conflict modal now routes a noncompleted choice/plan to the persistent conflict center with a non-cancel pending result; active evidence is not cleared. Success text no longer attributes a resumed durable decision to the newly clicked strategy. Original nonconverged stale decisions remain HOLD; this UI/routing change is not safe supersession and does not claim those records can yet be completed.
 
 When the Sync Center falls back to a raw queue export, it reports the strict backup failure using bounded recovery export categories. Raw artifacts support inspection.
+
+Cross-queue reservation admission checks any existing localStorage copy of the exact retry row against its IndexedDB preimage before mutating the live queue. A mismatched mirror stops repeated reservation attempts until the evidence is reconciled.

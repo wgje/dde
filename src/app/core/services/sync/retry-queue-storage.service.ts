@@ -433,6 +433,27 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     return this.readLocalStorageEnvelope({ logErrors: false })?.items ?? null;
   }
 
+  protected canReserveAgainstLocalStorageMirror(selected: readonly PersistedRetryQueueItem[]): boolean {
+    if (typeof localStorage === 'undefined') return true;
+    try {
+      const mirror = this.readRawLocalStorageItemsForPendingConfirmation();
+      if (!mirror) return false;
+      return selected.every(item => {
+        const matches = mirror.filter(row => row?.id === item.id);
+        if (matches.length === 0) return true;
+        if (matches.length !== 1) return false;
+        const [row] = matches;
+        const durablePayload = this.canonicalRetryQueuePayload(item);
+        return row.sourceUserId === item.sourceUserId
+          && row.operationId === item.operationId
+          && durablePayload !== null
+          && durablePayload === this.canonicalRetryQueuePayload(row);
+      });
+    } catch {
+      return false;
+    }
+  }
+
   private confirmPendingLocalRemovalsAbsentBeforeLoad(
     items: ReadonlyArray<PersistedRetryQueueItem | RetryQueueItem>,
     pendingRemovalTokens: ReadonlyMap<string, number>,

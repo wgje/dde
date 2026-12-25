@@ -471,6 +471,15 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       || item.operationId === reservation.actionOperationId)) {
       return false;
     }
+    // A stale mirror cannot acknowledge this reservation. Check before mutating the
+    // live queue or committing another token to IndexedDB.
+    if (!this.canReserveAgainstLocalStorageMirror(selected)) {
+      this.createRetryQueuePersistenceFailureReporter(
+        { stage: 'storage-readback', entityType: reservation.entityType },
+        { session: this.captureOwnerSession(), expectedOwnerUserId: reservation.ownerUserId },
+      )({ stage: 'storage-readback', reason: 'readback-mismatch' });
+      return false;
+    }
     if (expectedItems !== undefined) {
       if (expectedItems.length !== selected.length) return false;
       const expectedById = new Map(expectedItems.map(item => [item.id, item]));
