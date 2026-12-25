@@ -37,6 +37,8 @@ import {
 } from '../../../services/conflict-evidence-export';
 import { captureRemoteTombstonePreimage, type RemoteTombstonePreimage } from '../../../services/remote-tombstone-preimage.helpers';
 import { ToastService } from '../../../services/toast.service';
+import { SentryLazyLoaderService } from '../../../services/sentry-lazy-loader.service';
+import { captureRecoveryExportFailure } from '../../../services/recovery-export-failure-telemetry';
 import { SyncCoordinatorService } from '../../../services/sync-coordinator.service';
 import { ConflictAutoResolverService, AutoResolutionReport } from '../../../services/conflict-auto-resolver.service';
 import { type ConnectionResolutionChoice, type ConflictFieldEvidence, type ConflictResolutionPlan, type TaskResolutionChoice } from '../../../services/conflict-resolution.types';
@@ -1390,6 +1392,7 @@ export class DashboardModalComponent implements OnInit {
     } catch (error) {
       const reason = isRetryQueueRawInspectError(error) ? retryQueueRawInspectReasonOf(error) : null;
       if (ownerUserId && reason) {
+        this.reportRecoveryExportFallback(ownerUserId, authFence, reason);
         try {
           const evidence = await this.disasterBackup.readRetryQueueRawEvidenceForFailure(
             { ownerUserId, authFence },
@@ -1413,6 +1416,25 @@ export class DashboardModalComponent implements OnInit {
       this.toastService.error('完整恢复包导出失败', '本地队列与核对记录仍保留，请重试并检查浏览器存储。');
     } finally {
       this.isExportingSafetyPackage.set(false);
+    }
+  }
+
+  private reportRecoveryExportFallback(
+    ownerUserId: string,
+    authFence: string | null,
+    reason: NonNullable<ReturnType<typeof retryQueueRawInspectReasonOf>>,
+  ): void {
+    try {
+      if (authFence === null || this.authService.currentUserId() !== ownerUserId
+        || this.authService.captureAuthIdentityFence() !== authFence) return;
+      captureRecoveryExportFailure(this.injector.get(SentryLazyLoaderService, null), {
+        mode: 'full',
+        stage: 'build-blob',
+        errorCategory: 'backup',
+        reason,
+      });
+    } catch {
+      // Reporting cannot prevent the fallback download.
     }
   }
 

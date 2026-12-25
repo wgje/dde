@@ -13,6 +13,7 @@ import { ConflictStorageService, toStoredConflictRecord } from '../../../service
 import { ProjectOperationService } from '../../../services/project-operation.service';
 import { UserSessionService } from '../../../services/user-session.service';
 import { ToastService } from '../../../services/toast.service';
+import { SentryLazyLoaderService } from '../../../services/sentry-lazy-loader.service';
 import { SyncCoordinatorService } from '../../../services/sync-coordinator.service';
 import { ConflictAutoResolverService } from '../../../services/conflict-auto-resolver.service';
 import { LoggerService } from '../../../services/logger.service';
@@ -316,6 +317,8 @@ describe('DashboardModalComponent conflict resolution', () => {
     }),
   };
 
+  const recoverySentry = { captureMessage: vi.fn() };
+
   function conflictModalProviders() {
     return [
       SyncQueueStatusProjectionService,
@@ -328,6 +331,7 @@ describe('DashboardModalComponent conflict resolution', () => {
       { provide: ToastService, useValue: toastMock },
       { provide: SyncCoordinatorService, useValue: syncCoordinatorMock },
       { provide: LoggerService, useValue: loggerMock },
+      { provide: SentryLazyLoaderService, useValue: recoverySentry },
       { provide: ConflictAutoResolverService, useClass: ConflictAutoResolverService, deps: [LoggerService] },
       { provide: ProjectStore, useValue: projectStoreMock },
       { provide: ProjectStateService, useValue: projectStateMock },
@@ -3392,6 +3396,17 @@ describe('DashboardModalComponent conflict resolution', () => {
         'retry-queue-memory-evidence-unavailable',
       );
       expect(disasterBackupMock.readRawExportEvidence).not.toHaveBeenCalled();
+      expect(recoverySentry.captureMessage).toHaveBeenCalledWith('Local recovery export failed', {
+        level: 'warning',
+        tags: {
+          eventType: 'recovery_export_failure',
+          mode: 'full',
+          stage: 'build-blob',
+          errorCategory: 'backup',
+          reason: 'retry-queue-memory-evidence-unavailable',
+        },
+        fingerprint: ['recovery_export_failure', 'full', 'build-blob', 'backup', 'retry-queue-memory-evidence-unavailable'],
+      });
       expect(click).toHaveBeenCalledOnce();
       expect(downloaded.blob).not.toBeNull();
       const parsed = JSON.parse(await (downloaded.blob as Blob).text());

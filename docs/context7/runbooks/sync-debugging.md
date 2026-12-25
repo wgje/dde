@@ -299,3 +299,5 @@ Production follow-up: retained legacy review evidence can make status red while 
 开发隔离预览：`/#/dev-preview/dashboard/decision-pending` 为保留原选择但未完成，`/#/dev-preview/dashboard/decision-ready` 为可完成原选择；点击“继续完成原选择”。结果静态页 `/#/dev-preview/dashboard/resolved` 不执行处理。均为内存虚拟数据，不访问云端或改动用户数据。
 
 The initial conflict modal now routes a noncompleted choice/plan to the persistent conflict center with a non-cancel pending result; active evidence is not cleared. Success text no longer attributes a resumed durable decision to the newly clicked strategy. Original nonconverged stale decisions remain HOLD; this UI/routing change is not safe supersession and does not claim those records can yet be completed.
+
+When the Sync Center falls back to a raw queue export, it reports the strict backup failure using bounded recovery export categories. Raw artifacts support inspection.
