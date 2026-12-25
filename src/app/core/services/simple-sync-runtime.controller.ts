@@ -98,10 +98,16 @@ export class SimpleSyncRuntimeController {
     if (!this.runtimeStarted) return;
     this.deps.logger.info('网络恢复');
     this.deps.syncStateService.setOnline(true);
-    if (!this.deps.supabase.isOfflineMode()) {
+    const sdkOffline = this.deps.supabase.isOfflineMode();
+    if (!sdkOffline) {
       this.deps.syncStateService.setOfflineMode(false);
     }
     if (FEATURE_FLAGS.LIFECYCLE_RECOVERY_V1) {
+      // The interactive recovery can skip its probe while the SDK still blocks requests.
+      if (sdkOffline && this.deps.supabase.isConfigured) {
+        this.deps.connectivityRecovery.flushPendingConnectivityRecovery('online-event-sdk-offline');
+        this.deps.connectivityRecovery.scheduleConnectivityRecovery('online-event-sdk-offline', 0);
+      }
       return;
     }
     void this.deps.connectivityRecovery.restoreRemoteConnectivity('online-event')
