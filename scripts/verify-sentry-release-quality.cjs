@@ -7,7 +7,14 @@ const path = require('node:path');
 const DEFAULT_API_BASE_URL = 'https://us.sentry.io';
 const DEFAULT_POLL_MS = 10_000;
 const DEFAULT_TIMEOUT_SECONDS = 240;
-const ALLOWED_DROP_REASONS = new Set(['sample_rate', 'before_send', 'event_processor', 'network_error']);
+const ALLOWED_DROP_REASONS = new Set([
+  'sample_rate',
+  'before_send',
+  'event_processor',
+  'network_error',
+  // Sentry's default inbound health-check filter drops matching transactions intentionally.
+  'filtered-transaction',
+]);
 const CORE_WEB_VITAL_NAMES = [
   'browser.web_vitals.lcp',
   'browser.web_vitals.inp',
