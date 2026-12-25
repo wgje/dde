@@ -1071,6 +1071,35 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
     }
   });
 
+  it('runs the probe from an early URL snapshot after router initialization removes query parameters', () => {
+    const service = createService();
+    const sentry = createSentryMock(createScopeMock());
+    sentry.startSpan.mockImplementation((_options: unknown, callback: () => unknown) => callback());
+    mut(service).sentryModule.set(sentry);
+    const mutableEnvironment = environment as typeof environment & {
+      production: boolean;
+      deploymentTarget: string;
+    };
+    const previousProduction = mutableEnvironment.production;
+    const previousTarget = mutableEnvironment.deploymentTarget;
+    mutableEnvironment.production = true;
+    mutableEnvironment.deploymentTarget = 'production';
+    window.history.replaceState(null, '', '/#/projects');
+    try {
+      service.runReleaseAcceptanceProbeFromLocation({
+        errorNonce: '1234567890abcdef',
+        traceProbe: true,
+      });
+      expect(sentry.captureException).toHaveBeenCalledOnce();
+      expect(window.location.search).toBe('');
+      expect((window as unknown as Record<string, unknown>).__nanoflowSentryProbeCaptured).toBe(true);
+    } finally {
+      mutableEnvironment.production = previousProduction;
+      mutableEnvironment.deploymentTarget = previousTarget;
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
   it('emits a one-shot release error and trace probe without leaking the probe token in the URL', () => {
     const service = createService();
     const sentry = createSentryMock(createScopeMock());

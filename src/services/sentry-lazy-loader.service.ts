@@ -939,12 +939,19 @@ export class SentryLazyLoaderService {
    * span, child span, correlated structured log, and allowlisted metric.
    * Query parameters are stripped before any capture to avoid reload loops.
    */
-  runReleaseAcceptanceProbeFromLocation(): void {
+  runReleaseAcceptanceProbeFromLocation(initialProbe?: {
+    errorNonce?: string | null;
+    traceProbe?: boolean;
+  }): void {
     if (!this.isConfigured() || !environment.production
       || environment.deploymentTarget !== 'production' || typeof window === 'undefined') return;
     const url = new URL(window.location.href);
-    const errorNonce = url.searchParams.get('nanoflow_sentry_error_probe')?.trim() ?? '';
-    const traceProbe = url.searchParams.get('nanoflow_sentry_trace_probe') === '1';
+    const errorNonce = initialProbe
+      ? String(initialProbe.errorNonce ?? '').trim()
+      : url.searchParams.get('nanoflow_sentry_error_probe')?.trim() ?? '';
+    const traceProbe = initialProbe
+      ? initialProbe.traceProbe === true
+      : url.searchParams.get('nanoflow_sentry_trace_probe') === '1';
     const validNonce = /^[a-f0-9]{16,32}$/i.test(errorNonce);
     if (!validNonce && !traceProbe) return;
     url.searchParams.delete('nanoflow_sentry_error_probe');
