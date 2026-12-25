@@ -281,3 +281,5 @@ A captured ordinary offline checkpoint is bound to its auth incarnation through 
 A recovery mutation rebuilt from a verified current snapshot must pass that exact baseline to the snapshot write transaction. On lineage mismatch retain the reserved candidate and prepared evidence without changing current, minting a receipt, or activating outbox actions. This guard is a prerequisite for explicit historical intent recovery.
 
 The queue panel offers explicit recovery for a selected owner-scoped committed historical position edit. Recovery holds the writer barrier, verifies the original receipt and current snapshot baseline, and proves related predecessors absent across retry stores. It seals a new position operation before settling the original receipt as retained history. The UI reports local durability separately from cloud sync.
+
+On the sync dashboard, the queue tab counts pending ActionQueue entries and confirmed owner-scoped RetryQueue entries. Failed operations and historical review records remain available in the queue details. While either queue is unconfirmed, show a lower bound for known pending work or show the unconfirmed state.
