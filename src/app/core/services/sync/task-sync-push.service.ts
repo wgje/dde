@@ -272,7 +272,10 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       return this.deferUnprovenTaskReplay(preflightProof.diagnostics);
     }
     if (!this.shouldUseSyncRpc()) {
-      return this.deferUnprovenTaskReplay({ version: 1, phase: 'protocol', reason: 'protocol-unavailable' });
+      const reason = this.syncRpcClient?.isProtocolProbeTemporarilyUnavailable()
+        ? 'protocol-probe-deferred'
+        : 'protocol-unavailable';
+      return this.deferUnprovenTaskReplay({ version: 1, phase: 'protocol', reason });
     }
     let result: SyncRpcResult;
     try {

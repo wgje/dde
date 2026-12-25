@@ -115,12 +115,14 @@ describe('TaskSyncOperationsService', () => {
     isFeatureEnabled: typeof isSyncRpcFeatureEnabledMock;
     isClientRejected: typeof isSyncRpcClientRejectedMock;
     checkProtocol: typeof checkProtocolMock;
+    isProtocolProbeTemporarilyUnavailable: ReturnType<typeof vi.fn<() => boolean>>;
     upsertTask: typeof upsertTaskRpcMock;
     deleteTasks: typeof deleteTasksRpcMock;
   } = {
     isFeatureEnabled: isSyncRpcFeatureEnabledMock,
     isClientRejected: isSyncRpcClientRejectedMock,
     checkProtocol: checkProtocolMock,
+    isProtocolProbeTemporarilyUnavailable: vi.fn<() => boolean>(),
     upsertTask: upsertTaskRpcMock,
     deleteTasks: deleteTasksRpcMock,
   };
@@ -325,6 +327,7 @@ describe('TaskSyncOperationsService', () => {
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(false);
     mockSyncRpcClient.isClientRejected.mockReturnValue(false);
     mockSyncRpcClient.checkProtocol.mockImplementation(async () => null);
+    mockSyncRpcClient.isProtocolProbeTemporarilyUnavailable.mockReturnValue(false);
     taskFreshnessResult = { data: null, error: null };
     taskInsertResult = { data: { updated_at: new Date().toISOString() }, error: null };
     taskUpdateResult = { data: { updated_at: new Date().toISOString() }, error: null };

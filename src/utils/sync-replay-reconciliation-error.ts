@@ -41,7 +41,9 @@ export function isTransientSyncReplayReconciliationError(error: unknown): boolea
 
 function isTransientProofDiagnostic(value: unknown): boolean {
   const diagnostics = normalizeSyncReconciliationDiagnostics(value);
-  return diagnostics?.reason === 'proof-read-failed' || diagnostics?.reason === 'client-unavailable';
+  return diagnostics?.reason === 'proof-read-failed'
+    || diagnostics?.reason === 'client-unavailable'
+    || (diagnostics?.phase === 'protocol' && diagnostics.reason === 'protocol-probe-deferred');
 }
 
 

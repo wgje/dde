@@ -64,6 +64,7 @@ export interface TaskSyncOperationsRpcUpsertSpecContext {
     isFeatureEnabled: MockFn;
     isClientRejected: MockFn;
     checkProtocol: MockFn;
+    isProtocolProbeTemporarilyUnavailable: MockFn;
     upsertTask: MockFn;
   };
   mockRetryQueue: {
@@ -1626,15 +1627,20 @@ export function registerTaskSyncOperationsRpcUpsertSpecs(
     expect(mockRetryQueue.commitTaskReplay).not.toHaveBeenCalled();
   });
 
-  it('queue-only replay fails closed when capability probe and remote reconciliation cannot authorize replay', async () => {
+  it.each([
+    [true, 'protocol-probe-deferred'],
+    [false, 'protocol-unavailable'],
+  ])('preserves the exact task replay when protocol probe temporary failure is %s', async (temporary, reason) => {
     const { service, mockRetryQueue, mockSyncRpcClient } = getContext();
     const task = createTask({ id: 'task-replay-probe-failed' });
     mockSyncRpcClient.isFeatureEnabled.mockReturnValue(false);
+    mockSyncRpcClient.isProtocolProbeTemporarilyUnavailable.mockReturnValue(temporary);
     mockSyncRpcClient.checkProtocol.mockResolvedValueOnce(null);
     const input = createTaskReplayInput(task);
 
-    await expect(service.pushTaskFromActionQueue(input))
-      .resolves.toMatchObject({ outcome: 'deferred', reason: 'remote-outcome-unknown' });
+    await expect(service.pushTaskFromActionQueue(input)).resolves.toMatchObject({
+      outcome: 'deferred', reason: 'remote-outcome-unknown', diagnostics: { phase: 'protocol', reason },
+    });
 
     expect(mockSyncRpcClient.checkProtocol).toHaveBeenCalledTimes(1);
     expect(mockSyncRpcClient.upsertTask).not.toHaveBeenCalled();
