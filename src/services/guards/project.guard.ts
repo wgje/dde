@@ -6,7 +6,6 @@ import { UserSessionService } from '../user-session.service';
 import { ToastService } from '../toast.service';
 import { SentryLazyLoaderService } from '../sentry-lazy-loader.service';
 import { GUARD_CONFIG } from '../../config';
-import { guardLogger } from '../../utils/standalone-logger';
 
 /** 等待种子数据稳定（毫秒）- 让 loadProjects 内部初始化完成 */
 const SEED_DATA_STABILIZE_MS = 100;
@@ -203,7 +202,10 @@ export const projectExistsGuard: CanActivateFn = async (route: ActivatedRouteSna
   );
   if (!isSessionCurrent()) return false;
 
-  if (!isProjectRouteRejected(context)) return true;
+  if (!isProjectRouteRejected(context)) {
+    dependencies.userSession.refreshCatalogForUnresolvedProjectRoute(projectId);
+    return true;
+  }
   if (dependencies.syncCoordinator.isLoadingRemote()) {
     await waitForProjectRouteCatalog(context);
     if (!isSessionCurrent()) return false;

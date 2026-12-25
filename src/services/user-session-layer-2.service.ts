@@ -189,7 +189,9 @@ export abstract class UserSessionLayer2 extends UserSessionLayer1 {
   }
 
 
-  protected seedAuthoritativeProjectCatalogFromLocalState(): Set<string> {
+  protected seedProjectCatalogFromLocalState(): void {
+    // A matching watermark cannot prove that the restored local catalog is complete.
+    if (this.lastProjectListMetadataSyncSucceededState()) return;
     const guestDraftProjectIds = this.getPersistedGuestDraftProjectIds();
     const accessibleProjectIds = new Set<string>();
 
@@ -205,9 +207,6 @@ export abstract class UserSessionLayer2 extends UserSessionLayer1 {
     }
 
     this.authoritativelyAccessibleProjectIdsState.set(accessibleProjectIds);
-    this.lastProjectListMetadataSyncSucceededState.set(true);
-    this.lastProjectListMetadataSyncDurableState.set(true);
-    return accessibleProjectIds;
   }
 
 
@@ -277,7 +276,7 @@ export abstract class UserSessionLayer2 extends UserSessionLayer1 {
       }
 
       if (result.skipped && !this.hasLocalOnlyProjectsAwaitingPromotion() && this.projectState.projects().length > 0) {
-        this.seedAuthoritativeProjectCatalogFromLocalState();
+        this.seedProjectCatalogFromLocalState();
         return { continueSync: false, pendingManifestWatermark: null };
       }
 
@@ -432,7 +431,7 @@ export abstract class UserSessionLayer2 extends UserSessionLayer1 {
     }
 
     if (skipProjectSyncSlowPath) {
-      this.seedAuthoritativeProjectCatalogFromLocalState();
+      this.seedProjectCatalogFromLocalState();
     }
     return skipProjectSyncSlowPath;
   }
