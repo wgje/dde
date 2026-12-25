@@ -40,9 +40,9 @@ export class LocalMutationStartupRecoveryService {
       const current = await authority.readCommittedCurrent(input.ownerUserId);
       if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_OWNER_RETIRED' };
       // A missing current pointer alone cannot rule out a committed prepared intent.
-      if (!current) return this.reconcileHistoricalCommittedPreparedIntent(input, false, guardCurrent);
+      if (!current) return await this.reconcileHistoricalCommittedPreparedIntent(input, false, guardCurrent);
       const value = currentMutationMarker(current.payload);
-      if (!value) return this.reconcileHistoricalCommittedPreparedIntent(input, false, guardCurrent);
+      if (!value) return await this.reconcileHistoricalCommittedPreparedIntent(input, false, guardCurrent);
       const guard = { isCurrent: guardCurrent };
       if (!guardCurrent()) return { status: 'HOLD', reason: 'LOCAL_MUTATION_AUTH_UNCONFIRMED' };
       const inspected = await this.queue.inspectLocalMutationJournalEntry(input.ownerUserId, value['intentIdentity']);
@@ -70,7 +70,7 @@ export class LocalMutationStartupRecoveryService {
       }
       // An activated current marker can coexist with older committed-but-prepared
       // history. Reconcile that history after the current entry is already sealed.
-      return this.reconcileHistoricalCommittedPreparedIntent(input, recovered, guardCurrent);
+      return await this.reconcileHistoricalCommittedPreparedIntent(input, recovered, guardCurrent);
     } catch (error) {
       this.log.warn('Local mutation startup recovery held; original bytes retained', { error });
       return { status: 'HOLD', reason: 'LOCAL_MUTATION_EVIDENCE_UNREADABLE' };
