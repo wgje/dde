@@ -244,9 +244,20 @@ export class FlowDiagramDataService {
       const maps = collectCurrentDiagramMaps(context.model);
       const hasStructuralChange = this.detectStructuralChange(maps.currentNodeMap, projectVisibleTaskHierarchy(context.activeTasks));
 
-      if (this.canSkipPositionOnlyUpdate(context, forceRefresh, hasStructuralChange)) return true;
+      const positionOnly = this.isPositionOnlyUpdate(context, forceRefresh, hasStructuralChange);
+      if (positionOnly && !this.hasUnappliedPositions(context.activeTasks, maps.currentNodeMap)) {
+        this.updateDiagramFingerprints(context);
+        return true;
+      }
 
       const diagramData = this.buildUpdatedDiagramData(context, maps.currentNodeMap);
+      if (positionOnly) {
+        // The canvas is already ready. Reconcile coordinates without rearming
+        // viewport restoration or toggling workspace readiness on every drop.
+        applyDiagramData(context.diagram, context.model, diagramData, maps);
+        this.updateDiagramFingerprints(context);
+        return true;
+      }
       this.pruneSidecarExpandedTaskIds(diagramData.nodeDataArray);
       readinessToken = this.viewportReadiness.beginProjectUpdate(context.project, context.viewState);
       if (!readinessToken) return false;
@@ -334,7 +345,7 @@ export class FlowDiagramDataService {
       && context.relationDisplaySignature === this.lastRelationDisplaySignature;
   }
 
-  private canSkipPositionOnlyUpdate(
+  private isPositionOnlyUpdate(
     context: DiagramUpdateContext,
     forceRefresh: boolean,
     hasStructuralChange: boolean,
@@ -343,7 +354,18 @@ export class FlowDiagramDataService {
       && context.lastUpdateType === 'position'
       && !forceRefresh
       && !hasStructuralChange
-      && !context.hasTaskVisualChange;
+      && !context.hasTaskVisualChange
+      && context.connSig === this.lastConnectionSignatureForData
+      && context.searchQuery === this.lastSearchQuery
+      && context.dockFingerprint === this.lastDockFingerprint
+      && context.relationDisplaySignature === this.lastRelationDisplaySignature;
+  }
+
+  private hasUnappliedPositions(tasks: Task[], nodes: ReadonlyMap<string, go.ObjectData>): boolean {
+    return tasks.some(task => {
+      const node = nodes.get(task.id);
+      return node && (node.canonicalPosition ?? node.loc) !== `${task.x} ${task.y}`;
+    });
   }
 
   private buildUpdatedDiagramData(
@@ -555,6 +577,7 @@ export class FlowDiagramDataService {
         t.updatedAt || '', '|',
         t.parentId || '', '|',
         String(t.stage), '|', String(t.rank ?? ''), '|',
+        String(t.x), '|', String(t.y), '|',
         t.status || '', '|', t.deletedAt || '', '|',
         t.parkingMeta?.state || '', ';'
       );

@@ -313,10 +313,11 @@ describe('FlowDiagramDataService', () => {
       y: 80,
     }])).toBe(true);
     expect(prepare).not.toHaveBeenCalled();
+    expect(diagram.model.findNodeDataForKey(rootTask.id)?.loc).toBe('120 80');
 
     expect(service.updateDiagram([{ ...rootTask, title: 'Changed title' }])).toBe(true);
     expect(prepare).toHaveBeenCalledOnce();
-    expect(buildDiagramData).toHaveBeenCalledTimes(2);
+    expect(buildDiagramData).toHaveBeenCalledTimes(3);
   });
 
   it('cross-project identical fingerprints rebuild once, then same-project update skips without reapplying viewport', () => {
@@ -335,7 +336,7 @@ describe('FlowDiagramDataService', () => {
     expect(buildDiagramData).toHaveBeenCalledTimes(2);
     expect(diagram.scale).toBe(1.7);
   });
-  it('position-only cross-project update rebuilds while a later same-project position update skips', () => {
+  it('applies positions both across projects and after a same-project coordinate change', () => {
     buildDiagramData.mockImplementation((tasks: Task[]) => ({
       nodeDataArray: tasks.map(task => ({ key: task.id, title: task.title, displayId: task.displayId, stage: task.stage, status: task.status, parentId: task.parentId, loc: `${task.x} ${task.y}` })), linkDataArray: [],
     }));
@@ -348,7 +349,8 @@ describe('FlowDiagramDataService', () => {
     service.updateDiagram([{ ...rootTask, x: 10, updatedAt: 'b-1' }]);
     diagram.emitLayoutCompleted();
     service.updateDiagram([{ ...rootTask, x: 20, updatedAt: 'b-2' }]);
-    expect(buildDiagramData).toHaveBeenCalledTimes(2);
+    expect(buildDiagramData).toHaveBeenCalledTimes(3);
+    expect(diagram.model.findNodeDataForKey(rootTask.id)?.loc).toBe('20 0');
   });
   it('restores B after settlement without overwriting a newer same-project recovery viewport', () => {
     const diagram = createDiagram(createGraphLinksModel()); service.setDiagram(diagram);
@@ -722,9 +724,13 @@ describe('FlowDiagramDataService', () => {
     service.updateDiagram([rootTask], true);
     diagram.emitLayoutCompleted();
     getLastUpdateType.mockReturnValue('position');
-    service.updateDiagram([{ ...rootTask, updatedAt: '2026-06-01T00:00:01.000Z', x: 120, y: 80 }]);
+    service.updateDiagram([{ ...rootTask, updatedAt: '2026-06-01T00:00:01.000Z' }]);
 
     expect(buildDiagramData).toHaveBeenCalledTimes(1);
+
+    // A reconciled update can carry a new position with the same timestamp.
+    service.updateDiagram([{ ...rootTask, updatedAt: '2026-06-01T00:00:01.000Z', x: 120, y: 80 }]);
+    expect(model.findNodeDataForKey(rootTask.id)?.loc).toBe('120 80');
   });
 
   it('rebuilds when searchable content changes without a displayId change', () => {
@@ -801,7 +807,7 @@ describe('FlowDiagramDataService', () => {
     expect(window.localStorage.getItem('nanoflow.flow-sidecar-expanded.v1.project-1')).toBeNull();
   });
 
-  it('keeps hidden relation mode on the lightweight path for position-only changes', () => {
+  it('applies remote positions with relations hidden', () => {
     const peerTask = createTask({ id: 'peer-task', title: 'Peer', stage: 2, displayId: '2' });
     const tasks = [rootTask, childTask, peerTask];
     project.connections = [
@@ -835,7 +841,8 @@ describe('FlowDiagramDataService', () => {
         : task,
     ));
 
-    expect(buildDiagramData).toHaveBeenCalledTimes(1);
+    expect(model.findNodeDataForKey(rootTask.id)?.loc).toBe('120 80');
+    expect(model.linkDataArray).toHaveLength(1);
   });
 
   it('dispose clears relation display and in-memory sidecar expansion state for the next FlowView instance', () => {
