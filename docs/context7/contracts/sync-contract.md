@@ -262,7 +262,7 @@ For descriptor-provable removals, a pending per-generation fence is written befo
 
 ## Protocol negotiation for task replay
 
-A transient protocol capability probe failure is recorded separately from a confirmed unavailable protocol. The former keeps the exact operation and uses the short recovery backoff; the latter remains on the slower reconciliation cadence.
+A transient protocol capability probe failure is recorded separately from a confirmed unavailable protocol. The former keeps the exact operation and uses the short recovery backoff; the latter remains on the slower reconciliation cadence. An invalid successful response is inconclusive and is eligible for a new probe after cooldown. Keep the default deployment epoch for a valid legacy response that omits it.
 
 ## Dock snapshot hydration
 
