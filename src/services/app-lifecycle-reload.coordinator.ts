@@ -9,7 +9,6 @@ import { SyncCoordinatorService } from './sync-coordinator.service';
 import { verifyReloadCheckpoint, type ReloadCapturedWitness } from './local-reload-checkpoint.helpers';
 import { ProjectStateService } from './project-state.service';
 import { DisasterBackupService } from './disaster-backup.service';
-import { buildStartupWorkerBypassUrl } from '../utils/startup-recovery';
 import type { AppResumeReason } from './app-lifecycle-orchestrator.service';
 
 type LifecycleBreadcrumb = (
@@ -191,12 +190,11 @@ export class AppLifecycleReloadCoordinator {
   }
 
   private reloadAssetRecoveryPage(): void {
-    const recoveryUrl = buildStartupWorkerBypassUrl(window.location.href);
-    if (recoveryUrl) {
-      window.location.replace(recoveryUrl);
-    } else {
-      this.reloadVersionPage();
-    }
+    const url = new URL(window.location.href);
+    // This is an explicit retry of the document. The startup watchdog keeps
+    // its own one-retry guard if boot fails after this navigation.
+    url.searchParams.set('ngsw-bypass', '');
+    window.location.replace(url.href);
   }
 
   /**
