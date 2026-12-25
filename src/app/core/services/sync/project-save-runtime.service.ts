@@ -182,14 +182,23 @@ export class ProjectSaveRuntimeService {
     }
   }
 
+  private async enqueueRetryInCurrentSession(
+    context: ProjectSaveRuntimeContext | ProjectSaveRetryContext,
+  ): Promise<boolean> {
+    const enqueue = 'retryTracker' in context ? context.retryTracker.enqueueProjectRetry : context.enqueueProjectRetry;
+    await enqueue();
+    return context.isSessionCurrent();
+  }
+
   private async projectSaveSessionChangedResult(
     context: ProjectSaveRuntimeContext | ProjectSaveRetryContext,
+    retryAlreadyAttempted = false,
   ): Promise<BatchSyncResult> {
     const state = 'state' in context ? context.state : context;
     const enqueueProjectRetry = 'retryTracker' in context
       ? context.retryTracker.enqueueProjectRetry
       : context.enqueueProjectRetry;
-    if (!state.retryEnqueued.includes(`project:${context.project.id}`)) {
+    if (!retryAlreadyAttempted && !state.retryEnqueued.includes(`project:${context.project.id}`)) {
       await enqueueProjectRetry();
     }
     this.logger.info('项目同步 session 代际已变化，预检结果失效并回退原 owner 重试', {
@@ -215,8 +224,10 @@ export class ProjectSaveRuntimeService {
         return this.deferRuntimeProjectSyncForBrowserSuspension(context, 'saveProjectToCloud.getSession');
       }
 
+      if (!await this.enqueueRetryInCurrentSession(context)) {
+        return this.projectSaveSessionChangedResult(context, true);
+      }
       this.syncState.setSessionExpired(true);
-      await context.retryTracker.enqueueProjectRetry();
       this.logger.warn('Session 过期，项目数据已入重试队列', { projectId: context.project.id });
       this.toast.warning('登录已过期', '请重新登录以继续同步数据');
       return {
@@ -233,7 +244,9 @@ export class ProjectSaveRuntimeService {
       return null;
     }
 
-    await context.retryTracker.enqueueProjectRetry();
+    if (!await this.enqueueRetryInCurrentSession(context)) {
+      return this.projectSaveSessionChangedResult(context, true);
+    }
     this.logger.warn('检测到项目批量同步 owner 与当前会话不匹配，已拒绝云端写入', {
       projectId: context.project.id,
       expectedUserId: context.userId,
@@ -262,7 +275,9 @@ export class ProjectSaveRuntimeService {
         errorCode: enhanced.code,
         errorType: enhanced.errorType,
       });
-      await context.retryTracker.enqueueProjectRetry();
+      if (!await this.enqueueRetryInCurrentSession(context)) {
+        return this.projectSaveSessionChangedResult(context, true);
+      }
       this.syncState.setSyncError(enhanced.message);
       return {
         success: false,
@@ -314,9 +329,11 @@ export class ProjectSaveRuntimeService {
       );
     }
 
+    if (!await this.enqueueRetryInCurrentSession(context)) {
+      return this.projectSaveSessionChangedResult(context, true);
+    }
     this.logger.error('Session 验证失败');
     this.syncState.setSessionExpired(true);
-    await context.retryTracker.enqueueProjectRetry();
     this.logger.warn('Session 验证异常，项目数据已入重试队列', { projectId: context.project.id });
     this.toast.warning('登录已过期', '请重新登录以继续同步数据');
     return {
@@ -377,8 +394,10 @@ export class ProjectSaveRuntimeService {
   private async handleRefreshedProjectSaveSessionExpired(
     context: RefreshedProjectSaveSessionContext,
   ): Promise<BatchSyncResult> {
+    if (!await this.enqueueRetryInCurrentSession(context)) {
+      return this.projectSaveSessionChangedResult(context, true);
+    }
     this.syncState.setSessionExpired(true);
-    await context.enqueueProjectRetry();
     this.logger.warn('Session 刷新后仍无有效会话，项目数据已入重试队列', { projectId: context.project.id });
     this.toast.warning('登录已过期', '请重新登录以继续同步数据');
     return {
@@ -394,7 +413,9 @@ export class ProjectSaveRuntimeService {
   private async handleRefreshedProjectSaveOwnerMismatch(
     context: RefreshedProjectSaveSessionContext,
   ): Promise<BatchSyncResult> {
-    await context.enqueueProjectRetry();
+    if (!await this.enqueueRetryInCurrentSession(context)) {
+      return this.projectSaveSessionChangedResult(context, true);
+    }
     this.logger.warn('Session 刷新后项目同步 owner 与当前会话不匹配，已回退到原 owner 重试队列', {
       projectId: context.project.id,
       expectedUserId: context.userId,
@@ -415,6 +436,9 @@ export class ProjectSaveRuntimeService {
     error: unknown,
     context: ProjectSaveRetryContext,
   ): Promise<BatchSyncResult> {
+    if (!context.isSessionCurrent()) {
+      return this.projectSaveSessionChangedResult(context);
+    }
     if (isBrowserNetworkSuspendedError(error) || isBrowserNetworkSuspendedWindow()) {
       return this.deferProjectSyncForBrowserSuspension(context, 'saveProjectToCloud.getSession.retry');
     }
@@ -425,7 +449,9 @@ export class ProjectSaveRuntimeService {
       errorCode: retryEnhanced.code,
       errorType: retryEnhanced.errorType,
     });
-    await context.enqueueProjectRetry();
+    if (!await this.enqueueRetryInCurrentSession(context)) {
+      return this.projectSaveSessionChangedResult(context, true);
+    }
     this.syncState.setSyncError(retryEnhanced.message);
     return {
       success: false,
@@ -462,6 +488,9 @@ export class ProjectSaveRuntimeService {
       await context.enqueueProjectRetry();
     }
 
+    if (!context.isSessionCurrent()) {
+      return this.projectSaveSessionChangedResult(context, true);
+    }
     this.logger.info('浏览器网络挂起，延后项目批同步', {
       projectId: context.project.id,
       userId: context.userId,

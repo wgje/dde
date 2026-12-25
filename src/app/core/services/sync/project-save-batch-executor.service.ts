@@ -552,6 +552,9 @@ export class ProjectSaveBatchExecutorService {
 
     if (!success) {
       await context.retryTracker.confirmAccumulatedRetryMarkers();
+      if (!context.isSessionCurrent()) {
+        return this.createProjectSessionChangedResult(context);
+      }
     }
 
     const failureClassification = classifyProjectSaveFailures({

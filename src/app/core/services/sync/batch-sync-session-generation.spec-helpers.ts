@@ -20,7 +20,9 @@ export interface BatchSyncSessionGenerationSpecContext {
     setSyncing: MockFn;
     setSyncError: MockFn;
     advanceLastSyncTimeIfIdle: MockFn;
+    setSessionExpired: MockFn;
   };
+  mockToast: { warning: MockFn };
   mockCircuitBreaker: { updateLastKnownTaskCount: MockFn };
   sessionResetCallbacks: Map<string, (reason: SessionRuntimeResetReason) => void>;
 }
@@ -58,6 +60,58 @@ export function registerBatchSyncSessionGenerationSpecs(
     expect(mockSyncState.setSyncError).not.toHaveBeenCalled();
     expect(mockSyncState.advanceLastSyncTimeIfIdle).not.toHaveBeenCalled();
     expect(mockCircuitBreaker.updateLastKnownTaskCount).not.toHaveBeenCalled();
+  });
+
+  it.each(['missing session', 'owner mismatch'] as const)(
+    'retains %s evidence without showing an old status after reset during the retry write',
+    async scenario => {
+      const { service, callbacks, mockClient, mockSyncState, mockToast, sessionResetCallbacks } = getContext();
+      const project = createProject({ id: 'project-session-change-during-local-retry' });
+      const session = scenario === 'missing session' ? null : { user: { id: 'different-owner' } };
+      mockClient.auth.getSession.mockResolvedValue({ data: { session } });
+      let persistRetry!: (confirmed: boolean) => void;
+      callbacks.addToRetryQueueDurably = vi.fn().mockReturnValue(new Promise(resolve => { persistRetry = resolve; }));
+      service.setCallbacks(callbacks);
+
+      const pending = service.saveProjectToCloud(project, 'user-a');
+      await vi.waitFor(() => expect(callbacks.addToRetryQueueDurably).toHaveBeenCalledTimes(1));
+      resetSessionRuntimes(sessionResetCallbacks);
+      persistRetry(true);
+      const result = await pending;
+
+      expect(result).toMatchObject({
+        success: false,
+        failureReason: 'project sync session changed',
+        retryEnqueued: [`project:${project.id}`],
+      });
+      expect(vi.mocked(callbacks.addToRetryQueueDurably).mock.calls[0]?.[4]).toBe('user-a');
+      expect(callbacks.pushProject).not.toHaveBeenCalled();
+      expect(mockSyncState.setSessionExpired).not.toHaveBeenCalled();
+      expect(mockSyncState.setSyncError).not.toHaveBeenCalled();
+      expect(mockToast.warning).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not publish a partial batch after reset during retry marker confirmation', async () => {
+    const { service, callbacks, mockClient, mockSyncState, mockChangeTracker, sessionResetCallbacks } = getContext();
+    const task = createTask('late-retry-task', 'Late retry task');
+    const project = createProject({ id: 'project-with-late-retry-marker', tasks: [task] });
+    mockChangeTracker.getProjectChanges.mockReturnValueOnce(createProjectChanges({ tasksToCreate: [task] }));
+    mockClient.auth.getSession.mockResolvedValue({ data: { session: { user: { id: 'user-a' } } } });
+    callbacks.pushTask = vi.fn().mockResolvedValue({ success: false, retryEnqueued: true });
+    let confirmRetry!: (confirmed: boolean) => void;
+    callbacks.confirmRetryQueuePersistence = vi.fn().mockReturnValue(new Promise(resolve => { confirmRetry = resolve; }));
+    service.setCallbacks(callbacks);
+
+    const pending = service.saveProjectToCloud(project, 'user-a');
+    await vi.waitFor(() => expect(callbacks.confirmRetryQueuePersistence).toHaveBeenCalledTimes(1));
+    resetSessionRuntimes(sessionResetCallbacks);
+    confirmRetry(true);
+
+    expect((await pending).failureReason).toBe('project sync session changed');
+    expect(mockSyncState.setSyncing).not.toHaveBeenCalled();
+    expect(mockSyncState.setSyncError).not.toHaveBeenCalled();
+    expect(mockSyncState.advanceLastSyncTimeIfIdle).not.toHaveBeenCalled();
   });
 
   it('task push 在途发生 session reset 时不得清除旧批次脏标记或执行成功收尾', async () => {
