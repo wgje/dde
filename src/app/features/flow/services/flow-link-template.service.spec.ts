@@ -64,6 +64,34 @@ describe('flow-link-template.service.ts', () => {
     expect(linkingTool.canStart()).toBe(canStart);
   });
 
+  it('does not let a touch on the node body enter linking mode when an overlapping edge port is discoverable', () => {
+    const diagram = new go.Diagram();
+    const linkingTool = diagram.toolManager.linkingTool;
+    linkingTool.diagram = diagram;
+    linkingTool.canStart = () => true;
+    diagram.firstInput = Object.assign(new go.InputEvent(), {
+      documentPoint: new go.Point(10, 10),
+      event: { pointerType: 'touch' },
+    });
+    diagram.findObjectAt = (point, navig) => {
+      const body = new go.Shape();
+      body.portId = '';
+      if (!navig) return body;
+      const edge = new go.Shape();
+      edge.portId = 'T';
+      return navig(edge) ?? null;
+    };
+
+    configureLinkingTool({
+      diagram,
+      allowedPortIds: ['T'],
+      freeAngleLinkPoint: () => new go.Point(0, 0),
+      make: go.GraphObject.make,
+    });
+
+    expect(linkingTool.canStart()).toBe(false);
+  });
+
   it('重复配置 LinkingTool 不应叠加包装链', () => {
     const diagram = new go.Diagram();
     const linkingTool = diagram.toolManager.linkingTool;

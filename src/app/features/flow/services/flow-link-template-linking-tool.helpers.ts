@@ -32,8 +32,25 @@ function installCanStartGuard(linkingTool: go.LinkingTool, allowedPortIds: strin
   linkingTool.canStart = function() {
     if (!originalCanStart.call(this)) return false;
     const port = findEdgePortAtGestureStart(this, allowedPortIds);
+    // Android touch events can resolve the invisible edge port while the
+    // default hit target is still the movable node body. Letting LinkingTool
+    // win that gesture makes a task drag enter link mode and never emit
+    // SelectionMoved. On touch, require the actual hit object to be the port.
+    const input = this.diagram?.firstInput;
+    if (input?.event?.pointerType === 'touch' && !isTouchPortHit(this, allowedPortIds)) {
+      return false;
+    }
     return !!port?.portId && allowedPortIds.includes(port.portId);
   };
+}
+
+function isTouchPortHit(tool: go.LinkingTool, allowedPortIds: string[]): boolean {
+  const diagram = tool.diagram;
+  const input = diagram?.firstInput;
+  if (!diagram || !input) return false;
+  const hit = diagram.findObjectAt(input.documentPoint);
+  const portId = readPortId(hit);
+  return portId.length > 0 && allowedPortIds.includes(portId);
 }
 
 function installMainPortActivation(linkingTool: go.LinkingTool, allowedPortIds: string[]): void {
