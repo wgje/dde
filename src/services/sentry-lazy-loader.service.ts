@@ -12,6 +12,8 @@ import {
   isSentryMetricName,
   normalizeSentryMetricAttributes,
   prepareSentryMetric,
+  type SentryExpectedStateOperation,
+  type SentryExpectedStateStatus,
   type SentryMetricAttributeValue,
   type SentryMetricCounterName,
   type SentryMetricDistributionName,
@@ -29,6 +31,9 @@ interface SentryModule {
   makeFetchTransport: typeof import('@sentry/angular').makeFetchTransport;
   captureException: typeof import('@sentry/angular').captureException;
   captureMessage: typeof import('@sentry/angular').captureMessage;
+  startSpan: typeof import('@sentry/angular').startSpan;
+  spanStreamingIntegration: typeof import('@sentry/angular').spanStreamingIntegration;
+  withStreamedSpan: typeof import('@sentry/angular').withStreamedSpan;
   withScope: typeof import('@sentry/angular').withScope;
   setTag: typeof import('@sentry/angular').setTag;
   setUser: typeof import('@sentry/angular').setUser;
@@ -105,10 +110,9 @@ type PendingSentryEvent = PendingExceptionEvent | PendingMessageEvent;
  */
 @Injectable({ providedIn: 'root' })
 export class SentryLazyLoaderService {
-  /** 迁移期 Sentry traceTargets：同时覆盖旧 Vercel 与新 Cloudflare canonical / preview。 */
+  /** Sentry trace propagation targets for retained NanoFlow origins. */
   private static readonly TRACE_PROPAGATION_TARGETS: ReadonlyArray<string | RegExp> = [
     'localhost',
-    /^https:\/\/dde[-\w]*\.vercel\.app/,
     /^https:\/\/(?:[a-z0-9-]+\.)?nanoflow\.pages\.dev/,
     /^https:\/\/(?:[a-z0-9-]+\.)?nanoflow\.app/,
   ];
@@ -357,7 +361,11 @@ export class SentryLazyLoaderService {
       transport,
       transportOptions,
       tracePropagationTargets: [...SentryLazyLoaderService.TRACE_PROPAGATION_TARGETS],
-      tracesSampleRate: environment.production ? 0.05 : 0,
+      traceLifecycle: 'stream',
+      tracesSampler: this.buildTracesSampler(),
+      beforeSendSpan: Sentry.withStreamedSpan(span => sentryTelemetry.sanitizeStreamedSpan(
+        span as unknown as Record<string, unknown>,
+      ) as unknown as typeof span),
       // Error sampling is independent of tracing: local commit failures must not be sampled out.
       sampleRate: 1,
       // Explicitly retain call-site stacks for captureMessage events so Sentry can
@@ -376,6 +384,19 @@ export class SentryLazyLoaderService {
       sendDefaultPii: false,
       ignoreErrors: this.buildIgnoredSentryErrors(),
       beforeSend: event => {
+        const expectedDrop = sentryTelemetry.classifyExpectedSentryStateDrop(event);
+        if (expectedDrop) {
+          try {
+            Sentry.metrics.count('operation.expected_state_total', 1, { attributes: expectedDrop });
+            Sentry.logger.warn(`Expected state: ${expectedDrop.status}`, {
+              eventType: 'expected_state',
+              ...expectedDrop,
+            });
+          } catch {
+            // Telemetry failure must not change the filtered event outcome.
+          }
+          return null;
+        }
         const safe = SentryLazyLoaderService.sanitizeBeforeSendEvent(event);
         if (!safe) return null;
         const decision = this.eventBudget.admit(sentryTelemetry.sentryEventBudgetKey(safe));
@@ -401,12 +422,39 @@ export class SentryLazyLoaderService {
 
   private buildSentryIntegrations(Sentry: SentryModule): SentryInitOptions['integrations'] {
     return [
-      Sentry.browserTracingIntegration(),
+      Sentry.browserTracingIntegration({
+        ignoreResourceSpans: ['resource.script', 'resource.css', 'resource.img', 'resource.font', 'resource.media'],
+      }),
+      Sentry.spanStreamingIntegration(),
       Sentry.replayIntegration({
         maskAllText: true,
         blockAllMedia: true,
       }),
     ];
+  }
+
+  private buildTracesSampler(): SentryInitOptions['tracesSampler'] {
+    return samplingContext => {
+      if (!environment.production) return 0;
+      const name = String(samplingContext.name || '').toLowerCase();
+      const attributes = samplingContext.attributes as Record<string, unknown> | undefined;
+      const op = String(attributes?.['sentry.op'] ?? attributes?.op ?? '').toLowerCase();
+      const origin = String(attributes?.['sentry.origin'] ?? '').toLowerCase();
+      const text = `${name} ${op} ${origin}`;
+      let fallbackRate = 0.05;
+      if (/resource\.(?:script|css|img|font|media)|static\/asset/.test(text)) {
+        fallbackRate = 0.01;
+      } else if (/resume|recover|retry|manual.?sync|sync\.round/.test(text)) {
+        fallbackRate = 1;
+      } else if (/pageload|navigation|startup|initial.?load/.test(text)) {
+        fallbackRate = 0.5;
+      } else if (/sync/.test(text)) {
+        fallbackRate = 0.5;
+      } else if (/rest\/v1|functions\/v1|auth\/v1|storage\/v1|supabase|http\.client|browser\.request/.test(text)) {
+        fallbackRate = 0.25;
+      }
+      return samplingContext.inheritOrSampleWith(fallbackRate);
+    };
   }
 
   private buildIgnoredSentryErrors(): NonNullable<SentryInitOptions['ignoreErrors']> {
@@ -450,22 +498,23 @@ export class SentryLazyLoaderService {
     if (!this.isConfigured()) {
       return;
     }
+    const normalizedError = SentryLazyLoaderService.normalizeCapturedError(error);
 
     const sentry = this.sentryModule();
     
     if (sentry) {
       if (isBrowserNetworkSuspendedWindow()) {
-        this.deferPendingException(error, context);
+        this.deferPendingException(normalizedError, context);
         return;
       }
 
       // Sentry 已初始化，直接发送
-      this.sendExceptionToSentry(sentry, error, context);
+      this.sendExceptionToSentry(sentry, normalizedError, context);
     } else {
       // 加入待处理队列
       this.addPendingEvent({
         type: 'exception',
-        error,
+        error: normalizedError,
         context,
         timestamp: Date.now(),
       });
@@ -473,6 +522,113 @@ export class SentryLazyLoaderService {
       // 触发初始化（如果尚未触发）
       this.triggerLazyInit();
     }
+  }
+
+  private static normalizeCapturedError(error: unknown): Error {
+    if (error instanceof Error) {
+      if (!/^(?:\[object object\]|undefined|null)$/i.test(error.message.trim())) return error;
+      const recoveredMessage = SentryLazyLoaderService.extractReadableErrorMessage(error.cause)
+        ?? `Unreadable ${error.name || 'Error'} payload`;
+      const normalized = new Error(recoveredMessage);
+      normalized.name = error.name || 'Error';
+      normalized.stack = error.stack;
+      if (error.cause !== undefined) normalized.cause = error.cause;
+      return normalized;
+    }
+
+    if (typeof error === 'string' && error.trim()) return new Error(error.trim());
+
+    const recoveredMessage = SentryLazyLoaderService.extractReadableErrorMessage(error)
+      ?? 'Non-Error value thrown without a readable message';
+    const normalized = new Error(recoveredMessage);
+    const record = error && typeof error === 'object'
+      ? error as Record<string, unknown>
+      : null;
+    normalized.name = typeof record?.name === 'string' && record.name.trim()
+      ? record.name.trim()
+      : 'NonErrorException';
+    if (record) {
+      const errorCode = SentryLazyLoaderService.extractStableErrorCode(record.code);
+      if (errorCode) (normalized as Error & { code?: string }).code = errorCode;
+      normalized.cause = SentryLazyLoaderService.buildSafeCapturedErrorCause(record);
+    }
+    return normalized;
+  }
+
+  private static buildSafeCapturedErrorCause(record: Record<string, unknown>): Record<string, unknown> {
+    const safeCause = sentryTelemetry.redactTelemetryRecord(record);
+    SentryLazyLoaderService.attachStableErrorCodes(record, safeCause);
+    return safeCause;
+  }
+
+  private static attachStableErrorCodes(
+    source: Record<string, unknown>,
+    target: Record<string, unknown>,
+    depth = 0,
+  ): void {
+    if (depth > 6) return;
+
+    const errorCode = SentryLazyLoaderService.extractStableErrorCode(source.code);
+    if (errorCode) {
+      delete target.code;
+      if (!target.errorCode) target.errorCode = errorCode;
+    }
+
+    for (const [key, nestedSource] of Object.entries(source)) {
+      if (key === 'code' || !nestedSource || typeof nestedSource !== 'object') continue;
+      const nestedTarget = target[key];
+      if (Array.isArray(nestedSource) && Array.isArray(nestedTarget)) {
+        nestedSource.forEach((item, index) => {
+          if (item && typeof item === 'object' && !Array.isArray(item)) {
+            const nestedRecord = nestedTarget[index];
+            if (nestedRecord && typeof nestedRecord === 'object' && !Array.isArray(nestedRecord)) {
+              SentryLazyLoaderService.attachStableErrorCodes(
+                item as Record<string, unknown>,
+                nestedRecord as Record<string, unknown>,
+                depth + 1,
+              );
+            }
+          }
+        });
+      } else if (!Array.isArray(nestedSource) && !Array.isArray(nestedTarget)
+        && nestedTarget && typeof nestedTarget === 'object') {
+        SentryLazyLoaderService.attachStableErrorCodes(
+          nestedSource as Record<string, unknown>,
+          nestedTarget as Record<string, unknown>,
+          depth + 1,
+        );
+      }
+    }
+  }
+
+  private static extractStableErrorCode(value: unknown): string | undefined {
+    if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+    const normalized = String(value).trim();
+    if (!normalized || normalized.length > 64) return undefined;
+    // Named/network/HTTP/SQLSTATE codes are safe diagnostics. Bare numeric
+    // values of arbitrary length are rejected because they can be OTPs or IDs.
+    if (/^(?:[A-Z][A-Z0-9_.-]{1,63}|[0-9A-Z]{5}|[1-5][0-9]{2})$/.test(normalized)) {
+      return normalized;
+    }
+    return undefined;
+  }
+
+  private static extractReadableErrorMessage(value: unknown, depth = 0): string | undefined {
+    if (depth > 3 || value === null || value === undefined) return undefined;
+    if (typeof value === 'string') {
+      const normalized = value.trim();
+      return normalized && !/^(?:\[object object\]|undefined|null)$/i.test(normalized)
+        ? normalized.slice(0, 500)
+        : undefined;
+    }
+    if (value instanceof Error) return SentryLazyLoaderService.extractReadableErrorMessage(value.message, depth + 1);
+    if (typeof value !== 'object') return undefined;
+    const record = value as Record<string, unknown>;
+    for (const key of ['message', 'error_description', 'details', 'hint', 'statusText', 'error', 'code', 'name'] as const) {
+      const candidate = SentryLazyLoaderService.extractReadableErrorMessage(record[key], depth + 1);
+      if (candidate) return candidate;
+    }
+    return undefined;
   }
 
   /**
@@ -484,11 +640,24 @@ export class SentryLazyLoaderService {
     context?: Record<string, unknown>
   ): void {
     try {
-      if (context && Object.keys(context).length > 0) {
+      const normalized = SentryLazyLoaderService.normalizeExceptionContext(context ?? {});
+      const errorRecord = error && typeof error === 'object' ? error as Record<string, unknown> : null;
+      const causeCode = errorRecord?.cause && typeof errorRecord.cause === 'object'
+        ? (errorRecord.cause as Record<string, unknown>).code
+        : undefined;
+      const errorCode = SentryLazyLoaderService.extractStableErrorCode(errorRecord?.code)
+        ?? SentryLazyLoaderService.extractStableErrorCode(causeCode);
+      if (errorCode && !normalized.tags.errorCode) normalized.tags.errorCode = errorCode;
+      if (errorRecord && errorRecord.cause !== undefined && !('cause' in normalized.extra)) {
+        normalized.extra.cause = SentryLazyLoaderService.buildContextCause(errorRecord.cause);
+      }
+      if (Object.keys(normalized.tags).length > 0 || Object.keys(normalized.extra).length > 0
+        || normalized.fingerprint.length > 0 || normalized.level) {
         sentry.withScope(scope => {
-          Object.entries(context).forEach(([key, value]) => {
-            scope.setExtra(key, value);
-          });
+          if (normalized.level) scope.setLevel(normalized.level);
+          for (const [key, value] of Object.entries(normalized.tags)) scope.setTag(key, value);
+          for (const [key, value] of Object.entries(normalized.extra)) scope.setExtra(key, value);
+          if (normalized.fingerprint.length > 0) scope.setFingerprint(normalized.fingerprint);
           sentry.captureException(error);
         });
       } else {
@@ -499,6 +668,71 @@ export class SentryLazyLoaderService {
     }
   }
 
+  private static buildContextCause(cause: unknown): unknown {
+    if (cause instanceof Error) {
+      const record = cause as Error & { code?: unknown };
+      const errorCode = SentryLazyLoaderService.extractStableErrorCode(record.code);
+      return {
+        name: sentryTelemetry.sanitizeTelemetryString(record.name || 'Error').slice(0, 80),
+        message: sentryTelemetry.sanitizeTelemetryString(record.message || '').slice(0, 500),
+        ...(errorCode ? { errorCode } : {}),
+      };
+    }
+    if (cause && typeof cause === 'object' && !Array.isArray(cause)) {
+      return SentryLazyLoaderService.buildSafeCapturedErrorCause(cause as Record<string, unknown>);
+    }
+    return typeof cause === 'string' || typeof cause === 'number' || typeof cause === 'boolean'
+      ? sentryTelemetry.sanitizeTelemetryString(String(cause)).slice(0, 500)
+      : undefined;
+  }
+
+  private static normalizeExceptionContext(context: Record<string, unknown>): {
+    level?: SentryMessageLevel;
+    tags: Record<string, string>;
+    extra: Record<string, unknown>;
+    fingerprint: string[];
+  } {
+    const tags: Record<string, string> = {};
+    const extra: Record<string, unknown> = {};
+    const directTagKeys = new Set([
+      'operation', 'component', 'severity', 'reason', 'eventType', 'surface',
+      'errorCode', 'status', 'purpose', 'entityType', 'phase', 'source',
+    ]);
+    const addTags = (value: unknown): void => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+      for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+        if (typeof nested === 'string' || typeof nested === 'number' || typeof nested === 'boolean') {
+          tags[key] = String(nested);
+        }
+      }
+    };
+    const addExtra = (value: unknown): void => {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+      Object.assign(extra, value as Record<string, unknown>);
+    };
+
+    addTags(context.tags);
+    addExtra(context.extra);
+    addExtra(context.contexts);
+    for (const [key, value] of Object.entries(context)) {
+      if (key === 'tags' || key === 'extra' || key === 'contexts' || key === 'fingerprint' || key === 'level') continue;
+      if (directTagKeys.has(key)
+        && (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean')) {
+        tags[key] = String(value);
+      } else {
+        extra[key] = value;
+      }
+    }
+    const allowedLevels = new Set(['fatal', 'error', 'warning', 'log', 'info', 'debug']);
+    const level = typeof context.level === 'string' && allowedLevels.has(context.level)
+      ? context.level as SentryMessageLevel
+      : undefined;
+    const fingerprint = Array.isArray(context.fingerprint)
+      ? context.fingerprint.filter((part): part is string => typeof part === 'string' && part.length > 0)
+      : [];
+    return { level, tags, extra, fingerprint };
+  }
+
   /**
    * 发送消息到 Sentry
    */
@@ -507,7 +741,17 @@ export class SentryLazyLoaderService {
     message: string,
     options?: CaptureMessageOptions
   ): void {
+    const expectedState = SentryLazyLoaderService.isExpectedStateOptions(options);
+    const reconciliationPending = options?.tags?.eventType === 'sync_reconciliation_pending';
+    const performanceWarning = options?.tags?.eventType === 'performance_warning';
     this.sendOperationalLogToSentry(sentry, message, options);
+    if (reconciliationPending) {
+      this.recordMetricCount('operation.expected_state_total', 1, {
+        operation: 'task-replay',
+        status: 'retrying',
+      });
+    }
+    if (expectedState || reconciliationPending || performanceWarning) return;
     try {
       if (options) {
         sentry.withScope(scope => {
@@ -541,10 +785,20 @@ export class SentryLazyLoaderService {
     const log = sentryTelemetry.sanitizeBeforeSendLog({ message, attributes: options?.tags });
     if (!log) return;
     try {
-      sentry.logger.error(log.message, log.attributes);
+      if (SentryLazyLoaderService.isExpectedStateOptions(options)
+        || options?.tags?.eventType === 'sync_reconciliation_pending'
+        || options?.tags?.eventType === 'performance_warning') {
+        sentry.logger.warn(log.message, log.attributes);
+      } else {
+        sentry.logger.error(log.message, log.attributes);
+      }
     } catch {
       // A Logs transport failure must not suppress the independent issue event or local operation.
     }
+  }
+
+  private static isExpectedStateOptions(options?: CaptureMessageOptions): boolean {
+    return options?.tags?.eventType === 'expected_state';
   }
 
   /**
@@ -662,6 +916,79 @@ export class SentryLazyLoaderService {
   }
 
   /**
+   * 在初始化后创建业务根 Span；流式 Span 下没有活动父级时仍是独立根 Span。
+   * SDK 尚未初始化时不延迟业务执行，自动 fetch Span 仍可覆盖后续请求。
+   */
+  traceOperation<T>(
+    options: { name: string; op: string; attributes?: Record<string, string | number | boolean> },
+    callback: () => T,
+  ): T {
+    const sentry = this.sentryModule();
+    if (!sentry || this.disposed) return callback();
+    return sentry.startSpan({
+      name: options.name,
+      op: options.op,
+      attributes: options.attributes,
+    }, callback);
+  }
+
+  /**
+   * Controlled production release probe. A one-time hex nonce creates a real
+   * source-mapped error + linked cause; an explicit trace flag creates a root
+   * span, child span, correlated structured log, and allowlisted metric.
+   * Query parameters are stripped before any capture to avoid reload loops.
+   */
+  runReleaseAcceptanceProbeFromLocation(): void {
+    if (!this.isConfigured() || !environment.production
+      || environment.deploymentTarget !== 'production' || typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const errorNonce = url.searchParams.get('nanoflow_sentry_error_probe')?.trim() ?? '';
+    const traceProbe = url.searchParams.get('nanoflow_sentry_trace_probe') === '1';
+    const validNonce = /^[a-f0-9]{16,32}$/i.test(errorNonce);
+    if (!validNonce && !traceProbe) return;
+    url.searchParams.delete('nanoflow_sentry_error_probe');
+    url.searchParams.delete('nanoflow_sentry_trace_probe');
+    window.history.replaceState(window.history.state, '', url.toString());
+    if (traceProbe) {
+      this.scheduleReleaseAcceptanceTraceProbe(0, validNonce ? errorNonce : '');
+    } else if (validNonce) {
+      this.captureReleaseAcceptanceError(errorNonce);
+    }
+  }
+
+  private captureReleaseAcceptanceError(nonce: string): void {
+    const cause = new Error('Synthetic acceptance cause');
+    cause.name = 'SentryAcceptanceCause';
+    (cause as Error & { code?: string }).code = 'NANOFLOW_CAUSE';
+    const error = new Error(`NANOFLOW release acceptance error ${nonce}`, { cause });
+    error.name = 'SentryAcceptanceProbeError';
+    this.captureException(error, {
+      tags: {
+        operation: 'release.acceptance',
+        surface: 'automation',
+        errorCode: 'NANOFLOW_ACCEPTANCE',
+      },
+      level: 'fatal',
+      extra: { releaseProbe: true },
+    });
+  }
+
+  private scheduleReleaseAcceptanceTraceProbe(attempt: number, nonce: string): void {
+    if (this.disposed) return;
+    if (!this.sentryModule()) {
+      if (attempt < 20) {
+        setTimeout(() => this.scheduleReleaseAcceptanceTraceProbe(attempt + 1, nonce), 500);
+      }
+      return;
+    }
+    this.traceOperation({ name: 'acceptance.release_probe', op: 'observability.probe' }, () => {
+      if (nonce) this.captureReleaseAcceptanceError(nonce);
+      this.captureExpectedState('startup.recovery', 'retrying', { releaseProbe: true });
+      this.traceOperation({ name: 'acceptance.child_span', op: 'observability.child' }, () => undefined);
+    });
+  }
+
+  /**
    * 设置性能测量值（用于 Web Vitals）
    */
   setMeasurement(name: string, value: number, unit: string): void {
@@ -765,6 +1092,23 @@ export class SentryLazyLoaderService {
     if (sentry) {
       sentry.addBreadcrumb(breadcrumb);
     }
+  }
+
+  /**
+   * 捕获预期状态（冲突、限流、离线、取消、可重试状态），只写结构化日志和低基数指标。
+   * 这些状态不创建 Sentry Issue；最终耗尽/持久化失败仍必须走 captureException。
+   */
+  captureExpectedState(
+    operation: SentryExpectedStateOperation,
+    status: SentryExpectedStateStatus,
+    extra?: Record<string, unknown>,
+  ): void {
+    this.recordMetricCount('operation.expected_state_total', 1, { operation, status });
+    this.captureMessage(`Expected state: ${status}`, {
+      level: 'info',
+      tags: { eventType: 'expected_state', operation, status },
+      extra,
+    });
   }
 
   /**

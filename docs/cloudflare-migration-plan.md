@@ -1,5 +1,7 @@
 # NanoFlow 迁移 Cloudflare Pages 策划案
 
+> **2026-12-25 状态更正**：本文后续的 2026-04/05 实施快照保留为历史记录。当前生产合同已在 [Sentry MCP 手册](mcp-usage.md#sentry) 与 [Operations and Security](context7/operations-security.md#sentry-coverage-and-budget) 更新：生产构建启用 hidden private Source Maps 与 Debug ID，CI 上传前/部署后都校验私有 receipt 和公开 JavaScript，Release 必须关联提交、deploy 并 finalize。Tracing 已切换为 streamed spans 与按流程 `tracesSampler`。本文中 `ENABLE_SENTRY_SOURCEMAPS=false`、固定 5% transaction 采样和“首版不上传 Source Map”的描述不再是当前配置。
+
 > 版本：2026-05-18
 > 适用项目：NanoFlow / Angular 19 重客户端 PWA  
 > 目标：剥离 Vercel 托管与构建链路，将前端静态产物迁移到 Cloudflare Pages，并把构建、测试、Sentry Source Map 上传放到 GitHub Actions。  

@@ -347,12 +347,13 @@ function getClassificationCode(error: SupabaseErrorShape): string | number | und
 
 function classifySupabaseObjectError(error: SupabaseErrorShape): SupabaseErrorClassification {
   const code = getClassificationCode(error);
-  const statusClassification = classifyStatusCode(code, error.message);
+  const message = readSupabaseErrorMessage(error);
+  const statusClassification = classifyStatusCode(code, message);
   const nameClassification = statusClassification
     ? null
-    : classifyKnownSupabaseErrorName(error.name, error.message);
-  const messageClassification = statusClassification ?? nameClassification ?? classifyMessageOnlyError(error.message) ?? {
-    message: error.message,
+    : classifyKnownSupabaseErrorName(error.name, message);
+  const messageClassification = statusClassification ?? nameClassification ?? classifyMessageOnlyError(message) ?? {
+    message,
     errorType: 'SupabaseError',
   };
 
@@ -361,9 +362,9 @@ function classifySupabaseObjectError(error: SupabaseErrorShape): SupabaseErrorCl
     messageClassification.errorType,
   );
 
-  if (!htmlClassification.message) {
+  if (!isDisplayableErrorMessage(htmlClassification.message)) {
     return {
-      message: '服务器响应异常 (可能是 504/502/503 错误)，请稍后重试',
+      message: buildSupabaseFallbackMessage(error),
       errorType: 'UnknownServerError',
     };
   }
@@ -371,7 +372,10 @@ function classifySupabaseObjectError(error: SupabaseErrorShape): SupabaseErrorCl
   return htmlClassification;
 }
 
-function createEnhancedSupabaseError(error: SupabaseErrorShape, classification: SupabaseErrorClassification): EnhancedError {
+function createEnhancedSupabaseError(
+  error: SupabaseErrorShape,
+  classification: SupabaseErrorClassification,
+): EnhancedError {
   const err = new Error(classification.message) as EnhancedError;
   err.name = classification.errorType;
   err.code = getClassificationCode(error);
@@ -382,8 +386,59 @@ function createEnhancedSupabaseError(error: SupabaseErrorShape, classification: 
   err.isRetryable = RETRYABLE_ERROR_TYPES.has(classification.errorType);
   err.errorType = classification.errorType;
   applyRemoteOutcomeClassification(err, classification);
+  const safeCause = buildSafeSupabaseErrorCause(error);
+  if (safeCause) err.cause = safeCause;
 
   return err;
+}
+
+function readSupabaseErrorMessage(value: unknown, depth = 0): string | undefined {
+  if (depth > 3 || value === null || value === undefined) return undefined;
+  if (typeof value === 'string') {
+    const normalized = value.trim();
+    return isDisplayableErrorMessage(normalized) ? normalized.slice(0, 500) : undefined;
+  }
+  if (value instanceof Error) return readSupabaseErrorMessage(value.message, depth + 1);
+  if (typeof value !== 'object') return undefined;
+
+  const record = value as Record<string, unknown>;
+  for (const key of ['message', 'error_description', 'details', 'hint', 'statusText', 'error', 'code', 'name'] as const) {
+    const candidate = readSupabaseErrorMessage(record[key], depth + 1);
+    if (candidate) return candidate;
+  }
+  return undefined;
+}
+
+function isDisplayableErrorMessage(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.trim().length > 0
+    && !/^(?:\[object object\]|object object|undefined|null)$/i.test(value.trim());
+}
+
+function buildSupabaseFallbackMessage(error: SupabaseErrorShape): string {
+  const code = getClassificationCode(error);
+  const name = typeof error.name === 'string' ? error.name.trim() : '';
+  if (code !== undefined && code !== null && String(code).trim()) {
+    return `Supabase request failed (${name || 'Error'} ${String(code).trim()})`;
+  }
+  return 'Supabase request failed. 服务器响应异常，请稍后重试';
+}
+
+function buildSafeSupabaseErrorCause(error: SupabaseErrorShape): Record<string, unknown> | null {
+  const cause: Record<string, unknown> = {};
+  for (const key of ['code', 'status', 'statusText', 'name', 'message', 'details', 'hint'] as const) {
+    const value = error[key];
+    if (typeof value === 'string' || typeof value === 'number') cause[key] = value;
+    else if (key === 'message' && value && typeof value === 'object') {
+      const nestedMessage = buildSafeSupabaseErrorCause(value as SupabaseErrorShape);
+      if (nestedMessage) cause.message = nestedMessage;
+    }
+  }
+  const nested = error.error && typeof error.error === 'object'
+    ? buildSafeSupabaseErrorCause(error.error)
+    : null;
+  if (nested) cause.error = nested;
+  return Object.keys(cause).length > 0 ? cause : null;
 }
 
 /**

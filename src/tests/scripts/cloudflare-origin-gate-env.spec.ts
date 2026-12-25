@@ -41,6 +41,9 @@ function cleanEnv(): NodeJS.ProcessEnv {
     'NG_APP_SUPABASE_ANON_KEY',
     'NG_APP_SENTRY_ENVIRONMENT',
     'NG_APP_SUPABASE_PROJECT_ALIAS',
+    'NG_APP_DEV_SENTRY_DSN',
+    'DEV_SENTRY_DSN',
+    'SENTRY_DSN',
   ]) {
     delete env[key];
   }
@@ -66,6 +69,10 @@ function createFixture(scriptName: GeneratorScript): string {
     fs.copyFileSync(
       path.join(repoRoot, 'scripts/write-file-if-changed.cjs'),
       path.join(scriptsDir, 'write-file-if-changed.cjs'),
+    );
+    fs.copyFileSync(
+      path.join(repoRoot, 'scripts/lib/sentry-browser-config.cjs'),
+      path.join(libDir, 'sentry-browser-config.cjs'),
     );
     fs.copyFileSync(path.join(repoRoot, 'index.html'), path.join(fixtureRoot, 'index.html'));
   }

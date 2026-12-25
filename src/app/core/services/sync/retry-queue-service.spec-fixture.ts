@@ -250,6 +250,9 @@ function createRetryQueueServiceSpecMocks(): RetryQueueServiceSpecMocks {
     captureException: vi.fn(),
     setTag: vi.fn(),
     setContext: vi.fn(),
+    traceOperation: vi.fn((_options, callback) => callback()),
+    recordMetricDistribution: vi.fn(),
+    recordMetricCount: vi.fn(),
   };
   const authServiceMock = {
     currentUserId: vi.fn((): string | null => 'test-user'),

@@ -187,14 +187,11 @@ export class ConflictDetectionService {
       remoteContentLength: remote.content?.length
     });
 
-    this.sentryLazyLoader.captureMessage('Content conflict detected, created copy', {
-      level: 'info',
-      tags: { operation: 'mergeTaskFields', taskId: local.id },
-      extra: {
-        localContentLength: local.content?.length,
-        remoteContentLength: remote.content?.length,
-        copyId: contentConflictCopy.id
-      }
+    this.sentryLazyLoader.captureExpectedState('mergeTaskFields', 'conflict', {
+      taskId: local.id,
+      localContentLength: local.content?.length,
+      remoteContentLength: remote.content?.length,
+      copyId: contentConflictCopy.id,
     });
 
     return contentConflictCopy;

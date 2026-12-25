@@ -89,7 +89,7 @@ describe('ProjectPushService', () => {
         execute: vi.fn(async (_key: string, executor: () => Promise<boolean>) => executor()),
       },
       clockSync: { recordServerTimestamp: vi.fn() },
-      sentryLazyLoader: { captureMessage: vi.fn() },
+      sentryLazyLoader: { captureMessage: vi.fn(), captureExpectedState: vi.fn() },
       projectDataService: { loadFullProjectOptimized: vi.fn(async () => null) },
       syncRpcClient: {
         isFeatureEnabled: vi.fn(() => true),
@@ -325,6 +325,7 @@ describe('ProjectPushService', () => {
           provide: SentryLazyLoaderService,
           useValue: {
             captureMessage: vi.fn(),
+            captureExpectedState: vi.fn(),
           },
         },
         {
@@ -419,6 +420,7 @@ describe('ProjectPushService', () => {
           provide: SentryLazyLoaderService,
           useValue: {
             captureMessage: vi.fn(),
+            captureExpectedState: vi.fn(),
           },
         },
         {
@@ -527,6 +529,7 @@ describe('ProjectPushService', () => {
           provide: SentryLazyLoaderService,
           useValue: {
             captureMessage: vi.fn(),
+            captureExpectedState: vi.fn(),
           },
         },
         {

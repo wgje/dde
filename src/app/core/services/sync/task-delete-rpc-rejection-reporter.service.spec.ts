@@ -11,6 +11,7 @@ import { TaskDeleteRpcRejectionReporterService } from './task-delete-rpc-rejecti
 
 describe('TaskDeleteRpcRejectionReporterService', () => {
   const captureMessage = vi.fn();
+  const captureExpectedState = vi.fn();
   const setSyncError = vi.fn();
   const syncState = vi.fn(() => ({ lastSyncTime: '2026-06-16T02:00:00.000Z' }));
   const logger: Pick<CategoryLogger, 'warn'> = {
@@ -20,6 +21,7 @@ describe('TaskDeleteRpcRejectionReporterService', () => {
   beforeEach(() => {
     localStorage.clear();
     captureMessage.mockReset();
+    captureExpectedState.mockReset();
     setSyncError.mockReset();
     syncState.mockClear();
     vi.mocked(logger.warn).mockReset();
@@ -28,7 +30,7 @@ describe('TaskDeleteRpcRejectionReporterService', () => {
       providers: [
         TaskDeleteRpcRejectionReporterService,
         TaskDeleteRpcWriteAuditService,
-        { provide: SentryLazyLoaderService, useValue: { captureMessage } },
+        { provide: SentryLazyLoaderService, useValue: { captureMessage, captureExpectedState } },
         { provide: SyncStateService, useValue: { setSyncError, syncState } },
       ],
     });
@@ -53,18 +55,14 @@ describe('TaskDeleteRpcRejectionReporterService', () => {
       operation: 'purgeTasksFromCloud',
       skippedIds: ['task-skipped-a', 'task-skipped-b'],
     });
-    expect(captureMessage).toHaveBeenCalledWith('sync_rpc_task_delete_skipped_stale', {
-      level: 'warning',
-      tags: {
-        operation: 'purgeTasksFromCloud',
-        entityType: 'task',
-        status: 'applied',
-      },
-      extra: {
-        projectId: 'project-1',
-        skippedIds: ['task-skipped-a', 'task-skipped-b'],
-      },
+    expect(captureExpectedState).toHaveBeenCalledWith('deleteTasks', 'stale', {
+      operation: 'purgeTasksFromCloud',
+      entityType: 'task',
+      projectId: 'project-1',
+      skippedIds: ['task-skipped-a', 'task-skipped-b'],
+      resultStatus: 'applied',
     });
+    expect(captureMessage).not.toHaveBeenCalled();
   });
 
   it('maps remote-newer rejections to conflict message and telemetry', () => {
@@ -82,21 +80,17 @@ describe('TaskDeleteRpcRejectionReporterService', () => {
     );
 
     expect(message).toBe('远端版本更新，删除意图已保留等待拉取合并');
-    expect(captureMessage).toHaveBeenCalledWith('sync_rpc_task_delete_remote_newer', {
-      level: 'warning',
-      tags: {
-        operation: 'purgeTasksFromCloud',
-        entityType: 'task',
-        status: 'deleted-remote-newer',
-      },
-      extra: {
-        projectId: 'project-1',
-        taskIds: ['task-rpc-rejected'],
-        remoteUpdatedAt: '2026-06-16T01:30:00.000Z',
-        reason: undefined,
-        minProtocolVersion: undefined,
-      },
+    expect(captureExpectedState).toHaveBeenCalledWith('deleteTasks', 'conflict', {
+      operation: 'purgeTasksFromCloud',
+      entityType: 'task',
+      projectId: 'project-1',
+      taskIds: ['task-rpc-rejected'],
+      remoteUpdatedAt: '2026-06-16T01:30:00.000Z',
+      reason: undefined,
+      minProtocolVersion: undefined,
+      resultStatus: 'deleted-remote-newer',
     });
+    expect(captureMessage).not.toHaveBeenCalled();
   });
 
   it('handles remote-newer delete RPC as a persisted conflict without retrying it', async () => {
@@ -128,21 +122,17 @@ describe('TaskDeleteRpcRejectionReporterService', () => {
       queuedTaskIds: [],
       conflictTaskIds: ['task-rpc-rejected'],
     });
-    expect(captureMessage).toHaveBeenCalledWith('sync_rpc_task_delete_remote_newer', {
-      level: 'warning',
-      tags: {
-        operation: 'purgeTasksFromCloud',
-        entityType: 'task',
-        status: 'deleted-remote-newer',
-      },
-      extra: {
-        projectId: 'project-1',
-        taskIds: ['task-rpc-rejected'],
-        remoteUpdatedAt: '2026-06-16T01:30:00.000Z',
-        reason: undefined,
-        minProtocolVersion: undefined,
-      },
+    expect(captureExpectedState).toHaveBeenCalledWith('deleteTasks', 'conflict', {
+      operation: 'purgeTasksFromCloud',
+      entityType: 'task',
+      projectId: 'project-1',
+      taskIds: ['task-rpc-rejected'],
+      remoteUpdatedAt: '2026-06-16T01:30:00.000Z',
+      reason: undefined,
+      minProtocolVersion: undefined,
+      resultStatus: 'deleted-remote-newer',
     });
+    expect(captureMessage).not.toHaveBeenCalled();
     expect(new DataSafetyAuditPersistence().load('user-1').lastWriteExplain).toMatchObject({
       operationId: 'op-delete-rpc-rejected',
       entity: { type: 'task', id: 'task-rpc-rejected' },

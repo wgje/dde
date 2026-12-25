@@ -2,7 +2,7 @@
 title: 安全与隐私
 status: canonical
 audience: user, operator
-last_verified: 2026-07-15
+last_verified: 2026-12-25
 category: data-sync-safety
 source_paths:
   - AGENTS.md
@@ -12,11 +12,15 @@ source_paths:
   - supabase/migrations/
   - src/config/virus-scan.config.ts
   - src/services/virus-scan.service.ts
+  - src/utils/supabase-error.ts
+  - src/services/sentry-lazy-loader.service.ts
 ---
 
 # 安全与隐私
 
 完整恢复包按账号保存本地写入证据，可能包含历史正文、操作和快照凭据，应按原始项目的敏感程度保管。恢复会先核对账号与完整性；导入的历史证据仅供检查，不会自动变成待同步操作。不要公开分享原包，也不要手动删除其中的校验信息。
+
+同步和网络错误在应用内显示前会递归读取嵌套的 `message`、`details`、`hint` 和错误码，无法读出安全文本时显示固定失败说明，不再把对象转换成 `[object Object]`。上传到 Sentry 的 Cause 只保留名称、消息、状态码和稳定错误码等诊断字段，token、凭据和业务正文会被剔除。原始 Supabase/网络对象只作为脱敏上下文保留，不进入用户可复制的原始凭据。
 
 NanoFlow 面向个人使用，但它仍然会处理任务内容、附件、语音、外部链接、本地路径和可能的知识库锚点。个人项目也需要清晰的安全边界。
 

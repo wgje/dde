@@ -619,10 +619,9 @@ export class ConflictResolutionService {
 
     this.logger.warn('smartMerge: 保守模式跳过任务', { count: state.conservativeCount, projectId });
     state.issues.push(`保守模式跳过 ${state.conservativeCount} 个可能已删除的任务`);
-    this.sentryLazyLoader.captureMessage('smartMerge 保守跳过任务', {
-      level: 'warning',
-      tags: { operation: 'smartMerge', projectId },
-      extra: { conservativeSkipCount: state.conservativeCount }
+    this.sentryLazyLoader.captureExpectedState('smartMerge', 'stale', {
+      projectId,
+      conservativeSkipCount: state.conservativeCount,
     });
   }
 

@@ -669,6 +669,7 @@ async function startApplication() {
     pushStartupTrace('app.start_phase_complete', { phase: startupPhase, atMs: Date.now() - START_TIME });
     const startupReporter = appRef.injector.get(SentryLazyLoaderService);
     flushStartupSentryQueue(startupReporter);
+    startupReporter.runReleaseAcceptanceProbeFromLocation();
     if (!sensitiveStartupUrlLoggingBlocked && startupReporter.isConfigured()) {
       let failedBuild: string | null = null;
       try {

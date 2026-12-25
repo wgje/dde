@@ -423,19 +423,23 @@ export class ProjectDeleteCoordinatorService {
     result: Awaited<ReturnType<NonNullable<SyncRpcClientService>['deleteProject']>>,
     isConflict: boolean,
   ): void {
-    this.sentryLazyLoader.captureMessage(
-      isConflict ? 'sync_rpc_project_delete_remote_newer' : 'sync_rpc_project_delete_rejected',
-      {
-        level: 'warning',
-        tags: { operation: 'deleteProjectFromCloud', entityType: 'project', status: result.status },
-        extra: {
-          projectId,
-          remoteUpdatedAt: result.remoteUpdatedAt,
-          reason: result.reason,
-          minProtocolVersion: result.minProtocolVersion,
-        },
-      },
-    );
+    const extra = {
+      entityType: 'project',
+      projectId,
+      remoteUpdatedAt: result.remoteUpdatedAt,
+      reason: result.reason,
+      minProtocolVersion: result.minProtocolVersion,
+      resultStatus: result.status,
+    };
+    if (isConflict) {
+      this.sentryLazyLoader.captureExpectedState('deleteProjectFromCloud', 'conflict', extra);
+      return;
+    }
+    this.sentryLazyLoader.captureMessage('sync_rpc_project_delete_rejected', {
+      level: 'warning',
+      tags: { operation: 'deleteProjectFromCloud', entityType: 'project', status: result.status },
+      extra,
+    });
   }
 
   private resolveProjectDeleteBaseUpdatedAt(

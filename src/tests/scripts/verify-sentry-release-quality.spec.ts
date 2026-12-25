@@ -1,0 +1,263 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const require = createRequire(import.meta.url);
+const {
+  columnsToRecords,
+  verifySentryReleaseQuality,
+} = require('../../../scripts/verify-sentry-release-quality.cjs');
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+
+const SHA = '1234567890abcdef1234567890abcdef12345678';
+const RELEASE = `nanoflow@${SHA}`;
+const NONCE = SHA.slice(0, 16);
+const DEPLOY_URL = 'https://release-test.nanoflow.pages.dev';
+const DEPLOY_TIME = Date.parse('2026-12-25T10:00:00.000Z');
+const tempRoots: string[] = [];
+
+function response(value: unknown): Response {
+  return new Response(JSON.stringify(value), {
+    status: 200,
+    headers: { 'content-type': 'application/json' },
+  });
+}
+
+function createFixture(options: { vitals?: string[] } = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-sentry-quality-'));
+  tempRoots.push(root);
+  const buildReceipt = path.join(root, 'build.json');
+  const outputReceipt = path.join(root, 'quality.json');
+  fs.writeFileSync(buildReceipt, JSON.stringify({
+    schemaVersion: 1,
+    release: RELEASE,
+    dist: 'production',
+    sourceMapCount: 4,
+  }));
+  const vitals = options.vitals ?? [
+    'browser.web_vitals.lcp',
+    'browser.web_vitals.inp',
+    'browser.web_vitals.cls',
+    'browser.web_vitals.ttfb',
+  ];
+  const traceId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+    const url = new URL(String(input));
+    const pathname = decodeURIComponent(url.pathname);
+    const dataset = url.searchParams.get('dataset');
+    if (pathname.endsWith(`/releases/${RELEASE}/commits/`)) return response([{ id: SHA }]);
+    if (pathname.endsWith(`/releases/${RELEASE}/deploys/`)) {
+      return response([{ environment: 'production', url: DEPLOY_URL, dateCreated: '2026-12-25T10:00:00.000Z' }]);
+    }
+    if (pathname.endsWith(`/releases/${RELEASE}/`)) {
+      return response({ version: RELEASE, dateReleased: '2026-12-25T10:00:01.000Z' });
+    }
+    if (dataset === 'errors') return response({ data: [{ event_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }] });
+    if (pathname.includes('/events/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/')) {
+      return response({
+        message: `NANOFLOW release acceptance error ${NONCE}`,
+        level: 'fatal',
+        tags: {
+          operation: 'release.acceptance',
+          surface: 'automation',
+          errorCode: 'NANOFLOW_ACCEPTANCE',
+        },
+        contexts: { trace: { trace_id: traceId } },
+        exception: {
+          values: [
+            {
+              type: 'SentryAcceptanceProbeError',
+              value: `NANOFLOW release acceptance error ${NONCE}`,
+              stacktrace: {
+                frames: [{
+                  filename: 'src/services/sentry-lazy-loader.service.ts',
+                  function: 'SentryLazyLoaderService.captureReleaseAcceptanceError',
+                  lineNo: 857,
+                }],
+              },
+            },
+            { type: 'SentryAcceptanceCause', value: 'Synthetic acceptance cause' },
+          ],
+        },
+        release: { version: RELEASE },
+      });
+    }
+    if (pathname.endsWith('/events-dropped/')) {
+      return response({
+        droppedEvents: [{ reason: 'sample_rate', outcome: 'client_discard', start: DEPLOY_TIME + 1000, end: DEPLOY_TIME + 2000, count: 4 }],
+        acceptedEvents: [{ reason: 'accepted', outcome: 'accepted', start: DEPLOY_TIME + 1000, end: DEPLOY_TIME + 2000, count: 100 }],
+      });
+    }
+    if (dataset === 'spans') {
+      return response({ data: [{
+        id: 'cccccccccccccccc',
+        trace: traceId,
+        'span.description': 'acceptance.release_probe',
+        'span.op': 'observability.probe',
+        'span.duration': 2,
+      }] });
+    }
+    if (pathname.endsWith(`/trace/${traceId}/`)) {
+      return response([{
+        description: 'acceptance.release_probe',
+        op: 'observability.probe',
+        parent_span_id: null,
+        children: [{
+          description: 'acceptance.child_span',
+          op: 'observability.child',
+          parent_span_id: 'cccccccccccccccc',
+          children: [],
+        }],
+      }]);
+    }
+    if (dataset === 'logs') {
+      return response({ data: [{
+        timestamp: '2026-12-25T10:00:03.000Z',
+        severity: 'warn',
+        message: 'Expected state: retrying',
+        trace: traceId,
+      }] });
+    }
+    if (dataset === 'tracemetrics' && url.searchParams.get('query')?.includes('operation.expected_state_total')) {
+      return response({ data: [{
+        timestamp: '2026-12-25T10:00:03.000Z',
+        'metric.name': 'operation.expected_state_total',
+        'metric.type': 'counter',
+        'metric.unit': null,
+        trace: traceId,
+      }] });
+    }
+    if (dataset === 'tracemetrics') {
+      return response({ data: vitals.map(name => ({ 'metric.name': name, 'metric.type': 'distribution' })) });
+    }
+    if (pathname.endsWith('/rules/6545543/')) {
+      return response({
+        id: '6545543',
+        status: 'enabled',
+        lastTriggered: '2026-12-25T10:00:05.000Z',
+        actions: [{ type: 'email', status: 'active' }],
+      });
+    }
+    throw new Error(`Unexpected Sentry API request: ${url.toString()}`);
+  });
+
+  return {
+    root,
+    buildReceipt,
+    outputReceipt,
+    fetchImpl,
+    overrides: {
+      apiBaseUrl: 'https://us.sentry.test',
+      token: 'synthetic-token-not-a-secret',
+      org: 'dde-tj',
+      project: 'nanoflow',
+      release: RELEASE,
+      dist: 'production',
+      deployUrl: DEPLOY_URL,
+      nonce: NONCE,
+      receiptPath: buildReceipt,
+      outputPath: outputReceipt,
+      pollMs: 1,
+      timeoutMs: 1_000,
+      fetchImpl,
+      sleep: async () => undefined,
+      requireCoreWebVitals: true,
+    },
+  };
+}
+
+afterEach(() => {
+  for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
+
+describe('verifySentryReleaseQuality', () => {
+  it('verifies release attribution, source mapping, trace/log/metric correlation, drops, and alert dispatch', async () => {
+    const fixture = createFixture();
+    const receipt = await verifySentryReleaseQuality(fixture.overrides);
+
+    expect(receipt).toMatchObject({
+      status: 'pass',
+      release: RELEASE,
+      dist: 'production',
+      attribution: { commitMatched: true, deployMatched: true },
+      error: {
+        level: 'fatal',
+        mappedFrame: {
+          filename: 'src/services/sentry-lazy-loader.service.ts',
+          lineNo: 857,
+        },
+        tags: {
+          operation: 'release.acceptance',
+          surface: 'automation',
+          errorCode: 'NANOFLOW_ACCEPTANCE',
+        },
+      },
+      trace: {
+        traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        root: { description: 'acceptance.release_probe', parentSpanId: null },
+        child: { description: 'acceptance.child_span' },
+        metric: { name: 'operation.expected_state_total', type: 'counter', unit: null },
+      },
+      droppedEvents: { unexpectedReasons: [], noParentSpanRatio: 0 },
+      alert: { ruleId: '6545543', status: 'enabled', actionTypes: ['email'] },
+    });
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(true);
+  });
+
+  it('fails closed when a required core Web Vital is absent', async () => {
+    const fixture = createFixture({ vitals: ['browser.web_vitals.lcp', 'browser.web_vitals.cls'] });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/Core Web Vitals metrics are missing.*browser\.web_vitals\.inp/);
+  });
+
+  it('normalizes API table results and refuses a missing build receipt', async () => {
+    expect(columnsToRecords({ data: [{ event_id: 'a' }] })).toEqual([{ event_id: 'a' }]);
+    expect(columnsToRecords({ results: [{ values: { event_id: 'b' } }] })).toEqual([{ event_id: 'b' }]);
+    const fixture = createFixture();
+    fs.unlinkSync(fixture.buildReceipt);
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/build receipt is missing/i);
+  });
+  it('wires attribution, private upload, deployment probes, verification, and receipts in deployment order', () => {
+    const workflow = fs.readFileSync(
+      path.join(repoRoot, '.github/workflows/deploy-cloudflare-pages.yml'), 'utf8',
+    );
+    const uploadStart = workflow.indexOf('- name: Upload private Sentry source maps and release metadata');
+    const deployStart = workflow.indexOf('- name: Deploy to Cloudflare Pages', uploadStart);
+    const verifyStart = workflow.indexOf('- name: Verify deployed JavaScript asset integrity', deployStart);
+    const recordStart = workflow.indexOf('- name: Record Sentry deploy', verifyStart);
+    const probeStart = workflow.indexOf('- name: Run Sentry production release probe', recordStart);
+    const qualityStart = workflow.indexOf('- name: Verify Sentry release quality', probeStart);
+    const artifactStart = workflow.indexOf('- name: Upload Sentry release quality receipt', qualityStart);
+    const uploadBlock = workflow.slice(uploadStart, deployStart);
+    const recordBlock = workflow.slice(recordStart, probeStart);
+
+    expect(uploadBlock.indexOf('sentry:release:new'))
+      .toBeLessThan(uploadBlock.indexOf('sentry:release:set-commits:local'));
+    expect(uploadBlock.indexOf('sentry:release:set-commits:local'))
+      .toBeLessThan(uploadBlock.indexOf('sentry:sourcemaps:upload'));
+    expect([deployStart, verifyStart, recordStart, probeStart, qualityStart, artifactStart]
+      .every(index => index >= 0)).toBe(true);
+    expect(deployStart).toBeLessThan(verifyStart);
+    expect(verifyStart).toBeLessThan(recordStart);
+    expect(recordStart).toBeLessThan(probeStart);
+    expect(probeStart).toBeLessThan(qualityStart);
+    expect(qualityStart).toBeLessThan(artifactStart);
+    expect(recordBlock.indexOf('sentry:release:deploy'))
+      .toBeLessThan(recordBlock.indexOf('sentry:release:finalize'));
+    expect(workflow).toContain('npx playwright install --with-deps chromium');
+    const edgeStart = workflow.indexOf('- name: Wait for edge health', deployStart);
+    const edgeBlock = workflow.slice(edgeStart, verifyStart);
+    const probeBlock = workflow.slice(probeStart, qualityStart);
+    expect(edgeBlock).toContain('canonical_origin="${CANONICAL_PRODUCTION_ORIGIN%/}"');
+    expect(edgeBlock).toContain('origins+=("$canonical_origin")');
+    expect(probeBlock).toContain("env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url");
+    expect(workflow).toContain('scripts/smoke/sentry-release-acceptance.cjs');
+    expect(workflow).toContain("SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'");
+    expect(workflow).toContain('sentry-release-quality-production-${{ github.sha }}');
+  });
+
+});

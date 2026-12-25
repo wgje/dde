@@ -7,6 +7,9 @@ const MAX_TELEMETRY_REDACTION_DEPTH = 6;
 const SENSITIVE_TELEMETRY_STRING_KEY_PATTERN =
   '(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token[_-]?hash|auth[_-]?token|api[_-]?key|apikey|code|password|passcode|secret|email)';
 const NON_ACTIONABLE_EVENT_PATTERN = /chunkloaderror|failed to fetch.*chunk|loading chunk.*failed|failed to fetch dynamically imported module|jit compiler unavailable|needs to be compiled using the jit compiler|\bng0750\b|cannot read properties of undefined \(reading ['\u2018\u2019](?:factory|ondestroy)['\u2018\u2019]\)/i;
+const EXPLICIT_OFFLINE_EVENT_PATTERN = /^(?:networkerror|(?:type)?error)\n(?:networkerror:\s*)?device is offline[.!]?$/i;
+const OFFLINE_FETCH_EVENT_PATTERN = /^(?:(?:type)?error|typeerror)\n(?:failed to fetch|networkerror|load failed|network request failed)[.!]?$/i;
+const CANCELLATION_EVENT_PATTERN = /^(?:(?:error|aborterror)\n)?(?:the (?:user )?operation was aborted|the user aborted a request|signal is aborted without reason|\u8bf7\u6c42\u88ab\u53d6\u6d88)[.!\u3002]?$/i;
 const LOCAL_DEVELOPMENT_URL_PATTERN = /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:[/?#]|$)/i;
 
 type SentryEventFrameLike = {
@@ -23,6 +26,7 @@ type SentryEventExceptionLike = {
 };
 
 export type SentryBeforeSendEventLike = {
+  level?: string | null;
   message?: string | null;
   fingerprint?: string[];
   environment?: string | null;
@@ -63,6 +67,32 @@ export type SentryBreadcrumbLike = {
 /** Only deliberate operational metadata enters Logs; never forward arbitrary console payloads. */
 export function sanitizeBeforeSendLog<T extends { message: string; attributes?: Record<string, unknown> }>(log: T): T | null {
   const attrs = log.attributes;
+  if (attrs?.eventType === 'expected_state') {
+    const operation = normalizeExpectedStateOperation(attrs.operation);
+    const status = normalizeExpectedStateStatus(attrs.status);
+    if (!operation || !status) return null;
+    return {
+      ...log,
+      message: `Expected state: ${status}`,
+      attributes: { eventType: 'expected_state', operation, status },
+    };
+  }
+  if (attrs?.eventType === 'performance_warning') {
+    const vital = normalizePerformanceVital(attrs['web-vital']);
+    const rating = normalizePerformanceRating(attrs.rating);
+    const networkQuality = normalizePerformanceNetwork(attrs['network-quality']);
+    if (!vital || rating !== 'poor' || !networkQuality) return null;
+    return {
+      ...log,
+      message: `Performance warning: ${vital} exceeded threshold`,
+      attributes: {
+        eventType: 'performance_warning',
+        'web-vital': vital,
+        rating,
+        'network-quality': networkQuality,
+      },
+    };
+  }
   if (attrs?.eventType !== 'local_persistence_failure' && attrs?.eventType !== 'sync_reconciliation_pending' && attrs?.eventType !== 'recovery_export_failure') return null;
   const normalized = attrs.eventType === 'recovery_export_failure'
     ? buildRecoveryExportFailureTelemetry(attrs)
@@ -126,9 +156,68 @@ export function sanitizeBeforeSendEvent<T extends SentryBeforeSendEventLike>(eve
     event.request = undefined;
   }
   event.user = sanitizeSentryEventUser(event.user);
+  if (event.tags && typeof event.tags === 'object') {
+    event.tags = redactTelemetryRecord(event.tags as Record<string, unknown>);
+  }
   event.extra = redactTelemetryRecord(event.extra);
   event.contexts = redactTelemetryRecord(event.contexts);
+  ensureStableSentryFingerprint(event);
   return event;
+}
+
+export function ensureStableSentryFingerprint(event: SentryBeforeSendEventLike): void {
+  if (event.fingerprint && event.fingerprint.length > 0) return;
+  const exceptions = event.exception?.values ?? [];
+  if (exceptions.length === 0) return;
+  const tags = event.tags && typeof event.tags === 'object'
+    ? event.tags as Record<string, unknown>
+    : {};
+  const surface = normalizeTelemetryLabel(tags.surface ?? tags.component ?? tags.eventType) || 'app';
+  const operation = normalizeTelemetryLabel(tags.operation ?? tags.eventType) || 'unknown';
+  const errorType = normalizeTelemetryLabel(exceptions[0]?.type) || 'Error';
+  const errorCode = normalizeTelemetryLabel(tags.errorCode ?? tags['nanoflow.error_code']);
+  event.fingerprint = [
+    'nanoflow',
+    surface,
+    operation,
+    errorCode ? `${errorType}:${errorCode}` : errorType,
+  ];
+}
+
+function normalizeTelemetryLabel(value: unknown): string {
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  const normalized = sanitizeTelemetryString(String(value)).trim().toLowerCase()
+    .replace(/[^a-z0-9._:-]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!normalized || normalized.length > 64 || /^(?:object-object|undefined|null)$/.test(normalized)) return '';
+  return normalized;
+}
+
+function normalizePerformanceVital(value: unknown): string {
+  const allowed = ['LCP', 'FCP', 'INP', 'CLS', 'TTFB'];
+  return typeof value === 'string' && allowed.includes(value) ? value : '';
+}
+
+function normalizePerformanceRating(value: unknown): string {
+  return value === 'poor' ? 'poor' : '';
+}
+
+function normalizePerformanceNetwork(value: unknown): string {
+  const allowed = ['fast', 'moderate', 'slow', 'offline', 'unknown'];
+  return typeof value === 'string' && allowed.includes(value) ? value : '';
+}
+
+function normalizeExpectedStateOperation(value: unknown): string {
+  const allowed = [
+    'pushConnection', 'pushProject', 'pushTask', 'deleteTasks', 'deleteProjectFromCloud', 'sync.retry_queue',
+    'sync.pulse', 'network.request', 'startup.recovery', 'pushBlackBoxEntry',
+    'smartMerge', 'mergeTaskFields', 'task-replay',
+  ];
+  return typeof value === 'string' && allowed.includes(value) ? value : '';
+}
+
+function normalizeExpectedStateStatus(value: unknown): string {
+  const allowed = ['conflict', 'rate-limited', 'offline', 'aborted', 'retrying', 'stale', 'superseded'];
+  return typeof value === 'string' && allowed.includes(value) ? value : '';
 }
 
 export function sanitizeEventExceptions(event: SentryBeforeSendEventLike): void {
@@ -179,7 +268,8 @@ export function sanitizeUrlForTelemetry(rawUrl: string): string {
 }
 
 export function sanitizeTelemetryString(value: string): string {
-  let sanitized = value.replace(/https?:\/\/[^\s"'<>]+/g, url => sanitizeUrlForTelemetry(url));
+  let sanitized = value.replace(/\[object Object\]/g, '[unserializable-object]');
+  sanitized = sanitized.replace(/https?:\/\/[^\s"'<>]+/g, url => sanitizeUrlForTelemetry(url));
   sanitized = sanitized.replace(
     new RegExp(`\\b(${SENSITIVE_TELEMETRY_STRING_KEY_PATTERN})=([^&\\s'",}]+)`, 'gi'),
     '$1=[REDACTED]',
@@ -198,6 +288,35 @@ export function sanitizeTelemetryString(value: string): string {
   );
   sanitized = sanitized.replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '[REDACTED_ID]');
   return sanitized.replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, '[REDACTED_EMAIL]');
+}
+
+export type ExpectedSentryDropState = {
+  operation: 'network.request';
+  status: 'offline' | 'aborted';
+};
+
+export function classifyExpectedSentryStateDrop(event: SentryBeforeSendEventLike): ExpectedSentryDropState | null {
+  if (shouldDropNonActionableSentryEvent(event) === false) return null;
+  if (isLocalDevelopmentEvent(event)) return null;
+  const eventType = event.tags && typeof event.tags === 'object'
+    ? (event.tags as Record<string, unknown>).eventType
+    : undefined;
+  if (eventType === 'local_persistence_failure' || eventType === 'chunk_load_recovery_failed'
+    || eventType === 'sync_reconciliation_pending' || eventType === 'recovery_export_failure') return null;
+  if (event.extra?.component === 'GlobalErrorHandler' && event.extra?.isFatal === true) return null;
+  const eventText = collectRecoverableEventText(event).toLowerCase();
+  if (!eventText) return null;
+  if (EXPLICIT_OFFLINE_EVENT_PATTERN.test(eventText)
+    || (typeof navigator !== 'undefined' && !navigator.onLine && OFFLINE_FETCH_EVENT_PATTERN.test(eventText))) {
+    return { operation: 'network.request', status: 'offline' };
+  }
+  if (eventText.includes('browsernetworksuspendederror') || eventText.includes('browser network io suspended')) {
+    return { operation: 'network.request', status: 'offline' };
+  }
+  if (CANCELLATION_EVENT_PATTERN.test(eventText)) {
+    return { operation: 'network.request', status: 'aborted' };
+  }
+  return null;
 }
 
 export function shouldDropNonActionableSentryEvent(event: SentryBeforeSendEventLike): boolean {
@@ -226,8 +345,8 @@ export function shouldDropNonActionableSentryEvent(event: SentryBeforeSendEventL
   const eventText = collectRecoverableEventText(event).toLowerCase();
   if (!eventText) return false;
 
-  if (typeof navigator !== 'undefined' && !navigator.onLine
-    && /^(?:(?:type)?error|typeerror)\n(?:failed to fetch|networkerror|load failed|network request failed)[.!]?$/i.test(eventText)) {
+  if (EXPLICIT_OFFLINE_EVENT_PATTERN.test(eventText)
+    || (typeof navigator !== 'undefined' && !navigator.onLine && OFFLINE_FETCH_EVENT_PATTERN.test(eventText))) {
     return true;
   }
 
@@ -237,11 +356,73 @@ export function shouldDropNonActionableSentryEvent(event: SentryBeforeSendEventL
 
   // AbortError is also used for genuine IndexedDB failures. Only explicit
   // request/user cancellation text is noise, not the exception name alone.
-  if (/^(?:(?:error|aborterror)\n)?(?:the (?:user )?operation was aborted|the user aborted a request|signal is aborted without reason)[.!]?$/i.test(eventText)) {
+  if (CANCELLATION_EVENT_PATTERN.test(eventText)) {
     return true;
   }
 
   return NON_ACTIONABLE_EVENT_PATTERN.test(eventText);
+}
+
+export function normalizeSentrySpanName(value: string): string {
+  const trimmed = value.trim();
+  const match = /^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)\s+(https?:\/\/.+)$/i.exec(trimmed);
+  if (!match) {
+    if (!trimmed.startsWith('/')) return sanitizeTelemetryString(value);
+    const route = trimmed.split(/[?#]/, 1)[0];
+    return `/${route.split('/').filter(Boolean).map(normalizeResourceSegment).join('/')}`;
+  }
+  let url: URL;
+  try {
+    url = new URL(match[2]);
+  } catch {
+    return sanitizeTelemetryString(value);
+  }
+  const origin = /(?:^|\.)nanoflow\.pages\.dev$/i.test(url.hostname) || /(?:^|\.)nanoflow\.app$/i.test(url.hostname)
+    ? 'https://nanoflow.pages.dev'
+    : url.origin;
+  const segments = url.pathname.split('/').filter(Boolean);
+  const prefix = /^(rest|functions|auth|storage)$/i.test(segments[0] || '') && segments[1] === 'v1'
+    ? segments.splice(0, 2)
+    : [];
+  const resource = prefix[0]?.toLowerCase();
+  const normalized = segments.map((segment, index) => {
+    if (resource === 'rest') return index === 0 ? normalizeResourceSegment(segment) : ':record';
+    if (resource === 'functions') return index === 0 ? normalizeResourceSegment(segment) : ':id';
+    if (resource === 'storage') return index === 0 ? normalizeResourceSegment(segment) : ':object';
+    return normalizeResourceSegment(segment);
+  });
+  const pathname = [...prefix, ...normalized].join('/');
+  return `${match[1].toUpperCase()} ${origin}${pathname ? `/${pathname}` : ''}`;
+}
+
+function normalizeResourceSegment(segment: string): string {
+  const decoded = (() => {
+    try { return decodeURIComponent(segment); } catch { return segment; }
+  })();
+  if (!decoded || decoded.length > 64
+    || /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(decoded)
+    || /^\d+$/.test(decoded)
+    || /^[A-Za-z0-9_-]{24,}$/.test(decoded)
+    || (decoded.length >= 12 && /[A-Za-z]/.test(decoded) && /\d/.test(decoded))) {
+    return ':id';
+  }
+  return sanitizeTelemetryString(decoded).replace(/[^a-zA-Z0-9._-]/g, '_');
+}
+
+export function sanitizeStreamedSpan<T extends Record<string, unknown>>(span: T): T {
+  const safe = redactTelemetryRecord(span as Record<string, unknown>);
+  if (typeof safe.name === 'string') safe.name = normalizeSentrySpanName(safe.name);
+  const attributes = safe.attributes;
+  if (attributes && typeof attributes === 'object' && !Array.isArray(attributes)) {
+    const record = attributes as Record<string, unknown>;
+    const op = record['sentry.op'];
+    if (typeof op === 'string' && /^(?:http\.client|browser\.http|fetch|xhr)/i.test(op)
+      && typeof safe.name === 'string') {
+      const route = safe.name.split(/\s+/, 2)[1] || safe.name;
+      record['http.route'] = route;
+    }
+  }
+  return safe as T;
 }
 
 export function redactTelemetryRecord<T extends Record<string, unknown> | null | undefined>(record: T): T {
@@ -281,6 +462,12 @@ function isSensitiveTelemetryKey(key: string): boolean {
 
 function isLocalDevelopmentEvent(event: SentryBeforeSendEventLike): boolean {
   if (event.environment !== 'development') return false;
+  const tags = event.tags && typeof event.tags === 'object'
+    ? event.tags as Record<string, unknown>
+    : null;
+  if (event.level === 'fatal' || tags?.['nanoflow.terminal_exhaustion'] === 'true') {
+    return false;
+  }
   const url = event.request?.url ?? '';
   return LOCAL_DEVELOPMENT_URL_PATTERN.test(url);
 }

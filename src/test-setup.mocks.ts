@@ -184,6 +184,8 @@ const sentryMock = (() => {
       distribution: vi.fn(),
     },
     browserTracingIntegration: vi.fn(() => ({})),
+    spanStreamingIntegration: vi.fn(() => ({})),
+    withStreamedSpan: vi.fn(callback => callback),
     replayIntegration: vi.fn(() => ({})),
     ErrorBoundary: vi.fn(({ children }: { children: unknown }) => children),
     TraceService: class MockTraceService {},
@@ -200,6 +202,7 @@ export { sentryMock };
 export const mockSentryLazyLoaderService = {
   captureException: vi.fn().mockResolvedValue('mock-event-id'),
   captureMessage: vi.fn().mockResolvedValue('mock-event-id'),
+  captureExpectedState: vi.fn(),
   addBreadcrumb: vi.fn().mockResolvedValue(undefined),
   withScope: vi.fn((callback: (scope: unknown) => void) => {
     const mockScope = { setExtras: vi.fn(), setTag: vi.fn(), setLevel: vi.fn() };
@@ -213,6 +216,7 @@ export const mockSentryLazyLoaderService = {
   setMeasurement: vi.fn(),  // 新增：Web Vitals 使用
   recordMetricDistribution: vi.fn(),
   recordMetricCount: vi.fn(),
+  traceOperation: vi.fn((_options, callback) => callback()),
   loadSentry: vi.fn().mockResolvedValue(sentryMock),
 };
 

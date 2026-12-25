@@ -46,6 +46,7 @@ function createService(syncState = { lastSyncTime: '2026-06-27T00:01:00.000Z' },
         provide: SentryLazyLoaderService,
         useValue: {
           captureMessage: vi.fn(),
+          captureExpectedState: vi.fn(),
         },
       },
       {

@@ -2,7 +2,7 @@
 title: Compatibility Matrix
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-11-09
+last_verified: 2026-12-25
 source_paths:
   - package.json
   - package-lock.json
@@ -68,17 +68,14 @@ inconsistent lockfile edge.
 | Supabase CLI | current devDependency baseline | Managed through `scripts/supabase-cli.cjs`. |
 | Supabase Storage | private `attachments` bucket | Public bucket is not allowed. |
 | Groq transcription | `whisper-large-v3` | Called through Edge Function. |
-| Sentry | lazy-loaded client SDK | Optional DSN. |
+| Sentry | `@sentry/angular` `10.77.1` | Lazy-loaded SDK, streamed spans, Application Metrics, private Source Maps, and release acceptance. |
 | FCM | optional | Android widget dirty push; fallback paths exist. |
 
 ## Deployment Targets
 
 | Target | Status | Notes |
 | --- | --- | --- |
-| Cloudflare Pages | recommended | Direct Upload via GitHub Actions. |
-| Vercel | fallback | Static frontend deployment. |
-| Netlify | fallback | Static frontend deployment. |
-| Railway | fallback | Static frontend deployment. |
+| Cloudflare Pages | current production target | GitHub integration or workflow Direct Upload with private Sentry artifacts. |
 
 ## Compatibility Change Checklist
 

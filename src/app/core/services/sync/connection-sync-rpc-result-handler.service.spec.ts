@@ -43,6 +43,7 @@ function createService() {
         provide: SentryLazyLoaderService,
         useValue: {
           captureMessage: vi.fn(),
+          captureExpectedState: vi.fn(),
         },
       },
       {
