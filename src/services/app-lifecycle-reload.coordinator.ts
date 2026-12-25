@@ -9,6 +9,7 @@ import { SyncCoordinatorService } from './sync-coordinator.service';
 import { verifyReloadCheckpoint, type ReloadCapturedWitness } from './local-reload-checkpoint.helpers';
 import { ProjectStateService } from './project-state.service';
 import { DisasterBackupService } from './disaster-backup.service';
+import { buildStartupWorkerBypassUrl } from '../utils/startup-recovery';
 import type { AppResumeReason } from './app-lifecycle-orchestrator.service';
 
 type LifecycleBreadcrumb = (
@@ -31,10 +32,18 @@ export class AppLifecycleReloadCoordinator {
   private autoReloadQuotaReserved = false;
   private autoReloadTimer: ReturnType<typeof setTimeout> | null = null;
 
-  async triggerVersionReload(
+  triggerVersionReload(
     _addLifecycleBreadcrumb: LifecycleBreadcrumb,
     resetVersionPrompt: () => void,
   ): Promise<void> {
+    return this.performManualReload(resetVersionPrompt);
+  }
+
+  triggerAssetRecovery(): Promise<void> {
+    return this.performManualReload(() => {}, () => this.reloadAssetRecoveryPage());
+  }
+
+  private async performManualReload(resetVersionPrompt: () => void, navigate?: () => void): Promise<void> {
     const syncCoordinator = this.syncCoordinator;
     let barrier: Awaited<ReturnType<SyncCoordinatorService['beginReloadCheckpointBarrier']>> | null = null;
     let witness: ReloadCapturedWitness | null = null;
@@ -98,7 +107,7 @@ export class AppLifecycleReloadCoordinator {
       }
       // Normal deployment upgrades must preserve NGSW's ready assets, offline
       // caches and the user's durable queues. Cache repair is a separate path.
-      this.reloadVerifiedVersionPage();
+      this.reloadVerifiedVersionPage(navigate);
     } catch (err) {
       defer('navigation-failed', '页面更新失败，本地数据已保留，请重试', err);
       resetVersionPrompt();
@@ -181,14 +190,23 @@ export class AppLifecycleReloadCoordinator {
     window.location.reload();
   }
 
+  private reloadAssetRecoveryPage(): void {
+    const recoveryUrl = buildStartupWorkerBypassUrl(window.location.href);
+    if (recoveryUrl) {
+      window.location.replace(recoveryUrl);
+    } else {
+      this.reloadVersionPage();
+    }
+  }
+
   /**
-   * Verified upgrade navigation: every witness/owner fence has passed, so exactly one unload
+   * Verified navigation: every witness/owner fence has passed, so exactly one unload
    * confirmation may be skipped. A failed navigation must not leave the skip armed.
    */
-  private reloadVerifiedVersionPage(): void {
+  private reloadVerifiedVersionPage(navigate: () => void = () => this.reloadVersionPage()): void {
     this.beforeUnloadManager.suppressNextConfirmation();
     try {
-      this.reloadVersionPage();
+      navigate();
     } catch (error) {
       this.beforeUnloadManager.clearSuppressedConfirmation();
       throw error;

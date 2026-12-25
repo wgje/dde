@@ -1,5 +1,6 @@
 import { computed } from '@angular/core';
 
+import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-reload.coordinator';
 import { DemoWorkspaceService } from '../../../services/demo-workspace.service';
 import { resolveLocalDockFocusChromePhase } from '../../../utils/dock-focus-phase';
 import { ProjectShellCacheReloadController } from './project-shell-cache-reload.controller';
@@ -32,6 +33,7 @@ function createProjectShellBaseControllers(context: ProjectShellGraphContext) {
   });
   const cacheReload = new ProjectShellCacheReloadController({
     logger: context.logger,
+    reloadWithCheckpoint: () => context.injector.get(AppLifecycleReloadCoordinator).triggerAssetRecovery(),
   });
   const newProjectModal = new ProjectShellNewProjectModalController({
     injector: context.injector,

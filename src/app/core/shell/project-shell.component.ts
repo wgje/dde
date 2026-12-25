@@ -181,10 +181,9 @@ export class ProjectShellComponent implements OnInit, OnDestroy {
   }
   
   /**
-   * 刷新页面 - 用于 @defer 加载失败时的恢复
-   * 强制清除所有缓存并刷新，避免 Service Worker 再次返回过期/损坏的 chunk
+   * 验证本地保存后重新打开当前页面，用于 @defer 资源加载失败。
    */
   reloadPage(): void {
-    this.shellGraph.controllers.cacheReload.reloadPage();
+    void this.shellGraph.controllers.cacheReload.reloadPage();
   }
 }
