@@ -35,6 +35,10 @@ import type { Task, Connection, BlackBoxEntry, Project, UserPreferences } from '
 import type { FocusSessionRecord, RoutineCompletionMutation, RoutineTask } from '../models/parking-dock';
 import { assertSyncOperationId } from '../utils/sync-operation-id';
 import { createSyncReplayReconciliationError } from '../utils/sync-replay-reconciliation-error';
+import {
+  isBrowserNetworkSuspendedError,
+  isBrowserNetworkSuspendedWindow,
+} from '../utils/browser-network-suspension';
 
 export type SyncRpcStatus =
   | 'ok'
@@ -274,6 +278,7 @@ export class SyncRpcClientService {
    * 那会让 task 写入路径永远 blocked；只做短冷却，之后允许重探。
    */
   private protocolProbeTransientFailureAtMs: number | null = null;
+  private protocolProbeDeferredByBrowser = false;
 
   /** 瞬时探测失败后的再探测冷却窗口（避免每次写入都探测一次）。 */
   private static readonly PROTOCOL_PROBE_RETRY_COOLDOWN_MS = 60_000;
@@ -304,6 +309,14 @@ export class SyncRpcClientService {
       return this.protocolProbeResult;
     }
 
+    // Chromium can report `online` before its network channel is usable. Do not
+    // spend the normal protocol cooldown on this lifecycle grace window; the
+    // exact operation must be retried as soon as the browser resumes.
+    if (isBrowserNetworkSuspendedWindow()) {
+      this.protocolProbeDeferredByBrowser = true;
+      return null;
+    }
+
     if (this.isWithinProtocolProbeRetryCooldown()) {
       return null;
     }
@@ -317,7 +330,8 @@ export class SyncRpcClientService {
   }
 
   isProtocolProbeTemporarilyUnavailable(): boolean {
-    return this.protocolProbeResult === undefined && this.protocolProbeTransientFailureAtMs !== null;
+    return this.protocolProbeResult === undefined
+      && (this.protocolProbeDeferredByBrowser || this.protocolProbeTransientFailureAtMs !== null);
   }
 
   private isWithinProtocolProbeRetryCooldown(): boolean {
@@ -327,6 +341,7 @@ export class SyncRpcClientService {
   }
 
   private recordTransientProtocolProbeFailure(message: string): void {
+    this.protocolProbeDeferredByBrowser = false;
     this.protocolProbeTransientFailureAtMs = Date.now();
     this.logger.warn(
       `sync_check_protocol_transient_failure: ${message}（瞬时失败不缓存，冷却后允许重探）`,
@@ -364,6 +379,10 @@ export class SyncRpcClientService {
       }
       const { data, error } = attempt.response;
       if (error) {
+        if (isBrowserNetworkSuspendedError(error)) {
+          this.protocolProbeDeferredByBrowser = true;
+          return null;
+        }
         if (this.isMissingRpcError(error)) {
           this.logger.warn(`sync_check_protocol_failed: ${error.message}`);
           this.protocolProbeResult = null;
@@ -393,10 +412,15 @@ export class SyncRpcClientService {
       }
       this.protocolProbeResult = parsed;
       this.protocolProbeTransientFailureAtMs = null;
+      this.protocolProbeDeferredByBrowser = false;
       return parsed;
     } catch (err) {
       // 抛异常 = 网络/超时/取消类瞬时失败，不缓存整个会话；冷却后允许重探。
       // 启动探测失败不应阻塞应用启动；返回 null 让调用方按未探测处理。
+      if (isBrowserNetworkSuspendedError(err)) {
+        this.protocolProbeDeferredByBrowser = true;
+        return null;
+      }
       this.recordTransientProtocolProbeFailure((err as Error)?.message ?? String(err));
       // eslint-disable-next-line no-restricted-syntax
       return null;

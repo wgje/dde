@@ -262,7 +262,7 @@ For descriptor-provable removals, a pending per-generation fence is written befo
 
 ## Protocol negotiation for task replay
 
-A transient protocol capability probe failure is recorded separately from a confirmed unavailable protocol. The former keeps the exact operation and uses the short recovery backoff; the latter remains on the slower reconciliation cadence. An invalid successful response is inconclusive and is eligible for a new probe after cooldown. Keep the default deployment epoch for a valid legacy response that omits it.
+A transient protocol capability probe failure is recorded separately from a confirmed unavailable protocol. The former keeps the exact operation and uses the short recovery backoff; the latter remains on the slower reconciliation cadence. An invalid successful response is inconclusive and is eligible for a new probe after cooldown. Keep the default deployment epoch for a valid legacy response that omits it. Browser network suspension during visibility/online recovery remains deferred only for the browser grace window and is retried immediately after resume; it must not consume the normal protocol cooldown.
 
 A lazy modal asset load failure offers the same durable checkpoint as an explicit asset recovery. The page reload is allowed only after the owner-scoped evidence is verified and the post-release fence is current. The warning is reported once per online page with the affected modal type and without the request URL or user data.
 

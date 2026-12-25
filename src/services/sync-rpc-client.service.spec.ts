@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import { TIMEOUT_CONFIG } from '../config';
+import {
+  createBrowserNetworkSuspendedError,
+  ensureBrowserNetworkSuspensionTracking,
+  resetBrowserNetworkSuspensionTrackingForTests,
+} from '../utils/browser-network-suspension';
 import type { Task, Connection, BlackBoxEntry, Project } from '../models';
 import {
   buildService,
@@ -274,6 +279,56 @@ describe('SyncRpcClientService', () => {
       await expect(service.checkProtocol()).resolves.toEqual({ minProtocolVersion: 1, deploymentEpoch: 0 });
       expect(rpc).toHaveBeenCalledTimes(2);
       expect(service.isFeatureEnabled()).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers protocol discovery only until the browser resumes network requests', async () => {
+    vi.useFakeTimers();
+    resetBrowserNetworkSuspensionTrackingForTests();
+    try {
+      syncRpcEnv().syncRpcEnabled = false;
+      ensureBrowserNetworkSuspensionTracking();
+      window.dispatchEvent(new Event('online'));
+      const rpc = vi.fn().mockResolvedValue({ data: { minProtocolVersion: 1 }, error: null });
+      const service = buildService(rpc as never);
+
+      await expect(service.checkProtocol()).resolves.toBeNull();
+      expect(service.isProtocolProbeTemporarilyUnavailable()).toBe(true);
+      expect(rpc).not.toHaveBeenCalled();
+
+      vi.advanceTimersByTime(5_001);
+      await expect(service.checkProtocol()).resolves.toEqual({ minProtocolVersion: 1, deploymentEpoch: 0 });
+      expect(service.isProtocolProbeTemporarilyUnavailable()).toBe(false);
+      expect(rpc).toHaveBeenCalledTimes(1);
+    } finally {
+      resetBrowserNetworkSuspensionTrackingForTests();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['throw', 'response'])('does not start a probe cooldown on browser suspension from %s', async transport => {
+    vi.useFakeTimers();
+    try {
+      syncRpcEnv().syncRpcEnabled = false;
+      const error = createBrowserNetworkSuspendedError();
+      const rpc = vi.fn();
+      if (transport === 'throw') {
+        rpc.mockRejectedValueOnce(error);
+      } else {
+        rpc.mockResolvedValueOnce({ data: null, error: { message: error.message } });
+      }
+      rpc.mockResolvedValueOnce({ data: { minProtocolVersion: 1 }, error: null });
+      const service = buildService(rpc as never);
+
+      await expect(service.checkProtocol()).resolves.toBeNull();
+      expect(service.isProtocolProbeTemporarilyUnavailable()).toBe(true);
+
+      vi.advanceTimersByTime(5_001);
+      await expect(service.checkProtocol()).resolves.toEqual({ minProtocolVersion: 1, deploymentEpoch: 0 });
+      expect(service.isProtocolProbeTemporarilyUnavailable()).toBe(false);
+      expect(rpc).toHaveBeenCalledTimes(2);
     } finally {
       vi.useRealTimers();
     }
