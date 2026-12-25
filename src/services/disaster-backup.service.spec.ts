@@ -1113,8 +1113,8 @@ describe('DisasterBackupService', () => {
     const { localState } = JSON.parse(await blob.text()) as BackupData;
     expect(localState?.legacyRetryReview).toEqual([review]);
     expect(localState?.retryQueue ?? []).not.toContainEqual(item);
-    expect(localState?.retryQueueRemovalFenceJournal?.entries).toContainEqual({
-      source: 'per-key', storageKey: key, raw: rawFence, record: fence,
+    expect(localState?.retryQueueRemovalFenceJournal).toMatchObject({
+      entries: [{ source: 'per-key', storageKey: key, raw: rawFence, record: fence }],
     });
     expect(localStorage.getItem(reviewKey)).toBe(rawReview);
     expect(localStorage.getItem(key)).toBe(rawFence);

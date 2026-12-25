@@ -1338,6 +1338,10 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
 
   it.each([false, true])('rechecks a blocked removal with fallback=%s after retaining evidence', async withFallback => {
     const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
+    if (withFallback) {
+      // A historical IDB row may carry optional properties absent from its JSON mirror.
+      removed.data = { ...removed.data, parkingMeta: undefined } as RetryQueueItem['data'];
+    }
     const unrelated = createItem(crypto.randomUUID(), crypto.randomUUID());
     await seedRetryQueueDb([removed, unrelated]);
     writeLocalMirror([removed, unrelated]);
