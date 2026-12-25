@@ -126,9 +126,15 @@ export function registerTaskRecordTrackingDurableSpecs(
         [expect.objectContaining({ tasks: [expect.objectContaining({ id: 'position-task', x: 42, y: 55 })] })],
         'test-user',
       );
-      expect(context.mockChangeTracker().trackTaskUpdate).toHaveBeenCalledWith(
-        project.id, expect.objectContaining({ id: 'position-task' }), expect.arrayContaining(['x', 'y']),
-      );
+      if (changesProject) {
+        expect(context.mockChangeTracker().trackTaskUpdate).toHaveBeenCalledWith(
+          project.id, expect.objectContaining({ id: 'position-task' }), expect.arrayContaining(['x', 'y']),
+        );
+      } else {
+        expect(context.mockChangeTracker().trackTaskUpdate).not.toHaveBeenCalled();
+        expect(context.mockChangeTracker().lockTaskField).toHaveBeenCalledWith('position-task', project.id, 'x');
+        expect(context.mockChangeTracker().lockTaskField).toHaveBeenCalledWith('position-task', project.id, 'y');
+      }
       expect(context.mockSyncCoordinator().markLocalChanges).toHaveBeenCalledTimes(changesProject ? 1 : 0);
       expect(context.mockSyncCoordinator().schedulePersist).toHaveBeenCalledTimes(changesProject ? 1 : 0);
     });
