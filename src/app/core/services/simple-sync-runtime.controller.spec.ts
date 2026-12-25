@@ -73,6 +73,7 @@ describe('SimpleSyncRuntimeController', () => {
       stopRuntime: vi.fn(),
       cancelScheduledRecovery: vi.fn(),
       scheduleConnectivityRecovery: vi.fn(),
+      flushPendingConnectivityRecovery: vi.fn().mockReturnValue(false),
       restoreRemoteConnectivity: vi.fn().mockResolvedValue(undefined),
       handleSupabaseConnectivityChange: vi.fn(),
     },
@@ -129,6 +130,23 @@ describe('SimpleSyncRuntimeController', () => {
     expect(deps.connectivityRecovery.restoreRemoteConnectivity).not.toHaveBeenCalled();
   });
 
+
+  it('schedules remote recovery when the browser returns online while the SDK is still offline', () => {
+    (FEATURE_FLAGS as unknown as Record<string, boolean>).LIFECYCLE_RECOVERY_V1 = true;
+    Object.defineProperty(deps.supabase, 'isConfigured', { value: true });
+    controller.startRuntime();
+    window.dispatchEvent(new Event('offline'));
+    vi.mocked(deps.supabase.isOfflineMode).mockReturnValue(true);
+    vi.mocked(deps.connectivityRecovery.scheduleConnectivityRecovery).mockClear();
+    vi.mocked(deps.syncStateService.setOfflineMode).mockClear();
+
+    window.dispatchEvent(new Event('online'));
+
+    expect(deps.syncStateService.setOnline).toHaveBeenCalledWith(true);
+    expect(deps.syncStateService.setOfflineMode).not.toHaveBeenCalledWith(false);
+    expect(deps.connectivityRecovery.scheduleConnectivityRecovery).toHaveBeenCalledWith('online-event-sdk-offline', 0);
+    expect(deps.connectivityRecovery.restoreRemoteConnectivity).not.toHaveBeenCalled();
+  });
   it('在线启动时也应调度一次连接恢复以回放崩溃前留下的本地 outbox', () => {
     Object.defineProperty(deps.supabase, 'isConfigured', {
       value: true,
