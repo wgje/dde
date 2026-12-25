@@ -279,6 +279,7 @@ describe('verifySentryReleaseQuality', () => {
     expect(edgeBlock).toContain('canonical_origin="${CANONICAL_PRODUCTION_ORIGIN%/}"');
     expect(edgeBlock).toContain('origins+=("$canonical_origin")');
     expect(probeBlock).toContain("env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url");
+    expect(workflow).toContain("cancel-in-progress: ${{ github.event_name == 'pull_request' }}");
     expect(workflow.split('\n').filter(line => line.trim().startsWith('runs-on:')))
       .toEqual(['    runs-on: ubuntu-24.04', '    runs-on: ubuntu-24.04']);
     const mainSource = fs.readFileSync(path.join(repoRoot, 'main.ts'), 'utf8');
