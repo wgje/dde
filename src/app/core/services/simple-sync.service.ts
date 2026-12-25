@@ -160,6 +160,14 @@ export class SimpleSyncService {
       this.pushTask(task, projectId, skipTombstoneCheck, fromRetryQueue, sourceUserId, treatTombstoneAsPermanent, writeIntent, operationId),
     reconcileTaskPushUnknownOutcome: (task, projectId) =>
       this.taskSyncOps.reconcileTaskPushUnknownOutcome(task, projectId),
+    reconcileCapturedLegacyUpsert: async item => {
+      try {
+        const { LegacyRetryQueueReceiptService } = await import('./sync/legacy-retry-queue-receipt.service');
+        return await this.injector.get(LegacyRetryQueueReceiptService).reconcile(item);
+      } catch {
+        return 'unknown';
+      }
+    },
     deleteTask: (taskId, projectId, sourceUserId, fromRetryQueue, baseUpdatedAt, operationId) =>
       this.deleteTask(taskId, projectId, sourceUserId, fromRetryQueue, baseUpdatedAt, operationId),
     pushConnection: (connection, projectId, skipTombstoneCheck, skipTaskExistenceCheck, fromRetryQueue, sourceUserId, operationId) =>

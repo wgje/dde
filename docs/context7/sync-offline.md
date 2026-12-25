@@ -287,6 +287,8 @@ The shared withTimeout helper rejects an already-aborted external signal before 
 
 ## Legacy retry evidence retention and manual feedback
 
+A legacy connection or black-box upsert with an unknown remote outcome can settle from a fresh domain-apply receipt when one local command mirror binds the same owner, device, operation, entity, baseline, and normalized intent. The server receipt binds the original mirror clock. Stale, missing, and mismatched receipts keep the existing retry item and never grant replay. Project operations with child effects require a separate proof.
+
 Quarantine preserves the first envelope and adds later same-ID operation/payload/reason evidence as flat retainedVersions instead of replacing history. Exact repeated business evidence is idempotent without rewriting timestamps, while conservative local BlackBox repair may retry. Backup validation and merge preserve incoming top-level and retained versions, enforce same owner/queue identity and detect active-queue overlap. Unknown-owner evidence is existence-only and is never claimed by the logged-in account. Manual queue checks report unresolved/pending evidence rather than interpreting void runner completion as all cloud writes succeeding. These controls do not automatically replay legacy payloads or resolve historical Focus conflicts.
 
 

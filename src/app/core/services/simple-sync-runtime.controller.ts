@@ -57,6 +57,7 @@ export interface SimpleSyncRuntimeControllerDeps {
     task: Task,
     projectId: string,
   ) => Promise<RetryQueueUnknownOutcomeReconcileResult>;
+  reconcileCapturedLegacyUpsert?: (item: RetryQueueItem) => Promise<RetryQueueUnknownOutcomeReconcileResult>;
   deleteTask: (
     taskId: string,
     projectId: string,
@@ -304,6 +305,9 @@ export class SimpleSyncRuntimeController {
     item: RetryQueueItem,
   ): Promise<RetryQueueUnknownOutcomeReconcileResult> {
     if (item.type !== 'task' || item.operation !== 'upsert' || !item.projectId) {
+      if (item.operation === 'upsert' && (item.type === 'connection' || item.type === 'blackbox')
+        && this.deps.state().isOnline && !this.deps.syncState().sessionExpired && !this.deps.supabase.isOfflineMode()
+        && await this.deps.reconcileCapturedLegacyUpsert?.(item) === 'settled') return 'settled';
       this.deps.logger.warn('unknown-outcome 缺少已验证的实体对账能力，保持未知并阻止重放', {
         type: item.type,
         operation: item.operation,

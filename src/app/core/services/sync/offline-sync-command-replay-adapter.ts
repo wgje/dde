@@ -8,6 +8,10 @@ import type {
 import type { SyncRpcResult, TaskWriteIntent } from '../../../../services/sync-rpc-client.service';
 import { isStructuralTaskPayload } from '../../../../services/action-queue.types';
 import type { OfflineCommandStore } from '../../../../services/sync/offline-command-store';
+import type { OfflineSyncDeviceIdentity } from '../../../../services/sync/offline-sync-device-identity';
+import { isValidUUID } from '../../../../utils/validation';
+import { retryQueueItemToOfflineCommand } from './legacy-offline-command-adapter';
+import { buildStrictRefreshFingerprint } from './retry-queue-fingerprint';
 import {
   OFFLINE_SYNC_COMMAND_KINDS,
   type KnownOfflineSyncCommandKind,
@@ -276,7 +280,14 @@ function offlineSyncCommandReceiptBinding(
     || typeof raw['commandIdentity'] !== 'object' || raw['commandIdentity'] === null) {
     return 'command-receipt-identity-unverified';
   }
-  const identity = {
+  return raw['operationId'] === command.operationId
+    && jsonIdentityEquals(buildOfflineCommandReceiptIdentity(command), raw['commandIdentity'])
+    ? 'matched'
+    : 'command-receipt-identity-mismatch';
+}
+
+export function buildOfflineCommandReceiptIdentity(command: OfflineSyncCommandEnvelope) {
+  return {
     identityVersion: 1,
     schemaVersion: command.schemaVersion,
     operationId: command.operationId,
@@ -295,9 +306,58 @@ function offlineSyncCommandReceiptBinding(
     dependencyOperationIds: command.dependencyOperationIds,
     fieldVersions: (command as unknown as Record<string, unknown>)['fieldVersions'] ?? {},
   };
-  return raw['operationId'] === command.operationId && jsonIdentityEquals(identity, raw['commandIdentity'])
-    ? 'matched'
-    : 'command-receipt-identity-mismatch';
+}
+
+interface CapturedLegacyUpsertReceiptOptions {
+  readonly item: RetryQueueItem;
+  readonly ownerUserId: string;
+  readonly identity: Pick<OfflineSyncDeviceIdentity, 'installationId' | 'deviceId'>;
+  readonly store: Pick<OfflineCommandStore, 'listCommands'>;
+  readonly isCurrent: () => boolean;
+  readonly readReceipt: (operationId: string) => Promise<SyncRpcResult>;
+}
+
+/** Match the queue's intent, then bind the original mirror to an applied receipt. */
+export async function reconcileCapturedLegacyUpsert(
+  options: CapturedLegacyUpsertReceiptOptions,
+): Promise<RetryQueueUnknownOutcomeReconcileResult> {
+  const { item, ownerUserId, identity, store, isCurrent, readReceipt } = options;
+  const operationId = item.operationId;
+  if (!operationId || !isValidUUID(operationId) || item.sourceUserId !== ownerUserId
+    || item.operation !== 'upsert' || item.lastFailure?.remoteOutcome !== 'unknown'
+    || (item.type !== 'connection' && item.type !== 'blackbox')
+    || item.taskIdsToDelete?.length || item.taskDeleteBaseUpdatedAtMap || !isCurrent()) return 'unknown';
+
+  const fingerprint = buildStrictRefreshFingerprint(item);
+  if (fingerprint === null) return 'unknown';
+
+  const captured = (await store.listCommands<OfflineSyncCommandEnvelope>(ownerUserId))
+    .filter(row => row.operationId === operationId);
+  if (captured.length !== 1 || !isCurrent()) return 'unknown';
+  const row = captured[0];
+  const mirror = row.command;
+  if (!mirror || row.ownerUserId !== ownerUserId || mirror.ownerUserId !== ownerUserId
+    || row.entityId !== mirror.entityId || row.entityType !== mirror.entityType
+    || row.status === 'superseded' || row.status === 'rejected'
+    || mirror.status === 'superseded' || mirror.status === 'rejected'
+    || mirror.installationId !== identity.installationId || mirror.deviceId !== identity.deviceId
+    || mirror.operationId !== operationId || mirror.idempotencyKey !== operationId) return 'unknown';
+
+  const matchesCurrentItem = (): boolean => {
+    const expected = retryQueueItemToOfflineCommand(item, { ownerUserId, ...identity }).command;
+    return expected.idempotencyKey === mirror.idempotencyKey
+      && jsonIdentityEquals(
+        { ...buildOfflineCommandReceiptIdentity(expected), logicalClock: mirror.logicalClock },
+        buildOfflineCommandReceiptIdentity(mirror),
+      );
+  };
+
+  if (!matchesCurrentItem()) return 'unknown';
+  const receipt = await readReceipt(operationId);
+  return isCurrent() && item.lastFailure?.remoteOutcome === 'unknown'
+    && buildStrictRefreshFingerprint(item) === fingerprint
+    && reconcileOfflineSyncCommandReceipt(mirror, receipt) === 'settled'
+    ? 'settled' : 'unknown';
 }
 
 function jsonIdentityEquals(expected: unknown, actual: unknown): boolean {
