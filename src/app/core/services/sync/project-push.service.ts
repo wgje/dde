@@ -138,17 +138,20 @@ export class ProjectPushService {
     const executeProjectPush = this.createProjectPushExecutorFromStatusArgs(client, project, retryContext, args);
 
     try {
-      const success = await this.throttle.execute(
-        `push-project:${project.id}`,
-        executeProjectPush,
-        // 单项写超时对齐 task/connection 的 30s 基线：项目元数据失败会中止整批保存，
-        // 60s 默认超时会让弱网挂起把批处理头部拖住两倍时间
-        { priority: 'high', retries: 2, timeout: REQUEST_THROTTLE_CONFIG.INDIVIDUAL_OPERATION_TIMEOUT }
-      );
+      const success = await this.executeProjectPushThrottled(project.id, executeProjectPush);
       return this.createProjectPushThrottleStatus(success, retryContext);
     } catch (e) {
       return await this.handleProjectPushFailure(e, project, retryContext, executeProjectPush);
     }
+  }
+
+  private executeProjectPushThrottled(projectId: string, executor: ProjectPushExecutor): Promise<boolean> {
+    // A lost response falls through to the durable queue and reconciliation.
+    return this.throttle.execute(`push-project:${projectId}`, executor, {
+      priority: 'high',
+      retries: 0,
+      timeout: REQUEST_THROTTLE_CONFIG.INDIVIDUAL_OPERATION_TIMEOUT,
+    });
   }
 
   private createProjectPushStatusRuntime(
@@ -242,8 +245,10 @@ export class ProjectPushService {
     operationId: string | undefined,
     enqueueRetry: (lastFailure?: RetryQueueLastFailure) => Promise<boolean>,
   ): ProjectPushExecutor {
-    return async (): Promise<boolean> => {
+    return async (signal): Promise<boolean> => {
+      signal?.throwIfAborted();
       const sessionUserId = await this.resolveProjectPushSessionUserId(client);
+      signal?.throwIfAborted();
       if (!sessionUserId) {
         await enqueueRetry();
         this.sessionManager.handleSessionExpired('pushProject.getSession', { projectId: project.id });
@@ -269,6 +274,7 @@ export class ProjectPushService {
         taskIdsToDelete,
         taskDeleteBaseUpdatedAtMap,
         operationId,
+        signal,
       );
     };
   }
@@ -331,7 +337,7 @@ export class ProjectPushService {
     }
 
     try {
-      const success = await executeProjectPush();
+      const success = await this.executeProjectPushThrottled(project.id, executeProjectPush);
       return {
         success,
         retryEnqueued: retryContext.retryEnqueued,
@@ -644,8 +650,10 @@ export class ProjectPushService {
     taskIdsToDelete?: string[],
     taskDeleteBaseUpdatedAtMap?: TaskDeleteBaseUpdatedAtMap,
     operationId?: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     await this.primeProjectSyncRpcCapability();
+    signal?.throwIfAborted();
 
     if (operationId === undefined) {
       await enqueueRetry?.();
@@ -666,6 +674,7 @@ export class ProjectPushService {
         taskIdsToDelete,
         taskDeleteBaseUpdatedAtMap,
         operationId,
+        signal,
       );
     }
 
@@ -688,6 +697,7 @@ export class ProjectPushService {
     taskIdsToDelete: string[] | undefined,
     taskDeleteBaseUpdatedAtMap: TaskDeleteBaseUpdatedAtMap | undefined,
     operationId: string,
+    signal?: AbortSignal,
   ): Promise<boolean> {
     const localTimestamp = Date.now();
     const lastSyncTimeBefore = this.syncState().lastSyncTime;
@@ -697,7 +707,9 @@ export class ProjectPushService {
       project,
       ownerId: userId,
       baseUpdatedAt: updatedAtBaseline,
+      abortSignal: signal,
     });
+    signal?.throwIfAborted();
 
     return await this.handleProjectSyncRpcResult(
       result,

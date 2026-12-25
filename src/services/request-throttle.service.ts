@@ -538,7 +538,10 @@ export class RequestThrottleService {
       released = true;
       this.releaseExecutorKey(request.key);
     };
-    const executorPromise = Promise.resolve().then(() => request.executor(abortController.signal));
+    const executorPromise = Promise.resolve().then(() => {
+      if (abortController.signal.aborted) throw abortController.signal.reason;
+      return request.executor(abortController.signal);
+    });
     executorPromise.then(
       release,
       release,
@@ -669,24 +672,26 @@ export class RequestThrottleService {
    */
   clearAll(): void {
     this.clearGeneration++;
-    const activeCancellations = Array.from(this.activeRequestCancellations.values());
-    this.activeRequestCancellations.clear();
-    for (const cancel of activeCancellations) {
-      cancel();
-    }
+    // Releasing active slots can synchronously pump the queue.
+    const queuedRequests = this.queue;
+    this.queue = [];
+    this.queueLength.set(0);
+    this.dedupeCache.clear();
 
     for (const { timer, request } of this.retryTimers.values()) {
       clearTimeout(timer);
       request.reject(new Error('请求被取消'));
     }
     this.retryTimers.clear();
-
-    for (const request of this.queue) {
+    for (const request of queuedRequests) {
       request.reject(new Error('请求被取消'));
     }
-    this.queue = [];
-    this.queueLength.set(0);
-    this.dedupeCache.clear();
+
+    const activeCancellations = Array.from(this.activeRequestCancellations.values());
+    this.activeRequestCancellations.clear();
+    for (const cancel of activeCancellations) {
+      cancel();
+    }
   }
   
   /**

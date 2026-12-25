@@ -46,7 +46,11 @@ type RetryQueueIdbFallbackEnvelopeSnapshot = {
   envelopeItemsDigest: string;
 };
 type RetryQueueIdbFallbackRecoveryPlan = { snapshot: RetryQueueIdbFallbackEnvelopeSnapshot; mergedItems: RetryQueueItem[]; idbDigest: string };
-type RetryQueueIdbSaveCapture = { persistedDigest?: string; committedItems?: RetryQueueItem[]; pendingRemovalIds?: ReadonlySet<string> };
+type RetryQueueIdbSaveCapture = {
+  persistedDigest?: string;
+  committedItems?: RetryQueueItem[];
+  verifyRemovalWrite?: boolean;
+};
 type RetryQueueIdbLoadResult = { clean: PersistedRetryQueueItem[]; dirtyKeys: string[] };
 type RetryQueueDurableOperationIdObservation = RetryQueueOperationIdObservation;
 type RetryQueueDurableOperationExpectation = string | RetryQueueDurableOperationIdObservation;
@@ -724,9 +728,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         const fallbackSnapshot = this.readIdbFallbackEnvelopeSnapshot();
         const previousDurableOperations = new Map(this.durableOperationByQueueId);
         const previousDurablePayloads = new Map(this.durablePayloadByQueueId);
-        const saveCapture: RetryQueueIdbSaveCapture = pendingRemovalIds && pendingRemovalIds.size > 0
-          ? { pendingRemovalIds }
-          : {};
+        const saveCapture: RetryQueueIdbSaveCapture = { verifyRemovalWrite: hasPendingRemovalReadback };
         const success = await this.saveToIdb(db, saveCapture, reportFailure);
         if (success) {
           // Record the transaction's committed observation before any later await.
@@ -986,6 +988,28 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
           resolve(false);
         };
 
+        const abortMerge = (error: unknown) => {
+          mergeError = error;
+          try {
+            transaction.abort();
+          } catch {
+            if (error instanceof RetryQueueStorageIdentityConflictError
+              || error instanceof RetryQueueDurablePredecessorMissingError
+              || error instanceof RetryQueueIdbPersistedRepresentationError
+              || error instanceof RetryQueueUnprovableDescriptorError
+              || error instanceof RetryQueueLocalRemovalDigestError
+              || error instanceof RetryQueueRemovalFenceLedgerError) {
+              reject(error);
+            } else {
+              report({
+                stage: 'storage-write',
+                reason: this.durablePersistenceReasonFromError(error),
+              });
+              resolve(false);
+            }
+          }
+        };
+
         const existingItemsRequest = store.getAll();
 
         existingItemsRequest.onsuccess = () => {
@@ -1021,26 +1045,25 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             for (const persistedItem of persisted.persistedItems) {
               store.put(persistedItem);
             }
-          } catch (error) {
-            mergeError = error;
-            try {
-              transaction.abort();
-            } catch {
-              if (mergeError instanceof RetryQueueStorageIdentityConflictError
-                || mergeError instanceof RetryQueueDurablePredecessorMissingError
-                || mergeError instanceof RetryQueueIdbPersistedRepresentationError
-                || mergeError instanceof RetryQueueUnprovableDescriptorError
-                || mergeError instanceof RetryQueueLocalRemovalDigestError
-                || mergeError instanceof RetryQueueRemovalFenceLedgerError) {
-                reject(mergeError);
-              } else {
-                report({
-                  stage: 'storage-write',
-                  reason: this.durablePersistenceReasonFromError(mergeError),
-                });
-                resolve(false);
-              }
+
+            if (capture.verifyRemovalWrite) {
+              // Verify the whole write while this transaction still excludes other writers.
+              const readback = store.getAll();
+              readback.onsuccess = () => {
+                try {
+                  if (this.computeRetryQueueItemDigest(readback.result) !== persisted.persistedDigest) {
+                    abortMerge(new RetryQueueIdbPersistedRepresentationError(
+                      'batch',
+                      'transaction readback does not match the queue write',
+                    ));
+                  }
+                } catch (error) {
+                  abortMerge(error);
+                }
+              };
             }
+          } catch (error) {
+            abortMerge(error);
           }
         };
 
@@ -1304,28 +1327,17 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
       const verifyRemovalReadback = options.pendingRemovalIds !== undefined
         && options.pendingRemovalIds.size > 0;
-      const previousRaw = verifyRemovalReadback
-        ? localStorage.getItem(this.STORAGE_KEY)
-        : null;
+      if (verifyRemovalReadback && this.hasRetainedPendingOwnerRemoval(minifiedItems, options.pendingRemovalIds)) {
+        effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
+        this.logger.error('RetryQueue localStorage 写入仍包含待移除项，已保留当前镜像');
+        return false;
+      }
       localStorage.setItem(this.STORAGE_KEY, json);
-      if (verifyRemovalReadback) {
-        const readback = this.readLocalStorageEnvelope({ logErrors: false });
-        const readbackDigest = readback
-          ? this.computeRetryQueueItemDigest(readback.items)
-          : null;
-        const expectedDigest = this.computeRetryQueueItemDigest(minifiedItems);
-        const retainedRemoval = readback !== null
-          && this.hasRetainedPendingOwnerRemoval(readback.items, options.pendingRemovalIds);
-        if (!readback || readbackDigest !== expectedDigest || retainedRemoval) {
-          effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
-          this.restoreLocalStorageRawValue(previousRaw);
-          this.logger.error('RetryQueue localStorage 写后回读不一致，已恢复原镜像', {
-            expectedCount: minifiedItems.length,
-            readbackCount: readback?.items.length ?? 0,
-            retainedRemoval,
-          });
-          return false;
-        }
+      if (verifyRemovalReadback && localStorage.getItem(this.STORAGE_KEY) !== json) {
+        // A different tab may have written since setItem. It owns the observed bytes.
+        effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
+        this.logger.error('RetryQueue localStorage 写后回读不一致，已保留当前镜像');
+        return false;
       }
       this.rememberLocalStorageObservedPreimage(items);
       if ((this.queuePressureReason() ?? '').startsWith('storage_')) {
@@ -2410,14 +2422,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       });
       return false;
     }
-    if (this.computeRetryQueueItemDigest(reloadedItems) !== capture.persistedDigest) {
-      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
-      this.logger.error('RetryQueue IDB 移除写入后回读摘要不一致', {
-        pendingRemovalCount,
-        readbackCount: reloadedItems.length,
-      });
-      return false;
-    }
+    // Other transactions can commit after ours. Only the exact removal is
+    // required to still hold when settling its durable fence.
     if (this.hasRetainedPendingRemoval(
       reloadedItems,
       pendingRemovalIds,
@@ -2542,18 +2548,6 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     // supersession reservations). Only an item that this instance actually marked
     // as locally removed is a deletion readback target.
     return this.isRetryQueueItemLocallyRemoved(candidate);
-  }
-
-  private restoreLocalStorageRawValue(raw: string | null): void {
-    try {
-      if (raw === null) {
-        localStorage.removeItem(this.STORAGE_KEY);
-      } else {
-        localStorage.setItem(this.STORAGE_KEY, raw);
-      }
-    } catch (error) {
-      this.logger.error('RetryQueue localStorage 回读失败后恢复原镜像失败', error);
-    }
   }
 
   private isMergeableStoredRetryQueueItem(item: PersistedRetryQueueItem): boolean {

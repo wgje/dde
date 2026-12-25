@@ -70,4 +70,4 @@ export type ProjectPushStatusArgs = {
   operationId?: string;
 };
 
-export type ProjectPushExecutor = () => Promise<boolean>;
+export type ProjectPushExecutor = (signal?: AbortSignal) => Promise<boolean>;

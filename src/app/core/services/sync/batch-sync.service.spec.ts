@@ -732,7 +732,7 @@ describe('BatchSyncService owner isolation', () => {
 
   registerBatchSyncSessionGenerationSpecs(() => ({
     service, callbacks, mockClient, mockChangeTracker, mockSyncState,
-    mockCircuitBreaker, sessionResetCallbacks,
+    mockCircuitBreaker, mockToast, sessionResetCallbacks,
   }));
 
   registerBatchSyncConnectionValidationSpecs(() => ({

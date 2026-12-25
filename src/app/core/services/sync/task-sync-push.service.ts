@@ -418,12 +418,21 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       responseUpdatedAt,
       baselineUpdatedAt: fence.durableTask.updatedAt ?? null,
       requireStrictlyNewerThanBaseline: false,
+      allowMatchingOlderStructuralState: fence.writeIntent === 'task_structure_update',
       isStillCurrent: fence.isCurrent,
     });
 
     if (!fence.isCurrent()) {
       this.recordTaskRpcWriteAudit(request);
       return { outcome: 'stale' };
+    }
+    if (proof.status === 'converged') {
+      this.attachTaskRpcReconciliationEvidence(request, {
+        ...proof.evidence,
+        reason: 'post_dispatch_matching_structural_state',
+      });
+      this.recordTaskRpcWriteAudit(request);
+      return { outcome: 'converged' };
     }
     if (proof.status === 'proven' && responseReceipt !== 'invalid') {
       this.attachTaskRpcReconciliationEvidence(request, proof.evidence);
@@ -484,8 +493,10 @@ export class TaskSyncPushService extends TaskSyncOperationsBase {
       proofStatus: proof.status,
       error: dispatch.error === undefined ? undefined : this.describeReplayError(dispatch.error),
     });
-    return this.deferUnprovenTaskReplay(proof.status === 'unknown' ? proof.diagnostics
-      : { version: 1, phase: 'protocol', reason: 'protocol-unavailable', receipt: responseReceipt });
+    const diagnostics: SyncReconciliationDiagnostics = proof.status === 'unknown'
+      ? proof.diagnostics ?? { version: 1, phase: 'comparison', reason: 'proof-inconclusive' }
+      : { version: 1, phase: 'protocol', reason: 'protocol-unavailable' };
+    return this.deferUnprovenTaskReplay({ ...diagnostics, receipt: responseReceipt });
   }
 
   private handleTaskReplayAmbiguousFailure(

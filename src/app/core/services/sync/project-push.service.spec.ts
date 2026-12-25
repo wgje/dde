@@ -104,6 +104,52 @@ describe('ProjectPushService', () => {
     return service;
   }
 
+  it('does not submit project metadata after cancellation during session resolution', async () => {
+    const controller = new AbortController();
+    const upsertProject = vi.fn().mockResolvedValue({ status: 'applied', raw: null });
+    const harness = createRefreshRetryHarness({
+      isSessionExpiredError: vi.fn(() => false),
+      handleAuthErrorWithRefresh: vi.fn(), handleSessionExpired: vi.fn(), upsertProject,
+    });
+    const client = createSupabaseClient('user-refresh-retry');
+    const getSession = createSupabaseClient('user-refresh-retry').auth.getSession;
+    vi.spyOn(client.auth, 'getSession').mockImplementation(async () => {
+      const session = await getSession();
+      controller.abort();
+      return session;
+    });
+    harness.getSupabaseClientHandler = async () => client;
+    harness.throttle.execute.mockImplementation((_key: string, executor: (signal: AbortSignal) => Promise<boolean>) =>
+      executor(controller.signal));
+
+    await harness.pushProjectWithResult(createProject(), true, 'user-refresh-retry').catch(() => null);
+
+    expect(controller.signal.aborted).toBe(true);
+    expect(upsertProject).not.toHaveBeenCalled();
+    expect(harness.rpcResultHandler.handle).not.toHaveBeenCalled();
+  });
+
+  it('passes the cancellation signal into the RPC and ignores its response after cancellation', async () => {
+    const controller = new AbortController();
+    const upsertProject = vi.fn(async () => {
+      controller.abort();
+      return { status: 'applied', serverUpdatedAt: '2026-12-07T00:00:01.000Z', raw: null };
+    });
+    const harness = createRefreshRetryHarness({
+      isSessionExpiredError: vi.fn(() => false),
+      handleAuthErrorWithRefresh: vi.fn(), handleSessionExpired: vi.fn(), upsertProject,
+    });
+    harness.throttle.execute.mockImplementation((_key: string, executor: (signal: AbortSignal) => Promise<boolean>) =>
+      executor(controller.signal));
+
+    const result = await harness.pushProjectWithResult(createProject(), true, 'user-refresh-retry').catch(() => null);
+
+    expect(upsertProject).toHaveBeenCalledOnce();
+    expect(upsertProject).toHaveBeenCalledWith(expect.objectContaining({ abortSignal: controller.signal }));
+    expect(result?.success).not.toBe(true);
+    expect(harness.rpcResultHandler.handle).not.toHaveBeenCalled();
+  });
+
   it('pushProjectWithResult 在 401 刷新成功后应通过同一 RPC executor 重试一次', async () => {
     const authError = { code: '401', message: 'JWT expired' };
     const upsertProject = vi.fn()
