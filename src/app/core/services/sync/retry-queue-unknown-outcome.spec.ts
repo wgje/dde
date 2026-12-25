@@ -711,14 +711,30 @@ describe('RetryQueue unknown-outcome 对账', () => {
     expect(harness.service.getItems().some(item => item.data.id === deniedTaskId)).toBe(false);
   });
 
-  it('handler 未提供对账实现时 unknown-outcome 项保持既有重放路径', async () => {
-    enqueueTaskUpsert('no-reconcile', createUnknownOutcomeLastFailure());
-    (harness.handler.pushTask as ReturnType<typeof vi.fn>).mockResolvedValueOnce(true);
+  it('retains an unknown outcome without a reconciler while processing other projects', async () => {
+    const lastFailure = createUnknownOutcomeLastFailure();
+    const unknownTaskId = enqueueTaskUpsert('no-reconcile', lastFailure);
+    const otherTaskId = enqueueTaskUpsert('no-reconcile-other-project');
+    (harness.handler.pushTask as ReturnType<typeof vi.fn>).mockResolvedValue(true);
 
-    await harness.service.processQueueSlice({ maxItems: 1, maxDurationMs: 1_000 });
+    await harness.service.processQueueSlice({ maxItems: 2, maxDurationMs: 1_000 });
 
     expect(harness.handler.pushTask).toHaveBeenCalledTimes(1);
-    expect(harness.service.getItems()).toEqual([]);
+    expect(harness.handler.pushTask).toHaveBeenCalledWith(
+      expect.objectContaining({ id: otherTaskId }),
+      'project-no-reconcile-other-project',
+      'test-user',
+      'task_full_upsert',
+      stableUUID('op-no-reconcile-other-project'),
+    );
+    expect(harness.service.getItems()).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({ id: unknownTaskId }),
+        operationId: stableUUID('op-no-reconcile'),
+        retryCount: 0,
+        lastFailure,
+      }),
+    ]);
   });
 
   it('刷新重建服务后应恢复 unknown-outcome 并在下一轮对账结算', async () => {

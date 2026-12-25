@@ -38,20 +38,20 @@ export interface SettleOrDeferUnknownOutcomeOptions {
 
 /**
  * unknown-outcome 项重放前对账；返回 null 表示继续正常重放路径
- * （项未标记、handler 无对账实现、或对账判定为 replay）。
+ * （项未标记，或对账明确判定为 replay）。
  */
 export async function settleOrDeferUnknownOutcomeRetryItem(
   options: SettleOrDeferUnknownOutcomeOptions,
 ): Promise<RetryQueueItemProcessResult | null> {
   const { item, operationHandler } = options;
   const reconcile = operationHandler.reconcileUnknownOutcome;
-  if (item.lastFailure?.remoteOutcome !== 'unknown' || !reconcile) {
+  if (item.lastFailure?.remoteOutcome !== 'unknown') {
     return null;
   }
 
   let outcome: RetryQueueUnknownOutcomeReconcileResult;
   try {
-    outcome = await reconcile.call(operationHandler, item);
+    outcome = reconcile ? await reconcile.call(operationHandler, item) : 'unknown';
   } catch (error) {
     if (shouldStopForStaleSettlement(options)) {
       return 'break';
@@ -72,7 +72,7 @@ export async function settleOrDeferUnknownOutcomeRetryItem(
     options.logger.info('unknown-outcome 对账命中：服务端已包含本次写入，跳过重放直接结算', buildLogContext(item));
     return await options.applyRetryAttemptResult(true, false, false);
   }
-  if (outcome === 'unknown') {
+  if (outcome !== 'replay') {
     options.logger.info('unknown-outcome 对账未得出结论，保留队列项与 retryCount 等待下一轮', buildLogContext(item));
     return 'continue';
   }

@@ -140,7 +140,7 @@ An owner-scoped BlackBox legacy review reconciliation returns the decision toget
 
 Persist and read back this evidence before settling, replaying or offering a new-operation restore. If the evidence write/readback fails, do not enqueue, replay, archive or restore; retain the original review record. Capacity is bounded at 256 observations per owner; exceeding it blocks further reconciliation rather than evicting prior evidence. Imported observations are inspect-only and never trigger replay. Data Safety export, Disaster Backup and restore rollback preserve the owner-scoped envelope; foreign-owner or malformed evidence fails closed.
 
-Ordinary unknown-outcome queue replay is fail-closed for project, connection, BlackBox and task delete unless that exact operation has a verified receipt/entity reconciliation. A missing or unavailable reconciliation capability is unknown, not replay.
+Ordinary unknown-outcome queue replay is fail-closed for project, connection, BlackBox and task delete unless that exact operation has a verified receipt/entity reconciliation. If the RetryQueue handler has no reconciliation capability, retain the original item and retry count. Only an explicit replay verdict can clear its unknown-outcome marker. Other projects remain eligible for processing.
 
 Attachment replay fence tests wait for the observable upload-start call before
 switching owner or releasing a deferred upload. This keeps the test aligned
