@@ -156,6 +156,7 @@ function createFixture(options: {
       }] });
     }
     if (dataset === 'tracemetrics') {
+      expect(url.searchParams.get('query')).toContain('tags[synthetic,boolean]:true');
       const fields = url.searchParams.getAll('field');
       if (fields.includes('count(value)')) {
         return response({
@@ -285,7 +286,7 @@ describe('verifySentryReleaseQuality', () => {
         webVitalSummary: {
           minimumSamples: 20,
           lowConfidenceCoreMetrics: [],
-          lowConfidenceBucketRatio: 0,
+          cohort: 'synthetic',
           metrics: {
             'browser.web_vitals.lcp': { samples: 20, sufficientSamples: true, p50: 109.5, p95: 118.05, p99: 118.81 },
           },
