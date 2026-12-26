@@ -25,6 +25,7 @@ import { Injectable, inject, signal, DestroyRef } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
 import { REQUEST_THROTTLE_CONFIG } from '../config';
+import { supabaseErrorToError } from '../utils/supabase-error';
 import {
   createBrowserNetworkSuspendedError,
   isBrowserNetworkSuspendedError,
@@ -404,7 +405,19 @@ export class RequestThrottleService {
       return;
     }
 
-    request.reject(error instanceof Error ? error : new Error(String(error)));
+    request.reject(this.normalizeRequestFailure(error));
+  }
+
+  private normalizeRequestFailure(error: unknown): Error {
+    if (error instanceof Error) return error;
+    if (error === null || typeof error !== 'object') return new Error(String(error));
+
+    try {
+      return supabaseErrorToError(error);
+    } catch {
+      // A malformed remote diagnostic must not prevent the request from settling.
+      return new Error('Request failed with an unreadable remote response');
+    }
   }
 
   private scheduleRetry<T>(request: QueuedRequest<T>, requestGeneration: number): void {

@@ -25,6 +25,8 @@ item. Replay requires an entity specific receipt/entity reconciliation result;
 otherwise the item and its unknown-outcome fence remain pending for export,
 inspection, and a later verified reconciliation. Task and connection writes with a classified unknown outcome leave inline backoff immediately. Server-confirmed transaction rollbacks can still retry within the budget.
 
+At the request throttle boundary, an exhausted structured remote failure keeps its classified type, stable code, and safe diagnostic cause. Browser suspension checks must tolerate unreadable error objects, and every rejected request must settle even when its diagnostics cannot be normalized.
+
 This contract defines behavior that sync-related code must preserve.
 
 Flow drop events snapshot coordinates on the originating diagram and hand off every completed gesture to the existing durable writer before teardown can replace the event. Cloud scheduling retains its own debounce. If GoJS is still processing a gesture transaction, a diagram refresh waits and reapplies the current task projection after the transaction finishes. Pending refreshes are bound to the original diagram and project owner. Task selection resolves against the active visible task projection. The project route uses current catalog access and keeps an accessible route open while its local projection arrives. The compact status counts a task handoff once while its ActionQueue and RetryQueue entries share an exact owner, operation, project, task, intent and payload. A predecessor covered by an exact reservation confirmed on both queue rows also counts with its successor. Expanded and compact summaries use the same total. Confirmed catalog denial reports a rate-limited warning with fixed tags.
