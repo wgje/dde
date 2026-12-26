@@ -89,7 +89,10 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
     }
     if (pathname.endsWith('/events-dropped/')) {
       return response({
-        droppedEvents: [{ reason: 'sample_rate', outcome: 'client_discard', start: DEPLOY_TIME + 1000, end: DEPLOY_TIME + 2000, count: 4 }],
+        droppedEvents: [
+          { reason: 'sample_rate', outcome: 'client_discard', start: DEPLOY_TIME + 1000, end: DEPLOY_TIME + 2000, count: 4 },
+          { reason: 'filtered-transaction', outcome: 'filtered', start: DEPLOY_TIME + 1000, end: DEPLOY_TIME + 2000, count: 2 },
+        ],
         acceptedEvents: [{ reason: 'accepted', outcome: 'accepted', start: DEPLOY_TIME + 1000, end: DEPLOY_TIME + 2000, count: 100 }],
       });
     }
