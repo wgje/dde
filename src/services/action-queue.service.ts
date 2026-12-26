@@ -79,6 +79,7 @@ import {
   type LocalHandoffQueueMutationResult,
   type LocalHandoffTransitionInput,
 } from './action-queue-held-action.controller';
+import { readOwnerQueueRemovalJournal } from './action-queue-owner-storage-removal-journal';
 import { createActionQueueOwnerReloadController } from './action-queue-owner-reload.controller';
 import { localBackupUiRestoreWriterQuiescence } from './local-backup-ui-restore-writer-quiescence.service';
 import { LocalBackupUiRestorePreActionQueueFenceService } from './local-backup-ui-restore-pre-actionqueue-fence.service';
@@ -1107,6 +1108,48 @@ export class ActionQueueService {
     }
     if (hasUnscopedPendingProjectWrite(this.pendingActions())) return 'unknown';
     return this.isOwnerStorageLoaded(ownerUserId) ? 'clear' : 'unknown';
+  }
+
+  /** Refresh a peer's stale task queue projection after durable settlement. */
+  async reconcilePeerTaskQueueView(
+    projectId: string, ownerUserId: string, isPeerRefreshCurrent: () => boolean,
+  ): Promise<boolean> {
+    const ownerIsCurrent = this.captureDurableEnqueueOwnerFence(ownerUserId);
+    const canPublish = () => ownerIsCurrent() && isPeerRefreshCurrent()
+      && !this.queueFrozen() && !this.isProcessing();
+    if (!canPublish()) return false;
+
+    const before = this.pendingActions();
+    const candidates = filterPendingActionsForProject(before, projectId)
+      .filter(action => action.entityType === 'task' && action.operationId);
+    if (candidates.length === 0) return false;
+
+    const readRemovalJournal = () => new Set(readOwnerQueueRemovalJournal(
+      ownerUserId, (base, owner) => base + '.' + owner,
+    ));
+    const hasRemovalProof = (action: QueuedAction, journal: ReadonlySet<string>) =>
+      journal.has('id:' + action.id) && journal.has('operation:' + action.operationId);
+    const beforeRead = readRemovalJournal();
+    const observedRemovals = candidates.filter(action => hasRemovalProof(action, beforeRead));
+    if (observedRemovals.length === 0) return false;
+
+    const snapshot = await this.queueBackup.restoreQueueSnapshot(ownerUserId);
+    if (!snapshot?.recordFound || !canPublish() || this.pendingActions() !== before) return false;
+    // A newer shared pending write must keep the project protected even when it
+    // has not reached this tab's queue projection yet.
+    if (filterPendingActionsForProject(snapshot.actions, projectId).length > 0
+      || hasUnscopedPendingProjectWrite(snapshot.actions)) return false;
+
+    const durableIds = new Set(snapshot.actions.map(action => action.id));
+    const durableOperationIds = new Set(snapshot.actions.map(action => action.operationId));
+    const afterRead = readRemovalJournal();
+    const removed = new Set(observedRemovals.filter(action =>
+      hasRemovalProof(action, afterRead)
+      && !durableIds.has(action.id) && !durableOperationIds.has(action.operationId)));
+    if (removed.size === 0) return false;
+
+    this.applyPersistedCurrentOwnerQueue(before.filter(action => !removed.has(action)));
+    return true;
   }
 
   hasDurablePendingTaskMutation(projectId: string, taskId: string): boolean {

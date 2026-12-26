@@ -98,6 +98,7 @@ describe('SyncCoordinatorRuntimeService', () => {
     const getRegisteredProcessorTypes = vi.fn().mockReturnValue([]);
     const subscribeToQueueSettled = vi.fn(() => () => {});
     const setOnTaskDataSyncedCallback = vi.fn();
+    const reconcilePeerTaskQueueView = vi.fn().mockResolvedValue(false);
     const notifyTaskDataSynced = vi.fn();
     const setCallbacks = vi.fn();
     const saveOfflineSnapshotAndWait = vi.fn<DurableSnapshotWrite>(
@@ -134,6 +135,7 @@ describe('SyncCoordinatorRuntimeService', () => {
             validateProcessors,
             getRegisteredProcessorTypes,
             subscribeToQueueSettled,
+            reconcilePeerTaskQueueView,
           },
         },
         {
@@ -195,6 +197,7 @@ describe('SyncCoordinatorRuntimeService', () => {
       service: injector.get(SyncCoordinatorRuntimeService),
       validateProcessors,
       subscribeToQueueSettled,
+      reconcilePeerTaskQueueView,
       setOnTaskDataSyncedCallback,
       notifyTaskDataSynced,
       setCallbacks,
@@ -234,6 +237,28 @@ describe('SyncCoordinatorRuntimeService', () => {
       onPendingChange[0]();
       onPendingChange[0]();
       await vi.advanceTimersByTimeAsync(200);
+      expect(refreshActiveProject).toHaveBeenCalledOnce();
+    } finally {
+      service.teardownTabSyncLocalRefresh();
+      vi.useRealTimers();
+    }
+  });
+
+  it('resumes without a page reload when a peer settlement clears stale queue state', async () => {
+    vi.useFakeTimers();
+    const { service, setOnTaskDataSyncedCallback, reconcilePeerTaskQueueView } = createRuntimeHarness();
+    const refreshActiveProject = vi.fn().mockResolvedValue({ refreshed: true });
+    let pending = true;
+    reconcilePeerTaskQueueView.mockImplementation(async (_project, _owner, isCurrent: () => boolean) => {
+      if (!isCurrent()) return false;
+      pending = false;
+      return true;
+    });
+    try {
+      service.setupTabSyncLocalRefresh(() => pending, { refreshActiveProject, subscribeToPendingWrites: () => () => {} });
+      setOnTaskDataSyncedCallback.mock.calls[0][0]('project-a', 'user-1');
+      await vi.advanceTimersByTimeAsync(200);
+      expect(reconcilePeerTaskQueueView).toHaveBeenCalledWith('project-a', 'user-1', expect.any(Function));
       expect(refreshActiveProject).toHaveBeenCalledOnce();
     } finally {
       service.teardownTabSyncLocalRefresh();

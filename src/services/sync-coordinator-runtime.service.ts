@@ -51,6 +51,7 @@ export class SyncCoordinatorRuntimeService {
   private taskTabRefreshIntent: TaskTabRefreshIntent | null = null;
   private taskTabRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   private taskTabRefreshRunning = false;
+  private taskTabQueueReconciliation: TaskTabRefreshIntent | null = null;
   private scheduleTaskTabRefresh: (() => void) | null = null;
   private teardownTaskTabRefresh: (() => void) | null = null;
 
@@ -153,6 +154,7 @@ export class SyncCoordinatorRuntimeService {
     this.teardownTaskTabRefresh = null;
     this.scheduleTaskTabRefresh = null;
     this.taskTabRefreshIntent = null;
+    this.taskTabQueueReconciliation = null;
     if (this.taskTabRefreshTimer !== null) clearTimeout(this.taskTabRefreshTimer);
     this.taskTabRefreshTimer = null;
     if (FEATURE_FLAGS.TAB_SYNC_LOCAL_REFRESH_V1) {
@@ -182,11 +184,27 @@ export class SyncCoordinatorRuntimeService {
       pushStartupTrace('tab_sync.task_refresh_deferred', { reason: 'offline' });
       return null;
     }
-    if (hasPending(intent.projectId) || this.changeTracker.hasProjectChanges(intent.projectId)) {
+    const pending = hasPending(intent.projectId);
+    if (pending || this.changeTracker.hasProjectChanges(intent.projectId)) {
       pushStartupTrace('tab_sync.task_refresh_deferred', { reason: 'pending-local-writes' });
+      if (pending) this.reconcileTaskTabQueue(intent);
       return null;
     }
     return intent;
+  }
+
+  private reconcileTaskTabQueue(intent: TaskTabRefreshIntent): void {
+    if (this.taskTabQueueReconciliation === intent) return;
+    this.taskTabQueueReconciliation = intent;
+    void this.actionQueue.reconcilePeerTaskQueueView(
+      intent.projectId, intent.ownerUserId,
+      () => this.taskTabRefreshIntent === intent && this.isTaskTabRefreshCurrent(intent),
+    ).then(reconciled => {
+      if (reconciled) this.scheduleTaskTabRefresh?.();
+    }).catch(error => this.logger.warn('其他标签页任务结算后的队列核对失败', { error }))
+      .finally(() => {
+        if (this.taskTabQueueReconciliation === intent) this.taskTabQueueReconciliation = null;
+      });
   }
 
   private queueTaskTabRefresh(
