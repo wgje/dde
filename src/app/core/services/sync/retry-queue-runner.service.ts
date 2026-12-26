@@ -298,14 +298,6 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
       runtime,
       maxItemAge: this.MAX_ITEM_AGE,
       persistTerminalRetryEvidence: (item, reason) => this.isOwnerSessionCurrent(this.ownerSessionFor(runtime)) ? this.persistTerminalRetryEvidence(item, reason) : Promise.resolve(false),
-      removeExpiredItems: expiredIds => {
-        if (!this.isOwnerSessionCurrent(this.ownerSessionFor(runtime))) return;
-        this.queue = this.queue.filter(item => !expiredIds.has(item.id));
-        this.touchQueueState();
-        this.saveToStorage();
-        runtime.hadTerminalRemoval = true;
-        this.logger.info('清理过期队列项', { expiredCount: expiredIds.size });
-      },
     });
   }
   protected shouldStopQueueSliceForBudget(runtime: RetryQueueSliceRuntime): boolean { return shouldStopRetryQueueSliceForBudget(runtime); }

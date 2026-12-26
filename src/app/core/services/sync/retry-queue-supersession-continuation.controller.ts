@@ -6,6 +6,7 @@
  * affected entity or project so unrelated entities keep draining. Retry budget
  * (retryCount) and queue metadata are never touched here.
  */
+import { SYNC_CONFIG } from '../../../../config/sync.config';
 import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import type { RetryQueueSupersessionReplayDecision } from './retry-queue-action-queue-supersession.controller';
 import type { RetryQueueItem, RetryQueueSliceRuntime } from './retry-queue.types';
@@ -46,8 +47,11 @@ export class RetryQueueSupersessionContinuationController {
     pendingUnknownOutcome: boolean,
     runtime: RetryQueueSliceRuntime,
   ): Promise<RetryQueueSupersessionContinuationResult> {
-    if (!pendingUnknownOutcome) return { outcome: 'proceed', item };
-    return this.map(await this.options.decide(item, runtime.leaseHandle), item, runtime);
+    const decision = pendingUnknownOutcome ? await this.options.decide(item, runtime.leaseHandle) : 'proceed';
+    const continuation = this.map(decision, item, runtime);
+    return continuation.outcome === 'proceed'
+      ? this.continueUnlessExpired(continuation.item, runtime)
+      : continuation;
   }
 
   private map(
@@ -58,7 +62,7 @@ export class RetryQueueSupersessionContinuationController {
     if (decision === 'proceed') return { outcome: 'proceed', item };
     if (decision === 'proceed-after-clear') {
       runtime.generation = this.options.getQueueViewGeneration();
-      return { outcome: 'proceed', item: this.options.findPersistedItem(item.id) ?? item };
+      return this.continueUnlessExpired(this.options.findPersistedItem(item.id) ?? item, runtime);
     }
     if (decision === 'defer') {
       runtime.stoppedByBudget = true;
@@ -68,5 +72,17 @@ export class RetryQueueSupersessionContinuationController {
     // but let the caller keep draining unrelated entities.
     runtime.stoppedByBudget = true;
     return { outcome: decision, item };
+  }
+
+  private continueUnlessExpired(
+    item: RetryQueueItem,
+    runtime: RetryQueueSliceRuntime,
+  ): RetryQueueSupersessionContinuationResult {
+    if (item.actionQueueSupersessions?.length || Date.now() - item.createdAt <= SYNC_CONFIG.MAX_RETRY_ITEM_AGE) {
+      return { outcome: 'proceed', item };
+    }
+    // Archive from the next slice's durable preimage before any new dispatch.
+    runtime.stoppedByBudget = true;
+    return { outcome: 'break', item };
   }
 }

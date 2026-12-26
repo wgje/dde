@@ -1084,7 +1084,7 @@ describe('DisasterBackupService', () => {
     expect(localStorage.getItem(key)).toBe(raw);
   });
 
-  it('exports a recovered removal as historical evidence with its settled fence', async () => {
+  it.each(['unconfirmed-local-removal', 'expired'])('exports a %s removal as historical evidence with its settled fence', async reason => {
     const owner = 'user-1';
     const item: RetryQueueItem = {
       id: crypto.randomUUID(),
@@ -1094,7 +1094,7 @@ describe('DisasterBackupService', () => {
       projectId: crypto.randomUUID(),
       sourceUserId: owner,
       operationId: crypto.randomUUID(),
-      createdAt: Date.now(),
+      createdAt: reason === 'expired' ? Date.now() - 8 * 24 * 60 * 60 * 1000 : Date.now(),
       retryCount: 2,
     };
     const fence = {
@@ -1109,7 +1109,7 @@ describe('DisasterBackupService', () => {
     const key = buildRetryQueueRemovalFenceStorageKey(fence);
     const reviewKey = 'nanoflow.retry-queue.legacy-review.' + owner;
     const review = {
-      item, ownerUserId: owner, reason: 'unconfirmed-local-removal',
+      item, ownerUserId: owner, reason,
       quarantinedAt: new Date().toISOString(),
     };
     const rawFence = JSON.stringify(fence);
@@ -1122,6 +1122,7 @@ describe('DisasterBackupService', () => {
     });
     const { localState } = JSON.parse(await blob.text()) as BackupData;
     expect(localState?.legacyRetryReview).toEqual([review]);
+    expect(localState?.legacyRetryReview?.[0]).toMatchObject({ item: { operationId: item.operationId, data: item.data } });
     expect(localState?.retryQueue ?? []).not.toContainEqual(item);
     expect(localState?.retryQueueRemovalFenceJournal).toMatchObject({
       entries: [{ source: 'per-key', storageKey: key, raw: rawFence, record: fence }],

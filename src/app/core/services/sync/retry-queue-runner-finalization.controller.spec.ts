@@ -36,6 +36,7 @@ function createRuntime(
   return {
     itemsSnapshot,
     processedIds: new Set(processedIds),
+    expiredIds: new Set<string>(),
     stoppedByBudget: false,
   } as RetryQueueSliceRuntime;
 }
@@ -116,6 +117,20 @@ function createController(input: {
 }
 
 describe('RetryQueueRunnerFinalizationController', () => {
+  it('leaves an expired item eligible for another slice when its preimage changed', async () => {
+    const snapshot = createItem('expired', 'operation-old');
+    const current = createItem('expired', 'operation-new');
+    const context = createController({ visibleQueue: [current] });
+    const runtime = createRuntime([snapshot], [snapshot.id]);
+    runtime.expiredIds.add(snapshot.id);
+
+    const result = await context.controller.removeProcessedItems(runtime);
+
+    expect(result.durablyRemovedIds.size).toBe(0);
+    expect(context.visibleQueue).toEqual([current]);
+    expect(runtime.stoppedByBudget).toBe(true);
+  });
+
   it('preserves a processed item when its persisted snapshot was refreshed', async () => {
     const snapshotItem = createItem('item-1', 'operation-old');
     const refreshedItem = createItem('item-1', 'operation-new');

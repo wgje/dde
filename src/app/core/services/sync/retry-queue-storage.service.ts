@@ -2229,7 +2229,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     return Array.from(merged.values()).sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  private readLocalStorageEnvelope(
+  protected readLocalStorageEnvelope(
     options: { logErrors?: boolean } = {},
   ): RetryQueueLocalStorageEnvelope | null {
     if (typeof localStorage === 'undefined') return null;

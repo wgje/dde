@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { IDBFactory } from 'fake-indexeddb';
 import { runInInjectionContext } from '@angular/core';
 
+import { SYNC_CONFIG } from '../../../../config/sync.config';
 import { createMockDestroyRef } from '../../../../test-setup.mocks';
 import { ActionQueueService } from '../../../../services/action-queue.service';
 import type {
@@ -508,6 +509,69 @@ describe('RetryQueue / ActionQueue supersession boundary', () => {
     );
     await restarted.teardown();
     vi.unstubAllGlobals();
+  });
+
+  it('clears a proven orphan from an expired item and archives it without replay', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    const harness = await createLoadedRetryQueueHarness();
+    const { service, handler, syncWriterLeaseMock } = harness;
+    harness.setOnline(true);
+    syncWriterLeaseMock.isFeatureEnabled.mockReturnValue(true);
+    syncWriterLeaseMock.requestLease.mockResolvedValue(createSupersessionLease());
+    service.configureActionQueueSupersessionBridge(createRetryQueueActionQueueSupersessionBridge(OWNER, []));
+    let clock: ReturnType<typeof vi.spyOn> | undefined;
+    try {
+      const task = createTask('expired-orphan');
+      task.id = ENTITY_ID;
+      service.add('task', 'upsert', task, 'project-a', OWNER, undefined, 'task_full_upsert', undefined, RETRY_OPERATION_ID);
+      const original = service.getItems()[0];
+      expect(await service.persistNow()).toBe(true);
+      expect(await service.reserveActionQueueSupersession(
+        reservationForItem(original), new AbortController().signal,
+      )).toBe(true);
+
+      clock = vi.spyOn(Date, 'now').mockReturnValue(original.createdAt + SYNC_CONFIG.MAX_RETRY_ITEM_AGE + 1);
+      const cleanup = await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+      expect(cleanup.completed).toBe(false);
+      expect(service.getItems()).toEqual([expect.objectContaining({ operationId: RETRY_OPERATION_ID })]);
+      expect(service.getItems()[0].actionQueueSupersessions).toBeUndefined();
+      expect(handler.pushTask).not.toHaveBeenCalled();
+
+      const archiveWrite = vi.spyOn(service as unknown as {
+        persistTerminalRetryEvidence(item: RetryQueueItem, reason: string): Promise<boolean>;
+      }, 'persistTerminalRetryEvidence').mockResolvedValueOnce(false);
+      const pending = await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+      expect(pending).toMatchObject({ completed: false, remaining: 1 });
+      expect(service.getItems()[0]).toMatchObject({ id: original.id, data: original.data });
+      expect(handler.pushTask).not.toHaveBeenCalled();
+      archiveWrite.mockRestore();
+
+      const settled = await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+      expect(settled).toMatchObject({ completed: true, remaining: 0, remoteSuccessCount: 0 });
+      expect(service.getItems()).toHaveLength(0);
+      expect(handler.pushTask).not.toHaveBeenCalled();
+      const archive = JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review.' + OWNER) ?? '[]');
+      expect(archive).toContainEqual(expect.objectContaining({
+        reason: 'expired',
+        item: expect.objectContaining({
+          id: original.id,
+          operationId: original.operationId,
+          sourceUserId: OWNER,
+          data: original.data,
+        }),
+      }));
+      const restarted = await createLoadedRetryQueueHarness(false);
+      try {
+        expect(restarted.service.getItems()).toHaveLength(0);
+        expect(localStorage.getItem('nanoflow.retry-queue.legacy-review.' + OWNER)).not.toBeNull();
+      } finally {
+        await restarted.teardown();
+      }
+    } finally {
+      clock?.mockRestore();
+      await harness.teardown();
+      vi.unstubAllGlobals();
+    }
   });
 
   it('retains a refreshed successor until B settles its historical reservation', async () => {

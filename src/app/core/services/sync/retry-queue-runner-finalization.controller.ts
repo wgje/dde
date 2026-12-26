@@ -148,6 +148,7 @@ export class RetryQueueRunnerFinalizationController {
         && (currentFingerprint === null || snapshotFingerprint === null
           || currentFingerprint !== snapshotFingerprint)) {
         // Unknown fingerprints cannot prove the preimage; leave the item for a later pass.
+        if (runtime.expiredIds.has(itemId)) runtime.stoppedByBudget = true;
         this.options.debug('重试项终态结算后已刷新或无法证明身份，保留最新快照等待下一轮处理', {
           queueItemId: itemId,
           type: currentItem.type,
