@@ -88,12 +88,15 @@ export class StartupTierOrchestratorService {
     }
 
     this.destroyRef.onDestroy(() => this.destroy());
+    if (this.handoffReady) {
+      this.startHandoffTiers();
+    }
   }
 
   markAuthReady(): void {
     if (this.destroyed) return;
     this.authReady = true;
-    if (this.handoffReady) {
+    if (this.initialized && this.handoffReady) {
       void this.triggerNow('p2', 'auth-ready');
     }
   }
@@ -103,9 +106,15 @@ export class StartupTierOrchestratorService {
    * 不再等固定 150ms 定时器。P2 定时器也提前到 handoff 完成后开始计算。
    */
   markHandoffReady(): void {
-    if (!this.initialized || this.destroyed) return;
+    if (this.destroyed || this.handoffReady) return;
+    // The shell can finish handoff before the lazy startup controller initializes.
     this.handoffReady = true;
+    if (this.initialized && FEATURE_FLAGS.TIERED_STARTUP_HYDRATION_V1) {
+      this.startHandoffTiers();
+    }
+  }
 
+  private startHandoffTiers(): void {
     // P1：handoff 完成即可安全预热交互层
     void this.triggerNow('p1', 'manual');
 
@@ -139,7 +148,7 @@ export class StartupTierOrchestratorService {
   }
 
   async triggerNow(tier: StartupTier, reason: TriggerReason): Promise<void> {
-    if (this.destroyed) return;
+    if (!this.initialized || this.destroyed) return;
 
     const current = this.triggerPromise.get(tier);
     if (current) return current;
