@@ -566,6 +566,10 @@ Manual Dashboard retry first forces a Supabase Auth health reachability probe wh
 前显示阶段状态，结算后重新读取 owner-scoped 队列和证据；仍有积压时显示“仍有待同步”，
 而不是把一次 RPC 返回或旧计数当作全部完成。
 
+## RetryQueue storage readback diagnostics (2026-12-26)
+
+RetryQueue readback failures carry a bounded `failurePath` tag. It separates missing IndexedDB removal proof, IndexedDB readback, retained removal, divergent localStorage predecessor, mirror byte mismatch, unreadable mirror and unsupported storage without adding queue, owner or entity IDs to telemetry. A divergent mirror remains untouched and its pending removal stays unconfirmed; the classification is diagnostic evidence, not permission to replay or discard either copy.
+
 ## 页面恢复交互优先边界（2026-12-22）
 
 Interaction-first `light` resume must not await remote-readiness probes or cancel an already scheduled connectivity recovery. Only a recovery that runs its own remote-readiness probe cancels the scheduled connectivity recovery. Heavy resume with remote probes disabled also preserves that scheduled recovery. Either path may continue its existing queue and Realtime work without claiming remote completion. This keeps network latency out of the foreground interaction path. Heavy reachability probes receive the current recovery-flight guard, and lifecycle timeout invalidates the flight so a late probe cannot start subsequent recovery stages.

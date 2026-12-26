@@ -23,6 +23,8 @@ type RetryQueueToastOptions = {
 };
 
 export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
+  private pendingRemovalRecovery: Promise<void> | null = null;
+
   /**
    * 检查队列容量警告（分层预警 + 满载强制处理 + 卡死检测）
    *
@@ -65,7 +67,7 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
       this.lastWarningPercent = 0;
       this.safeCapacityInfo('队列容量恢复正常', { currentSize, maxSize: this.maxQueueSize });
     }
-    this.tryRecoverQueueFullPressure(true, reportStorageRecoveryFailure);
+    this.tryRecoverQueueFullPressure(this.queuePressureReason() === 'queue_full', reportStorageRecoveryFailure);
   }
 
   protected forceProcessQueueAtHighWatermark(percentUsed: number, now: number): void {
@@ -196,6 +198,11 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
       return;
     }
 
+    if (this.capturePendingLocalRemovalIds().size > 0) {
+      this.recoverPendingRemovalsUnderStoragePressure(pressureReason, reportStorageRecoveryFailure);
+      return;
+    }
+
     this.saveToLocalStorageForStoragePressure(undefined, reportStorageRecoveryFailure);
     if (!this.queuePressure()) {
       this.safeCapacityInfo('存储压力已恢复，重试队列重新开放入队', { pressureReason });
@@ -203,6 +210,25 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
   }
 
   protected recoverUnknownOutcomeStoragePressure(): void {}
+
+  private recoverPendingRemovalsUnderStoragePressure(pressureReason: string, reportFailure: boolean): void {
+    if (this.pendingRemovalRecovery) return;
+    const session = this.captureOwnerSession();
+    const isCurrent = () => this.isOwnerSessionCurrent(session)
+      && this.queuePressureReason() === pressureReason;
+    const recovery = this.runQueueMutation(async () => {
+      if (!isCurrent() || this.capturePendingLocalRemovalIds().size === 0) return;
+      // Require IndexedDB for this recovery. A transient open failure must not
+      // promote the mirror to authority over a previously durable row.
+      if (!await this.initDb() || !isCurrent()) return;
+      await this.persistNow(undefined, undefined, reportFailure ? undefined : () => undefined);
+    }).catch(error => {
+      if (isCurrent()) this.safeCapacityWarn('重试队列的本地移除仍待存储确认', error);
+    }).finally(() => {
+      if (this.pendingRemovalRecovery === recovery) this.pendingRemovalRecovery = null;
+    });
+    this.pendingRemovalRecovery = recovery;
+  }
 
   protected saveToLocalStorageForStoragePressure(
     contextItem?: RetryQueueItem,
