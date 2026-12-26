@@ -220,6 +220,7 @@ describe('ConflictDetectionService', () => {
 
       expect(result.hasConflict).toBe(false);
       expect(result.mergedTask.id).toBe(task.id);
+      expect(result.mergedTask.updatedAt).toBe(task.updatedAt);
     });
 
     it('should use newer title when titles conflict', () => {
@@ -254,7 +255,17 @@ describe('ConflictDetectionService', () => {
       expect(result.mergedTask.deletedAt).toBe(deletedAt);
     });
 
-    it('should preserve local position (x, y)', () => {
+    it('adopts newer remote coordinates after a read-only merge of the previous state', () => {
+      const local = createTask({ x: 100, y: 200, updatedAt: '2024-01-01T00:00:00.123100Z' });
+      const remote = { ...local, x: 300, y: 400, updatedAt: '2024-01-01T00:00:00.123900Z' };
+      const previous = service.mergeTaskFields(local, { ...local }, 'proj-1').mergedTask;
+
+      expect(service.mergeTaskFields(previous, remote, 'proj-1').mergedTask)
+        .toMatchObject({ x: 300, y: 400, updatedAt: remote.updatedAt });
+    });
+
+    it.each(['x', 'y'])('keeps the local coordinate pair while %s is locked', (field) => {
+      mockChangeTracker.getLockedFields.mockReturnValue([field]);
       const local = createTask({ x: 100, y: 200, updatedAt: '2024-01-01T00:00:00Z' });
       const remote = createTask({ x: 300, y: 400, updatedAt: '2024-01-02T00:00:00Z' });
 

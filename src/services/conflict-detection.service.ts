@@ -5,6 +5,7 @@ import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { Task, Project } from '../models';
 import { mergeConnections as mergeConnectionEntities } from '../utils/connection-merge';
 import { ConnectionMergeBlockedError } from '../utils/connection-merge-blocked-error';
+import { compareLwwTimestamp } from '../utils/timestamp-order';
 
 type TaskMergeResult = {
   mergedTask: Task;
@@ -18,6 +19,7 @@ interface TaskMergeContext {
   mergedTask: Task;
   localTime: number;
   remoteTime: number;
+  remoteIsNewer: boolean;
   lockedFields: string[];
   hasConflict: boolean;
   contentConflictCopy?: Task;
@@ -109,13 +111,15 @@ export class ConflictDetectionService {
   } {
     const localTime = local.updatedAt ? new Date(local.updatedAt).getTime() : 0;
     const remoteTime = remote.updatedAt ? new Date(remote.updatedAt).getTime() : 0;
-    const baseTask = remoteTime > localTime ? remote : local;
+    const remoteIsNewer = compareLwwTimestamp(remote.updatedAt, local.updatedAt) > 0;
+    const baseTask = remoteIsNewer ? remote : local;
     const context: TaskMergeContext = {
       local,
       remote,
       mergedTask: { ...baseTask },
       localTime,
       remoteTime,
+      remoteIsNewer,
       lockedFields: this.changeTracker.getLockedFields(local.id, projectId),
       hasConflict: false,
     };
@@ -129,7 +133,6 @@ export class ConflictDetectionService {
     this.mergeAttachmentsField(context);
     this.mergePositionAndStructureFields(context);
     this.mergeDeleteMarker(context);
-    context.mergedTask.updatedAt = new Date().toISOString();
 
     return this.toTaskMergeResult(context);
   }
@@ -317,15 +320,17 @@ export class ConflictDetectionService {
   }
 
   private mergePositionAndStructureFields(context: TaskMergeContext): void {
-    const { local, remote, mergedTask, remoteTime, localTime } = context;
+    const { local, remote, mergedTask, remoteIsNewer } = context;
 
-    // 位置信息：保留本地位置（避免拖拽位置被覆盖）
-    mergedTask.x = local.x;
-    mergedTask.y = local.y;
+    // Coordinates belong to one move. A lock on either axis protects the whole pair.
+    if (this.isTaskFieldLocked(context, 'x') || this.isTaskFieldLocked(context, 'y')) {
+      mergedTask.x = local.x;
+      mergedTask.y = local.y;
+    }
 
     // 阶段、父级、排序：使用较新版本的结构信息
     if (local.stage !== remote.stage || local.parentId !== remote.parentId || local.order !== remote.order) {
-      if (remoteTime > localTime) {
+      if (remoteIsNewer) {
         mergedTask.stage = remote.stage;
         mergedTask.parentId = remote.parentId;
         mergedTask.order = remote.order;
@@ -357,7 +362,7 @@ export class ConflictDetectionService {
   }
 
   private pickNewerValue<T>(localValue: T, remoteValue: T, context: TaskMergeContext): T {
-    return context.remoteTime > context.localTime ? remoteValue : localValue;
+    return context.remoteIsNewer ? remoteValue : localValue;
   }
 
   private toTaskMergeResult(context: TaskMergeContext): TaskMergeResult {
