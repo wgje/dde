@@ -73,6 +73,47 @@ describe('RealtimePollingSchedulerController', () => {
     expect(controller.hasActivePolling()).toBe(true);
   });
 
+  it('shortens an already scheduled idle poll when the user returns to the Flow canvas', async () => {
+    controller.startUserActivityTracking();
+    controller.startPolling('project-1', 'user-1', 1, runtime);
+    await vi.advanceTimersByTimeAsync(SYNC_CONFIG.POLLING_ACTIVE_INTERVAL);
+    expect(onRemoteChange).toHaveBeenCalledTimes(2);
+
+    window.dispatchEvent(new Event('touchstart'));
+    await vi.advanceTimersByTimeAsync(SYNC_CONFIG.POLLING_ACTIVE_INTERVAL - 1);
+    window.dispatchEvent(new Event('touchstart'));
+    expect(onRemoteChange).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onRemoteChange).toHaveBeenCalledTimes(3);
+  });
+
+  it('keeps an idle poll that is already due sooner than the active interval', async () => {
+    controller.startUserActivityTracking();
+    controller.startPolling('project-1', 'user-1', 1, runtime);
+    await vi.advanceTimersByTimeAsync(SYNC_CONFIG.POLLING_ACTIVE_INTERVAL);
+    await vi.advanceTimersByTimeAsync(SYNC_CONFIG.POLLING_INTERVAL - 1);
+    window.dispatchEvent(new Event('keydown'));
+
+    expect(onRemoteChange).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onRemoteChange).toHaveBeenCalledTimes(3);
+  });
+
+  it('cancels the shortened deadline when switching project and owner', async () => {
+    controller.startUserActivityTracking();
+    controller.startPolling('project-1', 'user-1', 1, runtime);
+    await vi.advanceTimersByTimeAsync(SYNC_CONFIG.POLLING_ACTIVE_INTERVAL);
+    window.dispatchEvent(new Event('touchstart'));
+    await vi.advanceTimersByTimeAsync(1);
+
+    controller.startPolling('project-2', 'user-2', 2, runtime);
+    await vi.advanceTimersByTimeAsync(SYNC_CONFIG.POLLING_ACTIVE_INTERVAL - 1);
+    expect(onRemoteChange).toHaveBeenCalledTimes(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(onRemoteChange).toHaveBeenCalledTimes(4);
+    expect(onRemoteChange).toHaveBeenLastCalledWith({ eventType: 'polling', projectId: 'project-2' });
+  });
+
   it('realtime channel 已存在时不应启动 polling 兜底，避免重复远程变更触发', async () => {
     vi.mocked(runtime.hasRealtimeChannel).mockReturnValue(true);
 

@@ -25,6 +25,7 @@ interface RealtimePollingSchedulerLogger {
 
 export class RealtimePollingSchedulerController {
   private pollingTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private shortenIdlePoll: (() => void) | null = null;
   private isUserActive = true;
   private userActiveTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private activityCleanupFns: (() => void)[] = [];
@@ -45,6 +46,7 @@ export class RealtimePollingSchedulerController {
       }
 
       this.isUserActive = true;
+      this.shortenIdlePoll?.();
       if (this.userActiveTimer !== null) {
         const userActiveTimer = this.userActiveTimer;
         this.userActiveTimer = null;
@@ -164,6 +166,7 @@ export class RealtimePollingSchedulerController {
 
   private stopPollingTimer(): void {
     this.pollingRunId += 1;
+    this.shortenIdlePoll = null;
     if (this.pollingTimer !== null) {
       const pollingTimer = this.pollingTimer;
       this.pollingTimer = null;
@@ -272,17 +275,20 @@ export class RealtimePollingSchedulerController {
     pollingRunId: number,
     runtime: RealtimePollingSchedulerRuntime,
     poll: () => Promise<void>,
+    delayMs = this.getPollingInterval(),
   ): void {
     if (!this.shouldScheduleNextPollSafely(pollingRunId, projectId, userId, transportGeneration, runtime)) {
       return;
     }
 
+    const deadline = Date.now() + delayMs;
     const pollingTimer = globalThis.setTimeout(async () => {
       if (this.pollingTimer !== pollingTimer) {
         return;
       }
 
       this.pollingTimer = null;
+      this.shortenIdlePoll = null;
       if (!this.shouldScheduleNextPollSafely(pollingRunId, projectId, userId, transportGeneration, runtime)) {
         return;
       }
@@ -290,8 +296,20 @@ export class RealtimePollingSchedulerController {
       if (this.shouldScheduleNextPollSafely(pollingRunId, projectId, userId, transportGeneration, runtime)) {
         this.scheduleNextPoll(projectId, userId, transportGeneration, pollingRunId, runtime, poll);
       }
-    }, this.getPollingInterval());
+    }, delayMs);
     this.pollingTimer = pollingTimer;
+    this.shortenIdlePoll = delayMs > SYNC_CONFIG.POLLING_ACTIVE_INTERVAL ? () => {
+      const activeDelay = SYNC_CONFIG.POLLING_ACTIVE_INTERVAL;
+      if (this.pollingTimer !== pollingTimer || deadline - Date.now() <= activeDelay) return;
+
+      // Replace the idle timer only once and keep it if the new timer cannot be armed.
+      try {
+        this.scheduleNextPoll(projectId, userId, transportGeneration, pollingRunId, runtime, poll, activeDelay);
+        if (this.pollingTimer !== pollingTimer) this.clearTimeoutSafely(pollingTimer);
+      } catch (error) {
+        this.debug('用户活跃后缩短轮询等待失败，保留原计划', error);
+      }
+    } : null;
   }
 
   private shouldScheduleNextPollSafely(

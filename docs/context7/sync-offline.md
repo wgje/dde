@@ -207,6 +207,7 @@ The app is conservative with realtime traffic:
 
 - default path uses polling
 - active polling interval is shorter than idle polling
+- returning to an idle project shortens a later scheduled poll to the active interval. It preserves an earlier deadline and the current project and owner fences.
 - connectivity probe recovers after VPN or network changes
 - mobile sync config can pause or reduce sync on background, low battery, cellular, or weak network
 
