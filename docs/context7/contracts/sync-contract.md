@@ -292,4 +292,6 @@ RetryQueue verifies supersession changes against the raw persisted mirror and In
 
 A receiving tab can still remember an action already settled in another tab. Before resuming the refresh, reconcile its in-memory task queue using an owner-scoped IndexedDB queue read and matching action and operation identities from the removal journal. Preserve the refresh hold when the reads are inconclusive, a newer project write is pending, or the local view changes during the read.
 
+Task merge takes both coordinates from the newer task version. A local lock on either coordinate protects the full pair. A read-only merge retains the input version timestamp so the next remote update can be compared against the last actual write.
+
 An inconclusive peer refresh retains its notification for up to two bounded read retries under the same account and active project. It still waits for foreground connectivity and clear local writes. Local runtime traces record notification receipt, deferral, and read attempts without account IDs or task content.

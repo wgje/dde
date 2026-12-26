@@ -343,7 +343,7 @@ export function registerConflictResolutionMergeSpecs(context: ConflictResolution
       expect(task.attachments?.length).toBe(2);
     });
 
-    it('位置信息应该保留本地值', () => {
+    it('位置信息应采用较新的远端坐标', () => {
       const localProject = createTestProject({
         tasks: [createTestTask({
           id: 'task-1',
@@ -364,8 +364,9 @@ export function registerConflictResolutionMergeSpecs(context: ConflictResolution
       const result = service.smartMerge(localProject, remoteProject, new Set());
 
       const task = result.project.tasks[0];
-      expect(task.x).toBe(100); // 保留本地位置
-      expect(task.y).toBe(200);
+      expect(task.x).toBe(500);
+      expect(task.y).toBe(600);
+      expect(task.updatedAt).toBe(remoteProject.tasks[0].updatedAt);
     });
 
     it('删除标记应该合并（任一方删除则删除）', () => {
