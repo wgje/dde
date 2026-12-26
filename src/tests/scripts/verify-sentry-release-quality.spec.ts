@@ -26,7 +26,17 @@ function response(value: unknown): Response {
   });
 }
 
-function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {}) {
+function createFixture(options: {
+  vitals?: string[];
+  vitalSamples?: number;
+  sampledRawVitals?: boolean;
+  vitalCountConfidence?: 'high' | 'low';
+  foreignProbeFirst?: boolean;
+  untaggedProbeLog?: boolean;
+  contradictoryProbeLog?: boolean;
+  legacyAlertRule?: boolean;
+  foreignAlertProject?: boolean;
+} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-sentry-quality-'));
   tempRoots.push(root);
   const buildReceipt = path.join(root, 'build.json');
@@ -45,7 +55,7 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
   ];
   const vitalSamples = options.vitalSamples ?? 20;
   const traceId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+  const fetchImpl = vi.fn(async (input: URL | RequestInfo, _init?: RequestInit) => {
     const url = new URL(String(input));
     const pathname = decodeURIComponent(url.pathname);
     const dataset = url.searchParams.get('dataset');
@@ -97,13 +107,18 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
       });
     }
     if (dataset === 'spans') {
-      return response({ data: [{
-        id: 'cccccccccccccccc',
-        trace: traceId,
-        'span.description': 'acceptance.release_probe',
-        'span.op': 'observability.probe',
-        'span.duration': 2,
-      }] });
+      return response({ data: [
+        ...(options.foreignProbeFirst
+          ? [{ id: 'dddddddddddddddd', trace: 'ffffffffffffffffffffffffffffffff', 'span.description': 'acceptance.release_probe' }]
+          : []),
+        {
+          id: 'cccccccccccccccc',
+          trace: traceId,
+          'span.description': 'acceptance.release_probe',
+          'span.op': 'observability.probe',
+          'span.duration': 2,
+        },
+      ] });
     }
     if (pathname.endsWith(`/trace/${traceId}/`)) {
       return response([{
@@ -119,11 +134,16 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
       }]);
     }
     if (dataset === 'logs') {
+      if (options.untaggedProbeLog && (url.searchParams.has('environment')
+        || url.searchParams.get('query')?.includes('release:'))) {
+        return response({ data: [] });
+      }
       return response({ data: [{
         timestamp: '2026-12-25T10:00:03.000Z',
         severity: 'warn',
         message: 'Expected state: retrying',
         trace: traceId,
+        ...(options.contradictoryProbeLog ? { 'sentry.release': 'nanoflow@foreign' } : {}),
       }] });
     }
     if (dataset === 'tracemetrics' && url.searchParams.get('query')?.includes('operation.expected_state_total')) {
@@ -136,7 +156,33 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
       }] });
     }
     if (dataset === 'tracemetrics') {
-      return response({ data: vitals.flatMap((name, nameIndex) => Array.from({ length: vitalSamples }, (_, sampleIndex) => ({
+      const fields = url.searchParams.getAll('field');
+      if (fields.includes('count(value)')) {
+        return response({
+          data: vitals.map(name => ({ 'metric.name': name, 'count(value)': vitalSamples })),
+          meta: { accuracy: { confidence: vitals.map(() => ({ 'count(value)': options.vitalCountConfidence ?? 'high' })) } },
+        });
+      }
+      if (fields.includes('p50(value)')) {
+        return response({
+          data: vitals.map((name, index) => {
+            const start = (index + 1) * 100;
+            return {
+              'metric.name': name,
+              'min(value)': start,
+              'p50(value)': start + (vitalSamples - 1) * 0.50,
+              'p95(value)': start + (vitalSamples - 1) * 0.95,
+              'p99(value)': start + (vitalSamples - 1) * 0.99,
+              'max(value)': start + vitalSamples - 1,
+            };
+          }),
+          meta: { accuracy: { confidence: vitals.map(() => ({
+            'p50(value)': 'low', 'p95(value)': 'low', 'p99(value)': 'low',
+          })) } },
+        });
+      }
+      const visibleRows = options.sampledRawVitals ? 3 : vitalSamples;
+      return response({ data: vitals.flatMap((name, nameIndex) => Array.from({ length: visibleRows }, (_, sampleIndex) => ({
         timestamp: '2026-12-25T10:00:04.000Z',
         'metric.name': name,
         'metric.type': 'distribution',
@@ -146,7 +192,29 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
         'sentry.release': RELEASE,
       }))) });
     }
-    if (pathname.endsWith('/rules/6545543/')) {
+    if (pathname.endsWith('/workflows/6545543/')) {
+      if (options.legacyAlertRule) return new Response('not found', { status: 404 });
+      return response({
+        id: '6545543',
+        enabled: true,
+        detectorIds: [1234],
+        lastTriggered: '2026-12-25T10:00:05.000Z',
+        actionFilters: [{ actions: [{ type: 'email', status: 'active' }] }],
+      });
+    }
+    if (pathname.endsWith('/detectors/1234/')) {
+      return response({
+        id: 1234,
+        enabled: true,
+        projectId: options.foreignAlertProject ? '456' : '321',
+        workflowIds: ['6545543'],
+        type: 'issue_stream',
+      });
+    }
+    if (pathname.endsWith('/projects/dde-tj/nanoflow/')) {
+      return response({ id: '321', slug: 'nanoflow' });
+    }
+    if (pathname.endsWith('/rules/6545543/') && options.legacyAlertRule) {
       return response({
         id: '6545543',
         status: 'enabled',
@@ -183,6 +251,7 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -228,6 +297,105 @@ describe('verifySentryReleaseQuality', () => {
     expect(fs.existsSync(fixture.outputReceipt)).toBe(true);
   });
 
+  it('uses the acceptance read credential for telemetry and the release credential for attribution', async () => {
+    const fixture = createFixture();
+    vi.stubEnv('SENTRY_AUTH_TOKEN', 'test-release-credential');
+    vi.stubEnv('SENTRY_RELEASE_READ_TOKEN', 'test-read-credential');
+
+    await expect(verifySentryReleaseQuality({ ...fixture.overrides, token: undefined }))
+      .resolves.toMatchObject({ status: 'pass' });
+
+    const requests = fixture.fetchImpl.mock.calls.map(([input, init]) => ({
+      path: new URL(String(input)).pathname,
+      authorization: new Headers(init?.headers).get('authorization'),
+      method: init?.method ?? 'GET',
+    }));
+    const attribution = requests.filter(request => request.path.includes('/releases/'));
+    const telemetry = requests.filter(request => !request.path.includes('/releases/'));
+    expect(attribution).toHaveLength(3);
+    expect(telemetry.length).toBeGreaterThan(3);
+    expect(attribution.every(request => request.authorization === 'Bearer test-release-credential')).toBe(true);
+    expect(telemetry.every(request => request.authorization === 'Bearer test-read-credential')).toBe(true);
+    expect(requests.every(request => request.method === 'GET')).toBe(true);
+  });
+
+  it('leaves the gate red when the configured telemetry credential is denied', async () => {
+    const fixture = createFixture();
+    vi.stubEnv('SENTRY_AUTH_TOKEN', 'test-release-credential');
+    vi.stubEnv('SENTRY_RELEASE_READ_TOKEN', 'test-denied-read-credential');
+    const eventReaders: Array<string | null> = [];
+    const fetchImpl = async (input: URL | RequestInfo, init?: RequestInit) => {
+      if (new URL(String(input)).searchParams.get('dataset') === 'errors') {
+        eventReaders.push(new Headers(init?.headers).get('authorization'));
+        return new Response('permission denied', { status: 403 });
+      }
+      return fixture.fetchImpl(input, init);
+    };
+
+    await expect(verifySentryReleaseQuality({ ...fixture.overrides, token: undefined, fetchImpl }))
+      .rejects.toThrow(/error search returned HTTP 403/);
+    expect(eventReaders).toEqual(['Bearer test-denied-read-credential']);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('correlates an untagged production log through the exact probe trace', async () => {
+    const fixture = createFixture({ untaggedProbeLog: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).resolves.toMatchObject({
+      status: 'pass',
+      trace: { log: { traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', message: 'Expected state: retrying' } },
+    });
+  });
+
+  it('ignores a different root span returned before the selected error trace', async () => {
+    const fixture = createFixture({ foreignProbeFirst: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).resolves.toMatchObject({
+      trace: { traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+    });
+  });
+
+  it('rejects a probe log whose present release contradicts the selected error trace', async () => {
+    const fixture = createFixture({ contradictoryProbeLog: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/root\/child span correlation/i);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('verifies sample coverage with server counts even when raw Web Vital rows are sampled', async () => {
+    const fixture = createFixture({ sampledRawVitals: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).resolves.toMatchObject({
+      trace: { webVitalSummary: { metrics: { 'browser.web_vitals.ttfb': {
+        samples: 20,
+        sufficientSamples: true,
+        sampleCountConfidence: 'high',
+        percentileConfidence: { p50: 'low', p95: 'low', p99: 'low' },
+      } } } },
+    });
+  });
+
+  it('fails closed when the aggregate sample count has low confidence', async () => {
+    const fixture = createFixture({ vitalCountConfidence: 'low' });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/sample coverage is insufficient/i);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('rejects a triggered alert workflow bound to a different project', async () => {
+    const fixture = createFixture({ foreignAlertProject: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).rejects.toThrow(/alert dispatch/i);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('uses the legacy project rule only when the alert workflow returns not found', async () => {
+    const fixture = createFixture({ legacyAlertRule: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).resolves.toMatchObject({
+      alert: { ruleId: '6545543', status: 'enabled', actionTypes: ['email'] },
+    });
+    const paths = fixture.fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname);
+    expect(paths.indexOf('/api/0/organizations/dde-tj/workflows/6545543/')).toBeGreaterThan(-1);
+    expect(paths.indexOf('/api/0/organizations/dde-tj/workflows/6545543/'))
+      .toBeLessThan(paths.indexOf('/api/0/projects/dde-tj/nanoflow/rules/6545543/'));
+  });
+
   it('fails closed when a core Web Vital has fewer samples than the release comparison threshold', async () => {
     const fixture = createFixture({ vitalSamples: 19 });
     await expect(verifySentryReleaseQuality(fixture.overrides))
@@ -261,6 +429,11 @@ describe('verifySentryReleaseQuality', () => {
     const artifactStart = workflow.indexOf('- name: Upload Sentry release quality receipt', qualityStart);
     const uploadBlock = workflow.slice(uploadStart, deployStart);
     const recordBlock = workflow.slice(recordStart, probeStart);
+    const qualityBlock = workflow.slice(qualityStart, artifactStart);
+
+    expect(qualityBlock).toContain('SENTRY_RELEASE_READ_TOKEN: ${{ secrets.SENTRY_RELEASE_READ_TOKEN }}');
+    expect(workflow.slice(0, qualityStart)).not.toContain('SENTRY_RELEASE_READ_TOKEN');
+    expect(workflow.slice(artifactStart)).not.toContain('SENTRY_RELEASE_READ_TOKEN');
 
     expect(uploadBlock.indexOf('sentry:release:new'))
       .toBeLessThan(uploadBlock.indexOf('sentry:release:set-commits:local'));
