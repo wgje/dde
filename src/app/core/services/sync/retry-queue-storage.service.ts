@@ -268,7 +268,15 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       return true;
     }
 
-    this.confirmPendingLocalRemovalsAbsentBeforeLoad(items, pendingRemovalTokens);
+    if (pendingRemovalTokens.size > 0) {
+      const mirror = this.readRawLocalStorageItemsForPendingConfirmation();
+      if (mirror === null) {
+        throw new RetryQueuePendingLocalRemovalUnconfirmedError(
+          this.collectPendingRemovalDescriptors(pendingRemovalTokens),
+        );
+      }
+      this.confirmPendingLocalRemovalsAbsentBeforeLoad([...items, ...mirror], pendingRemovalTokens);
+    }
     const recoveryPlan = this.buildIdbFallbackRecoveryPlan(items);
     const loadItems = recoveryPlan?.mergedItems ?? items;
     const { safeItems, removedCount, repairedOperationIdCount, removedItems } = this.sanitizeLoadedItems(loadItems);
@@ -878,10 +886,15 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     this.rememberDurableOperations(durable, []);
     // Fallback settlement already proved every row against its JSON representation.
     // The ordinary mirror guard deliberately compares structured field presence.
-    return !mirror || mirror.idbFallbackProof !== undefined
-      || this.localStorageMirrorMatchesObservedPredecessor(
-        mirror, this.durableOperationByQueueId, this.durablePayloadByQueueId,
-      );
+    if (!mirror || mirror.idbFallbackProof !== undefined) return true;
+    if (this.localStorageMirrorMatchesObservedPredecessor(
+      mirror, this.durableOperationByQueueId, this.durablePayloadByQueueId,
+    )) return true;
+
+    return this.findInterruptedMirrorRemovalRows(
+      mirror, this.durableOperationByQueueId, this.durablePayloadByQueueId,
+      this.capturePendingLocalRemovalTokens(), this.getCurrentOwnerUserId(),
+    ) !== null;
   }
 
   private refreshLocalStorageMirrorAfterIdbCommit(
@@ -942,8 +955,22 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     pendingRemovalTokens: ReadonlyMap<string, number>,
     ownerUserId: string,
   ): boolean {
+    const retained = this.findInterruptedMirrorRemovalRows(
+      envelope, previousDurableOperations, previousDurablePayloads, pendingRemovalTokens, ownerUserId,
+    );
+    return retained !== null && retained.every(item =>
+      this.quarantineLegacyRetryItem(item, 'unconfirmed-local-removal', false));
+  }
+
+  private findInterruptedMirrorRemovalRows(
+    envelope: RetryQueueLocalStorageEnvelope,
+    previousDurableOperations: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>,
+    previousDurablePayloads: ReadonlyMap<string, string | null>,
+    pendingRemovalTokens: ReadonlyMap<string, number>,
+    ownerUserId: string,
+  ): RetryQueueItem[] | null {
     if (!pendingRemovalTokens.size
-      || !this.validateStorageQueueIds(envelope.items as RetryQueueItem[])) return false;
+      || !this.validateStorageQueueIds(envelope.items as RetryQueueItem[])) return null;
     const tokens = new Map(this.collectPendingLocalRemovalTokens(pendingRemovalTokens, ownerUserId)
       .filter(token => token.ownerUserId === ownerUserId)
       .map(token => [token.queueId, token]));
@@ -960,8 +987,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     // Other owner rows and divergent operation or payload versions stay intact.
     if (retained.length === 0 || !this.localStorageMirrorMatchesObservedPredecessor(
       { ...envelope, items }, previousDurableOperations, previousDurablePayloads,
-    )) return false;
-    return retained.every(item => this.quarantineLegacyRetryItem(item, 'unconfirmed-local-removal', false));
+    )) return null;
+    return retained;
   }
 
   private localStorageMirrorMatchesObservedPredecessor(

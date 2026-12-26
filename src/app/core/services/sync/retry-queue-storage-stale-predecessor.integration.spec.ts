@@ -1371,6 +1371,41 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
     expect(harness.handler.pushTask).not.toHaveBeenCalled();
   });
 
+  it('confirms an interrupted removal whose old row remains only in the mirror after restart', async () => {
+    const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
+    const unrelated = createItem(crypto.randomUUID(), crypto.randomUUID());
+    await seedRetryQueueDb([removed, unrelated]);
+    writeLocalMirror([removed, unrelated]);
+    const original = await createLoadedHarness(2);
+    original.service.removeByEntityId(removed.data.id);
+    const setItem = localStorage.setItem.bind(localStorage);
+    const write = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === RETRY_QUEUE_LOCAL_STORAGE_KEY) throw new DOMException('Mirror quota', 'QuotaExceededError');
+      setItem(key, value);
+    });
+    await expect(original.service.persistNow()).resolves.toBe(false);
+    write.mockRestore();
+    const durableUnrelated = expect.objectContaining({
+      id: unrelated.id, operationId: unrelated.operationId, sourceUserId: OWNER,
+      data: expect.objectContaining({ id: unrelated.data.id, content: 'original content' }),
+    });
+    expect(await readRetryQueueDb()).toEqual([durableUnrelated]);
+    expect(readLocalMirror().items).toEqual([removed, unrelated]);
+
+    const restarted = await restartWithInterruptedRemoval(original);
+    expect(restarted.service.getOwnerItemsSnapshot(OWNER)).toEqual({ status: 'unknown' });
+    await restarted.service.reloadFromStorageForCurrentOwner({ recoverPendingRemovals: true });
+
+    expect(restarted.service.getOwnerItemsSnapshot(OWNER)).toEqual({ status: 'ready', items: [durableUnrelated] });
+    expect(await readRetryQueueDb()).toEqual([durableUnrelated]);
+    expect(readLocalMirror().items).toEqual([durableUnrelated]);
+    const evidence = JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review.' + OWNER) ?? '[]');
+    expect(evidence).toContainEqual(expect.objectContaining({
+      item: removed, reason: 'unconfirmed-local-removal', ownerUserId: OWNER,
+    }));
+    expect(restarted.handler.pushTask).not.toHaveBeenCalled();
+  });
+
   it('keeps the durable removal row and fence when review evidence cannot be read back', async () => {
     const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
     await seedRetryQueueDb([removed]);
