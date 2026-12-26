@@ -92,6 +92,45 @@ export function registerUserSessionMetadataAndSnapshotSpecs(getContext: () => Us
         return { createQuery, ranges, limitCursors };
       }
 
+      it('keeps a pending local project created while the catalog request is in flight', async () => {
+        context.userIdSignal.set('user-1');
+        const pendingProject = context.createProject({
+          id: 'proj-created-during-sync', syncSource: 'synced', pendingSync: true,
+        });
+        setupSupabaseQuery([{
+          id: 'proj-remote', title: 'Remote', owner_id: 'user-1',
+          updated_at: '2026-06-09T03:00:00.000Z',
+        }]);
+
+        const catalog = context.service as unknown as {
+          fetchProjectListMetadata: (...args: unknown[]) => Promise<unknown>;
+          syncProjectListMetadata: (userId: string) => Promise<Set<string>>;
+        };
+        const originalFetch = catalog.fetchProjectListMetadata.bind(catalog);
+        let completeFetch!: () => void;
+        const gate = new Promise<void>(resolve => { completeFetch = resolve; });
+        const fetch = vi.spyOn(catalog, 'fetchProjectListMetadata').mockImplementationOnce(async (...args) => {
+          await gate;
+          return originalFetch(...args);
+        });
+        const loading = catalog.syncProjectListMetadata('user-1');
+        try {
+          await vi.waitFor(() => expect(fetch).toHaveBeenCalledOnce());
+          (context.mockProjectState['setProjects'] as (projects: Project[]) => void)([pendingProject]);
+          (context.mockProjectState['setActiveProjectId'] as (id: string) => void)(pendingProject.id);
+        } finally {
+          completeFetch();
+          await loading;
+          fetch.mockRestore();
+        }
+
+        const projects = context.mockProjectState['projects'] as () => Project[];
+        const activeProjectId = context.mockProjectState['activeProjectId'] as () => string | null;
+        expect(projects()).toEqual(expect.arrayContaining([pendingProject]));
+        expect(context.service.isProjectAuthoritativelyAccessible(pendingProject.id)).toBe(true);
+        expect(activeProjectId()).toBe(pendingProject.id);
+      });
+
       it('does not publish account A catalog after a snapshot write completes in account B', async () => {
         context.userIdSignal.set('user-1');
         setupSupabaseQuery([{
