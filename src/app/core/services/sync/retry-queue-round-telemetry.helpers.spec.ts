@@ -21,7 +21,7 @@ describe('runObservedRetryQueueRound', () => {
 
     expect(result.remaining).toBe(1);
     expect(reporter.traceOperation).toHaveBeenCalledWith(
-      expect.objectContaining({ name: 'sync.retry_queue', op: 'sync.round' }),
+      expect.objectContaining({ name: 'sync.retry_queue', op: 'sync.round', forceTransaction: true, parentSpan: null }),
       expect.any(Function),
     );
     expect(reporter.recordMetricDistribution).toHaveBeenCalledWith(

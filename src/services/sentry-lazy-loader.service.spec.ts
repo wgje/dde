@@ -70,6 +70,7 @@ const createSentryMock = (scope: ScopeMock) => ({
   browserTracingIntegration: vi.fn(),
   spanStreamingIntegration: vi.fn(),
   withStreamedSpan: vi.fn((callback: (span: unknown) => unknown) => callback),
+  startNewTrace: vi.fn((callback: () => unknown) => callback()),
   startSpan: vi.fn((_options: unknown, callback: () => unknown) => callback()),
   captureException: vi.fn(),
   captureMessage: vi.fn(),
@@ -1050,6 +1051,7 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
     mut(service).sentryModule.set(sentry);
 
     expect(service.traceOperation({ name: 'sync.retry_queue', op: 'sync.round' }, () => 42)).toBe(42);
+    expect(sentry.startNewTrace).not.toHaveBeenCalled();
     expect(sentry.startSpan).toHaveBeenCalledWith({
       name: 'sync.retry_queue',
       op: 'sync.round',
@@ -1058,6 +1060,19 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
 
     mut(service).sentryModule.set(null);
     expect(service.traceOperation({ name: 'sync.retry_queue', op: 'sync.round' }, () => 7)).toBe(7);
+  });
+
+  it('resets the inherited Sentry propagation context for an explicit local root span', () => {
+    const service = createService();
+    const sentry = createSentryMock(createScopeMock());
+    mut(service).sentryModule.set(sentry);
+    const callback = vi.fn(() => 42);
+
+    expect(service.traceOperation({ name: 'app.resume', op: 'app.resume', parentSpan: null }, callback)).toBe(42);
+
+    expect(sentry.startNewTrace).toHaveBeenCalledOnce();
+    expect(sentry.startNewTrace.mock.invocationCallOrder[0]).toBeLessThan(sentry.startSpan.mock.invocationCallOrder[0]);
+    expect(sentry.startSpan).toHaveBeenCalledWith(expect.objectContaining({ parentSpan: null }), callback);
   });
 
   it('keeps waiting for delayed Sentry initialization before emitting the trace probe', () => {
