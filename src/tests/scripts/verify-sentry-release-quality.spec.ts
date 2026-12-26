@@ -36,6 +36,7 @@ function createFixture(options: {
   contradictoryProbeLog?: boolean;
   legacyAlertRule?: boolean;
   foreignAlertProject?: boolean;
+  rawEventRelease?: string;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-sentry-quality-'));
   tempRoots.push(root);
@@ -67,7 +68,14 @@ function createFixture(options: {
       return response({ version: RELEASE, dateReleased: '2026-12-25T10:00:01.000Z' });
     }
     if (dataset === 'errors') return response({ data: [{ event_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' }] });
-    if (pathname.includes('/events/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/')) {
+    if (pathname.endsWith('/events/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/json/')) {
+      return response({
+        event_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+        release: options.rawEventRelease ?? RELEASE,
+        fingerprint: ['nanoflow', 'automation', 'release.acceptance', 'sentryacceptancecause:nanoflow_acceptance', `nanoflow-${SHA}`],
+      });
+    }
+    if (pathname.endsWith('/events/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/')) {
       return response({
         message: `NANOFLOW release acceptance error ${NONCE}`,
         level: 'fatal',
@@ -94,7 +102,7 @@ function createFixture(options: {
           ],
         },
         release: { version: RELEASE },
-        fingerprint: ['nanoflow', 'automation', 'release.acceptance', 'sentryacceptanceprobeerror:nanoflow_acceptance', `nanoflow-${SHA}`],
+        fingerprints: ['f66ae66ecab7b4fb96d46ffe9abbcc8b'],
       });
     }
     if (pathname.endsWith('/events-dropped/')) {
@@ -296,6 +304,13 @@ describe('verifySentryReleaseQuality', () => {
       alert: { ruleId: '6545543', status: 'enabled', actionTypes: ['email'] },
     });
     expect(fs.existsSync(fixture.outputReceipt)).toBe(true);
+  });
+
+  it('refuses raw fingerprint evidence from another release', async () => {
+    const fixture = createFixture({ rawEventRelease: 'nanoflow@foreign' });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/source-mapped synthetic error/i);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
   });
 
   it('uses the acceptance read credential for telemetry and the release credential for attribution', async () => {
