@@ -20,6 +20,7 @@ export interface DownloadMergeContext {
 
 export interface RefreshActiveProjectContext {
   ownerId: string;
+  authFence: string;
   projectId: string;
   localProject: Project | undefined;
   localState: LocalProjectRefreshState;

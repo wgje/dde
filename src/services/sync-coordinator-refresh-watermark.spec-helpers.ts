@@ -195,6 +195,55 @@ export function registerSyncCoordinatorRefreshWatermarkSpecs(
     expect(mockSyncService.loadFullProjectOptimized).not.toHaveBeenCalled();
   });
 
+  it('reads the remote project despite a shared cursor when a peer settled a task', async () => {
+    (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_WATERMARK_RPC_V1 = true;
+    const localProject = createTestProject({
+      id: 'peer-project',
+      tasks: [createTestTask({ id: 'peer-task', x: 10, y: 20 })],
+    });
+    const remoteProject = {
+      ...localProject,
+      tasks: localProject.tasks.map(task => ({ ...task, x: 30, y: 45 })),
+    };
+    mockProjectStateService.projects.set([localProject]);
+    mockProjectStateService.activeProjectId.set(localProject.id);
+    mockAuthService.currentUserId.mockReturnValue('user-123');
+    mockSyncService.ensureProjectSyncCursorLoaded.mockResolvedValueOnce({
+      updatedAt: '2026-02-14T08:15:00.000Z', entityType: 'task', id: 'peer-task',
+    });
+    mockSyncService.loadFullProjectFresh.mockResolvedValueOnce(remoteProject);
+    mockConflictService.smartMerge.mockReturnValueOnce({ project: remoteProject, issues: [], conflictCount: 0 });
+
+    mockProjectStateService.updateProjects.mockImplementation((updater: (projects: Project[]) => Project[]) => {
+      mockProjectStateService.projects.set(updater(mockProjectStateService.projects()));
+    });
+
+    const result = await service.refreshActiveProjectSilent('tab-sync:task-settled', { taskSettledInPeerTab: true });
+
+    expect(result).toMatchObject({ refreshed: true, fastPathHit: false });
+    expect(mockSyncService.loadFullProjectFresh).toHaveBeenCalledWith(localProject.id, 'user-123');
+    expect(mockSyncService.ensureProjectSyncCursorLoaded).not.toHaveBeenCalled();
+    expect(mockProjectStateService.projects()[0].tasks[0]).toMatchObject({ id: 'peer-task', x: 30, y: 45 });
+    expect(mockSyncService.saveOfflineSnapshotAndWait).not.toHaveBeenCalled();
+    expect(mockSyncService.commitProjectSyncCursor).not.toHaveBeenCalled();
+  });
+
+  it('discards a peer refresh if the same owner signs in again during the read', async () => {
+    const project = createTestProject({ id: 'peer-project' });
+    mockProjectStateService.projects.set([project]);
+    mockProjectStateService.activeProjectId.set(project.id);
+    mockAuthService.currentUserId.mockReturnValue('user-123');
+    mockSyncService.loadFullProjectFresh.mockImplementationOnce(async () => {
+      mockAuthService.captureAuthIdentityFence.mockReturnValue('new-session-for-same-owner');
+      return project;
+    });
+
+    await expect(service.refreshActiveProjectSilent('tab-sync:task-settled', { taskSettledInPeerTab: true }))
+      .resolves.toMatchObject({ refreshed: false, skippedReason: 'stale-active-project' });
+    expect(mockProjectStateService.updateProjects).not.toHaveBeenCalled();
+    expect(mockSyncService.commitProjectSyncCursor).not.toHaveBeenCalled();
+  });
+
   it('refreshActiveProjectSilent 在远端水位更新时应加载并静默合并活动项目', async () => {
     (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_WATERMARK_RPC_V1 = true;
 

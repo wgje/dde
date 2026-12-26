@@ -15,6 +15,18 @@ import { ProjectSyncOperationsService } from './project-sync-operations.service'
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { TabSyncService } from './tab-sync.service';
 import { AuthService } from './auth.service';
+import { getRemainingBrowserNetworkResumeDelayMs, isBrowserNetworkSuspendedWindow } from '../utils/browser-network-suspension';
+
+interface TaskTabRefreshIntent {
+  readonly projectId: string;
+  readonly ownerUserId: string;
+  readonly authFence: string;
+}
+
+interface TaskTabRefreshCallbacks {
+  refreshActiveProject: () => Promise<{ skippedReason?: string }>;
+  subscribeToPendingWrites: (listener: () => void) => () => void;
+}
 
 @Injectable({ providedIn: 'root' })
 export class SyncCoordinatorRuntimeService {
@@ -32,6 +44,11 @@ export class SyncCoordinatorRuntimeService {
   private lastSnapshotHash = '';
   private readonly tabSyncLocalRefreshAt = new Map<string, number>();
   private tabSyncLocalRefreshCount = 0;
+  private taskTabRefreshIntent: TaskTabRefreshIntent | null = null;
+  private taskTabRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+  private taskTabRefreshRunning = false;
+  private scheduleTaskTabRefresh: (() => void) | null = null;
+  private teardownTaskTabRefresh: (() => void) | null = null;
 
   startLocalAutosave(): void {
     this.persistScheduler.setCallbacks({
@@ -83,20 +100,114 @@ export class SyncCoordinatorRuntimeService {
 
   setupTabSyncLocalRefresh(
     hasPendingChangesForProject: (projectId: string) => boolean,
+    taskRefresh: TaskTabRefreshCallbacks,
   ): void {
-    if (!FEATURE_FLAGS.TAB_SYNC_LOCAL_REFRESH_V1) {
+    if (!FEATURE_FLAGS.TAB_SYNC_LOCAL_REFRESH_V1 || this.teardownTaskTabRefresh) {
       return;
     }
 
     this.tabSync.setOnDataSyncedCallback((projectId, updatedAt) => {
       this.handleTabSyncLocalRefresh(projectId, updatedAt, hasPendingChangesForProject);
     });
+
+    const schedule = () => this.queueTaskTabRefresh(hasPendingChangesForProject, taskRefresh.refreshActiveProject);
+    this.scheduleTaskTabRefresh = schedule;
+    this.tabSync.setOnTaskDataSyncedCallback((projectId, ownerUserId) => {
+      const intent = { projectId, ownerUserId, authFence: this.authService.captureAuthIdentityFence() };
+      if (!this.isTaskTabRefreshCurrent(intent)) return;
+      this.taskTabRefreshIntent = intent;
+      schedule();
+    });
+    const unsubscribeQueue = this.actionQueue.subscribeToQueueSettled(summary => {
+      const settled = summary.settledTaskProjects;
+      if (!settled) return;
+      for (const projectId of settled.projectIds) {
+        this.tabSync.notifyTaskDataSynced(projectId, settled.ownerUserId);
+      }
+    });
+    const unsubscribePending = taskRefresh.subscribeToPendingWrites(schedule);
+    const page = typeof window !== 'undefined' ? window : null;
+    const view = typeof document !== 'undefined' ? document : null;
+    page?.addEventListener('online', schedule);
+    page?.addEventListener('focus', schedule);
+    view?.addEventListener('visibilitychange', schedule);
+    this.teardownTaskTabRefresh = () => {
+      unsubscribeQueue();
+      unsubscribePending();
+      page?.removeEventListener('online', schedule);
+      page?.removeEventListener('focus', schedule);
+      view?.removeEventListener('visibilitychange', schedule);
+    };
   }
 
   teardownTabSyncLocalRefresh(): void {
     this.tabSyncLocalRefreshAt.clear();
+    this.teardownTaskTabRefresh?.();
+    this.teardownTaskTabRefresh = null;
+    this.scheduleTaskTabRefresh = null;
+    this.taskTabRefreshIntent = null;
+    if (this.taskTabRefreshTimer !== null) clearTimeout(this.taskTabRefreshTimer);
+    this.taskTabRefreshTimer = null;
     if (FEATURE_FLAGS.TAB_SYNC_LOCAL_REFRESH_V1) {
       this.tabSync.setOnDataSyncedCallback(() => {});
+      this.tabSync.setOnTaskDataSyncedCallback(null);
+    }
+  }
+
+  private isTaskTabRefreshCurrent(intent: TaskTabRefreshIntent): boolean {
+    return this.authService.currentUserId() === intent.ownerUserId
+      && this.authService.captureAuthIdentityFence() === intent.authFence
+      && this.projectState.activeProjectId() === intent.projectId;
+  }
+
+  private readyTaskTabRefresh(hasPending: (projectId: string) => boolean): TaskTabRefreshIntent | null {
+    const intent = this.taskTabRefreshIntent;
+    if (!intent) return null;
+    if (!this.isTaskTabRefreshCurrent(intent)) {
+      this.taskTabRefreshIntent = null;
+      return null;
+    }
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return null;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
+    return hasPending(intent.projectId) || this.changeTracker.hasProjectChanges(intent.projectId) ? null : intent;
+  }
+
+  private queueTaskTabRefresh(
+    hasPending: (projectId: string) => boolean, refresh: TaskTabRefreshCallbacks['refreshActiveProject'],
+  ): void {
+    if (this.taskTabRefreshRunning || this.taskTabRefreshTimer !== null || !this.readyTaskTabRefresh(hasPending)) return;
+    this.taskTabRefreshTimer = setTimeout(() => {
+      this.taskTabRefreshTimer = null;
+      void this.runTaskTabRefresh(hasPending, refresh);
+    }, Math.max(150, getRemainingBrowserNetworkResumeDelayMs() + 50));
+  }
+
+  private async runTaskTabRefresh(
+    hasPending: (projectId: string) => boolean, refresh: TaskTabRefreshCallbacks['refreshActiveProject'],
+  ): Promise<void> {
+    const intent = this.readyTaskTabRefresh(hasPending);
+    const schedule = this.scheduleTaskTabRefresh;
+    if (!intent || !schedule) return;
+    if (isBrowserNetworkSuspendedWindow()) {
+      schedule();
+      return;
+    }
+
+    this.taskTabRefreshIntent = null;
+    this.taskTabRefreshRunning = true;
+    let waitForPendingWrites = false;
+    try {
+      const result = await refresh();
+      if (result.skippedReason === 'pending-local-writes' && this.scheduleTaskTabRefresh === schedule
+        && !this.taskTabRefreshIntent && this.isTaskTabRefreshCurrent(intent)) {
+        this.taskTabRefreshIntent = intent;
+        waitForPendingWrites = true;
+      }
+    } catch (error) {
+      this.logger.warn('其他标签页任务同步后的项目刷新失败', { error });
+    } finally {
+      this.taskTabRefreshRunning = false;
+      if (!waitForPendingWrites) this.scheduleTaskTabRefresh?.();
     }
   }
 

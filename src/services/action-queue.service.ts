@@ -225,6 +225,7 @@ export class ActionQueueService {
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
     createPersistenceFence: (owner, generation, signal) =>
       this.retrySupersession.createPersistenceFence(owner, generation, signal),
+    createOwnerViewFence: (owner, generation) => this.retrySupersession.createOwnerViewFence(owner, generation),
     settleRetrySupersession: (action, ownerUserId, generation, signal) =>
       this.retrySupersession.settleBeforeProcessing(action, ownerUserId, generation, signal),
     transitionToSyncing: (action, owner, signal, isCurrent) =>
@@ -806,7 +807,7 @@ export class ActionQueueService {
     this.lifecycle.setCallbacks(onStart, onEnd, onSettled);
   }
 
-  subscribeToQueueSettled(listener: () => void): () => void {
+  subscribeToQueueSettled(listener: (summary: ActionQueueProcessSettledSummary) => void): () => void {
     return this.lifecycle.subscribeToSettled(listener);
   }
 

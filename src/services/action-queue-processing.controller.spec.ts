@@ -118,6 +118,7 @@ function createHarness(options: HarnessOptions = {}): {
     isQueueFrozen: () => options.queueFrozen ?? false,
     getCurrentOwnerUserId: () => 'test-user',
     createPersistenceFence: () => () => options.persistenceFence ?? true,
+    createOwnerViewFence: () => () => !options.stale,
     transitionToSyncing,
     getLastQueueTransitionReason,
     settleSuccessfulAction,
@@ -648,6 +649,50 @@ describe('ActionQueueProcessingController trace boundary', () => {
     expect(result.blocked?.actions).toEqual([
       expect.objectContaining({ actionId: noWriteAction.id, reason: 'settle-failed' }),
     ]);
+  });
+
+  it('reports projects for remotely confirmed and locally settled tasks only', async () => {
+    const { controller, deps, processor } = createHarness({ withProcessor: true });
+    const taskAction = (projectId: string) => {
+      const a = createMockAction({ id: crypto.randomUUID(), entityId: crypto.randomUUID() });
+      return { ...a, payload: { ...a.payload, projectId } } as QueuedAction;
+    };
+    const settled = [taskAction('project-a'), taskAction('project-a')];
+    const noRemoteWrite = taskAction('project-c');
+    deps.pendingActions.set([...settled, noRemoteWrite]);
+    vi.spyOn(deps, 'createPersistenceFence').mockImplementation((_owner, _generation, signal) =>
+      () => !!signal && !signal.aborted);
+    processor.mockImplementation(async (action: QueuedAction) => {
+      if (action.id !== noRemoteWrite.id) {
+        deps.lifecycle.markActionSyncedRemotely(action.id);
+      }
+      return true;
+    });
+    const notify = vi.fn();
+    deps.lifecycle.setCallbacks(vi.fn(), vi.fn(), notify);
+
+    await controller.processQueue();
+
+    expect(notify).toHaveBeenCalledWith(expect.objectContaining({
+      settledTaskProjects: { ownerUserId: deps.getCurrentOwnerUserId(), projectIds: ['project-a'] },
+    }));
+  });
+
+  it('does not notify an owner view retired during lease release', async () => {
+    const { controller, deps, action, processor, releaseLease } = createHarness({ withProcessor: true });
+    let ownerViewCurrent = true;
+    vi.spyOn(deps, 'createOwnerViewFence').mockImplementation(() => () => ownerViewCurrent);
+    releaseLease.mockImplementationOnce(async () => { ownerViewCurrent = false; });
+    deps.pendingActions.set([action]);
+    processor.mockImplementation(async (candidate: QueuedAction) => {
+      deps.lifecycle.markActionSyncedRemotely(candidate.id);
+      return true;
+    });
+    const notify = vi.fn();
+    deps.lifecycle.setCallbacks(vi.fn(), vi.fn(), notify);
+
+    await expect(controller.processQueue()).resolves.toMatchObject({ settledRemoteSuccessCount: 1 });
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it('replays an unsettled action in the scheduled continuation instead of recursively', async () => {

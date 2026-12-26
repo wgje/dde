@@ -65,6 +65,7 @@ export interface ActionQueueProcessingControllerDeps {
     generation: number,
     signal: AbortSignal | undefined,
   ) => () => boolean;
+  createOwnerViewFence: (ownerUserId: string, generation: number) => () => boolean;
   settleRetrySupersession?: (
     action: QueuedAction,
     processOwnerUserId: string,
@@ -220,7 +221,7 @@ export class ActionQueueProcessingController {
         await this.releaseSyncWriterLease(syncWriterLeaseHandle);
       } finally {
         try {
-          this.finishQueueProcessing(context, result);
+          this.finishQueueProcessing(context, result, leaseLostDuringPass);
         } finally {
           this.activeWriterLease = null;
           this.activePersistenceFence = null;
@@ -639,6 +640,7 @@ export class ActionQueueProcessingController {
       processGeneration,
       leaseSignal,
     );
+    const isOwnerViewCurrent = this.deps.createOwnerViewFence(processOwnerUserId, processGeneration);
     let processLifecycleToken: number | null = null;
     try {
       processLifecycleToken = this.deps.lifecycle.begin();
@@ -675,6 +677,7 @@ export class ActionQueueProcessingController {
     return {
       processGeneration,
       processOwnerUserId,
+      isOwnerViewCurrent,
       processLifecycleToken,
       manualTrigger: effectiveManualTrigger,
       leaseSignal,
@@ -1420,11 +1423,22 @@ export class ActionQueueProcessingController {
     blocked.byReason[reason] = (blocked.byReason[reason] ?? 0) + 1;
   }
 
-  private finishQueueProcessing(context: QueueProcessContext, result: ActionQueueProcessResult): void {
+  private getSettledTaskProjectIds(queue: readonly QueuedAction[], settledIds: ReadonlySet<string>): string[] {
+    const projects = new Set<string>();
+    for (const action of queue) {
+      if (action.entityType !== 'task' || !settledIds.has(action.id)) continue;
+      const projectId = (action.payload as TaskPayload | undefined)?.projectId;
+      if (typeof projectId === 'string' && projectId) projects.add(projectId);
+    }
+    return [...projects];
+  }
+
+  private finishQueueProcessing(
+    context: QueueProcessContext, result: ActionQueueProcessResult, leaseLostDuringPass: boolean,
+  ): void {
     const remoteSuccessActionIds = [...this.deps.lifecycle.getRemoteSuccessActionIds(context.processLifecycleToken)];
-    const settledRemoteSuccessActionIds = [
-      ...this.deps.lifecycle.getSettledRemoteSuccessActionIds(context.processLifecycleToken),
-    ];
+    const settledRemoteSuccessIds = this.deps.lifecycle.getSettledRemoteSuccessActionIds(context.processLifecycleToken);
+    const settledRemoteSuccessActionIds = [...settledRemoteSuccessIds];
     const resolvedNoOpActionIds = [...this.deps.lifecycle.getResolvedNoOpActionIds(context.processLifecycleToken)];
     const remoteSuccessCount = remoteSuccessActionIds.length;
     const settledRemoteSuccessCount = settledRemoteSuccessActionIds.length;
@@ -1447,13 +1461,19 @@ export class ActionQueueProcessingController {
     if (queueProcessIsCurrent) {
       this.deps.isProcessing.set(false);
     }
-    if (queueProcessIsCurrent && !suppressSettled && this.activePersistenceFence?.() === true) {
+    // Normal release aborts the lease signal. Settlement is already durable;
+    // notifying the current owner view does not need an active writer lease.
+    if (queueProcessIsCurrent && !suppressSettled && !leaseLostDuringPass && context.isOwnerViewCurrent()) {
       try {
+        const taskProjectIds = this.getSettledTaskProjectIds(context.queue, settledRemoteSuccessIds);
         this.deps.lifecycle.notifySettled({
           ...result,
           remaining: this.deps.pendingActions().length,
           remoteSuccessCount,
           resolvedNoOpCount,
+          ...(taskProjectIds.length ? {
+            settledTaskProjects: { ownerUserId: context.processOwnerUserId, projectIds: taskProjectIds },
+          } : {}),
         });
       } catch (error) {
         this.warn('ActionQueue lifecycle settled callback failed', error);

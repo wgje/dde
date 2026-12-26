@@ -307,6 +307,23 @@ describe('TabSyncService', () => {
       expect(secondTab.toast.warning).not.toHaveBeenCalled();
     });
 
+    it('delivers a task settlement hint only to tabs for the same owner', async () => {
+      const sender = createServiceInstance('owner-a');
+      const peer = createServiceInstance('owner-a');
+      const foreign = createServiceInstance('owner-b');
+      const sameOwnerHint = vi.fn();
+      const foreignHint = vi.fn();
+      peer.service.setOnTaskDataSyncedCallback(sameOwnerHint);
+      foreign.service.setOnTaskDataSyncedCallback(foreignHint);
+
+      sender.service.notifyTaskDataSynced('project-1', 'owner-b');
+      sender.service.notifyTaskDataSynced('project-1', 'owner-a');
+      await flushBroadcast();
+
+      expect(sameOwnerHint).toHaveBeenCalledExactlyOnceWith('project-1', 'owner-a');
+      expect(foreignHint).not.toHaveBeenCalled();
+    });
+
     it('旧 owner 已排队的 data-synced 在切号后不得刷新新会话', async () => {
       const sender = createServiceInstance('old-owner');
       const receiver = createServiceInstance('old-owner');

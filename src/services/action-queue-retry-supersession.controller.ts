@@ -434,10 +434,13 @@ export class ActionQueueRetrySupersessionController {
     generation: number,
     signal: AbortSignal | undefined,
   ): () => boolean {
+    const isOwnerViewCurrent = this.createOwnerViewFence(ownerUserId, generation);
+    return () => signal !== undefined && !signal.aborted && isOwnerViewCurrent();
+  }
+
+  createOwnerViewFence(ownerUserId: string, generation: number): () => boolean {
     const context = this.captureContext(ownerUserId);
-    return () => context.generation === generation
-      && signal !== undefined
-      && this.isLeaseContextCurrent(context, signal);
+    return () => context.generation === generation && this.isContextCurrent(context);
   }
 
   private async persistMutationWithLease(
