@@ -300,7 +300,7 @@ function summarizeWebVitals(countPayload, distributionPayload, minimumSamples) {
     }).sort(),
     metrics,
     lowConfidenceCoreMetrics,
-    lowConfidenceBucketRatio: lowConfidenceCoreMetrics.length / CORE_WEB_VITAL_NAMES.length,
+    cohort: 'synthetic',
   };
 }
 
@@ -358,7 +358,7 @@ async function verifyTraceCorrelation(options, errorEvidence) {
       && item['metric.name'] === 'operation.expected_state_total');
     const vitalsQuery = {
       dataset: 'tracemetrics', project: options.project, environment: options.dist, statsPeriod: '30m',
-      per_page: 100, query: `release:"${options.release}" metric.name:[${WEB_VITAL_NAMES.join(',')}]`,
+      per_page: 100, query: `release:"${options.release}" tags[synthetic,boolean]:true metric.name:[${WEB_VITAL_NAMES.join(',')}]`,
     };
     // Fetch counts separately. Adding distribution fields can lower Sentry's
     // sampling accuracy, and sampled raw rows cannot prove the count threshold.
@@ -405,7 +405,7 @@ async function verifyTraceCorrelation(options, errorEvidence) {
       if (missing.length > 0) {
         throw new Error(`Core Web Vitals metrics are missing for ${options.release}: ${missing.join(', ')}`);
       }
-      if (value.webVitalSummary?.lowConfidenceBucketRatio > 0.01) {
+      if (value.webVitalSummary.lowConfidenceCoreMetrics.length > 0) {
         throw new Error(`Core Web Vitals sample coverage is insufficient for ${options.release}: `
           + `${value.webVitalSummary.lowConfidenceCoreMetrics.join(', ')} require at least `
           + `${options.minWebVitalSamples} samples each`);
@@ -523,7 +523,7 @@ async function verifySentryReleaseQuality(overrides = {}) {
   const alert = await verifyAlertDispatch(scopedOptions);
   const ruleActions = issueAlertActions(alert);
   const receipt = {
-    schemaVersion: 1,
+    schemaVersion: 2,
     generatedAt: new Date(options.now()).toISOString(),
     release: options.release,
     dist: options.dist,
@@ -560,7 +560,7 @@ if (require.main === module) {
       traceId: receipt.trace.traceId,
       webVitals: receipt.trace.webVitals,
       webVitalMinimumSamples: receipt.trace.webVitalSummary.minimumSamples,
-      webVitalLowConfidenceBucketRatio: receipt.trace.webVitalSummary.lowConfidenceBucketRatio,
+      webVitalCohort: receipt.trace.webVitalSummary.cohort,
       noParentSpanRatio: receipt.droppedEvents.noParentSpanRatio,
       alertTriggered: receipt.alert.lastTriggered,
       receipt: path.resolve(process.env.SENTRY_ACCEPTANCE_RECEIPT || '.tmp/sentry-release-quality.receipt.json'),

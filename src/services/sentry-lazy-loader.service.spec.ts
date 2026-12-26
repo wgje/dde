@@ -509,6 +509,24 @@ describe('SentryLazyLoaderService', () => {
     expect(captured.message).not.toContain('[object Object]');
   });
 
+  it('keeps a capture stack and stable code when the original Error has no usable stack', () => {
+    const scope = createScopeMock();
+    const sentry = createSentryMock(scope);
+    const error = Object.assign(new Error('[object Object]', { cause: { message: 'adapter failed' } }), {
+      stack: undefined,
+      code: 'PGRST000',
+    });
+    mut(service).sentryModule.set(sentry);
+
+    service.captureException(error, { tags: { operation: 'loadFullProject' } });
+
+    const captured = sentry.captureException.mock.calls[0]?.[0] as Error;
+    expect(captured.message).toBe('adapter failed');
+    expect(captured.stack).toContain('captureException');
+    expect(captured.cause).toBe(error.cause);
+    expect(scope.setTag).toHaveBeenCalledWith('errorCode', 'PGRST000');
+  });
+
   it('attaches a sanitized cause object and stable error code to normal Error captures', () => {
     const scope = createScopeMock();
     const sentry = createSentryMock(scope);
