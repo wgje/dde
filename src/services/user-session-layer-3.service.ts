@@ -269,9 +269,7 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
   ): Promise<Set<string>> {
     this.lastProjectListMetadataSyncSucceededState.set(false);
     this.lastProjectListMetadataSyncDurableState.set(false);
-    const localProjects = this.projectState.projects();
-    const authoritativeMetadataSnapshotProjectIds = this.collectAuthoritativeMetadataSnapshotProjectIds(localProjects);
-    const fallbackIds = new Set(localProjects.map(p => p.id));
+    const fallbackIds = new Set(this.projectState.projects().map(project => project.id));
 
     const client = await this.supabase.clientAsync();
     if (this.shouldAbortStaleSession(sessionGuard, 'syncProjectListMetadata:after-client')) {
@@ -301,6 +299,9 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
       return fallbackIds;
     }
 
+    // Merge into the live projection so a slow list response cannot replace local work.
+    const localProjects = this.projectState.projects();
+    const authoritativeMetadataSnapshotProjectIds = this.collectAuthoritativeMetadataSnapshotProjectIds(localProjects);
     const accessibleProjectIds = this.createAccessibleProjectIdSet(queryResult.rows);
     const metadataUpdate = this.createProjectListMetadataUpdate(
       localProjects,
