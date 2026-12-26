@@ -152,22 +152,19 @@ async function verifyReleaseAttribution(options) {
     const commitRows = Array.isArray(commits) ? commits : columnsToRecords(commits);
     const deployRows = Array.isArray(deploys) ? deploys : columnsToRecords(deploys);
     const expectedHost = normalizedUrlHost(options.deployUrl);
+    const matchingDeploy = deployRows
+      .filter(deploy => deploy.environment === options.dist
+        && (!expectedHost || normalizedUrlHost(deploy.url) === expectedHost)
+        && Number.isFinite(Date.parse(deploy.dateFinished)))
+      .sort((first, second) => Date.parse(second.dateFinished) - Date.parse(first.dateFinished))[0];
     return {
       release,
       commits: commitRows.map(commit => String(commit.id || '').toLowerCase()),
-      deploys: deployRows.map(deploy => ({
-        environment: deploy.environment,
-        url: deploy.url,
-        dateCreated: deploy.dateCreated,
-      })),
-      expectedHost,
+      matchingDeploy: matchingDeploy ? { dateFinished: matchingDeploy.dateFinished } : null,
     };
-  }, snapshot => {
-    const commitMatches = snapshot.commits.some(id => id.startsWith(options.sha) || options.sha.startsWith(id));
-    const deployMatches = snapshot.deploys.some(deploy => deploy.environment === options.dist
-      && (!snapshot.expectedHost || normalizedUrlHost(deploy.url) === snapshot.expectedHost));
-    return Boolean(snapshot.release?.dateReleased && commitMatches && deployMatches);
-  });
+  }, snapshot => Boolean(snapshot.release?.dateReleased
+    && snapshot.commits.includes(options.sha)
+    && snapshot.matchingDeploy));
 }
 
 function extractExceptionValues(event) {
@@ -507,9 +504,7 @@ async function verifySentryReleaseQuality(overrides = {}) {
   if (!/^[a-f0-9]{16,32}$/.test(options.nonce)) throw new Error('Acceptance nonce must be 16-32 hex characters');
   const buildReceipt = loadBuildReceipt(options);
   const attribution = await verifyReleaseAttribution({ ...options, token: options.attributionToken });
-  const matchingDeploy = attribution.deploys.find(deploy => deploy.environment === options.dist
-    && (!attribution.expectedHost || normalizedUrlHost(deploy.url) === attribution.expectedHost));
-  const deploymentStartedAt = Date.parse(matchingDeploy?.dateCreated || '') || (options.now() - 15 * 60_000);
+  const deploymentStartedAt = Date.parse(attribution.matchingDeploy.dateFinished);
   const scopedOptions = { ...options, deploymentStartedAt };
   const errorEvidence = await findMappedProbeError(scopedOptions);
   const traceEvidence = await verifyTraceCorrelation(scopedOptions, errorEvidence);
@@ -537,7 +532,7 @@ async function verifySentryReleaseQuality(overrides = {}) {
     attribution: {
       commitMatched: true,
       deployMatched: true,
-      deployDate: matchingDeploy?.dateCreated || null,
+      deployDate: attribution.matchingDeploy.dateFinished,
     },
     error: errorEvidence,
     trace: traceEvidence,
