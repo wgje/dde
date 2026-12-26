@@ -314,7 +314,7 @@ function validateEnv() {
       console.log('设置方式：');
       console.log('  1. 在 .env.local 文件中添加（开发环境）');
       console.log('  2. 在 CI/CD 环境变量中设置（生产环境）');
-      console.log('  3. 在 Vercel/Netlify 等平台的环境变量设置中添加\n');
+      console.log('  3. 在 Cloudflare Pages 等平台的环境变量设置中添加\n');
       
       process.exit(1);
     }

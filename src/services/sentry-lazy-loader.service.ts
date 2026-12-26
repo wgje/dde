@@ -528,13 +528,21 @@ export class SentryLazyLoaderService {
 
   private static normalizeCapturedError(error: unknown): Error {
     if (error instanceof Error) {
-      if (!/^(?:\[object object\]|undefined|null)$/i.test(error.message.trim())) return error;
-      const recoveredMessage = SentryLazyLoaderService.extractReadableErrorMessage(error.cause)
-        ?? `Unreadable ${error.name || 'Error'} payload`;
+      const unreadable = /^(?:\[object object\]|undefined|null)$/i.test(error.message.trim());
+      const originalStack = error.stack;
+      const hasOriginalStack = typeof originalStack === 'string' && originalStack.trim().length > 0;
+      if (!unreadable && hasOriginalStack) return error;
+      const recoveredMessage = unreadable
+        ? SentryLazyLoaderService.extractReadableErrorMessage(error.cause)
+          ?? `Unreadable ${error.name || 'Error'} payload`
+        : error.message;
       const normalized = new Error(recoveredMessage);
       normalized.name = error.name || 'Error';
-      normalized.stack = error.stack;
+      // Keep the capture-time stack when the original Error cannot supply one.
+      if (hasOriginalStack) normalized.stack = originalStack;
       if (error.cause !== undefined) normalized.cause = error.cause;
+      const errorCode = SentryLazyLoaderService.extractStableErrorCode((error as Error & { code?: unknown }).code);
+      if (errorCode) (normalized as Error & { code?: string }).code = errorCode;
       return normalized;
     }
 

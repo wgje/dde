@@ -132,7 +132,7 @@ Use categorized logging and breadcrumbs for:
 - permission denied isolation
 - recovery events
 
-`captureException()` normalizes non-Error throws into real `Error` objects with readable messages, stacks, and redacted causes. It preserves allow-listed stable error codes as `errorCode` so fingerprints and Sentry filters do not depend on random IDs or object coercion.
+`captureException()` normalizes non-Error throws into real `Error` objects with readable messages, stacks, and redacted causes. When an existing Error has no usable stack, the reporter captures the current call stack and retains the original cause. It preserves allow-listed stable error codes as `errorCode` so fingerprints and Sentry filters do not depend on random IDs or object coercion.
 
 Global error severity levels:
 

@@ -98,6 +98,8 @@ Supabase anon key 可以公开给浏览器，但不是安全边界。它必须�
 
 ## 配置错误的排查顺序
 
+构建提示缺少部署环境变量时，检查实际执行构建的位置。GitHub Actions 生产发布使用仓库的 Actions 配置，Cloudflare Pages 预览构建使用 Pages 项目的预览环境变量。
+
 不要只替换一项变量就立即让真实用户重试。按下面顺序处理，能避免把本地离线状态误认为云端数据问题。
 
 1. 在 Supabase 项目设置中复制 Project URL 和 anon public key，确认两者来自同一个项目。
