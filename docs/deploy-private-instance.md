@@ -55,27 +55,6 @@ NanoFlow 当前推荐使用 Cloudflare Pages Direct Upload：GitHub Actions 负�
 
 ---
 
-## 部署到 Vercel（备选）
-
-[![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https%3A%2F%2Fgithub.com%2Fdydyde%2Fdde&env=NG_APP_SUPABASE_URL,NG_APP_SUPABASE_ANON_KEY&project-name=my-nanoflow&repository-name=my-nanoflow)
-
-### 环境变量配置
-
-在 Vercel → Settings → Environment Variables 添加：
-
-| 变量名 | 必需 | 说明 |
-|--------|------|------|
-| `NG_APP_SUPABASE_URL` | ✅ | Supabase Project URL |
-| `NG_APP_SUPABASE_ANON_KEY` | ✅ | Supabase anon public key |
-| `NG_APP_SENTRY_DSN` | 可选 | Sentry 错误监控 DSN |
-| `NG_APP_GOJS_LICENSE_KEY` | 可选 | GoJS 许可证（移除水印） |
-
-保存后回到 Deployments → 重新部署（Redeploy）。
-
-> ⚠️ 构建时会执行 `npm run config`，它会读取这些变量并生成环境文件。
-
----
-
 ## 部署到 Netlify
 
 [![Deploy to Netlify](https://www.netlify.com/img/deploy/button.svg)](https://app.netlify.com/start/deploy?repository=https://github.com/dydyde/dde)
@@ -152,7 +131,7 @@ SELECT cron.schedule('nanoflow-cleanup-expired-scan-records', '0 5 * * 0', $$SEL
 
 **解决**：
 1. 确认环境变量已正确设置（检查是否有多余空格）
-2. 在 Vercel/Netlify 触发重新部署（Redeploy）
+2. 在部署平台触发重新部署（Redeploy）
 3. 检查浏览器控制台是否有 Supabase 连接错误
 
 ### 登录后无数据
@@ -196,7 +175,7 @@ SELECT cron.schedule('nanoflow-cleanup-expired-scan-records', '0 5 * * 0', $$SEL
 
 **解决**：
 1. 确保 Node.js >= 18.19.0
-2. Vercel 默认 Node.js 版本可在 Settings → General → Node.js Version 设置
+2. Cloudflare Pages 主路径的 Node.js 版本由 GitHub Actions 工作流设置
 3. 如果内存不足，检查构建日志中是否有 `heap out of memory` 错误
 
 ---

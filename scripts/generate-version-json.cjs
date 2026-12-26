@@ -49,9 +49,6 @@ function gitSha(options = {}) {
   if (Object.hasOwn(env, 'GITHUB_SHA')) {
     return validateGitSha(env.GITHUB_SHA, 'github');
   }
-  if (Object.hasOwn(env, 'VERCEL_GIT_COMMIT_SHA')) {
-    return validateGitSha(env.VERCEL_GIT_COMMIT_SHA, 'vercel');
-  }
 
   let output;
   try {

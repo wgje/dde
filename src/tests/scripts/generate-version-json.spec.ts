@@ -71,7 +71,7 @@ function childEnv(
   contaminated: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const blocked = new Set([
-    'github_sha', 'vercel_git_commit_sha', 'path', 'node_options',
+    'github_sha', 'path', 'node_options',
     'fake_git_mode', 'fake_git_stdout', 'fake_git_stderr', 'fake_git_status',
   ]);
   const env: NodeJS.ProcessEnv = {};
@@ -169,17 +169,9 @@ describe('generate-version-json git provenance', () => {
     const fixture = makeFixture();
     const result = runFixture(fixture, {
       GITHUB_SHA: value,
-      VERCEL_GIT_COMMIT_SHA: sha40,
       FAKE_GIT_STDOUT: sha40,
     });
     expectFailure(fixture, result, `version-evidence-git-sha-invalid:${source}`);
-    expect(fs.existsSync(fixture.marker)).toBe(false);
-  });
-
-  it('rejects selected empty Vercel SHA without Git fallback', () => {
-    const fixture = makeFixture();
-    const result = runFixture(fixture, { VERCEL_GIT_COMMIT_SHA: '', FAKE_GIT_STDOUT: sha40 });
-    expectFailure(fixture, result, 'version-evidence-git-sha-invalid:vercel');
     expect(fs.existsSync(fixture.marker)).toBe(false);
   });
 
@@ -197,7 +189,6 @@ describe('generate-version-json git provenance', () => {
 
   it.each([
     ['GITHUB_SHA', sha40, sha40.toLowerCase(), false],
-    ['VERCEL_GIT_COMMIT_SHA', sha64, sha64.toLowerCase(), false],
     ['FAKE_GIT_STDOUT', `${sha40}\n`, sha40.toLowerCase(), true],
   ])('accepts valid %s evidence', (source, value, expected, launchesGit) => {
     const fixture = makeFixture();
@@ -212,7 +203,7 @@ describe('generate-version-json git provenance', () => {
 
   it('removes contaminated case-insensitive SHA aliases before Git fallback', () => {
     const fixture = makeFixture();
-    const contaminated = { ...process.env, github_sha: 'secret-value', Vercel_Git_Commit_Sha: 'unknown' };
+    const contaminated = { ...process.env, github_sha: 'secret-value' };
     const result = runFixture(fixture, { FAKE_GIT_STDOUT: sha40 }, contaminated);
     expect(result.status).toBe(0);
     expect(JSON.parse(fs.readFileSync(fixture.output, 'utf8')).gitSha).toBe(sha40.toLowerCase());
@@ -266,25 +257,15 @@ describe('generate-version-json git provenance', () => {
     },
   );
 
-  it('preserves GitHub, Vercel, and local Git precedence', () => {
+  it('preserves GitHub and local Git precedence', () => {
     const github = makeFixture();
     const githubResult = runFixture(github, {
       GITHUB_SHA: sha40,
-      VERCEL_GIT_COMMIT_SHA: sha64,
       FAKE_GIT_STDOUT: sha64,
     });
     expect(githubResult.status).toBe(0);
     expect(JSON.parse(fs.readFileSync(github.output, 'utf8')).gitSha).toBe(sha40.toLowerCase());
     expect(fs.existsSync(github.marker)).toBe(false);
-
-    const vercel = makeFixture();
-    const vercelResult = runFixture(vercel, {
-      VERCEL_GIT_COMMIT_SHA: sha64,
-      FAKE_GIT_STDOUT: sha40,
-    });
-    expect(vercelResult.status).toBe(0);
-    expect(JSON.parse(fs.readFileSync(vercel.output, 'utf8')).gitSha).toBe(sha64.toLowerCase());
-    expect(fs.existsSync(vercel.marker)).toBe(false);
   });
 
   it('preserves canonical, malformed, and missing NGSW evidence semantics', () => {

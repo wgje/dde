@@ -13,18 +13,14 @@ import { traceGroqTranscription } from '../_shared/langfuse.ts'
 /**
  * 允许的来源白名单
  * 安全修复：限制 CORS 来源，防止任意网站调用 API
- * 迁移期：同时保留旧 Vercel 项目前缀域名（dde-*）与新 Cloudflare Pages 域名。
  */
 const ALLOWED_ORIGINS = [
-  'https://dde-eight.vercel.app',
   'https://nanoflow.app',
   'https://nanoflow.pages.dev',  // Cloudflare canonical writable origin（§16.10.1）
   'http://localhost:4200',      // 开发环境
   'http://localhost:5173',      // Vite 开发服务器
 ];
 
-/** Vercel 预览域名项目级前缀（受控模式） */
-const VERCEL_PREVIEW_PREFIX = 'dde-';
 const ALLOW_PREVIEW_ORIGINS = Deno.env.get('ALLOW_PREVIEW_ORIGINS') === 'true';
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
@@ -48,27 +44,15 @@ function isCloudflarePagesPreview(origin: string): boolean {
   }
 }
 
-function isVercelPreview(origin: string): boolean {
-  try {
-    const url = new URL(origin);
-    if (url.protocol !== 'https:') return false;
-    return url.hostname.startsWith(VERCEL_PREVIEW_PREFIX) && url.hostname.endsWith('.vercel.app');
-  } catch {
-    return false;
-  }
-}
-
 /**
  * 根据请求来源返回 CORS 头
- * 只有白名单中的来源、项目级前缀的 Vercel 预览域名或 *.nanoflow.pages.dev 才会被允许
+ * 只有白名单中的来源或已启用的 *.nanoflow.pages.dev 预览域名才会被允许
  */
 function getCorsHeaders(origin: string | null): Record<string, string> {
   let isAllowed = false;
   if (origin) {
     isAllowed = ALLOWED_ORIGINS.includes(origin) ||
-      (ALLOW_PREVIEW_ORIGINS && (
-        isVercelPreview(origin) || isCloudflarePagesPreview(origin)
-      ));
+      (ALLOW_PREVIEW_ORIGINS && isCloudflarePagesPreview(origin));
   }
   
   return {

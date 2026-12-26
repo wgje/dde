@@ -142,7 +142,7 @@
         {
           "title": "私有部署",
           "path": "docs/handbook/04-deploy-operate/01-private-deployment.md",
-          "purpose": "说明如何选择 Cloudflare Pages、Vercel、Netlify 或 Railway，以及部署后怎样验收。"
+          "purpose": "说明如何选择 Cloudflare Pages、Netlify 或 Railway，以及部署后怎样验收。"
         },
         {
           "title": "Supabase 运维",

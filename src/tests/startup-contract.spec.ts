@@ -334,13 +334,8 @@ describe('startup launch contract', () => {
   });
 
   it('deployment configs should keep the retirement compatibility assets uncached', () => {
-    const vercelConfig = fs.readFileSync(path.join(process.cwd(), 'vercel.json'), 'utf8');
     const netlifyConfig = fs.readFileSync(path.join(process.cwd(), 'netlify.toml'), 'utf8');
 
-    expect(vercelConfig).toContain('"source": "/ngsw-worker.js"');
-    expect(vercelConfig).toContain('"source": "/sw-composed.js"');
-    expect(vercelConfig).toContain('"source": "/widgets/templates/(.*)"');
-    expect(vercelConfig).toContain('"value": "no-cache"');
 
     expect(netlifyConfig).toContain('for = "/ngsw-worker.js"');
     expect(netlifyConfig).toContain('for = "/sw-composed.js"');

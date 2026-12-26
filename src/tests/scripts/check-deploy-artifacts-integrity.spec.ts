@@ -160,13 +160,13 @@ describe('deploy artifact manifest content integrity', () => {
     expect(result.stdout).toContain('check-deploy-artifacts PASSED');
   });
 
-  it('validates an explicit Vercel static output directory', () => {
+  it('validates an explicit static output directory', () => {
     const { root, dist } = createFixture();
-    const vercelStatic = path.join(root, '.vercel', 'output', 'static');
-    fs.cpSync(dist, vercelStatic, { recursive: true });
+    const customStatic = path.join(root, 'custom-output', 'static');
+    fs.cpSync(dist, customStatic, { recursive: true });
     const result = runGuard(root, {
       ANDROID_TWA_EXPECTED_SHA256_CERT_FINGERPRINTS: fingerprint,
-      ARTIFACT_DIST_DIR: vercelStatic,
+      ARTIFACT_DIST_DIR: customStatic,
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain('check-deploy-artifacts PASSED');

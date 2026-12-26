@@ -10,7 +10,6 @@ const localeWorkflows = [
   '.github/workflows/perf-and-resume-gates.yml',
   '.github/workflows/perf-nightly-audit.yml',
   '.github/workflows/test-full-suite.yml',
-  '.github/workflows/vercel-prebuilt-recovery.yml',
 ] as const;
 
 describe('CodeGraph locale CI contract', () => {

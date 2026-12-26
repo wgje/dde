@@ -46,14 +46,7 @@ Current production target:
 
 - Cloudflare Pages
 
-Vercel Git-triggered deployments are paused in `vercel.json` with
-`git.deploymentEnabled: false`. This disables automatic deployments for all
-branches through the Vercel Git integration; it does not remove the project or
-disable manual releases. Manual Vercel CLI deployments, Dashboard deployments,
-and the guarded `.github/workflows/vercel-prebuilt-recovery.yml` workflow remain
-available. The recovery workflow only deploys after a manual dispatch with
-`deploy=true` and `confirm=DEPLOY_VERCEL_PREBUILT`, then uses
-`vercel deploy --prebuilt --prod`.
+The legacy Vercel configuration keeps Git-triggered deployments disabled. Use Cloudflare Pages for production deployments and rollbacks.
 
 Required frontend environment variables for cloud features:
 

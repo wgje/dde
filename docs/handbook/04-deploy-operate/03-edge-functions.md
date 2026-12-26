@@ -61,6 +61,8 @@ NanoFlow 当前真正需要运维的 Edge Functions 分成四组：语音转写�
 
 ## 鉴权、CORS 与配置边界
 
+转写、附件扫描和小组件写入函数的默认 CORS 来源使用当前 NanoFlow 域名。预览开关仅接受本项目的 Cloudflare Pages 预览域名。若实例设置了允许来源覆盖值，部署时也应核对实际允许的域名。
+
 ### 网关 JWT 边界
 
 `supabase/config.toml` 里当前配置的活动函数都设置了 `verify_jwt = false`。这不等于“任何请求都能过”，只表示 Supabase 网关不替你做 JWT 拦截，真实的鉴权边界在函数源码里：
