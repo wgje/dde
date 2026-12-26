@@ -18,7 +18,7 @@ export interface WorkspaceShellRouteSyncControllerOptions {
   route: () => WorkspaceShellRouteNodeLike;
   projects: () => readonly { id: string }[];
   activeProjectId: () => string | null;
-  canAuthoritativelyRejectProjectRoute: () => boolean;
+  canAuthoritativelyRejectProjectRoute: (projectId: string) => boolean;
   isProjectAuthoritativelyAccessible: (projectId: string) => boolean;
   switchActiveProject: (projectId: string) => void;
   resolveStartupProjectFallbackId: (projects: readonly { id: string }[]) => string | null;
@@ -65,7 +65,6 @@ export class WorkspaceShellRouteSyncController {
     const projectId = readWorkspaceShellRouteProjectId(this.options.route());
     const activeProjectId = this.options.activeProjectId();
     const projects = this.options.projects();
-    const canAuthoritativelyRejectProjectRoute = this.options.canAuthoritativelyRejectProjectRoute();
     const routeProjectChanged = this.lastObservedRouteProjectId !== undefined
       && projectId !== this.lastObservedRouteProjectId;
     // A null -> project transition is startup/snapshot hydration, not a user
@@ -86,6 +85,7 @@ export class WorkspaceShellRouteSyncController {
       return;
     }
 
+    const canAuthoritativelyRejectProjectRoute = this.options.canAuthoritativelyRejectProjectRoute(projectId);
     const projectExists = projects.some(project => project.id === projectId);
     const isAuthoritativelyAccessible = !canAuthoritativelyRejectProjectRoute
       || this.options.isProjectAuthoritativelyAccessible(projectId);
@@ -95,7 +95,6 @@ export class WorkspaceShellRouteSyncController {
       projects,
       routeProjectChanged,
       activeProjectChanged: activeProjectChanged || pendingProgrammaticSelection,
-      canAuthoritativelyRejectProjectRoute,
     }) && activeProjectId) {
       this.pendingProgrammaticProjectId = activeProjectId;
       if (!pendingProgrammaticSelection && !this.options.isNavigationInProgress?.()) {
@@ -138,14 +137,13 @@ export class WorkspaceShellRouteSyncController {
     projects: readonly { id: string }[];
     routeProjectChanged: boolean;
     activeProjectChanged: boolean;
-    canAuthoritativelyRejectProjectRoute: boolean;
   }): boolean {
     return input.activeProjectChanged
       && !input.routeProjectChanged
       && !!input.activeProjectId
       && input.activeProjectId !== input.routeProjectId
       && input.projects.some(project => project.id === input.activeProjectId)
-      && (!input.canAuthoritativelyRejectProjectRoute
+      && (!this.options.canAuthoritativelyRejectProjectRoute(input.activeProjectId)
         || this.options.isProjectAuthoritativelyAccessible(input.activeProjectId));
   }
 

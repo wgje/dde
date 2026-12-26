@@ -16,7 +16,7 @@ export function createWorkspaceShellRouteSyncController(
     projects: options.projects,
     activeProjectId: options.activeProjectId,
     canAuthoritativelyRejectProjectRoute:
-      () => options.userSession.canAuthoritativelyRejectProjectRoute(),
+      projectId => options.userSession.canAuthoritativelyRejectProjectRoute(projectId),
     isProjectAuthoritativelyAccessible: projectId =>
       options.userSession.isProjectAuthoritativelyAccessible(projectId),
     switchActiveProject: projectId => options.userSession.switchActiveProject(projectId),

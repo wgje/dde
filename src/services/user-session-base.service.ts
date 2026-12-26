@@ -123,6 +123,12 @@ export abstract class UserSessionBase implements OnDestroy {
 
   protected readonly lastProjectListMetadataSyncSucceededState = signal(false);
 
+  protected readonly projectRouteDenial = signal<{
+    projectId: string;
+    session: SessionGuardContext;
+    expiresAt: number;
+  } | null>(null);
+
   protected readonly lastProjectListMetadataSyncDurableState = signal(false);
 
   protected readonly authoritativelyAccessibleProjectIdsState = signal<ReadonlySet<string>>(new Set());
@@ -190,13 +196,17 @@ export abstract class UserSessionBase implements OnDestroy {
   }
 
 
-  canAuthoritativelyRejectProjectRoute(): boolean {
+  /** Catalog completeness is a precondition for rechecking, while routing needs target-specific evidence. */
+  canAuthoritativelyRejectProjectRoute(projectId?: string): boolean {
     const currentUserId = this.currentUserId();
     if (!currentUserId || currentUserId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
       return this.startupProjectCatalogStage() === 'resolved';
     }
 
-    return this.lastProjectListMetadataSyncSucceededState();
+    if (projectId === undefined) return this.lastProjectListMetadataSyncSucceededState();
+    const denial = this.projectRouteDenial();
+    return denial !== null && denial.projectId === projectId
+      && this.isSessionGuardCurrent(denial.session) && Date.now() < denial.expiresAt;
   }
 
 
