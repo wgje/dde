@@ -87,6 +87,8 @@ describe('SyncCoordinatorRuntimeService', () => {
 
   function createRuntimeHarness(options: {
     currentUserId?: () => string | null;
+    authFence?: () => string;
+    activeProjectId?: () => string;
     projects?: () => Project[];
     currentProjects?: () => Project[];
     saveOfflineSnapshotAndWaitImpl?: DurableSnapshotWrite;
@@ -94,6 +96,9 @@ describe('SyncCoordinatorRuntimeService', () => {
   } = {}) {
     const validateProcessors = vi.fn().mockReturnValue([]);
     const getRegisteredProcessorTypes = vi.fn().mockReturnValue([]);
+    const subscribeToQueueSettled = vi.fn(() => () => {});
+    const setOnTaskDataSyncedCallback = vi.fn();
+    const notifyTaskDataSynced = vi.fn();
     const setCallbacks = vi.fn();
     const saveOfflineSnapshotAndWait = vi.fn<DurableSnapshotWrite>(
       options.saveOfflineSnapshotAndWaitImpl ?? (async () => undefined),
@@ -128,9 +133,16 @@ describe('SyncCoordinatorRuntimeService', () => {
           useValue: {
             validateProcessors,
             getRegisteredProcessorTypes,
+            subscribeToQueueSettled,
           },
         },
-        { provide: AuthService, useValue: { currentUserId: vi.fn(() => options.currentUserId?.() ?? 'user-1') } },
+        {
+          provide: AuthService,
+          useValue: {
+            currentUserId: vi.fn(() => options.currentUserId?.() ?? 'user-1'),
+            captureAuthIdentityFence: vi.fn(() => options.authFence?.() ?? 'owner-fence'),
+          },
+        },
         { provide: ChangeTrackerService, useValue: { hasProjectChanges: vi.fn(() => false) } },
         {
           provide: LoggerService,
@@ -151,6 +163,7 @@ describe('SyncCoordinatorRuntimeService', () => {
           provide: ProjectStateService,
           useValue: {
             projects: vi.fn(() => options.projects?.() ?? []),
+            activeProjectId: vi.fn(() => options.activeProjectId?.() ?? 'project-a'),
             getProjectsWithCurrentData: vi.fn(() => options.currentProjects?.() ?? options.projects?.() ?? []),
             updateProjects: vi.fn(),
           },
@@ -171,6 +184,8 @@ describe('SyncCoordinatorRuntimeService', () => {
           provide: TabSyncService,
           useValue: {
             setOnDataSyncedCallback: vi.fn(),
+            setOnTaskDataSyncedCallback,
+            notifyTaskDataSynced,
           },
         },
       ],
@@ -179,6 +194,9 @@ describe('SyncCoordinatorRuntimeService', () => {
     return {
       service: injector.get(SyncCoordinatorRuntimeService),
       validateProcessors,
+      subscribeToQueueSettled,
+      setOnTaskDataSyncedCallback,
+      notifyTaskDataSynced,
       setCallbacks,
       saveOfflineSnapshot,
       saveOfflineSnapshotAndWait,
@@ -195,6 +213,94 @@ describe('SyncCoordinatorRuntimeService', () => {
     expect(validateProcessors).toHaveBeenCalledWith(expect.arrayContaining([
       'attachment:create',
     ]));
+  });
+
+  it('coalesces same-owner task hints and waits until local writes are clear', async () => {
+    vi.useFakeTimers();
+    const { service, setOnTaskDataSyncedCallback } = createRuntimeHarness();
+    const refreshActiveProject = vi.fn().mockResolvedValue({ refreshed: true });
+    const subscribeToPendingWrites = vi.fn(() => vi.fn());
+    let pending = true;
+    try {
+      service.setupTabSyncLocalRefresh(() => pending, { refreshActiveProject, subscribeToPendingWrites });
+      const receive = setOnTaskDataSyncedCallback.mock.calls[0][0];
+      receive('project-a', 'user-1');
+      receive('project-a', 'user-1');
+      await vi.advanceTimersByTimeAsync(200);
+      expect(refreshActiveProject).not.toHaveBeenCalled();
+
+      pending = false;
+      const onPendingChange = subscribeToPendingWrites.mock.calls[0] as unknown as [() => void];
+      onPendingChange[0]();
+      onPendingChange[0]();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(refreshActiveProject).toHaveBeenCalledOnce();
+    } finally {
+      service.teardownTabSyncLocalRefresh();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not refresh a different project or a replaced session from a task hint', async () => {
+    vi.useFakeTimers();
+    let authFence = 'owner-before';
+    const { service, setOnTaskDataSyncedCallback } = createRuntimeHarness({ authFence: () => authFence });
+    const refreshActiveProject = vi.fn().mockResolvedValue({ refreshed: true });
+    try {
+      service.setupTabSyncLocalRefresh(() => false, { refreshActiveProject, subscribeToPendingWrites: () => () => {} });
+      const receive = setOnTaskDataSyncedCallback.mock.calls[0][0];
+      receive('different-project', 'user-1');
+      receive('project-a', 'other-user');
+      await vi.advanceTimersByTimeAsync(200);
+      receive('project-a', 'user-1');
+      authFence = 'owner-after-relogin';
+      await vi.advanceTimersByTimeAsync(200);
+      expect(refreshActiveProject).not.toHaveBeenCalled();
+    } finally {
+      service.teardownTabSyncLocalRefresh();
+      vi.useRealTimers();
+    }
+  });
+
+  it('defers a peer refresh while hidden and resumes when the window is visible', async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    const { service, setOnTaskDataSyncedCallback } = createRuntimeHarness();
+    const refreshActiveProject = vi.fn().mockResolvedValue({ refreshed: true });
+    try {
+      service.setupTabSyncLocalRefresh(() => false, {
+        refreshActiveProject,
+        subscribeToPendingWrites: () => () => {},
+      });
+      setOnTaskDataSyncedCallback.mock.calls[0][0]('project-a', 'user-1');
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(refreshActiveProject).not.toHaveBeenCalled();
+
+      visibility.mockReturnValue('visible');
+      document.dispatchEvent(new Event('visibilitychange'));
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(refreshActiveProject).toHaveBeenCalledOnce();
+    } finally {
+      service.teardownTabSyncLocalRefresh();
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('broadcasts only the task projects in a confirmed owner settlement summary', () => {
+    const { service, subscribeToQueueSettled, notifyTaskDataSynced } = createRuntimeHarness();
+    try {
+      service.setupTabSyncLocalRefresh(() => false, {
+        refreshActiveProject: async () => ({}),
+        subscribeToPendingWrites: () => () => {},
+      });
+      const onSettled = subscribeToQueueSettled.mock.calls[0] as unknown as [(summary: unknown) => void];
+      onSettled[0]({ remoteSuccessCount: 1 });
+      onSettled[0]({ settledTaskProjects: { ownerUserId: 'user-1', projectIds: ['project-a', 'project-b'] } });
+      expect(notifyTaskDataSynced.mock.calls).toEqual([['project-a', 'user-1'], ['project-b', 'user-1']]);
+    } finally {
+      service.teardownTabSyncLocalRefresh();
+    }
   });
 
   it('自动快照去重应按 owner 隔离相同项目签名', async () => {

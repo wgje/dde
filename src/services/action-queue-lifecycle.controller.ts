@@ -5,13 +5,14 @@ export interface ActionQueueProcessSettledSummary {
   remaining: number;
   remoteSuccessCount: number;
   resolvedNoOpCount: number;
+  settledTaskProjects?: { ownerUserId: string; projectIds: readonly string[] };
 }
 
 export class ActionQueueLifecycleController {
   private onStart: (() => void) | null = null;
   private onEnd: (() => void) | null = null;
   private onSettled: ((summary: ActionQueueProcessSettledSummary) => void) | null = null;
-  private readonly settledListeners = new Set<() => void>();
+  private readonly settledListeners = new Set<(summary: ActionQueueProcessSettledSummary) => void>();
   private activeTokens = new Set<number>();
   private remoteSuccessActionIdsByToken = new Map<number, Set<string>>();
   private settledRemoteSuccessActionIdsByToken = new Map<number, Set<string>>();
@@ -75,11 +76,11 @@ export class ActionQueueLifecycleController {
       // View callbacks must not interrupt queue lifecycle bookkeeping.
     }
     for (const listener of this.settledListeners) {
-      this.invokeLifecycleCallback(listener);
+      this.invokeLifecycleCallback(() => listener(summary));
     }
   }
 
-  subscribeToSettled(listener: () => void): () => void {
+  subscribeToSettled(listener: (summary: ActionQueueProcessSettledSummary) => void): () => void {
     this.settledListeners.add(listener);
     return () => this.settledListeners.delete(listener);
   }

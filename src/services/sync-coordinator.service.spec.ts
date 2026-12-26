@@ -105,6 +105,7 @@ const mockSyncService = {
   saveProjectSmart: vi.fn().mockResolvedValue({ success: true, newVersion: 2 }),
   deleteProjectFromCloud: vi.fn().mockResolvedValue(true),
   loadFullProjectOptimized: vi.fn().mockResolvedValue(null),
+  loadFullProjectFresh: vi.fn().mockResolvedValue(null),
   loadSingleProject: vi.fn().mockResolvedValue(null),
   getTombstoneIds: vi.fn().mockResolvedValue(new Set<string>()),
   tryReloadConflictData: vi.fn().mockResolvedValue(undefined),
@@ -180,6 +181,7 @@ const mockActionQueueService = {
   pendingActions: vi.fn().mockReturnValue([]),
   deadLetterQueue: vi.fn().mockReturnValue([]),
   setQueueProcessCallbacks: vi.fn(),
+  subscribeToQueueSettled: vi.fn(() => () => {}),
   registerProcessor: vi.fn(),
   validateProcessors: vi.fn().mockReturnValue([]),
   getRegisteredProcessorTypes: vi.fn().mockReturnValue([]),
@@ -205,6 +207,7 @@ const mockRetryQueueService = {
   removeByEntities: vi.fn().mockReturnValue([]),
   removeConnectionsReferencingTasks: vi.fn().mockReturnValue([]),
   pressureEvents: 0,
+  subscribeToPendingWriteStateChanges: vi.fn(() => () => {}),
   clear: vi.fn().mockResolvedValue(undefined),
 };
 
@@ -222,6 +225,8 @@ const mockBlackBoxSyncService = {
 const mockTabSyncService = {
   notifyDataSynced: vi.fn(),
   setOnDataSyncedCallback: vi.fn(),
+  setOnTaskDataSyncedCallback: vi.fn(),
+  notifyTaskDataSynced: vi.fn(),
 };
 
 const mockConflictService = {

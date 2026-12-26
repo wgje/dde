@@ -90,6 +90,7 @@ export type QueueProcessor = (
 export type QueueProcessContext = {
   processGeneration: number;
   processOwnerUserId: string;
+  isOwnerViewCurrent: () => boolean;
   processLifecycleToken: number;
   /** An explicit user sync may bypass an in-memory retry deadline, but never replay safety checks. */
   manualTrigger: boolean;

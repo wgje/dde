@@ -224,6 +224,10 @@ export class SyncCoordinatorService {
     this.setupSyncModeCallback();
     this.runtimeCoordinator.setupTabSyncLocalRefresh(
       (projectId) => this.hasPendingChangesForProject(projectId),
+      {
+        refreshActiveProject: () => this.refreshActiveProjectSilent('tab-sync:task-settled', { taskSettledInPeerTab: true }),
+        subscribeToPendingWrites: listener => this.subscribeToProjectPendingWriteStateChanges(listener),
+      },
     );
     void this.conflictCoordinator.restorePersistedConflictState();
   }
@@ -626,12 +630,12 @@ export class SyncCoordinatorService {
    *
    * 恢复链路专用：优先走水位快路，只有检测到远端更新时才拉取完整项目。
    */
-  async refreshActiveProjectSilent(reason: string): Promise<{
+  async refreshActiveProjectSilent(reason: string, options?: { taskSettledInPeerTab?: boolean }): Promise<{
     refreshed: boolean;
     skippedReason?: string;
     fastPathHit?: boolean;
   }> {
-    return this.projectRefreshCoordinator.refreshActiveProjectSilent(reason);
+    return this.projectRefreshCoordinator.refreshActiveProjectSilent(reason, options);
   }
 
   /**

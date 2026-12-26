@@ -72,7 +72,9 @@ export class SyncCoordinatorProjectRefreshService {
     this.applyDownloadedProjects(context.mergedProjects);
   }
 
-  async refreshActiveProjectSilent(reason: string): Promise<RefreshActiveProjectResult> {
+  async refreshActiveProjectSilent(
+    reason: string, options?: { taskSettledInPeerTab?: boolean },
+  ): Promise<RefreshActiveProjectResult> {
     const activeProjectId = this.projectState.activeProjectId();
     if (!activeProjectId) return { refreshed: false, skippedReason: 'no-active-project' };
     const currentUserId = this.authService.currentUserId();
@@ -86,12 +88,18 @@ export class SyncCoordinatorProjectRefreshService {
     if (hasPendingLocalWrites()) return { refreshed: false, skippedReason: 'pending-local-writes' };
 
     const context = this.createRefreshActiveProjectContext(activeProjectId, currentUserId);
-    const probeResult = await this.probeActiveProjectRemoteWatermark(context, reason);
+    // A peer tab can have advanced the shared pull cursor while this tab's
+    // project Store still renders an older projection.
+    const probeResult = options?.taskSettledInPeerTab
+      ? { remoteWatermark: null }
+      : await this.probeActiveProjectRemoteWatermark(context, reason);
     const staleAfterProbe = this.getStaleActiveProjectRefreshResult(context);
     if (staleAfterProbe) return staleAfterProbe;
     if (probeResult.result) return probeResult.result;
 
-    const remoteProject = await this.projectData.loadFullProjectOptimized(context.projectId);
+    const remoteProject = options?.taskSettledInPeerTab
+      ? await this.projectData.loadFullProjectFresh(context.projectId, context.ownerId)
+      : await this.projectData.loadFullProjectOptimized(context.projectId);
     const staleAfterRemoteLoad = this.getStaleActiveProjectRefreshResult(context);
     if (staleAfterRemoteLoad) return staleAfterRemoteLoad;
     if (!remoteProject) {
@@ -108,6 +116,13 @@ export class SyncCoordinatorProjectRefreshService {
     if (hasPendingLocalWrites()) return { refreshed: false, skippedReason: 'pending-local-writes' };
     const localChangedAfterMerge = this.getLocalProjectChangedDuringRefreshResult(context);
     if (localChangedAfterMerge) return localChangedAfterMerge;
+    if (options?.taskSettledInPeerTab) {
+      // The sender already sealed its snapshot and settled the action.
+      // Refresh this view without replacing the shared snapshot or cursor.
+      this.publishActiveProjectRefresh(context.projectId, validatedProject);
+      this.recordActiveProjectRefreshApplied(reason, context.projectId, validatedProject);
+      return { refreshed: true, fastPathHit: false };
+    }
     await this.applyActiveProjectRefresh(context.projectId, validatedProject);
     const staleAfterApply = this.getStaleActiveProjectRefreshResult(context);
     if (staleAfterApply) return staleAfterApply;
@@ -441,6 +456,7 @@ export class SyncCoordinatorProjectRefreshService {
     const localProject = this.projectState.getProjectWithCurrentData(projectId);
     return {
       ownerId,
+      authFence: this.authService.captureAuthIdentityFence(),
       projectId,
       localProject,
       localState: captureLocalProjectRefreshState(localProject),
@@ -453,6 +469,7 @@ export class SyncCoordinatorProjectRefreshService {
     if (
       this.projectState.activeProjectId() === context.projectId
       && this.authService.currentUserId() === context.ownerId
+      && this.authService.captureAuthIdentityFence() === context.authFence
     ) {
       return null;
     }
@@ -574,12 +591,16 @@ export class SyncCoordinatorProjectRefreshService {
     return this.projectSyncOps.validateAndRebalance(mergedProject);
   }
 
-  private async applyActiveProjectRefresh(projectId: string, validatedProject: Project): Promise<void> {
+  private publishActiveProjectRefresh(projectId: string, validatedProject: Project): void {
     this.projectState.updateProjects(projects => {
       const exists = projects.some(project => project.id === projectId);
       if (!exists) return [...projects, validatedProject];
       return projects.map(project => project.id === projectId ? validatedProject : project);
     });
+  }
+
+  private async applyActiveProjectRefresh(projectId: string, validatedProject: Project): Promise<void> {
+    this.publishActiveProjectRefresh(projectId, validatedProject);
     await this.projectData.saveOfflineSnapshotAndWait(
       this.projectState.getProjectsWithCurrentData(),
     );

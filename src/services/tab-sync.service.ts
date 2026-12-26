@@ -51,7 +51,7 @@ import {
  * 跨标签页消息类型
  */
 interface TabMessage {
-  type: 'project-opened' | 'project-closed' | 'heartbeat' | 'data-synced' | 'edit-lock' | 'edit-unlock';
+  type: 'project-opened' | 'project-closed' | 'heartbeat' | 'data-synced' | 'task-data-synced' | 'edit-lock' | 'edit-unlock';
   tabId: string;
   ownerUserId?: string | null;
   projectId?: string;
@@ -148,6 +148,7 @@ export class TabSyncService implements OnDestroy {
   
   /** 【新增】数据同步回调 - 当其他标签页完成同步时调用 */
   private onDataSyncedCallback: ((projectId: string, updatedAt: string) => void) | null = null;
+  private onTaskDataSyncedCallback: ((projectId: string, ownerUserId: string) => void) | null = null;
   
   /** 【Week 5 新增】本地编辑锁 - key: taskId:field */
   private localEditLocks = new Map<string, TabEditLock>();
@@ -314,6 +315,21 @@ export class TabSyncService implements OnDestroy {
     this.onDataSyncedCallback = callback;
   }
   
+  notifyTaskDataSynced(projectId: string, ownerUserId: string): void {
+    if (this.isDestroyed || !this.channel || !ownerUserId || ownerUserId !== this.authService.currentUserId()) return;
+
+    const message: TabMessage = {
+      type: 'task-data-synced', tabId: this.tabId, ownerUserId, projectId, timestamp: Date.now(),
+    };
+    try {
+      this.channel.postMessage(message);
+    } catch { /* A closed tab cannot affect settlement. */ }
+  }
+
+  setOnTaskDataSyncedCallback(callback: ((projectId: string, ownerUserId: string) => void) | null): void {
+    this.onTaskDataSyncedCallback = callback;
+  }
+
   // ========== 私有方法 ==========
   
   private setupChannel(): boolean {
@@ -347,6 +363,11 @@ export class TabSyncService implements OnDestroy {
         break;
       case 'data-synced':
         this.handleDataSynced(message);
+        break;
+      case 'task-data-synced':
+        if (typeof message.projectId === 'string' && message.projectId && message.ownerUserId) {
+          this.onTaskDataSyncedCallback?.(message.projectId, message.ownerUserId);
+        }
         break;
       case 'edit-lock':
         this.handleEditLock(message);
