@@ -467,6 +467,33 @@ describe('RequestThrottleService', () => {
       expect(businessRejection).toHaveBeenCalledTimes(1);
     });
 
+    it('preserves structured remote diagnostics after a project read fails', async () => {
+      const failure = { code: '42501', message: 'project read forbidden', details: 'row access check failed' };
+      const readProject = vi.fn().mockRejectedValue(failure);
+
+      await expect(
+        service.execute('project-meta:owner-a:project-1', readProject, { retries: 0 }),
+      ).rejects.toMatchObject({
+        name: 'PermissionError',
+        code: '42501',
+        isRetryable: false,
+        cause: failure,
+      });
+      expect(readProject).toHaveBeenCalledOnce();
+    });
+
+    it('settles a project read with a safe error when diagnostics are unreadable', async () => {
+      const failure = {
+        get message() { throw new Error('unreadable message'); },
+      };
+      const readProject = vi.fn().mockRejectedValue(failure);
+
+      await expect(
+        service.execute('project-meta:owner-a:project-1', readProject, { retries: 0 }),
+      ).rejects.toThrow('Request failed with an unreadable remote response');
+      expect(readProject).toHaveBeenCalledOnce();
+    });
+
     it('超过最大重试次数后应该失败', async () => {
       vi.useFakeTimers();
       vi.spyOn(service as unknown as {calculateRetryDelay: (n: number) => number}, 'calculateRetryDelay')

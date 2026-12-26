@@ -112,12 +112,16 @@ export function resetBrowserNetworkSuspensionTrackingForTests(): void {
 
 /** Pure classifier. Resume grace is armed only by lifecycle events or one real fetch catch. */
 export function isBrowserNetworkSuspendedError(error: unknown): boolean {
-  if ((error as { name?: string } | null)?.name === BROWSER_NETWORK_SUSPENDED_ERROR_NAME) {
-    return true;
-  }
+  try {
+    if ((error as { name?: string } | null)?.name === BROWSER_NETWORK_SUSPENDED_ERROR_NAME) {
+      return true;
+    }
 
-  const message = String((error as { message?: string })?.message ?? error ?? '').toLowerCase();
-  return message.includes('network_io_suspended') || message.includes('network io suspended');
+    const message = String((error as { message?: string })?.message ?? error ?? '').toLowerCase();
+    return message.includes('network_io_suspended') || message.includes('network io suspended');
+  } catch {
+    return false;
+  }
 }
 
 /** Records one native suspension error at the real fetch boundary without re-arming synthetic errors. */
