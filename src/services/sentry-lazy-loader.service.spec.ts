@@ -1159,6 +1159,36 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
     }
   });
 
+  it.each([
+    ['1234567890abcdef01', 'attempt-01'],
+    ['1234567890abcdef02', 'attempt-02'],
+    ['1234567890abcdef00', null],
+    ['000000000000000002', null],
+  ])('scopes a synthetic issue to its release and valid workflow attempt (%s)', (nonce, attempt) => {
+    const service = createService();
+    const scope = createScopeMock();
+    mut(service).sentryModule.set(createSentryMock(scope));
+    const config = environment as { production: boolean; deploymentTarget: string; sentryRelease?: string };
+    const previous = { production: config.production, deploymentTarget: config.deploymentTarget, sentryRelease: config.sentryRelease };
+    const sha = '1234567890abcdef1234567890abcdef12345678';
+    Object.assign(config, { production: true, deploymentTarget: 'production', sentryRelease: sha });
+    window.history.replaceState(null, '', '/?nanoflow_sentry_error_probe=' + nonce);
+
+    try {
+      service.runReleaseAcceptanceProbeFromLocation();
+      if (attempt) {
+        expect(scope.setFingerprint).toHaveBeenCalledExactlyOnceWith([
+          'nanoflow', 'automation', 'release.acceptance', 'nanoflow-' + sha, attempt,
+        ]);
+      } else {
+        expect(scope.setFingerprint).not.toHaveBeenCalled();
+      }
+    } finally {
+      Object.assign(config, previous);
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
   it('emits a one-shot release error and trace probe without leaking the probe token in the URL', () => {
     const service = createService();
     const sentry = createSentryMock(createScopeMock());

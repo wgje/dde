@@ -469,10 +469,16 @@ jobs:
         run: npx playwright install --with-deps chromium
 
       - name: Run Sentry production release probe
+        id: sentry_probe
         if: success() && env.DEPLOYMENT_TARGET == 'production' && (steps.deploy.outputs.deploy_url != '')
         run: |
           set -euo pipefail
-          nonce="${GITHUB_SHA:0:16}"
+          if [[ ! "$GITHUB_RUN_ATTEMPT" =~ ^[1-9]$ ]]; then
+            echo "::error::Sentry acceptance supports up to nine attempts per release workflow run"
+            exit 1
+          fi
+          nonce="${GITHUB_SHA:0:16}0${GITHUB_RUN_ATTEMPT}"
+          printf 'nonce=%s\n' "$nonce" >> "$GITHUB_OUTPUT"
           node scripts/smoke/sentry-release-acceptance.cjs \
             --origin "${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url }}" \
             --nonce "$nonce" \
@@ -488,7 +494,7 @@ jobs:
           SENTRY_RELEASE: ${{ github.sha }}
           SENTRY_DIST: ${{ env.DEPLOYMENT_TARGET }}
           SENTRY_DEPLOY_URL: ${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url }}
-          SENTRY_ACCEPTANCE_NONCE: ${{ github.sha }}
+          SENTRY_ACCEPTANCE_NONCE: ${{ steps.sentry_probe.outputs.nonce }}
           SENTRY_ACCEPTANCE_TIMEOUT_MS: '240000'
           SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'
           SENTRY_MIN_WEB_VITAL_SAMPLES: '20'
