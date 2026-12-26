@@ -438,7 +438,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(this.STORAGE_KEY);
     if (raw === null) return [];
-    return this.readLocalStorageEnvelope({ logErrors: false })?.items ?? null;
+    return this.parseLocalStorageEnvelope(raw, { logErrors: false })?.items ?? null;
   }
 
   protected canReserveAgainstLocalStorageMirror(selected: readonly PersistedRetryQueueItem[]): boolean {
@@ -2279,11 +2279,22 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     options: { logErrors?: boolean } = {},
   ): RetryQueueLocalStorageEnvelope | null {
     if (typeof localStorage === 'undefined') return null;
+    let raw: string | null = null;
+    try {
+      raw = localStorage.getItem(this.STORAGE_KEY);
+    } catch (error) {
+      if (options.logErrors !== false) this.logger.error('localStorage 加载失败', error);
+    }
+    return raw === null ? null : this.parseLocalStorageEnvelope(raw, options);
+  }
+
+  private parseLocalStorageEnvelope(
+    raw: string,
+    options: { logErrors?: boolean },
+  ): RetryQueueLocalStorageEnvelope | null {
     let parsed: Partial<RetryQueueLocalStorageEnvelope> | null = null;
     try {
-      const data = localStorage.getItem(this.STORAGE_KEY);
-      if (!data) return null;
-      parsed = JSON.parse(data) as Partial<RetryQueueLocalStorageEnvelope>;
+      parsed = JSON.parse(raw) as Partial<RetryQueueLocalStorageEnvelope>;
     } catch (error) {
       if (options.logErrors !== false) this.logger.error('localStorage 加载失败', error);
     }
@@ -2600,13 +2611,18 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       }
       return options.requireEnvelope !== true;
     }
-    const envelope = this.readLocalStorageEnvelope({ logErrors: false });
+    let envelope: RetryQueueLocalStorageEnvelope | null;
+    try {
+      const raw = localStorage.getItem(this.STORAGE_KEY);
+      if (raw === null && !options.requireEnvelope) return true;
+      envelope = raw === null ? null : this.parseLocalStorageEnvelope(raw, { logErrors: false });
+    } catch {
+      envelope = null;
+    }
     if (!envelope) {
-      if (options.requireEnvelope === true) {
-        reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
-          failurePath: 'retry-queue.mirror-envelope-unreadable' });
-      }
-      return options.requireEnvelope !== true;
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
+        failurePath: 'retry-queue.mirror-envelope-unreadable' });
+      return false;
     }
     const pendingOwnerUserId = options.pendingOwnerUserId ?? this.getCurrentOwnerUserId();
     if (this.hasRetainedPendingRemoval(
