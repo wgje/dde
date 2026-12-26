@@ -568,6 +568,8 @@ Manual Dashboard retry first forces a Supabase Auth health reachability probe wh
 
 ## RetryQueue storage readback diagnostics (2026-12-26)
 
+On startup, an interrupted removal stays pending while its exact row appears in either IndexedDB or the localStorage mirror. If IndexedDB has already committed the removal and the remaining mirror rows match the observed predecessor, an explicit queue recheck archives the exact old row before refreshing the mirror and settling the removal fence.
+
 RetryQueue readback failures carry a bounded `failurePath` tag. It separates missing IndexedDB removal proof, IndexedDB readback, retained removal, divergent localStorage predecessor, mirror byte mismatch, unreadable mirror and unsupported storage without adding queue, owner or entity IDs to telemetry. A divergent mirror remains untouched and its pending removal stays unconfirmed; the classification is diagnostic evidence, not permission to replay or discard either copy.
 
 ## 页面恢复交互优先边界（2026-12-22）
