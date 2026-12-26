@@ -37,6 +37,8 @@ function createFixture(options: {
   legacyAlertRule?: boolean;
   foreignAlertProject?: boolean;
   rawEventRelease?: string;
+  deployFinishedAt?: string | null;
+  alertTriggeredAt?: string;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-sentry-quality-'));
   tempRoots.push(root);
@@ -62,7 +64,11 @@ function createFixture(options: {
     const dataset = url.searchParams.get('dataset');
     if (pathname.endsWith(`/releases/${RELEASE}/commits/`)) return response([{ id: SHA }]);
     if (pathname.endsWith(`/releases/${RELEASE}/deploys/`)) {
-      return response([{ environment: 'production', url: DEPLOY_URL, dateCreated: '2026-12-25T10:00:00.000Z' }]);
+      return response([{
+        environment: 'production',
+        url: DEPLOY_URL,
+        dateFinished: options.deployFinishedAt === undefined ? new Date(DEPLOY_TIME).toISOString() : options.deployFinishedAt,
+      }]);
     }
     if (pathname.endsWith(`/releases/${RELEASE}/`)) {
       return response({ version: RELEASE, dateReleased: '2026-12-25T10:00:01.000Z' });
@@ -207,7 +213,7 @@ function createFixture(options: {
         id: '6545543',
         enabled: true,
         detectorIds: [1234],
-        lastTriggered: '2026-12-25T10:00:05.000Z',
+        lastTriggered: options.alertTriggeredAt ?? '2026-12-25T10:00:05.000Z',
         actionFilters: [{ actions: [{ type: 'email', status: 'active' }] }],
       });
     }
@@ -273,7 +279,7 @@ describe('verifySentryReleaseQuality', () => {
       status: 'pass',
       release: RELEASE,
       dist: 'production',
-      attribution: { commitMatched: true, deployMatched: true },
+      attribution: { commitMatched: true, deployMatched: true, deployDate: new Date(DEPLOY_TIME).toISOString() },
       error: {
         level: 'fatal',
         mappedFrame: {
@@ -304,6 +310,20 @@ describe('verifySentryReleaseQuality', () => {
       alert: { ruleId: '6545543', status: 'enabled', actionTypes: ['email'] },
     });
     expect(fs.existsSync(fixture.outputReceipt)).toBe(true);
+  });
+
+  it('requires the matching deployment to have a completion timestamp', async () => {
+    const fixture = createFixture({ deployFinishedAt: null });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/Sentry release attribution/);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('does not accept an alert triggered before the deployment completed', async () => {
+    const fixture = createFixture({ alertTriggeredAt: '2026-12-25T09:59:59.000Z' });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/Sentry alert dispatch/);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
   });
 
   it('refuses raw fingerprint evidence from another release', async () => {
