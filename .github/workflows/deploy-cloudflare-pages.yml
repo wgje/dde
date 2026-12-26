@@ -493,7 +493,13 @@ jobs:
           SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'
           SENTRY_MIN_WEB_VITAL_SAMPLES: '20'
           SENTRY_ALERT_RULE_ID: '6545543'
-        run: node scripts/verify-sentry-release-quality.cjs
+        run: |
+          if [ -n "${SENTRY_RELEASE_READ_TOKEN:-}" ]; then
+            echo "Sentry telemetry verification uses the dedicated read credential."
+          else
+            echo "Sentry telemetry verification uses the release credential fallback."
+          fi
+          node scripts/verify-sentry-release-quality.cjs
 
       - name: Upload Sentry release quality receipt
         if: always() && env.DEPLOYMENT_TARGET == 'production'
