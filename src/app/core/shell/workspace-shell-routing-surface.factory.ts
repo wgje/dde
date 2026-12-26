@@ -15,7 +15,7 @@ export interface WorkspaceShellRoutingSurfaceOptions {
     activeProjectId(): string | null;
   };
   userSession: {
-    canAuthoritativelyRejectProjectRoute(): boolean;
+    canAuthoritativelyRejectProjectRoute(projectId?: string): boolean;
     isProjectAuthoritativelyAccessible(projectId: string): boolean;
     switchActiveProject(projectId: string): void;
   };

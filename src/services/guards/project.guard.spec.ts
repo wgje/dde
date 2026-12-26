@@ -21,6 +21,7 @@ describe('projectExistsGuard', () => {
     prehydrateFromSnapshot: ReturnType<typeof vi.fn>;
     loadProjects: ReturnType<typeof vi.fn>;
     refreshCatalogForUnresolvedProjectRoute: ReturnType<typeof vi.fn>;
+    verifyProjectRouteAccess: ReturnType<typeof vi.fn>;
     canAuthoritativelyRejectProjectRoute: ReturnType<typeof vi.fn>;
     isProjectAuthoritativelyAccessible: ReturnType<typeof vi.fn>;
     startupProjectCatalogStage: ReturnType<typeof vi.fn>;
@@ -56,6 +57,7 @@ describe('projectExistsGuard', () => {
       prehydrateFromSnapshot: vi.fn().mockReturnValue(false),
       loadProjects: vi.fn().mockResolvedValue(undefined),
       refreshCatalogForUnresolvedProjectRoute: vi.fn(),
+      verifyProjectRouteAccess: vi.fn().mockResolvedValue('missing'),
       canAuthoritativelyRejectProjectRoute: vi.fn().mockReturnValue(true),
       isProjectAuthoritativelyAccessible: vi.fn().mockReturnValue(true),
       startupProjectCatalogStage: vi.fn().mockReturnValue('resolved'),
@@ -216,7 +218,7 @@ describe('projectExistsGuard', () => {
     }
     expect(captureMessage.mock.calls).toEqual([[
       '项目不存在',
-      { level: 'warning', tags: { operation: 'project-route', reason: 'catalog-unavailable' } },
+      { level: 'warning', tags: { operation: 'project-route', reason: 'access-denied' } },
     ]]);
   });
 
@@ -270,6 +272,24 @@ describe('projectExistsGuard', () => {
       '请求的项目可能已被删除或您没有访问权限',
     );
   });
+
+  it.each(['accessible', 'unconfirmed'] as const)(
+    'rechecks a catalog miss before navigating (%s)', async (decision) => {
+      projectStateMock.projects.mockReturnValue([{ id: 'newly-synced' }]);
+      projectStateMock.getProject.mockReturnValue({ id: 'newly-synced' });
+      userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(false);
+      userSessionMock.verifyProjectRouteAccess.mockResolvedValue(decision);
+      const route = { params: { projectId: 'newly-synced' } } as unknown as ActivatedRouteSnapshot;
+      const state = { url: '/projects/newly-synced/flow' } as RouterStateSnapshot;
+
+      await expect(TestBed.runInInjectionContext(() => projectExistsGuard(route, state)))
+        .resolves.toBe(decision === 'accessible');
+      expect(userSessionMock.verifyProjectRouteAccess).toHaveBeenCalledExactlyOnceWith('newly-synced');
+      expect(routerMock.navigate).not.toHaveBeenCalled();
+      expect(toastMock.error).not.toHaveBeenCalled();
+      expect(captureMessage).not.toHaveBeenCalled();
+    },
+  );
 
   it('waits for the target catalog entry even when another project is already loaded', async () => {
     vi.useFakeTimers();

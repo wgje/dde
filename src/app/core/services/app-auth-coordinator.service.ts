@@ -223,7 +223,10 @@ export class AppAuthCoordinatorService {
       activeProjectId: this.projectState.activeProjectId(),
       startupProjectCatalogStage: this.userSession.startupProjectCatalogStage(),
       canAuthoritativelyRejectProjectRoute: this.userSession.canAuthoritativelyRejectProjectRoute(),
-      isProjectAuthoritativelyAccessible: projectId => this.userSession.isProjectAuthoritativelyAccessible(projectId),
+      isProjectAuthoritativelyAccessible: projectId => (
+        !this.userSession.canAuthoritativelyRejectProjectRoute(projectId)
+        || this.userSession.isProjectAuthoritativelyAccessible(projectId)
+      ),
       hasMatchingProject: projectId => this.projectState.projects().some(project => project.id === projectId),
     });
     if (target.rejected) {

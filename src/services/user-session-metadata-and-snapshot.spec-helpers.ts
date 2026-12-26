@@ -131,6 +131,54 @@ export function registerUserSessionMetadataAndSnapshotSpecs(getContext: () => Us
         expect(activeProjectId()).toBe(pendingProject.id);
       });
 
+      it('uses project-specific proof when a newly-synced project is missing from the catalog', async () => {
+        context.userIdSignal.set('user-1');
+        const project = context.createProject({ id: 'proj-new', syncSource: 'synced', pendingSync: false });
+        (context.mockProjectState['setProjects'] as (projects: Project[]) => void)([project]);
+        const probe = context.mockSyncCoordinator['getAccessibleProjectProbe'] as ReturnType<typeof vi.fn>;
+        probe.mockResolvedValueOnce({ projectId: project.id, accessible: true, watermark: null });
+        expect(context.service.isProjectAuthoritativelyAccessible(project.id)).toBe(false);
+        expect(context.service.canAuthoritativelyRejectProjectRoute(project.id)).toBe(false);
+
+        await expect(context.service.verifyProjectRouteAccess(project.id)).resolves.toBe('accessible');
+        expect(context.service.isProjectAuthoritativelyAccessible(project.id)).toBe(true);
+        expect(context.service.canAuthoritativelyRejectProjectRoute(project.id)).toBe(false);
+      });
+
+      it('shares only exact same-session denial evidence and does not change the local projection', async () => {
+        context.userIdSignal.set('user-1');
+        const project = context.createProject({ id: 'proj-ghost', syncSource: 'synced', pendingSync: false });
+        (context.mockProjectState['setProjects'] as (projects: Project[]) => void)([project]);
+        const probe = context.mockSyncCoordinator['getAccessibleProjectProbe'] as ReturnType<typeof vi.fn>;
+        probe.mockResolvedValueOnce({ projectId: 'some-other-project', accessible: false, watermark: null });
+        await expect(context.service.verifyProjectRouteAccess(project.id)).resolves.toBe('unconfirmed');
+        expect(context.service.canAuthoritativelyRejectProjectRoute(project.id)).toBe(false);
+
+        probe.mockResolvedValueOnce({ projectId: project.id, accessible: false, watermark: null });
+        const first = context.service.verifyProjectRouteAccess(project.id);
+        expect(context.service.verifyProjectRouteAccess(project.id)).toBe(first);
+        await expect(first).resolves.toBe('missing');
+        expect(probe).toHaveBeenCalledTimes(2);
+        expect(context.service.canAuthoritativelyRejectProjectRoute(project.id)).toBe(true);
+        expect(context.service.canAuthoritativelyRejectProjectRoute('other')).toBe(false);
+        expect(context.mockProjectState['setProjectsMetadataOnly']).not.toHaveBeenCalled();
+        context.userIdSignal.set('user-2');
+        expect(context.service.canAuthoritativelyRejectProjectRoute(project.id)).toBe(false);
+      });
+
+      it('discards a late route denial after an owner change', async () => {
+        context.userIdSignal.set('user-1');
+        const probe = context.mockSyncCoordinator['getAccessibleProjectProbe'] as ReturnType<typeof vi.fn>;
+        let complete!: (value: object) => void;
+        probe.mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }));
+        const checking = context.service.verifyProjectRouteAccess('proj-old');
+        await vi.waitFor(() => expect(probe).toHaveBeenCalledOnce());
+        context.userIdSignal.set('user-2');
+        complete({ projectId: 'proj-old', accessible: false, watermark: null });
+        await expect(checking).resolves.toBe('unconfirmed');
+        expect(context.service.canAuthoritativelyRejectProjectRoute('proj-old')).toBe(false);
+      });
+
       it('does not publish account A catalog after a snapshot write completes in account B', async () => {
         context.userIdSignal.set('user-1');
         setupSupabaseQuery([{

@@ -149,7 +149,7 @@ function reportProjectRouteRejection(injector: Injector): void {
     if (previous !== undefined && now >= previous && now - previous < PROJECT_ROUTE_REPORT_INTERVAL_MS) return;
     reporter.captureMessage('项目不存在', {
       level: 'warning',
-      tags: { operation: 'project-route', reason: 'catalog-unavailable' },
+      tags: { operation: 'project-route', reason: 'access-denied' },
     });
     projectRouteLastReportedAt.set(reporter, now);
   } catch {
@@ -213,6 +213,9 @@ export const projectExistsGuard: CanActivateFn = async (route: ActivatedRouteSna
     // An in-flight refresh may still confirm this project. Keep the current route.
     if (dependencies.syncCoordinator.isLoadingRemote()) return false;
   }
+  const decision = await dependencies.userSession.verifyProjectRouteAccess(projectId);
+  if (!isSessionCurrent() || decision === 'unconfirmed') return false;
+  if (decision === 'accessible') return true;
   if (dataResult.isFirstLoad) {
     void dependencies.router.navigate(['/projects']);
     return false;

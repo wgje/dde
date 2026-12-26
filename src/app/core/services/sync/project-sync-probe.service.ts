@@ -204,11 +204,11 @@ export class ProjectSyncProbeService {
 
         const row = Array.isArray(data) ? data[0] : data;
         const record = this.asRecord(row);
-        if (!record) return null;
+        if (!record || record['project_id'] !== projectId || typeof record['accessible'] !== 'boolean') return null;
 
         return {
-          projectId: String(record['project_id'] ?? projectId),
-          accessible: Boolean(record['accessible']),
+          projectId,
+          accessible: record['accessible'],
           watermark: record['watermark'] ? String(record['watermark']) : null,
         };
       });

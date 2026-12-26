@@ -71,6 +71,27 @@ describe('ProjectSyncProbeService project-head pagination', () => {
   });
 });
 
+describe('ProjectSyncProbeService exact project access', () => {
+  beforeEach(() => resetBrowserNetworkSuspensionTrackingForTests());
+
+  it.each([
+    { project_id: 'another-project', accessible: false },
+    { accessible: false },
+    { project_id: 'project-1' },
+    { project_id: 'project-1', accessible: 'false' },
+  ])('leaves malformed or foreign probe results unconfirmed (%o)', async (data) => {
+    const context = createService(vi.fn().mockResolvedValue({ data: [data], error: null }));
+    await expect(context.service.getAccessibleProjectProbe('project-1', context.dependencies)).resolves.toBeNull();
+  });
+
+  it('keeps an explicit denial for the requested project', async () => {
+    const data = [{ project_id: 'project-1', accessible: false, watermark: null }];
+    const context = createService(vi.fn().mockResolvedValue({ data, error: null }));
+    await expect(context.service.getAccessibleProjectProbe('project-1', context.dependencies))
+      .resolves.toEqual({ projectId: 'project-1', accessible: false, watermark: null });
+  });
+});
+
 function createService(rpc: ReturnType<typeof vi.fn>) {
   const logger = {
     debug: vi.fn(),
