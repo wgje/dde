@@ -33,6 +33,8 @@ export class FlowDiagramEffectsService {
 
   /** rAF 调度 ID（用于取消） */
   private pendingRafId: number | null = null;
+  private pendingFrameFallback: ReturnType<typeof setTimeout> | null = null;
+  private frameGeneration = 0;
   /** 是否有待处理的图表更新 */
   private diagramUpdatePending = false;
 
@@ -45,21 +47,24 @@ export class FlowDiagramEffectsService {
   scheduleRafDiagramUpdate(tasks: Task[], forceUpdate: boolean, isDestroyed: () => boolean): void {
     if (forceUpdate) this.diagramUpdatePending = true;
     if (this.pendingRafId !== null) return;
+    const generation = ++this.frameGeneration;
     // 【2026-02-25 性能优化】在 NgZone 外部注册 rAF
     // 避免 GoJS diagram 更新操作触发 Angular 变更检测
     this.zone.runOutsideAngular(() => {
-      this.pendingRafId = requestAnimationFrame(() => {
-        this.pendingRafId = null;
+      const apply = () => {
+        if (this.frameGeneration !== generation) return;
+        const forceUpdatePending = this.diagramUpdatePending;
+        this.cancelPendingRaf();
         if (isDestroyed() || !this.diagram.isInitialized) {
-          this.diagramUpdatePending = false;
           return;
         }
         // 使用 untracked 避免在 rAF 回调中读取 signal 时建立新的依赖
         const currentTasks = untracked(() => this.projectState.tasks());
-        const forceUpdatePending = this.diagramUpdatePending;
-        this.diagramUpdatePending = false;
         this.diagram.updateDiagram(currentTasks, forceUpdatePending);
-      });
+      };
+      this.pendingRafId = requestAnimationFrame(apply);
+      // Mobile Chromium can suspend frames while the task projection keeps updating.
+      this.pendingFrameFallback = setTimeout(apply, 100);
     });
   }
 
@@ -68,9 +73,14 @@ export class FlowDiagramEffectsService {
 
   /** 取消待处理的 rAF */
   cancelPendingRaf(): void {
+    this.frameGeneration += 1;
     if (this.pendingRafId !== null) {
       cancelAnimationFrame(this.pendingRafId);
       this.pendingRafId = null;
+    }
+    if (this.pendingFrameFallback !== null) {
+      clearTimeout(this.pendingFrameFallback);
+      this.pendingFrameFallback = null;
     }
     this.diagramUpdatePending = false;
   }

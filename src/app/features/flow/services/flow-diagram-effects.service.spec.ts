@@ -266,6 +266,46 @@ describe('FlowDiagramEffectsService', () => {
     expect(flowCommand.markViewReady).not.toHaveBeenCalled();
   });
 
+  it('applies the newest projected coordinates once when Android stops delivering frames', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const before = createTask('task-a');
+      const after = { ...before, x: 150, y: 75 };
+      projectTasks.set([before]);
+      service.scheduleRafDiagramUpdate(projectTasks(), false, () => false);
+      const delayedFrame = [...rafCallbacks.values()][0]!;
+
+      projectTasks.set([after]);
+      service.scheduleRafDiagramUpdate(projectTasks(), true, () => false);
+      vi.runOnlyPendingTimers();
+      expect(diagram.updateDiagram).toHaveBeenCalledExactlyOnceWith([after], true);
+      expect(rafCallbacks.size).toBe(0);
+
+      delayedFrame(0);
+      expect(diagram.updateDiagram).toHaveBeenCalledTimes(1);
+    } finally {
+      service.cancelPendingRaf();
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not apply a delayed frame or its fallback after the view is torn down', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      service.scheduleRafDiagramUpdate(projectTasks(), true, () => false);
+      const delayedFrame = [...rafCallbacks.values()][0]!;
+      service.cancelPendingRaf();
+      vi.runOnlyPendingTimers();
+      delayedFrame(0);
+
+      expect(diagram.updateDiagram).not.toHaveBeenCalled();
+      expect(service.getPendingRafId()).toBeNull();
+    } finally {
+      service.cancelPendingRaf();
+      vi.useRealTimers();
+    }
+  });
+
   it('does not mark the current project ready when the diagram update returns false or throws', () => {
     diagram.updateDiagram.mockReturnValueOnce(false);
     service.scheduleRafDiagramUpdate(projectTasks(), false, () => false);

@@ -305,6 +305,8 @@ Quarantine preserves the first envelope and adds later same-ID operation/payload
 
 ### Flow 视口仅本地持久化（2026-11-27）
 
+Flow applies the latest task projection on the next animation frame. A one-shot timer also applies the projection if Chromium suspends that frame. The two callbacks share one cancellation boundary, so an update runs once and teardown cancels both callbacks.
+
 生产 projects schema 与现有 RPC serializer 都没有 viewState/scale/position 云端字段。流程图平移、缩放及首次 fit 的 viewport 状态是本地项目元数据：按账号和项目保存本机视口偏好，沿用旧快照中的视口作为回退，平移和缩放不触发完整项目快照写入，不标记实体 dirty、不置 pendingSync、不调度远端全项目保存。真实节点拖动仍是 task position mutation，继续原有 durable outbox/重试同步，不与 viewport 混淆。已有实体 debounce 不取消、不清 dirty，项目/owner 代际变化后旧 viewport 回调拒绝写入。视口随离线快照保留，可导出和按原项目 ID 恢复；本变更不声称新增云端视口同步，也不修复真实实体写缺 operationId 的剩余谱系问题。
 
 ## Durable project-save write plans (2026-11-28)
