@@ -104,6 +104,8 @@ Mobile behavior is a hard architectural boundary:
 - GoJS diagrams must be destroyed and recreated across view transitions.
 - A hidden live diagram under `visibility:hidden` is not allowed.
 
+The lazy startup tier orchestrator retains a workspace handoff reported before initialization. After initialization, P1 warms the interaction layer and P2 starts synchronization through its existing readiness rules. This ensures an already rendered workspace can register task settlement notifications even when workspace handoff completes before the startup controller loads.
+
 ## Flow Graph Architecture
 
 GoJS rendering is isolated in the Flow feature. The event path is:

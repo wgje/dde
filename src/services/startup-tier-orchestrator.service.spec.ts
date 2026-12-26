@@ -78,6 +78,23 @@ describe('StartupTierOrchestratorService', () => {
     expect(service.isTierReady('p1')).toBe(true);
   });
 
+  it('retains an early workspace handoff until the lazy startup tier initializes', async () => {
+    service.markHandoffReady();
+    service.markAuthReady();
+    await service.triggerNow('p1', 'manual');
+
+    expect(service.isTierReady('p0')).toBe(false);
+    expect(service.isTierReady('p1')).toBe(false);
+    expect(service.isTierReady('p2')).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(STARTUP_PERF_CONFIG.P2_SYNC_MIN_VISIBLE_MS + 1);
+    service.initialize();
+
+    expect(service.isTierReady('p0')).toBe(true);
+    expect(service.isTierReady('p1')).toBe(true);
+    expect(service.isTierReady('p2')).toBe(true);
+  });
+
   it('p2 需要 handoff 与 auth ready 才能就绪', async () => {
     service.initialize();
 
