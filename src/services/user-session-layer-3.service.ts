@@ -2,12 +2,16 @@ import { AUTH_CONFIG } from '../config/auth.config';
 import { FEATURE_FLAGS } from '../config/feature-flags.config';
 import { Project } from '../models';
 import { isBrowserNetworkSuspendedWindow } from '../utils/browser-network-suspension';
+import { withTimeout } from '../utils/timeout';
 import type { ResumeRecoveryProbe } from './sync-coordinator.service';
 
 import { UserSessionLayer2 } from './user-session-layer-2.service';
 import { type BackgroundActiveProjectPreflightResult, type BackgroundCurrentProjectSyncResult, type BackgroundSyncProbeStageResult, type ProjectListMetadataRow, type ProjectListMetadataUpdateResult, type SessionGuardContext } from './user-session-base.service';
 
+type ProjectRouteAccessDecision = 'accessible' | 'missing' | 'unconfirmed';
+
 export abstract class UserSessionLayer3 extends UserSessionLayer2 {
+  private readonly projectRouteAccessInFlight = new Map<string, Promise<ProjectRouteAccessDecision>>();
 
 
   protected mergeRemoteProjectListMetadata(
@@ -329,11 +333,12 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
     userId: string,
     sessionGuard?: SessionGuardContext,
     manifestWatermark?: string | null,
+    forceRefresh = false,
   ): Promise<Set<string>> {
     const resultGuard = sessionGuard ?? this.captureCurrentSessionGuard();
     const scopeKey = this.buildProjectListMetadataSyncScopeKey(userId, sessionGuard, manifestWatermark);
     if (
-      this.projectListMetadataSyncLastCompletedScopeKey === scopeKey
+      !forceRefresh && this.projectListMetadataSyncLastCompletedScopeKey === scopeKey
       && this.projectListMetadataSyncLastResult
     ) {
       return new Set(this.projectListMetadataSyncLastResult);
@@ -375,18 +380,69 @@ export abstract class UserSessionLayer3 extends UserSessionLayer2 {
   }
 
 
+  verifyProjectRouteAccess(projectId: string): Promise<ProjectRouteAccessDecision> {
+    const session = this.captureCurrentSessionGuard();
+    const userId = session.userId;
+    if (!userId || userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
+      return Promise.resolve(this.isProjectAuthoritativelyAccessible(projectId) ? 'accessible' : 'missing');
+    }
+    if (isBrowserNetworkSuspendedWindow() || this.supabase.isOfflineMode()) {
+      return Promise.resolve('unconfirmed');
+    }
+
+    const key = JSON.stringify([session.generation, userId, projectId]);
+    const existing = this.projectRouteAccessInFlight.get(key);
+    if (existing) return existing;
+
+    const request = withTimeout(this.readProjectRouteAccess(projectId, userId, session), { timeout: 'QUICK' })
+      .then((probe): ProjectRouteAccessDecision => {
+        if (!this.isSessionGuardCurrent(session)) return 'unconfirmed';
+        if (this.isProjectAuthoritativelyAccessible(projectId)) return 'accessible';
+        if (!probe || probe.projectId !== projectId) return 'unconfirmed';
+        if (!probe.accessible) {
+          this.projectRouteDenial.set({ projectId, session, expiresAt: Date.now() + 30_000 });
+          return 'missing';
+        }
+
+        if (this.projectRouteDenial()?.projectId === projectId) this.projectRouteDenial.set(null);
+        this.setProjectAuthoritativeAccessibility(projectId, true);
+        if (!this.projectState.getProject(projectId)) {
+          void this.ensureProjectListMetadataSynced(userId, session, undefined, true).catch(() => undefined);
+        }
+        return 'accessible';
+      })
+      .catch((): ProjectRouteAccessDecision => 'unconfirmed')
+      .finally(() => this.projectRouteAccessInFlight.delete(key));
+    this.projectRouteAccessInFlight.set(key, request);
+    return request;
+  }
+
+  private async readProjectRouteAccess(projectId: string, userId: string, session: SessionGuardContext) {
+    if (!(await this.isSupabaseSessionCurrentForUser(userId, 'project-route:before-probe'))
+      || !this.isSessionGuardCurrent(session)) return null;
+    const probe = await this.syncCoordinator.getAccessibleProjectProbe(projectId);
+    if (!probe || !this.isSessionGuardCurrent(session)
+      || !(await this.isSupabaseSessionCurrentForUser(userId, 'project-route:after-probe'))) return null;
+    return probe;
+  }
+
   refreshCatalogForUnresolvedProjectRoute(projectId: string): void {
     const userId = this.currentUserId();
     if (!userId || userId === AUTH_CONFIG.LOCAL_MODE_USER_ID
       || this.canAuthoritativelyRejectProjectRoute()
       || this.isProjectAuthoritativelyAccessible(projectId)
       || this.projectState.getProject(projectId)
-      || this.projectListMetadataSyncInFlight
       || isBrowserNetworkSuspendedWindow()) return;
 
-    void this.ensureProjectListMetadataSynced(userId, this.captureCurrentSessionGuard()).catch(error => {
-      this.logger.debug('等待项目清单确认深链接', { error });
-    });
+    const session = this.captureCurrentSessionGuard();
+    const catalog = this.projectListMetadataSyncInFlight ?? this.ensureProjectListMetadataSynced(userId, session);
+    void catalog.then(() => {
+      if (this.isSessionGuardCurrent(session) && this.canAuthoritativelyRejectProjectRoute()
+        && !this.isProjectAuthoritativelyAccessible(projectId)) {
+        return this.verifyProjectRouteAccess(projectId);
+      }
+      return undefined;
+    }).catch(error => this.logger.debug('等待项目清单确认深链接', { error }));
   }
 
   protected async runProjectListMetadataPrime(userId: string, sessionGuard?: SessionGuardContext): Promise<void> {

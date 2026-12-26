@@ -222,6 +222,25 @@ describe('WorkspaceShellRouteSyncController', () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
+  it('waits for denial of the routed project itself before redirecting', () => {
+    let deniedProject = 'other-project';
+    const canReject = vi.fn((projectId: string) => projectId === deniedProject);
+    const { controller, navigate, switchActiveProject } = createController({
+      route: () => routeWithDeepestProject('project-9'),
+      canAuthoritativelyRejectProjectRoute: canReject,
+      isProjectAuthoritativelyAccessible: () => false,
+    });
+
+    controller.syncStateFromRoute();
+    expect(canReject).toHaveBeenCalledWith('project-9');
+    expect(navigate).not.toHaveBeenCalled();
+    expect(switchActiveProject).not.toHaveBeenCalled();
+
+    deniedProject = 'project-9';
+    controller.syncStateFromRoute();
+    expect(navigate).toHaveBeenCalledExactlyOnceWith(['/projects']);
+  });
+
   it('redirects to the project list after authoritative rejection of a missing project', () => {
     const { controller, navigate, switchActiveProject } = createController({
       route: () => routeWithDeepestProject('project-9'),
