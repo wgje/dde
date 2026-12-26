@@ -261,7 +261,7 @@ npm run test:e2e
 
 - Retirement keeps an acknowledged durable receipt so an old localStorage mirror cannot resurrect a completed decision. Pending reads/counts omit acknowledged records; safety exports explicitly include them. New actual conflict saves reopen pending status. Identical late snapshot content is coalesced across observation timestamps without dropping distinct edits.
 
-- RetryQueue 删除保护在 IndexedDB 提交后仍核对镜像。实际缺失的镜像可通过非 fallback 回读。读取失败、无法解析或版本未知时保留原始证据和 pending fence，并记录 `retry-queue.mirror-envelope-unreadable`。
+- RetryQueue 删除保护在 IndexedDB 提交后仍核对镜像。实际缺失的镜像可通过非 fallback 回读。读取失败、无法解析、版本未知或队列 ID 缺失或重复时保留原始证据和 pending fence，并记录 `retry-queue.mirror-envelope-unreadable`。
 - fallback 提升必须与 save 共用同一 IndexedDB readwrite 事务的重读/合并边界；只有 transaction.oncomplete 后才能清镜像。回归覆盖提升跨 complete 竞态及 put success 后事务 abort，禁止旧镜像覆盖完成凭据。
 
 - fallback 迁移后的 getConflict/getAllConflicts 返回值必须基于事务后持久状态重新合并，避免数据库已退役但界面仍收到迁移前 handoff；单条和列表都覆盖完成竞态。

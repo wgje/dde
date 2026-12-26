@@ -438,7 +438,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(this.STORAGE_KEY);
     if (raw === null) return [];
-    return this.parseLocalStorageEnvelope(raw, { logErrors: false })?.items ?? null;
+    const envelope = this.parseLocalStorageEnvelope(raw, { logErrors: false });
+    return envelope && this.validateStorageQueueIds(envelope.items) ? envelope.items : null;
   }
 
   protected canReserveAgainstLocalStorageMirror(selected: readonly PersistedRetryQueueItem[]): boolean {
@@ -914,6 +915,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     // A proof that is still unresolved, or was replaced by a concurrent writer,
     // is evidence and must not be overwritten by this IDB success path.
     if (!envelope || envelope.idbFallbackProof !== undefined) return true;
+    if ((recovery?.tokens.size || pendingRemovalIds?.size) && !this.validateStorageQueueIds(envelope.items)) return true;
     if (!this.localStorageMirrorMatchesObservedPredecessor(
       envelope, previousDurableOperations, previousDurablePayloads,
     )) {
@@ -2539,7 +2541,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     if (!preserved.has(key)) preserved.set(key, item);
   }
 
-  private validateStorageQueueIds(items: readonly RetryQueueItem[]): boolean {
+  private validateStorageQueueIds(items: readonly Pick<RetryQueueItem, 'id'>[]): boolean {
     const ids = new Set<string>();
     for (const item of items) {
       if (!item || typeof item !== 'object' || typeof item.id !== 'string' || item.id.length === 0) return false;
@@ -2619,7 +2621,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     } catch {
       envelope = null;
     }
-    if (!envelope) {
+    if (!envelope || !this.validateStorageQueueIds(envelope.items)) {
       reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
         failurePath: 'retry-queue.mirror-envelope-unreadable' });
       return false;

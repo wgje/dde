@@ -1150,6 +1150,7 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
   it.each([
     { raw: '{"version":', confirmed: false },
     { raw: '{"version":999,"items":[]}', confirmed: false },
+    { raw: JSON.stringify({ version: 1, items: [17] }), confirmed: false },
     { raw: null, confirmed: true },
   ])('distinguishes a missing mirror from an unreadable one after IDB commit ($raw)', async ({ raw, confirmed }) => {
     const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
@@ -1176,6 +1177,15 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
     const fences = harness.service.getOwnerRetryQueueRemovalFenceSnapshot(OWNER).records;
     expect(fences).toMatchObject([{ queueId: removed.id, state: confirmed ? 'settled' : 'pending' }]);
     expect(harness.handler.pushTask).not.toHaveBeenCalled();
+
+    if (!confirmed) {
+      const restarted = await restartWithInterruptedRemoval(harness);
+      expect(restarted.service.getOwnerItemsSnapshot(OWNER)).toEqual({ status: 'unknown' });
+      expect(restarted.service.getOwnerRetryQueueRemovalFenceSnapshot(OWNER).records)
+        .toMatchObject([{ queueId: removed.id, state: 'pending' }]);
+      expect(localStorage.getItem(RETRY_QUEUE_LOCAL_STORAGE_KEY)).toBe(raw);
+      expect(restarted.handler.pushTask).not.toHaveBeenCalled();
+    }
   });
 
   it('confirms removal when a different operation commits before the IDB readback', async () => {
