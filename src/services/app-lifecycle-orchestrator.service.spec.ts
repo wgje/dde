@@ -63,6 +63,7 @@ describe('AppLifecycleOrchestratorService', () => {
     warning: ReturnType<typeof vi.fn>;
   };
   let mockSentry: {
+    traceOperation: ReturnType<typeof vi.fn>;
     addBreadcrumb: ReturnType<typeof vi.fn>;
     setMeasurement: ReturnType<typeof vi.fn>;
     recordMetricDistribution: ReturnType<typeof vi.fn>;
@@ -156,6 +157,7 @@ describe('AppLifecycleOrchestratorService', () => {
     };
 
     mockSentry = {
+      traceOperation: vi.fn((_options: unknown, callback: () => unknown) => callback()),
       addBreadcrumb: vi.fn(),
       setMeasurement: vi.fn(),
       recordMetricDistribution: vi.fn(),
@@ -293,6 +295,17 @@ describe('AppLifecycleOrchestratorService', () => {
   it('should only do lightweight checks for quick resume', async () => {
     await service.triggerResume('visibility-quick');
 
+    expect(mockSentry.traceOperation).toHaveBeenNthCalledWith(1, {
+      name: 'app.resume',
+      op: 'app.resume',
+      parentSpan: null,
+      forceTransaction: true,
+      attributes: { 'nanoflow.resume.reason': 'visibility-quick' },
+    }, expect.any(Function));
+    expect(mockSentry.traceOperation).toHaveBeenNthCalledWith(2, {
+      name: 'app.resume.interaction_ready',
+      op: 'app.resume.phase',
+    }, expect.any(Function));
     expect(mockSessionManager.validateOrRefreshOnResume).toHaveBeenCalledTimes(1);
     expect(mockSimpleSync.recoverAfterResume).toHaveBeenCalledTimes(1);
     expect(mockSimpleSync.recoverAfterResume).toHaveBeenCalledWith('visibility-quick', expect.objectContaining({

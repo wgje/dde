@@ -185,7 +185,13 @@ export class AppLifecycleOrchestratorService {
     }
     this.deferredResume.clear();
     this.activeResumeReason = reason;
-    this.resumePromise = this.executeResume(reason);
+    this.resumePromise = this.sentryLazyLoader.traceOperation({
+      name: 'app.resume',
+      op: 'app.resume',
+      parentSpan: null,
+      forceTransaction: true,
+      attributes: { 'nanoflow.resume.reason': reason },
+    }, () => this.executeResume(reason));
     const currentResumePromise = this.resumePromise;
 
     try {
@@ -429,7 +435,10 @@ export class AppLifecycleOrchestratorService {
     if (sessionGate) return sessionGate;
 
     this.kickPendingPersistRecovery(reason);
-    const interactionReadyMs = await this.runInteractionReadyRecovery(reason, recoveryTicket, perfPrefix);
+    const interactionReadyMs = await this.sentryLazyLoader.traceOperation({
+      name: 'app.resume.interaction_ready',
+      op: 'app.resume.phase',
+    }, () => this.runInteractionReadyRecovery(reason, recoveryTicket, perfPrefix));
     if (!this.isResumeExecutionCurrent(recoveryTicket)) {
       return { deferred: false, interactionReadyMs };
     }
