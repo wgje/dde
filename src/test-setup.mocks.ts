@@ -188,7 +188,7 @@ const sentryMock = (() => {
     withStreamedSpan: vi.fn(callback => callback),
     replayIntegration: vi.fn(() => ({})),
     ErrorBoundary: vi.fn(({ children }: { children: unknown }) => children),
-    TraceService: class MockTraceService {},
+    TraceService: class MockTraceService { ngOnDestroy = vi.fn(); },
   };
 })();
 

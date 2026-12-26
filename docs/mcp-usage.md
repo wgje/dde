@@ -125,7 +125,7 @@ Official references: [Angular Source Maps](https://docs.sentry.io/platforms/java
 
 #### Streamed Spans, sampling, and context correlation
 
-`@sentry/angular` is pinned to `10.77.1`; streamed Spans require `>=10.66.0`. `spanStreamingIntegration()` and `traceLifecycle: 'stream'` let background fetch and business operations emit root Spans without recording `no_parent_span`. `SentryLazyLoaderService.traceOperation()` creates root-capable Spans for operations such as `sync.retry_queue`. Streamed spans are sanitized by `beforeSendSpan` through `withStreamedSpan`.
+`@sentry/angular` is pinned to `10.77.1`; streamed Spans require `>=10.66.0`. `spanStreamingIntegration()` and `traceLifecycle: 'stream'` let background fetch and business operations emit root Spans without recording `no_parent_span`. `SentryLazyLoaderService.traceOperation()` creates root-capable Spans for operations such as `sync.retry_queue`. Streamed spans are sanitized by `beforeSendSpan` through `withStreamedSpan`. The lazy loader creates the Angular SDK `TraceService` after initialization. For a browser navigation check, wait for Sentry to initialize, change an Angular route, and use `search_traces` to verify the `navigation` root and routing child for the deployed release.
 
 Sampling is flow-specific through `tracesSampler`: page load and navigation use 50%, recovery, retry, and manual sync use 100%, Supabase/API requests use 25%, ordinary work uses 5%, and static resource spans are ignored. `inheritOrSampleWith()` preserves an existing distributed trace decision. Supabase span names are normalized to origin plus stable resource route, with identifiers, query values, and payload fields removed before transmission.
 
