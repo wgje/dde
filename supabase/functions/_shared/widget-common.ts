@@ -93,6 +93,7 @@ const ALLOWED_ORIGINS: string[] = (() => {
     return envOrigins.split(',').map(origin => origin.trim()).filter(Boolean);
   }
   return [
+    'https://dde-eight.vercel.app',
     'https://nanoflow.app',
     'https://nanoflow.pages.dev',  // Cloudflare canonical writable origin
     'http://localhost:3020',
@@ -101,6 +102,7 @@ const ALLOWED_ORIGINS: string[] = (() => {
   ];
 })();
 
+const VERCEL_PREVIEW_PREFIX = 'dde-';
 const ALLOW_PREVIEW_ORIGINS = Deno.env.get('ALLOW_PREVIEW_ORIGINS') === 'true';
 
 export const DEFAULT_WIDGET_CAPABILITIES: WidgetCapabilityConfig = {
@@ -647,8 +649,15 @@ export function getCorsHeaders(
     } else {
       try {
         const parsed = new URL(origin);
+        // Vercel 预览
+        if (ALLOW_PREVIEW_ORIGINS
+          && parsed.protocol === 'https:'
+          && parsed.hostname.startsWith(VERCEL_PREVIEW_PREFIX)
+          && parsed.hostname.endsWith('.vercel.app')) {
+          isAllowed = true;
+        }
         // Cloudflare Pages PR preview：*.nanoflow.pages.dev
-        if (ALLOW_PREVIEW_ORIGINS && parsed.protocol === 'https:'
+        if (!isAllowed && ALLOW_PREVIEW_ORIGINS && parsed.protocol === 'https:'
           && parsed.hostname.endsWith('.nanoflow.pages.dev')) {
           isAllowed = true;
         }
