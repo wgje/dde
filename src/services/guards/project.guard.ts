@@ -188,10 +188,9 @@ export const projectExistsGuard: CanActivateFn = async (route: ActivatedRouteSna
     || (beforePrehydrate.userId !== null && beforePrehydrate.userId !== sessionContext.userId)) {
     return false;
   }
-  const isSessionCurrent = () => isProjectGuardSessionCurrent(
-    dependencies.userSession,
-    sessionContext,
-  );
+  const navigationId = dependencies.router.getCurrentNavigation()?.id;
+  const isSessionCurrent = () => isProjectGuardSessionCurrent(dependencies.userSession, sessionContext)
+    && (navigationId === undefined || dependencies.router.getCurrentNavigation()?.id === navigationId);
   const context = { ...dependencies, projectId, isSessionCurrent };
   const dataResult = await ensureDataAvailable(
     dependencies.projectState,

@@ -30,6 +30,7 @@ describe('projectExistsGuard', () => {
     isSessionContextCurrent: ReturnType<typeof vi.fn>;
   };
   let routerMock: {
+    getCurrentNavigation: ReturnType<typeof vi.fn>;
     navigate: ReturnType<typeof vi.fn>;
   };
   let toastMock: {
@@ -69,6 +70,7 @@ describe('projectExistsGuard', () => {
     };
 
     routerMock = {
+      getCurrentNavigation: vi.fn().mockReturnValue({ id: 1 }),
       navigate: vi.fn().mockResolvedValue(true),
     };
 
@@ -290,6 +292,24 @@ describe('projectExistsGuard', () => {
       expect(captureMessage).not.toHaveBeenCalled();
     },
   );
+
+  it('ignores a late denial after another navigation starts', async () => {
+    projectStateMock.projects.mockReturnValue([{ id: 'other-project' }]);
+    userSessionMock.isProjectAuthoritativelyAccessible.mockReturnValue(false);
+    let resolveProof!: (result: 'missing') => void;
+    userSessionMock.verifyProjectRouteAccess.mockImplementation(() => new Promise(resolve => { resolveProof = resolve; }));
+    const route = { params: { projectId: 'old-link' } } as unknown as ActivatedRouteSnapshot;
+    const state = { url: '/projects/old-link/flow' } as RouterStateSnapshot;
+    const checking = TestBed.runInInjectionContext(() => projectExistsGuard(route, state));
+    await vi.waitFor(() => expect(userSessionMock.verifyProjectRouteAccess).toHaveBeenCalledOnce());
+
+    routerMock.getCurrentNavigation.mockReturnValue({ id: 2 });
+    resolveProof('missing');
+    await expect(checking).resolves.toBe(false);
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+    expect(toastMock.error).not.toHaveBeenCalled();
+    expect(captureMessage).not.toHaveBeenCalled();
+  });
 
   it('waits for the target catalog entry even when another project is already loaded', async () => {
     vi.useFakeTimers();
