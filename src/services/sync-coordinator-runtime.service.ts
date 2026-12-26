@@ -16,11 +16,15 @@ import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { TabSyncService } from './tab-sync.service';
 import { AuthService } from './auth.service';
 import { getRemainingBrowserNetworkResumeDelayMs, isBrowserNetworkSuspendedWindow } from '../utils/browser-network-suspension';
+import { pushStartupTrace } from '../utils/startup-trace';
+
+const TASK_TAB_REFRESH_RETRY_DELAYS_MS = [1_000, 3_000] as const;
 
 interface TaskTabRefreshIntent {
   readonly projectId: string;
   readonly ownerUserId: string;
   readonly authFence: string;
+  readonly readFailures: number;
 }
 
 interface TaskTabRefreshCallbacks {
@@ -113,14 +117,17 @@ export class SyncCoordinatorRuntimeService {
     const schedule = () => this.queueTaskTabRefresh(hasPendingChangesForProject, taskRefresh.refreshActiveProject);
     this.scheduleTaskTabRefresh = schedule;
     this.tabSync.setOnTaskDataSyncedCallback((projectId, ownerUserId) => {
-      const intent = { projectId, ownerUserId, authFence: this.authService.captureAuthIdentityFence() };
-      if (!this.isTaskTabRefreshCurrent(intent)) return;
+      const intent = { projectId, ownerUserId, authFence: this.authService.captureAuthIdentityFence(), readFailures: 0 };
+      const current = this.isTaskTabRefreshCurrent(intent);
+      pushStartupTrace('tab_sync.task_hint_received', { current });
+      if (!current) return;
       this.taskTabRefreshIntent = intent;
       schedule();
     });
     const unsubscribeQueue = this.actionQueue.subscribeToQueueSettled(summary => {
       const settled = summary.settledTaskProjects;
       if (!settled) return;
+      pushStartupTrace('tab_sync.task_projects_settled', { count: settled.projectIds.length });
       for (const projectId of settled.projectIds) {
         this.tabSync.notifyTaskDataSynced(projectId, settled.ownerUserId);
       }
@@ -167,19 +174,32 @@ export class SyncCoordinatorRuntimeService {
       this.taskTabRefreshIntent = null;
       return null;
     }
-    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return null;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return null;
-    return hasPending(intent.projectId) || this.changeTracker.hasProjectChanges(intent.projectId) ? null : intent;
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      pushStartupTrace('tab_sync.task_refresh_deferred', { reason: 'hidden' });
+      return null;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      pushStartupTrace('tab_sync.task_refresh_deferred', { reason: 'offline' });
+      return null;
+    }
+    if (hasPending(intent.projectId) || this.changeTracker.hasProjectChanges(intent.projectId)) {
+      pushStartupTrace('tab_sync.task_refresh_deferred', { reason: 'pending-local-writes' });
+      return null;
+    }
+    return intent;
   }
 
   private queueTaskTabRefresh(
     hasPending: (projectId: string) => boolean, refresh: TaskTabRefreshCallbacks['refreshActiveProject'],
   ): void {
-    if (this.taskTabRefreshRunning || this.taskTabRefreshTimer !== null || !this.readyTaskTabRefresh(hasPending)) return;
+    if (this.taskTabRefreshRunning || this.taskTabRefreshTimer !== null) return;
+    const intent = this.readyTaskTabRefresh(hasPending);
+    if (!intent) return;
+    const retryDelayMs = TASK_TAB_REFRESH_RETRY_DELAYS_MS[intent.readFailures - 1] ?? 150;
     this.taskTabRefreshTimer = setTimeout(() => {
       this.taskTabRefreshTimer = null;
       void this.runTaskTabRefresh(hasPending, refresh);
-    }, Math.max(150, getRemainingBrowserNetworkResumeDelayMs() + 50));
+    }, Math.max(retryDelayMs, getRemainingBrowserNetworkResumeDelayMs() + 50));
   }
 
   private async runTaskTabRefresh(
@@ -196,18 +216,28 @@ export class SyncCoordinatorRuntimeService {
     this.taskTabRefreshIntent = null;
     this.taskTabRefreshRunning = true;
     let waitForPendingWrites = false;
+    let retryRead = false;
+    pushStartupTrace('tab_sync.task_refresh_started');
     try {
       const result = await refresh();
-      if (result.skippedReason === 'pending-local-writes' && this.scheduleTaskTabRefresh === schedule
-        && !this.taskTabRefreshIntent && this.isTaskTabRefreshCurrent(intent)) {
-        this.taskTabRefreshIntent = intent;
-        waitForPendingWrites = true;
-      }
+      waitForPendingWrites = result.skippedReason === 'pending-local-writes';
+      retryRead = result.skippedReason === 'remote-project-missing'
+        || result.skippedReason === 'tombstone-query-incomplete'
+        || result.skippedReason === 'local-project-changed-during-refresh';
     } catch (error) {
+      retryRead = true;
       this.logger.warn('其他标签页任务同步后的项目刷新失败', { error });
     } finally {
       this.taskTabRefreshRunning = false;
-      if (!waitForPendingWrites) this.scheduleTaskTabRefresh?.();
+      const canRetry = retryRead && intent.readFailures < TASK_TAB_REFRESH_RETRY_DELAYS_MS.length;
+      if ((waitForPendingWrites || canRetry) && this.scheduleTaskTabRefresh === schedule
+        && !this.taskTabRefreshIntent && this.isTaskTabRefreshCurrent(intent)) {
+        this.taskTabRefreshIntent = waitForPendingWrites ? intent : { ...intent, readFailures: intent.readFailures + 1 };
+      }
+      pushStartupTrace('tab_sync.task_refresh_finished', { waitForPendingWrites, retryRead, canRetry });
+      if (!waitForPendingWrites || this.taskTabRefreshIntent !== intent) {
+        this.scheduleTaskTabRefresh?.();
+      }
     }
   }
 

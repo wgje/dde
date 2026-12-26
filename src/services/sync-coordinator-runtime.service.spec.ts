@@ -287,6 +287,44 @@ describe('SyncCoordinatorRuntimeService', () => {
     }
   });
 
+  it('retries an inconclusive peer read without requiring another tab notification', async () => {
+    vi.useFakeTimers();
+    const { service, setOnTaskDataSyncedCallback } = createRuntimeHarness();
+    const refreshActiveProject = vi.fn()
+      .mockResolvedValueOnce({ skippedReason: 'remote-project-missing' })
+      .mockResolvedValue({ refreshed: true });
+    try {
+      service.setupTabSyncLocalRefresh(() => false, {
+        refreshActiveProject,
+        subscribeToPendingWrites: () => () => {},
+      });
+      setOnTaskDataSyncedCallback.mock.calls[0][0]('project-a', 'user-1');
+      await vi.advanceTimersByTimeAsync(2500);
+      expect(refreshActiveProject).toHaveBeenCalledTimes(2);
+    } finally {
+      service.teardownTabSyncLocalRefresh();
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds retries for a permanently unavailable peer read', async () => {
+    vi.useFakeTimers();
+    const { service, setOnTaskDataSyncedCallback } = createRuntimeHarness();
+    const refreshActiveProject = vi.fn().mockResolvedValue({ skippedReason: 'remote-project-missing' });
+    try {
+      service.setupTabSyncLocalRefresh(() => false, {
+        refreshActiveProject,
+        subscribeToPendingWrites: () => () => {},
+      });
+      setOnTaskDataSyncedCallback.mock.calls[0][0]('project-a', 'user-1');
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(refreshActiveProject).toHaveBeenCalledTimes(3);
+    } finally {
+      service.teardownTabSyncLocalRefresh();
+      vi.useRealTimers();
+    }
+  });
+
   it('broadcasts only the task projects in a confirmed owner settlement summary', () => {
     const { service, subscribeToQueueSettled, notifyTaskDataSynced } = createRuntimeHarness();
     try {
