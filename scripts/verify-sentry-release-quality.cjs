@@ -573,6 +573,9 @@ if (require.main === module) {
 
 module.exports = {
   ALLOWED_DROP_REASONS,
+  CORE_WEB_VITAL_NAMES,
+  apiUrl,
+  requestJson,
   columnsToRecords,
   extractExceptionValues,
   resolveOptions,

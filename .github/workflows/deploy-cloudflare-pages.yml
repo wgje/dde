@@ -501,6 +501,17 @@ jobs:
           fi
           node scripts/verify-sentry-release-quality.cjs
 
+      - name: Measure Sentry real-user Web Vitals coverage
+        if: ${{ !cancelled() && env.DEPLOYMENT_TARGET == 'production' && steps.deploy.outputs.deploy_url != '' }}
+        env:
+          SENTRY_RELEASE_READ_TOKEN: ${{ secrets.SENTRY_RELEASE_READ_TOKEN }}
+          SENTRY_ORG: dde-tj
+          SENTRY_PROJECT: nanoflow
+          SENTRY_RELEASE: ${{ github.sha }}
+          SENTRY_DIST: ${{ env.DEPLOYMENT_TARGET }}
+          SENTRY_MIN_WEB_VITAL_SAMPLES: '20'
+        run: node scripts/report-sentry-real-user-performance.cjs
+
       - name: Upload Sentry release quality receipt
         if: always() && env.DEPLOYMENT_TARGET == 'production'
         uses: actions/upload-artifact@v7
@@ -508,6 +519,7 @@ jobs:
           name: sentry-release-quality-production-${{ github.sha }}
           path: |
             .tmp/sentry-release-quality.receipt.json
+            .tmp/sentry-real-user-performance.json
             .tmp/sentry-release-acceptance.png
           if-no-files-found: ignore
           retention-days: 30

@@ -7,7 +7,13 @@ import type { RetryQueueSliceResult } from './retry-queue.types';
 
 interface RetryQueueTelemetryReporter {
   traceOperation<T>(
-    options: { name: string; op: string; attributes?: Record<string, string | number | boolean> },
+    options: {
+      name: string;
+      op: string;
+      attributes?: Record<string, string | number | boolean>;
+      forceTransaction?: boolean;
+      parentSpan?: null;
+    },
     callback: () => T,
   ): T;
   recordMetricDistribution(
@@ -34,6 +40,7 @@ export async function runObservedRetryQueueRound(
       {
         name: 'sync.retry_queue',
         op: 'sync.round',
+        ...(manualTrigger ? { forceTransaction: true, parentSpan: null } : {}),
         attributes: {
           'nanoflow.sync.trigger': trigger,
           'nanoflow.sync.manual': manualTrigger,

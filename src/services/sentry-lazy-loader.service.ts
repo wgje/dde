@@ -29,6 +29,7 @@ interface SentryModule {
   replayIntegration: typeof import('@sentry/angular').replayIntegration;
   makeBrowserOfflineTransport: typeof import('@sentry/angular').makeBrowserOfflineTransport;
   makeFetchTransport: typeof import('@sentry/angular').makeFetchTransport;
+  startNewTrace: typeof import('@sentry/angular').startNewTrace;
   captureException: typeof import('@sentry/angular').captureException;
   captureMessage: typeof import('@sentry/angular').captureMessage;
   startSpan: typeof import('@sentry/angular').startSpan;
@@ -941,13 +942,16 @@ export class SentryLazyLoaderService {
   ): T {
     const sentry = this.sentryModule();
     if (!sentry || this.disposed) return callback();
-    return sentry.startSpan({
+    const start = () => sentry.startSpan({
       name: options.name,
       op: options.op,
       attributes: options.attributes,
       forceTransaction: options.forceTransaction,
       parentSpan: options.parentSpan,
     }, callback);
+    // A null parent clears the active span, while startNewTrace also resets
+    // propagation and sampling inherited from the previous browser trace.
+    return options.parentSpan === null ? sentry.startNewTrace(start) : start();
   }
 
   /**
