@@ -1084,7 +1084,7 @@ describe('DisasterBackupService', () => {
     expect(localStorage.getItem(key)).toBe(raw);
   });
 
-  it('exports a recovered removal as historical evidence with its settled fence', async () => {
+  it.each(['unconfirmed-local-removal', 'expired'])('exports a %s removal as historical evidence with its settled fence', async reason => {
     const owner = 'user-1';
     const item: RetryQueueItem = {
       id: crypto.randomUUID(),
@@ -1109,7 +1109,7 @@ describe('DisasterBackupService', () => {
     const key = buildRetryQueueRemovalFenceStorageKey(fence);
     const reviewKey = 'nanoflow.retry-queue.legacy-review.' + owner;
     const review = {
-      item, ownerUserId: owner, reason: 'unconfirmed-local-removal',
+      item, ownerUserId: owner, reason,
       quarantinedAt: new Date().toISOString(),
     };
     const rawFence = JSON.stringify(fence);

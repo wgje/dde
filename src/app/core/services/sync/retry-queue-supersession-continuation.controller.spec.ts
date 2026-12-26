@@ -11,7 +11,7 @@ function item(id: string, retryCount = 0): RetryQueueItem {
     data: { id: `entity-${id}` } as RetryQueueItem['data'],
     projectId: 'project-a',
     retryCount,
-    createdAt: 1,
+    createdAt: Date.now(),
     sourceUserId: 'owner-a',
     operationId: `op-${id}`,
   };

@@ -739,7 +739,10 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       if (typeof localStorage === 'undefined') return true;
       if (!this.saveToLocalStorageWithFinalReport({}, boundary, session)) return false;
       if (!this.isSupersessionContextCurrent(token, ownerUserId, signal)) return false;
-      if (!verify(this.loadFromLocalStorage())) {
+      // Verify the exact mirror write. Loading the executable queue can
+      // archive and filter an expired row while its reservations are being cleared.
+      const mirror = this.readLocalStorageEnvelope({ logErrors: false });
+      if (!mirror || !verify(mirror.items)) {
         reportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
         return false;
       }

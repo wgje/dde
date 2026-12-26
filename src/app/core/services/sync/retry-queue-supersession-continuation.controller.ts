@@ -6,6 +6,7 @@
  * affected entity or project so unrelated entities keep draining. Retry budget
  * (retryCount) and queue metadata are never touched here.
  */
+import { SYNC_CONFIG } from '../../../../config/sync.config';
 import type { LeaseHandle } from '../../../../services/sync-writer-lease.service';
 import type { RetryQueueSupersessionReplayDecision } from './retry-queue-action-queue-supersession.controller';
 import type { RetryQueueItem, RetryQueueSliceRuntime } from './retry-queue.types';
@@ -58,7 +59,14 @@ export class RetryQueueSupersessionContinuationController {
     if (decision === 'proceed') return { outcome: 'proceed', item };
     if (decision === 'proceed-after-clear') {
       runtime.generation = this.options.getQueueViewGeneration();
-      return { outcome: 'proceed', item: this.options.findPersistedItem(item.id) ?? item };
+      const persisted = this.options.findPersistedItem(item.id) ?? item;
+      if (!persisted.actionQueueSupersessions?.length
+        && Date.now() - persisted.createdAt > SYNC_CONFIG.MAX_RETRY_ITEM_AGE) {
+        // Let the next slice archive the newly unreserved row from its durable preimage.
+        runtime.stoppedByBudget = true;
+        return { outcome: 'break', item: persisted };
+      }
+      return { outcome: 'proceed', item: persisted };
     }
     if (decision === 'defer') {
       runtime.stoppedByBudget = true;
