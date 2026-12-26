@@ -29,6 +29,8 @@ function response(value: unknown): Response {
 function createFixture(options: {
   vitals?: string[];
   vitalSamples?: number;
+  sampledRawVitals?: boolean;
+  vitalCountConfidence?: 'high' | 'low';
   foreignProbeFirst?: boolean;
   untaggedProbeLog?: boolean;
   contradictoryProbeLog?: boolean;
@@ -152,7 +154,33 @@ function createFixture(options: {
       }] });
     }
     if (dataset === 'tracemetrics') {
-      return response({ data: vitals.flatMap((name, nameIndex) => Array.from({ length: vitalSamples }, (_, sampleIndex) => ({
+      const fields = url.searchParams.getAll('field');
+      if (fields.includes('count(value)')) {
+        return response({
+          data: vitals.map(name => ({ 'metric.name': name, 'count(value)': vitalSamples })),
+          meta: { accuracy: { confidence: vitals.map(() => ({ 'count(value)': options.vitalCountConfidence ?? 'high' })) } },
+        });
+      }
+      if (fields.includes('p50(value)')) {
+        return response({
+          data: vitals.map((name, index) => {
+            const start = (index + 1) * 100;
+            return {
+              'metric.name': name,
+              'min(value)': start,
+              'p50(value)': start + (vitalSamples - 1) * 0.50,
+              'p95(value)': start + (vitalSamples - 1) * 0.95,
+              'p99(value)': start + (vitalSamples - 1) * 0.99,
+              'max(value)': start + vitalSamples - 1,
+            };
+          }),
+          meta: { accuracy: { confidence: vitals.map(() => ({
+            'p50(value)': 'low', 'p95(value)': 'low', 'p99(value)': 'low',
+          })) } },
+        });
+      }
+      const visibleRows = options.sampledRawVitals ? 3 : vitalSamples;
+      return response({ data: vitals.flatMap((name, nameIndex) => Array.from({ length: visibleRows }, (_, sampleIndex) => ({
         timestamp: '2026-12-25T10:00:04.000Z',
         'metric.name': name,
         'metric.type': 'distribution',
@@ -305,6 +333,25 @@ describe('verifySentryReleaseQuality', () => {
     const fixture = createFixture({ contradictoryProbeLog: true });
     await expect(verifySentryReleaseQuality(fixture.overrides))
       .rejects.toThrow(/root\/child span correlation/i);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('verifies sample coverage with server counts even when raw Web Vital rows are sampled', async () => {
+    const fixture = createFixture({ sampledRawVitals: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).resolves.toMatchObject({
+      trace: { webVitalSummary: { metrics: { 'browser.web_vitals.ttfb': {
+        samples: 20,
+        sufficientSamples: true,
+        sampleCountConfidence: 'high',
+        percentileConfidence: { p50: 'low', p95: 'low', p99: 'low' },
+      } } } },
+    });
+  });
+
+  it('fails closed when the aggregate sample count has low confidence', async () => {
+    const fixture = createFixture({ vitalCountConfidence: 'low' });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/sample coverage is insufficient/i);
     expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
   });
 

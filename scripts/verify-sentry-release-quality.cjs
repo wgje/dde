@@ -21,6 +21,7 @@ const CORE_WEB_VITAL_NAMES = [
   'browser.web_vitals.cls',
   'browser.web_vitals.ttfb',
 ];
+const WEB_VITAL_NAMES = [...CORE_WEB_VITAL_NAMES, 'browser.web_vitals.fcp'];
 
 class SentryApiError extends Error {
   constructor(label, status, body) {
@@ -248,51 +249,61 @@ async function findMappedProbeError(options) {
     && value.fingerprint.includes(`nanoflow-${options.sha}`)));
 }
 
-function percentile(sortedValues, percentileValue) {
-  if (sortedValues.length === 0) return null;
-  const position = (sortedValues.length - 1) * percentileValue;
-  const lower = Math.floor(position);
-  const upper = Math.ceil(position);
-  if (lower === upper) return sortedValues[lower];
-  return sortedValues[lower] + (sortedValues[upper] - sortedValues[lower]) * (position - lower);
+function webVitalBuckets(payload) {
+  const buckets = new Map();
+  const confidences = payload?.meta?.accuracy?.confidence;
+  columnsToRecords(payload).forEach((row, index) => {
+    const name = row?.['metric.name'];
+    if (!WEB_VITAL_NAMES.includes(name)) return;
+    if (buckets.has(name)) throw new Error(`Sentry returned duplicate Web Vital buckets for ${name}`);
+    buckets.set(name, { row, confidence: confidences?.[index] });
+  });
+  return buckets;
 }
 
-function summarizeWebVitals(rows, minimumSamples) {
-  const coreNames = CORE_WEB_VITAL_NAMES;
+function finiteMetric(value) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
 
-  const allowedNames = new Set([...coreNames, 'browser.web_vitals.fcp']);
-  const valuesByName = new Map([...allowedNames].map(name => [name, []]));
-  for (const row of rows) {
-    const name = String(row?.['metric.name'] || row?.name || '');
-    if (!allowedNames.has(name)) continue;
-    const rawValue = row.value ?? row['metric.value'];
-    const value = Number(rawValue);
-    if (rawValue !== null && rawValue !== undefined && Number.isFinite(value)) {
-      valuesByName.get(name).push(value);
-    }
-  }
+function summarizeWebVitals(countPayload, distributionPayload, minimumSamples) {
+  const counts = webVitalBuckets(countPayload);
+  const distributions = webVitalBuckets(distributionPayload);
   const metrics = {};
-  for (const name of allowedNames) {
-    const values = valuesByName.get(name).sort((left, right) => left - right);
+  for (const name of WEB_VITAL_NAMES) {
+    const count = counts.get(name);
+    const distribution = distributions.get(name);
+    const samples = count?.row['count(value)'];
+    const validSamples = Number.isSafeInteger(samples) && samples >= 0 ? samples : 0;
+    const sampleCountConfidence = count?.confidence?.['count(value)'] ?? null;
     metrics[name] = {
-      samples: values.length,
-      sufficientSamples: values.length >= minimumSamples,
-      min: values.length > 0 ? values[0] : null,
-      p50: percentile(values, 0.5),
-      p95: percentile(values, 0.95),
-      p99: percentile(values, 0.99),
-      max: values.length > 0 ? values[values.length - 1] : null,
+      samples: validSamples,
+      sufficientSamples: validSamples >= minimumSamples && sampleCountConfidence === 'high',
+      sampleCountConfidence,
+      min: finiteMetric(distribution?.row['min(value)']),
+      p50: finiteMetric(distribution?.row['p50(value)']),
+      p95: finiteMetric(distribution?.row['p95(value)']),
+      p99: finiteMetric(distribution?.row['p99(value)']),
+      max: finiteMetric(distribution?.row['max(value)']),
+      percentileConfidence: {
+        p50: distribution?.confidence?.['p50(value)'] ?? null,
+        p95: distribution?.confidence?.['p95(value)'] ?? null,
+        p99: distribution?.confidence?.['p99(value)'] ?? null,
+      },
     };
   }
-  const lowConfidenceCoreMetrics = coreNames.filter(name => !metrics[name].sufficientSamples);
+  const lowConfidenceCoreMetrics = CORE_WEB_VITAL_NAMES.filter(name => !metrics[name].sufficientSamples);
   return {
     minimumSamples,
-    names: Object.keys(metrics).filter(name => metrics[name].samples > 0).sort(),
+    names: WEB_VITAL_NAMES.filter(name => {
+      const { samples, p50, p95, p99 } = metrics[name];
+      return samples > 0 && p50 !== null && p95 !== null && p99 !== null;
+    }).sort(),
     metrics,
     lowConfidenceCoreMetrics,
-    lowConfidenceBucketRatio: lowConfidenceCoreMetrics.length / coreNames.length,
+    lowConfidenceBucketRatio: lowConfidenceCoreMetrics.length / CORE_WEB_VITAL_NAMES.length,
   };
 }
+
 function flattenTraceNodes(nodes, depth = 0, rows = []) {
   for (const node of nodes || []) {
     rows.push({ node, depth });
@@ -345,13 +356,21 @@ async function verifyTraceCorrelation(options, errorEvidence) {
     }), options.token, 'probe metric search');
     const metric = columnsToRecords(metricsPayload).find(item => item.trace === row.trace
       && item['metric.name'] === 'operation.expected_state_total');
-    const vitalsPayload = await requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, spansPath, {
+    const vitalsQuery = {
       dataset: 'tracemetrics', project: options.project, environment: options.dist, statsPeriod: '30m',
-      per_page: 100, query: `release:"${options.release}"`,
-      field: ['timestamp', 'metric.name', 'metric.type', 'metric.unit', 'value', 'trace', 'sentry.release'],
-    }), options.token, 'web vital metric search');
-    const metricRows = columnsToRecords(vitalsPayload);
-    const webVitalSummary = summarizeWebVitals(metricRows, options.minWebVitalSamples);
+      per_page: 100, query: `release:"${options.release}" metric.name:[${WEB_VITAL_NAMES.join(',')}]`,
+    };
+    // Fetch counts separately. Adding distribution fields can lower Sentry's
+    // sampling accuracy, and sampled raw rows cannot prove the count threshold.
+    const [vitalCounts, vitalDistributions] = await Promise.all([
+      requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, spansPath, {
+        ...vitalsQuery, field: ['metric.name', 'count(value)'],
+      }), options.token, 'web vital sample counts'),
+      requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, spansPath, {
+        ...vitalsQuery, field: ['metric.name', 'min(value)', 'p50(value)', 'p95(value)', 'p99(value)', 'max(value)'],
+      }), options.token, 'web vital distributions'),
+    ]);
+    const webVitalSummary = summarizeWebVitals(vitalCounts, vitalDistributions, options.minWebVitalSamples);
     return {
       traceId: row.trace,
       root: {
