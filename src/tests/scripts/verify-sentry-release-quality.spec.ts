@@ -26,7 +26,13 @@ function response(value: unknown): Response {
   });
 }
 
-function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {}) {
+function createFixture(options: {
+  vitals?: string[];
+  vitalSamples?: number;
+  foreignProbeFirst?: boolean;
+  untaggedProbeLog?: boolean;
+  contradictoryProbeLog?: boolean;
+} = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-sentry-quality-'));
   tempRoots.push(root);
   const buildReceipt = path.join(root, 'build.json');
@@ -97,13 +103,18 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
       });
     }
     if (dataset === 'spans') {
-      return response({ data: [{
-        id: 'cccccccccccccccc',
-        trace: traceId,
-        'span.description': 'acceptance.release_probe',
-        'span.op': 'observability.probe',
-        'span.duration': 2,
-      }] });
+      return response({ data: [
+        ...(options.foreignProbeFirst
+          ? [{ id: 'dddddddddddddddd', trace: 'ffffffffffffffffffffffffffffffff', 'span.description': 'acceptance.release_probe' }]
+          : []),
+        {
+          id: 'cccccccccccccccc',
+          trace: traceId,
+          'span.description': 'acceptance.release_probe',
+          'span.op': 'observability.probe',
+          'span.duration': 2,
+        },
+      ] });
     }
     if (pathname.endsWith(`/trace/${traceId}/`)) {
       return response([{
@@ -119,11 +130,16 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
       }]);
     }
     if (dataset === 'logs') {
+      if (options.untaggedProbeLog && (url.searchParams.has('environment')
+        || url.searchParams.get('query')?.includes('release:'))) {
+        return response({ data: [] });
+      }
       return response({ data: [{
         timestamp: '2026-12-25T10:00:03.000Z',
         severity: 'warn',
         message: 'Expected state: retrying',
         trace: traceId,
+        ...(options.contradictoryProbeLog ? { 'sentry.release': 'nanoflow@foreign' } : {}),
       }] });
     }
     if (dataset === 'tracemetrics' && url.searchParams.get('query')?.includes('operation.expected_state_total')) {
@@ -267,6 +283,28 @@ describe('verifySentryReleaseQuality', () => {
     await expect(verifySentryReleaseQuality({ ...fixture.overrides, token: undefined, fetchImpl }))
       .rejects.toThrow(/error search returned HTTP 403/);
     expect(eventReaders).toEqual(['Bearer test-denied-read-credential']);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('correlates an untagged production log through the exact probe trace', async () => {
+    const fixture = createFixture({ untaggedProbeLog: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).resolves.toMatchObject({
+      status: 'pass',
+      trace: { log: { traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', message: 'Expected state: retrying' } },
+    });
+  });
+
+  it('ignores a different root span returned before the selected error trace', async () => {
+    const fixture = createFixture({ foreignProbeFirst: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).resolves.toMatchObject({
+      trace: { traceId: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' },
+    });
+  });
+
+  it('rejects a probe log whose present release contradicts the selected error trace', async () => {
+    const fixture = createFixture({ contradictoryProbeLog: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides))
+      .rejects.toThrow(/root\/child span correlation/i);
     expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
   });
 

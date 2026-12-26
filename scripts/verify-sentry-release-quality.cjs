@@ -238,6 +238,8 @@ async function findMappedProbeError(options) {
     }
     return null;
   }, value => Boolean(value?.mappedFrame
+    && value.release === options.release
+    && /^[a-f0-9]{32}$/i.test(value.traceId)
     && value.exceptions.includes('SentryAcceptanceCause')
     && value.tags.operation === 'release.acceptance'
     && value.tags.surface === 'automation'
@@ -308,11 +310,12 @@ async function verifyTraceCorrelation(options, errorEvidence) {
   return poll(options, 'root/child span correlation', async () => {
     const spansPayload = await requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, spansPath, {
       dataset: 'spans', project: options.project, environment: options.dist, statsPeriod: '30m',
-      per_page: 20, query: `release:"${options.release}" span.description:"acceptance.release_probe"`,
+      per_page: 20, query: `release:"${options.release}" trace:${errorEvidence.traceId} span.description:"acceptance.release_probe"`,
       field: ['id', 'trace', 'span.description', 'span.op', 'span.duration', 'timestamp'],
     }), options.token, 'span search');
     const rows = columnsToRecords(spansPayload);
-    const row = rows.find(item => item['span.description'] === 'acceptance.release_probe');
+    const row = rows.find(item => item.trace === errorEvidence.traceId
+      && item['span.description'] === 'acceptance.release_probe');
     if (!row?.trace) return null;
     const trace = await requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl,
       `/organizations/${options.org}/trace/${row.trace}/`, {
@@ -323,13 +326,17 @@ async function verifyTraceCorrelation(options, errorEvidence) {
     if (!root) return null;
     const flattened = flattenTraceNodes(root.children || []);
     const child = flattened.find(item => spanDescription(item.node) === 'acceptance.child_span');
+    // Structured logs can omit release and environment. The source-mapped
+    // error and matching root span already prove the release and exact trace.
     const logsPayload = await requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, spansPath, {
-      dataset: 'logs', project: options.project, environment: options.dist, statsPeriod: '30m',
-      per_page: 20, query: `release:"${options.release}" trace:${row.trace} message:"Expected state: retrying"`,
-      field: ['timestamp', 'severity', 'message', 'trace', 'sentry.release'],
+      dataset: 'logs', project: options.project, statsPeriod: '30m',
+      per_page: 20, query: `trace:${row.trace} message:"Expected state: retrying"`,
+      field: ['timestamp', 'severity', 'message', 'trace', 'sentry.release', 'sentry.environment'],
     }), options.token, 'probe log search');
     const log = columnsToRecords(logsPayload).find(item => item.trace === row.trace
-      && item.message === 'Expected state: retrying');
+      && item.message === 'Expected state: retrying'
+      && (item['sentry.release'] == null || item['sentry.release'] === options.release)
+      && (item['sentry.environment'] == null || item['sentry.environment'] === options.dist));
     const metricsPayload = await requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, spansPath, {
       dataset: 'tracemetrics', project: options.project, environment: options.dist, statsPeriod: '30m',
       per_page: 20,
