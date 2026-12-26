@@ -1147,6 +1147,37 @@ describe('RetryQueue IndexedDB stale-predecessor guard', () => {
     expect(internals.pendingLocallyRemovedRetryItemIds.has(foreignPendingKey)).toBe(false);
   });
 
+  it.each([
+    { raw: '{"version":', confirmed: false },
+    { raw: '{"version":999,"items":[]}', confirmed: false },
+    { raw: null, confirmed: true },
+  ])('distinguishes a missing mirror from an unreadable one after IDB commit ($raw)', async ({ raw, confirmed }) => {
+    const removed = createItem(crypto.randomUUID(), OLD_OPERATION);
+    await seedRetryQueueDb([removed]);
+    writeLocalMirror([removed]);
+    const harness = await createLoadedHarness(1);
+    const storage = harness.service as unknown as {
+      saveToIdb(db: IDBDatabase, capture?: unknown): Promise<boolean>;
+    };
+    const saveToIdb = storage.saveToIdb.bind(storage);
+    vi.spyOn(storage, 'saveToIdb').mockImplementationOnce(async (db, capture) => {
+      const saved = await saveToIdb(db, capture);
+      if (saved) {
+        if (raw === null) localStorage.removeItem(RETRY_QUEUE_LOCAL_STORAGE_KEY);
+        else localStorage.setItem(RETRY_QUEUE_LOCAL_STORAGE_KEY, raw);
+      }
+      return saved;
+    });
+    harness.service.removeByEntityId(removed.data.id);
+
+    await expect(harness.service.persistNow()).resolves.toBe(confirmed);
+    expect(await readRetryQueueDb()).toEqual([]);
+    expect(localStorage.getItem(RETRY_QUEUE_LOCAL_STORAGE_KEY)).toBe(raw);
+    const fences = harness.service.getOwnerRetryQueueRemovalFenceSnapshot(OWNER).records;
+    expect(fences).toMatchObject([{ queueId: removed.id, state: confirmed ? 'settled' : 'pending' }]);
+    expect(harness.handler.pushTask).not.toHaveBeenCalled();
+  });
+
   it('confirms removal when a different operation commits before the IDB readback', async () => {
     const settledEntry = createBlackBoxEntry('settled-before-concurrent-write');
     const settledRow: RetryQueueItem = {
