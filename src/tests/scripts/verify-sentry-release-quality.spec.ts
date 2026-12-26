@@ -45,7 +45,7 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
   ];
   const vitalSamples = options.vitalSamples ?? 20;
   const traceId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
-  const fetchImpl = vi.fn(async (input: URL | RequestInfo) => {
+  const fetchImpl = vi.fn(async (input: URL | RequestInfo, _init?: RequestInit) => {
     const url = new URL(String(input));
     const pathname = decodeURIComponent(url.pathname);
     const dataset = url.searchParams.get('dataset');
@@ -183,6 +183,7 @@ function createFixture(options: { vitals?: string[]; vitalSamples?: number } = {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 
@@ -228,6 +229,47 @@ describe('verifySentryReleaseQuality', () => {
     expect(fs.existsSync(fixture.outputReceipt)).toBe(true);
   });
 
+  it('uses the acceptance read credential for telemetry and the release credential for attribution', async () => {
+    const fixture = createFixture();
+    vi.stubEnv('SENTRY_AUTH_TOKEN', 'test-release-credential');
+    vi.stubEnv('SENTRY_RELEASE_READ_TOKEN', 'test-read-credential');
+
+    await expect(verifySentryReleaseQuality({ ...fixture.overrides, token: undefined }))
+      .resolves.toMatchObject({ status: 'pass' });
+
+    const requests = fixture.fetchImpl.mock.calls.map(([input, init]) => ({
+      path: new URL(String(input)).pathname,
+      authorization: new Headers(init?.headers).get('authorization'),
+      method: init?.method ?? 'GET',
+    }));
+    const attribution = requests.filter(request => request.path.includes('/releases/'));
+    const telemetry = requests.filter(request => !request.path.includes('/releases/'));
+    expect(attribution).toHaveLength(3);
+    expect(telemetry.length).toBeGreaterThan(3);
+    expect(attribution.every(request => request.authorization === 'Bearer test-release-credential')).toBe(true);
+    expect(telemetry.every(request => request.authorization === 'Bearer test-read-credential')).toBe(true);
+    expect(requests.every(request => request.method === 'GET')).toBe(true);
+  });
+
+  it('leaves the gate red when the configured telemetry credential is denied', async () => {
+    const fixture = createFixture();
+    vi.stubEnv('SENTRY_AUTH_TOKEN', 'test-release-credential');
+    vi.stubEnv('SENTRY_RELEASE_READ_TOKEN', 'test-denied-read-credential');
+    const eventReaders: Array<string | null> = [];
+    const fetchImpl = async (input: URL | RequestInfo, init?: RequestInit) => {
+      if (new URL(String(input)).searchParams.get('dataset') === 'errors') {
+        eventReaders.push(new Headers(init?.headers).get('authorization'));
+        return new Response('permission denied', { status: 403 });
+      }
+      return fixture.fetchImpl(input, init);
+    };
+
+    await expect(verifySentryReleaseQuality({ ...fixture.overrides, token: undefined, fetchImpl }))
+      .rejects.toThrow(/error search returned HTTP 403/);
+    expect(eventReaders).toEqual(['Bearer test-denied-read-credential']);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
   it('fails closed when a core Web Vital has fewer samples than the release comparison threshold', async () => {
     const fixture = createFixture({ vitalSamples: 19 });
     await expect(verifySentryReleaseQuality(fixture.overrides))
@@ -261,6 +303,11 @@ describe('verifySentryReleaseQuality', () => {
     const artifactStart = workflow.indexOf('- name: Upload Sentry release quality receipt', qualityStart);
     const uploadBlock = workflow.slice(uploadStart, deployStart);
     const recordBlock = workflow.slice(recordStart, probeStart);
+    const qualityBlock = workflow.slice(qualityStart, artifactStart);
+
+    expect(qualityBlock).toContain('SENTRY_RELEASE_READ_TOKEN: ${{ secrets.SENTRY_RELEASE_READ_TOKEN }}');
+    expect(workflow.slice(0, qualityStart)).not.toContain('SENTRY_RELEASE_READ_TOKEN');
+    expect(workflow.slice(artifactStart)).not.toContain('SENTRY_RELEASE_READ_TOKEN');
 
     expect(uploadBlock.indexOf('sentry:release:new'))
       .toBeLessThan(uploadBlock.indexOf('sentry:release:set-commits:local'));

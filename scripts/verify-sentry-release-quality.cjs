@@ -42,9 +42,12 @@ function resolveOptions(overrides = {}) {
   const sha = version.slice('nanoflow@'.length).toLowerCase();
   const rawNonce = String(overrides.nonce || process.env.SENTRY_ACCEPTANCE_NONCE || sha.slice(0, 16)).trim().toLowerCase();
   const nonce = /^[a-f0-9]{40}$/.test(rawNonce) ? rawNonce.slice(0, 16) : rawNonce;
+  const attributionToken = String(overrides.token ?? process.env.SENTRY_AUTH_TOKEN ?? '').trim();
+  const telemetryToken = String(overrides.readToken ?? process.env.SENTRY_RELEASE_READ_TOKEN ?? '').trim();
   return {
     apiBaseUrl: String(overrides.apiBaseUrl || process.env.SENTRY_API_BASE_URL || DEFAULT_API_BASE_URL).replace(/\/$/, ''),
-    token: String(overrides.token || process.env.SENTRY_AUTH_TOKEN || '').trim(),
+    token: telemetryToken || attributionToken,
+    attributionToken: attributionToken || telemetryToken,
     org: String(overrides.org || process.env.SENTRY_ORG || 'dde-tj').trim(),
     project: String(overrides.project || process.env.SENTRY_PROJECT || 'nanoflow').trim(),
     release: version,
@@ -436,10 +439,10 @@ async function verifyDroppedEvents(options) {
 
 async function verifySentryReleaseQuality(overrides = {}) {
   const options = resolveOptions(overrides);
-  if (!options.token) throw new Error('SENTRY_AUTH_TOKEN is required for release quality verification');
+  if (!options.token) throw new Error('SENTRY_RELEASE_READ_TOKEN or SENTRY_AUTH_TOKEN is required for release quality verification');
   if (!/^[a-f0-9]{16,32}$/.test(options.nonce)) throw new Error('Acceptance nonce must be 16-32 hex characters');
   const buildReceipt = loadBuildReceipt(options);
-  const attribution = await verifyReleaseAttribution(options);
+  const attribution = await verifyReleaseAttribution({ ...options, token: options.attributionToken });
   const matchingDeploy = attribution.deploys.find(deploy => deploy.environment === options.dist
     && (!attribution.expectedHost || normalizedUrlHost(deploy.url) === attribution.expectedHost));
   const deploymentStartedAt = Date.parse(matchingDeploy?.dateCreated || '') || (options.now() - 15 * 60_000);
