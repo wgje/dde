@@ -518,7 +518,10 @@ export class RetryQueueService extends RetryQueueStorageLayer {
       reservation.ownerUserId,
       signal,
       items => reservation.retryItems.every(identity => {
-        const item = items.find(current => current.id === identity.id && current.operationId === identity.operationId);
+        const item = items.find(current =>
+          current.id === identity.id && current.operationId === identity.operationId
+          && current.sourceUserId === reservation.ownerUserId
+          && current.type === reservation.entityType && current.data?.id === reservation.entityId);
         return item?.actionQueueSupersessions?.some(current => current.token === reservation.token) === true;
       }),
       // IDs this mutation must confirm in IDB before any localStorage fallback write.
@@ -660,23 +663,25 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     signal: AbortSignal,
   ): Promise<boolean> {
     if (signal.aborted) return false;
+    const isSameItem = (current: PersistedRetryQueueItem) =>
+      current.id === item.id && current.operationId === item.operationId
+      && current.sourceUserId === item.sourceUserId && current.type === item.type
+      && current.data?.id === item.data.id && current.projectId === item.projectId;
     const authoritative = await this.readAuthoritativeSupersessionItems(item.sourceUserId ?? '', signal);
-    const latest = authoritative?.find(current =>
-      current.id === item.id && current.operationId === item.operationId);
+    const latest = authoritative?.find(isSameItem);
     const removedTokens = new Set(reservationTokens);
     const removedReservations = latest?.actionQueueSupersessions?.filter(current =>
       removedTokens.has(current.token)) ?? [];
     if (!latest || removedReservations.length !== removedTokens.size) return false;
     for (const token of removedTokens) this.locallyClearedSupersessionTokens.add(token);
-    this.mapQueueViews(current => current.id === item.id && current.operationId === item.operationId
+    this.mapQueueViews(current => isSameItem(current)
       ? this.withoutReservations(current, removedTokens)
       : current);
     const committed = await this.persistSupersessionState(
       item.sourceUserId ?? '',
       signal,
       items => {
-        const persisted = items.find(current =>
-          current.id === item.id && current.operationId === item.operationId);
+        const persisted = items.find(isSameItem);
         return persisted !== undefined && reservationTokens.every(token =>
           !persisted.actionQueueSupersessions?.some(current => current.token === token));
       },
@@ -685,7 +690,7 @@ export class RetryQueueService extends RetryQueueStorageLayer {
     );
     for (const token of removedTokens) this.locallyClearedSupersessionTokens.delete(token);
     if (committed) return true;
-    this.mapQueueViews(current => current.id === item.id && current.operationId === item.operationId
+    this.mapQueueViews(current => isSameItem(current)
       ? {
           ...current,
           actionQueueSupersessions: this.mergeReservations(

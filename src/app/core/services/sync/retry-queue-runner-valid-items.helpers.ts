@@ -4,7 +4,6 @@ export interface RetryQueueRunnerValidItemsOptions {
   runtime: RetryQueueSliceRuntime;
   maxItemAge: number;
   persistTerminalRetryEvidence: (item: RetryQueueItem, reason: 'expired') => Promise<boolean>;
-  removeExpiredItems: (expiredIds: Set<string>) => void;
 }
 
 export async function getValidRetryQueueSliceItems(
@@ -21,8 +20,11 @@ export async function getValidRetryQueueSliceItems(
       validItems.push(item);
     } else if (await options.persistTerminalRetryEvidence(item, 'expired')) {
       options.runtime.expiredIds.add(item.id);
+      options.runtime.processedIds.add(item.id);
+      options.runtime.hadTerminalRemoval = true;
+    } else {
+      options.runtime.stoppedByBudget = true;
     }
   }
-  if (options.runtime.expiredIds.size > 0) options.removeExpiredItems(options.runtime.expiredIds);
   return validItems;
 }

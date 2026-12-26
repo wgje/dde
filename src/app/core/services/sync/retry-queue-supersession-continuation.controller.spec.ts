@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
+import { SYNC_CONFIG } from '../../../../config/sync.config';
 import { RetryQueueSupersessionContinuationController } from './retry-queue-supersession-continuation.controller';
 import type { RetryQueueItem, RetryQueueSliceRuntime } from './retry-queue.types';
 
@@ -54,6 +55,26 @@ describe('RetryQueueSupersessionContinuationController', () => {
 
     expect(decision.outcome).toBe('break');
     expect(runtime.stoppedByBudget).toBe(true);
+  });
+
+  it('defers a new write when a pending outcome ages out during reconciliation', async () => {
+    const original = item('reconciling');
+    const runtime = sliceRuntime();
+    const controller = new RetryQueueSupersessionContinuationController({
+      decide: vi.fn().mockResolvedValue('proceed'),
+      findPersistedItem: vi.fn(),
+      getQueueViewGeneration: () => 1,
+    });
+    const clock = vi.spyOn(Date, 'now');
+    try {
+      clock.mockReturnValue(original.createdAt + SYNC_CONFIG.MAX_RETRY_ITEM_AGE);
+      await expect(controller.beforeReplay(original, runtime)).resolves.toEqual({ outcome: 'proceed', item: original });
+      clock.mockReturnValue(original.createdAt + SYNC_CONFIG.MAX_RETRY_ITEM_AGE + 1);
+      await expect(controller.afterReconcile(original, true, runtime)).resolves.toEqual({ outcome: 'break', item: original });
+      expect(runtime.stoppedByBudget).toBe(true);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it('parks a positive fence without a global break', async () => {

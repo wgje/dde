@@ -47,8 +47,11 @@ export class RetryQueueSupersessionContinuationController {
     pendingUnknownOutcome: boolean,
     runtime: RetryQueueSliceRuntime,
   ): Promise<RetryQueueSupersessionContinuationResult> {
-    if (!pendingUnknownOutcome) return { outcome: 'proceed', item };
-    return this.map(await this.options.decide(item, runtime.leaseHandle), item, runtime);
+    const decision = pendingUnknownOutcome ? await this.options.decide(item, runtime.leaseHandle) : 'proceed';
+    const continuation = this.map(decision, item, runtime);
+    return continuation.outcome === 'proceed'
+      ? this.continueUnlessExpired(continuation.item, runtime)
+      : continuation;
   }
 
   private map(
@@ -59,14 +62,7 @@ export class RetryQueueSupersessionContinuationController {
     if (decision === 'proceed') return { outcome: 'proceed', item };
     if (decision === 'proceed-after-clear') {
       runtime.generation = this.options.getQueueViewGeneration();
-      const persisted = this.options.findPersistedItem(item.id) ?? item;
-      if (!persisted.actionQueueSupersessions?.length
-        && Date.now() - persisted.createdAt > SYNC_CONFIG.MAX_RETRY_ITEM_AGE) {
-        // Let the next slice archive the newly unreserved row from its durable preimage.
-        runtime.stoppedByBudget = true;
-        return { outcome: 'break', item: persisted };
-      }
-      return { outcome: 'proceed', item: persisted };
+      return this.continueUnlessExpired(this.options.findPersistedItem(item.id) ?? item, runtime);
     }
     if (decision === 'defer') {
       runtime.stoppedByBudget = true;
@@ -76,5 +72,17 @@ export class RetryQueueSupersessionContinuationController {
     // but let the caller keep draining unrelated entities.
     runtime.stoppedByBudget = true;
     return { outcome: decision, item };
+  }
+
+  private continueUnlessExpired(
+    item: RetryQueueItem,
+    runtime: RetryQueueSliceRuntime,
+  ): RetryQueueSupersessionContinuationResult {
+    if (item.actionQueueSupersessions?.length || Date.now() - item.createdAt <= SYNC_CONFIG.MAX_RETRY_ITEM_AGE) {
+      return { outcome: 'proceed', item };
+    }
+    // Archive from the next slice's durable preimage before any new dispatch.
+    runtime.stoppedByBudget = true;
+    return { outcome: 'break', item };
   }
 }

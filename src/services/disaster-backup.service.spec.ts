@@ -1094,7 +1094,7 @@ describe('DisasterBackupService', () => {
       projectId: crypto.randomUUID(),
       sourceUserId: owner,
       operationId: crypto.randomUUID(),
-      createdAt: Date.now(),
+      createdAt: reason === 'expired' ? Date.now() - 8 * 24 * 60 * 60 * 1000 : Date.now(),
       retryCount: 2,
     };
     const fence = {
@@ -1122,6 +1122,7 @@ describe('DisasterBackupService', () => {
     });
     const { localState } = JSON.parse(await blob.text()) as BackupData;
     expect(localState?.legacyRetryReview).toEqual([review]);
+    expect(localState?.legacyRetryReview?.[0]).toMatchObject({ item: { operationId: item.operationId, data: item.data } });
     expect(localState?.retryQueue ?? []).not.toContainEqual(item);
     expect(localState?.retryQueueRemovalFenceJournal).toMatchObject({
       entries: [{ source: 'per-key', storageKey: key, raw: rawFence, record: fence }],

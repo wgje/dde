@@ -537,10 +537,19 @@ describe('RetryQueue / ActionQueue supersession boundary', () => {
       expect(service.getItems()[0].actionQueueSupersessions).toBeUndefined();
       expect(handler.pushTask).not.toHaveBeenCalled();
 
-      await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+      const archiveWrite = vi.spyOn(service as unknown as {
+        persistTerminalRetryEvidence(item: RetryQueueItem, reason: string): Promise<boolean>;
+      }, 'persistTerminalRetryEvidence').mockResolvedValueOnce(false);
+      const pending = await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+      expect(pending).toMatchObject({ completed: false, remaining: 1 });
+      expect(service.getItems()[0]).toMatchObject({ id: original.id, data: original.data });
+      expect(handler.pushTask).not.toHaveBeenCalled();
+      archiveWrite.mockRestore();
+
+      const settled = await service.processQueueSlice({ maxItems: 1, maxDurationMs: 1000 });
+      expect(settled).toMatchObject({ completed: true, remaining: 0, remoteSuccessCount: 0 });
       expect(service.getItems()).toHaveLength(0);
       expect(handler.pushTask).not.toHaveBeenCalled();
-      expect(await service.persistNow()).toBe(true);
       const archive = JSON.parse(localStorage.getItem('nanoflow.retry-queue.legacy-review.' + OWNER) ?? '[]');
       expect(archive).toContainEqual(expect.objectContaining({
         reason: 'expired',
@@ -551,6 +560,13 @@ describe('RetryQueue / ActionQueue supersession boundary', () => {
           data: original.data,
         }),
       }));
+      const restarted = await createLoadedRetryQueueHarness(false);
+      try {
+        expect(restarted.service.getItems()).toHaveLength(0);
+        expect(localStorage.getItem('nanoflow.retry-queue.legacy-review.' + OWNER)).not.toBeNull();
+      } finally {
+        await restarted.teardown();
+      }
     } finally {
       clock?.mockRestore();
       await harness.teardown();
