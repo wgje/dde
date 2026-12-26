@@ -34,6 +34,8 @@ function createFixture(options: {
   foreignProbeFirst?: boolean;
   untaggedProbeLog?: boolean;
   contradictoryProbeLog?: boolean;
+  legacyAlertRule?: boolean;
+  foreignAlertProject?: boolean;
 } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'nanoflow-sentry-quality-'));
   tempRoots.push(root);
@@ -190,7 +192,29 @@ function createFixture(options: {
         'sentry.release': RELEASE,
       }))) });
     }
-    if (pathname.endsWith('/rules/6545543/')) {
+    if (pathname.endsWith('/workflows/6545543/')) {
+      if (options.legacyAlertRule) return new Response('not found', { status: 404 });
+      return response({
+        id: '6545543',
+        enabled: true,
+        detectorIds: [1234],
+        lastTriggered: '2026-12-25T10:00:05.000Z',
+        actionFilters: [{ actions: [{ type: 'email', status: 'active' }] }],
+      });
+    }
+    if (pathname.endsWith('/detectors/1234/')) {
+      return response({
+        id: 1234,
+        enabled: true,
+        projectId: options.foreignAlertProject ? '456' : '321',
+        workflowIds: ['6545543'],
+        type: 'issue_stream',
+      });
+    }
+    if (pathname.endsWith('/projects/dde-tj/nanoflow/')) {
+      return response({ id: '321', slug: 'nanoflow' });
+    }
+    if (pathname.endsWith('/rules/6545543/') && options.legacyAlertRule) {
       return response({
         id: '6545543',
         status: 'enabled',
@@ -353,6 +377,23 @@ describe('verifySentryReleaseQuality', () => {
     await expect(verifySentryReleaseQuality(fixture.overrides))
       .rejects.toThrow(/sample coverage is insufficient/i);
     expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('rejects a triggered alert workflow bound to a different project', async () => {
+    const fixture = createFixture({ foreignAlertProject: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).rejects.toThrow(/alert dispatch/i);
+    expect(fs.existsSync(fixture.outputReceipt)).toBe(false);
+  });
+
+  it('uses the legacy project rule only when the alert workflow returns not found', async () => {
+    const fixture = createFixture({ legacyAlertRule: true });
+    await expect(verifySentryReleaseQuality(fixture.overrides)).resolves.toMatchObject({
+      alert: { ruleId: '6545543', status: 'enabled', actionTypes: ['email'] },
+    });
+    const paths = fixture.fetchImpl.mock.calls.map(([url]) => new URL(String(url)).pathname);
+    expect(paths.indexOf('/api/0/organizations/dde-tj/workflows/6545543/')).toBeGreaterThan(-1);
+    expect(paths.indexOf('/api/0/organizations/dde-tj/workflows/6545543/'))
+      .toBeLessThan(paths.indexOf('/api/0/projects/dde-tj/nanoflow/rules/6545543/'));
   });
 
   it('fails closed when a core Web Vital has fewer samples than the release comparison threshold', async () => {

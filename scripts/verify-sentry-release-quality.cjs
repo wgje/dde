@@ -415,16 +415,49 @@ async function verifyTraceCorrelation(options, errorEvidence) {
   });
 }
 
+function issueAlertActions(rule) {
+  return rule.actions?.length ? rule.actions : rule.actionFilters?.flatMap(group => group.actions || []) || [];
+}
+
+async function readProjectIssueAlert(options) {
+  const orgPath = `/organizations/${options.org}`;
+  const projectPath = `/projects/${options.org}/${options.project}/`;
+  const read = (path, label) => requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, path), options.token, label);
+  let workflow;
+  try {
+    workflow = await read(`${orgPath}/workflows/${options.alertRuleId}/`, 'issue alert workflow');
+  } catch (error) {
+    if (!(error instanceof SentryApiError) || error.status !== 404) throw error;
+    return read(`${projectPath}rules/${options.alertRuleId}/`, 'legacy project issue alert rule');
+  }
+
+  if (String(workflow?.id) !== options.alertRuleId || workflow.enabled !== true) return null;
+  const detectorIds = workflow.detectorIds;
+  if (!Array.isArray(detectorIds) || detectorIds.length === 0
+    || detectorIds.some(id => !/^\d+$/.test(String(id)))) return null;
+  const [project, ...detectors] = await Promise.all([
+    read(projectPath, 'alert target project'),
+    ...detectorIds.map(id => read(`${orgPath}/detectors/${id}/`, 'issue alert detector')),
+  ]);
+  if (!project?.id || ![String(project.id), project.slug].includes(options.project)) return null;
+  const allBoundToProject = detectors.every((detector, index) =>
+    String(detector?.id) === String(detectorIds[index])
+    && detector.enabled === true
+    && detector.type === 'issue_stream'
+    && String(detector.projectId) === String(project.id)
+    && Array.isArray(detector.workflowIds)
+    && detector.workflowIds.some(id => String(id) === options.alertRuleId));
+  if (!allBoundToProject) return null;
+  return { ...workflow, status: 'enabled' };
+}
+
 async function verifyAlertDispatch(options) {
-  const rulePath = `/projects/${options.org}/${options.project}/rules/${options.alertRuleId}/`;
-  return poll(options, 'Sentry alert dispatch', async () => {
-    const rule = await requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl, rulePath), options.token,
-      'issue alert rule');
-    return rule;
-  }, rule => {
-    const actions = rule.actions || rule.actionFilters?.flatMap(group => group.actions || []) || [];
-    const activeEmail = actions.some(action => action.type === 'email' && (!action.status || action.status === 'active'));
-    return Boolean(rule.status === 'enabled' && activeEmail && rule.lastTriggered
+  return poll(options, 'Sentry alert dispatch', () => readProjectIssueAlert(options), rule => {
+    if (String(rule?.id) !== options.alertRuleId || rule.status !== 'enabled'
+      || (rule.environment != null && rule.environment !== options.dist)) return false;
+    const activeEmail = issueAlertActions(rule).some(action =>
+      action.type === 'email' && (!action.status || action.status === 'active'));
+    return Boolean(activeEmail && rule.lastTriggered
       && Date.parse(rule.lastTriggered) >= options.deploymentStartedAt);
   });
 }
@@ -488,7 +521,7 @@ async function verifySentryReleaseQuality(overrides = {}) {
   }
   const droppedEvents = await verifyDroppedEvents(scopedOptions);
   const alert = await verifyAlertDispatch(scopedOptions);
-  const ruleActions = alert.actions || alert.actionFilters?.flatMap(group => group.actions || []) || [];
+  const ruleActions = issueAlertActions(alert);
   const receipt = {
     schemaVersion: 1,
     generatedAt: new Date(options.now()).toISOString(),
