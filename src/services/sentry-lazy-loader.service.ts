@@ -1003,7 +1003,15 @@ export class SentryLazyLoaderService {
     (cause as Error & { code?: string }).code = 'NANOFLOW_CAUSE';
     const error = new Error(`NANOFLOW release acceptance error ${nonce}`, { cause });
     error.name = 'SentryAcceptanceProbeError';
+    const release = this.buildRelease().toLowerCase();
+    const sha = release.slice('nanoflow@'.length);
+    const attempt = nonce.slice(16);
+    const probeFingerprint = /^[a-f0-9]{40}$/.test(sha)
+      && nonce.startsWith(sha.slice(0, 16)) && /^0[1-9]$/.test(attempt)
+      ? ['nanoflow', 'automation', 'release.acceptance', 'nanoflow-' + sha, 'attempt-' + attempt]
+      : undefined;
     this.captureException(error, {
+      fingerprint: probeFingerprint,
       tags: {
         operation: 'release.acceptance',
         surface: 'automation',

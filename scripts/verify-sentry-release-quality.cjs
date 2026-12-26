@@ -248,7 +248,8 @@ async function findMappedProbeError(options) {
     && value.tags.surface === 'automation'
     && value.tags.errorCode === 'NANOFLOW_ACCEPTANCE'
     && Array.isArray(value.fingerprint)
-    && value.fingerprint.includes(`nanoflow-${options.sha}`)));
+    && value.fingerprint.includes(`nanoflow-${options.sha}`)
+    && (options.nonce.length !== 18 || value.fingerprint.includes(`attempt-${options.nonce.slice(16)}`))));
 }
 
 function webVitalBuckets(payload) {

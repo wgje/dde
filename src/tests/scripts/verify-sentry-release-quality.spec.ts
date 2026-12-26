@@ -37,6 +37,8 @@ function createFixture(options: {
   legacyAlertRule?: boolean;
   foreignAlertProject?: boolean;
   rawEventRelease?: string;
+  probeAttempt?: string;
+  fingerprintAttempt?: string;
   deployFinishedAt?: string | null;
   alertTriggeredAt?: string;
 } = {}) {
@@ -57,6 +59,7 @@ function createFixture(options: {
     'browser.web_vitals.ttfb',
   ];
   const vitalSamples = options.vitalSamples ?? 20;
+  const probeNonce = NONCE + (options.probeAttempt ?? '');
   const traceId = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const fetchImpl = vi.fn(async (input: URL | RequestInfo, _init?: RequestInit) => {
     const url = new URL(String(input));
@@ -78,12 +81,13 @@ function createFixture(options: {
       return response({
         event_id: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
         release: options.rawEventRelease ?? RELEASE,
-        fingerprint: ['nanoflow', 'automation', 'release.acceptance', 'sentryacceptancecause:nanoflow_acceptance', `nanoflow-${SHA}`],
+        fingerprint: ['nanoflow', 'automation', 'release.acceptance', 'sentryacceptancecause:nanoflow_acceptance', `nanoflow-${SHA}`,
+          ...(options.fingerprintAttempt ? ['attempt-' + options.fingerprintAttempt] : [])],
       });
     }
     if (pathname.endsWith('/events/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/')) {
       return response({
-        message: `NANOFLOW release acceptance error ${NONCE}`,
+        message: `NANOFLOW release acceptance error ${probeNonce}`,
         level: 'fatal',
         tags: {
           operation: 'release.acceptance',
@@ -95,7 +99,7 @@ function createFixture(options: {
           values: [
             {
               type: 'SentryAcceptanceProbeError',
-              value: `NANOFLOW release acceptance error ${NONCE}`,
+              value: `NANOFLOW release acceptance error ${probeNonce}`,
               stacktrace: {
                 frames: [{
                   filename: 'src/services/sentry-lazy-loader.service.ts',
@@ -253,7 +257,7 @@ function createFixture(options: {
       release: RELEASE,
       dist: 'production',
       deployUrl: DEPLOY_URL,
-      nonce: NONCE,
+      nonce: probeNonce,
       receiptPath: buildReceipt,
       outputPath: outputReceipt,
       pollMs: 1,
@@ -444,6 +448,15 @@ describe('verifySentryReleaseQuality', () => {
       .rejects.toThrow(/Core Web Vitals metrics are missing.*browser\.web_vitals\.inp/);
   });
 
+  it('requires the fingerprint from the current attempt of the same release', async () => {
+    const stale = createFixture({ probeAttempt: '02', fingerprintAttempt: '01' });
+    await expect(verifySentryReleaseQuality(stale.overrides))
+      .rejects.toThrow(/source-mapped synthetic error timed out/i);
+
+    const current = createFixture({ probeAttempt: '02', fingerprintAttempt: '02' });
+    await expect(verifySentryReleaseQuality(current.overrides)).resolves.toMatchObject({ status: 'pass' });
+  });
+
   it('normalizes API table results and refuses a missing build receipt', async () => {
     expect(columnsToRecords({ data: [{ event_id: 'a' }] })).toEqual([{ event_id: 'a' }]);
     expect(columnsToRecords({ results: [{ values: { event_id: 'b' } }] })).toEqual([{ event_id: 'b' }]);
@@ -500,6 +513,9 @@ describe('verifySentryReleaseQuality', () => {
     expect(mainSource).toContain('startupReporter.runReleaseAcceptanceProbeFromLocation(INITIAL_SENTRY_RELEASE_PROBE)');
     expect(workflow).toContain('scripts/smoke/sentry-release-acceptance.cjs');
     expect(probeBlock).toContain('--samples 20');
+    expect(probeBlock).toContain('id: sentry_probe');
+    expect(probeBlock).toContain('nonce="${GITHUB_SHA:0:16}0${GITHUB_RUN_ATTEMPT}"');
+    expect(qualityBlock).toContain('SENTRY_ACCEPTANCE_NONCE: ${{ steps.sentry_probe.outputs.nonce }}');
     expect(workflow).toContain("SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'");
     expect(workflow).toContain("SENTRY_MIN_WEB_VITAL_SAMPLES: '20'");
     expect(workflow).toContain('sentry-release-quality-production-${{ github.sha }}');
