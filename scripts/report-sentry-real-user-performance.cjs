@@ -75,6 +75,7 @@ async function reportRealUserPerformance(overrides = {}) {
   return {
     schemaVersion: 1,
     release: options.release,
+    releaseScope: 'all-production-releases',
     environment: options.dist,
     cohortFilter: 'tags[synthetic,boolean]:false',
     start: new Date(days[0]).toISOString(),
@@ -86,11 +87,35 @@ async function reportRealUserPerformance(overrides = {}) {
   };
 }
 
+function formatPerformanceSummary(report) {
+  const lines = [
+    '## Sentry real-user Web Vitals',
+    '',
+    'Coverage: **' + report.status + '**',
+    '',
+    'UTC window: ' + report.start.slice(0, 10) + ' to ' + report.end.slice(0, 10) + ' (exclusive)',
+    '',
+    'Production release at report time: ' + report.release + '. The series includes all production releases.',
+    '',
+    '| Metric | Populated days | Low-confidence days | Daily samples, oldest first |',
+    '| --- | ---: | ---: | --- |',
+  ];
+  for (const [metric, stats] of Object.entries(report.metrics)) {
+    const counts = stats.daily.map(day => day.closed ? day.samples ?? 'unavailable' : 'incomplete');
+    lines.push('| ' + metric + ' | ' + stats.populatedDays + '/7 | ' + stats.lowConfidenceDays + ' | ' + counts.join(', ') + ' |');
+  }
+  lines.push('', 'Daily P50, P95, P99 and confidence are available in the JSON artifact.', '');
+  return lines.join('\n');
+}
+
 if (require.main === module) {
   reportRealUserPerformance().then(report => {
     const filename = path.resolve('.tmp/sentry-real-user-performance.json');
     fs.mkdirSync(path.dirname(filename), { recursive: true });
     fs.writeFileSync(filename, JSON.stringify(report, null, 2) + '\n');
+    if (process.env.GITHUB_STEP_SUMMARY) {
+      fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, formatPerformanceSummary(report));
+    }
     console.log('Real-user Web Vitals: ' + report.status + ' (' + report.start + ' to ' + report.end + ')');
     if (report.status !== 'pass') {
       console.log('::warning::Real-user Web Vitals have missing, sparse, or low-confidence daily data. See the Sentry report artifact.');
@@ -101,4 +126,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { reportRealUserPerformance };
+module.exports = { formatPerformanceSummary, reportRealUserPerformance };

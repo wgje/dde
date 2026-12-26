@@ -2,7 +2,7 @@ import { createRequire } from 'node:module';
 import { describe, expect, it, vi } from 'vitest';
 
 const require = createRequire(import.meta.url);
-const { reportRealUserPerformance } = require('../../../scripts/report-sentry-real-user-performance.cjs');
+const { formatPerformanceSummary, reportRealUserPerformance } = require('../../../scripts/report-sentry-real-user-performance.cjs');
 
 const DAY_MS = 86_400_000;
 const END = Date.parse('2026-12-26T00:00:00.000Z');
@@ -40,6 +40,7 @@ describe('Sentry real-user performance report', () => {
     const result = await reportRealUserPerformance(overrides);
     expect(result).toMatchObject({
       status: 'pass',
+      releaseScope: 'all-production-releases',
       start: '2026-12-19T00:00:00.000Z',
       end: '2026-12-26T00:00:00.000Z',
       metrics: {
@@ -65,6 +66,10 @@ describe('Sentry real-user performance report', () => {
     expect(lcp.daily[0]).toMatchObject({ closed: true, samples: 0, percentiles: null });
     expect(lcp.daily[1]).toMatchObject({ closed: false, percentiles: null });
     expect(lcp.daily).toHaveLength(7);
+    const summary = formatPerformanceSummary(result);
+    expect(summary).toContain('Coverage: **insufficient**');
+    expect(summary).toContain('The series includes all production releases.');
+    expect(summary).toContain('| browser.web_vitals.lcp | 5/7 | 1 | 0, incomplete, 24, 24, 24, 24, 24 |');
   });
 
   it('rejects an API response missing a requested series', async () => {
