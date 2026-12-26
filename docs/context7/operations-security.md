@@ -112,7 +112,7 @@ Rules:
 
 ## Observability
 
-Sentry is lazy-loaded. Do not eagerly load monitoring in the startup critical path.
+Sentry loads after startup. The lazy loader initializes the Angular SDK and then binds its `TraceService` to the application Router so hash-route changes emit navigation traces.
 
 Application Metrics reuse that lazy loader. Web Vitals send allowlisted `browser.web_vitals.*` distributions with rating/synthetic attributes, while lifecycle recovery sends bounded duration distributions and a per-ticket fast-path counter. Transport remains best-effort and metrics never gate persistence, sync, or recovery.
 

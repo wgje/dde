@@ -1,4 +1,5 @@
 import { DestroyRef, Inject, Injectable, Optional, computed, signal } from '@angular/core';
+import { Router } from '@angular/router';
 import { environment } from '../environments/environment';
 import { IDLE_SCHEDULE_CONFIG } from '../config/timeout.config';
 import {
@@ -25,6 +26,7 @@ import {
  */
 interface SentryModule {
   init: typeof import('@sentry/angular').init;
+  TraceService: typeof import('@sentry/angular').TraceService;
   browserTracingIntegration: typeof import('@sentry/angular').browserTracingIntegration;
   replayIntegration: typeof import('@sentry/angular').replayIntegration;
   makeBrowserOfflineTransport: typeof import('@sentry/angular').makeBrowserOfflineTransport;
@@ -152,7 +154,12 @@ export class SentryLazyLoaderService {
   private readonly eventBudget = new SentryEventBudget();
   private readonly logBudget = new SentryEventBudget(30);
 
-  constructor(@Optional() @Inject(DestroyRef) destroyRef: DestroyRef | null = null) {
+  private routerTracing: InstanceType<SentryModule['TraceService']> | null = null;
+
+  constructor(
+    @Optional() @Inject(DestroyRef) destroyRef: DestroyRef | null = null,
+    @Optional() @Inject(Router) private readonly router: Router | null = null,
+  ) {
     this.bindPendingFlushResumeListeners();
     destroyRef?.onDestroy(() => this.cleanupPendingFlushResume());
   }
@@ -182,6 +189,8 @@ export class SentryLazyLoaderService {
 
   private cleanupPendingFlushResume(): void {
     this.disposed = true;
+    this.routerTracing?.ngOnDestroy();
+    this.routerTracing = null;
     if (this.initRetryTimer !== null) {
       clearTimeout(this.initRetryTimer);
       this.initRetryTimer = null;
@@ -304,6 +313,8 @@ export class SentryLazyLoaderService {
       const Sentry = await this.loadSentryModule();
       if (this.disposed) return;
       Sentry.init(this.buildSentryInitOptions(Sentry));
+      // Angular's browser integration delegates navigation tracking to TraceService.
+      if (this.router) this.routerTracing = new Sentry.TraceService(this.router);
       this.sentryModule.set(Sentry as SentryModule);
       this.initFailures = 0;
       this.nextInitAttemptAt = 0;

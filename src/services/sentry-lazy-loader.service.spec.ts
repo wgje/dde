@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { Router } from '@angular/router';
 import { TestBed } from '@angular/core/testing';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { environment } from '../environments/environment';
@@ -564,6 +565,30 @@ describe('SentryLazyLoaderService', () => {
     mut(service).flushPendingEvents();
     expect(scope.setUser).toHaveBeenCalledWith({ id: 'owner-a' });
     expect(sentry.setUser).toHaveBeenCalledWith({ id: 'owner-b' });
+  });
+
+  it('subscribes the Angular router after lazy SDK initialization and tears down the subscription', async () => {
+    const router = {} as Router;
+    const loader = new SentryLazyLoaderService(null, router);
+    createdServices.push(loader);
+    const teardown = vi.fn();
+    const TraceService = vi.fn(function () {
+      return { ngOnDestroy: teardown };
+    });
+    const sentry = { ...createSentryMock(createScopeMock()), TraceService };
+    const internals = loader as unknown as {
+      initSentry: () => Promise<void>;
+      loadSentryModule: () => Promise<unknown>;
+    };
+    vi.spyOn(internals, 'loadSentryModule').mockResolvedValue(sentry);
+
+    expect(TraceService).not.toHaveBeenCalled();
+    await internals.initSentry();
+    await internals.initSentry();
+    expect(TraceService).toHaveBeenCalledExactlyOnceWith(router);
+    expect(sentry.init.mock.invocationCallOrder[0]).toBeLessThan(TraceService.mock.invocationCallOrder[0]);
+    mut(loader).cleanupPendingFlushResume();
+    expect(teardown).toHaveBeenCalledOnce();
   });
 
   it('retries a failed SDK import without losing the buffered event or creating a retry storm', async () => {
