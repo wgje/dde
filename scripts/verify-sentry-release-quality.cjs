@@ -217,6 +217,11 @@ async function findMappedProbeError(options) {
       const mappedFrame = frames.find(frame => /sentry-lazy-loader\.service\.ts$/i.test(String(frame.filename || ''))
         && Number(frame.lineNo) > 0
         && /releaseacceptance|release_acceptance/i.test(String(frame.function || '').replace(/[^a-zA-Z0-9_]/g, '')));
+      // The event detail endpoint exposes grouping hashes in fingerprints.
+      // The raw event endpoint preserves the SDK's custom fingerprint values.
+      const raw = await requestJson(options.fetchImpl, apiUrl(options.apiBaseUrl,
+        detailPath(eventId) + 'json/'), options.token, 'raw error fingerprint');
+      if (raw?.event_id !== eventId || raw?.release !== options.release) continue;
       return {
         eventId,
         message: main.value || detail.message,
@@ -228,7 +233,7 @@ async function findMappedProbeError(options) {
           function: mappedFrame.function,
           lineNo: mappedFrame.lineNo,
         } : null,
-        fingerprint: detail.fingerprint || null,
+        fingerprint: Array.isArray(raw.fingerprint) ? raw.fingerprint : null,
         tags: {
           operation: eventTag(detail, 'operation'),
           surface: eventTag(detail, 'surface'),
