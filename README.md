@@ -126,7 +126,7 @@ NG_APP_SUPABASE_ANON_KEY=your-anon-key
 
 > 最快部署自己的实例，直接看：[docs/deploy-private-instance.md](docs/deploy-private-instance.md)
 >
-> 推荐部署到 **Cloudflare Pages**（GitHub Actions Direct Upload）；**Vercel**、**Netlify**、**Railway** 保留为备选或回滚路径。
+> 推荐部署到 **Cloudflare Pages**（GitHub Actions Direct Upload）；**Netlify**、**Railway** 保留为备选或回滚路径。
 
 ### 想用语音转写
 
@@ -657,7 +657,7 @@ Gate 现在会在冷启动、进入 reviewing 和页面重新可见时主动做�
 
 | 文档 | 说明 |
 |------|------|
-| [docs/deploy-private-instance.md](docs/deploy-private-instance.md) | 部署私有实例（Cloudflare Pages / Vercel / Netlify / Railway） |
+| [docs/deploy-private-instance.md](docs/deploy-private-instance.md) | 部署私有实例（Cloudflare Pages / Netlify / Railway） |
 | [docs/cloudflare-migration-plan.md](docs/cloudflare-migration-plan.md) | Cloudflare Pages 迁移方案、门禁与迁移后建议 |
 | [语音转写故障排查](docs/transcribe-troubleshooting.md) | 语音转写异常排查 |
 | [scripts/README.md](scripts/README.md) | 数据库初始化、脚本用途、测试矩阵说明 |
@@ -862,7 +862,6 @@ npm run build:strict
 | 平台 | 配置文件 |
 |------|----------|
 | Cloudflare Pages（推荐） | [.github/workflows/deploy-cloudflare-pages.yml](.github/workflows/deploy-cloudflare-pages.yml)、[docs/cloudflare-migration-plan.md](docs/cloudflare-migration-plan.md) |
-| Vercel（回滚 / 备选） | [vercel.json](vercel.json)、[.github/workflows/vercel-prebuilt-recovery.yml](.github/workflows/vercel-prebuilt-recovery.yml) |
 | Netlify | [netlify.toml](netlify.toml) |
 | Railway | [railway.json](railway.json) |
 

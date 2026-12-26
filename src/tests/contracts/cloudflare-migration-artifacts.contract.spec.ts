@@ -290,23 +290,9 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(worker).toContain("'no-store, no-cache, must-revalidate'");
   });
 
-  it('keeps the Vercel prebuilt recovery workflow manual and gated', () => {
-    const workflowPath = path.join(root, '.github', 'workflows', 'vercel-prebuilt-recovery.yml');
-    expect(fs.existsSync(workflowPath)).toBe(true);
-
-    const workflow = read('.github/workflows/vercel-prebuilt-recovery.yml');
-    expect(workflow).toContain('workflow_dispatch:');
-    expect(workflow).not.toContain('pull_request');
-    expect(workflow).not.toMatch(/^\s+push:/m);
-    expect(workflow).toContain("CONFIRM_TOKEN: 'DEPLOY_VERCEL_PREBUILT'");
-    expect(workflow).toContain('legacy-export-only');
-    expect(workflow).toContain('vercel-legacy');
-    expect(workflow).toContain('export-only');
-    expect(workflow).toContain('vercel pull --yes --environment=production');
-    expect(workflow).toContain('vercel build --prod');
-    expect(workflow).toContain('vercel deploy --prebuilt --prod');
-    expect(workflow).toContain('npm run quality:guard:deploy-artifacts');
-    expect(workflow).toContain('if [ "${{ inputs.deploy }}" != "true" ]; then');
+  it('keeps legacy Git deployment disabled without a recovery workflow', () => {
+    expect(fs.existsSync(path.join(root, '.github', 'workflows', 'vercel-prebuilt-recovery.yml'))).toBe(false);
+    expect(JSON.parse(read('vercel.json'))).toEqual({ git: { deploymentEnabled: false } });
   });
 
   it('generates a final artifact manifest after headers are installed', () => {

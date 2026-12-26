@@ -2,7 +2,6 @@ const BUILTIN_ALLOWED_ORIGINS = new Set([
   'https://nanoflow.app',
   'https://www.nanoflow.app',
   'https://nanoflow.pages.dev',
-  'https://dde-eight.vercel.app',
 ]);
 
 const ALLOWED_MESSAGE_TYPES = new Set([

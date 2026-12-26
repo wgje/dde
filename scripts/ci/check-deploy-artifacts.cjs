@@ -566,7 +566,7 @@ try {
   const candidates = metrics?.candidates;
   const currentCandidates = readCandidateCensus(REPO_ROOT);
   const candidateKeys = 'bytes,encoding,finalLF,kind,maxLine,path,physicalLF,role,sha256';
-  if (!Array.isArray(candidates) || metrics.candidateCount !== 17
+  if (!Array.isArray(candidates) || metrics.candidateCount !== 16
     || metrics.candidateSetDigest !== canonicalDigest(candidates)
     || metrics.candidateSetDigest !== currentCandidates.candidateSetDigest
     || JSON.stringify(candidates) !== JSON.stringify(currentCandidates.candidates)

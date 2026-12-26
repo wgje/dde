@@ -146,7 +146,6 @@ const ALLOWED_ORIGINS: string[] = (() => {
   const envOrigins = Deno.env.get('ALLOWED_ORIGINS');
   if (envOrigins) return envOrigins.split(',').map(o => o.trim()).filter(Boolean);
   return [
-    'https://dde-eight.vercel.app',
     'https://nanoflow.app',
     'https://nanoflow.pages.dev',  // Cloudflare canonical writable origin
     'http://localhost:4200',      // 开发环境
@@ -180,8 +179,6 @@ function nextRescanAtForStatus(status: string): string | null {
  * 根据请求来源返回 CORS 头
  * 只有白名单中的来源才会被允许
  */
-/** Vercel 预览域名项目级前缀（受控模式） */
-const VERCEL_PREVIEW_PREFIX = 'dde-';
 const ALLOW_PREVIEW_ORIGINS = Deno.env.get('ALLOW_PREVIEW_ORIGINS') === 'true';
 
 function getCorsHeaders(origin: string | null): Record<string, string> {
@@ -190,16 +187,11 @@ function getCorsHeaders(origin: string | null): Record<string, string> {
     if (ALLOWED_ORIGINS.includes(origin)) {
       isAllowed = true;
     } else {
-      // SEC-M5: 用 URL 解析锚定 hostname，防止 evil-dde-xxx.vercel.app 绕过
+      // 用 URL 解析校验 Cloudflare Pages 预览域名
       try {
         const url = new URL(origin);
-        // Vercel 预览
-        if (ALLOW_PREVIEW_ORIGINS && url.protocol === 'https:'
-          && url.hostname.startsWith(VERCEL_PREVIEW_PREFIX) && url.hostname.endsWith('.vercel.app')) {
-          isAllowed = true;
-        }
         // Cloudflare Pages PR preview：*.nanoflow.pages.dev
-        if (!isAllowed && ALLOW_PREVIEW_ORIGINS && url.protocol === 'https:' && url.hostname.endsWith('.nanoflow.pages.dev')) {
+        if (ALLOW_PREVIEW_ORIGINS && url.protocol === 'https:' && url.hostname.endsWith('.nanoflow.pages.dev')) {
           isAllowed = true;
         }
       } catch { /* 非法 origin 忽略 */ }

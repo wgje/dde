@@ -56,7 +56,7 @@ source_paths:
 
 | 文档 | 适合什么时候读 |
 | --- | --- |
-| [私有部署](01-private-deployment.md) | 选择 Cloudflare Pages、Vercel、Netlify、Railway，并做上线验收 |
+| [私有部署](01-private-deployment.md) | 选择 Cloudflare Pages、Netlify、Railway，并做上线验收 |
 | [Supabase 运维](02-supabase-operations.md) | 处理数据库、RLS、Auth、Storage、类型生成 |
 | [Edge Functions](03-edge-functions.md) | 部署语音转写、小组件、病毒扫描和共享 helper |
 | [生产排障](04-production-troubleshooting.md) | 线上打不开、同步异常、上传失败、函数报错时按顺序排查 |

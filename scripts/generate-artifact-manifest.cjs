@@ -26,7 +26,7 @@ const EXTERNAL_CANDIDATES = Object.freeze([
   ['.github/workflows/database-hardening-gates.yml', 'workflow'], ['.github/workflows/deploy-cloudflare-pages-dry-run.yml', 'workflow'],
   ['.github/workflows/deploy-cloudflare-pages.yml', 'workflow'], ['.github/workflows/perf-and-resume-gates.yml', 'workflow'],
   ['.github/workflows/perf-nightly-audit.yml', 'workflow'], ['.github/workflows/supabase-logical-backup.yml', 'workflow'],
-  ['.github/workflows/test-full-suite.yml', 'workflow'], ['.github/workflows/vercel-prebuilt-recovery.yml', 'workflow'],
+  ['.github/workflows/test-full-suite.yml', 'workflow'],
   ['package.json', 'dependency'], ['scripts/generate-launch-html.cjs', 'dependency'],
   ['scripts/inject-modulepreload.cjs', 'dependency'], ['scripts/perf-no-regression-guard.cjs', 'dependency'],
   ['scripts/perf-startup-guard.cjs', 'dependency'], ['scripts/run-ng.cjs', 'dependency'],
@@ -74,7 +74,7 @@ function readCandidateCensus(repoRoot) {
       role: 'EXTERNAL_DEPENDENCY_ONLY', sha256: hash('sha256', bytes),
     };
   });
-  if (candidates.length !== 17 || new Set(candidates.map(candidate => candidate.path)).size !== 17) {
+  if (candidates.length !== 16 || new Set(candidates.map(candidate => candidate.path)).size !== 16) {
     fail('artifact-evidence-candidate-set');
   }
   return { candidateCount: candidates.length, candidateSetDigest: canonicalDigest(candidates), candidates };
