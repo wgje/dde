@@ -239,6 +239,7 @@ export interface RetryQueuePersistBoundaryContext {
 export interface RetryQueuePersistenceFailureSignal {
   stage?: DurableLocalWriteStage;
   reason: DurableLocalWriteReason;
+  failurePath?: string;
 }
 
 export type RetryQueuePersistenceFailureReporter = (
@@ -454,6 +455,7 @@ export abstract class RetryQueueBase {
           stage: failure.stage ?? boundary.stage,
           reason: failure.reason,
           entityType: boundary.entityType ?? 'unknown',
+          failurePath: failure.failurePath,
         });
       } catch {
         // Telemetry must never alter persistence results or exception propagation.
@@ -483,12 +485,7 @@ export abstract class RetryQueueBase {
     try {
       const saved = this.saveToLocalStorage(options, reportOnce);
       if (!saved && !reported) {
-        const unconfirmedRemoval = options.applyLocallyRemoved === false
-          && (options.pendingRemovalIds?.size ?? 0) > 0;
-        reportOnce({
-          stage: unconfirmedRemoval ? 'storage-readback' : boundary.stage,
-          reason: unconfirmedRemoval ? 'readback-mismatch' : 'storage-failed',
-        });
+        reportOnce({ stage: boundary.stage, reason: 'storage-failed' });
       }
       return saved;
     } catch (error) {
@@ -509,6 +506,7 @@ export abstract class RetryQueueBase {
       reason: DurableLocalWriteReason;
       entityType?: string;
       status?: DurableLocalWriteStatus;
+      failurePath?: string;
     },
   ): boolean {
     try {
@@ -520,6 +518,7 @@ export abstract class RetryQueueBase {
         reason: failure.reason,
         entityType: failure.entityType ?? 'unknown',
         status: failure.status ?? 'failed',
+        failurePath: failure.failurePath,
       });
       return true;
     } catch {
@@ -2559,7 +2558,11 @@ export abstract class RetryQueueBase {
   ): boolean;
   protected abstract initDb(): Promise<IDBDatabase | null>;
   protected abstract loadFromStorage(): Promise<void>;
-  abstract persistNow(pendingRemovalIds?: ReadonlySet<string>, boundary?: RetryQueuePersistBoundaryContext): Promise<boolean>;
+  abstract persistNow(
+    pendingRemovalIds?: ReadonlySet<string>,
+    boundary?: RetryQueuePersistBoundaryContext,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
+  ): Promise<boolean>;
   abstract closeStorageConnections(): Promise<void>;
   abstract processQueue(maxItems?: number, manualTrigger?: boolean): Promise<RetryQueueSliceResult>;
   abstract processQueueSlice(options?: RetryQueueSliceOptions): Promise<RetryQueueSliceResult>;

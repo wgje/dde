@@ -655,7 +655,7 @@ describe('RetryQueue storage to strict export mirror', () => {
     expect(service.queuePressure()).toBe(true);
     expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
 
-    await expect(service.persistNow()).resolves.toBe(true);
+    await vi.waitFor(() => expect(service.queuePressure()).toBe(false));
     expect((await readRetryQueueDb()).map(item => item.id)).toEqual([itemA.id]);
     expect(readLocalMirror().items.map(item => item.id)).toEqual([itemA.id]);
     await harness.teardown();
@@ -710,7 +710,7 @@ describe('RetryQueue storage to strict export mirror', () => {
     expect(service.queuePressure()).toBe(true);
     expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
 
-    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(true);
+    await vi.waitFor(() => expect(service.queuePressure()).toBe(false));
     expect(new Set((await readRetryQueueDb()).map(item => item.data.id))).toEqual(
       new Set([taskA.id, taskC.id]),
     );
@@ -835,7 +835,7 @@ describe('RetryQueue storage to strict export mirror', () => {
     expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
     expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(pendingGeneration);
 
-    await expect(service.persistNow(new Set([itemB.id]))).resolves.toBe(true);
+    await vi.waitFor(() => expect(service.queuePressure()).toBe(false));
     expect(service.pendingLocallyRemovedRetryItemIds.has(pendingKey)).toBe(false);
     expect(service.locallyRemovedRetryItemIds).toContain(pendingKey);
     expect(service.queuePressure()).toBe(false);
@@ -909,6 +909,10 @@ describe('RetryQueue storage to strict export mirror', () => {
       expect(localStorage.getItem('nanoflow.retry-queue')).toBe(divergentPreimage);
       expect((await readRetryQueueDb()).map(item => item.id)).toEqual([itemA.id]);
       expect(service.pendingLocallyRemovedRetryItemIds.get(pendingKey)).toBe(pendingGeneration);
+      const persistenceCalls = harness.sentryLazyLoaderMock.captureMessage.mock.calls;
+      expect(persistenceCalls.at(-1)?.[1]).toEqual(expect.objectContaining({
+        tags: expect.objectContaining({ failurePath: 'retry-queue.mirror-predecessor-diverged' }),
+      }));
       return;
     }
 

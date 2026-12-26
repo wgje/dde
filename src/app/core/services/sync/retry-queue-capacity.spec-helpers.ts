@@ -250,14 +250,17 @@ export function registerRetryQueueCapacitySpecs(
       service as unknown as { saveToLocalStorage: (options?: unknown) => boolean },
       'saveToLocalStorage',
     ).mockReturnValue(false);
+    const dbSpy = vi.spyOn(service as unknown as { initDb(): Promise<IDBDatabase | null> }, 'initDb');
+    dbSpy.mockClear().mockResolvedValueOnce(null);
+    const persistSpy = vi.spyOn(service, 'persistNow');
     internals.enterPressureMode('storage_quota_exceeded');
     internals.tryRecoverQueueFullPressure(true);
 
-    expect(saveToLocalStorageSpy).toHaveBeenCalledWith({
-      unresolvedIdbFallback: true,
-      applyLocallyRemoved: false,
-      pendingRemovalIds: new Set([removed!.id]),
-    });
+    await vi.waitFor(() => expect(dbSpy).toHaveBeenCalledOnce());
+    expect(persistSpy).not.toHaveBeenCalled();
+    expect(saveToLocalStorageSpy).not.toHaveBeenCalled();
+    expect(internals.pendingLocallyRemovedRetryItemIds?.has('test-user\u0000' + removed!.id)).toBe(true);
+    expect(internals.pendingLocallyRemovedRetryItemIds?.has('other-user\u0000foreign-removal')).toBe(true);
     expect(service.queuePressure()).toBe(true);
     expect(service.queuePressureReason()).toBe('storage_quota_exceeded');
   });

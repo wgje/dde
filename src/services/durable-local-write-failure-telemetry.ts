@@ -71,6 +71,15 @@ export type DurableLocalWriteReason =
 
 export type DurableLocalWriteEntityType = 'task' | 'connection' | 'project' | 'attachment' | 'preference' | 'focus-session' | 'routine-task' | 'routine-completion' | 'blackbox' | 'unknown' | 'other';
 export type DurableLocalWriteStatus = 'blocked' | 'failed';
+export type DurableLocalWriteFailurePath =
+  | 'retry-queue.idb-removal-digest-missing'
+  | 'retry-queue.idb-removal-readback-unavailable'
+  | 'retry-queue.idb-removal-retained'
+  | 'retry-queue.mirror-predecessor-diverged'
+  | 'retry-queue.mirror-removal-retained'
+  | 'retry-queue.mirror-write-byte-mismatch'
+  | 'retry-queue.mirror-envelope-unreadable'
+  | 'retry-queue.mirror-unsupported';
 
 /** Internal boundary result; ownerUserId and fence stay in memory and are never serialized as telemetry. */
 export interface DurableLocalWriteBoundaryFailure {
@@ -93,6 +102,7 @@ export interface DurableLocalWriteFailureInput {
   reason: string;
   entityType: string;
   status: DurableLocalWriteStatus;
+  failurePath?: string;
 }
 
 export interface DurableLocalWriteFailureTelemetry {
@@ -105,6 +115,7 @@ export interface DurableLocalWriteFailureTelemetry {
       reason: DurableLocalWriteReason;
       entityType: DurableLocalWriteEntityType;
       operation: DurableLocalWriteOperation;
+      failurePath?: DurableLocalWriteFailurePath;
     };
     fingerprint: string[];
   };
@@ -192,6 +203,17 @@ const ENTITY_TYPES = new Set<DurableLocalWriteEntityType>([
   'blackbox',
   'unknown',
   'other',
+]);
+
+const FAILURE_PATHS = new Set<DurableLocalWriteFailurePath>([
+  'retry-queue.idb-removal-digest-missing',
+  'retry-queue.idb-removal-readback-unavailable',
+  'retry-queue.idb-removal-retained',
+  'retry-queue.mirror-predecessor-diverged',
+  'retry-queue.mirror-removal-retained',
+  'retry-queue.mirror-write-byte-mismatch',
+  'retry-queue.mirror-envelope-unreadable',
+  'retry-queue.mirror-unsupported',
 ]);
 
 const MAX_DURABLE_WRITE_CAUSE_NODES = 16;
@@ -386,6 +408,10 @@ export function buildDurableLocalWriteFailureTelemetry(
   const entityType = ENTITY_TYPES.has(input.entityType as DurableLocalWriteEntityType)
     ? input.entityType as DurableLocalWriteEntityType
     : 'other';
+  const failurePath = operation === 'retry-queue.persist' && stage === 'storage-readback'
+    && FAILURE_PATHS.has(input.failurePath as DurableLocalWriteFailurePath)
+    ? input.failurePath as DurableLocalWriteFailurePath
+    : undefined;
 
   return {
     message: DURABLE_LOCAL_WRITE_FAILURE_MESSAGE,
@@ -397,6 +423,7 @@ export function buildDurableLocalWriteFailureTelemetry(
         reason,
         entityType,
         operation,
+        ...(failurePath ? { failurePath } : {}),
       },
       fingerprint: [
         DURABLE_LOCAL_WRITE_FAILURE_MESSAGE,
@@ -405,6 +432,7 @@ export function buildDurableLocalWriteFailureTelemetry(
         stage,
         reason,
         entityType,
+        ...(failurePath ? [failurePath] : []),
       ],
     },
   };

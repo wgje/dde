@@ -102,6 +102,7 @@ export function sanitizeBeforeSendLog<T extends { message: string; attributes?: 
     : buildDurableLocalWriteFailureTelemetry({
     operation: String(attrs.operation ?? ''), stage: String(attrs.stage ?? ''),
     reason: String(attrs.reason ?? ''), entityType: String(attrs.entityType ?? ''), status: 'failed',
+    failurePath: String(attrs.failurePath ?? ''),
   });
   const attributes: Record<string, unknown> = { ...normalized.options.tags };
   // SDK-assigned attribution only; no arbitrary attributes or user data.
@@ -126,7 +127,8 @@ export function sanitizeBeforeSendEvent<T extends SentryBeforeSendEventLike>(eve
   const tags = event.tags && typeof event.tags === 'object' ? event.tags as Record<string, unknown> : null;
   if (tags?.eventType === 'local_persistence_failure') {
     const normalized = buildDurableLocalWriteFailureTelemetry({ operation: String(tags.operation ?? ''),
-      stage: String(tags.stage ?? ''), reason: String(tags.reason ?? ''), entityType: String(tags.entityType ?? ''), status: 'failed' });
+      stage: String(tags.stage ?? ''), reason: String(tags.reason ?? ''), entityType: String(tags.entityType ?? ''), status: 'failed',
+      failurePath: String(tags.failurePath ?? '') });
     event.message = normalized.message;
     event.tags = normalized.options.tags;
     event.fingerprint = normalized.options.fingerprint;

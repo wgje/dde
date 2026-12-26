@@ -577,6 +577,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       stage: 'queue-persist',
       entityType: this.resolveRetryQueuePersistenceEntityType(),
     },
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): Promise<boolean> {
     if (this.saveDebounceTimer !== null) {
       clearTimeout(this.saveDebounceTimer);
@@ -590,6 +591,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
           boundary,
           this.captureOwnerSession(),
           pendingWriter,
+          reportFailure,
         );
       }
     }
@@ -599,6 +601,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       boundary,
       this.captureOwnerSession(),
       null,
+      reportFailure,
     );
   }
 
@@ -607,12 +610,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     boundary: RetryQueuePersistBoundaryContext,
     session: { ownerUserId: string; epoch: number },
     writer: LocalBackupUiRestoreWriterHandle | null,
+    reportFailure?: RetryQueuePersistenceFailureReporter,
   ): Promise<boolean> {
     const failureState: { latest: RetryQueuePersistenceFailureSignal | null } = { latest: null };
     const report: RetryQueuePersistenceFailureReporter = failure => {
       failureState.latest = failure;
     };
-    const captureFinalFailure = this.createRetryQueuePersistenceFailureReporter(boundary, { session });
+    const captureFinalFailure = reportFailure
+      ?? this.createRetryQueuePersistenceFailureReporter(boundary, { session });
     try {
       const persisted = writer
         ? await this.saveToStorageImmediateWithHandle(writer, pendingRemovalIds, report)
@@ -906,7 +911,19 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
           recovery.session.ownerUserId,
         )
         || !this.isOwnerSessionCurrent(recovery.session)
-        || localStorage.getItem(this.STORAGE_KEY) !== rawPreimage) return true;
+        || localStorage.getItem(this.STORAGE_KEY) !== rawPreimage) {
+        if (this.hasRetainedPendingRemoval(
+          envelope.items, pendingRemovalIds, recovery?.tokens,
+          recovery?.session.ownerUserId ?? this.getCurrentOwnerUserId(),
+        )) {
+          reportFailure?.({
+            stage: 'storage-readback', reason: 'readback-mismatch',
+            failurePath: 'retry-queue.mirror-predecessor-diverged',
+          });
+          return false;
+        }
+        return true;
+      }
     }
     // Only a mirror whose observed operations match the predecessor we loaded
     // may be refreshed from the newly confirmed IDB state.
@@ -1362,7 +1379,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     if (options.applyLocallyRemoved === false && options.pendingRemovalIds !== undefined
       && options.pendingRemovalIds.size > 0) {
       if (!reportFailure) {
-        effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
+        this.logger.debug('RetryQueue 镜像写入等待待移除操作确认');
       }
       return false;
     }
@@ -1424,14 +1441,16 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       const verifyRemovalReadback = options.pendingRemovalIds !== undefined
         && options.pendingRemovalIds.size > 0;
       if (verifyRemovalReadback && this.hasRetainedPendingOwnerRemoval(minifiedItems, options.pendingRemovalIds)) {
-        effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
+        effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch',
+          failurePath: 'retry-queue.mirror-removal-retained' });
         this.logger.error('RetryQueue localStorage 写入仍包含待移除项，已保留当前镜像');
         return false;
       }
       localStorage.setItem(this.STORAGE_KEY, json);
       if (verifyRemovalReadback && localStorage.getItem(this.STORAGE_KEY) !== json) {
         // A different tab may have written since setItem. It owns the observed bytes.
-        effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch' });
+        effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch',
+          failurePath: 'retry-queue.mirror-write-byte-mismatch' });
         this.logger.error('RetryQueue localStorage 写后回读不一致，已保留当前镜像');
         return false;
       }
@@ -2504,7 +2523,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       + (pendingRemovalTokens?.size ?? 0);
     if (pendingRemovalCount === 0) return true;
     if (!capture.persistedDigest) {
-      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
+        failurePath: 'retry-queue.idb-removal-digest-missing' });
       this.logger.error('RetryQueue IDB 移除写入后缺少持久化摘要，无法完成回读确认', {
         pendingRemovalCount,
       });
@@ -2512,7 +2532,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
     const reloadedItems = await this.loadFromIdb(db);
     if (reloadedItems === null) {
-      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
+        failurePath: 'retry-queue.idb-removal-readback-unavailable' });
       this.logger.error('RetryQueue IDB 移除写入后回读失败', {
         pendingRemovalCount,
       });
@@ -2526,7 +2547,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       pendingRemovalTokens,
       pendingOwnerUserId,
     )) {
-      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
+        failurePath: 'retry-queue.idb-removal-retained' });
       this.logger.error('RetryQueue IDB 回读仍包含待移除项', {
         pendingRemovalCount,
       });
@@ -2546,14 +2568,16 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     if (pendingRemovalCount === 0) return true;
     if (typeof localStorage === 'undefined') {
       if (options.requireEnvelope === true) {
-        reportFailure?.({ stage: 'storage-readback', reason: 'unsupported' });
+        reportFailure?.({ stage: 'storage-readback', reason: 'unsupported',
+          failurePath: 'retry-queue.mirror-unsupported' });
       }
       return options.requireEnvelope !== true;
     }
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
     if (!envelope) {
       if (options.requireEnvelope === true) {
-        reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
+        reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
+          failurePath: 'retry-queue.mirror-envelope-unreadable' });
       }
       return options.requireEnvelope !== true;
     }
@@ -2564,7 +2588,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       pendingRemovalTokens,
       pendingOwnerUserId,
     )) {
-      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch' });
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
+        failurePath: 'retry-queue.mirror-removal-retained' });
       this.logger.error('RetryQueue localStorage 写后回读仍包含待移除项', {
         pendingRemovalCount,
         readbackCount: envelope.items.length,

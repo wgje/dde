@@ -54,6 +54,24 @@ describe('durable local write failure telemetry', () => {
     expect(telemetry.options).not.toHaveProperty('extra');
   });
 
+  it('adds only allowlisted retry-queue failure paths to diagnostic fingerprints', () => {
+    const common = {
+      operation: 'retry-queue.persist', stage: 'storage-readback', reason: 'readback-mismatch',
+      entityType: 'unknown', status: 'failed' as const,
+    };
+    const mirror = buildDurableLocalWriteFailureTelemetry({
+      ...common, failurePath: 'retry-queue.mirror-predecessor-diverged',
+    });
+    expect(mirror.options.tags.failurePath).toBe('retry-queue.mirror-predecessor-diverged');
+    expect(mirror.options.fingerprint.at(-1)).toBe('retry-queue.mirror-predecessor-diverged');
+
+    const untrusted = buildDurableLocalWriteFailureTelemetry({
+      ...common, failurePath: 'queue-item-id:private-owner-payload',
+    });
+    expect(untrusted.options.tags).not.toHaveProperty('failurePath');
+    expect(JSON.stringify(untrusted)).not.toContain('private-owner-payload');
+  });
+
   it('keeps owner, schema, payload, unsupported, and quota failures distinguishable', () => {
     expect(durableLocalWriteReasonFromError({ name: 'QuotaExceededError' })).toBe('quota-exceeded');
     expect(durableLocalWriteReasonFromError({ name: 'NotSupportedError' })).toBe('unsupported');
