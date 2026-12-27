@@ -100,8 +100,8 @@ export function createWorkspaceShellStartupEntryOptions(
  panelToolsIntent: options.toolControllers.panelToolsIntent,
   primeWidgetWorkspaceGateSync: () =>
       options.focusStartupProbe.primeWidgetWorkspaceGateSync(),
-    refreshFocusSessionFromCloud: userId =>
-      options.dockEngine.refreshFocusSessionFromCloud(userId),
+    refreshFocusSessionFromCloud: (userId, target) =>
+      target ? options.dockEngine.refreshFocusSessionFromCloud(userId, target) : options.dockEngine.refreshFocusSessionFromCloud(userId),
     recheckGate: recheckOptions =>
       options.focusStartupProbe.recheckGate(recheckOptions),
     isSessionInitialized: () => options.authService.sessionInitialized(),

@@ -49,6 +49,40 @@ describe('AuthOwnerTransitionController', () => {
       .toThrow('Auth owner transition controller is not bound');
   });
 
+  it('replays an owner commit to late subscribers without accepting the provisional owner', () => {
+    const harness = createHarness('from-cache');
+    const beforeCommit = vi.fn();
+    harness.controller.onCommitted(beforeCommit, { replayCurrent: true });
+    expect(beforeCommit).not.toHaveBeenCalled();
+
+    const ticket = harness.controller.capture('confirmed');
+    expect(harness.controller.commit(ticket, () => undefined).status).toBe('committed');
+    expect(beforeCommit).toHaveBeenCalledExactlyOnceWith('confirmed');
+    const late = vi.fn();
+    harness.controller.onCommitted(late, { replayCurrent: true });
+    expect(late).toHaveBeenCalledExactlyOnceWith('confirmed');
+
+    const futureOnly = vi.fn();
+    harness.controller.onCommitted(futureOnly);
+    expect(futureOnly).not.toHaveBeenCalled();
+  });
+
+  it('does not replay the last commit across an owner change or invalidated generation', () => {
+    const harness = createHarness();
+    harness.controller.commit(harness.controller.capture('owner-b'), () => undefined);
+
+    harness.setPendingOwner('owner-c');
+    const transitionPending = vi.fn();
+    harness.controller.onCommitted(transitionPending, { replayCurrent: true });
+    expect(transitionPending).not.toHaveBeenCalled();
+
+    harness.setPendingOwner(null);
+    harness.controller.advanceGeneration();
+    const invalidated = vi.fn();
+    harness.controller.onCommitted(invalidated, { replayCurrent: true });
+    expect(invalidated).not.toHaveBeenCalled();
+  });
+
   it('captures an immutable owner and generation ticket without advancing', () => {
     const harness = createHarness();
     harness.setPendingOwner('owner-pending');

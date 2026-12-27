@@ -7,6 +7,7 @@ export interface FocusHintWebhookPayload {
   table: string;
   record: Record<string, unknown> | null;
   old_record: Record<string, unknown> | null;
+  widget_focus_changed?: boolean;
 }
 
 export interface FocusHintPayloadInput {
@@ -63,6 +64,23 @@ function timestampMicros(value: unknown, parseTimestamp: SummaryTimestampParser)
   return (BigInt(instant) * 1000n + subMillisecondMicros).toString();
 }
 
+export function isCommittedActiveFocusChange(
+  source: WidgetNotifySource,
+  payload: FocusHintWebhookPayload,
+): boolean {
+  const { record, old_record: previous } = payload;
+  if (source !== 'committed-db-webhook' || payload.table !== 'focus_sessions' || payload.type !== 'UPDATE'
+    || payload.widget_focus_changed !== true
+    || !record || !previous || record.ended_at !== null || previous.ended_at !== null) {
+    return false;
+  }
+  const sessionId = normalizeText(record.id);
+  const owner = normalizeText(record.user_id);
+  return sessionId !== null && owner !== null
+    && sessionId === normalizeText(previous.id)
+    && owner === normalizeText(previous.user_id);
+}
+
 export function buildFocusHintPayload(
   input: FocusHintPayloadInput,
   parseTimestamp: SummaryTimestampParser = extractSummaryVersionTimestamp,
@@ -81,6 +99,12 @@ export function buildFocusHintPayload(
   if (!sessionId || !eventId || !deviceId || !revisionMicros
     || !Number.isSafeInteger(input.bindingGeneration) || input.bindingGeneration < 0) {
     return null;
+  }
+
+  if (input.payload.widget_focus_changed === true) {
+    const previousRevision = timestampMicros(input.payload.old_record?.updated_at, parseTimestamp);
+    // Equal or regressing transaction timestamps still trigger an authoritative pull.
+    if (previousRevision === null || BigInt(revisionMicros) <= BigInt(previousRevision)) return null;
   }
 
   let active: boolean;

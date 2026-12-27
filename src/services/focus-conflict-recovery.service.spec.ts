@@ -454,6 +454,7 @@ describe('FocusConflictRecoveryService', () => {
     const remoteBaseline = Math.max(
       Date.parse(remote.record.updatedAt), Date.parse(remote.record.snapshot.savedAt),
     );
+    expect(params.payload.record.baseUpdatedAt).toBe('2026-01-01T00:02:00.123456+00:00');
     expect(nextUpdatedAt).toBeGreaterThan(remoteBaseline);
     expect(nextSavedAt).toBe(nextUpdatedAt);
     expect(params.payload.record.updatedAt).not.toBe((item.action.payload as FocusSessionPayload).record.updatedAt);

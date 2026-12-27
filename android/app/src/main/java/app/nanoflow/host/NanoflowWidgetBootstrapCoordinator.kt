@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import java.security.MessageDigest
 import java.util.ArrayDeque
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -27,6 +28,7 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
     val appWidgetId: Int?,
     val ownerSelected: Boolean = false,
     val ownerRecoveryRequired: Boolean = false,
+    val refreshWorkId: UUID? = null,
   ) : NanoflowWidgetBootstrapOutcome
 
   data class Failed(
@@ -43,6 +45,7 @@ internal data class NanoflowWidgetBootstrapConsumption(
   val bindingGeneration: Int?,
   val ownerSelected: Boolean = false,
   val ownerRecoveryRequired: Boolean = false,
+  val refreshWorkId: UUID? = null,
 ) {
   companion object {
     fun accepted(appWidgetId: Int, bindingGeneration: Int): NanoflowWidgetBootstrapConsumption =
@@ -290,6 +293,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
           appWidgetId = consumption.appWidgetId,
           ownerSelected = consumption.ownerSelected,
           ownerRecoveryRequired = consumption.ownerRecoveryRequired,
+          refreshWorkId = consumption.refreshWorkId,
         )
         is Failed -> NanoflowWidgetBootstrapOutcome.Failed(
           generation = generation,
@@ -391,13 +395,13 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
         // The binding is committed before delivery, so schedule the first refresh here instead
         // of in the Activity; an Activity/process death must not drop it.
         if (consumption.accepted) {
-          NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(
+          val refreshWorkId = NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(
             appContext,
             consumption.appWidgetId,
             consumption.bindingGeneration,
           )
-        }
-        consumption
+          consumption.copy(refreshWorkId = refreshWorkId)
+        } else consumption
       },
     )
   }

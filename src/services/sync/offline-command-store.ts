@@ -200,6 +200,7 @@ export interface OfflineCommandStore {
     update: ProjectionUpdate<TProjection>,
   ): Promise<boolean>;
   listProjections<TProjection>(ownerUserId: string): Promise<Array<OfflineProjectionRecord<TProjection>>>;
+  getCommand<TCommand>(ownerUserId: string, operationId: string): Promise<OfflineCommandRecord<TCommand> | null>;
   listCommands<TCommand>(
     ownerUserId: string,
     status?: OfflineCommandStoreCommandStatus,
@@ -662,6 +663,16 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
     return applied;
   }
 
+  async getCommand<TCommand>(ownerUserId: string, operationId: string): Promise<OfflineCommandRecord<TCommand> | null> {
+    const db = await this.open();
+    const tx = db.transaction(OFFLINE_COMMAND_STORE_NAMES.commands, 'readonly');
+    const value = await requestToPromise<OfflineCommandRecord<TCommand> | undefined>(
+      tx.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands).get(commandKey(ownerUserId, operationId)),
+    );
+    await transactionToPromise(tx);
+    return value?.ownerUserId === ownerUserId && value.operationId === operationId ? value : null;
+  }
+
   async listCommands<TCommand>(
     ownerUserId: string,
     status?: OfflineCommandStoreCommandStatus,
@@ -1062,6 +1073,12 @@ export class LocalStorageOfflineCommandStore implements OfflineCommandStore {
       this.writeEnvelope(envelope);
       return true;
     });
+  }
+
+  async getCommand<TCommand>(ownerUserId: string, operationId: string): Promise<OfflineCommandRecord<TCommand> | null> {
+    const command = this.readEnvelope().commands.find(item => item.key === commandKey(ownerUserId, operationId)
+      && item.ownerUserId === ownerUserId && item.operationId === operationId);
+    return (command as OfflineCommandRecord<TCommand> | undefined) ?? null;
   }
 
   async listCommands<TCommand>(ownerUserId: string, status?: OfflineCommandStoreCommandStatus): Promise<Array<OfflineCommandRecord<TCommand>>> {

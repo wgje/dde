@@ -1,3 +1,5 @@
+import { FEATURE_FLAGS } from '../config/feature-flags.config';
+import { configureOfflineSyncActionCaptureHooks, getOfflineSyncActionCaptureHooks } from './sync/offline-sync-action-capture-registry';
 import { signal } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1783,4 +1785,47 @@ describe('ActionQueueProcessingController trace boundary', () => {
     }
   });
 
+});
+
+describe('Focus offline command writer handoff', () => {
+  it.each([
+    { enabled: false, state: undefined, result: 'legacy' },
+    { enabled: true, state: undefined, result: 'pending' },
+    { enabled: true, state: 'waiting', result: 'pending' },
+    { enabled: true, state: 'review', result: 'review' },
+    { enabled: true, state: 'acknowledged', result: 'settled' },
+  ] as const)('routes only the eligible Focus writer %#', async ({ enabled, state, result }) => {
+    const flag = 'OFFLINE_COMMAND_CAPTURE_V1';
+    const originalFlag = Object.getOwnPropertyDescriptor(FEATURE_FLAGS, flag);
+    const originalHooks = getOfflineSyncActionCaptureHooks();
+    Object.defineProperty(FEATURE_FLAGS, flag, { configurable: true, value: enabled });
+    const focusReplayState = state === undefined ? undefined : vi.fn(async () => state);
+    configureOfflineSyncActionCaptureHooks(focusReplayState
+      ? { enabled: true, captureQueuedAction: vi.fn(async () => undefined), focusReplayState }
+      : null);
+    try {
+      const { controller, deps, action } = createHarness();
+      const focus: QueuedAction = { ...action, entityType: 'focus-session' };
+      const processor = vi.fn<QueueProcessor>(async () => true);
+      deps.pendingActions.set([focus]);
+      deps.processors.set('focus-session:update', processor);
+      const pass = await controller.processQueue({ trigger: 'manual' });
+
+      expect(processor).toHaveBeenCalledTimes(result === 'legacy' ? 1 : 0);
+      if (result === 'pending' || result === 'review') {
+        expect(deps.transitionToSyncing).not.toHaveBeenCalled();
+        expect(deps.settleSuccessfulAction).not.toHaveBeenCalled();
+        expect(pass.blocked?.actions).toEqual([
+          expect.objectContaining({ reason: 'held', detail: result === 'pending' ? 'focus-command-pending' : 'focus-command-review' }),
+        ]);
+      } else {
+        expect(pass.processed).toBe(1);
+        expect(deps.settleSuccessfulAction).toHaveBeenCalledOnce();
+      }
+      if (focusReplayState) expect(focusReplayState).toHaveBeenCalledExactlyOnceWith('test-user', focus);
+    } finally {
+      if (originalFlag) Object.defineProperty(FEATURE_FLAGS, flag, originalFlag);
+      configureOfflineSyncActionCaptureHooks(originalHooks);
+    }
+  });
 });

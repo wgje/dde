@@ -22,6 +22,7 @@ vi.mock('idb-keyval', () => ({
   del: vi.fn(),
   get: vi.fn(),
   set: vi.fn(),
+  update: vi.fn(),
 }));
 
 // ─── Mocks ──────────────────────────────────
@@ -45,6 +46,7 @@ describe('DockSnapshotPersistenceService', () => {
   let mockDel: ReturnType<typeof vi.fn>;
   let mockGet: ReturnType<typeof vi.fn>;
   let mockSet: ReturnType<typeof vi.fn>;
+  let mockUpdate: ReturnType<typeof vi.fn>;
 
   beforeEach(async () => {
     vi.resetModules();
@@ -54,9 +56,11 @@ describe('DockSnapshotPersistenceService', () => {
     mockDel = vi.mocked(idbKeyval.del);
     mockGet = vi.mocked(idbKeyval.get);
     mockSet = vi.mocked(idbKeyval.set);
+    mockUpdate = vi.mocked(idbKeyval.update);
     mockDel.mockReset();
     mockGet.mockReset();
     mockSet.mockReset();
+    mockUpdate.mockReset();
     localStorage.clear();
 
     TestBed.configureTestingModule({
@@ -564,6 +568,36 @@ describe('DockSnapshotPersistenceService', () => {
   });
 
   describe('restoreLocalSnapshot', () => {
+    const operationId = '00000000-0000-4000-8000-000000000011';
+
+    it('restores the original queue operation from the matching local snapshot only', async () => {
+      const owner = 'owner-focus';
+      const input = makeMinimalSnapshot() as unknown as DockSnapshot;
+      const snapshot = { ...input, session: { ...input.session, focusSessionId: 'local-focus-session' } };
+      let durable = snapshot;
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(structuredClone(durable)); });
+      mockGet.mockImplementation(async key => key === service.localCacheKey(owner) ? durable : undefined);
+
+      await service.recordQueuedSnapshot(owner, snapshot, operationId);
+      const restored = await service.restoreLocalSnapshot(owner, makeNormalizeContext());
+      expect(restored).not.toBeNull();
+      expect(service.getRestoredQueueOperation(owner, restored!)).toBe(operationId);
+      expect(service.getRestoredQueueOperation('another-owner', restored!)).toBeUndefined();
+      expect(restored).not.toHaveProperty('localQueueReceipt');
+    });
+
+    it('does not attach a queue operation to an independently edited snapshot', async () => {
+      const owner = 'owner-focus';
+      const input = makeMinimalSnapshot() as unknown as DockSnapshot;
+      const snapshot = { ...input, session: { ...input.session, focusSessionId: 'local-focus-session' } };
+      const edited = { ...snapshot, session: { ...snapshot.session, mainTaskId: 'newer-main' } };
+      let durable = edited;
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+      await service.recordQueuedSnapshot(owner, snapshot, operationId);
+
+      expect(durable).toBe(edited);
+      expect(durable).not.toHaveProperty('localQueueReceipt');
+    });
     const ctx = makeNormalizeContext();
 
     it('should prefer a newer legacy snapshot over an older persisted IDB snapshot', async () => {

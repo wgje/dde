@@ -16,7 +16,7 @@ import {
 } from '../../../../utils/browser-network-suspension';
 import {
   buildSupabaseKeysetOrFilter,
-  fetchAllSupabaseKeysetPages,
+  fetchAllSupabaseNullableKeysetPages,
   fetchAllSupabaseKeysetPagesByCursor,
 } from '../../../../utils/supabase-pagination';
 import { supabaseErrorToError } from '../../../../utils/supabase-error';
@@ -153,21 +153,22 @@ export class ProjectCloudListService {
 
     try {
       const userId = dependencies.getRecentValidatedUserId();
-      const { data, error } = await fetchAllSupabaseKeysetPages<ProjectRow>((cursor) => {
+      const includeNullUpdatedAt = !since;
+      const { data, error } = await fetchAllSupabaseNullableKeysetPages<ProjectRow>((cursor) => {
         let query = client
           .from('projects')
           .select(FIELD_SELECT_CONFIG.PROJECT_LIST_FIELDS)
           .is('deleted_at', null);
         if (userId) query = query.eq('owner_id', userId);
         if (cursor) {
-          query = query.or(buildSupabaseKeysetOrFilter(cursor));
+          query = query.or(buildSupabaseKeysetOrFilter(cursor, includeNullUpdatedAt));
         } else if (since) {
           query = query.gt('updated_at', since);
         }
         return query
           .order('updated_at', { ascending: true })
           .order('id', { ascending: true });
-      });
+      }, { includeNullUpdatedAt });
       if (error) throw supabaseErrorToError(error);
 
       return (data || []).map(row => dependencies.rowToProject(row));

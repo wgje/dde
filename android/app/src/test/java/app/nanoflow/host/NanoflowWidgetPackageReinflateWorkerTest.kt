@@ -11,6 +11,77 @@ import kotlin.test.assertTrue
 
 class NanoflowWidgetPackageReinflateWorkerTest {
   @Test
+  fun `package reinflate reuses an active or recently completed global refresh`() {
+    assertTrue(NanoflowWidgetRefreshWorker.shouldSkipPackageReinflateRefresh(true, 0L, 1_000L))
+    assertTrue(NanoflowWidgetRefreshWorker.shouldSkipPackageReinflateRefresh(false, 1_000L, 1_000L))
+    assertFalse(NanoflowWidgetRefreshWorker.shouldSkipPackageReinflateRefresh(false, 999L, 1_000L))
+  }
+
+  @Test
+  fun `package replacement defers WorkManager enqueue and keeps the handoff open`() {
+    val scheduled = mutableListOf<() -> Unit>()
+    val failures = mutableListOf<Throwable>()
+    var handoffFinish: (() -> Unit)? = null
+    var finishCalls = 0
+    val dispatcher = NanoflowWidgetPackageReinflateDispatcher(
+      schedule = { scheduled += it },
+      reportFailure = { failures += it },
+    )
+
+    dispatcher.submit(
+      enqueue = { finish -> handoffFinish = finish },
+      finish = { finishCalls += 1 },
+    )
+
+    assertEquals(1, scheduled.size)
+    assertEquals(0, finishCalls)
+    scheduled.single().invoke()
+    assertEquals(0, finishCalls)
+    assertTrue(failures.isEmpty())
+    handoffFinish!!.invoke()
+    handoffFinish!!.invoke()
+    assertEquals(1, finishCalls)
+  }
+
+  @Test
+  fun `package replacement dispatch failure reports once and finishes once`() {
+    val failures = mutableListOf<Throwable>()
+    var finishCalls = 0
+    val dispatcher = NanoflowWidgetPackageReinflateDispatcher(
+      schedule = { error("main looper unavailable") },
+      reportFailure = { failures += it },
+    )
+
+    dispatcher.submit(
+      enqueue = { error("must not enqueue") },
+      finish = { finishCalls += 1 },
+    )
+
+    assertEquals(1, failures.size)
+    assertEquals(1, finishCalls)
+  }
+
+  @Test
+  fun `package replacement enqueue failure reports once and finishes once`() {
+    val scheduled = mutableListOf<() -> Unit>()
+    val failures = mutableListOf<Throwable>()
+    var finishCalls = 0
+    val dispatcher = NanoflowWidgetPackageReinflateDispatcher(
+      schedule = { scheduled += it },
+      reportFailure = { failures += it },
+    )
+
+    dispatcher.submit(
+      enqueue = { error("WorkManager rejected enqueue") },
+      finish = { finishCalls += 1 },
+    )
+    scheduled.single().invoke()
+
+    assertEquals(1, failures.size)
+    assertEquals(1, finishCalls)
+  }
+
+  @Test
   fun `operation completion wins once and suppresses a late watchdog`() {
     val confirmed = AtomicInteger()
     val unconfirmed = AtomicInteger()

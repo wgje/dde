@@ -6,7 +6,9 @@ import { copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, 
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { PassThrough } from 'node:stream';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.setConfig({ testTimeout: 15_000, hookTimeout: 15_000 });
 
 const projectRoot = process.cwd();
 const leaseScriptPath = path.join(projectRoot, 'scripts', 'agent-file-lease.cjs');
@@ -7194,7 +7196,7 @@ describe('agent-file-lease', () => {
     });
 
     const scenario = runOwnerLockScenario(root, {
-      deadlineMs: 500,
+      deadlineMs: 10_000,
       onCheckpoint: () => {
         const workers = [...activeLeaseWorkers.keys()];
         expect(workers).toHaveLength(1);

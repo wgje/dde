@@ -98,6 +98,7 @@ export interface EnqueueActionQueueForForeignOwnerParams {
     ownerUserId: string,
   ) => EnqueueMutationResult;
   logInfo: (message: string, context: Record<string, unknown>) => void;
+  onPersistedAction?: (action: QueuedAction) => void;
   captureDurableEnqueueOwnerFence?: (ownerUserId: string) => DurableLocalWriteOwnerFence;
   reportDurableEnqueueFailure?: DurableLocalWriteBoundaryFailureReporter;
 }
@@ -109,6 +110,7 @@ export async function enqueueActionQueueForForeignOwner({
   persistQueueMutationForOwner,
   buildForeignOwnerEnqueueMutation,
   logInfo,
+  onPersistedAction,
   captureDurableEnqueueOwnerFence,
   reportDurableEnqueueFailure,
 }: EnqueueActionQueueForForeignOwnerParams): Promise<string> {
@@ -152,6 +154,9 @@ export async function enqueueActionQueueForForeignOwner({
     report('blocked', !current ? 'owner-stale' : !persistedQueue ? 'storage-failed' : 'invalid-state');
     return '';
   }
+
+  const persistedAction = persistedQueue.find(item => item.id === mutation.resolvedActionId);
+  if (persistedAction) onPersistedAction?.(persistedAction);
 
   logInfo('已将离线操作 durably 写入指定 owner 队列', {
     ownerUserId,

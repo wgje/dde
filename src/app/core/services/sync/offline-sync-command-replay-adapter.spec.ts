@@ -151,6 +151,61 @@ describe('offline-sync-command-replay-adapter', () => {
   });
 
   it.each([
+    { retryable: true, operation: true, session: true, identity: true,
+      decision: 'focus-base-operation-pending', reconcile: 'replay' },
+    { retryable: false, operation: true, session: true, identity: true, attempts: 8,
+      decision: 'focus-base-operation-retry-exhausted', reconcile: 'unknown' },
+    { retryable: false, operation: true, session: true, identity: true, attempts: 1,
+      decision: 'domain-apply-result-unverified', reconcile: 'unknown' },
+    { retryable: false, operation: true, session: true, identity: true,
+      decision: 'domain-apply-result-unverified', reconcile: 'unknown' },
+    { retryable: true, operation: true, session: true, identity: false,
+      decision: 'command-receipt-identity-mismatch', reconcile: 'unknown' },
+    { retryable: true, operation: false, session: true, identity: true,
+      decision: 'domain-apply-result-unverified', reconcile: 'unknown' },
+    { retryable: true, operation: true, session: false, identity: true,
+      decision: 'domain-apply-result-unverified', reconcile: 'unknown' },
+  ])('checks operation, session and exact receipt before retrying a Focus dependency %#', async ({
+    retryable, operation, session, identity, attempts, decision, reconcile,
+  }) => {
+    const candidate = command('pending', 'focus_session.update');
+    const stored = identity ? candidate : { ...candidate, normalizedResultPatch: { id: 'different' } };
+    const receipt: SyncRpcResult = {
+      status: retryable ? 'reconciliation-pending' : 'rejected',
+      domainApplyStatus: 'reconciliation-pending',
+      appliedToDomainTables: false,
+      domainApplyResult: {
+        status: 'reconciliation-pending', reason: 'focus-base-operation-pending', retryable: true,
+        operation_id: operation ? candidate.operationId : 'other-operation',
+        focus_session_id: session ? candidate.entityId : 'other-session',
+      },
+      raw: {
+        operationId: candidate.operationId, domainRetryable: retryable,
+        ...(attempts === undefined ? {} : { domainAttemptCount: attempts, domainRetryLimit: 8 }),
+        commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+        commandIdentity: receiptIdentity(stored),
+      },
+    };
+    const applyOfflineCommand = vi.fn().mockResolvedValueOnce({ status: 'accepted-shadow', raw: {} })
+      .mockResolvedValueOnce(receipt);
+    const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+      applyOfflineCommand,
+      getOfflineCommandStatus: vi.fn().mockResolvedValue(receipt),
+    });
+    expect(await replayOfflineSyncCommand(candidate, handler(), {
+      commands: dispatchers, captureRemoteEvidence: true,
+    })).toMatchObject({ decision });
+    expect(await replayOfflineSyncCommand(candidate, handler(), {
+      commands: dispatchers, captureRemoteEvidence: true,
+    })).toMatchObject({ decision });
+    expect(applyOfflineCommand.mock.calls).toEqual([
+      [{ operationId: candidate.operationId, command: candidate }],
+      [{ operationId: candidate.operationId, command: candidate }],
+    ]);
+    expect(reconcileOfflineSyncCommandReceipt(candidate, receipt)).toBe(reconcile);
+  });
+
+  it.each([
     { status: 'unknown' },
     { status: 'reconciliation-pending', reason: 'legacy_receipt_identity_unproven' },
     { status: 'reconciliation-pending', reason: 'operation_in_progress', operation_id: 'another-operation' },
@@ -407,6 +462,48 @@ describe('offline-sync-command-replay-adapter', () => {
     }
   });
 
+  it.each([
+    { base: 'top', proof: false, decision: 'focus-revision-commit-unverified', status: 'unknown', reconcile: 'unknown' },
+    { base: 'camel', proof: false, decision: 'focus-revision-commit-unverified', status: 'unknown', reconcile: 'unknown' },
+    { base: 'snake', proof: false, decision: 'focus-revision-commit-unverified', status: 'unknown', reconcile: 'unknown' },
+    { base: 'top', proof: true, decision: 'applied', status: 'replayed', reconcile: 'settled' },
+  ] as const)('validates Focus revision-commit proof for base-bearing envelopes %#', async fixture => {
+    const source = command('pending', 'focus_session.update', 'focus_session');
+    const timestamp = '2026-12-25T11:21:41.136409+00:00';
+    const candidate = fixture.base === 'top' ? { ...source, baseUpdatedAt: timestamp } : {
+      ...source,
+      normalizedResultPatch: { record: {
+        [fixture.base === 'camel' ? 'baseUpdatedAt' : 'base_updated_at']: fixture.base === 'camel' ? timestamp : null,
+      } },
+    };
+    const domainApplyResult = {
+      status: 'applied', stale_payload: false,
+      ...(fixture.proof ? { focus_revision_committed: true } : {}),
+    };
+    const confirmation: SyncRpcResult = {
+      status: 'applied', domainApplyStatus: 'applied', appliedToDomainTables: true,
+      domainApplyResult,
+      raw: {
+        operationId: candidate.operationId,
+        commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+        commandIdentity: receiptIdentity(candidate), domainApplyResult,
+      },
+    };
+    const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+      applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'idempotent-replay', raw: {} }),
+      getOfflineCommandStatus: vi.fn().mockResolvedValue(confirmation),
+    });
+
+    await expect(replayOfflineSyncCommand(candidate, handler(), {
+      commands: dispatchers, captureRemoteEvidence: true,
+    })).resolves.toMatchObject({
+      status: fixture.status,
+      decision: fixture.decision,
+      ...(fixture.status === 'replayed' ? { success: true } : {}),
+    });
+    expect(reconcileOfflineSyncCommandReceipt(candidate, confirmation)).toBe(fixture.reconcile);
+  });
+
   it.each(['task.delete', 'task.permanently_delete'] as const)(
     'does not settle %s when the bound domain receipt skipped the requested task', async kind => {
       const candidate = command('unknown', kind, 'task');
@@ -587,6 +684,38 @@ describe('offline-sync-command-replay-adapter', () => {
 
     expect(result).toMatchObject({ status: 'replayed', success: false, decision: 'command-receipt-identity-mismatch' });
   });
+  it.each([true, false])('validates the receipt identity before reporting a Focus version conflict (matched=%s)', async matched => {
+    const candidate = command('pending', 'focus_session.update');
+    const stored = matched ? candidate : { ...candidate, normalizedResultPatch: { id: 'different' } };
+    const receipt: SyncRpcResult = {
+      status: 'reconciliation-pending',
+      domainApplyStatus: 'reconciliation-pending',
+      appliedToDomainTables: false,
+      domainApplyResult: {
+        status: 'reconciliation-pending',
+        reason: 'focus-base-revision-changed',
+        operation_id: candidate.operationId,
+        focus_session_id: candidate.entityId,
+      },
+      raw: {
+        operationId: candidate.operationId,
+        commandDigest: 'c9a6ea7db738d8cb5fc354f55fd74805f0b1308183ce1b7cdaffb05d5502c619',
+        commandIdentity: receiptIdentity(stored),
+      },
+    };
+    const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
+      applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'accepted-shadow', raw: {} }),
+      getOfflineCommandStatus: vi.fn().mockResolvedValue(receipt),
+    });
+    expect(await replayOfflineSyncCommand(candidate, handler(), {
+      commands: dispatchers, captureRemoteEvidence: true,
+    })).toMatchObject({
+      status: 'replayed', success: false,
+      decision: matched ? 'focus-base-revision-changed' : 'command-receipt-identity-mismatch',
+    });
+    expect(reconcileOfflineSyncCommandReceipt(candidate, receipt)).toBe('unknown');
+  });
+
   it('does not acknowledge accepted-shadow when domain application failed', async () => {
     const dispatchers = createOfflineSyncCommandEnvelopeDispatchers({
       applyOfflineCommand: vi.fn().mockResolvedValue({ status: 'accepted-shadow', raw: { status: 'accepted-shadow' } }),
@@ -599,6 +728,76 @@ describe('offline-sync-command-replay-adapter', () => {
       commands: dispatchers, captureRemoteEvidence: true,
     });
     expect(result).toMatchObject({ status: 'unknown', decision: 'domain-apply-retryable' });
+  });
+
+  it.each([undefined, null, '2026-12-25T11:21:41.136409+00:00'])(
+    'passes the exact Focus command revision %s through direct replay',
+    async baseUpdatedAt => {
+      const candidate = {
+        ...command('pending', 'focus_session.update', 'focus_session'),
+        baseUpdatedAt,
+        normalizedResultPatch: {
+          focus_session: { user_id: 'owner-1', session_state: { version: 7 }, updated_at: '2026-12-25T11:23:04Z' },
+        },
+      };
+      const upsertFocusSession = vi.fn().mockResolvedValue({
+        status: 'applied',
+        ...(baseUpdatedAt === undefined ? {} : { focusRevisionCommitted: true }),
+      });
+      const rpc = {
+        upsertFocusSession,
+        upsertUserPreferences: vi.fn(),
+        upsertRoutineTask: vi.fn(),
+        incrementRoutineCompletion: vi.fn(),
+      };
+      const source = JSON.stringify(candidate);
+      const result = await replayOfflineSyncCommand(candidate, handler(), {
+        commands: createOfflineSyncCommandRpcDispatchers(rpc),
+      });
+      expect(result).toEqual({ status: 'replayed', success: true });
+      const record = upsertFocusSession.mock.calls[0]?.[0]?.record;
+      expect(record).toMatchObject({ snapshot: { version: 7 }, updatedAt: '2026-12-25T11:23:04Z' });
+      expect(Object.hasOwn(record, 'baseUpdatedAt')).toBe(baseUpdatedAt !== undefined);
+      expect(record.baseUpdatedAt).toBe(baseUpdatedAt);
+      expect(JSON.stringify(candidate)).toBe(source);
+    },
+  );
+
+  it.each([
+    { stalePayload: false, focusRevisionCommitted: false },
+    { stalePayload: true, focusRevisionCommitted: true },
+  ])('holds a direct Focus response whose revision was unproved or stale %#', async proof => {
+    const candidate = {
+      ...command('pending', 'focus_session.update', 'focus_session'),
+      baseUpdatedAt: '2026-12-25T11:21:41.136409+00:00',
+    };
+    const upsertFocusSession = vi.fn().mockResolvedValue({ status: 'applied', ...proof });
+    const result = await replayOfflineSyncCommand(candidate, handler(), {
+      commands: createOfflineSyncCommandRpcDispatchers({
+        upsertFocusSession,
+        upsertUserPreferences: vi.fn(),
+        upsertRoutineTask: vi.fn(),
+        incrementRoutineCompletion: vi.fn(),
+      }),
+    });
+    expect(result).toMatchObject({ status: 'unknown', decision: 'focus-revision-commit-unverified' });
+    expect(upsertFocusSession).toHaveBeenCalledOnce();
+  });
+  it('replays a Focus command with its exact predecessor without inventing a timestamp', async () => {
+    const predecessor = '00000000-0000-4000-8000-000000000021';
+    const source = command('pending', 'focus_session.update');
+    const candidate = { ...source, normalizedResultPatch: {
+      record: { id: source.entityId, userId: source.ownerUserId,
+        baseOperationId: predecessor, snapshot: { version: 7 } },
+    } };
+    const upsertFocusSession = vi.fn().mockResolvedValue({ status: 'applied', focusRevisionCommitted: true });
+    const options = { commands: createOfflineSyncCommandRpcDispatchers({
+      upsertFocusSession, upsertUserPreferences: vi.fn(), upsertRoutineTask: vi.fn(), incrementRoutineCompletion: vi.fn(),
+    }) };
+    expect(await replayOfflineSyncCommand(candidate, handler(), options)).toEqual({ status: 'replayed', success: true });
+    const record = upsertFocusSession.mock.calls[0]?.[0]?.record;
+    expect(record.baseOperationId).toBe(predecessor);
+    expect(Object.hasOwn(record, 'baseUpdatedAt')).toBe(false);
   });
 
   it('routes only exact focus/routine/preference commands through existing idempotent RPCs', async () => {

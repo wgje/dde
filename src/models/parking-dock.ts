@@ -270,6 +270,13 @@ export interface RoutineTask {
   updatedAt?: string;
 }
 
+export interface DockFocusSessionContext {
+  id: string;
+  startedAt: number;
+  endedAt?: number;
+  baseUpdatedAt?: string | null;
+}
+
 export interface FocusSessionRecord {
   id: string;
   userId: string;
@@ -277,6 +284,10 @@ export interface FocusSessionRecord {
   endedAt: string | null;
   snapshot: DockSnapshot;
   updatedAt: string;
+  /** Original server revision. Null expects creation; omission denotes legacy/unknown provenance. */
+  baseUpdatedAt?: string | null;
+  /** Exact earlier local operation whose committed revision is the base. */
+  baseOperationId?: string;
 }
 
 export interface RoutineCompletionMutation {
@@ -499,6 +510,10 @@ export interface DockSessionState {
   focusSessionId?: string;
   /** 当前 focus session 起始时间戳（v3.4） */
   focusSessionStartedAt?: number;
+  /** Actual close time, retained when the dock snapshot changes after exiting Focus. */
+  focusSessionEndedAt?: number;
+  /** Exact database revision, or null for a newly created local session. Excluded from wire snapshots. */
+  focusSessionBaseUpdatedAt?: string | null;
   /** 是否已完成首次主任务选择（v3.0 跨会话持久化 G-37） */
   hasFirstBatchSelected?: boolean;
   /** 调度器阶段（v3.3 N2：碎片期 pause，退出后 active） */

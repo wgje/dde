@@ -20,7 +20,29 @@ data class WidgetFocusSummary(
   @JsonNames("isMain")
   val isMaster: Boolean? = null,
   val valid: Boolean = false,
+  val focusSessionId: String? = null,
+  val focusSessionUpdatedAt: String? = null,
 )
+
+internal fun WidgetSummaryResponse.supersedesFocusScope(previousSessionId: String?): Boolean {
+  if (sourceState != "cloud-confirmed" || code != null) return false
+  if (focus.focusSessionId != null) return focus.focusSessionId != previousSessionId
+
+  return "no-focus-session" in warnings ||
+    "ambiguous-active-session" in degradedReasons ||
+    "selected-focus-session-unavailable" in degradedReasons
+}
+
+internal fun WidgetSummaryResponse.waitMenuTarget(): Pair<String, String>? {
+  if (!focus.active || !focus.valid) return null
+  val session = focus.focusSessionId?.takeIf { it.isNotBlank() } ?: return null
+  val front = commandCenter.slots.asSequence()
+    .filter { !it.taskId.isNullOrBlank() || !it.title.isNullOrBlank() }
+    .minByOrNull { if (it.position > 0) it.position else Int.MAX_VALUE }
+  val task = (if (front == null) focus.taskId else front.taskId)
+    ?.takeIf { it.isNotBlank() } ?: return null
+  return session to task
+}
 
 @Serializable
 data class WidgetGatePreview(
@@ -114,6 +136,9 @@ data class WidgetSummaryResponse(
   val code: String? = null,
   val error: String? = null,
   val retryAfterSeconds: Int? = null,
+  val pushTokenStatus: String? = null,
+  val pushTokenRetryable: Boolean? = null,
+  val pushTokenAcceptedAt: String? = null,
 )
 
 @Serializable
@@ -125,6 +150,8 @@ data class WidgetSummaryRequestPayload(
   val lastKnownSummaryVersion: String? = null,
   val instanceId: String,
   val hostInstanceId: String,
+  val focusSessionId: String? = null,
+  val pushToken: String? = null,
 )
 
 @Serializable
@@ -134,6 +161,8 @@ data class WidgetFocusPromoteRequestPayload(
   val waitMinutes: Int? = null,
   val operationId: String? = null,
   val originBindingGeneration: Int? = null,
+  val focusSessionId: String? = null,
+  val receiptAction: String? = null,
 )
 
 @Serializable
@@ -183,13 +212,14 @@ enum class WidgetVisualTone {
  * - MEDIUM : 约 4x2，展示可纵向滑动的中心内容区 + 右下角刷新
  * - LARGE  : 约 4x3+，展示更高的纵向内容区 + 右下角刷新
  */
-enum class WidgetSizeTier {
-  SMALL,
-  MEDIUM,
-  LARGE,
+enum class WidgetSizeTier(val bucket: String) {
+  SMALL("2x2"),
+  MEDIUM("4x2"),
+  LARGE("4x3"),
 }
 
 data class WidgetRenderModel(
+  val focusSessionId: String? = null,
   val modeLabel: String,
   val statusBadge: String?,
   val title: String,
@@ -228,6 +258,7 @@ data class WidgetRenderModel(
   val syncBadgeLabel: String? = null,
   /** 专注模式底部等待预设是否展开。 */
   val focusWaitMenuOpen: Boolean = false,
+  val canChooseFocusSession: Boolean = false,
 )
 
 data class WidgetContentCard(
@@ -251,6 +282,7 @@ data class NanoflowWidgetReplayEvent(
   val gateAction: String? = null,
   val entryId: String? = null,
   val focusAction: String? = null,
+  val focusSessionId: String? = null,
   val taskId: String? = null,
   val waitMinutes: Int? = null,
   val targetIndex: Int? = null,
@@ -318,7 +350,6 @@ internal sealed interface NanoflowWidgetFocusMutationDelivery {
   data class Refresh(
     val messageRes: Int,
     val reason: String,
-    val waitReminderMinutes: Int? = null,
   ) : NanoflowWidgetFocusMutationDelivery
 
   data class OpenApp(val taskId: String, val taskIndex: Int = -1) : NanoflowWidgetFocusMutationDelivery

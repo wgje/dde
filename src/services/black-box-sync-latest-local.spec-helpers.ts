@@ -160,7 +160,7 @@ async function runBlackBoxSyncLatestLocalSpec2(
           // 在 upsert 返回前，把内存 Map 升到等价但更晚的快照
           setBlackBoxEntries([concurrentlyBumped]);
           return {
-            data: { updated_at: serverUpdatedAt },
+            data: { id: entry.id, updated_at: serverUpdatedAt },
             error: null,
           };
         }),
@@ -291,7 +291,7 @@ async function runBlackBoxSyncLatestLocalSpec4(
           // 在 upsert 返回前把内存 Map 升到不等价的更晚快照
           setBlackBoxEntries([concurrentlyEditedNotEquivalent]);
           return {
-            data: { updated_at: serverUpdatedAt },
+            data: { id: entry.id, updated_at: serverUpdatedAt },
             error: null,
           };
         }),

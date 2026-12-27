@@ -6,10 +6,7 @@ import type { Database } from '../types/supabase';
 import { isBrowserNetworkSuspendedError, isBrowserNetworkSuspendedWindow } from '../utils/browser-network-suspension';
 import {
   buildSupabaseKeysetOrFilter,
-  fetchAllSupabaseKeysetPagesByCursor,
-  isSupabaseKeysetCursorAfter,
-  supabaseKeysetCursorKey,
-  type SupabaseKeysetCursor,
+  fetchAllSupabaseNullableKeysetPages,
 } from '../utils/supabase-pagination';
 import type { ResumeRecoveryProbe } from './sync-coordinator.service';
 import type { SupabaseClient } from '@supabase/supabase-js';
@@ -17,11 +14,6 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { assertActionQueueReviewWipePreflight } from './action-queue-review-wipe-preflight.helpers';
 import { UserSessionLayer1 } from './user-session-layer-1.service';
 import { GUEST_DATA_STORAGE_KEY, type BackgroundSyncProbeStageResult, type BackgroundWatermarkProbeResult, type ProjectListMetadataPrimeManifestResult, type ProjectListMetadataQueryResult, type ProjectListMetadataRow, type SessionGuardContext } from './user-session-base.service';
-
-function readProjectListMetadataCursor(row: ProjectListMetadataRow): SupabaseKeysetCursor | null {
-  if (!row.id || !row.updated_at || Number.isNaN(Date.parse(row.updated_at))) return null;
-  return { updatedAt: row.updated_at, id: row.id };
-}
 
 function normalizeProjectListMetadataRows(rows: ProjectListMetadataRow[]): ProjectListMetadataRow[] {
   const rowsById = new Map<string, ProjectListMetadataRow>();
@@ -587,20 +579,17 @@ export abstract class UserSessionLayer2 extends UserSessionLayer1 {
     userId: string,
   ): Promise<ProjectListMetadataQueryResult> {
     try {
-      const response = await fetchAllSupabaseKeysetPagesByCursor<
-        ProjectListMetadataRow,
-        SupabaseKeysetCursor
-      >((cursor) => {
+      const response = await fetchAllSupabaseNullableKeysetPages<ProjectListMetadataRow>((cursor) => {
         let query = client
           .from('projects')
           .select('id,title,description,created_date,updated_at,version,owner_id')
           .eq('owner_id', userId)
           .is('deleted_at', null);
-        if (cursor) query = query.or(buildSupabaseKeysetOrFilter(cursor));
+        if (cursor) query = query.or(buildSupabaseKeysetOrFilter(cursor, true));
         return query
           .order('updated_at', { ascending: true })
           .order('id', { ascending: true });
-      }, { readCursor: readProjectListMetadataCursor, cursorKey: supabaseKeysetCursorKey, isCursorAfter: isSupabaseKeysetCursorAfter });
+      }, { includeNullUpdatedAt: true });
 
       if (!response.error) {
         return {

@@ -296,6 +296,18 @@ node scripts/supabase-cli.cjs secrets set CLEANUP_ATTACHMENTS_SECRET=...
 - `401 INSTANCE_BINDING_MISMATCH`：目标实例已卸载或与当前设备/宿主实例绑定不一致；先核对重新注册与卸载回执，不要通过改库强行恢复。
 - `503 SUMMARY_TOUCH_FAILED`：原子 RPC 未执行成功或返回无效状态；先确认上述 migration 已应用、函数版本与数据库 RPC 匹配，再重试刷新。
 
+### `widget-bootstrap-ticket`
+
+排查绑定时，把票据签发、网页兑换和 Android 接收按时间对齐。新版 Edge 的 `widget_ticket_redeem_timing` 每次有效形状的兑换请求记录一行，字段包括阶段、处理步骤、HTTP 状态和总耗时。认证失败及票据尚未通过验证时，阶段为 `unknown`。事件不写入票据、账号、设备或实例标识，也不额外发往 Sentry。
+
+| 观测 | 核对方式 |
+| --- | --- |
+| `context-settlement` 返回 200 | 核对账号确认回执，再看 Android 是否接收回跳并启动注册阶段 |
+| `register-settlement` 或 `register-replay` 返回 200 | 按目标实例读回注册回执和活动绑定，再核对 Android 接收注册回跳及首次摘要 |
+| 兑换返回 4xx 或 5xx | 根据阶段、步骤和 HTTP 状态收窄故障范围，用现有响应码核对拒绝原因 |
+
+Edge 日志按阶段聚合，同一时间窗可能包含多台设备。实例归属以该实例的数据库回执与原生日志为准。
+
 ### `widget-notify`
 
 这个函数有三种完全不同的输入边界：
@@ -344,6 +356,10 @@ node scripts/supabase-cli.cjs secrets set CLEANUP_ATTACHMENTS_SECRET=...
 - `401 DEVICE_REVOKED`
 - `401 TOKEN_EXPIRED`
 - `500 DEVICE_LOOKUP_FAILED`
+
+Focus 发布涉及回执和数据库时，先部署能识别会话证明的 Edge，再应用对应的 RPC 迁移。回滚时先恢复 RPC，再恢复 Edge。迁移切换期间，指定会话的重放若遇到旧 RPC，可能返回 `503 RECEIPT_IDENTITY_LOOKUP_FAILED`。应核对两端版本，再使用原操作 ID 重试。跨会话返回 `409 OPERATION_ID_CONFLICT`，此时保留原回执。回执表继续维持原有权限。
+
+真机验证时，准备一个等待中的任务和一个可接续的任务。完成或暂停当前任务后，检查摘要是否保留前者的等待时间并选中可接续任务。再断网提交一次操作，恢复网络后按同一操作 ID 核对唯一结算。
 
 `widget-black-box-action` 的源码合同还明确了两点：
 

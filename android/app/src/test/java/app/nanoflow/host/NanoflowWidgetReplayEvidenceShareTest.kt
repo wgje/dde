@@ -481,6 +481,45 @@ class NanoflowWidgetReplayEvidenceShareTest {
   }
 
   @Test
+  fun `Focus tabs carry the current order in the launcher update`() {
+    val a = WidgetTaskCard("task-a", "Alpha", null, isMain = true)
+    val b = WidgetTaskCard("task-b", "Beta", null, isMain = false)
+    val model = renderModel(false).copy(tasks = listOf(a, b), focusSessionId = "session-a")
+    val factory = NanoflowWidgetActionFactory(context, 391, NanoflowWidgetActionFactory.LIST_KIND_TABS)
+    val original = factory.buildFocusCollection(model)
+    val reordered = factory.buildFocusCollection(model.copy(tasks = listOf(b, a)))
+    val first = reordered.getItemView(0).apply(context, android.widget.FrameLayout(context))
+    assertEquals("Beta", first.findViewById<android.widget.TextView>(R.id.nano_widget_tab_label).text.toString())
+    assertEquals(original.getItemId(1), reordered.getItemId(0))
+  }
+
+  @Test
+  fun `wait presets travel inside the launcher update`() {
+    val task = WidgetTaskCard("task-a", "Task A", null, isMain = true)
+    val model = renderModel(false).copy(tasks = listOf(task), focusSessionId = "session-a")
+    val factory = NanoflowWidgetActionFactory(context, 391, NanoflowWidgetActionFactory.LIST_KIND_FOCUS_WAIT_PRESETS)
+    assertEquals(0, factory.buildFocusCollection(model).itemCount)
+    val items = factory.buildFocusCollection(model.copy(focusWaitMenuOpen = true))
+    assertEquals(4, items.itemCount)
+    val row = items.getItemView(0).apply(context, android.widget.FrameLayout(context))
+    val label = row.findViewById<android.widget.TextView>(R.id.nano_widget_focus_action_label)
+    assertEquals(context.getString(R.string.nanoflow_widget_focus_wait_5m_short), label.text.toString())
+  }
+
+  @Test
+  fun `focus collection changes its host signature when the task slots change`() {
+    val a = WidgetTaskCard("task-a", "Task A", null, isMain = true)
+    val b = WidgetTaskCard("task-b", "Task B", null, isMain = false)
+    val model = renderModel(false).copy(tasks = listOf(a, b), focusSessionId = "session-a")
+    val signature = NanoflowWidgetRenderer.resolveLayoutSignature(model)
+    assertNotEquals(signature, NanoflowWidgetRenderer.resolveLayoutSignature(model.copy(tasks = listOf(b, a))))
+    assertNotEquals(signature, NanoflowWidgetRenderer.resolveLayoutSignature(model.copy(focusSessionId = "session-b")))
+    assertNotEquals(signature, NanoflowWidgetRenderer.resolveLayoutSignature(model.copy(tasks = listOf(a, b.copy(waitExpired = true)))))
+    assertEquals(signature, NanoflowWidgetRenderer.resolveLayoutSignature(model.copy(statusLine = "Updated just now")))
+    assertNotEquals(signature, NanoflowWidgetRenderer.resolveLayoutSignature(model.copy(focusWaitMenuOpen = true)))
+  }
+
+  @Test
   fun `diagnostic visibility participates in the full-update layout signature`() {
     assertNotEquals(
       NanoflowWidgetRenderer.resolveLayoutSignature(renderModel(false), false),

@@ -664,18 +664,12 @@ export class DisasterBackupLocalStateReader {
     }
 
     try {
-      const [entries, metadataRows] = await Promise.all([
+      const ownerCursorKey = 'parking_last_sync_time:' + encodeURIComponent(ownerUserId);
+      const [entries, metadataRow] = await Promise.all([
         getAllFromStore(db, FOCUS_CONFIG.IDB_STORES.PARKED_TASKS),
-        getAllFromStore<{ key: string; value: unknown }>(db, FOCUS_CONFIG.IDB_STORES.SYNC_METADATA),
+        getByKey<{ key: string; value: unknown }>(db, FOCUS_CONFIG.IDB_STORES.SYNC_METADATA, ownerCursorKey),
       ]);
-
-      const ownerCursorKey = `parking_last_sync_time:${encodeURIComponent(ownerUserId)}`;
-      const syncMetadata = Object.fromEntries(
-        metadataRows
-          .filter((row): row is { key: string; value: unknown } =>
-            !!row && row.key === ownerCursorKey)
-          .map((row) => [row.key, row.value]),
-      );
+      const syncMetadata = metadataRow?.key === ownerCursorKey ? { [ownerCursorKey]: metadataRow.value } : {};
 
       const filteredEntries = entries.flatMap((entry) => {
         if (!isUnknownRecord(entry)) throw new Error('parked task cache contains an invalid owner');

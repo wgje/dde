@@ -203,6 +203,140 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).toBeNull();
   });
 
+  it.each(['new-capture', 'new-owner', 'stale-dismiss', 'session-resume'] as const)(
+    'does not dispatch or settle a stale manual callback after %s', async change => {
+      const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
+      const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+      const currentUserId = signal('user-a');
+      const sessionInitialized = signal(true);
+      const assign = vi.fn();
+      const replace = vi.fn();
+      const suppressNextConfirmation = vi.fn();
+      const callback: AndroidWidgetBootstrapCallbackResult = {
+        callbackIntentUrl: 'intent://bootstrap',
+        callbackUrl: 'nanoflow-widget://bootstrap?ok=1',
+        deviceId: VALID_BOOTSTRAP_REQUEST.deviceId,
+        bindingGeneration: 1,
+        expiresAt: '2099-01-01T00:00:00.000Z',
+        instanceId: VALID_BOOTSTRAP_REQUEST.instanceId,
+        widgetToken: 'widget-token',
+      };
+      const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+        getStorage: () => window.sessionStorage, pendingBootstrap, pendingCallback,
+        deferredStartupEntryIntent: signal<StartupEntryIntent | null>(null),
+        currentUserId, isSessionInitialized: sessionInitialized,
+        completeAndroidBootstrap: vi.fn().mockResolvedValue({ ok: true, value: callback }),
+        consumeStartupEntryIntent: vi.fn(),
+        beforeUnloadManager: { suppressNextConfirmation }, logger: { warn: vi.fn() },
+        getWindow: () => ({ location: { assign, replace } }), getDocument: () => ({}),
+        readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }), warningToast: vi.fn(),
+      });
+      try {
+        expect(controller.captureFromRoute(VALID_BOOTSTRAP_ROUTE)).toBe(true);
+        controller.syncProcessing();
+        await vi.waitFor(() => expect(pendingCallback()).toEqual(callback));
+        if (change === 'new-capture') {
+          const newRoute = VALID_BOOTSTRAP_ROUTE.replace(VALID_BOOTSTRAP_REQUEST.bootstrapNonce,
+            '55555555-5555-4555-8555-555555555555');
+          expect(controller.captureFromRoute(newRoute)).toBe(true);
+          expect(pendingCallback()).toBeNull();
+        } else if (change === 'new-owner') {
+          currentUserId.set('user-b');
+        } else if (change === 'session-resume') {
+          sessionInitialized.set(false);
+          controller.syncProcessing();
+          expect(pendingCallback()).toBeNull();
+        } else {
+          pendingBootstrap.set({ ...VALID_BOOTSTRAP_REQUEST, hostInstanceId: '43' });
+        }
+        const latestRequest = pendingBootstrap();
+        if (change === 'stale-dismiss') controller.dismissManualCallback();
+        else controller.continueManualCallback();
+        controller.useIntentFallback();
+        expect(pendingCallback()).toBeNull();
+        expect(pendingBootstrap()).toEqual(latestRequest);
+        expect(assign).not.toHaveBeenCalled();
+        expect(replace).not.toHaveBeenCalled();
+        expect(suppressNextConfirmation).not.toHaveBeenCalled();
+        if (change === 'session-resume') {
+          sessionInitialized.set(true);
+          controller.syncProcessing();
+          await vi.waitFor(() => expect(pendingCallback()).toEqual(callback));
+        }
+      } finally {
+        controller.teardown();
+      }
+    },
+  );
+
+  it.each(['timer', 'click-after-clock-change', 'already-expired', 'queued-old-timer'] as const)(
+    'retires only the expired manual return for %s', async expiryPath => {
+      vi.useFakeTimers();
+      const schedule = vi.spyOn(globalThis, 'setTimeout');
+      const request = {
+        ...VALID_BOOTSTRAP_REQUEST, originOwnerUserId: 'user-a',
+        bootstrapActionExpiresAtMs: Date.now() + (expiryPath === 'already-expired' ? -1 : 5000),
+      };
+      const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(request);
+      const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+      const assign = vi.fn();
+      const replace = vi.fn();
+      const warningToast = vi.fn();
+      const completeAndroidBootstrap = vi.fn().mockResolvedValue({ ok: true, value: {
+        callbackIntentUrl: 'intent://bootstrap', callbackUrl: 'nanoflow-widget://bootstrap',
+        deviceId: request.deviceId, bindingGeneration: 7, expiresAt: '2099-01-01T00:00:00Z',
+        instanceId: request.instanceId, widgetToken: 'test-widget-token',
+      } });
+      const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+        getStorage: () => window.sessionStorage, pendingBootstrap, pendingCallback,
+        deferredStartupEntryIntent: signal<StartupEntryIntent | null>(null),
+        currentUserId: () => 'user-a', isSessionInitialized: () => true, completeAndroidBootstrap,
+        consumeStartupEntryIntent: vi.fn(),
+        beforeUnloadManager: { suppressNextConfirmation: vi.fn() }, logger: { warn: vi.fn() },
+        getWindow: () => ({ location: { assign, replace } }), getDocument: () => ({}),
+        readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }), warningToast,
+      });
+      try {
+        controller.persistPendingBootstrap(request);
+        await controller.complete(request);
+        if (expiryPath !== 'already-expired') expect(pendingCallback()).not.toBeNull();
+        if (expiryPath === 'queued-old-timer') {
+          const oldTimer = schedule.mock.calls.find(([, delay]) => delay === 5000)?.[0];
+          if (typeof oldTimer !== 'function') throw new Error('Old return timer was not scheduled');
+          const renewed = {
+            ...request, bootstrapNonce: '55555555-5555-4555-8555-555555555555',
+            bootstrapActionExpiresAtMs: Date.now() + 10000,
+          };
+          pendingBootstrap.set(renewed);
+          await controller.complete(renewed);
+          vi.setSystemTime(request.bootstrapActionExpiresAtMs);
+          const callsBeforeRace = schedule.mock.calls.length;
+          oldTimer();
+          expect(schedule).toHaveBeenCalledTimes(callsBeforeRace);
+          expect(pendingBootstrap()).toEqual(renewed);
+          expect(pendingCallback()).not.toBeNull();
+          expect(warningToast).not.toHaveBeenCalled();
+          return;
+        }
+        if (expiryPath === 'timer') await vi.advanceTimersByTimeAsync(5000);
+        if (expiryPath === 'click-after-clock-change') vi.setSystemTime(request.bootstrapActionExpiresAtMs);
+        controller.continueManualCallback();
+        controller.useIntentFallback();
+        expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
+        expect(assign).not.toHaveBeenCalled();
+        expect(replace).not.toHaveBeenCalled();
+        expect(pendingCallback()).toBeNull();
+        expect(pendingBootstrap()).toEqual(request);
+        expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).not.toBeNull();
+        expect(warningToast).toHaveBeenCalledExactlyOnceWith('绑定请求已失效', '请从桌面重新打开 NanoFlow 小组件');
+      } finally {
+        controller.teardown();
+        schedule.mockRestore();
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it('keeps the durable request after a no-throw dispatch and resumes after a reload', async () => {
     const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(null);
     const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
@@ -239,7 +373,7 @@ describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
     await vi.waitFor(() => expect(pendingCallback()).not.toBeNull());
     controller.continueManualCallback();
 
-    expect(assign).toHaveBeenCalledWith(callback.callbackUrl);
+    expect(assign).toHaveBeenCalledWith(callback.callbackIntentUrl);
     expect(pendingBootstrap()).not.toBeNull();
     expect(window.sessionStorage.getItem('nanoflow.android-widget-bootstrap')).not.toBeNull();
     controller.teardown();

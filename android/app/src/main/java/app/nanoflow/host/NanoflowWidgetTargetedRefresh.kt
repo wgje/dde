@@ -1,14 +1,19 @@
 package app.nanoflow.host
 
+import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import androidx.work.BackoffPolicy
 import androidx.work.Data
 import androidx.work.ListenableWorker
 import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.Operation
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import java.util.UUID
@@ -16,9 +21,15 @@ import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
@@ -135,6 +146,8 @@ private fun toPendingRefreshEvidence(info: WorkInfo, settled: Boolean): Nanoflow
 
 internal object NanoflowWidgetTargetedRefresh {
   internal const val TARGET_APP_WIDGET_ID_KEY = "targetAppWidgetId"
+  internal const val FOCUS_REFRESH_SESSION_KEY = "focusRefreshSessionId"
+  internal const val FOCUS_REFRESH_ORIGIN_KEY = "focusRefreshOriginWidgetId"
   internal const val TARGET_WORK_ID_KEY = "targetWorkId"
   internal const val BOOTSTRAP_EVIDENCE_PROTOCOL_KEY = "bootstrapEvidenceProtocol"
   internal const val BOOTSTRAP_EVIDENCE_PROTOCOL_VERSION = 2
@@ -146,6 +159,8 @@ internal object NanoflowWidgetTargetedRefresh {
   private const val WORK_PREFIX = "nanoflow-widget-refresh-target"
   private const val BOOTSTRAP_FOLLOW_UP_DEBOUNCE_MS = 2_000L
   private val directExecutor = Executor { command -> command.run() }
+  private val globalTwaSweepMutex = Mutex()
+  private const val REFRESH_FETCH_CONCURRENCY = 4
 
   /**
    * Records durable exclusion evidence, schedules the exact targeted refresh, then one debounced
@@ -161,12 +176,12 @@ internal object NanoflowWidgetTargetedRefresh {
     context: Context,
     appWidgetId: Int?,
     bindingGeneration: Int? = null,
-  ) {
+  ): UUID? {
     val store = NanoflowWidgetBootstrapExclusions(context)
     if (appWidgetId == null) {
       requestFallback(store, appWidgetId = null)
       runCatching { enqueueBootstrapFollowUp(context) }
-      return
+      return null
     }
     val targetedWorkId = UUID.randomUUID()
     if (!store.record(appWidgetId, targetedWorkId)) {
@@ -204,6 +219,7 @@ internal object NanoflowWidgetTargetedRefresh {
           error,
         )
       }
+    return targetedWorkId.takeIf { operation != null }
   }
 
   /**
@@ -214,7 +230,7 @@ internal object NanoflowWidgetTargetedRefresh {
     val pending = NanoflowWidgetPendingBootstrapRefreshStore(context)
     for (marker in pending.readAll()) {
       if (!NanoflowWidgetReceiver.hasInstalledWidgets(context, marker.appWidgetId)) {
-        pending.clear(marker.appWidgetId, marker.bindingGeneration)
+        pending.clear(marker)
         continue
       }
       val expectedWorkId = NanoflowWidgetBootstrapExclusions(context)
@@ -244,7 +260,7 @@ internal object NanoflowWidgetTargetedRefresh {
       } ?: PendingBootstrapRefreshRecovery.EnqueueReplacement
       when (decision) {
         PendingBootstrapRefreshRecovery.ClearMarker ->
-          pending.clear(marker.appWidgetId, marker.bindingGeneration)
+          pending.clear(marker)
         PendingBootstrapRefreshRecovery.KeepWaiting -> Unit
         PendingBootstrapRefreshRecovery.EnqueueReplacement ->
           enqueueAcceptedBootstrapRefresh(context, marker.appWidgetId, marker.bindingGeneration)
@@ -340,12 +356,13 @@ internal object NanoflowWidgetTargetedRefresh {
     val workId = inputData.getString(TARGET_WORK_ID_KEY)?.let {
       runCatching { UUID.fromString(it) }.getOrNull()
     } ?: return
-    if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID || generation <= 0) return
+    if (appWidgetId != ticket.appWidgetId || generation <= 0 || ticket.owner?.bindingGeneration != generation) return
     NanoflowWidgetTargetSettlementStore(context).record(
       appWidgetId,
       generation,
       workId,
       ticket.completionQuality,
+      ticket.bindingEpoch,
     )
   }
 
@@ -359,7 +376,7 @@ internal object NanoflowWidgetTargetedRefresh {
       "widget_refresh_targeted_enqueued",
       mapOf("reason" to "bootstrap-callback-target", "appWidgetId" to appWidgetId),
     )
-    val request = OneTimeWorkRequestBuilder<NanoflowWidgetRefreshWorker>()
+    val request = refreshRequest(interactive = true)
       .setId(targetedWorkId)
       .addTag("$TARGET_WORK_TAG_PREFIX$appWidgetId")
       .apply {
@@ -384,6 +401,42 @@ internal object NanoflowWidgetTargetedRefresh {
       request,
     )
   }
+
+  internal fun manualRefreshPendingIntent(context: Context, appWidgetId: Int): PendingIntent {
+    val intent = Intent(context, NanoflowWidgetReceiver::class.java).apply {
+      action = NanoflowWidgetReceiver.ACTION_CLICK_ITEM
+      data = Uri.parse("nanoflow://widget/refresh/$appWidgetId")
+      putExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, appWidgetId)
+      putExtra(NanoflowWidgetReceiver.EXTRA_ITEM_TYPE, NanoflowWidgetActionFactory.ITEM_TYPE_REFRESH)
+    }
+    return PendingIntent.getBroadcast(context, appWidgetId, intent, PendingIntent.FLAG_IMMUTABLE)
+  }
+
+  internal fun enqueueManualRefresh(
+    context: Context,
+    reason: String,
+    appWidgetId: Int,
+  ): NanoflowWidgetRefreshTrackedEnqueue {
+    val replacesSelection = reason == "widget-focus-selection"
+    val data = Data.Builder().putString("reason", reason).putInt(TARGET_APP_WIDGET_ID_KEY, appWidgetId)
+    val request = refreshRequest(interactive = replacesSelection)
+      .setInputData(data.build())
+      .build()
+    val operation = WorkManager.getInstance(context).enqueueUniqueWork(
+      "nanoflow-widget-refresh-click-$appWidgetId",
+      if (replacesSelection) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+      request,
+    )
+    NanoflowWidgetTelemetry.info("widget_refresh_enqueued", mapOf("reason" to reason, "appWidgetId" to appWidgetId))
+    return NanoflowWidgetRefreshTrackedEnqueue(request.id, operation)
+  }
+
+  private fun refreshRequest(interactive: Boolean) =
+    OneTimeWorkRequestBuilder<NanoflowWidgetRefreshWorker>().apply {
+      if (interactive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+      }
+    }
 
   internal fun targetWorkName(appWidgetId: Int): String = "$WORK_PREFIX-$appWidgetId"
 
@@ -438,8 +491,37 @@ internal object NanoflowWidgetTargetedRefresh {
         if (protocol != BOOTSTRAP_EVIDENCE_PROTOCOL_VERSION) {
           // Legacy follows and every periodic/manual pass stay a plain full sweep and never
           // read or clear the durable bootstrap batch.
-          for (appWidgetId in installed) {
-            NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, appWidgetId)?.let { emit(it) }
+          val isTwaBurst = NanoflowWidgetTwaSessionRefresh.isBurstReason(reason)
+          suspend fun refreshSweep() {
+            val focusSessionId = inputData.getString(FOCUS_REFRESH_SESSION_KEY)?.takeIf(::isCanonicalWidgetFocusSession)
+            val deadlineMs = inputData.getLong(NanoflowWidgetFocusWaitRefresh.DEADLINE_MS_KEY, 0L).takeIf { it > 0L }
+            val refreshOrder = when {
+              focusSessionId != null -> NanoflowWidgetStore(context).focusActionRefreshOrder(
+                installed,
+                inputData.getInt(FOCUS_REFRESH_ORIGIN_KEY, AppWidgetManager.INVALID_APPWIDGET_ID),
+                focusSessionId,
+                deadlineMs,
+              )
+              deadlineMs != null -> intArrayOf()
+              reason == "periodic-refresh" || isTwaBurst -> NanoflowWidgetStore(context).focusFirstRefreshOrder(installed)
+              else -> installed
+            }
+            val dueWait = if (deadlineMs != null && focusSessionId != null)
+              NanoflowWidgetFocusWaitRefresh.Deadline(focusSessionId, deadlineMs) else null
+            refreshInOrder(refreshOrder.toList()) { appWidgetId ->
+              if (dueWait == null) {
+                NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, appWidgetId)
+              } else {
+                repository.refreshWidget(appWidgetId, dueWait)
+              }
+            }.collect { emit(it) }
+          }
+          if (isTwaBurst) {
+            // Older sweeps can outlive the next probe's scheduled delay. Recheck freshness
+            // after acquiring the lock so a completed pull can satisfy queued probes.
+            globalTwaSweepMutex.withLock { refreshSweep() }
+          } else {
+            refreshSweep()
           }
           return@flow
         }
@@ -464,10 +546,9 @@ internal object NanoflowWidgetTargetedRefresh {
               stateOf = { workId -> readTargetedWorkState(context, workId) },
               settledOf = { appWidgetId, workId -> settlements.isAuthoritativeSettled(appWidgetId, workId) },
             )
-            for (appWidgetId in installed) {
-              if (appWidgetId in excluded) continue
-              NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, appWidgetId)?.let { emit(it) }
-            }
+            refreshInOrder(installed.filterNot { it in excluded }) { appWidgetId ->
+              NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, appWidgetId)
+            }.collect { emit(it) }
           }
         }
       }
@@ -484,9 +565,62 @@ internal object NanoflowWidgetTargetedRefresh {
       )
       return emptyFlow()
     }
-    return flow { repository.refreshWidget(requested)?.let { emit(it) } }
+    return flow {
+      if (reason == "widget-click-refresh") NanoflowWidgetFocusReplayWorker.reschedulePending(context, manualWake = true)
+      NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, requested)?.let { emit(it) }
+    }
   }
 
+
+  /**
+   * Fetch a device's widgets with a fixed priority-order worker pool while emitting in order. A
+   * single widget failure is retained for the final RETRY outcome without cancelling healthy
+   * siblings or suppressing their publication.
+   */
+  internal fun <T> refreshInOrder(
+    appWidgetIds: List<Int>,
+    load: suspend (Int) -> T?,
+  ): Flow<T> = flow {
+    if (appWidgetIds.isEmpty()) return@flow
+    val work = Channel<Int>(Channel.UNLIMITED)
+    appWidgetIds.indices.forEach { index -> check(work.trySend(index).isSuccess) }
+    work.close()
+    val results = Channel<Pair<Int, Result<T?>>>(Channel.UNLIMITED)
+    coroutineScope {
+      val workers = List(minOf(REFRESH_FETCH_CONCURRENCY, appWidgetIds.size)) {
+        launch(Dispatchers.IO) {
+          for (index in work) {
+            val outcome = try {
+              Result.success(load(appWidgetIds[index]))
+            } catch (cancelled: CancellationException) {
+              throw cancelled
+            } catch (error: Throwable) {
+              Result.failure(error)
+            }
+            results.send(index to outcome)
+          }
+        }
+      }
+      launch {
+        workers.joinAll()
+        results.close()
+      }
+      val pending = arrayOfNulls<Result<T?>>(appWidgetIds.size)
+      var nextIndex = 0
+      var firstFailure: Throwable? = null
+      for ((index, outcome) in results) {
+        pending[index] = outcome
+        while (nextIndex < pending.size && pending[nextIndex] != null) {
+          val completed = pending[nextIndex]!!
+          pending[nextIndex] = null
+          completed.onSuccess { value -> value?.let { emit(it) } }
+          completed.onFailure { error -> if (firstFailure == null) firstFailure = error }
+          nextIndex += 1
+        }
+      }
+      firstFailure?.let { throw it }
+    }
+  }
 
   /**
    * Union of widgets whose exact targeted work is provably still scheduled, running, blocked, or

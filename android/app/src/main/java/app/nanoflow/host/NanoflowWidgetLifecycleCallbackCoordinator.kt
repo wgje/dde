@@ -133,25 +133,22 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
 
   fun submitUpdate(
     context: Context,
-    appWidgetManager: AppWidgetManager,
-    appWidgetIds: IntArray,
     finish: () -> Unit,
   ) {
     val appContext = context.applicationContext
-    coordinator.submit(
-      work = {
-        appWidgetIds.forEach { widgetId ->
-          processUpdate(appContext, appWidgetManager, widgetId)
-        }
-        attempt {
+    NanoflowWidgetRefreshHandoffProcessCoordinator.submit(
+      context = appContext,
+      reason = "receiver-update",
+      appWidgetId = null,
+      finish = finish,
+      beforeEnqueue = {
+        runCatching {
           NanoflowWidgetRefreshWorker.syncPeriodicRefresh(
             appContext,
             NanoflowWidgetReceiver.hasInstalledWidgets(appContext),
           )
         }
-        attempt { NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "receiver-update") }
       },
-      finish = finish,
     )
   }
 
@@ -171,9 +168,6 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
             appContext,
             NanoflowWidgetReceiver.hasInstalledWidgets(appContext),
           )
-        }
-        attempt {
-          NanoflowWidgetRefreshWorker.enqueue(appContext, reason = "receiver-options-changed")
         }
       },
       finish = finish,
@@ -304,45 +298,6 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
     finished.await()
   }
 
-  private suspend fun NanoflowWidgetLifecycleCallbackAttemptScope.processUpdate(
-    context: Context,
-    appWidgetManager: AppWidgetManager,
-    widgetId: Int,
-  ) {
-    var existingInstanceId: String? = null
-    var instanceId: String? = null
-    var sizeBucket: String? = null
-    var repository: NanoflowWidgetRepository? = null
-    attempt {
-      val store = NanoflowWidgetStore(context)
-      repository = NanoflowWidgetRepository(context)
-      existingInstanceId = store.readInstanceId(widgetId)
-      instanceId = store.ensureInstanceId(widgetId)
-      sizeBucket = resolveSizeBucket(appWidgetManager.getAppWidgetOptions(widgetId))
-      store.persistSizeBucket(widgetId, requireNotNull(sizeBucket))
-    }
-    val readyRepository = repository ?: return
-    attempt {
-      NanoflowWidgetTelemetry.info(
-        if (existingInstanceId == null) "widget_instance_install" else "widget_instance_update",
-        mapOf(
-          "appWidgetId" to widgetId,
-          "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
-          "sizeBucket" to sizeBucket,
-        ),
-      )
-    }
-    attempt {
-      NanoflowWidgetReceiver.renderAndApplyWidget(
-        context,
-        appWidgetManager,
-        readyRepository,
-        widgetId,
-      )
-    }
-    attempt { NanoflowWidgetReceiver.notifyActionListsDataChanged(appWidgetManager, widgetId) }
-  }
-
   private suspend fun NanoflowWidgetLifecycleCallbackAttemptScope.processOptionsChanged(
     context: Context,
     appWidgetManager: AppWidgetManager,
@@ -351,22 +306,29 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
   ) {
     var instanceId: String? = null
     var sizeBucket: String? = null
-    var repository: NanoflowWidgetRepository? = null
+    var resizeStore: NanoflowWidgetStore? = null
+    var previousSize: String? = null
     attempt {
-      val store = NanoflowWidgetStore(context)
-      repository = NanoflowWidgetRepository(context)
+      val store = lifecycleStore(context)
+      resizeStore = store
       instanceId = store.readInstanceId(appWidgetId)
-      sizeBucket = resolveSizeBucket(newOptions)
-      store.persistSizeBucket(appWidgetId, requireNotNull(sizeBucket))
+      previousSize = store.readSizeBucket(appWidgetId)
+      sizeBucket = resolveNanoflowWidgetSizeBucket(newOptions, previousSize)
+      if (sizeBucket != previousSize) store.persistSizeBucket(appWidgetId, requireNotNull(sizeBucket))
     }
-    val readyRepository = repository ?: return
+    val store = resizeStore ?: return
     attempt {
       NanoflowWidgetTelemetry.info(
         "widget_instance_resized",
         mapOf(
           "appWidgetId" to appWidgetId,
           "instanceId" to NanoflowWidgetTelemetry.redactId(instanceId),
+          "previousSizeBucket" to previousSize,
           "sizeBucket" to sizeBucket,
+          "minWidthDp" to newOptions.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH),
+          "minHeightDp" to newOptions.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT),
+          "maxWidthDp" to newOptions.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH),
+          "maxHeightDp" to newOptions.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT),
         ),
       )
     }
@@ -374,8 +336,9 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
       NanoflowWidgetReceiver.renderAndApplyWidget(
         context,
         appWidgetManager,
-        readyRepository,
+        NanoflowWidgetRepository(context, store),
         appWidgetId,
+        store = store,
       )
     }
     attempt { NanoflowWidgetReceiver.notifyActionListsDataChanged(appWidgetManager, appWidgetId) }
@@ -546,13 +509,4 @@ internal object NanoflowWidgetLifecycleCallbackProcessCoordinator {
     }
   }
 
-  private fun resolveSizeBucket(options: Bundle): String {
-    val minWidth = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, 0)
-    val minHeight = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, 0)
-    return when {
-      minHeight >= 200 -> "4x3"
-      minWidth >= 220 || minHeight >= 120 -> "4x2"
-      else -> "2x2"
-    }
-  }
 }

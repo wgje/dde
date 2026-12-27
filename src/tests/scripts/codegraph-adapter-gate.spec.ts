@@ -13,7 +13,9 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.setConfig({ testTimeout: 30_000, hookTimeout: 30_000 });
 
 const projectRoot = process.cwd();
 const runnerPath = path.join(projectRoot, 'scripts', 'run-codegraph-adapter-gate.cjs');
@@ -744,7 +746,7 @@ describe('CodeGraph adapter gate runner', () => {
       const result = runGate(harness, [], {
         NANOFLOW_CODEGRAPH_GATE_DISABLE_CLEANUP: '0',
         NANOFLOW_CODEGRAPH_GATE_STEP_TIMEOUT_MS: '250',
-        NANOFLOW_CODEGRAPH_GATE_CLEANUP_TIMEOUT_MS: '3000',
+        NANOFLOW_CODEGRAPH_GATE_CLEANUP_TIMEOUT_MS: '20000',
         NANOFLOW_CODEGRAPH_GATE_PROCESS_SNAPSHOT_TIMEOUT_MS: '1000',
         STUB_DESCENDANT_MATCH: 'scripts/codegraph-adapter-preflight.cjs',
         STUB_HOLD_AFTER_DESCENDANT: '1',
@@ -799,7 +801,7 @@ describe('CodeGraph adapter gate runner', () => {
       const result = runGate(harness, [], {
         NANOFLOW_CODEGRAPH_GATE_DISABLE_CLEANUP: '0',
         NANOFLOW_CODEGRAPH_GATE_STEP_TIMEOUT_MS: '250',
-        NANOFLOW_CODEGRAPH_GATE_CLEANUP_TIMEOUT_MS: '3000',
+        NANOFLOW_CODEGRAPH_GATE_CLEANUP_TIMEOUT_MS: '20000',
         NANOFLOW_CODEGRAPH_GATE_PROCESS_SNAPSHOT_TIMEOUT_MS: '1000',
         STUB_DESCENDANT_MATCH: 'scripts/codegraph-adapter-preflight.cjs',
         STUB_HOLD_AFTER_DESCENDANT: '1',

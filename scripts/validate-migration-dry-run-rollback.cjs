@@ -453,6 +453,7 @@ function validateAliasLedger(root, canonicalDir, aliasManifestPath, ledgerSnapsh
     || (aliasManifest.pendingLocalMigrations !== undefined && !Array.isArray(aliasManifest.pendingLocalMigrations))) {
     return { errors: errors.concat('migration-version-alias-manifest-schema-invalid'), bySource: new Map(), ledger };
   }
+  const activeByFilename = new Map(migrationFiles.map(item => [path.basename(item.filePath), item.readPath]));
   const productionOnlyPairs = new Set();
   for (const row of aliasManifest.productionOnly || []) {
     const version = typeof row?.version === 'string' ? row.version : '';
@@ -462,7 +463,49 @@ function validateAliasLedger(root, canonicalDir, aliasManifestPath, ledgerSnapsh
       errors.push('migration-version-alias-production-only-invalid');
       continue;
     }
-    productionOnlyPairs.add(version + ':' + name);
+    const pair = version + ':' + name;
+    if (row.archivePath !== undefined || row.statementSha256 !== undefined) {
+      const archiveRelative = typeof row.archivePath === 'string' ? row.archivePath : '';
+      const expected = typeof row.statementSha256 === 'string' ? row.statementSha256.toUpperCase() : '';
+      const archiveRoot = path.join(canonicalDir, 'archive');
+      const absolute = path.resolve(root, archiveRelative);
+      if (!/^[A-F0-9]{64}$/.test(expected)
+        || !archiveRelative.startsWith(MIGRATION_DIR + '/archive/')
+        || !archiveRelative.endsWith('.sql')
+        || !isPathContained(path, archiveRoot, absolute)) {
+        errors.push('migration-ledger-archive-declaration-invalid:' + pair);
+        continue;
+      }
+      let canonical;
+      try {
+        canonical = fs.realpathSync(absolute);
+        if (!isPathContained(path, archiveRoot, canonical) || !fs.statSync(canonical).isFile()) {
+          throw new Error('archive path is outside the canonical archive or is not a file');
+        }
+      } catch {
+        errors.push('migration-ledger-archive-unavailable:' + pair);
+        continue;
+      }
+      if (sha256File(canonical) !== expected) {
+        errors.push('migration-ledger-archive-sha-mismatch:' + pair);
+        continue;
+      }
+      const activeReplay = activeByFilename.get(version + '_' + name + '.sql');
+      if (activeReplay && sha256File(activeReplay) !== expected) {
+        errors.push('migration-ledger-active-replay-sha-mismatch:' + pair);
+        continue;
+      }
+      if (ledgerPairs.has(pair)) {
+        const proofs = Array.isArray(ledger.statementDigests) ? ledger.statementDigests : [];
+        const digests = proofs.filter(proof => proof?.version === version && proof.name === name);
+        if (digests.length !== 1 || digests[0].statement_count !== 1
+          || String(digests[0].joined_lf_sha256).toUpperCase() !== expected) {
+          errors.push('migration-ledger-archive-statement-mismatch:' + pair);
+          continue;
+        }
+      }
+    }
+    productionOnlyPairs.add(pair);
   }
   const pendingLocalPairs = new Set();
   for (const row of aliasManifest.pendingLocalMigrations || []) {

@@ -4,8 +4,8 @@ import { SessionManagerService } from '../core-bridge';
 import { type BlackBoxEntry } from '../models/focus';
 import { type TablesInsert, type TablesUpdate } from '../types/supabase';
 import { AuthService } from './auth.service';
-import { type BlackBoxSyncCursor } from './black-box-sync-cursor';
-import { type BlackBoxCompletedDeltaPullResult, type BlackBoxDeltaPage, type BlackBoxDeltaPageCursorOutcome, type BlackBoxDeltaPullContext, type BlackBoxDeltaPullResult, type BlackBoxMergeMode, type BlackBoxPullContext, type BlackBoxPullCursorWindowOutcome, type BlackBoxPullGuardOutcome, type BlackBoxPullInFlightOutcome, type BlackBoxPushGuardOutcome, type BlackBoxPushPreflightConflictOutcome, type BlackBoxPushPreflightDoneOutcome, type BlackBoxPushPreflightOutcome, type BlackBoxPushPreflightRowOutcome, type BlackBoxPushPreparedEntryOutcome, type BlackBoxRemotePullPreparationOutcome, type BlackBoxRemoteReconcileReason, type BlackBoxSupabaseClient, type BlackBoxUpsertWriteResult, type BlackBoxWidgetNotifyAction, type IDBBlackBoxEntry, type LoadBlackBoxLocalOptions, type PullChangesOptions, type RetryQueueHandler, type ScheduleBlackBoxSyncOptions } from './black-box-sync.types';
+import type { BlackBoxCursorRewind, BlackBoxSyncCursor } from './black-box-sync-cursor';
+import { type BlackBoxCompletedDeltaPullResult, type BlackBoxDeltaPage, type BlackBoxDeltaPageCursorOutcome, type BlackBoxDeltaPullContext, type BlackBoxDeltaPullResult, type BlackBoxMergeMode, type BlackBoxRemoteMergeGuard, type BlackBoxPullContext, type BlackBoxPullCursorWindowOutcome, type BlackBoxPullGuardOutcome, type BlackBoxPullInFlightOutcome, type BlackBoxPushGuardOutcome, type BlackBoxPushPreflightConflictOutcome, type BlackBoxPushPreflightDoneOutcome, type BlackBoxPushPreflightOutcome, type BlackBoxPushPreflightRowOutcome, type BlackBoxPushPreparedEntryOutcome, type BlackBoxRemotePullPreparationOutcome, type BlackBoxRemoteReconcileReason, type BlackBoxSupabaseClient, type BlackBoxUpsertWriteResult, type BlackBoxWidgetNotifyAction, type IDBBlackBoxEntry, type LoadBlackBoxLocalOptions, type PullChangesOptions, type RetryQueueHandler, type ScheduleBlackBoxSyncOptions } from './black-box-sync.types';
 import { ClockSyncService } from './clock-sync.service';
 import { DockDirectWidgetNotifyOutboxService } from './dock-direct-widget-notify-outbox.service';
 import { LoggerService } from './logger.service';
@@ -38,6 +38,7 @@ export abstract class BlackBoxSyncBase {
   protected db: IDBDatabase | null = null;
   protected lastSyncTime: string | null = null;
   protected lastSyncCursor: BlackBoxSyncCursor | null = null;
+  protected lastSyncCursorGeneration: string | null = null;
 
   /** RetryQueue 集成回调，由 SimpleSyncService 注入 */
   protected retryQueueHandler: RetryQueueHandler | null = null;
@@ -84,13 +85,7 @@ export abstract class BlackBoxSyncBase {
   protected abstract setupSyncCursorScopeEffect(): void;
   protected abstract setupRealtimeSubscriptionEffect(): void;
   protected abstract getLastSyncTimeKey(userId: string): string;
-  protected abstract parseStoredSyncCursor(value: unknown): BlackBoxSyncCursor | null;
   protected abstract compareBlackBoxCursor(left: BlackBoxSyncCursor, right: BlackBoxSyncCursor): number;
-  protected abstract computeBlackBoxCursorFromRows(rows: Array<Record<string, unknown>>): BlackBoxSyncCursor | null;
-  protected abstract commitBlackBoxCursorFromRows(
-    rows: Array<Record<string, unknown>>,
-    expectedUserId: string,
-  ): Promise<void>;
   protected abstract commitBlackBoxCursor(
     nextCursor: BlackBoxSyncCursor | null,
     expectedUserId: string,
@@ -101,8 +96,11 @@ export abstract class BlackBoxSyncBase {
   protected abstract resolvePendingEntriesForRecovery(entries: BlackBoxEntry[]): Promise<BlackBoxEntry[]>;
   protected abstract initIndexedDB(): Promise<void>;
   protected abstract ensureFocusModeStores(db: IDBDatabase): void;
-  protected abstract loadLastSyncTime(userId?: string | null): Promise<void>;
-  protected abstract persistBlackBoxCursorIfNewer(cursor: BlackBoxSyncCursor): Promise<BlackBoxSyncCursor | null>;
+  protected abstract loadLastSyncTime(userId?: string | null, revalidateCachedCursor?: boolean): Promise<void>;
+  protected abstract persistBlackBoxCursorIfNewer(
+    cursor: BlackBoxSyncCursor,
+    rewind?: BlackBoxCursorRewind,
+  ): Promise<BlackBoxSyncCursor | null>;
   protected abstract syncCursorScope(userId: string | null): Promise<void>;
   protected abstract setupNetworkListener(): void;
   abstract scheduleSync(entry: BlackBoxEntry, options?: ScheduleBlackBoxSyncOptions): Promise<void>;
@@ -138,7 +136,7 @@ export abstract class BlackBoxSyncBase {
     userId: string,
   ): void;
   protected abstract teardownRealtimeSubscription(): Promise<void>;
-  abstract saveToLocal(entry: BlackBoxEntry): Promise<void>;
+  abstract saveToLocal(entry: BlackBoxEntry, remoteMerge?: BlackBoxRemoteMergeGuard): Promise<void>;
   abstract markEntrySyncConflict(entry: BlackBoxEntry): Promise<void>;
   protected abstract selfHealOwnerMismatchedEntry(entry: BlackBoxEntry, sessionUserId: string, sourceUserId: string | undefined): Promise<void>;
   protected abstract rebrandLocalModeOwnerAndRetry(entry: BlackBoxEntry, sessionUserId: string): Promise<void>;
@@ -171,13 +169,6 @@ export abstract class BlackBoxSyncBase {
     sessionUserId: string,
     pendingIds: string[],
   ): Promise<unknown[] | null>;
-  protected abstract reconcilePendingRemoteRow(
-    row: unknown,
-    sourcePendingEntryMap: Map<string, BlackBoxEntry> | null,
-    preferRemoteForSyncedLocalDuringPull: boolean,
-    repairingFutureCursor: boolean,
-    mergeMode: BlackBoxMergeMode,
-  ): Promise<void>;
   abstract loadFromLocal(options?: LoadBlackBoxLocalOptions): Promise<BlackBoxEntry[]>;
   protected abstract readAllLocalEntries(): Promise<BlackBoxEntry[]>;
   protected abstract stripLocalEntryVersions(entries: IDBBlackBoxEntry[]): BlackBoxEntry[];
@@ -262,8 +253,6 @@ export abstract class BlackBoxSyncBase {
   protected abstract guardBlackBoxPull(context: BlackBoxPullContext, options?: PullChangesOptions): Promise<BlackBoxPullGuardOutcome>;
   protected abstract shouldSkipBlackBoxPullForSession(context: BlackBoxPullContext): Promise<boolean>;
   protected abstract resolveBlackBoxPullClockPreference(reason: NonNullable<PullChangesOptions['reason']>): Promise<boolean>;
-  protected abstract shouldSkipBlackBoxPullForCooldown(context: BlackBoxPullContext): boolean;
-  protected abstract shouldSkipBlackBoxPullForFreshness(context: BlackBoxPullContext): boolean;
   protected abstract reportBlackBoxDuplicatePullBlocked(
     reason: NonNullable<PullChangesOptions['reason']>,
     elapsedSec: number,
@@ -271,7 +260,7 @@ export abstract class BlackBoxSyncBase {
   ): void;
   protected abstract handleBlackBoxPullInFlight(context: BlackBoxPullContext): Promise<BlackBoxPullInFlightOutcome>;
   protected abstract queueForcedGateReviewPull(guard?: Pick<PullChangesOptions, 'expectedUserId' | 'expectedRealtimeGeneration'>): Promise<void>;
-  protected abstract doPullChanges(preferRemoteForSyncedLocalDuringPull: boolean, expectedUserId?: string, expectedRealtimeGeneration?: number): Promise<boolean>;
+  protected abstract doPullChanges(preferRemoteForSyncedLocalDuringPull: boolean, expectedUserId?: string, expectedRealtimeGeneration?: number, prefetchedRemoteWatermark?: string | null): Promise<boolean>;
   protected abstract finishBlackBoxDeltaPull(context: BlackBoxDeltaPullContext, result: BlackBoxCompletedDeltaPullResult): Promise<boolean>;
   protected abstract pullBlackBoxDeltaPages(context: BlackBoxDeltaPullContext): Promise<BlackBoxDeltaPullResult>;
   protected abstract isBlackBoxPullBudgetExhausted(pulledPageCount: number, pullStartedAt: number): boolean;
@@ -287,24 +276,15 @@ export abstract class BlackBoxSyncBase {
   ): Promise<boolean>;
   protected abstract resolveNextBlackBoxDeltaPageCursor(
     rows: Record<string, unknown>[],
-    expectedUserId: string,
-  ): Promise<BlackBoxDeltaPageCursorOutcome>;
+  ): BlackBoxDeltaPageCursorOutcome;
   protected abstract handleBlackBoxPullError(error: unknown): Promise<boolean>;
   protected abstract prepareBlackBoxRemotePull(expectedUserId?: string, expectedRealtimeGeneration?: number): Promise<BlackBoxRemotePullPreparationOutcome>;
   protected abstract resolveBlackBoxPullCursorWindow(
     client: BlackBoxSupabaseClient,
     expectedUserId: string,
     expectedRealtimeGeneration?: number,
+    prefetchedRemoteWatermark?: string | null,
   ): Promise<BlackBoxPullCursorWindowOutcome>;
-  protected abstract resolveBlackBoxWatermarkFastPath(
-    remoteWatermark: string | null,
-    remoteMs: number,
-    localMs: number,
-    effectiveLastSync: string,
-    pendingEntriesNeedRemoteReconciliation: boolean,
-    expectedUserId: string,
-    expectedRealtimeGeneration?: number,
-  ): Promise<BlackBoxPullCursorWindowOutcome | null>;
   protected abstract fetchBlackBoxDeltaPage(
     client: BlackBoxSupabaseClient,
     cursor: BlackBoxSyncCursor,
@@ -327,8 +307,7 @@ export abstract class BlackBoxSyncBase {
   }
 
   protected abstract getRemoteBlackBoxWatermark(client: BlackBoxSupabaseClient): Promise<string | null>;
-  protected abstract mergeWithLocal(remoteEntry: BlackBoxEntry, preferRemoteForSyncedLocalDuringPull?: boolean, repairingFutureCursor?: boolean, mergeMode?: BlackBoxMergeMode): Promise<void>;
-  protected abstract saveMonotonicPendingMerge(localEntry: BlackBoxEntry, remoteEntry: BlackBoxEntry, merged: BlackBoxEntry): Promise<void>;
+  protected abstract mergeWithLocal(remoteEntry: BlackBoxEntry, preferRemoteForSyncedLocalDuringPull?: boolean, repairingFutureCursor?: boolean, mergeMode?: BlackBoxMergeMode, isCurrent?: () => boolean): Promise<void>;
   protected abstract canConvergeMonotonicMergeToRemote(merged: BlackBoxEntry, remote: BlackBoxEntry): boolean;
   protected abstract mapRowToEntry(row: Record<string, unknown>): BlackBoxEntry;
   abstract getPendingSyncCount(): number;

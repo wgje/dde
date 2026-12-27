@@ -604,7 +604,7 @@ describe('TaskSyncOperationsService', () => {
     expect(result.deletedAtByTaskId?.has('task-remote-missing-deleted-at')).toBe(false);
   });
 
-  it('pullTasks 应使用 (updated_at,id) keyset 且不得漏掉 since 同时间戳任务', async () => {
+  it.each([true, false])('pullTasks preserves keyset coverage (bounded by a timestamp: %s)', async bounded => {
     const since = '2026-06-09T00:01:00.000Z';
     const rows = Array.from({ length: 1001 }, (_, index) => ({
       id: taskUuid(index),
@@ -621,8 +621,8 @@ describe('TaskSyncOperationsService', () => {
       createdDate: '2026-06-09T00:00:00.000Z',
       deletedAt: null,
       updatedAt: since,
-      updated_at: since,
-    })) as Array<Task & { updated_at: string }>;
+      updated_at: !bounded && index >= 999 ? null : since,
+    })) as Array<Task & { updated_at: string | null }>;
     const lowerBounds: Array<{ operator: 'gt' | 'gte'; column: string; value: string }> = [];
     const keysetFilters: string[] = [];
     const orders: Array<{ column: string; ascending: boolean }> = [];
@@ -638,9 +638,9 @@ describe('TaskSyncOperationsService', () => {
                 const cursorId = /id\.gt\.([^)]+)/.exec(keysetFilter)?.[1] ?? '';
                 return rows.filter(row => row.id > cursorId);
               }
-              return lowerBound === 'gt'
-                ? rows.filter(row => row.updated_at > since)
-                : rows.filter(row => row.updated_at >= since);
+              if (lowerBound === null) return rows;
+              return rows.filter(row => row.updated_at !== null
+                && (lowerBound === 'gt' ? row.updated_at > since : row.updated_at >= since));
             };
             const query: Record<string, ReturnType<typeof vi.fn>> = {};
             Object.assign(query, {
@@ -681,16 +681,16 @@ describe('TaskSyncOperationsService', () => {
     });
     mockTombstoneService.getTombstonesWithCache.mockResolvedValueOnce({ data: [], error: null });
 
-    const result = await service.pullTasks('project-1', since);
+    const result = await service.pullTasks('project-1', bounded ? since : undefined);
 
     expect(result).toHaveLength(1001);
     expect(result[0]?.id).toBe(taskUuid(0));
     expect(result[1000]?.id).toBe(taskUuid(1000));
-    expect(lowerBounds).toEqual([
-      { operator: 'gte', column: 'updated_at', value: since },
-    ]);
+    expect(lowerBounds).toEqual(bounded ? [{ operator: 'gte', column: 'updated_at', value: since }] : []);
     expect(keysetFilters).toEqual([
-      `updated_at.gt.${since},and(updated_at.eq.${since},id.gt.${taskUuid(999)})`,
+      bounded
+        ? `updated_at.gt.${since},and(updated_at.eq.${since},id.gt.${taskUuid(999)})`
+        : `and(updated_at.is.null,id.gt.${taskUuid(999)})`,
     ]);
     expect(orders).toEqual([
       { column: 'updated_at', ascending: true },

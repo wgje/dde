@@ -454,7 +454,10 @@ export function isValidFocusConflictLocalReplacement(
     || !timestamp(replacement.createdAt)
     || !hasReplacementPayloadShape(owner, item, replacement.payload)) return false;
   const originalPayload = item.action.payload as unknown as FocusSessionPayload;
-  const replacementSnapshot = replacement.payload.record.snapshot;
+  const { snapshot: replacementSnapshot, baseUpdatedAt, baseOperationId } = replacement.payload.record;
+  if (baseOperationId !== undefined || (baseUpdatedAt !== undefined && baseUpdatedAt !== remote.record.updatedAt)) {
+    return false;
+  }
   const replacementTime = Date.parse(replacementSnapshot.savedAt);
   const remoteTime = Math.max(
     Date.parse(remote.record.snapshot.savedAt),
@@ -472,7 +475,11 @@ function validEvidence(owner: string, item: DeadLetterItem, evidence: FocusConfl
   if (payload.sourceUserId !== undefined && payload.sourceUserId !== owner) return false;
   if (!validSession(payload.record, owner, item.action.entityId) || !isRecord(evidence)
     || !timestamp(evidence.readAt) || !validSession(evidence.record, owner, item.action.entityId)) return false;
-  return (isFocusReplayIdentityConflictDeadLetter(item)
+  const originalBase = payload.record.baseUpdatedAt;
+  const revisionChanged = isPreservedRemoteFocusConflict(item)
+    && (payload.record.baseOperationId !== undefined
+      || (originalBase !== undefined && originalBase !== evidence.record.updatedAt));
+  return (isFocusReplayIdentityConflictDeadLetter(item) || revisionChanged
       || Date.parse(evidence.record.snapshot.savedAt) >= Date.parse(payload.record.snapshot.savedAt))
     && (evidence.record.endedAt === null || (evidence.record.snapshot.focusMode === false
       && Date.parse(evidence.record.snapshot.savedAt) >= Date.parse(evidence.record.endedAt)));

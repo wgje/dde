@@ -376,6 +376,8 @@ export class FocusConflictRecoveryService {
     const record = structuredClone(payload.record);
     record.userId = ownerUserId;
     record.updatedAt = timestampIso;
+    delete record.baseOperationId;
+    record.baseUpdatedAt = remote.updatedAt;
     record.snapshot = { ...record.snapshot, savedAt: timestampIso };
     record.endedAt = record.snapshot.focusMode ? null : timestampIso;
     const nextPayload = toPersistedFocusRecoveryPayload({ ...payload, sourceUserId: ownerUserId, record });

@@ -18,6 +18,7 @@ import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class NanoflowWidgetFocusMutationCoordinatorTest {
@@ -430,6 +431,21 @@ class NanoflowWidgetFocusMutationCoordinatorTest {
     assertEquals(1, mutationCount.get())
     assertEquals(1, firstFinishCount.get())
     assertEquals(1, duplicateFinishCount.get())
+  }
+
+  @Test
+  fun `deterministic rejection survives a stale optimistic rollback`() {
+    val rejected = resolveFocusMutationFailure(
+      WidgetFocusRemoteOutcome.REJECTED,
+      WidgetOptimisticResult.RejectedStale,
+      "focus-complete-front-retry",
+    )
+    assertEquals(NanoflowWidgetFocusReplayDisposition.REJECTED, rejected?.toReplayDisposition())
+    assertNull(resolveFocusMutationFailure(
+      WidgetFocusRemoteOutcome.RETRY,
+      WidgetOptimisticResult.RejectedStale,
+      "focus-complete-front-retry",
+    ))
   }
 
   private fun <Result> CoroutineScope.coordinator(

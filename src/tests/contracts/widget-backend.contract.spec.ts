@@ -94,7 +94,10 @@ function loadWidgetSummaryFocusHelpers(): {
     .map(name => extractFunctionSource(sourceText, name))
     .join('\n\n');
   const transpiled = ts.transpileModule(
-    `${snippet}\nmodule.exports = { toFocusSessionState, pickPrimaryFocusSlot };`,
+    `${snippet}\nmodule.exports = {
+      toFocusSessionState,
+      pickPrimaryFocusSlot: state => pickPrimaryFocusSlot(resolveCommandCenterSlots(state)),
+    };`,
     {
       compilerOptions: {
         module: ts.ModuleKind.CommonJS,
@@ -452,7 +455,7 @@ describe('Widget backend foundation contract', () => {
       /collectWidgetSummaryRowsById<TaskRow>\(\s*taskIds,[\s\S]*?\.from\('tasks'\)[\s\S]*?\.in\('id', chunk\)[\s\S]*?\.is\('deleted_at', null\)/,
     );
     expect.soft(summaryFn).toMatch(
-      /collectWidgetSummaryRowsById<ProjectRow>\(\s*projectIds,[\s\S]*?\.from\('projects'\)[\s\S]*?\.in\('id', chunk\)[\s\S]*?\.eq\('owner_id', device\.user_id\)[\s\S]*?\.is\('deleted_at', null\)/,
+      /const lookupProjects = \(ids: string\[\]\) => collectWidgetSummaryRowsById<ProjectRow>\(\s*ids,[\s\S]*?\.from\('projects'\)[\s\S]*?\.in\('id', chunk\)[\s\S]*?\.eq\('owner_id', device\.user_id\)[\s\S]*?\.is\('deleted_at', null\)/,
     );
     expect.soft(summaryFn).toContain('const accessibleProjectIdSet = new Set(accessibleProjectIds);');
     expect.soft(summaryFn).toContain('if (!accessibleProjectIdSet.has(row.project_id)) continue;');
@@ -646,6 +649,7 @@ describe('Widget backend foundation contract', () => {
     expect(summaryFn).toContain('const cloudUpdatedAt = summaryVersionCursor;');
     expect(summaryFn).toContain('const summarySignature = await sha256Hex(JSON.stringify');
     expect(summaryFn).toContain("client.rpc('finalize_widget_summary_binding'");
+    expect(summaryFn).toContain("client.rpc('finalize_widget_summary_binding_v2'");
     expect(summaryFn).toContain('const todayIsoDate = nowIso.slice(0, 10);');
     expect(summaryFn).toContain('projectTitle: focusProject?.title ?? null');
     expect(summaryFn).toContain('gatePreview: {');
@@ -676,7 +680,7 @@ describe('Widget backend foundation contract', () => {
     expect(notifyFn).toContain("table: 'black_box_entries' as const");
     expect(notifyFn).toContain("directTable === 'black_box_entries'");
     expect(notifyFn).toContain("table: 'focus_sessions' as const");
-    expect(notifyFn).toContain('const throttleRow = await loadNotifyThrottle(client, userId);');
+    expect(notifyFn).toContain('const throttleRow = throttleBypass ? null : await loadNotifyThrottle(client, userId);');
     expect(notifyFn).toContain("await finishNotifyEvent(client, webhookId, 'provider-unavailable', userId, summaryCursor);");
     expect(notifyFn).toContain('if (usesStandardWebhookHeaders) {');
     expect(notifyFn).toContain('limits.notifyIpPerMinute === 0');
@@ -702,7 +706,7 @@ describe('Widget backend foundation contract', () => {
     expect(notifyFn).toContain('const deviceDecisions = devices.map((device) => ({');
     expect(notifyFn).toContain('extractWidgetClientVersion(device.capabilities)');
     expect(notifyFn).toContain('const eligibleDevices = deviceDecisions');
-    expect(notifyFn.indexOf('const throttleRow = await loadNotifyThrottle(client, userId);')).toBeLessThan(
+    expect(notifyFn.indexOf('const throttleRow = throttleBypass ? null : await loadNotifyThrottle(client, userId);')).toBeLessThan(
       notifyFn.indexOf('const notifyUserScopeKey = await sha256Hex(`widget-notify-user:${userId}`);'),
     );
     expect(notifyFn.indexOf('if (!hasConfiguredPushProvider()) {')).toBeLessThan(
@@ -711,7 +715,7 @@ describe('Widget backend foundation contract', () => {
     expect(notifyFn.indexOf('const devices = await loadActiveAndroidDevices(client, userId);')).toBeLessThan(
       notifyFn.indexOf('if (!hasConfiguredPushProvider()) {'),
     );
-    expect(focusActionFn).toContain("action !== 'promote-secondary'");
+    expect(focusActionFn).toContain("requestAction !== 'promote-secondary'");
     expect(focusActionFn).toMatch(
       /action === 'promote-secondary'[\s\S]*?!isUuidLike\([^)]+\)[\s\S]*?'INVALID_TASK_ID'[\s\S]*?'taskId must be a UUID'[\s\S]*?promoteSecondaryTaskToC2\(session\.session_state,/,
     );
@@ -722,11 +726,10 @@ describe('Widget backend foundation contract', () => {
     expect(focusActionFn).toContain('parseWidgetToken(rawToken)');
     expect(focusActionFn).toContain(".from('focus_sessions')");
     expect(focusActionFn).toContain(".is('ended_at', null)");
-    expect(focusActionFn).toContain(".eq('updated_at', session.updated_at)");
-    expect(focusActionFn).toContain(".select('id,project_id,updated_at,deleted_at')");
-    expect(focusActionFn).toContain('if (taskRow.deleted_at || !taskRow.updated_at) return;');
-    expect(focusActionFn).toContain(".eq('updated_at', taskRow.updated_at)");
-    expect(focusActionFn).toContain(".is('deleted_at', null)");
+    expect(focusActionFn).toContain('p_expected_updated_at: session.updated_at');
+    expect(focusActionFn).toContain('resolveTaskPatchProvenance(');
+    expect(focusActionFn).not.toContain(".from('tasks')");
+    expect(focusActionFn).not.toContain(".from('widget_focus_action_receipts')");
     expect(focusActionFn).toContain("'ACTIVE_FOCUS_SESSION_NOT_FOUND'");
     expect(focusActionFn).toContain('withPrivateNoStoreHeaders(corsHeaders)');
     expect(focusReorderHelper).toContain('export function promoteSecondaryTaskToC2');
@@ -764,12 +767,13 @@ describe('Widget backend foundation contract', () => {
     );
     const initSql = readText('scripts/init-supabase.sql');
 
-    const rpcCall = "client.rpc('finalize_widget_summary_binding'";
-    const rpcStart = summaryFn.indexOf(rpcCall);
+    const rpcStart = summaryFn.indexOf('const finalizeArgs: Record<string, unknown> = {');
     expect(rpcStart).toBeGreaterThanOrEqual(0);
     const rpcEnd = summaryFn.indexOf('const bindingFinalize =', rpcStart);
     expect(rpcEnd).toBeGreaterThan(rpcStart);
     const rpcArgs = summaryFn.slice(rpcStart, rpcEnd);
+    expect(rpcArgs).toContain("client.rpc('finalize_widget_summary_binding_v2', finalizeArgs)");
+    expect(rpcArgs).toContain("client.rpc('finalize_widget_summary_binding', finalizeArgs)");
     for (const expectedArg of [
       'p_device_id: device.id',
       'p_user_id: device.user_id',

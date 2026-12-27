@@ -76,7 +76,6 @@
     @if (focusSessionMounted()) {
       <header class="dock-focus-heading" [class.is-mobile]="isMobile()" [attr.data-following]="takeoverBannerVisible() ? 'true' : null"
         [hidden]="isMobile() && !!mobileDockPreviewTaskId()"
-        [attr.inert]="!focusSessionInteractive() || gateActive() || (isMobile() && mobileDockOpen()) ? '' : null"
         data-testid="dock-focus-heading">
         <div class="dock-focus-heading-status">
           <span class="dock-focus-heading-mark" aria-hidden="true"></span>
@@ -88,6 +87,10 @@
           }
         </div>
         <div class="dock-focus-heading-actions">
+          @if (!gateActive() && (!isMobile() || !mobileDockOpen())) {
+            <app-dock-focus-sync-recovery [sessionId]="engine.focusSessionId()" />
+          }
+          <div class="contents" [attr.inert]="!focusSessionInteractive() || gateActive() || (isMobile() && mobileDockOpen()) ? '' : null">
           @if (takeoverBannerVisible()) {
             <button type="button" (click)="takeOverFocusControl()" data-testid="dock-v3-takeover-button">申请接管</button>
           } @else {
@@ -95,6 +98,7 @@
           }
           <button type="button" [attr.aria-expanded]="focusStatusExpanded()" (click)="focusStatusExpanded.set(!focusStatusExpanded())" aria-label="状态机" data-testid="dock-focus-status-toggle">状态</button>
           <button type="button" [disabled]="!canMutateDock()" (click)="onFocusSessionToggle()" data-testid="dock-focus-exit-trigger">退出 Focus</button>
+          </div>
         </div>
       </header>
     }

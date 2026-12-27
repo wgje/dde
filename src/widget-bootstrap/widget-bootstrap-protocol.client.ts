@@ -12,6 +12,7 @@ import {
 import type { AndroidWidgetBootstrapRequest } from '../utils/startup-entry-intent';
 import {
   extractSupabaseFunctionErrorMessage,
+  readSupabaseFunctionErrorStatus,
 } from '../utils/supabase-functions-error';
 import { withTimeout } from '../utils/timeout';
 import type { SupabaseClientService } from '../services/supabase-client.service';
@@ -21,6 +22,19 @@ import type {
   WidgetRegisterResult,
 } from '../services/widget-binding.service';
 export type { AndroidWidgetBootstrapCallbackResult } from '../services/widget-binding.service';
+
+async function isInvalidWidgetBootstrapTicket(error: unknown): Promise<boolean> {
+  if (readSupabaseFunctionErrorStatus(error) !== 400) return false;
+  const context = (error as { context: unknown }).context;
+  if (!(context instanceof Response)) return false;
+  try {
+    const body: unknown = await withTimeout(context.clone().json(), { timeout: TIMEOUT_CONFIG.QUICK });
+    return typeof body === 'object' && body !== null && 'code' in body
+      && (body.code === 'INVALID_TICKET' || body.code === 'TICKET_ID_MISMATCH');
+  } catch {
+    return false;
+  }
+}
 
 export type RegisterDeviceParams = {
   deviceId: string;
@@ -44,6 +58,7 @@ export interface WidgetBootstrapProtocolClientOptions {
   readonly supabase: Pick<SupabaseClientService, 'isConfigured' | 'clientAsync'>;
   readonly logger: WidgetBootstrapProtocolLogger;
   readonly ownerReader: () => string | null;
+  readonly loginRevisionReader?: () => number;
   /** Minimal-island mode: fixed diagnostics and fixed failures only. */
   readonly safeDiagnostics?: boolean;
   readonly legacyRegisterDevice?: (
@@ -52,6 +67,7 @@ export interface WidgetBootstrapProtocolClientOptions {
 }
 
 const ANDROID_WIDGET_HOST_PACKAGE = 'app.nanoflow.twa';
+declare const NANOFLOW_LOCAL_WIDGET_LAB: boolean | undefined;
 const WIDGET_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const WIDGET_BOOTSTRAP_TICKET_PATTERN = /^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22,8192}$/;
 const SAFE_REGISTER_FAILURE_MESSAGE = 'Android 小组件绑定暂不可用，请稍后重试。';
@@ -63,6 +79,7 @@ const SAFE_DIAGNOSTIC_ERROR_TYPES = new Set([
   'RangeError',
   'AbortError',
   'TimeoutError',
+  'FunctionsFetchError',
   'FunctionsHttpError',
   'FunctionsRelayError',
   'AuthApiError',
@@ -85,6 +102,9 @@ type WidgetBootstrapDiagnosticStage =
   | 'ticket-invoke-error'
   | 'ticket-owner-changed'
   | 'ticket-session-changed'
+  | 'ticket-session-unconfirmed'
+  | 'ticket-response-invalid'
+  | 'ticket-callback-invalid'
   | 'ticket-exception';
 
 type WidgetBootstrapDiagnosticCategory =
@@ -417,27 +437,41 @@ export class WidgetBootstrapProtocolClient {
   }
 
   private async invokeRedeemBootstrapTicket(
-    client: { functions: { invoke: (name: string, options: { body: Record<string, unknown>; headers?: Record<string, string> }) => Promise<{ data: unknown; error: { message?: string } | null }> } },
+    client: { functions: { invoke: (
+      name: string,
+      options: { body: Record<string, unknown>; headers?: Record<string, string>; signal?: AbortSignal },
+    ) => Promise<{ data: unknown; error: { name?: string; message?: string } | null }> } },
     request: AndroidWidgetBootstrapRequest,
     accessToken: string,
-  ): Promise<{ data: unknown; error: { message?: string } | null }> {
-    return withTimeout(
-      client.functions.invoke('widget-bootstrap-ticket', {
-        body: {
-          action: 'redeem',
-          ticketId: request.bootstrapTicketId,
-          ticket: request.bootstrapTicket,
+    timeoutMs: number,
+  ): Promise<{ data: unknown; error: { name?: string; message?: string } | null }> {
+    const abortController = new AbortController();
+    try {
+      // This budget includes the SDK's session lookup before fetch and receipt verification.
+      return await withTimeout(
+        client.functions.invoke('widget-bootstrap-ticket', {
+          body: {
+            action: 'redeem',
+            ticketId: request.bootstrapTicketId,
+            ticket: request.bootstrapTicket,
+          },
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+          },
+          signal: abortController.signal,
+        }),
+        {
+          timeout: timeoutMs,
+          timeoutMessage: 'Widget bootstrap ticket 超时',
         },
-        headers: {
-          Authorization: `Bearer ${accessToken}`,
-        },
-      }),
-      {
-        timeout: TIMEOUT_CONFIG.STANDARD,
-        timeoutMessage: 'Widget bootstrap ticket 超时',
-      },
-    );
+      );
+    } catch (error) {
+      // Prevent an SDK call still waiting on auth from dispatching after the UI gives up.
+      abortController.abort();
+      throw error;
+    }
   }
+
 
   private buildRegisterPayload(params: Parameters<WidgetBootstrapProtocolClient['registerDevice']>[0]): Record<string, unknown> {
     const capabilities = this.buildRegisterCapabilities(params);
@@ -772,12 +806,13 @@ export class WidgetBootstrapProtocolClient {
     }
 
     try {
+      const appOwnerBeforeInvoke = this.currentAppOwner();
+      const loginRevision = this.options.loginRevisionReader?.();
       const client = await this.supabase.clientAsync();
       if (!client) {
         return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Supabase 客户端未就绪');
       }
 
-      const appOwnerBeforeInvoke = this.currentAppOwner();
       const expectedOwnerUserId = hintedOwnerUserId ?? appOwnerBeforeInvoke;
       const identity = await this.captureCommandIdentity(client, expectedOwnerUserId);
       if (!identity) {
@@ -786,13 +821,51 @@ export class WidgetBootstrapProtocolClient {
       if (request.bootstrapPhase === 'register' && identity.ownerUserId !== hintedOwnerUserId) {
         return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Widget bootstrap 最终注册账号不一致');
       }
+      if (loginRevision !== this.options.loginRevisionReader?.()) {
+        return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Widget bootstrap 调用期间会话已变化，请重新登录后再绑定');
+      }
 
-      const { data, error } = await this.invokeRedeemBootstrapTicket(
-        client,
-        request,
-        identity.accessToken,
-      );
+      const deadline = performance.now() + TIMEOUT_CONFIG.HEAVY;
+      const hasSameConfirmedLogin = () => loginRevision !== undefined
+        && appOwnerBeforeInvoke === identity.ownerUserId
+        && this.currentAppOwner() === identity.ownerUserId
+        && this.options.loginRevisionReader?.() === loginRevision;
+      let redemption: Awaited<ReturnType<WidgetBootstrapProtocolClient['invokeRedeemBootstrapTicket']>>;
+      try {
+        redemption = await this.invokeRedeemBootstrapTicket(client, request, identity.accessToken, TIMEOUT_CONFIG.HEAVY);
+        // Replaying this exact ticket can retrieve its receipt without applying the binding again.
+        const retryBudget = Math.floor(deadline - performance.now());
+        if (redemption.error?.name === 'FunctionsFetchError' && retryBudget > 0 && hasSameConfirmedLogin()) {
+          const retryIdentity = await withTimeout(
+            this.captureCommandIdentity(client, identity.ownerUserId),
+            { timeout: retryBudget },
+          );
+          const remainingBudget = Math.floor(deadline - performance.now());
+          if (retryIdentity && remainingBudget > 0 && hasSameConfirmedLogin()) {
+            redemption = await this.invokeRedeemBootstrapTicket(client, request, retryIdentity.accessToken, remainingBudget);
+          }
+        }
+      } catch (error) {
+        if (!hasSameConfirmedLogin()) throw error;
+        this.warnDiagnostic('ticket-exception', 'exception', 'Widget bootstrap ticket 结果未知', undefined, error);
+        return failure(ErrorCodes.WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN, SAFE_BOOTSTRAP_FAILURE_MESSAGE);
+      }
+
+      const { data, error } = redemption;
+      const status = readSupabaseFunctionErrorStatus(error);
+      // A gateway failure can arrive after the binding transaction commits.
+      // Leave the original ticket available for an exact receipt replay.
+      const outcomeUnknown = error?.name === 'FunctionsFetchError'
+        || (status !== null && status >= 500 && status < 600);
+      if (outcomeUnknown && hasSameConfirmedLogin()) {
+        this.warnDiagnostic('ticket-invoke-error', 'transport-error', 'Widget bootstrap ticket 结果未知', undefined, error);
+        return failure(ErrorCodes.WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN, SAFE_BOOTSTRAP_FAILURE_MESSAGE);
+      }
       if (error) {
+        if (await isInvalidWidgetBootstrapTicket(error)) {
+          this.warnDiagnostic('ticket-invoke-error', 'validation', 'Widget bootstrap ticket 已失效');
+          return failure(ErrorCodes.WIDGET_BOOTSTRAP_TICKET_INVALID, '小组件绑定请求已失效');
+        }
         return this.failTransport<AndroidWidgetBootstrapCallbackResult>(
           'ticket-invoke-error',
           'Widget bootstrap ticket 调用失败',
@@ -802,8 +875,13 @@ export class WidgetBootstrapProtocolClient {
         );
       }
 
+      const confirmationBudget = Math.floor(deadline - performance.now());
+      const postInvoke = confirmationBudget > 0
+        ? await withTimeout(this.captureCommandIdentity(client), { timeout: confirmationBudget }).catch(() => null)
+        : null;
       const appOwnerAfterInvoke = this.currentAppOwner();
-      if (appOwnerBeforeInvoke !== null && appOwnerAfterInvoke !== appOwnerBeforeInvoke) {
+      if ((appOwnerBeforeInvoke !== null && appOwnerAfterInvoke !== appOwnerBeforeInvoke)
+        || (postInvoke && postInvoke.ownerUserId !== identity.ownerUserId)) {
         this.warnDiagnostic(
           'ticket-owner-changed',
           'identity-mismatch',
@@ -812,16 +890,16 @@ export class WidgetBootstrapProtocolClient {
         );
         return failure(ErrorCodes.SYNC_AUTH_EXPIRED, 'Widget bootstrap 调用期间会话已变化，请重新登录后再绑定');
       }
-      const postInvoke = await this.captureCommandIdentity(client);
-      if (this.resolveIdentityMismatch({
-        operationId: 'redeem-widget-bootstrap-ticket',
-        type: 'revoke-all',
-        createdAt: identity.fenceCapturedAt,
-        updatedAt: identity.fenceCapturedAt,
-        attemptCount: 0,
-        ownerUserId: identity.ownerUserId,
-        identityFence: identity.identityFence,
-      }, postInvoke)) {
+      const confirmedLogin = hasSameConfirmedLogin();
+      if (!postInvoke && confirmedLogin) {
+        // The issued request may already have a receipt. Keep the exact ticket
+        // for recovery without publishing the result under an unverified session.
+        this.warnDiagnostic('ticket-session-unconfirmed', 'identity-mismatch', 'Widget bootstrap 回执待核对');
+        return failure(ErrorCodes.WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN, SAFE_BOOTSTRAP_FAILURE_MESSAGE);
+      }
+      if (!postInvoke
+        || loginRevision !== this.options.loginRevisionReader?.()
+        || (!confirmedLogin && postInvoke.identityFence !== identity.identityFence)) {
         this.warnDiagnostic(
           'ticket-session-changed',
           'identity-mismatch',
@@ -834,10 +912,12 @@ export class WidgetBootstrapProtocolClient {
       if (request.bootstrapPhase === 'owner-context') {
         const context = this.parseTicketOwnerContextResponse(data, request, identity.ownerUserId);
         if (!context) {
-          return failure(ErrorCodes.OPERATION_FAILED, 'Widget bootstrap owner context 响应格式异常');
+          this.warnDiagnostic('ticket-response-invalid', 'validation', 'Widget bootstrap owner context 响应格式异常');
+          return failure(ErrorCodes.WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN, SAFE_BOOTSTRAP_FAILURE_MESSAGE);
         }
         const callbackUrls = this.buildAndroidOwnerContextCallbackUrls(request, context);
         if (!callbackUrls) {
+          this.warnDiagnostic('ticket-callback-invalid', 'validation', 'Android Widget owner context 回调地址无效');
           return failure(ErrorCodes.OPERATION_FAILED, 'Android Widget owner context 回调地址无效');
         }
         return success({
@@ -849,7 +929,8 @@ export class WidgetBootstrapProtocolClient {
 
       const registerResult = this.parseTicketRegisterResponse(data, request, identity.ownerUserId);
       if (!registerResult) {
-        return failure(ErrorCodes.OPERATION_FAILED, 'Widget bootstrap register 响应格式异常');
+        this.warnDiagnostic('ticket-response-invalid', 'validation', 'Widget bootstrap register 响应格式异常');
+        return failure(ErrorCodes.WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN, SAFE_BOOTSTRAP_FAILURE_MESSAGE);
       }
       const callbackUrls = this.buildAndroidBootstrapCallbackUrls(
         request,
@@ -857,6 +938,7 @@ export class WidgetBootstrapProtocolClient {
         identity.ownerUserId,
       );
       if (!callbackUrls) {
+        this.warnDiagnostic('ticket-callback-invalid', 'validation', 'Android Widget bootstrap 回调地址无效');
         return failure(ErrorCodes.OPERATION_FAILED, 'Android Widget bootstrap 回调地址无效');
       }
       return success({
@@ -1031,7 +1113,12 @@ export class WidgetBootstrapProtocolClient {
       ? callbackBaseUrl.pathname
       : '';
     const queryString = callbackParams.toString();
-    return `intent://${callbackBaseUrl.host}${callbackPath}${queryString ? `?${queryString}` : ''}#Intent;scheme=${callbackScheme};package=${ANDROID_WIDGET_HOST_PACKAGE};end`;
+    const hostPackage = typeof NANOFLOW_LOCAL_WIDGET_LAB !== 'undefined'
+      && NANOFLOW_LOCAL_WIDGET_LAB
+      && globalThis.location?.origin === 'http://localhost:4200'
+      ? 'app.nanoflow.widgetbindlab'
+      : ANDROID_WIDGET_HOST_PACKAGE;
+    return `intent://${callbackBaseUrl.host}${callbackPath}${queryString ? `?${queryString}` : ''}#Intent;scheme=${callbackScheme};package=${hostPackage};end`;
   }
 
   private normalizeOptionalText(value: string | null | undefined, maxLength = 256): string | null {

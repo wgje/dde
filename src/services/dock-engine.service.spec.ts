@@ -649,6 +649,20 @@ describe('DockEngineService', () => {
     expect(service.exportSnapshot().focusMode).toBe(false);
   });
 
+  it('exports unchanged Focus slots identically across clock ticks', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    const first = service.exportSnapshot();
+    expect(first.focusSessionState?.commandCenterTasks).toHaveLength(1);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60_000);
+    try {
+      expect(service.exportSnapshot().focusSessionState).toEqual(first.focusSessionState);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it('exiting Focus demotes the active task to a resumable main task', async () => {
     seedTask('A');
     await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
@@ -657,6 +671,8 @@ describe('DockEngineService', () => {
     expect(service.focusMode()).toBe(true);
     expect(service.focusingEntry()?.taskId).toBe('A');
 
+    const originalSession = service.exportSnapshot().session;
+    expect(originalSession.focusSessionBaseUpdatedAt).toBeNull();
     await expect(service.toggleFocusMode()).resolves.toBe(true);
 
     const entry = service.entries().find(item => item.taskId === 'A');
@@ -670,7 +686,40 @@ describe('DockEngineService', () => {
       status: 'pending_start',
       isMain: true,
     });
+    expect(snapshot.session.focusSessionId).toBe(originalSession.focusSessionId);
+    expect(snapshot.session.focusSessionStartedAt).toBe(originalSession.focusSessionStartedAt);
     expect(snapshot.session.mainTaskId).toBe('A');
+  });
+
+  it('queues the original Focus close when another session starts immediately', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    const original = service.exportSnapshot().session;
+    mockActionQueue.enqueueDurablyForOwner.mockClear();
+    mockActionQueue.enqueueDurablyForOwner.mockRejectedValueOnce(new Error('queue temporarily unavailable'));
+
+    const closing = service.toggleFocusMode();
+    const endedAt = service.exportSnapshot().session.focusSessionEndedAt;
+    const reopening = service.toggleFocusMode();
+    await expect(closing).resolves.toBe(true);
+    await expect(reopening).resolves.toBe(true);
+
+    expect(endedAt).toBeGreaterThanOrEqual(original.focusSessionStartedAt!);
+    const closeAction = expect.objectContaining({
+      entityType: 'focus-session',
+      entityId: original.focusSessionId,
+      payload: expect.objectContaining({
+        record: expect.objectContaining({
+          startedAt: new Date(original.focusSessionStartedAt!).toISOString(),
+          endedAt: new Date(endedAt!).toISOString(),
+        }),
+      }),
+    });
+    expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenNthCalledWith(1, 'user-1', closeAction);
+    expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenNthCalledWith(2, 'user-1', closeAction);
+    expect(service.focusMode()).toBe(true);
+    expect(service.focusSessionId()).not.toBe(original.focusSessionId);
   });
 
   it('exiting Focus keeps the ended session ID so cloud sync updates the original session', async () => {
@@ -688,7 +737,8 @@ describe('DockEngineService', () => {
     expect(snapshot.focusSessionState).toBeNull();
     expect(snapshot.session.focusSessionId).toBe(startedSessionId);
     expect(snapshot.session.focusSessionStartedAt).toBeTypeOf('number');
-    expect(service.focusSessionId()).toBe(startedSessionId);
+    // Public Focus identity is fenced to the active session; the ended ID stays in the snapshot.
+    expect(service.focusSessionId()).toBeNull();
 
     await expect(service.toggleFocusMode()).resolves.toBe(true);
     expect(service.focusSessionId()).toBeTruthy();

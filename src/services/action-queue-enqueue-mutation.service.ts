@@ -4,6 +4,7 @@ import { ToastService } from './toast.service';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.service';
 import {
   EnqueueParams,
+  type FocusSessionPayload,
   isStructuralTaskPayload,
   OperationPriority,
   PreferencePayload,
@@ -46,6 +47,7 @@ export interface ActionQueueDurableEnqueueRuntime {
     removeRetrySourceOnSuccess: boolean,
     deferProcessing?: boolean,
     writerLeaseCapability?: SyncWriterLeaseCapability,
+    onPersistedAction?: (action: QueuedAction) => void,
   ) => Promise<string>;
   enqueueManyCurrent: (actions: EnqueueParams[]) => Promise<string[]>;
   enqueueForOwner: (ownerUserId: string, action: EnqueueParams) => Promise<string>;
@@ -129,16 +131,18 @@ export class ActionQueueEnqueueMutationService {
     runtime: ActionQueueDurableEnqueueRuntime,
     options: ActionQueueEnqueueOptions = {},
   ): Promise<string> {
-    const resolvedActionId = ownerUserId === runtime.getCurrentOwnerUserId()
-      ? options.writerLeaseCapability
-        ? await runtime.enqueueCurrent(
-          action,
-          false,
-          options.deferProcessing === true,
-          options.writerLeaseCapability,
-        )
-        : await runtime.enqueueCurrent(action, false, options.deferProcessing === true)
-      : await enqueueActionQueueForForeignOwner({
+    const hooks = getOfflineSyncActionCaptureHooks();
+    const capture = hooks?.enabled ? (persistedAction: QueuedAction): void => {
+      const captureExactAction = async () => hooks.captureQueuedAction(ownerUserId, structuredClone(persistedAction));
+      void captureExactAction().catch(error => {
+        this.logger.warn('离线 ActionQueue command capture 失败，保留现有 ActionQueue 结果', {
+          error, operationId: persistedAction.operationId,
+        });
+      });
+    } : undefined;
+    return ownerUserId === runtime.getCurrentOwnerUserId()
+      ? runtime.enqueueCurrent(action, false, options.deferProcessing === true, options.writerLeaseCapability, capture)
+      : enqueueActionQueueForForeignOwner({
         ownerUserId,
         action,
         createQueuedAction: currentAction => this.createQueuedAction(currentAction),
@@ -148,25 +152,8 @@ export class ActionQueueEnqueueMutationService {
         logInfo: runtime.info,
         captureDurableEnqueueOwnerFence: runtime.captureDurableEnqueueOwnerFence,
         reportDurableEnqueueFailure: runtime.reportDurableEnqueueFailure,
+        onPersistedAction: capture,
       });
-    this.captureQueuedActionIfEnabled(ownerUserId, action, resolvedActionId);
-    return resolvedActionId;
-  }
-
-  private captureQueuedActionIfEnabled(
-    ownerUserId: string,
-    action: EnqueueParams,
-    resolvedActionId: string,
-  ): void {
-    const hooks = getOfflineSyncActionCaptureHooks();
-    if (!hooks?.enabled || !resolvedActionId) return;
-    const queuedAction = { ...this.createQueuedAction(action), id: resolvedActionId };
-    void hooks.captureQueuedAction(ownerUserId, queuedAction).catch(error => {
-      this.logger.warn('离线 ActionQueue command capture 失败，保留现有 ActionQueue 结果', {
-        error,
-        operationId: queuedAction.operationId,
-      });
-    });
   }
 
   async enqueueManyDurablyForOwner(
@@ -361,6 +348,15 @@ export class ActionQueueEnqueueMutationService {
     originalQueue: QueuedAction[],
   ): EnqueueMutationResult | null {
     const existing = nextQueue[existingIndex];
+
+    // A based Focus write may already be named by a successor. Keep its
+    // operation ID and payload intact even before the first remote attempt.
+    if (action.entityType === 'focus-session') {
+      const current = action.payload.record;
+      const previous = (existing.payload as FocusSessionPayload).record;
+      if (current?.baseUpdatedAt !== undefined || current?.baseOperationId !== undefined
+        || previous?.baseUpdatedAt !== undefined || previous?.baseOperationId !== undefined) return null;
+    }
 
     // Structural forward/restore actions are ordered transactions, not
     // interchangeable entity upserts. Never collapse delete followed by restore.

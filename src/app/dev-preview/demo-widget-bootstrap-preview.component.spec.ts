@@ -19,6 +19,7 @@ describe('DemoWidgetBootstrapPreviewComponent', () => {
       message: ['message', 1, null],
       role: ['role', 1, null],
       visible: ['visible', 1, null],
+      canLogin: ['canLogin', 1, null],
     };
     const overlayDefinition = (WorkspaceStartupHintOverlaysComponent as unknown as {
       ɵcmp: { inputs: Record<string, unknown> };
@@ -71,14 +72,67 @@ describe('DemoWidgetBootstrapPreviewComponent', () => {
     expect(fixture.componentInstance.result()).toBe('');
   });
 
+  it.each([
+    ['outcome-unknown', '绑定结果待确认'],
+    ['ticket-invalid', '绑定请求已失效'],
+  ])('首次渲染 %s 时显示状态且不触发绑定', async (state, message) => {
+    const fixture = await create(state);
+    const host = fixture.nativeElement as HTMLElement;
+    expect(host.querySelector('[data-testid="widget-bootstrap-status"][role="alert"]')?.textContent)
+      .toContain(message);
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).toBeNull();
+    expect(fixture.componentInstance.callbackCalls()).toBe(0);
+  });
+
+  it('首次显示真实登录按钮，点击只更新预览状态', async () => {
+    const fixture = await create('signed-out');
+    const host = fixture.nativeElement as HTMLElement;
+    expect(host.querySelector('[data-testid="widget-bootstrap-login"]')).not.toBeNull();
+    button(fixture, '前往登录').click();
+    fixture.detectChanges();
+    expect(host.querySelector('[data-testid="widget-bootstrap-login"]')).toBeNull();
+    expect(fixture.componentInstance.result()).toBe('已打开登录入口（预览）');
+  });
+
+  it('直接打开登录交接结果时不显示登录按钮', async () => {
+    const fixture = await create('login-requested');
+    const host = fixture.nativeElement as HTMLElement;
+    expect(host.querySelector('[data-testid="widget-bootstrap-login"]')).toBeNull();
+    expect(fixture.componentInstance.result()).toBe('已打开登录入口（预览）');
+  });
+
   it('首次渲染即挂载真实回跳卡片，且不自动执行跳转', async () => {
     const fixture = await create('callback-pending');
     const host = fixture.nativeElement as HTMLElement;
 
     expect(host.querySelector('app-workspace-startup-hint-overlays')).not.toBeNull();
     expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')?.textContent)
+      .toContain('确认绑定账号');
     expect(host.querySelector('[data-testid="widget-bootstrap-status"]')?.hasAttribute('hidden')).toBe(true);
     expect(fixture.componentInstance.pending()).toBe(true);
+    expect(fixture.componentInstance.callbackCalls()).toBe(0);
+  });
+
+  it('从账号确认推进到注册回跳，并在最终确认后收起卡片', async () => {
+    const fixture = await create('callback-pending');
+    const host = fixture.nativeElement as HTMLElement;
+    button(fixture, '返回小组件').click();
+    fixture.detectChanges();
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')?.textContent)
+      .toContain('完成小组件绑定');
+    button(fixture, '返回小组件').click();
+    fixture.detectChanges();
+    expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).toBeNull();
+    expect(fixture.componentInstance.callbackCalls()).toBe(2);
+  });
+
+  it.each([
+    ['callback-register', '完成小组件绑定'],
+    ['callback-finished', '已完成最终回跳'],
+  ] as const)('直接打开 %s 时不执行回跳', async (state, label) => {
+    const fixture = await create(state);
+    expect(fixture.nativeElement.textContent).toContain(label);
     expect(fixture.componentInstance.callbackCalls()).toBe(0);
   });
 

@@ -1,6 +1,6 @@
 import 'fake-indexeddb/auto';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 
 import {
@@ -16,8 +16,11 @@ import {
   makeBlackBoxEntry,
   OWNER_A,
   OWNER_B,
+  readBlackBoxCursor,
+  readBlackBoxMetadata,
   readBlackBoxRows,
   resetBlackBoxRestoreSpecDatabase,
+  seedBlackBoxCursor,
   seedBlackBoxRows,
   SOURCE_DIGEST,
   toBackupEntry,
@@ -159,6 +162,227 @@ describe('LocalBackupUiBlackBoxRestoreService', () => {
     expect(await readBlackBoxRows()).toEqual(expect.arrayContaining([current, successor]));
   });
 
+  it('keeps exported Black Box checkpoint evidence out of the active cursor during restore', async () => {
+    const restored = makeBlackBoxEntry('restored');
+    const activeKey = 'black_box_last_sync_time:' + OWNER_A;
+    const backup = makeBackup([toBackupEntry(restored)]);
+    backup.localState = { blackBoxCheckpointEvidence: {
+      schemaVersion: 1, ownerUserId: OWNER_A, quarantine: [],
+      active: { key: activeKey, exportState: 'captured', recordJson: JSON.stringify({
+        key: activeKey, value: '2026-08-05T00:00:00.000Z',
+      }) },
+    } };
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const snapshot = await prepareLocalBackupUiBlackBoxRestore({ ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST, backup }, dependencies);
+    await applyLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+    expect(await readBlackBoxRows()).toEqual(snapshot.target);
+    expect(await readBlackBoxMetadata(activeKey)).toBeUndefined();
+  });
+
+  it('captures, invalidates and restores the owner timestamp cursor atomically with Black Box rows', async () => {
+    const current = makeBlackBoxEntry('current');
+    const restored = makeBlackBoxEntry('restored');
+    const cursor = { updatedAt: '2026-08-04T00:00:00.000Z', id: crypto.randomUUID() };
+    await seedBlackBoxRows([current]);
+    await seedBlackBoxCursor(OWNER_A, cursor);
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const invalidated: string[] = [];
+    dependencies.invalidateSyncCursor = owner => invalidated.push(owner);
+    const snapshot = await prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A,
+      sourceDigest: SOURCE_DIGEST,
+      backup: makeBackup([toBackupEntry(restored)]),
+    }, dependencies);
+    expect(snapshot.schemaVersion).toBe(4);
+    expect(snapshot.schemaVersion === 4 && snapshot.cursor).toEqual({ beforeCursor: cursor });
+
+    await applyLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+    expect(await readLocalBackupUiBlackBoxRestoreOwnerState(OWNER_A, dependencies))
+      .toEqual(snapshot.target);
+    expect(await readBlackBoxCursor(OWNER_A)).toBeNull();
+    expect(invalidated).toEqual([OWNER_A]);
+
+    await rollbackLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+    expect(await readLocalBackupUiBlackBoxRestoreOwnerState(OWNER_A, dependencies))
+      .toEqual(snapshot.before);
+    expect(await readBlackBoxCursor(OWNER_A)).toEqual(cursor);
+    expect(invalidated).toEqual([OWNER_A, OWNER_A]);
+  });
+
+  it('preserves a foreign cursor and restores a legacy timestamp cursor without converting it', async () => {
+    const current = makeBlackBoxEntry('current');
+    const restored = makeBlackBoxEntry('restored');
+    const cursor = '2026-08-04T00:00:00.000Z';
+    const foreignCursor = { updatedAt: cursor, id: crypto.randomUUID() };
+    await seedBlackBoxRows([current]);
+    await seedBlackBoxCursor(OWNER_A, cursor);
+    await seedBlackBoxCursor(OWNER_B, foreignCursor);
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const snapshot = await prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST,
+      backup: makeBackup([toBackupEntry(restored)]),
+    }, dependencies);
+
+    await applyLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+    expect(await readBlackBoxCursor(OWNER_A)).toBeNull();
+    expect(await readBlackBoxCursor(OWNER_B)).toEqual(foreignCursor);
+    await rollbackLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+    expect(await readBlackBoxCursor(OWNER_A)).toBe(cursor);
+    expect(await readBlackBoxCursor(OWNER_B)).toEqual(foreignCursor);
+  });
+
+  it('preserves a damaged owner checkpoint across journal serialization, apply and rollback', async () => {
+    const current = makeBlackBoxEntry('current');
+    const restored = makeBlackBoxEntry('restored');
+    const damaged = { updatedAt: 'garbled', id: '', oldField: ['raw', null] };
+    const foreign = '2026-08-05T00:00:00.000Z';
+    await seedBlackBoxRows([current]);
+    await seedBlackBoxCursor(OWNER_A, damaged);
+    await seedBlackBoxCursor(OWNER_B, foreign);
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const snapshot = await prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST,
+      backup: makeBackup([toBackupEntry(restored)]),
+    }, dependencies);
+    const marker = decodeLocalBackupUiBlackBoxRestoreSnapshot(
+      JSON.parse(JSON.stringify(snapshot)), OWNER_A, SOURCE_DIGEST,
+    );
+    if (marker.schemaVersion !== 4) throw new Error('Expected a quarantine marker');
+    const archivedKey = 'black_box_cursor_quarantine:' + OWNER_A + ':' + marker.restoreId;
+    await applyLocalBackupUiBlackBoxRestore(marker, dependencies, async () => undefined);
+    await expect(applyLocalBackupUiBlackBoxRestore(marker, dependencies, async () => undefined)).resolves.toBe(0);
+    expect(await readBlackBoxRows()).toEqual(expect.arrayContaining(marker.target));
+    expect(await readBlackBoxCursor(OWNER_A)).toBeNull();
+    expect(await readBlackBoxMetadata(archivedKey)).toEqual(expect.objectContaining({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST,
+      value: { key: 'black_box_last_sync_time:' + OWNER_A, value: damaged },
+    }));
+    expect(await readBlackBoxCursor(OWNER_B)).toEqual(foreign);
+
+    await rollbackLocalBackupUiBlackBoxRestore(marker, dependencies, async () => undefined);
+    await rollbackLocalBackupUiBlackBoxRestore(marker, dependencies, async () => undefined);
+    expect(await readBlackBoxRows()).toEqual([current]);
+    expect(await readBlackBoxMetadata(archivedKey)).toBeUndefined();
+    expect(await readBlackBoxCursor(OWNER_A)).toEqual(damaged);
+    expect(await readBlackBoxCursor(OWNER_B)).toEqual(foreign);
+  });
+
+  it.each(['before apply', 'before rollback'])('leaves a successor alone %s for a damaged checkpoint', async phase => {
+    const current = makeBlackBoxEntry('current');
+    const restored = makeBlackBoxEntry('restored');
+    await seedBlackBoxRows([current]);
+    await seedBlackBoxCursor(OWNER_A, { version: 17, position: 42 });
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const snapshot = await prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST,
+      backup: makeBackup([toBackupEntry(restored)]),
+    }, dependencies);
+    if (phase === 'before rollback') {
+      await applyLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+    }
+    const successor = '2026-08-05T00:00:00.000Z';
+    await seedBlackBoxCursor(OWNER_A, successor);
+    const run = phase === 'before apply' ? applyLocalBackupUiBlackBoxRestore : rollbackLocalBackupUiBlackBoxRestore;
+    await expect(run(snapshot, dependencies, async () => undefined)).rejects.toThrow(/preimage|successor/);
+    expect(await readBlackBoxRows()).toEqual(expect.arrayContaining(phase === 'before apply' ? snapshot.before : snapshot.target));
+    expect(await readBlackBoxCursor(OWNER_A)).toEqual(successor);
+  });
+
+  it('retains damaged cursor evidence it cannot preserve losslessly in the restore marker', async () => {
+    const damaged = { position: new Map([[1, 'raw']]) };
+    await seedBlackBoxCursor(OWNER_A, damaged);
+    const preparation = prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST, backup: makeBackup([]),
+    }, createBlackBoxRestoreDependencies([]));
+    await expect(preparation).rejects.toThrow(/unsupported|round-trip/i);
+    expect(await readBlackBoxCursor(OWNER_A)).toEqual(damaged);
+  });
+  it('rejects a changed cursor preimage before mutating any entries', async () => {
+    const current = makeBlackBoxEntry('current');
+    const restored = makeBlackBoxEntry('restored');
+    await seedBlackBoxRows([current]);
+    await seedBlackBoxCursor(OWNER_A, '2026-08-04T00:00:00.000Z');
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const snapshot = await prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST,
+      backup: makeBackup([toBackupEntry(restored)]),
+    }, dependencies);
+    const successor = '2026-08-05T00:00:00.000Z';
+    await seedBlackBoxCursor(OWNER_A, successor);
+
+    await expect(applyLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined))
+      .rejects.toThrow(/preimage/);
+    expect(await readBlackBoxRows()).toEqual([current]);
+    expect(await readBlackBoxCursor(OWNER_A)).toBe(successor);
+  });
+
+  it('preserves a cursor committed after restore instead of rolling back over it', async () => {
+    const current = makeBlackBoxEntry('current');
+    const restored = makeBlackBoxEntry('restored');
+    await seedBlackBoxRows([current]);
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const snapshot = await prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST,
+      backup: makeBackup([toBackupEntry(restored)]),
+    }, dependencies);
+    await applyLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+    const successor = '2026-08-05T00:00:00.000Z';
+    await seedBlackBoxCursor(OWNER_A, successor);
+
+    await expect(rollbackLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined))
+      .rejects.toThrow(/successor/);
+    expect(await readLocalBackupUiBlackBoxRestoreOwnerState(OWNER_A, dependencies)).toEqual(snapshot.target);
+    expect(await readBlackBoxCursor(OWNER_A)).toBe(successor);
+  });
+
+  it('rejects rollback after a newer restore returns rows and the cursor to the same values', async () => {
+    const current = makeBlackBoxEntry('current');
+    const restored = makeBlackBoxEntry('restored');
+    await seedBlackBoxRows([current]);
+    const oldCursor = '2026-08-04T00:00:00.000Z';
+    await seedBlackBoxCursor(OWNER_A, oldCursor);
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const prepare = () => prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST,
+      backup: makeBackup([toBackupEntry(restored)]),
+    }, dependencies);
+    const checkpoint = async () => undefined;
+    const first = await prepare();
+    await applyLocalBackupUiBlackBoxRestore(first, dependencies, checkpoint);
+    const second = await prepare();
+    await applyLocalBackupUiBlackBoxRestore(second, dependencies, checkpoint);
+    await rollbackLocalBackupUiBlackBoxRestore(second, dependencies, checkpoint);
+
+    expect(await readBlackBoxRows()).toEqual(expect.arrayContaining(first.target));
+    expect(await readBlackBoxCursor(OWNER_A)).toBeNull();
+    await expect(rollbackLocalBackupUiBlackBoxRestore(first, dependencies, checkpoint)).rejects.toThrow(/successor/);
+    expect(await readBlackBoxCursor(OWNER_A)).toBeNull();
+  });
+
+  it('accepts a v1 recovery marker and clears its unknown cursor when replacing entries', async () => {
+    const current = makeBlackBoxEntry('current');
+    const restored = makeBlackBoxEntry('restored');
+    await seedBlackBoxRows([current]);
+    await seedBlackBoxCursor(OWNER_A, '2026-08-04T00:00:00.000Z');
+    const dependencies = createBlackBoxRestoreDependencies([]);
+    const snapshot = await prepareLocalBackupUiBlackBoxRestore({
+      ownerUserId: OWNER_A, sourceDigest: SOURCE_DIGEST,
+      backup: makeBackup([toBackupEntry(restored)]),
+    }, dependencies);
+    const legacy = decodeLocalBackupUiBlackBoxRestoreSnapshot({
+      schemaVersion: 1, ownerUserId: snapshot.ownerUserId, sourceDigest: snapshot.sourceDigest,
+      before: snapshot.before, target: snapshot.target,
+    }, OWNER_A, SOURCE_DIGEST);
+
+    await seedBlackBoxCursor(OWNER_A, 'unusable-legacy-cursor');
+
+    await applyLocalBackupUiBlackBoxRestore(legacy, dependencies, async () => undefined);
+    expect(await readBlackBoxCursor(OWNER_A)).toBeNull();
+    await rollbackLocalBackupUiBlackBoxRestore(legacy, dependencies, async () => undefined);
+    expect(await readBlackBoxCursor(OWNER_A)).toBeNull();
+    expect(await readBlackBoxRows()).toEqual([current]);
+  });
+
   it('rolls back only the exact applied target and is idempotent on the original preimage', async () => {
     const current = makeBlackBoxEntry('current');
     const restored = makeBlackBoxEntry('restored');
@@ -170,10 +394,28 @@ describe('LocalBackupUiBlackBoxRestoreService', () => {
       sourceDigest: SOURCE_DIGEST,
       backup: makeBackup([toBackupEntry(restored)]),
     }, dependencies);
-    await applyLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+    const put = vi.spyOn(IDBObjectStore.prototype, 'put');
+    const remove = vi.spyOn(IDBObjectStore.prototype, 'delete');
+    try {
+      await applyLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+      expect(put.mock.calls).toEqual([
+        [expect.objectContaining({ id: restored.id })],
+        [{ key: 'black_box_cursor_generation:' + OWNER_A, value: expect.stringMatching(/^apply:/) }],
+      ]);
+      expect(remove).not.toHaveBeenCalled();
+      put.mockClear();
 
-    await rollbackLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
-    await rollbackLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+      await rollbackLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+      await rollbackLocalBackupUiBlackBoxRestore(snapshot, dependencies, async () => undefined);
+      expect(remove).toHaveBeenCalledExactlyOnceWith(restored.id);
+      expect(put).toHaveBeenCalledExactlyOnceWith({
+        key: 'black_box_cursor_generation:' + OWNER_A,
+        value: expect.stringMatching(/^rollback:/),
+      });
+    } finally {
+      put.mockRestore();
+      remove.mockRestore();
+    }
 
     expect(await readLocalBackupUiBlackBoxRestoreOwnerState(OWNER_A, dependencies))
       .toEqual(snapshot.before);

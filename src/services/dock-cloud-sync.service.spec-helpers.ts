@@ -8,6 +8,8 @@ import {
   resetBrowserNetworkSuspensionTrackingForTests,
 } from '../utils/browser-network-suspension';
 import { ActionQueueService } from './action-queue.service';
+import { FocusDockLeaderService } from './focus-dock-leader.service';
+import { QueueBackupService, type QueueBackupReloadWitnessRead } from './queue-backup.service';
 import {
   DockCloudSyncService,
   type CloudSyncEngineCallbacks,
@@ -30,6 +32,7 @@ export const mockLogger = {
 
 export const mockSyncService = {
   loadFocusSession: vi.fn().mockResolvedValue(null),
+  readFocusSessionById: vi.fn().mockResolvedValue(null),
   listRoutineTasks: vi.fn().mockResolvedValue([]),
   importLegacyDockSnapshot: vi.fn().mockResolvedValue(null),
 };
@@ -38,11 +41,22 @@ export const mockActionQueue = {
   enqueue: vi.fn((): string => crypto.randomUUID()),
   enqueueForOwner: vi.fn((): Promise<string> => Promise.resolve(crypto.randomUUID())),
   enqueueDurablyForOwner: vi.fn((): Promise<string> => Promise.resolve(crypto.randomUUID())),
+  getCurrentOwnerStorageLoadState: vi.fn<() => 'loaded' | 'loading'>(() => 'loaded'),
+  getActionsForEntity: vi.fn<() => Array<{ entityId: string }>>(() => []),
+  deadLetterQueue: vi.fn<() => Array<{ action: { entityId: string; entityType: string } }>>(() => []),
+};
+
+export const mockFocusLeader = { isLeader: vi.fn(() => true) };
+export const mockQueueBackup = {
+  readReloadWitness: vi.fn<(owner: string) => Promise<QueueBackupReloadWitnessRead>>(),
+  readFocusConflictArchiveRecordForOwner: vi.fn().mockResolvedValue(null),
 };
 
 export const mockSnapshotPersistence = {
   normalizeSnapshot: vi.fn(),
   isSnapshotNewer: vi.fn(),
+  getRestoredQueueOperation: vi.fn(),
+  recordQueuedSnapshot: vi.fn().mockResolvedValue(undefined),
 };
 
 export const mockFunctionsInvoke = vi.fn().mockResolvedValue({ data: null, error: null });
@@ -152,11 +166,24 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
   mockActionQueue.enqueue.mockClear();
   mockActionQueue.enqueueForOwner.mockClear();
   mockActionQueue.enqueueDurablyForOwner.mockClear();
+  mockActionQueue.getCurrentOwnerStorageLoadState.mockReset().mockReturnValue('loaded');
+  mockActionQueue.getActionsForEntity.mockReset().mockReturnValue([]);
+  mockActionQueue.deadLetterQueue.mockReset().mockReturnValue([]);
+  mockFocusLeader.isLeader.mockReset().mockReturnValue(true);
+  mockQueueBackup.readReloadWitness.mockReset().mockResolvedValue({
+    status: 'verified',
+    actionQueue: { status: 'verified-absent' },
+    deadLetters: { status: 'verified-absent' },
+  });
   mockSyncService.loadFocusSession.mockClear();
+  mockSyncService.readFocusSessionById.mockReset().mockResolvedValue(null);
+  mockQueueBackup.readFocusConflictArchiveRecordForOwner.mockReset().mockResolvedValue(null);
   mockSyncService.listRoutineTasks.mockClear();
   mockSyncService.importLegacyDockSnapshot.mockClear();
   mockSnapshotPersistence.normalizeSnapshot.mockClear();
   mockSnapshotPersistence.isSnapshotNewer.mockClear();
+  mockSnapshotPersistence.getRestoredQueueOperation.mockReset();
+  mockSnapshotPersistence.recordQueuedSnapshot.mockReset().mockResolvedValue(undefined);
   mockLoggerCategory.info.mockClear();
   mockLoggerCategory.warn.mockClear();
   mockLoggerCategory.error.mockClear();
@@ -176,6 +203,8 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
       DockCloudSyncService,
       { provide: FocusConsoleSyncService, useValue: mockSyncService },
       { provide: ActionQueueService, useValue: mockActionQueue },
+      { provide: FocusDockLeaderService, useValue: mockFocusLeader },
+      { provide: QueueBackupService, useValue: mockQueueBackup },
       { provide: DockSnapshotPersistenceService, useValue: mockSnapshotPersistence },
       { provide: LoggerService, useValue: mockLogger },
       { provide: SupabaseClientService, useValue: mockSupabaseClient },

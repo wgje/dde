@@ -85,19 +85,27 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     vi.unstubAllGlobals();
   });
 
-  it('seals the original conflict only after the new local action survives real enqueue/readback', async () => {
+  it.each([false, true])('seals the original conflict after durable readback (server revision conflict: %s)', async revisionConflict => {
     const harness = createHarness();
     await harness.service.reloadFromStorageForCurrentOwner();
     const item = focusConflictItem('user-1', 'one');
     item.action.id = '11111111-1111-4111-8111-111111111111';
     item.action.operationId = '22222222-2222-4222-8222-222222222222';
+    const source = item.action.payload as FocusSessionPayload;
+    const remote = focusRemoteEvidence(item).record;
+    if (revisionConflict) {
+      source.record.baseUpdatedAt = '2026-01-01T00:00:00.123456+00:00';
+      remote.updatedAt = '2026-01-01T00:00:00.123457+00:00';
+      remote.snapshot.savedAt = '2026-01-01T00:00:00Z';
+      expect(Date.parse(remote.snapshot.savedAt)).toBeLessThan(Date.parse(source.record.snapshot.savedAt));
+    }
     harness.service.storage.deadLetterQueue.set([structuredClone(item)]);
     harness.service.storage.deadLetterSize.set(1);
     localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`,
       JSON.stringify([item]));
     await harness.backup.backupDeadLetters([item], 'user-1');
     harness.focusSync.readFocusSessionById.mockResolvedValue({
-      ok: true, value: focusRemoteEvidence(item).record,
+      ok: true, value: remote,
     });
 
     const result = await harness.recovery.recoverRemoteFocusConflict(
@@ -119,11 +127,14 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
       entityType: 'focus-session',
       entityId: item.action.entityId,
       syncState: 'pending_sync',
+      payload: { record: { baseUpdatedAt: remote.updatedAt } },
     });
     expect(await harness.backup.restoreQueue('user-1')).toHaveLength(1);
     expect(harness.service.storage.deadLetterQueue()).toEqual([]);
     expect(await harness.backup.restoreDeadLetters('user-1')).toEqual([]);
-    expect(await harness.backup.restoreFocusConflictArchives('user-1')).toHaveLength(1);
+    const archived = await harness.backup.restoreFocusConflictArchives('user-1');
+    expect(archived).toHaveLength(1);
+    expect(archived?.[0]?.item.action.payload).toEqual(source);
   });
 
   it('normalizes new replacement payloads before readback and preserves duplicate source representations', async () => {

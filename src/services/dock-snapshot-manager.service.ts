@@ -19,6 +19,7 @@ import {
   FragmentDefenseLevel,
   FocusSessionState,
   HighLoadCounter,
+  type DockFocusSessionContext,
 } from '../models/parking-dock';
 import {
   buildOverflowMeta,
@@ -67,7 +68,7 @@ export interface DockSnapshotManagerContext {
   pendingDecision: WritableSignal<DockPendingDecision | null>;
   lastRuleDecision: WritableSignal<DockRuleDecision | null>;
   dailyResetDate: WritableSignal<string>;
-  focusSessionContext: WritableSignal<{ id: string; startedAt: number } | null>;
+  focusSessionContext: WritableSignal<DockFocusSessionContext | null>;
   highLoadCounter: WritableSignal<HighLoadCounter>;
   burnoutTriggeredAt: WritableSignal<number | null>;
   schedulerPhase: WritableSignal<DockSchedulerPhase>;
@@ -252,15 +253,17 @@ export class DockSnapshotManagerService {
       .slice(0, 4)
       .map(entry => entry.taskId);
 
+    // Dock entries have no per-slot admission timestamp. Use the stable session start
+    // so exporting the same state does not manufacture a change during sync.
     const commandTasks = activeEntries
       .filter(e => e.isMain)
-      .map((e, i) => toFocusTaskSlot(e, 'command', i));
+      .map((e, i) => toFocusTaskSlot(e, 'command', i, context.startedAt));
     const comboSelectTasks = activeEntries
       .filter(e => !e.isMain && e.lane === 'combo-select')
-      .map((e, i) => toFocusTaskSlot(e, 'combo-select', i));
+      .map((e, i) => toFocusTaskSlot(e, 'combo-select', i, context.startedAt));
     const backupTasks = activeEntries
       .filter(e => !e.isMain && e.lane === 'backup')
-      .map((e, i) => toFocusTaskSlot(e, 'backup', i));
+      .map((e, i) => toFocusTaskSlot(e, 'backup', i, context.startedAt));
 
     return {
       schemaVersion: 2,
@@ -329,6 +332,7 @@ export class DockSnapshotManagerService {
   }
 
   buildSessionState(entries: DockEntry[] = this.ctx.entries()): DockSessionState {
+    const focusSession = this.ctx.focusSessionContext();
     const activeEntries = sortEntriesByDockOrder(entries.filter(entry => entry.status !== 'completed'));
     const mainCandidate =
       activeEntries.find(entry => entry.isMain) ??
@@ -338,8 +342,10 @@ export class DockSnapshotManagerService {
       firstDragIntervened: this.ctx.firstDragIntervened(),
       focusBlurOn: this.ctx.focusMode(),
       focusScrimOn: this.ctx.focusScrimOn(),
-      focusSessionId: this.ctx.focusSessionContext()?.id,
-      focusSessionStartedAt: this.ctx.focusSessionContext()?.startedAt,
+      focusSessionId: focusSession?.id,
+      focusSessionStartedAt: focusSession?.startedAt,
+      focusSessionEndedAt: focusSession?.endedAt,
+      focusSessionBaseUpdatedAt: focusSession?.baseUpdatedAt,
       mainTaskId: mainCandidate?.taskId ?? null,
       comboSelectIds: activeEntries
         .filter(entry => !entry.isMain && entry.lane === 'combo-select')
@@ -494,6 +500,8 @@ export class DockSnapshotManagerService {
       this.ctx.focusSessionContext.set({
         id: normalized.session.focusSessionId,
         startedAt: Number(normalized.session.focusSessionStartedAt),
+        endedAt: normalized.focusMode ? undefined : normalized.session.focusSessionEndedAt,
+        baseUpdatedAt: normalized.session.focusSessionBaseUpdatedAt,
       });
     } else if (normalized.focusMode) {
       this.ensureFocusSessionContext();

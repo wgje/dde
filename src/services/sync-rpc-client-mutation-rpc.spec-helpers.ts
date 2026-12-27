@@ -300,71 +300,107 @@ export function registerSyncRpcClientMutationRpcSpecs(): void {
     expect(rpcBeforeCallDrift).not.toHaveBeenCalled();
   });
 
-  it('upsertFocusSession: 通过 operationId 序列化专注会话幂等写入', async () => {
+  it.each([undefined, null, '2026-06-15T00:00:00.123456+00:00'])(
+    'upsertFocusSession serializes the original base revision %s',
+    async baseUpdatedAt => {
+      const env = syncRpcEnv();
+      env.syncRpcEnabled = true;
+      env.syncProtocolVersion = 5;
+      env.deploymentEpoch = 13;
+      env.deploymentTarget = 'cloudflare-pages';
+      env.sentryRelease = 'sha-focus';
+      env.canonicalOrigin = 'https://nanoflow.pages.dev';
+
+      let rpcName = '';
+      let captured: unknown = null;
+      const rpc = vi.fn(async (name, payload) => {
+        rpcName = name;
+        captured = payload;
+        return {
+          data: {
+            status: 'applied',
+            focus_session_id: 'session-focus',
+            updated_at: '2026-06-15T00:00:01.000Z',
+          },
+          error: null,
+        };
+      });
+
+      const service = buildService(rpc as never);
+      const result = await service.upsertFocusSession({
+        operationId: TEST_OPERATION_ID,
+        record: {
+          id: 'session-focus',
+          userId: 'user-focus',
+          startedAt: '2026-06-15T00:00:00.000Z',
+          endedAt: null,
+          updatedAt: '2026-06-15T00:00:01.000Z',
+          baseUpdatedAt,
+          snapshot: {
+            version: 6,
+            savedAt: '2026-06-15T00:00:01.000Z',
+            session: { focusSessionId: 'session-focus', focusSessionBaseUpdatedAt: 'local-revision' },
+          },
+        } as unknown as FocusSessionRecord,
+      });
+
+      if (baseUpdatedAt === undefined) {
+        expect(captured).not.toHaveProperty('base_updated_at');
+      } else {
+        expect(captured).toHaveProperty('base_updated_at', baseUpdatedAt);
+      }
+      expect(captured).toHaveProperty('focus_session.session_state.session', { focusSessionId: 'session-focus' });
+      expect(rpcName).toBe('sync_upsert_focus_session');
+      expect(result.status).toBe('applied');
+      expect(result.entityId).toBe('session-focus');
+      expect(result.serverUpdatedAt).toBe('2026-06-15T00:00:01.000Z');
+      expect(captured).toMatchObject({
+        operation_id: TEST_OPERATION_ID,
+        protocol_version: 5,
+        client_git_sha: 'sha-focus',
+        client_origin: 'https://nanoflow.pages.dev',
+        deployment_epoch: 13,
+        deployment_target: 'cloudflare-pages',
+        focus_session: {
+          id: 'session-focus',
+          user_id: 'user-focus',
+          started_at: '2026-06-15T00:00:00.000Z',
+          ended_at: null,
+          updated_at: '2026-06-15T00:00:01.000Z',
+          session_state: expect.objectContaining({
+            version: 6,
+            savedAt: '2026-06-15T00:00:01.000Z',
+          }),
+        },
+      });
+    },
+  );
+
+  it('upsertFocusSession preserves server revision-commit proof', async () => {
     const env = syncRpcEnv();
     env.syncRpcEnabled = true;
     env.syncProtocolVersion = 5;
-    env.deploymentEpoch = 13;
-    env.deploymentTarget = 'cloudflare-pages';
-    env.sentryRelease = 'sha-focus';
-    env.canonicalOrigin = 'https://nanoflow.pages.dev';
-
-    let rpcName = '';
-    let captured: unknown = null;
-    const rpc = vi.fn(async (name, payload) => {
-      rpcName = name;
-      captured = payload;
-      return {
-        data: {
-          status: 'applied',
-          focus_session_id: 'session-focus',
-          updated_at: '2026-06-15T00:00:01.000Z',
-        },
-        error: null,
-      };
-    });
-
+    const rpc = vi.fn(async () => ({
+      data: {
+        status: 'applied',
+        focus_session_id: 'session-focus',
+        updated_at: '2026-06-15T00:00:01.000000+00:00',
+        focus_revision_committed: true,
+      },
+      error: null,
+    }));
     const service = buildService(rpc as never);
     const result = await service.upsertFocusSession({
       operationId: TEST_OPERATION_ID,
       record: {
-        id: 'session-focus',
-        userId: 'user-focus',
-        startedAt: '2026-06-15T00:00:00.000Z',
-        endedAt: null,
-        updatedAt: '2026-06-15T00:00:01.000Z',
-        snapshot: {
-          version: 6,
-          savedAt: '2026-06-15T00:00:01.000Z',
-        },
+        id: 'session-focus', userId: 'user-focus', startedAt: '2026-06-15T00:00:00.000Z',
+        endedAt: null, updatedAt: '2026-06-15T00:00:01.000Z',
+        baseUpdatedAt: '2026-06-15T00:00:00.123456+00:00', snapshot: { version: 7, savedAt: '2026-06-15T00:00:01.000Z' },
       } as unknown as FocusSessionRecord,
     });
-
-    expect(rpcName).toBe('sync_upsert_focus_session');
-    expect(result.status).toBe('applied');
-    expect(result.entityId).toBe('session-focus');
-    expect(result.serverUpdatedAt).toBe('2026-06-15T00:00:01.000Z');
-    expect(captured).toMatchObject({
-      operation_id: TEST_OPERATION_ID,
-      protocol_version: 5,
-      client_git_sha: 'sha-focus',
-      client_origin: 'https://nanoflow.pages.dev',
-      deployment_epoch: 13,
-      deployment_target: 'cloudflare-pages',
-      focus_session: {
-        id: 'session-focus',
-        user_id: 'user-focus',
-        started_at: '2026-06-15T00:00:00.000Z',
-        ended_at: null,
-        updated_at: '2026-06-15T00:00:01.000Z',
-        session_state: expect.objectContaining({
-          version: 6,
-          savedAt: '2026-06-15T00:00:01.000Z',
-        }),
-      },
-    });
+    expect(result.focusRevisionCommitted).toBe(true);
+    expect(result.serverUpdatedAt).toBe('2026-06-15T00:00:01.000000+00:00');
   });
-
   it.each([
     ['focus session', (service: SyncRpcClientService, signal: AbortSignal, isCurrent: () => boolean) =>
       (service.upsertFocusSession as unknown as (params: Record<string, unknown>) => Promise<unknown>)({

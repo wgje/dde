@@ -16,6 +16,9 @@ import {
 import { WorkspaceShellAndroidWidgetBootstrapStorageController } from './workspace-shell-android-widget-bootstrap-storage.controller';
 import { WorkspaceShellAndroidWidgetManualCallbackController } from './workspace-shell-android-widget-manual-callback.controller';
 import { AUTH_CONFIG } from '../../../config/auth.config';
+import { WIDGET_BOOTSTRAP_TICKET_INVALID_NOTICE } from './workspace-shell-android-widget-bootstrap-completion.controller';
+
+const MAX_CALLBACK_TIMER_MS = 2_147_483_647;
 
 type AndroidWidgetBootstrapCompleteResult =
   | { ok: true; value: AndroidWidgetBootstrapCallbackResult }
@@ -53,6 +56,8 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
   private readonly processing: WorkspaceShellAndroidWidgetBootstrapProcessingController;
   private completionGeneration: number | null = null;
   private completionRequest: AndroidWidgetBootstrapRequest | null = null;
+  private manualCallbackScope: { request: AndroidWidgetBootstrapRequest; ownerUserId: string } | null = null;
+  private callbackExpiryTimer: ReturnType<typeof setTimeout> | undefined;
   private captureMutationActive = false;
   private tornDown = false;
 
@@ -87,8 +92,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       completeAndroidBootstrap: request => this.completeCurrentBootstrap(request),
       currentUserId: this.options.currentUserId,
       isSessionInitialized: this.options.isSessionInitialized,
-      navigateToCallback: callback =>
-        this.canPublishCompletion() ? this.manualCallback.navigate(callback) : false,
+      navigateToCallback: callback => this.offerCallback(callback),
       readRuntimePlatform: this.options.readRuntimePlatform,
       routeUrl: this.options.routeUrl,
       warn: (message, context) => {
@@ -99,7 +103,11 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       },
     });
 
-    this.processing = new WorkspaceShellAndroidWidgetBootstrapProcessingController({
+    this.processing = this.createProcessingController();
+  }
+
+  private createProcessingController(): WorkspaceShellAndroidWidgetBootstrapProcessingController {
+    return new WorkspaceShellAndroidWidgetBootstrapProcessingController({
       pendingBootstrap: () => this.options.pendingBootstrap(),
       currentUserId: this.options.currentUserId,
       isSessionInitialized: this.options.isSessionInitialized,
@@ -134,11 +142,13 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       return this.bootstrap.captureFromRoute(routeUrl);
     } finally {
       this.captureMutationActive = false;
+      this.hasCurrentManualCallback();
     }
   }
 
   syncProcessing(): void {
     if (this.tornDown) return;
+    this.hasCurrentManualCallback();
     this.processing.sync();
   }
 
@@ -170,19 +180,89 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
   }
 
   continueManualCallback(): void {
-    this.manualCallback.continueManualCallback();
+    if (this.hasCurrentManualCallback()) this.manualCallback.continueManualCallback();
   }
 
   useIntentFallback(): void {
-    this.manualCallback.useIntentFallback();
+    if (this.hasCurrentManualCallback()) this.manualCallback.useIntentFallback();
   }
 
   dismissManualCallback(): void {
+    if (!this.hasCurrentManualCallback()) return;
+    this.clearCallbackExpiry();
+    this.manualCallbackScope = null;
     this.manualCallback.dismiss();
   }
 
   teardown(): void {
     this.tornDown = true;
+    this.hasCurrentManualCallback();
+  }
+
+  private offerCallback(callback: AndroidWidgetBootstrapCallbackResult): boolean {
+    if (!this.canPublishCompletion()) return false;
+    const request = this.completionRequest;
+    const ownerUserId = this.options.currentUserId();
+    if (!request || !ownerUserId) return false;
+    const expiresAt = request.bootstrapActionExpiresAtMs;
+    if (expiresAt !== undefined && expiresAt <= Date.now()) {
+      this.expireCallback();
+      return false;
+    }
+    this.clearCallbackExpiry();
+    const dispatched = this.manualCallback.navigate(callback);
+    this.manualCallbackScope = this.options.pendingCallback() === callback ? { request, ownerUserId } : null;
+    if (this.manualCallbackScope && expiresAt !== undefined) this.scheduleCallbackExpiry(expiresAt);
+    return dispatched;
+  }
+
+  private scheduleCallbackExpiry(expiresAt: number): void {
+    const scope = this.manualCallbackScope;
+    this.callbackExpiryTimer = setTimeout(() => {
+      if (scope === this.manualCallbackScope && this.hasCurrentManualCallback()) this.scheduleCallbackExpiry(expiresAt);
+    }, Math.min(MAX_CALLBACK_TIMER_MS, Math.max(0, expiresAt - Date.now())));
+  }
+
+  private clearCallbackExpiry(): void {
+    if (this.callbackExpiryTimer === undefined) return;
+    clearTimeout(this.callbackExpiryTimer);
+    this.callbackExpiryTimer = undefined;
+  }
+
+  private expireCallback(): void {
+    this.clearCallbackExpiry();
+    this.manualCallbackScope = null;
+    // The local deadline retires navigation only. Keep the receipt request
+    // available until the service rejects it or a new request replaces it.
+    this.manualCallback.clear();
+    const notice = WIDGET_BOOTSTRAP_TICKET_INVALID_NOTICE;
+    this.options.warningToast(notice.title, notice.detail);
+  }
+
+  private hasCurrentManualCallback(): boolean {
+    if (!this.options.pendingCallback()) {
+      this.clearCallbackExpiry();
+      this.manualCallbackScope = null;
+      return false;
+    }
+    const scope = this.manualCallbackScope;
+    const pendingRequest = this.options.pendingBootstrap();
+    if (!this.tornDown && scope && pendingRequest
+      && this.options.isSessionInitialized()
+      && this.options.currentUserId() === scope.ownerUserId
+      && this.sameRequest(pendingRequest, scope.request)) {
+      const expiresAt = scope.request.bootstrapActionExpiresAtMs;
+      if (expiresAt === undefined || Date.now() < expiresAt) return true;
+      this.expireCallback();
+      return false;
+    }
+    this.clearCallbackExpiry();
+    this.manualCallbackScope = null;
+    this.manualCallback.clear();
+    // An unavailable session may recover under the same owner. The durable
+    // request can then retrieve its original receipt with the same ticket.
+    this.bootstrap.clearAwaitingCallback();
+    return false;
   }
 
   /**
@@ -245,7 +325,8 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       && left.bootstrapTicket === right.bootstrapTicket
       && left.bootstrapTicketId === right.bootstrapTicketId
       && left.originOwnerUserId === right.originOwnerUserId
-      && left.bootstrapPhase === right.bootstrapPhase;
+      && left.bootstrapPhase === right.bootstrapPhase
+      && left.bootstrapActionExpiresAtMs === right.bootstrapActionExpiresAtMs;
   }
 
   private mutateBootstrapState(action: () => void): void {

@@ -6,8 +6,8 @@ import { stripApprovedInitBlackboxOwnerFence } from './blackbox-owner-conflict-f
 const migrationFile = 'supabase/migrations/20261129130000_attachment_object_retirement_protocol.sql';
 const migration = fs.readFileSync(migrationFile, 'utf8');
 const suffix = '\n\n-- FINAL CONVERGENCE: 20261129130000 attachment object retirement protocol\n';
-// Updated after removing the two duplicate Widget owner-index declarations; the reviewed preimage is otherwise unchanged.
-const priorInitSha256 = '3ff0e526516c6519b059ff3ee991853c29b18009d48b54fee2d4b4ac0fb408a1';
+// Advanced after the reviewed Widget/Focus fresh-init convergence; the preimage remains frozen.
+const priorInitSha256 = 'bef5a7b1d256a28a786f618208443926d45bc6acbf9d16c5b4a76cc396a8d497';
 
 describe('permanent attachment object retirement protocol', () => {
   it('preserves all historical fresh-init bytes and appends the exact reviewed migration', () => {

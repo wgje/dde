@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { TIMEOUT_CONFIG } from '../config/timeout.config';
 import type { AndroidWidgetBootstrapCallbackResult } from '../services/widget-binding.service';
 import { LoggerService } from '../services/logger.service';
 import { SupabaseClientService } from '../services/supabase-client.service';
@@ -75,7 +76,7 @@ function createClient(errorMode: 'return' | 'throw') {
       })),
     },
     functions: {
-      invoke: vi.fn(async () => {
+      invoke: vi.fn(async (): Promise<{ data: unknown; error: { message: string } | null }> => {
         if (errorMode === 'throw') throw new Error(ERROR_SENTINEL);
         return { data: null, error: { message: ERROR_SENTINEL } };
       }),
@@ -99,6 +100,7 @@ function createProtocol(
   client: ReturnType<typeof createClient>,
   captured: ReturnType<typeof createCaptureLogger>,
   safeDiagnostics = true,
+  loginRevisionReader?: () => number,
 ) {
   return new WidgetBootstrapProtocolClient({
     supabase: {
@@ -107,9 +109,360 @@ function createProtocol(
     } as unknown as SupabaseClientService,
     logger: captured.logger,
     ownerReader: () => OWNER_ID,
+    loginRevisionReader,
     safeDiagnostics,
   });
 }
+
+it.each([false, true])('requires the initiating login throughout ticket redemption (login changed: %s)', async loginChanged => {
+  const client = createClient('return');
+  const capture = createCaptureLogger();
+  let revision = 1;
+  const protocol = createProtocol(client, capture, true, () => revision);
+  client.functions.invoke.mockImplementationOnce(async () => {
+    client.auth.getSession.mockResolvedValue({
+      data: { session: { user: { id: OWNER_ID }, access_token: 'refreshed-token' } },
+      error: null,
+    });
+    if (loginChanged) revision += 1;
+    return {
+      error: null,
+      data: {
+        ok: true, protocolVersion: 3, phase: 'owner-context', ticketId: TICKET_ID,
+        ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+        hostInstanceId: '342', bootstrapNonce: NONCE, instanceId: null,
+      },
+    };
+  });
+  const result = await protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+  if (loginChanged) {
+    expect(result).toMatchObject({ ok: false, error: { code: 'SYNC_AUTH_EXPIRED' } });
+  } else {
+    expect(result).toMatchObject({ ok: true, value: { bootstrapPhase: 'owner-context', ownerUserId: OWNER_ID } });
+  }
+});
+
+it.each(['session-unavailable', 'different-owner', 'session-timeout'] as const)(
+  'does not publish a successful receipt during %s', async scenario => {
+    vi.useFakeTimers();
+    try {
+      const client = createClient('return');
+      const captured = createCaptureLogger();
+      const protocol = createProtocol(client, captured, true, () => 1);
+      const data = {
+        ok: true, protocolVersion: 3, phase: 'owner-context', ticketId: TICKET_ID,
+        ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+        hostInstanceId: '342', bootstrapNonce: NONCE, instanceId: null,
+      };
+      let markConfirmationStarted!: () => void;
+      const confirmationStarted = new Promise<void>(resolve => { markConfirmationStarted = resolve; });
+      client.functions.invoke.mockImplementationOnce(async () => {
+        client.auth.getSession.mockImplementationOnce(async () => {
+          markConfirmationStarted();
+          if (scenario === 'session-timeout') return new Promise(() => {});
+          if (scenario === 'session-unavailable') throw new Error(ERROR_SENTINEL);
+          return {
+            data: { session: { user: { id: DEVICE_ID }, access_token: TOKEN_SENTINEL } },
+            error: null,
+          };
+        });
+        return { data, error: null };
+      });
+
+      const completion = protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+      if (scenario === 'session-timeout') {
+        await confirmationStarted;
+        await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.HEAVY);
+      }
+      const result = await completion;
+      const expected = scenario === 'different-owner' ? 'SYNC_AUTH_EXPIRED' : 'WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN';
+      expect(result).toMatchObject({ ok: false, error: { code: expected } });
+      expect(client.functions.invoke).toHaveBeenCalledTimes(1);
+      expectNoSentinels({ result, logs: captured.entries });
+      if (scenario !== 'different-owner') {
+        client.functions.invoke.mockResolvedValueOnce({ data, error: null });
+        expect(await protocol.completeAndroidBootstrap(ticketOwnerContextRequest))
+          .toMatchObject({ ok: true, value: { bootstrapPhase: 'owner-context' } });
+        const originalRequest = expect.objectContaining({ body: { action: 'redeem', ticketId: TICKET_ID, ticket: TICKET } });
+        expect(client.functions.invoke).toHaveBeenNthCalledWith(1, 'widget-bootstrap-ticket', originalRequest);
+        expect(client.functions.invoke).toHaveBeenNthCalledWith(2, 'widget-bootstrap-ticket', originalRequest);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([
+  [400, 'INVALID_TICKET', 'WIDGET_BOOTSTRAP_TICKET_INVALID'],
+  [400, 'TICKET_ID_MISMATCH', 'WIDGET_BOOTSTRAP_TICKET_INVALID'],
+  [400, 'UNRELATED_ERROR', 'OPERATION_FAILED'],
+  [500, 'INVALID_TICKET', 'WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN'],
+  [502, 'BAD_GATEWAY', 'WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN'],
+  [504, 'GATEWAY_TIMEOUT', 'WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN'],
+])('classifies ticket HTTP %s %s without exposing the response body', async (status, code, expected) => {
+  const client = createClient('return');
+  const captured = createCaptureLogger();
+  const error = {
+    name: 'FunctionsHttpError',
+    message: ERROR_SENTINEL,
+    context: new Response(JSON.stringify({ code, error: ERROR_SENTINEL }), { status }),
+  };
+  client.functions.invoke.mockResolvedValueOnce({ data: null, error });
+
+  const result = await createProtocol(client, captured, true, () => 1).completeAndroidBootstrap(ticketOwnerContextRequest);
+
+  expect(result).toMatchObject({ ok: false, error: { code: expected } });
+  expectNoSentinels({ result, logs: captured.entries });
+});
+
+it('accepts a valid ticket response beyond the ordinary API deadline', async () => {
+  vi.useFakeTimers();
+  try {
+    const client = createClient('return');
+    const protocol = createProtocol(client, createCaptureLogger());
+    let markStarted!: () => void;
+    const started = new Promise<void>(resolve => { markStarted = resolve; });
+    client.functions.invoke.mockImplementationOnce(async () => {
+      markStarted();
+      await new Promise(resolve => setTimeout(resolve, TIMEOUT_CONFIG.STANDARD + 2_000));
+      return {
+        error: null,
+        data: {
+          ok: true, protocolVersion: 3, phase: 'owner-context', ticketId: TICKET_ID,
+          ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+          hostInstanceId: '342', bootstrapNonce: NONCE, instanceId: null,
+        },
+      };
+    });
+
+    const completion = protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+    await started;
+    await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.STANDARD + 2_000);
+
+    expect(await completion).toMatchObject({
+      ok: true,
+      value: { bootstrapPhase: 'owner-context', ownerUserId: OWNER_ID },
+    });
+    expect(client.functions.invoke).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+
+it.each([false, true])('only replays a lost receipt in the initiating login (login changed: %s)', async loginChanged => {
+  const client = createClient('return');
+  let revision = 1;
+  const protocol = createProtocol(client, createCaptureLogger(), true, () => revision);
+  const outcome = {
+    ok: true, protocolVersion: 3, phase: 'owner-context', ticketId: TICKET_ID,
+    ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+    hostInstanceId: '342', bootstrapNonce: NONCE, instanceId: null,
+  };
+  client.functions.invoke.mockImplementationOnce(async () => {
+    if (loginChanged) revision += 1;
+    const error = Object.assign(new Error(ERROR_SENTINEL), { name: 'FunctionsFetchError' });
+    return { data: null, error };
+  });
+  client.functions.invoke.mockResolvedValueOnce({ data: outcome, error: null });
+
+  const result = await protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+
+  if (loginChanged) {
+    expect(result.ok).toBe(false);
+    expect(client.functions.invoke).toHaveBeenCalledOnce();
+  } else {
+    expect(result).toMatchObject({ ok: true, value: { bootstrapPhase: 'owner-context' } });
+    expect(client.functions.invoke).toHaveBeenCalledTimes(2);
+    const sameTicket = expect.objectContaining({
+      body: { action: 'redeem', ticketId: TICKET_ID, ticket: TICKET },
+      headers: { Authorization: `Bearer ${TOKEN_SENTINEL}` },
+    });
+    expect(client.functions.invoke).toHaveBeenNthCalledWith(1, 'widget-bootstrap-ticket', sameTicket);
+    expect(client.functions.invoke).toHaveBeenNthCalledWith(2, 'widget-bootstrap-ticket', sameTicket);
+  }
+});
+
+
+it('uses the remaining time budget for a receipt replay', async () => {
+  vi.useFakeTimers();
+  try {
+    const client = createClient('return');
+    const protocol = createProtocol(client, createCaptureLogger(), true, () => 1);
+    let firstStarted!: () => void;
+    let replayStarted!: (signal: AbortSignal) => void;
+    const first = new Promise<void>(resolve => { firstStarted = resolve; });
+    const replay = new Promise<AbortSignal>(resolve => { replayStarted = resolve; });
+    client.functions.invoke.mockImplementationOnce(async () => {
+      firstStarted();
+      await new Promise(resolve => setTimeout(resolve, TIMEOUT_CONFIG.HEAVY - TIMEOUT_CONFIG.QUICK));
+      return {
+        data: null,
+        error: Object.assign(new Error(ERROR_SENTINEL), { name: 'FunctionsFetchError' }),
+      };
+    });
+    client.functions.invoke.mockImplementationOnce(async (...args: unknown[]) => {
+      const { signal } = args[1] as { signal: AbortSignal };
+      replayStarted(signal);
+      return new Promise(resolve => {
+        signal.addEventListener('abort', () => resolve({ data: null, error: null }), { once: true });
+      });
+    });
+
+    const completion = protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+    await first;
+    await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.HEAVY - TIMEOUT_CONFIG.QUICK);
+    const signal = await replay;
+    await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.QUICK);
+
+    expect(await completion).toMatchObject({ ok: false, error: { code: 'WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN' } });
+    expect(signal.aborted).toBe(true);
+    expect(client.functions.invoke).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+
+it('preserves an unknown result for invalid success payloads without opening a callback or logging response data', async () => {
+  const client = createClient('return');
+  const captured = createCaptureLogger();
+  const protocol = createProtocol(client, captured);
+  client.functions.invoke.mockResolvedValueOnce({
+    error: null,
+    data: {
+      ok: true, protocolVersion: 3, phase: 'owner-context', ticketId: TICKET_ID,
+      ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+      hostInstanceId: '342', bootstrapNonce: NONCE, instanceId: null,
+      widgetToken: TOKEN_SENTINEL,
+    },
+  });
+
+  const result = await protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+
+  expect(result).toMatchObject({ ok: false, error: { code: 'WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN' } });
+  expect(client.functions.invoke).toHaveBeenCalledOnce();
+  expect(captured.entries).toEqual([{
+    message: 'Android widget bootstrap diagnostic',
+    context: { stage: 'ticket-response-invalid', category: 'validation', errorType: 'none' },
+  }]);
+  expectNoSentinels(captured.entries);
+});
+
+
+it('aborts a stalled redemption and does not submit another ticket', async () => {
+  vi.useFakeTimers();
+  try {
+    const client = createClient('return');
+    const protocol = createProtocol(client, createCaptureLogger());
+    let markStarted!: (signal: AbortSignal) => void;
+    const started = new Promise<AbortSignal>(resolve => { markStarted = resolve; });
+    client.functions.invoke.mockImplementationOnce(async (...args: unknown[]) => {
+      const { signal } = args[1] as { signal: AbortSignal };
+      markStarted(signal);
+      return new Promise(resolve => {
+        signal.addEventListener('abort', () => resolve({ data: null, error: null }), { once: true });
+      });
+    });
+
+    const completion = protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+    const signal = await started;
+    await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.HEAVY);
+
+    expect(await completion).toMatchObject({ ok: false, error: { code: 'OPERATION_FAILED' } });
+    expect(signal.aborted).toBe(true);
+    expect(client.functions.invoke).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+
+it.each([
+  [true, 'http://localhost:4200', 'app.nanoflow.widgetbindlab'],
+  [false, 'http://localhost:4200', 'app.nanoflow.twa'],
+  [true, 'https://nanoflow.pages.dev', 'app.nanoflow.twa'],
+  [true, 'http://127.0.0.1:4200', 'app.nanoflow.twa'],
+] as const)('pins callback package by build and origin (%s, %s)', async (lab, origin, expectedPackage) => {
+  vi.stubGlobal('NANOFLOW_LOCAL_WIDGET_LAB', lab);
+  vi.stubGlobal('location', { origin });
+  try {
+    const client = createClient('return');
+    const protocol = createProtocol(client, createCaptureLogger());
+    client.functions.invoke.mockResolvedValueOnce({
+      error: null,
+      data: {
+        ok: true, protocolVersion: 3, phase: 'owner-context', ticketId: TICKET_ID,
+        ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+        hostInstanceId: '342', bootstrapNonce: NONCE, instanceId: null,
+      },
+    });
+
+    const result = await protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+
+    expect(result).toMatchObject({
+      ok: true,
+      value: { callbackIntentUrl: expect.stringContaining(`;package=${expectedPackage};end`) },
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+
+it('aborts redemption while the real SDK is waiting for its access token', async () => {
+  const { createClient: createSupabaseClient } = await vi.importActual<typeof import('@supabase/supabase-js')>(
+    '@supabase/supabase-js',
+  );
+  vi.useFakeTimers();
+  const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+    init?.signal?.throwIfAborted();
+    return Response.json({});
+  });
+  let releaseAccessToken!: (token: string) => void;
+  const pendingAccessToken = new Promise<string>(resolve => { releaseAccessToken = resolve; });
+  let markWaiting!: () => void;
+  const waiting = new Promise<void>(resolve => { markWaiting = resolve; });
+  const accessToken = vi.fn<() => Promise<string>>()
+    .mockResolvedValueOnce(TOKEN_SENTINEL)
+    .mockImplementation(() => {
+      markWaiting();
+      return pendingAccessToken;
+    });
+  const sdk = createSupabaseClient('https://widget-test.invalid', 'synthetic-anon-key', {
+    accessToken,
+    global: { fetch },
+  });
+  const client = { auth: createClient('return').auth, functions: sdk.functions };
+  const protocol = new WidgetBootstrapProtocolClient({
+    supabase: { isConfigured: true, clientAsync: async () => client } as unknown as SupabaseClientService,
+    logger: createCaptureLogger().logger,
+    ownerReader: () => OWNER_ID,
+    loginRevisionReader: () => 1,
+    safeDiagnostics: true,
+  });
+
+  try {
+    const completion = protocol.completeAndroidBootstrap(ticketOwnerContextRequest);
+    await Promise.race([
+      waiting,
+      completion.then(() => { throw new Error('Redemption finished before the SDK requested the token'); }),
+    ]);
+    expect(fetch).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(TIMEOUT_CONFIG.HEAVY);
+    expect(await completion).toMatchObject({ ok: false, error: { code: 'WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN' } });
+
+    releaseAccessToken(TOKEN_SENTINEL);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  } finally {
+    releaseAccessToken(TOKEN_SENTINEL);
+    vi.useRealTimers();
+  }
+});
+
 
 function expectNoSentinels(value: unknown): void {
   const serialized = JSON.stringify(value);

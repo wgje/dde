@@ -45,7 +45,7 @@ describe('project metadata keyset index performance contract', () => {
     expect(section).toContain(".from('projects')");
     expect(section).toContain(".eq('owner_id', userid)");
     expect(section).toContain(".is('deleted_at', null)");
-    expect(section).toContain('buildsupabasekeysetorfilter(cursor)');
+    expect(section).toContain('buildsupabasekeysetorfilter(cursor, true)');
     expect(section).toContain(".order('updated_at', { ascending: true })");
     expect(section).toContain(".order('id', { ascending: true })");
   });
@@ -62,7 +62,7 @@ describe('project metadata keyset index performance contract', () => {
     expect(incremental).toContain(".from('projects')");
     expect(incremental).toContain(".is('deleted_at', null)");
     expect(incremental).toContain("query = query.eq('owner_id', userid)");
-    expect(incremental).toContain('buildsupabasekeysetorfilter(cursor)');
+    expect(incremental).toContain('buildsupabasekeysetorfilter(cursor, includenullupdatedat)');
     expect(incremental).toContain(".order('updated_at', { ascending: true })");
     expect(incremental).toContain(".order('id', { ascending: true })");
 

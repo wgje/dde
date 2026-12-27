@@ -704,6 +704,23 @@ async function startApplication() {
     }));
     pushStartupTrace('app.bootstrap_complete', { elapsed });
 
+    if (readBootFlag('OFFLINE_COMMAND_CAPTURE_V1', false)) {
+      void import('./src/app/core/services/sync/offline-sync-owner-capture-coordinator.service')
+        .then(({ OfflineSyncOwnerCaptureCoordinatorService }) => {
+          if (appRef.destroyed) return;
+          const capture = appRef.injector.get(OfflineSyncOwnerCaptureCoordinatorService);
+          appRef.onDestroy(() => capture.dispose());
+          capture.bind();
+        })
+        .catch(error => {
+          logError('离线命令初始化失败', error);
+          captureStartupSentryError(toSentryError(error, 'Offline command capture bootstrap failed'), {
+            component: 'main',
+            mechanism: 'offline-command-capture-bind',
+          });
+        });
+    }
+
     // 检查 Zone.js 是否正常工作 - 尝试触发变更检测
     try {
       const zone = appRef.injector.get(NgZone);

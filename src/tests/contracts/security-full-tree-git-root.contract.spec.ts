@@ -312,6 +312,21 @@ describe('full-tree security callers', () => {
     expect(result.stderr).not.toContain(unsafeName);
   });
 
+  it('allows only pinned historical SQL byte references to keep their terminal CRLF', () => {
+    const pinnedRoot = makeTemp('nanoflow-encoding-pinned-sql-');
+    initRepo(pinnedRoot);
+    const pinnedPath = 'supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261217132257_widget_focus_action_receipt_atomicity.sql';
+    fs.mkdirSync(path.dirname(path.join(pinnedRoot, pinnedPath)), { recursive: true });
+    fs.writeFileSync(path.join(pinnedRoot, pinnedPath), 'SELECT 1;\r\n');
+    expect(runScript(encodingPath, pinnedRoot).status).toBe(0);
+
+    const ordinaryRoot = makeTemp('nanoflow-encoding-ordinary-crlf-');
+    initRepo(ordinaryRoot);
+    fs.writeFileSync(path.join(ordinaryRoot, 'ordinary.sql'), 'SELECT 1;\r\n');
+    const rejected = runScript(encodingPath, ordinaryRoot);
+    expect(rejected.status).toBe(1);
+    expect(rejected.stderr).toContain('[crlf_line_endings] line 1');
+  });
   it('does not expose decoder messages, line previews, URIs, tokens or file content', () => {
     const root = makeTemp('nanoflow-encoding-safe-output-');
     initRepo(root);

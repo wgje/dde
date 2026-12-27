@@ -56,6 +56,7 @@ class NanoflowWidgetActionFactory(
     val gateAction: String? = null,
     val gateEntryId: String? = null,
     val focusAction: String? = null,
+    val focusSessionId: String? = null,
     val waitMinutes: Int? = null,
     val gateCreatedLabel: String? = null,
     val gateReadAtLabel: String? = null,
@@ -311,9 +312,26 @@ class NanoflowWidgetActionFactory(
       } else {
         false
       }
-      computeItems(model, replayDiagnostics)
+      itemsForModel(model, replayDiagnostics)
     }
   }
+
+  @androidx.annotation.RequiresApi(31)
+  internal fun buildFocusCollection(model: WidgetRenderModel): RemoteViews.RemoteCollectionItems {
+    items = itemsForModel(model, replayDiagnostics = false)
+    val collection = RemoteViews.RemoteCollectionItems.Builder()
+      .setHasStableIds(hasStableIds())
+      .setViewTypeCount(getViewTypeCount())
+    for (position in items.indices) collection.addItem(getItemId(position), getViewAt(position))
+    return collection.build()
+  }
+
+  private fun itemsForModel(model: WidgetRenderModel, replayDiagnostics: Boolean): List<ActionItem> =
+    computeItems(model, replayDiagnostics).map { item ->
+      if (item.kind == ActionItem.Kind.TAB || item.kind == ActionItem.Kind.FOCUS_ACTION) {
+        item.copy(focusSessionId = model.focusSessionId)
+      } else item
+    }
 
   private fun computeItems(model: WidgetRenderModel, replayDiagnostics: Boolean): List<ActionItem> {
     val isGateTone = model.tone == WidgetVisualTone.GATE
@@ -561,6 +579,7 @@ class NanoflowWidgetActionFactory(
     item.focusAction?.let {
       fill.putExtra(EXTRA_FOCUS_ACTION, it)
     }
+    item.focusSessionId?.let { fill.putExtra(EXTRA_FOCUS_SESSION_ID, it) }
     item.waitMinutes?.let {
       fill.putExtra(EXTRA_WAIT_MINUTES, it)
     }
@@ -598,6 +617,7 @@ class NanoflowWidgetActionFactory(
     const val ITEM_TYPE_NONE = "none"
     const val EXTRA_PRIMARY_ACTION = "extra.PRIMARY_ACTION"
     const val EXTRA_GATE_ACTION = "extra.GATE_ACTION"
+    const val EXTRA_FOCUS_SESSION_ID = "extra.FOCUS_SESSION_ID"
     const val EXTRA_FOCUS_ACTION = "extra.FOCUS_ACTION"
     const val EXTRA_WAIT_MINUTES = "extra.WAIT_MINUTES"
     const val GATE_ACTION_READ = "read"

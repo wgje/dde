@@ -14,9 +14,11 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.SettableFuture
 import java.util.UUID
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -125,6 +127,41 @@ class NanoflowWidgetRefreshHandoffCoordinatorTest {
   }
 
   @Test
+  fun `watchdog is armed before dispatch and timed out dispatch never enqueues`() {
+    var watchdog: (() -> Unit)? = null
+    val dispatched = mutableListOf<() -> Unit>()
+    val reports = mutableListOf<String>()
+    var enqueues = 0
+    var finishes = 0
+    val coordinator = NanoflowWidgetRefreshHandoffCoordinator(
+      scheduleWatchdog = { _, callback ->
+        watchdog = callback
+        {}
+      },
+      observeOperation = { _, _ -> },
+      reportConfirmed = {},
+      reportUnconfirmed = { _, reason, _ -> reports += reason },
+      dispatch = { command -> dispatched += command },
+    )
+
+    coordinator.submit(
+      enqueue = {
+        enqueues += 1
+        error("must not enqueue after timeout")
+      },
+      finish = { finishes += 1 },
+    )
+
+    assertEquals(0, enqueues)
+    assertEquals(1, dispatched.size)
+    watchdog!!.invoke()
+    assertEquals(1, finishes)
+    dispatched.single().invoke()
+    assertEquals(0, enqueues)
+    assertEquals(listOf("watchdog-timeout"), reports)
+  }
+
+  @Test
   fun `real WorkManager operation confirms the unique work transaction`() {
     val workerExecutor = HoldingExecutor()
     val configuration = Configuration.Builder()
@@ -135,6 +172,20 @@ class NanoflowWidgetRefreshHandoffCoordinatorTest {
     workManagerInitialized = true
 
     val tracked = NanoflowWidgetRefreshWorker.enqueueTracked(context, "handoff-contract")
+    val firstWidget = NanoflowWidgetTargetedRefresh.enqueueManualRefresh(context, "widget-click-refresh", appWidgetId = 386)
+    val secondWidget = NanoflowWidgetTargetedRefresh.enqueueManualRefresh(context, "widget-click-refresh", appWidgetId = 389)
+    firstWidget.operation.result.get(5, TimeUnit.SECONDS)
+    secondWidget.operation.result.get(5, TimeUnit.SECONDS)
+    NanoflowWidgetTargetedRefresh.enqueueManualRefresh(context, "widget-click-refresh", appWidgetId = 386)
+      .operation.result.get(5, TimeUnit.SECONDS)
+
+    val manager = WorkManager.getInstance(context)
+    assertEquals(firstWidget.requestId, manager.getWorkInfosForUniqueWork("nanoflow-widget-refresh-click-386")
+      .get(5, TimeUnit.SECONDS).single().id)
+    assertEquals(secondWidget.requestId, manager.getWorkInfosForUniqueWork("nanoflow-widget-refresh-click-389")
+      .get(5, TimeUnit.SECONDS).single().id)
+    assertEquals(tracked.requestId, manager.getWorkInfosForUniqueWork("nanoflow-widget-refresh")
+      .get(5, TimeUnit.SECONDS).single().id)
 
     tracked.operation.result.get(5, TimeUnit.SECONDS)
     val info = assertNotNull(
@@ -142,6 +193,22 @@ class NanoflowWidgetRefreshHandoffCoordinatorTest {
     )
     assertTrue(info.state == WorkInfo.State.ENQUEUED || info.state == WorkInfo.State.RUNNING)
     assertTrue(workerExecutor.commands.isNotEmpty())
+    val updateFinished = CountDownLatch(1)
+    NanoflowWidgetLifecycleCallbackProcessCoordinator.submitUpdate(context) {
+      updateFinished.countDown()
+    }
+    assertTrue(updateFinished.await(5, TimeUnit.SECONDS))
+    assertEquals(
+      tracked.requestId,
+      manager.getWorkInfosForUniqueWork("nanoflow-widget-refresh")
+        .get(5, TimeUnit.SECONDS).single().id,
+    )
+    assertTrue(runBlocking {
+      NanoflowWidgetRefreshWorker.shouldSkipPackageReinflateRefresh(
+        context,
+        System.currentTimeMillis() - 60_000L,
+      )
+    })
   }
 
   private class Harness(

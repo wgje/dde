@@ -155,6 +155,16 @@ describe('widget black-box action operation-id foundation', () => {
     expect.soft(migration).toContain('TO service_role');
   });
 
+  it('loads the verified production Gate ACK after the frozen initializer', () => {
+    const convergence = 'supabase/migrations/20261225110000_widget_black_box_canonical_ack.sql';
+    const productionReceipt = 'supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261222192232_widget_action_canonical_ack.sql';
+    const checkedInit = read('scripts/init-supabase-checked.sql');
+    expectOrder(checkedInit, ['\\ir init-supabase.sql', '\\ir ../' + convergence]);
+    expect(normalized(applyActionFunction(read(convergence))))
+      .toBe(normalized(applyActionFunction(read(productionReceipt))));
+    expect(read(convergence)).not.toContain('CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(');
+  });
+
   it('keeps migration, fresh init, and generated database types converged', () => {
     const migration = read(migrationPath);
     const init = read(initPath);

@@ -4,7 +4,11 @@ import { classifyQueueRetryError } from './action-queue-storage.helpers';
 import { describeDeferredRetryReason, resolveDeferredRetryDelay } from './action-queue-retry-serialization';
 import { createFailedActionSettlement } from './action-queue-owner-storage-failed-settlement.helpers';
 import type { QueueRetryError } from './action-queue-storage.service';
-import type { QueuedAction } from './action-queue.types';
+import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import {
+  FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE,
+  isPreservedRemoteFocusConflict,
+} from './action-queue-dead-letter-counts.helpers';
 import {
   FOCUS_REPLAY_IDENTITY_CONFLICT_MARKER,
   buildFocusReplayIdentityConflictErrorMessage,
@@ -98,5 +102,26 @@ describe('Focus snapshot reconciliation deferral is exact and nonterminal', () =
   it('does not use up a retry budget even at its cap', () => {
     expect(createFailedActionSettlement({ retryCount: 999 } as QueuedAction, pending()))
       .toMatchObject({ errorType: 'deferred', shouldDeadLetter: false, syncState: 'retry_scheduled' });
+  });
+
+  it('keeps a confirmed version conflict available for recovery after queue settlement', () => {
+    const action = { entityType: 'focus-session', retryCount: 0 } as QueuedAction;
+    const settlement = createFailedActionSettlement(action, {
+      code: 'FOCUS_CONSOLE_SAVE_FAILED', message: FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE,
+      details: { reason: 'focus-base-recovery-required', retryable: false },
+    });
+    expect(settlement).toMatchObject({ errorType: 'business', shouldDeadLetter: true });
+    const item = { action: { ...action, lastError: settlement.errorMessage }, reason: 'business' } as DeadLetterItem;
+    expect(isPreservedRemoteFocusConflict(item)).toBe(true);
+    expect(isPreservedRemoteFocusConflict({ ...item, action: { ...item.action, entityType: 'task' } })).toBe(false);
+  });
+
+  it('uses the bounded retry budget for a verifiable missing predecessor', () => {
+    const error: QueueRetryError = { code: 'FOCUS_CONSOLE_SAVE_FAILED', message: '专注会话的前序操作待同步',
+      details: { reason: 'focus-base-operation-pending', retryable: true } };
+    expect(createFailedActionSettlement({ retryCount: 0 } as QueuedAction, error))
+      .toMatchObject({ shouldDeadLetter: false, syncState: 'retry_scheduled' });
+    expect(createFailedActionSettlement({ retryCount: 999 } as QueuedAction, error))
+      .toMatchObject({ shouldDeadLetter: true });
   });
 });

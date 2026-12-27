@@ -9,6 +9,7 @@ import {
 } from './focus-replay-identity-conflict.helpers';
 
 export const PRESERVED_REMOTE_FOCUS_CONFLICT_MARKER = '远端专注会话已更新，本地变更已保留等待处理';
+export const FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE = '专注会话版本待核对，本地变更已保留';
 export const FOCUS_CONFLICT_SUPERSEDED_ATTEMPT_MARKER = '__NANOFLOW_FOCUS_RECOVERY_SUPERSEDED_V1__:';
 
 export function isSupersededFocusRecoveryAttempt(item: DeadLetterItem): boolean {
@@ -30,7 +31,8 @@ export function isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
   if (!item?.action) return false;
   return item.action.entityType === 'focus-session'
     && (item.reason === 'remote-newer'
-      || item.action.lastError?.includes(PRESERVED_REMOTE_FOCUS_CONFLICT_MARKER) === true);
+      || item.action.lastError?.includes(PRESERVED_REMOTE_FOCUS_CONFLICT_MARKER) === true
+      || item.action.lastError?.includes(FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE) === true);
 }
 
 /** Focus operation-id/payload drift must never re-enter the ordinary retry/clear path. */

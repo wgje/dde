@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FocusDockLeaderService } from './focus-dock-leader.service';
 import { LoggerService } from './logger.service';
 import { PARKING_CONFIG } from '../config/parking.config';
+import { IntervalHandle } from '../utils/timer-handle';
 
 class MockBroadcastChannel {
   static closeMock = vi.fn();
@@ -63,6 +64,35 @@ describe('FocusDockLeaderService', () => {
     const service = TestBed.inject(FocusDockLeaderService);
     expect(service.isLeader()).toBe(true);
     expect(service.isReadOnlyFollower()).toBe(false);
+  });
+
+  it('leases a hidden page cleanup window and revalidates ownership on pageshow', () => {
+    const startHeartbeat = vi.spyOn(IntervalHandle.prototype, 'start');
+    const stopHeartbeat = vi.spyOn(IntervalHandle.prototype, 'stop');
+    TestBed.configureTestingModule({
+      providers: [FocusDockLeaderService, { provide: LoggerService, useValue: loggerMock }],
+    });
+    const service = TestBed.inject(FocusDockLeaderService);
+    const key = PARKING_CONFIG.FOCUS_CONSOLE_LEADER_LEASE_KEY;
+    expect(service.isLeader()).toBe(true);
+    const startsAfterInit = startHeartbeat.mock.calls.length;
+
+    window.dispatchEvent(new Event('pagehide'));
+    expect(stopHeartbeat).toHaveBeenCalled();
+    expect(service.isLeader()).toBe(false);
+    expect(localStorage.getItem(key)).toBeNull();
+    vi.advanceTimersByTime(PARKING_CONFIG.FOCUS_CONSOLE_HEARTBEAT_MS * 2);
+    expect(localStorage.getItem(key)).toBeNull();
+    expect(service.tryTakeover()).toBe(false);
+
+    const now = Date.now();
+    localStorage.setItem(key, JSON.stringify({
+      tabId: 'successor', updatedAt: now, expiresAt: now + PARKING_CONFIG.FOCUS_CONSOLE_LEASE_MS,
+    }));
+    window.dispatchEvent(new Event('pageshow'));
+    expect(startHeartbeat).toHaveBeenCalledTimes(startsAfterInit + 1);
+    expect(service.isReadOnlyFollower()).toBe(true);
+    expect(service.leaderTabId()).toBe('successor');
   });
 
   it('should remain follower when another active lease exists', () => {

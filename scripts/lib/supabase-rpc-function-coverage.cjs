@@ -47,7 +47,7 @@ const PARAMETER_RPC_PROOFS = new Map([
   ['supabase/functions/_shared/attachment-object-retirement.ts', ['RpcClient', 'retireAttachmentObjectsBeforeDelete']],
   ['supabase/functions/virus-scan/index.ts', ['ServiceRoleClient', 'claimAttachmentScanRescan']],
   ['supabase/functions/_shared/widget-common.ts', ['SupabaseAdminClient', 'consumeWidgetRateLimit']],
-  ['supabase/functions/widget-notify/index.ts', ['ReturnType<typeof createServiceRoleClient>', 'loadActiveAndroidDevices']],
+  ['supabase/functions/widget-notify/index.ts', ['ReturnType<typeof createServiceRoleClient>', 'loadActiveAndroidDevices', 'clearRejectedPushTokens']],
   ['src/app/core/services/sync/project-sync-probe.service.ts', ['SupabaseClient', 'loadProjectHeadPages']],
   ['src/services/black-box-sync-pull.helpers.ts', ['BlackBoxSupabaseClient | null', 'readBlackBoxRemoteWatermark']],
   ['src/app/core/services/sync/tombstone.service.ts', ['SupabaseClient', 'fetchBatchTombstones']],
@@ -689,6 +689,10 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   'ee4a7f8d278a18a24472b1a9071d922a6a935b1853d667404f72112a4e77a355',
   // 20261212093854: exact preimage-gated JSONB-null patch of task-structure legacy bodies.
   '646c3bbaad544aa23054ba01fcdc5f9033642e085bcb026913a2eb213c5498de',
+  // 20261225170000: exact preimage-gated Focus payload forwarding in the offline trigger.
+  'd03cc00f471b8695378bb20eab27ad1840cb0a4372cf03cba5900229f167013c',
+  // 20261225180000: exact preimage-gated status and retry predicates for two fixed signatures.
+  '4be1a5f4e33d9377d624a36a0eb603cecc475dc17f503c5afeacafbbc9fe0723',
 ]);
 function analyzeDoBody(body, required, state, certainty) {
   const identifierSource = maskProceduralLiteralsAndComments(body);
@@ -708,6 +712,15 @@ function analyzeDoBody(body, required, state, certainty) {
   const execute = /\bexecute\b/gi;
   while ((match = execute.exec(terminatorMask))) {
     const end = terminatorMask.indexOf(';', match.index);
+    const statementStart = terminatorMask.lastIndexOf(';', match.index) + 1;
+    const beforeExecute = terminatorMask.slice(statementStart, match.index);
+    const executeEnd = match.index + match[0].length;
+    const triggerAction = /^\s+(?:function|procedure)\s+/i.exec(identifierSource.slice(executeEnd));
+    if (triggerAction && /\bcreate\s+(?:or\s+replace\s+)?(?:constraint\s+)?trigger\b[\s\S]*\bon\b/i.test(beforeExecute)) {
+      const target = publicNameAt(identifierSource, executeEnd + triggerAction[0].length);
+      if (target && /^\s*\(/.test(identifierSource.slice(target.end))) continue;
+    }
+
     const expression = body.slice(match.index, end < 0 ? body.length : end + 1);
     const visibleExpression = terminatorMask.slice(match.index + match[0].length, end < 0 ? body.length : end).trim();
     const rawExpression = expression.slice(match[0].length).trim();

@@ -17,8 +17,9 @@ class NanoflowWidgetReceiverPackageReplaceContractTest {
     assertEquals(1, branch.countOccurrences("goAsync()"))
     assertTrue(branch.contains("NanoflowWidgetReceiverPendingCompletion("))
     assertTrue(branch.contains("completion.transfer { finish ->"))
-    assertTrue(branch.contains("NanoflowWidgetPackageReinflateWorker.enqueue("))
+    assertTrue(branch.contains("NanoflowWidgetPackageReinflateProcessCoordinator.submit("))
     assertTrue(branch.contains("finish = finish"))
+    assertFalse(branch.contains("NanoflowWidgetPackageReinflateWorker.enqueue("))
     assertFalse(branch.contains("pendingResult.finish()"))
   }
 

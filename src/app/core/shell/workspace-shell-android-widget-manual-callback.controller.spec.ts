@@ -147,7 +147,7 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
     });
     expect(controller.navigate(callback())).toBe(false);
     controller.continueManualCallback();
-    expect(location.assign).toHaveBeenCalledWith(callback().callbackUrl);
+    expect(location.assign).toHaveBeenCalledWith(callback().callbackIntentUrl);
     expect(pendingCallback()).toEqual(callback());
     expect(onDismiss).not.toHaveBeenCalled();
   });
@@ -216,7 +216,7 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
     expect(suppressNextConfirmation.mock.invocationCallOrder[0])
       .toBeLessThan(location.assign.mock.invocationCallOrder[0]);
     expect(pendingCallback()).toEqual(callback());
-    expect(location.assign).toHaveBeenCalledWith(callback().callbackUrl);
+    expect(location.assign).toHaveBeenCalledWith(callback().callbackIntentUrl);
     expect(location.replace).not.toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith('Android widget callback 使用显式确认回跳');
   });
@@ -242,7 +242,7 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
 
     expect(() => controller.continueManualCallback()).not.toThrow();
 
-    expect(location.assign).toHaveBeenCalledWith(callbackResult.callbackUrl);
+    expect(location.assign).toHaveBeenCalledWith(callbackResult.callbackIntentUrl);
     expect(suppressNextConfirmation).toHaveBeenCalledTimes(1);
     expect(pendingCallback()).toEqual(callbackResult);
   });
@@ -267,7 +267,7 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
 
     expect(() => controller.continueManualCallback()).not.toThrow();
 
-    expect(location.assign).toHaveBeenCalledWith(callbackResult.callbackUrl);
+    expect(location.assign).toHaveBeenCalledWith(callbackResult.callbackIntentUrl);
     expect(suppressNextConfirmation).toHaveBeenCalledTimes(1);
     expect(pendingCallback()).toEqual(callbackResult);
     expect(logger.warn).toHaveBeenCalledWith('Android widget callback beforeunload 抑制失败，继续尝试回跳', {
@@ -303,7 +303,7 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
     expect(suppressNextConfirmation).toHaveBeenCalledTimes(1);
     expect(clearSuppressedConfirmation).toHaveBeenCalledTimes(1);
     expect(pendingCallback()).toEqual(callbackResult);
-    expect(location.assign).toHaveBeenCalledWith(callbackResult.callbackUrl);
+    expect(location.assign).toHaveBeenCalledWith(callbackResult.callbackIntentUrl);
     expect(location.replace).not.toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith('Android widget callback 回跳失败', {
       action: 'assign',
@@ -311,7 +311,7 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
     });
   });
 
-  it('静默拦截回跳不抛错时保留 pending callback 并可继续使用 intent fallback', () => {
+  it('静默拦截回跳不抛错时保留 pending callback 并可继续使用 scheme fallback', () => {
     const callbackResult = callback();
     const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(callbackResult);
     const location = createLocation();
@@ -329,11 +329,11 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
     controller.useIntentFallback();
 
     expect(pendingCallback()).toEqual(callbackResult);
-    expect(location.assign).toHaveBeenCalledWith(callbackResult.callbackUrl);
-    expect(location.replace).toHaveBeenCalledWith(callbackResult.callbackIntentUrl);
+    expect(location.assign).toHaveBeenCalledWith(callbackResult.callbackIntentUrl);
+    expect(location.replace).toHaveBeenCalledWith(callbackResult.callbackUrl);
   });
 
-  it('intent fallback 应跳过一次 beforeunload 并 replace package-scoped intent URL', () => {
+  it('scheme fallback 应跳过一次 beforeunload 并 replace bare callback URL', () => {
     const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(callback());
     const location = createLocation();
     const suppressNextConfirmation = vi.fn();
@@ -352,8 +352,8 @@ describe('WorkspaceShellAndroidWidgetManualCallbackController', () => {
     expect(suppressNextConfirmation).toHaveBeenCalledTimes(1);
     expect(pendingCallback()).toEqual(callback());
     expect(location.assign).not.toHaveBeenCalled();
-    expect(location.replace).toHaveBeenCalledWith(callback().callbackIntentUrl);
-    expect(logger.warn).toHaveBeenCalledWith('Android widget callback 使用显式 intent fallback');
+    expect(location.replace).toHaveBeenCalledWith(callback().callbackUrl);
+    expect(logger.warn).toHaveBeenCalledWith('Android widget callback 使用显式 scheme fallback');
   });
 
   it('dismiss 应清空 pending callback 并取消尚未消费的 beforeunload 抑制', () => {

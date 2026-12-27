@@ -29,6 +29,22 @@ export class FocusDockLeaderService implements OnDestroy {
   private readonly heartbeatTimer = new IntervalHandle();
   private storageListener: ((event: StorageEvent) => void) | null = null;
   private destroyed = false;
+  private pageSuspended = false;
+  private readonly onPageHide = () => {
+    this.pageSuspended = true;
+    this.heartbeatTimer.stop();
+    this.leaderState.set(false);
+    this.activeLeaderTabId.set(null);
+    this.leaseExpiresAt.set(0);
+    this.releaseOwnedLease();
+  };
+  private readonly onPageShow = () => {
+    if (!this.pageSuspended) return;
+    this.pageSuspended = false;
+    this.nowTick.set(Date.now());
+    this.refreshLeaseState();
+    this.startHeartbeat();
+  };
 
   readonly isLeader = computed(() => this.leaderState());
   readonly isFollower = computed(() => !this.leaderState());
@@ -60,6 +76,8 @@ export class FocusDockLeaderService implements OnDestroy {
         this.refreshLeaseState();
       };
       window.addEventListener('storage', this.storageListener);
+      window.addEventListener('pagehide', this.onPageHide);
+      window.addEventListener('pageshow', this.onPageShow);
     }
 
     this.refreshLeaseState();
@@ -90,10 +108,16 @@ export class FocusDockLeaderService implements OnDestroy {
     const storageListener = this.storageListener;
     this.storageListener = null;
     if (storageListener && typeof window !== 'undefined') {
-      try {
-        window.removeEventListener('storage', storageListener);
-      } catch (error) {
-        this.warnCleanupFailure('FocusDockLeader storage listener cleanup failed', error);
+      for (const [type, listener] of [
+        ['storage', storageListener],
+        ['pagehide', this.onPageHide],
+        ['pageshow', this.onPageShow],
+      ] as const) {
+        try {
+          window.removeEventListener(type, listener as EventListener);
+        } catch (error) {
+          this.warnCleanupFailure('FocusDockLeader listener cleanup failed', error);
+        }
       }
     }
   }
@@ -120,7 +144,7 @@ export class FocusDockLeaderService implements OnDestroy {
   }
 
   tryTakeover(): boolean {
-    if (this.destroyed) {
+    if (this.destroyed || this.pageSuspended) {
       return false;
     }
 
@@ -162,7 +186,7 @@ export class FocusDockLeaderService implements OnDestroy {
   }
 
   private refreshLeaseState(): void {
-    if (this.destroyed) return;
+    if (this.destroyed || this.pageSuspended) return;
     const now = Date.now();
     const lease = this.readLease();
 

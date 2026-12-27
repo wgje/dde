@@ -50,16 +50,21 @@ export class WorkspaceShellAndroidWidgetManualCallbackController {
   }
 
   continueManualCallback(): void {
-    this.navigateWithUserGesture('assign', 'callbackUrl', 'Android widget callback 使用显式确认回跳');
+    // The production and lab apps can both handle the bare scheme.
+    this.navigateWithUserGesture('assign', 'callbackIntentUrl', 'Android widget callback 使用显式确认回跳');
   }
 
   useIntentFallback(): void {
-    this.navigateWithUserGesture('replace', 'callbackIntentUrl', 'Android widget callback 使用显式 intent fallback');
+    this.navigateWithUserGesture('replace', 'callbackUrl', 'Android widget callback 使用显式 scheme fallback');
+  }
+
+  clear(): void {
+    this.clearSuppressedConfirmationSafely();
+    this.options.pendingCallback.set(null);
   }
 
   dismiss(): void {
-    this.clearSuppressedConfirmationSafely();
-    this.options.pendingCallback.set(null);
+    this.clear();
     this.safeNotify(this.options.onDismiss);
   }
 

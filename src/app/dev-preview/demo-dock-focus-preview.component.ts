@@ -1,16 +1,42 @@
-import { ChangeDetectionStrategy, Component, Input, OnChanges, ViewChild, inject } from '@angular/core';
+import { ChangeDetectionStrategy, Component, Injectable, Input, OnChanges, ViewChild, inject, signal } from '@angular/core';
+import { ActionQueueService } from '../../services/action-queue.service';
+import { WorkspaceModalCoordinatorService } from '../../services/workspace-modal-coordinator.service';
+import { DockFocusSyncRecoveryComponent } from '../features/parking/components/dock-focus-sync-recovery.component';
+import { DemoDashboardPreviewComponent } from './demo-dashboard-preview.component';
 import { DockConsoleStackComponent } from '../features/parking/components/dock-console-stack.component';
 import { DockMobileDrawerComponent } from '../features/parking/components/dock-mobile-drawer.component';
 import { DEMO_DESKTOP_DOCK_PROVIDERS, DemoDesktopDockMemory } from './demo-desktop-dock-preview.providers';
 
+@Injectable()
+class DemoFocusSyncMemory {
+  readonly sessionId = crypto.randomUUID();
+  readonly queueOpen = signal(false);
+  readonly deadLetterQueue = () => [{ action: { entityType: 'focus-session', entityId: this.sessionId } }];
+  openDashboard(): void { this.queueOpen.set(true); }
+}
+
 @Component({
   selector: 'app-demo-dock-focus-preview',
   standalone: true,
-  imports: [DockConsoleStackComponent, DockMobileDrawerComponent],
-  providers: DEMO_DESKTOP_DOCK_PROVIDERS,
+  imports: [DockConsoleStackComponent, DockMobileDrawerComponent, DockFocusSyncRecoveryComponent, DemoDashboardPreviewComponent],
+  providers: [
+    ...DEMO_DESKTOP_DOCK_PROVIDERS,
+    DemoFocusSyncMemory,
+    { provide: ActionQueueService, useExisting: DemoFocusSyncMemory },
+    { provide: WorkspaceModalCoordinatorService, useExisting: DemoFocusSyncMemory },
+  ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="focus-preview" aria-label="手机 Focus 停泊坞演示">
+      @if (state.startsWith('mobile-focus-sync')) {
+        <header class="focus-sync-header">
+          <strong>Focus</strong>
+          <app-dock-focus-sync-recovery [sessionId]="syncMemory.sessionId" />
+        </header>
+        @if (state === 'mobile-focus-sync-result' || syncMemory.queueOpen()) {
+          <div class="focus-sync-queue"><app-demo-dashboard-preview state="failures-focus-dark" /></div>
+        }
+      }
       <div class="focus-main" [hidden]="state === 'mobile-focus-preview' && !returnedToMain" [attr.inert]="state === 'mobile-focus-open' ? '' : null">
         <app-dock-console-stack [overrideEntries]="memory.consoleEntries()" [canMutate]="true" [spaciousMobile]="true" [quietPresentation]="true" />
       </div>
@@ -50,18 +76,22 @@ import { DEMO_DESKTOP_DOCK_PROVIDERS, DemoDesktopDockMemory } from './demo-deskt
       place-items: center;
     }
     .focus-main[hidden] { display: none; }
+    .focus-sync-header { position: relative; z-index: 1; display: flex; justify-content: space-between; align-items: center; padding: 0 12px; min-height: 52px; }
+    .focus-sync-queue { position: absolute; z-index: 2; inset: 52px 8px auto; }
   `],
 })
 export class DemoDockFocusPreviewComponent implements OnChanges {
   @Input() state = 'mobile-focus';
   @ViewChild(DockMobileDrawerComponent) private drawer?: DockMobileDrawerComponent;
   readonly memory = inject(DemoDesktopDockMemory);
+  readonly syncMemory = inject(DemoFocusSyncMemory);
   returnedToMain = false;
 
   constructor() { this.memory.reset('mobile-focus'); }
 
   ngOnChanges(): void {
     this.returnedToMain = false;
+    this.syncMemory.queueOpen.set(false);
     this.memory.reset('mobile-focus');
     queueMicrotask(() => this.applyState());
   }
@@ -72,7 +102,7 @@ export class DemoDockFocusPreviewComponent implements OnChanges {
 
   private applyState(): void {
     if (!this.drawer) return;
-    const opened = this.state !== 'mobile-focus';
+    const opened = this.state === 'mobile-focus-open' || this.state === 'mobile-focus-preview';
     const candidate = this.memory.comboSelectEntries()[0]?.taskId ?? null;
     this.drawer.opened.set(opened);
     this.drawer.sheetExpanded.set(false);

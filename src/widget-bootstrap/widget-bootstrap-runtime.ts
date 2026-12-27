@@ -70,13 +70,16 @@ export async function createWidgetBootstrapRuntime(
     const deferredStartupEntryIntent = signal<StartupEntryIntent | null>(null);
     const warningMessage = signal<string | null>(null);
 
-    session = createWidgetBootstrapSessionBridge(supabase, () => {
-      controller?.syncProcessing();
-    });
+    session = createWidgetBootstrapSessionBridge(
+      supabase,
+      () => controller?.syncProcessing(),
+      stage => logger.warn('Android widget session startup timed out', { stage }),
+    );
     const protocol = new WidgetBootstrapProtocolClient({
       supabase,
       logger,
       ownerReader: () => session?.currentUserId() ?? null,
+      loginRevisionReader: session.readLoginRevision,
       // Minimal entry must never forward service error text, tokens, or ticket URLs.
       safeDiagnostics: true,
     });

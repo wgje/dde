@@ -57,7 +57,8 @@ object NanoflowWidgetRenderer {
     model: WidgetRenderModel,
     showReplayDiagnostics: Boolean = false,
   ): String {
-    val diagnosticsTag = if (showReplayDiagnostics) "|diag" else ""
+    val diagnosticsTag = (if (showReplayDiagnostics) "|diag" else "") +
+      (if (model.canChooseFocusSession) "|focus-picker" else "")
     if (shouldUseStaticStatusLayout(model)) {
       return "compact-status$diagnosticsTag"
     }
@@ -68,7 +69,9 @@ object NanoflowWidgetRenderer {
     }
     if (tierTag == "compact") return "compact$diagnosticsTag"
     val useGateLayout = model.isGateMode || model.showSetup || model.showAuthRequired || model.showUntrusted
-    return if (useGateLayout) "large-gate$diagnosticsTag" else "large-focus$diagnosticsTag"
+    if (useGateLayout) return "large-gate$diagnosticsTag"
+    val waitMenuTag = if (model.focusWaitMenuOpen) "|wait-menu" else ""
+    return "large-focus$diagnosticsTag$waitMenuTag|${buildFocusAdapterStateToken(model)}"
   }
 
   // --- 紧凑布局：SMALL / MEDIUM 共用，单一 click -> 打开 App ---
@@ -80,7 +83,7 @@ object NanoflowWidgetRenderer {
   ): RemoteViews {
     val views = RemoteViews(context.packageName, R.layout.nano_widget_compact)
     views.setInt(R.id.nano_widget_root, "setBackgroundResource", rootBackgroundFor(model))
-    views.setTextViewText(R.id.nano_widget_mode_label, model.modeLabel)
+    renderModeHeader(context, views, appWidgetId, model)
     views.setTextColor(R.id.nano_widget_mode_label, accentColorFor(model))
     views.setTextViewText(R.id.nano_widget_title, model.title.ifBlank { context.getString(R.string.app_name) })
     val subtitle = model.supportingLine?.takeIf { it.isNotBlank() } ?: model.statusLine
@@ -133,8 +136,8 @@ object NanoflowWidgetRenderer {
       NanoflowWidgetReceiver.primaryActionPendingIntent(context, appWidgetId, model.primaryAction),
     )
 
-    renderSyncBadge(views, model)
-    renderModeHeader(views, model)
+    renderSyncBadge(context, views, appWidgetId, model)
+    renderModeHeader(context, views, appWidgetId, model)
 
     if (useGateLayout) {
       // Bind unused body explicitly: some launchers do not bubble clicks from
@@ -152,7 +155,7 @@ object NanoflowWidgetRenderer {
         views.setViewVisibility(R.id.nano_widget_gate_actions_list, View.GONE)
       }
     } else {
-      renderTabList(context, views, appWidgetId)
+      renderTabList(context, views, appWidgetId, model)
       // 2026-04-24：移除右下角 refresh GridView。focus 模式不再渲染 refresh 接收器，
       // 用户操作通过 root 点击与 tab slot 完成。layoutRes 不再含 R.id.nano_widget_refresh_list。
       renderFocusFooter(context, views, model)
@@ -170,12 +173,12 @@ object NanoflowWidgetRenderer {
     return views
   }
 
-  /** 顶部 tab 栏：通过 GridView + RemoteViewsFactory 动态渲染主任务/副任务 chip。 */
-  private fun renderTabList(context: Context, views: RemoteViews, appWidgetId: Int) {
-    val tabAdapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context, appWidgetId, NanoflowWidgetActionFactory.LIST_KIND_TABS,
+  private fun renderTabList(context: Context, views: RemoteViews, appWidgetId: Int, model: WidgetRenderModel) {
+    setFocusCollection(
+      context, views, appWidgetId, model, R.id.nano_widget_tab_list,
+      NanoflowWidgetActionFactory.LIST_KIND_TABS,
+      stateToken = buildFocusAdapterStateToken(model),
     )
-    views.setRemoteAdapter(R.id.nano_widget_tab_list, tabAdapter)
     views.setPendingIntentTemplate(
       R.id.nano_widget_tab_list,
       NanoflowWidgetReceiver.actionListClickTemplatePendingIntent(context, appWidgetId),
@@ -231,12 +234,20 @@ object NanoflowWidgetRenderer {
   }
 
   // --- 同步徽章（蓝图风：纯文字，不再带彩色圆点） ---
-  private fun renderSyncBadge(views: RemoteViews, model: WidgetRenderModel) {
+  private fun renderSyncBadge(context: Context, views: RemoteViews, appWidgetId: Int, model: WidgetRenderModel) {
     val statusLabel = model.syncBadgeLabel ?: model.statusBadge
     if (statusLabel.isNullOrBlank()) {
       views.setViewVisibility(R.id.nano_widget_sync_badge, View.GONE)
     } else {
       views.setTextViewText(R.id.nano_widget_sync_badge, statusLabel)
+      views.setContentDescription(
+        R.id.nano_widget_sync_badge,
+        context.getString(R.string.nanoflow_widget_refresh) + " · " + statusLabel,
+      )
+      views.setOnClickPendingIntent(
+        R.id.nano_widget_sync_badge,
+        NanoflowWidgetTargetedRefresh.manualRefreshPendingIntent(context, appWidgetId),
+      )
       views.setViewVisibility(R.id.nano_widget_sync_badge, View.VISIBLE)
     }
     // 2026-04-22 蓝图 UI：不再绘制 sync 状态彩色圆点。mode_label 已由 header 图标表达模式；
@@ -247,8 +258,13 @@ object NanoflowWidgetRenderer {
   }
 
   // --- 模式头部：mode_label 文字永远显示（布局已带图标），此处只保证文字最新 ---
-  private fun renderModeHeader(views: RemoteViews, model: WidgetRenderModel) {
-    views.setTextViewText(R.id.nano_widget_mode_label, model.modeLabel)
+  private fun renderModeHeader(context: Context, views: RemoteViews, id: Int, model: WidgetRenderModel) {
+    val label = if (model.canChooseFocusSession) context.getString(R.string.nanoflow_widget_choose_focus_session)
+      else model.modeLabel
+    views.setTextViewText(R.id.nano_widget_mode_label, label)
+    if (model.canChooseFocusSession) {
+      views.setOnClickPendingIntent(R.id.nano_widget_mode_label, NanoflowWidgetFocusPickerActivity.pendingIntent(context, id))
+    }
   }
 
   /**
@@ -302,6 +318,20 @@ object NanoflowWidgetRenderer {
     )
   }
 
+  // HyperOS can retain a collection factory even after notifyAppWidgetViewDataChanged.
+  // Slot identity also fences the targets carried by the old factory's click intents.
+  private fun buildFocusAdapterStateToken(model: WidgetRenderModel): String {
+    val state = buildString {
+      append(model.focusSessionId.orEmpty()).append('|')
+      for (task in model.tasks.take(4)) {
+        append(task.taskId.orEmpty()).append('|')
+        append(task.title.length).append(':').append(task.title)
+        append(task.isMain).append('|').append(task.waitExpired).append('|')
+      }
+    }
+    return nanoflowWidgetStableItemId(state, "focus-collections", "focus-empty").toString()
+  }
+
   private fun buildAdapterStateToken(vararg parts: String?): String {
     val raw = parts.joinToString("|") { it.orEmpty() }
     return raw.hashCode().toString()
@@ -350,12 +380,11 @@ object NanoflowWidgetRenderer {
       views.setViewVisibility(R.id.nano_widget_focus_wait_presets_list, View.GONE)
       return
     }
-    val adapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context,
-      appWidgetId,
+    setFocusCollection(
+      context, views, appWidgetId, model, R.id.nano_widget_focus_actions_list,
       NanoflowWidgetActionFactory.LIST_KIND_FOCUS_ACTIONS,
+      stateToken = buildFocusAdapterStateToken(model),
     )
-    views.setRemoteAdapter(R.id.nano_widget_focus_actions_list, adapter)
     views.setPendingIntentTemplate(
       R.id.nano_widget_focus_actions_list,
       NanoflowWidgetReceiver.actionListClickTemplatePendingIntent(context, appWidgetId),
@@ -376,12 +405,11 @@ object NanoflowWidgetRenderer {
       views.setViewVisibility(R.id.nano_widget_focus_wait_presets_list, View.GONE)
       return
     }
-    val adapter = NanoflowWidgetReceiver.actionListAdapterIntent(
-      context,
-      appWidgetId,
+    setFocusCollection(
+      context, views, appWidgetId, model, R.id.nano_widget_focus_wait_presets_list,
       NanoflowWidgetActionFactory.LIST_KIND_FOCUS_WAIT_PRESETS,
+      stateToken = "${buildFocusAdapterStateToken(model)}-${model.focusWaitMenuOpen}",
     )
-    views.setRemoteAdapter(R.id.nano_widget_focus_wait_presets_list, adapter)
     views.setPendingIntentTemplate(
       R.id.nano_widget_focus_wait_presets_list,
       NanoflowWidgetReceiver.actionListClickTemplatePendingIntent(context, appWidgetId),
@@ -390,6 +418,25 @@ object NanoflowWidgetRenderer {
       R.id.nano_widget_focus_wait_presets_list,
       if (model.focusWaitMenuOpen) View.VISIBLE else View.GONE,
     )
+  }
+
+  private fun setFocusCollection(
+    context: Context,
+    views: RemoteViews,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    viewId: Int,
+    kind: String,
+    stateToken: String,
+  ) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      // Publish items and their click targets with the same RemoteViews snapshot.
+      val factory = NanoflowWidgetActionFactory(context, appWidgetId, kind)
+      views.setRemoteAdapter(viewId, factory.buildFocusCollection(model))
+    } else {
+      val adapter = NanoflowWidgetReceiver.actionListAdapterIntent(context, appWidgetId, kind, stateToken)
+      views.setRemoteAdapter(viewId, adapter)
+    }
   }
 
   /**

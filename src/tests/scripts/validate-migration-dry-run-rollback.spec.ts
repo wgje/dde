@@ -602,6 +602,38 @@ CREATE TABLE IF NOT EXISTS public.example_safe_comments (
     expect(JSON.parse(result.stdout).ledgerSnapshot.rowCount).toBe(4);
   });
 
+  it('checks active historical replay bytes against the exact production ledger statement', () => {
+    const root = createMigrationRoot();
+    writeKnownSource(root);
+    const identity = { version: '20261123115247', name: 'restore_sync_increment_routine_completion' };
+    const sql = 'SELECT 3;';
+    const filename = `${identity.version}_${identity.name}.sql`;
+    const archivePath = 'supabase/migrations/archive/' + filename;
+    mkdirSync(path.dirname(path.join(root, archivePath)), { recursive: true });
+    writeFileSync(path.join(root, archivePath), sql);
+    writeMigration(root, filename, sql);
+    const statementSha256 = createHash('sha256').update(sql).digest('hex');
+    const aliasesPath = path.join(root, 'scripts', 'migration-version-alias-manifest.json');
+    const aliasManifest = JSON.parse(readFileSync(aliasesPath, 'utf8'));
+    writeAliasManifest(root, aliasManifest.aliases, {
+      productionOnly: [{ ...identity, reason: 'Fixture replay of a production statement', archivePath, statementSha256 }],
+    });
+    writeLedgerSnapshot(root, [
+      { version: KNOWN_SOURCE_VERSION, name: KNOWN_SOURCE_NAME },
+      ...KNOWN_ALIASES,
+      identity,
+    ], {
+      statementDigests: [{ ...identity, statement_count: 1, joined_lf_sha256: statementSha256 }],
+    });
+    writeManifest(root, []);
+
+    expect(runGuard(root).status).toBe(0);
+    writeMigration(root, filename, 'SELECT 4;');
+    const drifted = runGuard(root);
+    expect(drifted.status).toBe(1);
+    expect(drifted.stderr).toContain(`migration-ledger-active-replay-sha-mismatch:${identity.version}:${identity.name}`);
+  });
+
   it('fails closed for unexplained production rows and undeclared local pending migrations', () => {
     const root = createMigrationRoot();
     writeKnownSource(root);

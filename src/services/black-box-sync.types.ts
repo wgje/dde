@@ -25,6 +25,18 @@ export type BlackBoxRemoteReconcileReason =
   | typeof BLACKBOX_RPC_REMOTE_NEWER_RECONCILE_REASON
   | typeof BLACKBOX_RPC_STALE_PAYLOAD_RECONCILE_REASON;
 export type BlackBoxMergeMode = 'remote-pull' | 'authoritative-reconcile';
+
+export interface BlackBoxRemoteMergeGuard {
+  expected: BlackBoxEntry | null;
+  isCurrent: () => boolean;
+}
+
+export class BlackBoxRemoteMergeSupersededError extends Error {
+  constructor() {
+    super('Black Box changed locally before the remote merge committed');
+    this.name = 'BlackBoxRemoteMergeSupersededError';
+  }
+}
 export type BlackBoxPushPreflightDoneOutcome = { status: 'done'; result: boolean };
 export type BlackBoxPushPreflightOutcome =
   | {
@@ -59,6 +71,7 @@ export interface PullChangesOptions {
   force?: boolean;
   expectedUserId?: string;
   expectedRealtimeGeneration?: number;
+  prefetchedRemoteWatermark?: string | null;
 }
 export type BlackBoxPullReason = NonNullable<PullChangesOptions['reason']>;
 export type BlackBoxPullContext = {
@@ -82,19 +95,20 @@ export type BlackBoxRemotePullPreparationOutcome =
   | { status: 'continue'; context: BlackBoxRemotePullContext }
   | { status: 'done'; result: boolean };
 export type BlackBoxPullCursorWindowOutcome =
-  | { status: 'continue'; effectiveLastSync: string; repairingFutureCursor: boolean }
+  | { status: 'continue'; effectiveLastSync: string; repairingFutureCursor: boolean; upperWatermark: string | null }
   | { status: 'done'; result: boolean };
 export type BlackBoxDeltaPullContext = {
   client: BlackBoxSupabaseClient;
   scopedUserId: string;
   effectiveLastSync: string;
+  upperWatermark: string | null;
   preferRemoteForSyncedLocalDuringPull: boolean;
   repairingFutureCursor: boolean;
   expectedUserId: string | undefined;
   expectedRealtimeGeneration: number | undefined;
 };
 export type BlackBoxDeltaPullResult =
-  | { status: 'completed'; pulledRowCount: number; error: unknown | null }
+  | { status: 'completed'; pulledRowCount: number; error: unknown | null; drained: boolean; resumeCursor: BlackBoxSyncCursor | null }
   | { status: 'aborted'; result: boolean };
 export type BlackBoxCompletedDeltaPullResult = Extract<BlackBoxDeltaPullResult, { status: 'completed' }>;
 export type BlackBoxDeltaPage = { data: unknown[] | null; error: unknown };

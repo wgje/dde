@@ -38,12 +38,18 @@ import type { WorkspaceShellTemplateSurface } from './workspace-shell-template-s
       </div>
     }
 
-    @if (template().startup.pendingAndroidWidgetManualCallback()) {
+    @if (template().startup.pendingAndroidWidgetManualCallback(); as callback) {
       <div data-testid="android-widget-callback-overlay" class="fixed inset-0 z-[10010] flex items-end justify-center bg-stone-950/28 px-4 pb-6 backdrop-blur-[2px] sm:items-center sm:pb-0">
         <div class="w-full max-w-md rounded-3xl border border-stone-200/80 bg-white/95 px-5 py-5 shadow-2xl dark:border-stone-700/80 dark:bg-stone-900/95">
-          <div class="text-sm font-semibold text-stone-900 dark:text-stone-100">完成 Android 小组件初始化</div>
+          <div class="text-sm font-semibold text-stone-900 dark:text-stone-100">
+            @switch (callback.bootstrapPhase) {
+              @case ('owner-context') { 确认绑定账号 }
+              @case ('register') { 完成小组件绑定 }
+              @default { 完成 Android 小组件初始化 }
+            }
+          </div>
           <p class="mt-2 text-sm leading-6 text-stone-600 dark:text-stone-300">
-            NanoFlow 已完成绑定准备。请点击下方按钮回到小组件；若系统弹出确认窗口，请选择允许。
+            点「返回小组件」继续。若系统询问是否打开 NanoFlow，请选择允许。
           </p>
           <div class="mt-4 flex flex-col gap-2 sm:flex-row">
             <button

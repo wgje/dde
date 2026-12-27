@@ -101,6 +101,8 @@ export interface SyncRpcResult {
   appliedToDomainTables?: boolean;
   /** 服务端判定 payload 陈旧并保留了远端权威状态。 */
   stalePayload?: boolean;
+  /** Focus CAS RPC proved that the write committed against an explicit base revision. */
+  focusRevisionCommitted?: boolean;
   /** delete/batch RPC 返回的影响行数。 */
   affectedCount?: number;
   /** 任务 purge 时服务端返回、客户端后续异步清理的附件路径。 */
@@ -539,6 +541,8 @@ export class SyncRpcClientService {
       operation_id: params.operationId,
       protocol_version: this.clientProtocolVersion(),
       focus_session: this.serializeFocusSession(params.record),
+      ...(params.record.baseUpdatedAt === undefined ? {} : { base_updated_at: params.record.baseUpdatedAt }),
+      ...(params.record.baseOperationId === undefined ? {} : { base_operation_id: params.record.baseOperationId }),
       ...this.buildAuditFields(),
     }, params.abortSignal, params.isCurrent);
   }
@@ -967,6 +971,7 @@ export class SyncRpcClientService {
     if (typeof obj['updated_at'] === 'string') result.serverUpdatedAt = obj['updated_at'] as string;
     if (typeof obj['minProtocolVersion'] === 'number') result.minProtocolVersion = obj['minProtocolVersion'] as number;
     if (typeof obj['stale_payload'] === 'boolean') result.stalePayload = obj['stale_payload'] as boolean;
+    if (typeof obj['focus_revision_committed'] === 'boolean') result.focusRevisionCommitted = obj['focus_revision_committed'] as boolean;
     if (typeof obj['projectionApplied'] === 'boolean') result.projectionApplied = obj['projectionApplied'];
     else if (typeof obj['projection_applied'] === 'boolean') result.projectionApplied = obj['projection_applied'];
     const domainApplyStatus = obj['domainApplyStatus'] ?? obj['domain_apply_status'];
@@ -1245,12 +1250,18 @@ export class SyncRpcClientService {
   }
 
   private serializeFocusSession(record: FocusSessionRecord): Record<string, unknown> {
+    let snapshot = record.snapshot;
+    if (snapshot?.session && Object.hasOwn(snapshot.session, 'focusSessionBaseUpdatedAt')) {
+      const session = { ...snapshot.session };
+      delete session.focusSessionBaseUpdatedAt;
+      snapshot = { ...snapshot, session };
+    }
     return {
       id: record.id,
       user_id: record.userId,
       started_at: record.startedAt,
       ended_at: record.endedAt,
-      session_state: record.snapshot,
+      session_state: snapshot,
       updated_at: record.updatedAt,
     };
   }

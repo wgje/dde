@@ -16,7 +16,6 @@ import {
   resolveNextBlackBoxDeltaPageCursor,
   mergeRemoteMonotonicFactsIntoPending,
   shouldSkipBlackBoxPullForCooldown,
-  shouldUseBlackBoxWatermarkFastPath,
 } from './black-box-sync-pull.helpers';
 import type { BlackBoxSupabaseClient } from './black-box-sync.types';
 
@@ -100,6 +99,7 @@ describe('black-box-sync-pull.helpers', () => {
       user_id: 'user-1',
       content: null,
       focus_meta: null,
+      updated_at: '2026-06-09T10:00:00.123456Z',
       is_read: true,
       deleted_at: null,
     }, () => new Date('2026-06-09T12:00:00.000Z'));
@@ -112,7 +112,7 @@ describe('black-box-sync-pull.helpers', () => {
       focusMeta: null,
       date: '2026-06-09',
       createdAt: '2026-06-09T12:00:00.000Z',
-      updatedAt: '2026-06-09T12:00:00.000Z',
+      updatedAt: '2026-06-09T10:00:00.123456Z',
       completedAt: null,
       isRead: true,
       isCompleted: false,
@@ -122,6 +122,10 @@ describe('black-box-sync-pull.helpers', () => {
       deletedAt: null,
       syncStatus: 'synced',
     });
+  });
+
+  it.each([null, undefined, 'invalid'])('rejects a row with an invalid sync timestamp (%s)', updatedAt => {
+    expect(() => mapBlackBoxRowToEntry({ updated_at: updatedAt })).toThrow('blackbox_remote_updated_at_invalid');
   });
 
   it('创建拉取上下文时合并显式选项、会话用户和 pending reconcile 标记', () => {
@@ -270,7 +274,7 @@ describe('black-box-sync-pull.helpers', () => {
     })).toEqual({ skip: false });
   });
 
-  it('watermark 游标窗口检测未来游标并决定快路资格', () => {
+  it('watermark 游标窗口检测未来游标', () => {
     expect(resolveBlackBoxCursorWindowProbe(
       '2026-06-09T00:00:30.000Z',
       '2026-06-09T00:00:00.000Z',
@@ -284,29 +288,14 @@ describe('black-box-sync-pull.helpers', () => {
         remoteWatermark: '2026-06-09T00:00:00.000Z',
       },
     });
-
-    expect(shouldUseBlackBoxWatermarkFastPath({
-      remoteWatermark: '2026-06-09T00:00:30.000Z',
-      remoteMs: Date.parse('2026-06-09T00:00:30.000Z'),
-      localMs: Date.parse('2026-06-09T00:00:30.000Z'),
-      effectiveLastSync: '2026-06-09T00:00:30.000Z',
-      lastSyncCursorId: 'entry-1',
-      pendingEntriesNeedRemoteReconciliation: false,
-    })).toBe(true);
-    expect(shouldUseBlackBoxWatermarkFastPath({
-      remoteWatermark: '2026-06-09T00:00:31.000Z',
-      remoteMs: Date.parse('2026-06-09T00:00:31.000Z'),
-      localMs: Date.parse('2026-06-09T00:00:30.000Z'),
-      effectiveLastSync: '2026-06-09T00:00:30.000Z',
-      lastSyncCursorId: 'entry-1',
-      pendingEntriesNeedRemoteReconciliation: false,
-    })).toBe(false);
   });
 
   it('watermark RPC 结果只接受字符串或字符串数组首项', () => {
     expect(parseBlackBoxRemoteWatermark('2026-06-09T00:00:00.000Z')).toBe('2026-06-09T00:00:00.000Z');
     expect(parseBlackBoxRemoteWatermark(['2026-06-09T00:00:00.000Z'])).toBe('2026-06-09T00:00:00.000Z');
     expect(parseBlackBoxRemoteWatermark([null])).toBeNull();
+    expect(parseBlackBoxRemoteWatermark('invalid-timestamp')).toBeNull();
+    expect(parseBlackBoxRemoteWatermark(['infinity'])).toBeNull();
     expect(parseBlackBoxRemoteWatermark({ value: '2026-06-09T00:00:00.000Z' })).toBeNull();
   });
 

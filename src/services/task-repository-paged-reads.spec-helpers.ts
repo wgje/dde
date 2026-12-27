@@ -75,10 +75,25 @@ export function registerTaskRepositoryPagedReadSpecs(
       const loaded = await service.loadConnections('project-1');
 
       expect(loaded).toHaveLength(1001);
-      expect(loaded[0].id).toBe('connection-0000');
-      expect(loaded[1000].id).toBe('connection-1000');
+      expect(loaded[0].id).toBe(connectionRow(0).id);
+      expect(loaded[1000].id).toBe(connectionRow(1000).id);
       expect(paged.limitCursors).toHaveLength(2);
       expect(paged.rangeStarts).toEqual([]);
+    });
+
+    it('loadConnections reaches the next page of legacy rows without updated_at', async () => {
+      const rows = Array.from({ length: 1001 }, (_, index) => ({
+        ...connectionRow(index),
+        updated_at: index < 999 ? connectionRow(index).updated_at : null,
+      }));
+      const paged = createMutableUpdatedAtPagedQuery(rows, row => row);
+      const service = createTaskRepositoryWithFrom(vi.fn(() => paged.createQuery()), context.loggerService);
+
+      const loaded = await service.loadConnections('project-1');
+
+      expect(loaded).toHaveLength(rows.length);
+      expect(new Set(loaded.map(connection => connection.id))).toEqual(new Set(rows.map(row => row.id)));
+      expect(paged.limitCursors).toEqual([null, `null|${rows[999].id}`]);
     });
 
     it('loadConnections keyset-pages mutable rows without skipping or duplicating connections', async () => {
@@ -99,8 +114,8 @@ export function registerTaskRepositoryPagedReadSpecs(
 
       expect(loaded).toHaveLength(1001);
       expect(new Set(loadedIds).size).toBe(1001);
-      expect(loadedIds).toContain('connection-1000');
-      expect(loaded.find(connection => connection.id === 'connection-0000')?.description)
+      expect(loadedIds).toContain(connectionRow(1000).id);
+      expect(loaded.find(connection => connection.id === connectionRow(0).id)?.description)
         .toBe('Connection 0 moved');
       expect(paged.limitCursors).toHaveLength(2);
       expect(paged.rangeStarts).toEqual([]);
@@ -265,7 +280,7 @@ export function createTaskTombstoneKeysetQuery<
   return { createQuery, limitCursors, rangeStarts };
 }
 
-function createMutableUpdatedAtPagedQuery<Row extends { id: string; updated_at: string }>(
+function createMutableUpdatedAtPagedQuery<Row extends { id: string; updated_at: string | null }>(
   rows: Row[],
   moveFirstRow: (row: Row) => Row,
 ): {
@@ -278,19 +293,24 @@ function createMutableUpdatedAtPagedQuery<Row extends { id: string; updated_at: 
   let pageRequests = 0;
 
   const readPage = (
-    cursor: { updatedAt: string; id: string } | null,
+    cursor: { updatedAt: string | null; id: string; includeNull?: boolean } | null,
     from: number,
     to: number,
   ) => {
     const ordered = rows
       .filter((row) => {
         if (!cursor) return true;
+        if (cursor.updatedAt === null) return row.updated_at === null && row.id > cursor.id;
+        if (row.updated_at === null) return cursor.includeNull === true;
         return row.updated_at > cursor.updatedAt
           || row.updated_at === cursor.updatedAt && row.id > cursor.id;
       })
       .slice()
       .sort((left, right) => {
-        const updatedOrder = left.updated_at.localeCompare(right.updated_at);
+        const updatedOrder = left.updated_at === right.updated_at ? 0
+          : left.updated_at === null ? 1
+          : right.updated_at === null ? -1
+          : left.updated_at.localeCompare(right.updated_at);
         return updatedOrder !== 0 ? updatedOrder : left.id.localeCompare(right.id);
       });
     const page = ordered.slice(from, to + 1).map(row => ({ ...row }));
@@ -301,7 +321,7 @@ function createMutableUpdatedAtPagedQuery<Row extends { id: string; updated_at: 
   };
 
   const createQuery = () => {
-    let cursor: { updatedAt: string; id: string } | null = null;
+    let cursor: { updatedAt: string | null; id: string; includeNull?: boolean } | null = null;
     const query = {
       select: vi.fn(() => query),
       eq: vi.fn(() => query),
@@ -311,8 +331,10 @@ function createMutableUpdatedAtPagedQuery<Row extends { id: string; updated_at: 
         return query;
       }),
       or: vi.fn((filters: string) => {
-        const match = /^updated_at\.gt\.(.*),and\(updated_at\.eq\.(.*),id\.gt\.(.*)\)$/.exec(filters);
-        if (match) cursor = { updatedAt: match[2], id: match[3] };
+        const dated = /^updated_at\.gt\.[^,]+,and\(updated_at\.eq\.([^,]+),id\.gt\.([^()]+)\)(,updated_at\.is\.null)?$/.exec(filters);
+        if (dated) cursor = { updatedAt: dated[1], id: dated[2], includeNull: Boolean(dated[3]) };
+        const undated = /^and\(updated_at\.is\.null,id\.gt\.([^()]+)\)$/.exec(filters);
+        if (undated) cursor = { updatedAt: null, id: undated[1] };
         return query;
       }),
       order: vi.fn(() => query),
@@ -367,7 +389,7 @@ function taskId(index: number): string {
 }
 
 function connectionRow(index: number) {
-  const id = `connection-${index.toString().padStart(4, '0')}`;
+  const id = `20000000-0000-4000-8000-${index.toString().padStart(12, '0')}`;
   return {
     id,
     project_id: 'project-1',

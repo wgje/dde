@@ -10,6 +10,7 @@ internal inline fun nanoflowWidgetAttemptSafely(
   try {
     action()
   } catch (error: Throwable) {
+    NanoflowSentry.captureUnexpected(error, "widget_fcm_background_operation_failed")
     runCatching { reportFailure(error) }
   }
 }
@@ -51,7 +52,6 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
     if (!hasInstalledWidgets) {
       return
     }
-
     nanoflowWidgetAttemptSafely({
       NanoflowWidgetStore(applicationContext).rememberPushTokenSynchronously(token)
     }, { error ->
@@ -79,7 +79,6 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
     if (dirtyType != "widget_dirty" && dirtyAction != "widget-refresh") {
       return
     }
-
     val hasInstalledWidgets = NanoflowWidgetReceiver.hasInstalledWidgets(applicationContext)
     if (!hasInstalledWidgets) {
       nanoflowWidgetAttemptSafely({
@@ -87,6 +86,9 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
       })
       return
     }
+    val webhookId = message.data["webhookId"].orEmpty()
+    if (!NanoflowWidgetPushDirtyEventDedupe(applicationContext).shouldProcess(webhookId)) return
+    val focusSessionId = widgetDirtyFocusSessionId(message.data)
 
     nanoflowWidgetAttemptSafely({
       NanoflowWidgetTelemetry.info(
@@ -94,7 +96,6 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
         mapOf("hasInstalledWidgets" to true, "messageId" to NanoflowWidgetTelemetry.redactId(message.messageId.orEmpty())),
       )
     })
-
     nanoflowWidgetAttemptSafely({
       NanoflowWidgetFocusHintWorker.enqueueIfComplete(applicationContext, message.data)
     }, { error ->
@@ -114,7 +115,7 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
       )
     })
     nanoflowWidgetAttemptSafely({
-      NanoflowWidgetRefreshWorker.enqueue(applicationContext, reason = "widget-dirty-push")
+      enqueueWidgetDirtyRefresh(applicationContext, focusSessionId)
     }, { error ->
       NanoflowWidgetTelemetry.warn(
         "widget_push_refresh_enqueue_failed",

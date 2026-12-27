@@ -70,8 +70,6 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
     val pendingResult = goAsync()
     NanoflowWidgetLifecycleCallbackProcessCoordinator.submitUpdate(
       context = context.applicationContext,
-      appWidgetManager = appWidgetManager,
-      appWidgetIds = appWidgetIds.copyOf(),
       finish = pendingResult::finish,
     )
   }
@@ -165,7 +163,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
           },
         )
         completion.transfer { finish ->
-          NanoflowWidgetPackageReinflateWorker.enqueue(
+          NanoflowWidgetPackageReinflateProcessCoordinator.submit(
             context = context.applicationContext,
             finish = finish,
           )
@@ -288,12 +286,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
     val taskId = intent.getStringExtra(EXTRA_TASK_ID)?.takeIf { it.isNotBlank() }
     val waitMinutes = intent.getIntExtra(NanoflowWidgetActionFactory.EXTRA_WAIT_MINUTES, 0)
     if (focusAction != NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT && taskId.isNullOrBlank()) {
-      Toast.makeText(
-        context.applicationContext,
-        context.getString(R.string.nanoflow_widget_focus_promote_failed_toast),
-        Toast.LENGTH_SHORT,
-      ).show()
-      NanoflowWidgetRefreshWorker.enqueue(context, reason = "focus-action-missing-task")
+      rejectMissingFocusTask(context, appWidgetId, "focus-action-missing-task")
       return
     }
     val pendingResult = goAsync()
@@ -303,6 +296,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       focusAction = focusAction,
       taskId = taskId,
       waitMinutes = waitMinutes,
+      focusSessionId = intent.getStringExtra(NanoflowWidgetActionFactory.EXTRA_FOCUS_SESSION_ID),
       finish = pendingResult::finish,
     )
   }
@@ -350,12 +344,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
     )
 
     if (taskId.isNullOrBlank()) {
-      Toast.makeText(
-        context.applicationContext,
-        context.getString(R.string.nanoflow_widget_focus_promote_failed_toast),
-        Toast.LENGTH_SHORT,
-      ).show()
-      NanoflowWidgetRefreshWorker.enqueue(context, reason = "focus-promote-missing-task")
+      rejectMissingFocusTask(context, appWidgetId, "focus-promote-missing-task")
       return
     }
 
@@ -365,8 +354,14 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       appWidgetId = appWidgetId,
       targetIndex = targetIndex,
       taskId = taskId,
+      focusSessionId = intent.getStringExtra(NanoflowWidgetActionFactory.EXTRA_FOCUS_SESSION_ID),
       finish = pendingResult::finish,
     )
+  }
+
+  private fun rejectMissingFocusTask(context: Context, appWidgetId: Int, reason: String) {
+    Toast.makeText(context.applicationContext, R.string.nanoflow_widget_focus_promote_failed_toast, Toast.LENGTH_SHORT).show()
+    submitRefreshHandoff(context, reason = reason, appWidgetId = appWidgetId)
   }
 
   private fun handleRefresh(context: Context, appWidgetId: Int) {
@@ -374,16 +369,16 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
     // apply 都会对 AppWidgetHostView 触发 folme 缩放动画，造成「整卡抖动」感。chip 自带的
     // ripple drawable 已经提供了局部点击反馈；worker 完成 fetch 后会做一次完整 update，由
     // buildCompactSyncBadge 基于本地 wall-clock 时间把 sync_badge 重置为「刚刚」。
-    submitRefreshHandoff(context, reason = "widget-click-refresh")
+    submitRefreshHandoff(context, reason = "widget-click-refresh", appWidgetId = appWidgetId)
     runCatching { resetReactiveRefreshGate(context, "click-item") }
     runCatching {
       NanoflowWidgetTelemetry.info("widget_click_refresh", mapOf("appWidgetId" to appWidgetId))
     }
   }
 
-  private fun submitRefreshHandoff(context: Context, reason: String) {
+  private fun submitRefreshHandoff(context: Context, reason: String, appWidgetId: Int? = null) {
     val pendingResult = goAsync()
-    NanoflowWidgetRefreshHandoffProcessCoordinator.submit(context.applicationContext, reason, pendingResult::finish)
+    NanoflowWidgetRefreshHandoffProcessCoordinator.submit(context.applicationContext, reason, appWidgetId, pendingResult::finish)
   }
 
   private fun handleGateNav(context: Context, appWidgetId: Int, intent: Intent) {
@@ -725,12 +720,11 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
 
     /** 同时刷新 widget 内全部集合视图的数据。 */
     fun notifyActionListsDataChanged(appWidgetManager: AppWidgetManager, appWidgetId: Int) {
-      appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_tab_list)
-      appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_content_list)
-      appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_gate_actions_list)
-      appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_focus_actions_list)
-      appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_focus_wait_presets_list)
-      appWidgetManager.notifyAppWidgetViewDataChanged(appWidgetId, R.id.nano_widget_refresh_list)
+      NanoflowWidgetActionListNotifier.notify(appWidgetManager, intArrayOf(appWidgetId))
+    }
+
+    fun notifyActionListsDataChanged(appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
+      NanoflowWidgetActionListNotifier.notify(appWidgetManager, appWidgetIds)
     }
   }
 }

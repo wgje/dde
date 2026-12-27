@@ -111,7 +111,7 @@ describe('widget summary binding finalize release manifest', () => {
       statements_pg_array_sha256: '6f3515e967235a0dc32aff2add927b685262f6c31f91b280433e891a775340a9',
     });
     expect(aliases.expectedGitSha).toBe(manifest.reviewHeadGitSha);
-    expect(aliases.pendingLocalMigrations).toEqual([{ version: '20261217040000', name: 'task_metadata_null_equivalence', reason: expect.any(String) }]);
+    expect(aliases.pendingLocalMigrations).toContainEqual({ version: '20261217040000', name: 'task_metadata_null_equivalence', reason: expect.any(String) });
     expect(aliases.aliases).toHaveLength(85);
     expect(aliases.aliases.find((entry: { sourceVersion?: string }) => entry.sourceVersion === '20261216010000')).toEqual({
       sourcePath: migrationPath,
@@ -249,7 +249,8 @@ describe('widget summary binding finalize release manifest', () => {
       currentTargetSha: ledger.sourceGitSha,
       now,
     });
-    expect(result.errors).toHaveLength(90);
+    // 88 historical unapplied sources plus the nine reviewed Widget/Focus follow-ups.
+    expect(result.errors).toHaveLength(97);
     expect(result.errors.every((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'))).toBe(true);
     expect(result.errors.some((error: string) => error.includes('20261216010000:widget_summary_binding_finalize'))).toBe(false);
   });

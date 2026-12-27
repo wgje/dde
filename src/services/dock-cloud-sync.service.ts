@@ -18,6 +18,9 @@ import {
 } from '../models/parking-dock';
 import { FocusConsoleSyncService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
+import type { FocusSessionPayload } from './action-queue.types';
+import { FocusDockLeaderService } from './focus-dock-leader.service';
+import { QueueBackupService } from './queue-backup.service';
 import {
   DockSnapshotPersistenceService,
   type SnapshotNormalizeContext,
@@ -26,6 +29,7 @@ import { LoggerService } from './logger.service';
 import { SupabaseClientService } from './supabase-client.service';
 import { withTimeout } from '../utils/timeout';
 import { TimerHandle } from '../utils/timer-handle';
+import { compareLwwTimestamp } from '../utils/timestamp-order';
 import { supabaseErrorToError } from '../utils/supabase-error';
 import { AUTH_CONFIG } from '../config/auth.config';
 import {
@@ -33,6 +37,7 @@ import {
   isBrowserNetworkSuspendedError,
   isBrowserNetworkSuspendedWindow,
 } from '../utils/browser-network-suspension';
+import { beginLocalBackupUiRestoreWriter } from './local-backup-ui-restore-writer-quiescence-tracker';
 import { DockCloudPushSchedulerController } from './dock-cloud-push-scheduler.controller';
 import { DockDirectWidgetNotifyController } from './dock-direct-widget-notify.controller';
 import { DockDirectWidgetNotifyOutboxService } from './dock-direct-widget-notify-outbox.service';
@@ -62,12 +67,20 @@ export interface CloudSyncEngineCallbacks {
   getCurrentSnapshotUserId: () => string | null;
 }
 
+interface PendingFocusEnqueue {
+  fingerprint: string;
+  submit: () => Promise<boolean>;
+  result: Promise<boolean> | null;
+}
+
 @Injectable({
   providedIn: 'root',
 })
 export class DockCloudSyncService implements OnDestroy {
   private readonly focusConsoleSync = inject(FocusConsoleSyncService);
   private readonly actionQueue = inject(ActionQueueService);
+  private readonly focusLeader = inject(FocusDockLeaderService);
+  private readonly queueBackup = inject(QueueBackupService);
   private readonly snapshotPersistence = inject(DockSnapshotPersistenceService);
   private readonly supabase = inject(SupabaseClientService);
   private readonly logger = inject(LoggerService).category('DockCloudSync');
@@ -86,6 +99,9 @@ export class DockCloudSyncService implements OnDestroy {
   });
 
   private readonly cloudPullTimer = new TimerHandle();
+  private readonly foregroundFocusPullTimer = new TimerHandle();
+  private foregroundFocusPull: { userId: string; sessionId: string } | null = null;
+  private cloudPullEpoch = 0;
   private cloudPullRetryCount = 0;
   private lastCloudPullAt = 0;
   /** 断路器：连续不可恢复错误（如 401/403）时停止重试 */
@@ -93,9 +109,11 @@ export class DockCloudSyncService implements OnDestroy {
   private circuitBreakerResetTimer = new TimerHandle();
   /** Only a durably enqueued snapshot may be used as an owner's deduplication baseline. */
   private readonly lastEnqueuedSnapshotFingerprints = new Map<string, string>();
-  private readonly pendingSnapshotEnqueues = new Map<string, {
-    fingerprint: string;
-    result: Promise<boolean>;
+  private readonly pendingSnapshotEnqueues = new Map<string, PendingFocusEnqueue>();
+
+  private readonly basedFocusEnqueues = new Map<string, {
+    tail: Promise<boolean>;
+    committed?: { sessionId: string; base: string | null; operationId: string; savedAt: number };
   }>();
 
   private callbacks: CloudSyncEngineCallbacks | null = null;
@@ -126,6 +144,17 @@ export class DockCloudSyncService implements OnDestroy {
     }
 
     this.cloudPushScheduler.seedFocusModeBaseline(userId, snapshot);
+    const operationId = this.snapshotPersistence.getRestoredQueueOperation(userId, snapshot);
+    const sessionId = snapshot.session.focusSessionId;
+    const base = snapshot.session.focusSessionBaseUpdatedAt;
+    if (operationId && sessionId && base !== undefined) {
+      this.basedFocusEnqueues.set(userId, {
+        tail: Promise.resolve(true),
+        committed: { sessionId, base, operationId, savedAt: Date.parse(snapshot.savedAt) },
+      });
+      this.lastEnqueuedSnapshotFingerprints.set(userId, this.computeSnapshotFingerprint(snapshot));
+    }
+    this.updateForegroundFocusPull(userId, snapshot);
   }
 
   /** H-3: 异步操作后检查用户是否仍为当前用户，防止跨用户数据污染 */
@@ -153,6 +182,7 @@ export class DockCloudSyncService implements OnDestroy {
       return;
     }
     const frozenSnapshot = snapshot ?? cb.exportSnapshot();
+    this.updateForegroundFocusPull(userId, frozenSnapshot);
 
     const {
       nextFocusMode,
@@ -178,6 +208,233 @@ export class DockCloudSyncService implements OnDestroy {
   }
 
   // ─── Cloud Pull ───────────────────────────────
+
+  private updateForegroundFocusPull(userId: string, snapshot: DockSnapshot): void {
+    if (this.isDestroyed || typeof document === 'undefined' || !this.isCurrentUser(userId)) return;
+    const sessionId = snapshot.focusMode ? snapshot.session.focusSessionId : undefined;
+    const current = this.foregroundFocusPull;
+    if (current?.userId === userId && current.sessionId === sessionId) return;
+    this.foregroundFocusPullTimer.cancel();
+    this.foregroundFocusPull = sessionId ? { userId, sessionId } : null;
+    if (this.foregroundFocusPull) this.scheduleForegroundFocusPull(this.foregroundFocusPull);
+  }
+
+  private scheduleForegroundFocusPull(focus: { userId: string; sessionId: string }): void {
+    this.foregroundFocusPullTimer.schedule(() => {
+      void this.runForegroundFocusPull(focus).finally(() => {
+        if (this.foregroundFocusPull === focus && this.isCurrentUser(focus.userId)) {
+          this.scheduleForegroundFocusPull(focus);
+        }
+      });
+    }, PARKING_CONFIG.FOCUS_FOREGROUND_PULL_INTERVAL_MS);
+  }
+
+  private async runForegroundFocusPull(focus: { userId: string; sessionId: string }): Promise<void> {
+    const cb = this.callbacks;
+    try {
+      if (!cb || !this.canRefreshForegroundFocus(focus)) return;
+      const baseline = cb.exportSnapshot();
+      if (!baseline.focusMode || baseline.session.focusSessionId !== focus.sessionId) return;
+      const baselineFingerprint = this.computeSnapshotFingerprint(baseline);
+      const base = baseline.session.focusSessionBaseUpdatedAt;
+      const revision = typeof base === 'string' && Number.isFinite(Date.parse(base)) ? base : undefined;
+      this.lastCloudPullAt = Date.now();
+      const result = await this.loadFocusSessionForPull(focus.userId, baseline, revision, focus.sessionId);
+      if (!result.ok || cb !== this.callbacks || !this.canRefreshForegroundFocus(focus)) return;
+      if (!result.value) {
+        await this.adoptArchivedRemoteFocus(focus, cb, baseline, baselineFingerprint);
+        return;
+      }
+      const remote = this.snapshotPersistence.normalizeSnapshot(result.value, cb.buildNormalizeContext());
+      if (!remote || remote.session.focusSessionId !== focus.sessionId || !await this.hasClearDurableFocusQueue(
+        focus.userId, focus.sessionId, remote.session.focusSessionId,
+      )) return;
+      if (cb !== this.callbacks || !this.canRefreshForegroundFocus(focus)) return;
+      this.restoreCloudSnapshotIfUnchanged(focus.userId, cb, remote, baselineFingerprint);
+    } catch (error) {
+      if (this.foregroundFocusPull === focus) this.logCloudPullError(error);
+    }
+  }
+
+  private async adoptArchivedRemoteFocus(
+    focus: { userId: string; sessionId: string }, cb: CloudSyncEngineCallbacks,
+    baseline: DockSnapshot, baselineFingerprint: string,
+  ): Promise<void> {
+    const { userId, sessionId } = focus;
+    const latest = this.basedFocusEnqueues.get(userId)?.committed;
+    if (latest?.sessionId !== sessionId || latest.savedAt !== Date.parse(baseline.savedAt)
+      || this.lastEnqueuedSnapshotFingerprints.get(userId) !== baselineFingerprint) return;
+
+    const archive = await this.queueBackup.readFocusConflictArchiveRecordForOwner(userId);
+    const decision = archive?.archives.find(entry => entry.ownerUserId === userId
+      && entry.decision === 'keep-remote-preserve-local'
+      && entry.item.action.entityType === 'focus-session'
+      && entry.item.action.entityId === sessionId && entry.item.action.operationId === latest.operationId);
+    if (!decision || cb !== this.callbacks || !this.canRefreshForegroundFocus(focus)) return;
+
+    const archived = (decision.item.action.payload as FocusSessionPayload).record;
+    const observedRemote = decision.remoteEvidence.record;
+    if (archived.userId !== userId || archived.id !== sessionId || archived.snapshot.savedAt !== baseline.savedAt
+      || observedRemote.userId !== userId || observedRemote.id !== sessionId) return;
+    const normalization = cb.buildNormalizeContext();
+    const source = this.snapshotPersistence.normalizeSnapshot(archived.snapshot, normalization);
+    if (!source || this.computeSnapshotFingerprint(source) !== baselineFingerprint) return;
+
+    const result = await this.focusConsoleSync.readFocusSessionById(userId, sessionId);
+    const row = result.ok ? result.value : null;
+    if (!row || row.userId !== userId || row.id !== sessionId
+      || compareLwwTimestamp(row.updatedAt, observedRemote.updatedAt) < 0) return;
+    const remote = this.snapshotPersistence.normalizeSnapshot(row.snapshot, normalization);
+    if (!remote || remote.session.focusSessionId !== sessionId
+      || compareLwwTimestamp(remote.session.focusSessionBaseUpdatedAt, row.updatedAt) !== 0
+      || !await this.hasClearDurableFocusQueue(userId, sessionId, sessionId)) return;
+    if (cb !== this.callbacks || !this.canRefreshForegroundFocus(focus)
+      || this.basedFocusEnqueues.get(userId)?.committed !== latest) return;
+    const current = cb.exportSnapshot();
+    if (current.savedAt === baseline.savedAt && this.computeSnapshotFingerprint(current) === baselineFingerprint) {
+      this.applyPulledSnapshot(userId, cb, remote);
+    }
+  }
+
+  private canRefreshForegroundFocus(focus: { userId: string; sessionId: string }): boolean {
+    return this.foregroundFocusPull === focus
+      && this.isCurrentUser(focus.userId)
+      && this.focusLeader.isLeader()
+      && document.visibilityState === 'visible' && navigator.onLine
+      && !this.circuitBreakerOpen && !isBrowserNetworkSuspendedWindow()
+      && !this.hasUncommittedFocusWrite(focus.userId)
+      && this.actionQueue.getCurrentOwnerStorageLoadState() === 'loaded'
+      && this.actionQueue.getActionsForEntity('focus-session', focus.sessionId).length === 0
+      && !this.actionQueue.deadLetterQueue().some(item =>
+        item.action.entityType === 'focus-session' && item.action.entityId === focus.sessionId);
+  }
+
+  private hasUncommittedFocusWrite(userId: string): boolean {
+    return this.cloudPushScheduler.hasUncommittedPush || this.pendingSnapshotEnqueues.has(userId);
+  }
+
+  private async hasClearDurableFocusQueue(
+    userId: string, localSessionId: string | undefined, remoteSessionId: string | undefined,
+  ): Promise<boolean> {
+    const witness = await this.queueBackup.readReloadWitness(userId);
+    if (witness.status !== 'verified') return false;
+    const isAffectedFocusWrite = (action: { entityType: string; entityId: string }) =>
+      action.entityType === 'focus-session'
+      && ((localSessionId !== undefined && action.entityId === localSessionId)
+        || (remoteSessionId !== undefined && action.entityId === remoteSessionId));
+    return !(witness.actionQueue.status === 'verified-present'
+        && witness.actionQueue.items.some(isAffectedFocusWrite))
+      && !(witness.deadLetters.status === 'verified-present'
+        && witness.deadLetters.items.some(item => isAffectedFocusWrite(item.action)));
+  }
+
+  async adoptWidgetFocusSession(
+    userId: string,
+    sessionId: string,
+    isRequested: () => boolean,
+    isSnapshotRestored: () => boolean = () => true,
+  ): Promise<boolean> {
+    const cb = this.callbacks;
+    if (!cb || userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) return false;
+    const isActiveRequest = () => isRequested() && !this.isDestroyed && this.callbacks === cb;
+    const isReady = () => isSnapshotRestored() && this.isCurrentUser(userId)
+      && this.actionQueue.getCurrentOwnerStorageLoadState() === 'loaded';
+    // A fresh widget launch can briefly follow the previous document's lease.
+    // Take the baseline only after restoration and normal lease acquisition.
+    const startedAt = Date.now();
+    const readinessDeadline = startedAt + TIMEOUT_CONFIG.QUICK;
+    const leadershipDeadline = readinessDeadline + PARKING_CONFIG.FOCUS_CONSOLE_LEASE_MS
+      + PARKING_CONFIG.FOCUS_CONSOLE_HEARTBEAT_MS;
+    while (isActiveRequest()) {
+      if (!isReady() && Date.now() >= readinessDeadline) return false;
+      if (isReady() && this.focusLeader.isLeader()) break;
+      if (Date.now() >= leadershipDeadline) return false;
+      await new Promise<void>(resolve => setTimeout(resolve, 100));
+    }
+    if (!isActiveRequest()) return false;
+
+    const pullEpoch = this.cloudPullEpoch;
+    const baseline = cb.exportSnapshot();
+    const localId = baseline.session.focusSessionId;
+    const stillSafe = () => isActiveRequest() && isReady() && this.cloudPullEpoch === pullEpoch
+      && this.focusLeader.isLeader() && document.visibilityState === 'visible' && navigator.onLine
+      && !isBrowserNetworkSuspendedWindow() && !this.circuitBreakerOpen && !this.hasUncommittedFocusWrite(userId)
+      && this.widgetFocusQueueClear(localId, sessionId);
+    if (!stillSafe()) return false;
+    const baselineFingerprint = this.computeSnapshotFingerprint(baseline);
+    try {
+      if (!await this.hasClearDurableFocusQueue(userId, localId, sessionId) || !stillSafe()) return false;
+      // Confirm an outgoing Focus snapshot before replacing the owner's one local snapshot slot.
+      if (localId && localId !== sessionId) {
+        const local = await this.readWidgetFocusSnapshot(userId, localId, cb);
+        if (!local || !this.isCommittedWidgetOutgoing(baseline, local) || !stillSafe()) return false;
+      } else if (!localId && (baseline.focusMode || baseline.entries.length > 0 || baseline.pendingDecision)) {
+        return false;
+      }
+      const remote = await this.readWidgetFocusSnapshot(userId, sessionId, cb);
+      if (!remote || !await this.hasClearDurableFocusQueue(userId, localId, sessionId) || !stillSafe()) return false;
+      const writer = beginLocalBackupUiRestoreWriter(userId, 'dock-snapshot', { heartbeat: false });
+      try {
+        const current = cb.exportSnapshot();
+        if (!stillSafe() || current.savedAt !== baseline.savedAt
+          || this.computeSnapshotFingerprint(current) !== baselineFingerprint) return false;
+        if (sessionId === localId) this.restoreCloudSnapshotIfUnchanged(userId, cb, remote, baselineFingerprint);
+        else this.applyPulledSnapshot(userId, cb, remote);
+        return true;
+      } finally {
+        writer.release();
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  private isCommittedWidgetOutgoing(baseline: DockSnapshot, remote: DockSnapshot): boolean {
+    const localRevision = baseline.session.focusSessionBaseUpdatedAt;
+    const remoteRevision = remote.session.focusSessionBaseUpdatedAt;
+    if (typeof localRevision !== 'string' || !Number.isFinite(Date.parse(localRevision))
+      || typeof remoteRevision !== 'string' || compareLwwTimestamp(remoteRevision, localRevision) < 0) return false;
+    // Acknowledgement can advance the exact database revision without changing the snapshot.
+    const acknowledged = { ...baseline, session: { ...baseline.session, focusSessionBaseUpdatedAt: remoteRevision } };
+    return this.widgetOutgoingFingerprint(acknowledged) === this.widgetOutgoingFingerprint(remote);
+  }
+
+  private widgetOutgoingFingerprint(snapshot: DockSnapshot): string {
+    const { session, focusSessionState } = snapshot;
+    const normalizeAdmissionTime = (slots: NonNullable<DockSnapshot['focusSessionState']>['commandCenterTasks']) =>
+      slots.map(slot => ({ ...slot, draggedInAt: focusSessionState?.sessionStartedAt ?? 0 }));
+    // The editor rebuilds legacy slot admission times from the session start.
+    // The canonical first-selection flag is already part of the comparison.
+    return this.computeSnapshotFingerprint({
+      ...snapshot,
+      session: { ...session, hasFirstBatchSelected: session.hasFirstBatchSelected ?? session.firstDragIntervened },
+      focusSessionState: focusSessionState && {
+        ...focusSessionState,
+        commandCenterTasks: normalizeAdmissionTime(focusSessionState.commandCenterTasks),
+        comboSelectTasks: normalizeAdmissionTime(focusSessionState.comboSelectTasks),
+        backupTasks: normalizeAdmissionTime(focusSessionState.backupTasks),
+      },
+    });
+  }
+
+  private widgetFocusQueueClear(localId: string | undefined, targetId: string): boolean {
+    const sessions = new Set(localId ? [localId, targetId] : [targetId]);
+    return [...sessions].every(id => this.actionQueue.getActionsForEntity('focus-session', id).length === 0)
+      && !this.actionQueue.deadLetterQueue().some(item =>
+        item.action.entityType === 'focus-session' && sessions.has(item.action.entityId));
+  }
+
+  private async readWidgetFocusSnapshot(
+    userId: string, sessionId: string, cb: CloudSyncEngineCallbacks,
+  ): Promise<DockSnapshot | null> {
+    const result = await this.focusConsoleSync.readFocusSessionById(userId, sessionId);
+    const row = result.ok ? result.value : null;
+    if (!row || row.id !== sessionId || row.userId !== userId || row.endedAt !== null
+      || !Number.isFinite(Date.parse(row.updatedAt))) return null;
+    const snapshot = this.snapshotPersistence.normalizeSnapshot(row.snapshot, cb.buildNormalizeContext());
+    return snapshot?.focusMode && snapshot.session.focusSessionId === sessionId
+      && compareLwwTimestamp(snapshot.session.focusSessionBaseUpdatedAt, row.updatedAt) === 0 ? snapshot : null;
+  }
 
   scheduleCloudPull(userId: string, force: boolean): void {
     if (userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) {
@@ -232,14 +489,57 @@ export class DockCloudSyncService implements OnDestroy {
     if (!cb) return;
 
     this.lastCloudPullAt = Date.now();
+    const epoch = this.cloudPullEpoch;
+    const isCurrentPull = () => epoch === this.cloudPullEpoch && cb === this.callbacks
+      && !this.isDestroyed && this.isCurrentUser(userId);
     try {
-      const remote = await this.loadNewerRemoteSnapshot(userId, cb);
-      if (!remote) return;
+      const baseline = cb.exportSnapshot();
+      const baselineFingerprint = this.computeSnapshotFingerprint(baseline);
+      const remote = await this.loadRemoteSnapshot(userId, cb, baseline, isCurrentPull);
+      if (!remote || !isCurrentPull()) return;
 
-      this.applyPulledSnapshot(userId, cb, remote);
+      if (!this.hasUncommittedFocusWrite(userId)) {
+        const localSessionId = baseline.session.focusSessionId;
+        const remoteSessionId = remote.session.focusSessionId;
+        const clear = (!localSessionId && !remoteSessionId)
+          || await this.hasClearDurableFocusQueue(userId, localSessionId, remoteSessionId);
+        if (!isCurrentPull()) return;
+        if (clear) this.restoreCloudSnapshotIfUnchanged(userId, cb, remote, baselineFingerprint);
+      }
       await this.hydrateRoutineSlots(userId);
     } catch (rawError) {
-      this.handleCloudPullError(userId, rawError);
+      if (isCurrentPull()) this.handleCloudPullError(userId, rawError);
+    }
+  }
+
+  private restoreCloudSnapshotIfUnchanged(
+    userId: string, cb: CloudSyncEngineCallbacks, remote: DockSnapshot, baselineFingerprint: string,
+  ): void {
+    if (this.hasUncommittedFocusWrite(userId)) return;
+    const current = cb.exportSnapshot();
+    // Edits can share the same savedAt or arrive before the persistence timer.
+    if (this.computeSnapshotFingerprint(current) !== baselineFingerprint) return;
+    if (this.snapshotPersistence.isSnapshotNewer(remote, current)) {
+      this.applyPulledSnapshot(userId, cb, remote);
+      return;
+    }
+    this.refreshMatchingFocusRevision(userId, cb, current, remote);
+  }
+
+  private refreshMatchingFocusRevision(
+    userId: string, cb: CloudSyncEngineCallbacks, current: DockSnapshot, remote: DockSnapshot,
+  ): void {
+    const { focusSessionId, focusSessionBaseUpdatedAt: localRevision } = current.session;
+    const remoteRevision = remote.session.focusSessionBaseUpdatedAt;
+    if (!focusSessionId || focusSessionId !== remote.session.focusSessionId
+      || current.savedAt !== remote.savedAt || typeof remoteRevision !== 'string'
+      || !Number.isFinite(Date.parse(remoteRevision))
+      || compareLwwTimestamp(remoteRevision, localRevision) <= 0) return;
+
+    // A successful write can advance updated_at without changing the saved business snapshot.
+    const refreshed = { ...current, session: { ...current.session, focusSessionBaseUpdatedAt: remoteRevision } };
+    if (this.computeSnapshotFingerprint(refreshed) === this.computeSnapshotFingerprint(remote)) {
+      this.applyPulledSnapshot(userId, cb, refreshed);
     }
   }
 
@@ -275,16 +575,18 @@ export class DockCloudSyncService implements OnDestroy {
     return cb;
   }
 
-  private async loadNewerRemoteSnapshot(
+  private async loadRemoteSnapshot(
     userId: string,
-    cb: CloudSyncEngineCallbacks
+    cb: CloudSyncEngineCallbacks,
+    baseline: DockSnapshot,
+    isCurrentPull: () => boolean,
   ): Promise<DockSnapshot | null> {
-    const local = cb.exportSnapshot();
-    const loadResult = await this.loadFocusSessionForPull(userId, local);
-    if (!this.isCurrentUser(userId)) return null;
+    const sessionId = baseline.focusMode ? baseline.session.focusSessionId : undefined;
+    const loadResult = await this.loadFocusSessionForPull(userId, baseline, undefined, sessionId);
+    if (!isCurrentPull()) return null;
 
     const remoteRaw = await this.resolveFocusSessionLoadResult(userId, loadResult);
-    if (!remoteRaw || !this.isCurrentUser(userId)) return null;
+    if (!remoteRaw || !isCurrentPull()) return null;
 
     const remote = this.snapshotPersistence.normalizeSnapshot(remoteRaw, cb.buildNormalizeContext());
     if (!remote) {
@@ -292,25 +594,23 @@ export class DockCloudSyncService implements OnDestroy {
       return null;
     }
 
-    if (!this.isCurrentUser(userId)) return null;
-    if (!this.snapshotPersistence.isSnapshotNewer(remote, local)) {
-      await this.hydrateRoutineSlots(userId);
-      return null;
-    }
-
-    return this.isCurrentUser(userId) ? remote : null;
+    return sessionId === undefined || remote.session.focusSessionId === sessionId ? remote : null;
   }
 
   private async loadFocusSessionForPull(
     userId: string,
-    local: DockSnapshot
+    local: DockSnapshot,
+    revision?: string,
+    sessionId?: string,
   ): Promise<LoadFocusSessionResult> {
     const localSavedAt = typeof local.savedAt === 'string' && local.savedAt
       ? local.savedAt
       : undefined;
 
     return withTimeout(
-      this.focusConsoleSync.loadFocusSession(userId, localSavedAt),
+      sessionId !== undefined
+        ? this.focusConsoleSync.loadFocusSession(userId, localSavedAt, revision, sessionId)
+        : this.focusConsoleSync.loadFocusSession(userId, localSavedAt),
       { timeout: TIMEOUT_CONFIG.STANDARD, timeoutMessage: LOAD_FOCUS_SESSION_TIMEOUT_MESSAGE },
     );
   }
@@ -347,7 +647,11 @@ export class DockCloudSyncService implements OnDestroy {
       return;
     }
 
+    this.basedFocusEnqueues.delete(userId);
+    this.lastEnqueuedSnapshotFingerprints.delete(userId);
+    this.pendingSnapshotEnqueues.delete(userId);
     cb.restoreSnapshot(remote);
+    this.updateForegroundFocusPull(userId, remote);
     // C-4 fix: 恢复远端快照后取消待执行的云推送，防止旧数据覆盖刚拉取的新快照
     this.cloudPushScheduler.cancelPendingPush();
     cb.scheduleLocalPersist(remote, userId);
@@ -560,19 +864,22 @@ export class DockCloudSyncService implements OnDestroy {
       currentContext?.startedAt ??
       Date.now();
 
-    cb.setFocusSessionContext({
-      id: resolvedSessionId,
-      startedAt: resolvedSessionStartedAt,
-    });
+    if (!currentContext && !snapshot.session.focusSessionId && !snapshot.focusSessionState?.sessionId) {
+      cb.setFocusSessionContext({ id: resolvedSessionId, startedAt: resolvedSessionStartedAt });
+    }
 
     const updatedAt = snapshot.savedAt || new Date().toISOString();
+    const endedAt = snapshot.session.focusSessionEndedAt;
+    const baseUpdatedAt = snapshot.session.focusSessionId === resolvedSessionId
+      ? snapshot.session.focusSessionBaseUpdatedAt : undefined;
     return {
       id: resolvedSessionId,
       userId,
       startedAt: new Date(resolvedSessionStartedAt).toISOString(),
-      endedAt: snapshot.focusMode ? null : updatedAt,
+      endedAt: snapshot.focusMode ? null : endedAt === undefined ? updatedAt : new Date(endedAt).toISOString(),
       snapshot,
       updatedAt,
+      ...(baseUpdatedAt === undefined ? {} : { baseUpdatedAt }),
     };
   }
 
@@ -612,47 +919,103 @@ export class DockCloudSyncService implements OnDestroy {
     }
   }
 
+  async enqueuePersistedFocusClose(userId: string, snapshot: DockSnapshot): Promise<boolean> {
+    if (userId === AUTH_CONFIG.LOCAL_MODE_USER_ID || !this.isCurrentUser(userId) ||
+      snapshot.focusMode || !snapshot.session.focusSessionId || snapshot.session.focusSessionEndedAt === undefined) {
+      return false;
+    }
+    const queued = await this.enqueueFocusSessionSync(userId, snapshot);
+    if (queued || !this.isCurrentUser(userId)) return queued;
+    return this.enqueueFocusSessionSync(userId, snapshot);
+  }
+
   enqueueFocusSessionSync(userId: string, snapshot: DockSnapshot): Promise<boolean> {
     if (this.isDestroyed) return Promise.resolve(false);
     try {
       const fingerprint = this.computeSnapshotFingerprint(snapshot);
       const pending = this.pendingSnapshotEnqueues.get(userId);
       if (pending?.fingerprint === fingerprint) {
-        return pending.result;
+        return this.submitFocusSnapshot(userId, pending);
       }
       if (!pending && fingerprint === this.lastEnqueuedSnapshotFingerprints.get(userId)) {
         return Promise.resolve(true);
       }
 
       const record = this.buildFocusSessionRecord(userId, snapshot);
-      this.lastEnqueuedSnapshotFingerprints.delete(userId);
-      const enqueue: { fingerprint: string; result: Promise<boolean> } = {
+      const attempt: PendingFocusEnqueue = {
         fingerprint,
-        result: this.enqueueDurableSyncAction(userId, {
-          type: 'update',
-          entityType: 'focus-session',
-          entityId: record.id,
-          payload: { record, sourceUserId: userId },
-          priority: 'critical',
-        }, {
-          entityType: 'focus-session',
-          entityId: record.id,
-        }).then(durable => {
-          if (this.pendingSnapshotEnqueues.get(userId) === enqueue) {
-            this.pendingSnapshotEnqueues.delete(userId);
-            if (durable && !this.isDestroyed) {
-              this.lastEnqueuedSnapshotFingerprints.set(userId, fingerprint);
-            }
-          }
-          return durable;
-        }),
+        submit: this.prepareFocusRecordEnqueue(userId, record),
+        result: null,
       };
-      this.pendingSnapshotEnqueues.set(userId, enqueue);
-      return enqueue.result;
+      this.lastEnqueuedSnapshotFingerprints.delete(userId);
+      this.pendingSnapshotEnqueues.set(userId, attempt);
+      return this.submitFocusSnapshot(userId, attempt);
     } catch (error) {
       this.logger.error('focus session sync setup failed', { userId, error });
       return Promise.resolve(false);
     }
+  }
+
+  private submitFocusSnapshot(userId: string, attempt: PendingFocusEnqueue): Promise<boolean> {
+    if (attempt.result) return attempt.result;
+    attempt.result = attempt.submit().catch(error => {
+      this.logger.error('focus session enqueue attempt failed', { userId, error });
+      return false;
+    }).then(durable => {
+      if (this.pendingSnapshotEnqueues.get(userId) === attempt) {
+        if (durable) {
+          this.pendingSnapshotEnqueues.delete(userId);
+          if (!this.isDestroyed) this.lastEnqueuedSnapshotFingerprints.set(userId, attempt.fingerprint);
+        } else {
+          attempt.result = null;
+        }
+      }
+      return durable;
+    });
+    return attempt.result;
+  }
+
+  private prepareFocusRecordEnqueue(userId: string, record: FocusSessionRecord): () => Promise<boolean> {
+    const operationId = crypto.randomUUID();
+    const base = record.baseUpdatedAt;
+    if (base === undefined) return () => this.enqueueFocusWrite(userId, record, operationId);
+
+    const savedAt = Date.parse(record.updatedAt);
+    let prepared: FocusSessionRecord | undefined;
+    return () => {
+      const state = this.basedFocusEnqueues.get(userId) ?? { tail: Promise.resolve(true) };
+      const durable = state.tail.then(async () => {
+        const previous = state.committed;
+        const followsPrevious = this.basedFocusEnqueues.get(userId) === state
+          && previous?.sessionId === record.id && previous.base === base && savedAt >= previous.savedAt;
+        // An ambiguous enqueue retry must keep the exact revision or predecessor of its first attempt.
+        prepared ??= followsPrevious
+          ? { ...record, baseUpdatedAt: undefined, baseOperationId: previous.operationId }
+          : record;
+        const enqueued = await this.enqueueFocusWrite(userId, prepared, operationId);
+        if (enqueued && this.basedFocusEnqueues.get(userId) === state
+          && (!previous || previous.sessionId !== record.id || previous.base !== base
+            || prepared.baseOperationId === previous.operationId)) {
+          state.committed = { sessionId: record.id, base, operationId, savedAt };
+          await this.snapshotPersistence.recordQueuedSnapshot(userId, record.snapshot, operationId);
+        }
+        return enqueued;
+      });
+      state.tail = durable;
+      this.basedFocusEnqueues.set(userId, state);
+      return durable;
+    };
+  }
+
+  private enqueueFocusWrite(userId: string, record: FocusSessionRecord, operationId?: string): Promise<boolean> {
+    return this.enqueueDurableSyncAction(userId, {
+      type: 'update',
+      entityType: 'focus-session',
+      entityId: record.id,
+      payload: { record, sourceUserId: userId },
+      priority: 'critical',
+      ...(operationId === undefined ? {} : { operationId }),
+    }, { entityType: 'focus-session', entityId: record.id });
   }
 
   /** Fingerprint all persisted snapshot state except root savedAt, with stable object-key ordering. */
@@ -711,6 +1074,10 @@ export class DockCloudSyncService implements OnDestroy {
   }
 
   cancelTimers(): void {
+    this.cloudPullEpoch += 1;
+    this.foregroundFocusPull = null;
+    this.foregroundFocusPullTimer.cancel();
+    this.basedFocusEnqueues.clear();
     this.cloudPushScheduler.cancel();
     this.directWidgetNotify.dispose();
     this.cloudPullTimer.cancel();

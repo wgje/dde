@@ -4,6 +4,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.work.BackoffPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.ListenableWorker
 import androidx.work.Configuration
 import androidx.work.NetworkType
@@ -17,11 +20,15 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 import java.util.concurrent.TimeUnit
 import kotlinx.serialization.encodeToString
@@ -38,6 +45,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
@@ -148,12 +156,14 @@ class NanoflowWidgetDurableReplayTest {
       waitMinutes = 1,
       ownerDeviceId = "device-focus",
       bindingGeneration = 12,
-    )
+    ).copy(focusSessionId = "00000000-0000-4000-8000-000000000378")
     val replayStore = NanoflowWidgetReplayStore(RuntimeEnvironment.getApplication())
     replayStore.persist(event)
+    assertNull(replayStore.claim(event.copy(focusSessionId = "00000000-0000-4000-8000-000000000399"), "runtime-focus"))
     val recovered = replayStore.takeover("device-focus", 12, "runtime-focus").single()
     assertEquals(event.operationId, recovered.operationId)
     assertEquals(event.focusAction, recovered.focusAction)
+    assertEquals(event.focusSessionId, recovered.focusSessionId)
     assertEquals(event.taskId, recovered.taskId)
     assertEquals(12, recovered.bindingGeneration)
 
@@ -163,10 +173,105 @@ class NanoflowWidgetDurableReplayTest {
       waitMinutes = event.waitMinutes,
       operationId = event.operationId,
       originBindingGeneration = event.bindingGeneration,
+      focusSessionId = recovered.focusSessionId,
     )
     val json = Json.parseToJsonElement(Json.encodeToString(WidgetFocusPromoteRequestPayload.serializer(), payload)).jsonObject
     assertEquals(event.operationId, json.getValue("operationId").jsonPrimitive.content)
     assertEquals("12", json.getValue("originBindingGeneration").jsonPrimitive.content)
+    assertEquals(event.focusSessionId, json.getValue("focusSessionId").jsonPrimitive.content)
+
+    val reply = """{"operationId":"${event.operationId}","taskId":"${event.taskId}","action":"complete-front","receiptOnly":true,"ok":true}"""
+    assertEquals(NanoflowWidgetFocusReplayDisposition.CONFIRMED,
+      classifyWidgetFocusReceipt(200, reply, recovered, "complete-front")?.toReplayDisposition())
+    assertEquals(NanoflowWidgetFocusReplayDisposition.RETRY,
+      classifyWidgetFocusReceipt(200, reply.replace(event.operationId, "different"), recovered, "complete-front")?.toReplayDisposition())
+    assertNull(classifyWidgetFocusReceipt(404,
+      """{"operationId":"${event.operationId}","receiptOnly":true,"code":"RECEIPT_NOT_FOUND"}""", recovered, "complete-front"))
+    assertEquals(NanoflowWidgetFocusReplayDisposition.RETRY,
+      classifyWidgetFocusReceipt(503, "{}", recovered, "complete-front")?.toReplayDisposition())
+    for (code in listOf(
+      "FOCUS_TARGET_CHANGED",
+      "FOCUS_SESSION_MISMATCH",
+      "ALREADY_FRONT",
+      "OPERATION_ID_CONFLICT",
+      "BINDING_GENERATION_MISMATCH",
+    )) {
+      val rejection = """{"operationId":"${event.operationId}","receiptOnly":true,"code":"$code"}"""
+      assertEquals(NanoflowWidgetFocusReplayDisposition.REJECTED,
+        classifyWidgetFocusReceipt(409, rejection, recovered, "complete-front")?.toReplayDisposition())
+      assertEquals(NanoflowWidgetFocusReplayDisposition.RETRY,
+        classifyWidgetFocusReceipt(503, rejection, recovered, "complete-front")?.toReplayDisposition())
+    }
+    for (code in listOf("FOCUS_TARGET_NOT_FOUND", "SECONDARY_TASK_NOT_FOUND")) {
+      val rejection = """{"operationId":"${event.operationId}","receiptOnly":true,"code":"$code"}"""
+      assertEquals(NanoflowWidgetFocusReplayDisposition.REJECTED,
+        classifyWidgetFocusReceipt(404, rejection, recovered, "complete-front")?.toReplayDisposition())
+    }
+    for (code in listOf("INVALID_FOCUS_SESSION_ID", "INVALID_BINDING_GENERATION", "INVALID_OPERATION_ID")) {
+      val rejection = """{"code":"$code"}"""
+      assertEquals(NanoflowWidgetFocusReplayDisposition.REJECTED,
+        classifyWidgetFocusReceipt(400, rejection, recovered, "complete-front")?.toReplayDisposition())
+    }
+    assertTrue(isTerminalWidgetFocusTargetChange(409, """{"code":"FOCUS_TARGET_CHANGED"}"""))
+    assertTrue(isTerminalWidgetFocusTargetChange(404, """{"code":"FOCUS_TARGET_NOT_FOUND"}"""))
+    assertFalse(isTerminalWidgetFocusTargetChange(409, """{"code":"FOCUS_SESSION_CHANGED"}"""))
+  }
+
+  @Test
+  fun `deterministic focus rejection is terminal while transport cancellation propagates`() = runBlocking {
+    val sessionId = "00000000-0000-4000-8000-000000000391"
+    val taskId = "00000000-0000-4000-8000-000000000392"
+    var requestCount = 0
+    withBoundStore("device-focus-terminal", 61, 14_061) { context, store, _, appWidgetId ->
+      val ticket = store.beginAuthoritativeRefresh(appWidgetId).ticket
+      assertNotNull(store.commitAuthoritativeRefresh(
+        ticket,
+        NanoflowWidgetAuthoritativeRefreshCommit(WidgetSummaryResponse(
+          trustState = "verified",
+          sourceState = "cloud-confirmed",
+          focus = WidgetFocusSummary(active = true, valid = true, focusSessionId = sessionId),
+        )),
+      ))
+      val rejected = NanoflowWidgetRepository(
+        context = context,
+        store = store,
+        focusActionTransport = { _, _, _ ->
+          requestCount += 1
+          NanoflowWidgetRepository.HttpResponse(
+            404,
+            """{"code":"SECONDARY_TASK_NOT_FOUND","error":"target is gone"}""",
+          )
+        },
+        summaryTransport = { _, _, _ -> error("summary transport must not run") },
+      )
+      assertFailsWith<WidgetFocusTargetChanged> {
+        rejected.completeFrontFocusTask(
+          appWidgetId = appWidgetId,
+          taskId = taskId,
+          operationId = "00000000-0000-4000-8000-000000000393",
+          originBindingGeneration = 61,
+          focusSessionId = sessionId,
+        )
+      }
+      assertEquals(1, requestCount)
+
+      val cancelled = NanoflowWidgetRepository(
+        context = context,
+        store = store,
+        focusActionTransport = { _, _, _ -> throw CancellationException("worker stopped") },
+        summaryTransport = { _, _, _ -> error("summary transport must not run") },
+      )
+      assertFailsWith<CancellationException> {
+        cancelled.completeFrontFocusTask(
+          appWidgetId = appWidgetId,
+          taskId = taskId,
+          operationId = "00000000-0000-4000-8000-000000000394",
+          originBindingGeneration = 61,
+          focusSessionId = sessionId,
+        )
+      }
+      assertEquals(1, requestCount)
+    }
   }
 
   @Test
@@ -307,7 +412,7 @@ class NanoflowWidgetDurableReplayTest {
   }
 
   @Test
-  fun `focus replay work is network constrained and duplicate enqueue keeps one item`() {
+  fun `focus replay bypasses legacy backoff while current duplicate enqueue keeps one item`() {
     val context = RuntimeEnvironment.getApplication()
     val configuration = Configuration.Builder()
       .setExecutor { }
@@ -315,16 +420,32 @@ class NanoflowWidgetDurableReplayTest {
       .build()
     WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
     try {
+      val legacy = OneTimeWorkRequestBuilder<NanoflowWidgetFocusReplayWorker>()
+        .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 10, TimeUnit.SECONDS)
+        .build()
+      WorkManager.getInstance(context)
+        .enqueueUniqueWork("nanoflow-focus-focus-network-owner-4", ExistingWorkPolicy.KEEP, legacy)
+        .result.get(5, TimeUnit.SECONDS)
+
       repeat(2) {
         NanoflowWidgetFocusReplayWorker.schedule(context, "focus-network-owner", 4)
+          .result.get(5, TimeUnit.SECONDS)
+        NanoflowWidgetFocusReplayWorker.scheduleRecoveryWake(context, "focus-network-owner", 4, "operation-network")
           .result.get(5, TimeUnit.SECONDS)
       }
       val work = WorkManager.getInstance(context)
         .getWorkInfosForUniqueWork(NanoflowWidgetFocusReplayWorker.uniqueWorkName("focus-network-owner", 4))
         .get(5, TimeUnit.SECONDS)
         .single()
+      assertTrue(work.id != legacy.id)
       assertEquals(NetworkType.CONNECTED, work.constraints.requiredNetworkType)
       assertTrue(work.state == WorkInfo.State.ENQUEUED || work.state == WorkInfo.State.RUNNING)
+      val recovery = WorkManager.getInstance(context)
+        .getWorkInfosForUniqueWork("${NanoflowWidgetFocusReplayWorker.uniqueWorkName("focus-network-owner", 4)}-recovery-operation-network")
+        .get(5, TimeUnit.SECONDS).single()
+      assertTrue(work.id != recovery.id)
+      assertEquals(NetworkType.CONNECTED, recovery.constraints.requiredNetworkType)
+      assertEquals(30_000L, recovery.initialDelayMillis)
     } finally {
       WorkManagerTestInitHelper.closeWorkDatabase()
     }
@@ -360,9 +481,12 @@ class NanoflowWidgetDurableReplayTest {
           status = "failed",
         )
         val replayStore = NanoflowWidgetReplayStore(storeContext)
+        val second = current.copy(eventId = "focus-current-second", operationId = "operation-current-second")
         replayStore.persist(stale)
         replayStore.persist(current)
 
+        NanoflowWidgetFocusReplayWorker.reschedulePending(storeContext)
+        replayStore.persist(second)
         NanoflowWidgetFocusReplayWorker.reschedulePending(storeContext)
 
         val currentWork = WorkManager.getInstance(context)
@@ -378,11 +502,132 @@ class NanoflowWidgetDurableReplayTest {
         assertEquals(1, currentWork.size)
         assertTrue(currentWork.single().state == WorkInfo.State.ENQUEUED || currentWork.single().state == WorkInfo.State.RUNNING)
         assertTrue(staleWork.isEmpty())
+        fun recoveryWork(generation: Int, operationId: String) = WorkManager.getInstance(context).getWorkInfosForUniqueWork(
+          "${NanoflowWidgetFocusReplayWorker.uniqueWorkName("device-focus-reschedule", generation)}-recovery-$operationId",
+        ).get(5, TimeUnit.SECONDS)
+        val recovery = recoveryWork(21, current.operationId).single()
+        val secondRecovery = recoveryWork(21, second.operationId).single()
+        assertTrue(recovery.id != secondRecovery.id)
+        assertEquals(NetworkType.CONNECTED, recovery.constraints.requiredNetworkType)
+        assertEquals(30_000L, recovery.initialDelayMillis)
+        assertTrue(recoveryWork(20, stale.operationId).isEmpty())
+        NanoflowWidgetFocusReplayWorker.reschedulePending(storeContext)
+        assertEquals(recovery.id, recoveryWork(21, current.operationId).single().id)
+        assertEquals(secondRecovery.id, recoveryWork(21, second.operationId).single().id)
         NanoflowWidgetFocusReplayWorker.storeFactoryForTest = null
       }
     } finally {
       NanoflowWidgetFocusReplayWorker.storeFactoryForTest = null
       WorkManagerTestInitHelper.closeWorkDatabase()
+    }
+  }
+
+  @Test
+  fun `recovery wake checks its own unsettled operation before draining the current journal`() = runBlocking {
+    withBoundStore("device-scoped-recovery", 23, 14_023) { context, store, _, appWidgetId ->
+      val pending = focusActionEvent(
+        eventId = "focus-scoped-pending",
+        operationId = "operation-scoped-pending",
+        appWidgetId = appWidgetId,
+        focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+        taskId = "task-scoped-recovery",
+        waitMinutes = 1,
+        ownerDeviceId = "device-scoped-recovery",
+        bindingGeneration = 23,
+        appWidgetInstanceId = requireNotNull(store.readInstanceId(appWidgetId)),
+      )
+      val finished = pending.copy(
+        eventId = "focus-scoped-finished", operationId = "operation-scoped-finished", status = "finished",
+      )
+      val replayStore = NanoflowWidgetReplayStore(context)
+      replayStore.persist(finished)
+      replayStore.persist(pending)
+      var batchRuns = 0
+      NanoflowWidgetFocusReplayWorker.storeFactoryForTest = { store }
+      NanoflowWidgetFocusReplayWorker.batchRunnerForTest = { _, _, _ ->
+        batchRuns += 1
+        NanoflowWidgetFocusReplayBatchResult(retryRequired = false, remaining = false)
+      }
+
+      suspend fun runRecovery(operationId: String?, generation: Int = 23): ListenableWorker.Result =
+        TestListenableWorkerBuilder<NanoflowWidgetFocusReplayWorker>(context)
+          .setInputData(
+            workDataOf(
+              "ownerDeviceId" to "device-scoped-recovery",
+              "bindingGeneration" to generation,
+              "recoveryWake" to true,
+              "recoveryOperationId" to operationId,
+            ),
+          )
+          .build()
+          .doWork()
+
+      try {
+        assertTrue(runRecovery(finished.operationId) is ListenableWorker.Result.Success)
+        assertTrue(runRecovery(pending.operationId, generation = 22) is ListenableWorker.Result.Success)
+        assertEquals(0, batchRuns)
+
+        assertTrue(runRecovery(pending.operationId) is ListenableWorker.Result.Success)
+        assertTrue(runRecovery(null) is ListenableWorker.Result.Success)
+        assertEquals(2, batchRuns)
+      } finally {
+        NanoflowWidgetFocusReplayWorker.storeFactoryForTest = null
+        NanoflowWidgetFocusReplayWorker.batchRunnerForTest = null
+      }
+    }
+  }
+
+  @Test
+  fun `operation scoped recovery retries when backlog leaves its own operation pending`() = runBlocking {
+    withBoundStore("device-scoped-backlog", 24, 14_024) { context, store, _, appWidgetId ->
+      val instanceId = requireNotNull(store.readInstanceId(appWidgetId))
+      fun backlogEvent(eventId: String, operationId: String, taskId: String) = focusActionEvent(
+        eventId = eventId,
+        operationId = operationId,
+        appWidgetId = appWidgetId,
+        focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+        taskId = taskId,
+        waitMinutes = 1,
+        ownerDeviceId = "device-scoped-backlog",
+        bindingGeneration = 24,
+        appWidgetInstanceId = instanceId,
+      )
+      val first = backlogEvent("focus-backlog-first", "operation-backlog-first", "task-backlog-first")
+      val second = backlogEvent("focus-backlog-second", "operation-backlog-second", "task-backlog-second")
+      val replayStore = NanoflowWidgetReplayStore(context)
+      replayStore.persist(first)
+      replayStore.persist(second)
+      var continuationCalls = 0
+      NanoflowWidgetFocusReplayWorker.storeFactoryForTest = { store }
+      NanoflowWidgetFocusReplayWorker.continuationEnqueuerForTest = { _, _, _ -> continuationCalls += 1 }
+      NanoflowWidgetFocusReplayWorker.batchRunnerForTest = { _, _, _ ->
+        requireNotNull(replayStore.claim(first, "runtime-backlog-first"))
+        requireNotNull(replayStore.update(first.eventId, "finished", runtimeId = "runtime-backlog-first"))
+        NanoflowWidgetFocusReplayBatchResult(retryRequired = false, remaining = true)
+      }
+      try {
+        val result = TestListenableWorkerBuilder<NanoflowWidgetFocusReplayWorker>(context)
+          .setInputData(
+            workDataOf(
+              "ownerDeviceId" to "device-scoped-backlog",
+              "bindingGeneration" to 24,
+              "recoveryWake" to true,
+              "recoveryOperationId" to second.operationId,
+            ),
+          )
+          .build()
+          .doWork()
+
+        assertTrue(result is ListenableWorker.Result.Retry)
+        assertEquals(1, continuationCalls)
+        val events = replayStore.read()
+        assertEquals("finished", events.single { it.eventId == first.eventId }.status)
+        assertEquals("pending", events.single { it.eventId == second.eventId }.status)
+      } finally {
+        NanoflowWidgetFocusReplayWorker.storeFactoryForTest = null
+        NanoflowWidgetFocusReplayWorker.continuationEnqueuerForTest = null
+        NanoflowWidgetFocusReplayWorker.batchRunnerForTest = null
+      }
     }
   }
 
@@ -411,6 +656,147 @@ class NanoflowWidgetDurableReplayTest {
     assertNull(replayStore.claim(claimed, "runtime-focus"))
     replayStore.update(claimed.eventId, "finished", runtimeId = "runtime-focus")
     assertTrue(replayStore.takeover("device-focus-isolated", 7, "runtime-focus").isEmpty())
+  }
+
+  @Test
+  fun `worker takeover settles a stored receipt without submitting the Focus action again`() = runBlocking {
+    verifyWorkerReceiptRecovery(receiptAlreadyExists = true)
+  }
+
+  @Test
+  fun `worker takeover resubmits the same Focus operation once after a receipt miss`() = runBlocking {
+    verifyWorkerReceiptRecovery(receiptAlreadyExists = false)
+  }
+
+  private suspend fun verifyWorkerReceiptRecovery(receiptAlreadyExists: Boolean) = coroutineScope {
+    val scenario = if (receiptAlreadyExists) "existing" else "missing"
+    val deviceId = "device-worker-receipt-$scenario"
+    val generation = if (receiptAlreadyExists) 37 else 38
+    val focusSessionId = if (receiptAlreadyExists) {
+      "00000000-0000-4000-8000-000000000381"
+    } else {
+      "00000000-0000-4000-8000-000000000384"
+    }
+    val operationId = "00000000-0000-4000-8000-000000000382"
+    val taskId = "00000000-0000-4000-8000-000000000383"
+    withBoundStore(deviceId, generation, 14_000 + generation) { context, store, _, appWidgetId ->
+      WorkManagerTestInitHelper.initializeTestWorkManager(
+        context,
+        Configuration.Builder().setExecutor { }.setTaskExecutor(SynchronousExecutor()).build(),
+        WorkManagerTestInitHelper.ExecutorsMode.PRESERVE_EXECUTORS,
+      )
+      val releaseReceipt = CompletableDeferred<Unit>()
+      val receiptEntered = CompletableDeferred<Unit>()
+      val requests = mutableListOf<WidgetFocusPromoteRequestPayload>()
+      val summary = WidgetSummaryResponse(
+        trustState = "verified",
+        sourceState = "cloud-confirmed",
+        focus = WidgetFocusSummary(active = true, valid = true, focusSessionId = focusSessionId),
+      )
+      val ticket = store.beginAuthoritativeRefresh(appWidgetId).ticket
+      assertNotNull(store.commitAuthoritativeRefresh(ticket, NanoflowWidgetAuthoritativeRefreshCommit(summary)))
+      assertTrue(store.isFocusActionScopeCurrent(appWidgetId, focusSessionId))
+      val event = focusActionEvent(
+        eventId = "focus-worker-receipt",
+        operationId = operationId,
+        appWidgetId = appWidgetId,
+        focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_COMPLETE,
+        taskId = taskId,
+        waitMinutes = 1,
+        ownerDeviceId = deviceId,
+        bindingGeneration = generation,
+        appWidgetInstanceId = requireNotNull(store.readInstanceId(appWidgetId)),
+      ).copy(focusSessionId = focusSessionId)
+      val journal = NanoflowWidgetReplayStore(context)
+      journal.persist(event)
+      assertEquals(1, assertNotNull(journal.claim(event, "exited-widget-runtime")).attemptCount)
+
+      val repository = NanoflowWidgetRepository(
+        context = context,
+        store = store,
+        focusActionTransport = { url, bearer, body ->
+          assertTrue(url.endsWith("/functions/v1/widget-focus-action"))
+          assertEquals("widget-token-$deviceId", bearer)
+          val request = Json.decodeFromString(WidgetFocusPromoteRequestPayload.serializer(), body)
+          requests += request
+          when (request.action) {
+            "inspect-receipt" -> {
+              receiptEntered.complete(Unit)
+              releaseReceipt.await()
+              if (receiptAlreadyExists) {
+                NanoflowWidgetRepository.HttpResponse(
+                  200,
+                  """{"operationId":"$operationId","taskId":"$taskId","action":"complete-front","receiptOnly":true,"ok":true}""",
+                )
+              } else {
+                NanoflowWidgetRepository.HttpResponse(
+                  404,
+                  """{"operationId":"$operationId","receiptOnly":true,"code":"RECEIPT_NOT_FOUND"}""",
+                )
+              }
+            }
+            "complete-front" -> NanoflowWidgetRepository.HttpResponse(200, """{"ok":true}""")
+            else -> error("Unexpected Focus action: ${request.action}")
+          }
+        },
+        summaryTransport = { _, _, _ ->
+          NanoflowWidgetRepository.HttpResponse(200, Json.encodeToString(summary))
+        },
+      )
+      fun buildWorker(recoveryWake: Boolean) =
+        TestListenableWorkerBuilder<NanoflowWidgetFocusReplayWorker>(context).setInputData(
+          workDataOf(
+            "ownerDeviceId" to deviceId,
+            "bindingGeneration" to generation,
+            "recoveryWake" to recoveryWake,
+            "recoveryOperationId" to operationId.takeIf { recoveryWake },
+          ),
+        ).build()
+
+      NanoflowWidgetFocusReplayWorker.storeFactoryForTest = { store }
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      NanoflowWidgetRepository.focusRepositoryFactoryForTest = { repository }
+      try {
+        coroutineScope {
+          val recovery = async { buildWorker(recoveryWake = true).doWork() }
+          try {
+            withTimeout(5_000) {
+              select<Unit> {
+                receiptEntered.onAwait { }
+                recovery.onAwait { result -> error("Recovery ended before querying the receipt: $result") }
+              }
+            }
+            assertTrue(buildWorker(recoveryWake = false).doWork() is ListenableWorker.Result.Retry)
+          } finally {
+            releaseReceipt.complete(Unit)
+          }
+          assertTrue(recovery.await() is ListenableWorker.Result.Success)
+        }
+        assertTrue(buildWorker(recoveryWake = false).doWork() is ListenableWorker.Result.Success)
+
+        val expectedActions = if (receiptAlreadyExists) listOf("inspect-receipt") else listOf("inspect-receipt", "complete-front")
+        assertEquals(expectedActions, requests.map { it.action })
+        if (receiptAlreadyExists) {
+          val refreshWork = WorkManager.getInstance(context)
+            .getWorkInfosForUniqueWork("nanoflow-widget-refresh-focus-$focusSessionId").get(5, TimeUnit.SECONDS)
+          assertEquals(1, refreshWork.size)
+        }
+        assertEquals("complete-front", requests.first().receiptAction)
+        assertTrue(requests.all {
+          it.operationId == operationId && it.originBindingGeneration == generation &&
+            it.focusSessionId == focusSessionId && it.taskId == taskId
+        })
+        val finished = journal.read().single { it.eventId == event.eventId }
+        assertEquals("finished", finished.status)
+        assertEquals(operationId, finished.operationId)
+        assertEquals(2, finished.attemptCount)
+      } finally {
+        NanoflowWidgetRepository.focusRepositoryFactoryForTest = null
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+        NanoflowWidgetFocusReplayWorker.storeFactoryForTest = null
+        WorkManagerTestInitHelper.closeWorkDatabase()
+      }
+    }
   }
 
   private suspend fun withBoundStore(
@@ -894,6 +1280,51 @@ class NanoflowWidgetDurableReplayTest {
       } finally {
         release.complete(Unit)
         holder.join()
+        NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
+      }
+    }
+  }
+
+  @Test
+  fun `focus action releases its receiver result before scheduling or network replay`() = runBlocking {
+    withBoundStore("device-focus-receiver-finish", 56, 14_056) { context, store, _, appWidgetId ->
+      NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = { store }
+      val order = mutableListOf<String>()
+      NanoflowWidgetDurableReplayCoordinator.focusReplayScheduleForTest = { order += "schedule" }
+      NanoflowWidgetDurableReplayCoordinator.focusContinuationScheduleForTest = { order += "continuation" }
+      val lockHeld = CompletableDeferred<Unit>()
+      val releaseLock = CompletableDeferred<Unit>()
+      val holder = launch(Dispatchers.Default) {
+        NanoflowWidgetDurableReplayCoordinator.withReplayMutexForTest {
+          lockHeld.complete(Unit)
+          releaseLock.await()
+        }
+      }
+      try {
+        lockHeld.await()
+        withTimeout(2_000) {
+          NanoflowWidgetDurableReplayCoordinator.processFocusEvent(
+            context = context,
+            appWidgetId = appWidgetId,
+            focusAction = NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT_PRESET,
+            taskId = "task-wait",
+            waitMinutes = 5,
+            targetIndex = null,
+            focusSessionId = "session-wait",
+            finish = { order += "finish" },
+          )
+        }
+        assertEquals(listOf("finish", "schedule", "continuation"), order)
+        assertTrue(store.readDurableReplayEvents().any {
+          it.eventId.isNotBlank() &&
+            it.focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT_PRESET &&
+            it.status == "pending"
+        })
+      } finally {
+        releaseLock.complete(Unit)
+        holder.join()
+        NanoflowWidgetDurableReplayCoordinator.focusContinuationScheduleForTest = null
+        NanoflowWidgetDurableReplayCoordinator.focusReplayScheduleForTest = null
         NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null
       }
     }

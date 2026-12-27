@@ -1,5 +1,7 @@
 import { Webhook } from 'https://esm.sh/standardwebhooks@1.0.0';
 
+import { serveWithSentry, withSentryFailure } from '../_shared/edge-sentry.ts';
+
 import {
   buildWidgetWebhookSigningMessage,
   normalizeWidgetWebhookSecret,
@@ -26,7 +28,9 @@ import {
   withPrivateNoStoreHeaders,
 } from '../_shared/widget-common.ts';
 import {
+  FcmOAuthTokenError,
   getFcmAccessToken,
+  invalidateFcmAccessTokenCache,
   loadFcmServiceAccount,
   sendFcmDataPush,
 } from '../_shared/widget-fcm.ts';
@@ -37,6 +41,7 @@ import {
 } from './fanout.ts';
 import {
   buildFocusHintPayload,
+  isCommittedActiveFocusChange,
   type WidgetNotifySource,
 } from './focus-hint-payload.ts';
 
@@ -62,6 +67,7 @@ interface DatabaseWebhookPayload {
   schema: string;
   record: Record<string, unknown> | null;
   old_record: Record<string, unknown> | null;
+  widget_focus_changed: boolean;
 }
 
 interface WidgetNotifyEventRow {
@@ -70,8 +76,16 @@ interface WidgetNotifyEventRow {
 }
 
 interface WidgetNotifyThrottleRow {
+  user_id?: string;
   last_notified_at?: string | null;
+  last_summary_version?: string | null;
+  last_event_id?: string | null;
+  updated_at?: string | null;
 }
+
+type NotifyThrottleClaim =
+  | { kind: 'claimed'; previous: WidgetNotifyThrottleRow | null }
+  | { kind: 'throttled'; retryAfterSeconds: number };
 
 interface WidgetDeviceRow {
   id: string;
@@ -233,6 +247,7 @@ function normalizeDatabaseWebhookPayload(value: unknown): DatabaseWebhookPayload
     schema,
     record: isPlainObject(record) ? record : null,
     old_record: isPlainObject(oldRecord) ? oldRecord : null,
+    widget_focus_changed: value.widget_focus_changed === true,
   };
 }
 
@@ -298,6 +313,7 @@ async function beginNotifyEvent(
       ? Date.parse(existing.updated_at)
       : Number.NaN;
     const canReclaim = existingStatus === 'internal-error'
+      || existingStatus === 'provider-unavailable'
       || (existingStatus === 'processing'
         && Number.isFinite(existingUpdatedAtMs)
         && Date.now() - existingUpdatedAtMs >= STALE_PROCESSING_RECLAIM_MS);
@@ -403,7 +419,7 @@ async function loadNotifyThrottle(
 ): Promise<WidgetNotifyThrottleRow | null> {
   const { data, error } = await client
     .from('widget_notify_throttle')
-    .select('last_notified_at')
+    .select('user_id,last_notified_at,last_summary_version,last_event_id,updated_at')
     .eq('user_id', userId)
     .limit(1);
 
@@ -464,25 +480,114 @@ function shouldBypassNotifyWindow(payload: DatabaseWebhookPayload): boolean {
   return false;
 }
 
-async function upsertNotifyThrottle(
+async function claimNotifyThrottle(
+  client: ReturnType<typeof createServiceRoleClient>,
+  userId: string,
+  webhookId: string,
+  summaryCursor: string | null,
+  nowIso: string,
+  existing: WidgetNotifyThrottleRow | null,
+): Promise<NotifyThrottleClaim> {
+  const claimPatch = {
+    last_notified_at: nowIso,
+    last_summary_version: summaryCursor,
+    last_event_id: webhookId,
+    updated_at: nowIso,
+  };
+  if (existing) {
+    if (typeof existing.updated_at !== 'string' || existing.updated_at.length === 0) {
+      throw new Error('loadNotifyThrottle returned a row without updated_at');
+    }
+    const { data, error } = await client
+      .from('widget_notify_throttle')
+      .update(claimPatch)
+      .eq('user_id', userId)
+      .eq('updated_at', existing.updated_at)
+      .select('user_id');
+    if (error) {
+      throw new Error(`claimNotifyThrottle update failed: ${error.message}`);
+    }
+    return Array.isArray(data) && data.length > 0
+      ? { kind: 'claimed', previous: existing }
+      : { kind: 'throttled', retryAfterSeconds: NOTIFY_WINDOW_SECONDS };
+  }
+
+  const { data, error } = await client
+    .from('widget_notify_throttle')
+    .insert({ user_id: userId, ...claimPatch })
+    .select('user_id');
+  if (error?.code === '23505') {
+    return { kind: 'throttled', retryAfterSeconds: NOTIFY_WINDOW_SECONDS };
+  }
+  if (error) {
+    throw new Error(`claimNotifyThrottle insert failed: ${error.message}`);
+  }
+  return Array.isArray(data) && data.length > 0
+    ? { kind: 'claimed', previous: null }
+    : { kind: 'throttled', retryAfterSeconds: NOTIFY_WINDOW_SECONDS };
+}
+
+async function commitNotifyThrottleBestEffort(
   client: ReturnType<typeof createServiceRoleClient>,
   userId: string,
   webhookId: string,
   summaryCursor: string | null,
   nowIso: string,
 ): Promise<void> {
-  const { error } = await client
-    .from('widget_notify_throttle')
-    .upsert({
-      user_id: userId,
-      last_notified_at: nowIso,
-      last_summary_version: summaryCursor,
-      last_event_id: webhookId,
-      updated_at: nowIso,
+  try {
+    const { error } = await client
+      .from('widget_notify_throttle')
+      .update({
+        last_summary_version: summaryCursor,
+        updated_at: nowIso,
+      })
+      .eq('user_id', userId)
+      .eq('last_event_id', webhookId);
+    if (error) throw new Error(error.message);
+  } catch {
+    logWidgetEvent('widget_notify_throttle_persist_failed', {
+      userId,
+      webhookId,
+      reason: 'throttle-persist-failed',
     });
+  }
+}
 
-  if (error) {
-    throw new Error(`upsertNotifyThrottle failed: ${error.message}`);
+async function releaseNotifyThrottleBestEffort(
+  client: ReturnType<typeof createServiceRoleClient>,
+  userId: string,
+  webhookId: string,
+  claim: NotifyThrottleClaim | null,
+): Promise<void> {
+  if (claim?.kind !== 'claimed') return;
+  try {
+    let error: { message?: string } | null = null;
+    if (claim.previous) {
+      const result = await client
+        .from('widget_notify_throttle')
+        .update({
+          last_notified_at: claim.previous.last_notified_at,
+          last_summary_version: claim.previous.last_summary_version ?? null,
+          last_event_id: claim.previous.last_event_id ?? null,
+        })
+        .eq('user_id', userId)
+        .eq('last_event_id', webhookId);
+      error = result.error;
+    } else {
+      const result = await client
+        .from('widget_notify_throttle')
+        .delete()
+        .eq('user_id', userId)
+        .eq('last_event_id', webhookId);
+      error = result.error;
+    }
+    if (error) throw new Error(error.message);
+  } catch {
+    logWidgetEvent('widget_notify_throttle_release_failed', {
+      userId,
+      webhookId,
+      reason: 'throttle-release-failed',
+    });
   }
 }
 
@@ -511,7 +616,43 @@ async function loadActiveAndroidDevices(
     .slice(0, WIDGET_NOTIFY_DEVICE_LIMIT);
 }
 
-Deno.serve(async (req) => {
+interface RejectedPushTokenCleanup {
+  invalidatedTokenCount: number;
+  cleanupFailed: boolean;
+}
+
+async function clearRejectedPushTokens(
+  client: ReturnType<typeof createServiceRoleClient>,
+  userId: string,
+  devices: readonly WidgetDeviceRow[],
+): Promise<RejectedPushTokenCleanup> {
+  if (devices.length === 0) return { invalidatedTokenCount: 0, cleanupFailed: false };
+
+  try {
+    const candidates = await Promise.all(devices.map(async (device) => ({
+      device_id: device.id,
+      binding_generation: device.binding_generation,
+      token_sha256: await sha256Hex(device.push_token as string),
+    })));
+    const { data, error } = await client.rpc<number>('clear_widget_push_tokens_if_current', {
+      p_user_id: userId,
+      p_candidates: candidates,
+    });
+    if (error) {
+      console.error('widget-notify push token cleanup failed', error.code);
+      return { invalidatedTokenCount: 0, cleanupFailed: true };
+    }
+    return {
+      invalidatedTokenCount: typeof data === 'number' ? data : 0,
+      cleanupFailed: false,
+    };
+  } catch (_error) {
+    console.error('widget-notify push token cleanup failed');
+    return { invalidatedTokenCount: 0, cleanupFailed: true };
+  }
+}
+
+serveWithSentry('widget-notify', async (req) => {
   const origin = req.headers.get('Origin');
   const corsHeaders = getCorsHeaders(origin, 'POST, OPTIONS');
   const responseHeaders = withPrivateNoStoreHeaders(corsHeaders);
@@ -561,9 +702,8 @@ Deno.serve(async (req) => {
   // - BlackBox: { directNotify: true, table: 'black_box_entries', entryId: string,
   //               webhookId: string, updatedAt?: string }
   //
-  // 安全与幂等：verifyJwtUser 确认 token 合法后取 user.id 作为事件主体；webhookId 走与
-  // DB 触发路径同一张 widget_notify_events 唯一约束表，天然去重（若 pg_net 后到达，会被
-  // kind='duplicate' 走掉）。
+  // JWT verification supplies the owner. Retries reuse their transport's event ID;
+  // direct and database events generated for a single write have different IDs.
   const usesStandardWebhookHeaders = hasStandardWebhookHeaders(req);
   const hasBearer = Boolean(req.headers.get('Authorization'));
   let directNotifyUserId: string | null = null;
@@ -747,9 +887,10 @@ Deno.serve(async (req) => {
       }, responseHeaders, 202);
     }
 
-    const throttleRow = await loadNotifyThrottle(client, userId);
+    const committedFocusChange = isCommittedActiveFocusChange(notifySource, payload);
+    const throttleBypass = committedFocusChange || shouldBypassNotifyWindow(payload);
+    const throttleRow = throttleBypass ? null : await loadNotifyThrottle(client, userId);
     const nowMs = Date.now();
-    const throttleBypass = shouldBypassNotifyWindow(payload);
     if (!throttleBypass && isWithinNotifyWindow(throttleRow?.last_notified_at, nowMs)) {
       await finishNotifyEvent(client, webhookId, 'throttled', userId, summaryCursor);
       logWidgetEvent('widget_push_dirty_dropped', {
@@ -773,6 +914,7 @@ Deno.serve(async (req) => {
         status: 'skipped',
         reason: 'push-provider-unavailable',
         code: 'PUSH_PROVIDER_UNAVAILABLE',
+        retryable: false,
         webhookId,
         userId: redactId(userId),
       }, responseHeaders, 202);
@@ -844,7 +986,32 @@ Deno.serve(async (req) => {
       }
     }
 
-    await upsertNotifyThrottle(client, userId, webhookId, summaryCursor, nowIso);
+    let notifyThrottleClaim: NotifyThrottleClaim | null = null;
+    if (!throttleBypass) {
+      notifyThrottleClaim = await claimNotifyThrottle(
+        client,
+        userId,
+        webhookId,
+        summaryCursor,
+        nowIso,
+        throttleRow,
+      );
+      if (notifyThrottleClaim.kind === 'throttled') {
+        await finishNotifyEvent(client, webhookId, 'throttled', userId, summaryCursor);
+        logWidgetEvent('widget_push_dirty_dropped', {
+          userId,
+          webhookId,
+          reason: 'deduped-within-window',
+        });
+        return jsonResponse({
+          status: 'skipped',
+          reason: 'deduped-within-window',
+          webhookId,
+          userId: redactId(userId),
+          windowSeconds: NOTIFY_WINDOW_SECONDS,
+        }, responseHeaders, 202);
+      }
+    }
 
     const serviceAccount = loadFcmServiceAccount();
     if (!serviceAccount) {
@@ -855,6 +1022,7 @@ Deno.serve(async (req) => {
         hasClientEmail: Boolean(Deno.env.get('FCM_CLIENT_EMAIL')?.trim()),
         hasPrivateKey: Boolean(Deno.env.get('FCM_PRIVATE_KEY')?.trim()),
       };
+      await releaseNotifyThrottleBestEffort(client, userId, webhookId, notifyThrottleClaim);
       await finishNotifyEvent(client, webhookId, 'accepted-dry-run', userId, summaryCursor);
       logWidgetEvent('widget_push_dirty_sent', {
         userId,
@@ -875,7 +1043,17 @@ Deno.serve(async (req) => {
     try {
       accessToken = await getFcmAccessToken(serviceAccount);
     } catch (tokenError) {
-      await finishNotifyEvent(client, webhookId, 'fanout-failed', userId, summaryCursor);
+      await releaseNotifyThrottleBestEffort(client, userId, webhookId, notifyThrottleClaim);
+      const retryable = tokenError instanceof FcmOAuthTokenError ? tokenError.retryable : true;
+      const oauthStatusCode = tokenError instanceof FcmOAuthTokenError ? tokenError.statusCode : null;
+      const retryAfterSeconds = retryable ? 15 : 0;
+      await finishNotifyEvent(
+        client,
+        webhookId,
+        retryable ? 'provider-unavailable' : 'fanout-failed',
+        userId,
+        summaryCursor,
+      );
       logWidgetEvent('widget_push_dirty_dropped', {
         userId,
         webhookId,
@@ -883,60 +1061,106 @@ Deno.serve(async (req) => {
         extra: {
           deliveryMode: 'fcm-v1',
           phase: 'oauth-token',
-          message: tokenError instanceof Error ? tokenError.message.slice(0, 200) : 'unknown',
+          oauthStatusCode,
+          retryable,
         },
       });
       return jsonResponse({
-        status: 'skipped',
+        status: retryable ? 'retryable-failure' : 'skipped',
         reason: 'push-provider-unavailable',
         code: 'PUSH_PROVIDER_UNAVAILABLE',
+        message: retryable
+          ? 'Widget push provider is temporarily unavailable'
+          : 'Widget push provider configuration is unavailable',
+        retryable,
+        ...(retryable ? { retryAfterSeconds } : {}),
         webhookId,
         userId: redactId(userId),
-      }, responseHeaders, 202);
+      }, responseHeaders, retryable ? 503 : 202, retryable ? { 'Retry-After': String(retryAfterSeconds) } : undefined);
     }
 
-    const fanoutResults = await mapWithConcurrency(
+    const sendWidgetDirty = async (
+      device: WidgetDeviceRow,
+      accessTokenForSend: string,
+    ) => {
+      const focusHintForDevice = buildFocusHintPayload({
+        source: notifySource,
+        payload,
+        eventId: webhookId,
+        deviceId: device.id,
+        bindingGeneration: device.binding_generation,
+      });
+      return sendFcmDataPush({
+        account: serviceAccount,
+        accessToken: accessTokenForSend,
+        deviceToken: device.push_token as string,
+        data: {
+          webhookId,
+          type: 'widget_dirty',
+          table: payload.table,
+          eventType: payload.type,
+          summaryCursor: summaryCursor ?? '',
+          action: 'widget-refresh',
+          ...(focusHintForDevice ? focusHintForDevice : {}),
+        },
+      });
+    };
+    let fanoutResults = await mapWithConcurrency(
       eligibleDevices,
       WIDGET_NOTIFY_FCM_CONCURRENCY,
-      async (device) => {
-        const focusHintForDevice = buildFocusHintPayload({
-          source: notifySource,
-          payload,
-          eventId: webhookId,
-          deviceId: device.id,
-          bindingGeneration: device.binding_generation,
+      async (device) => ({ device, result: await sendWidgetDirty(device, accessToken) }),
+    );
+    const unauthorizedDeviceIds = new Set(
+      fanoutResults
+        .filter(({ result }) => !result.ok && result.statusCode === 401)
+        .map(({ device }) => device.id),
+    );
+    let refreshedOAuthRetryable = false;
+    if (unauthorizedDeviceIds.size > 0) {
+      invalidateFcmAccessTokenCache();
+      try {
+        const refreshedAccessToken = await getFcmAccessToken(serviceAccount);
+        const retried = await mapWithConcurrency(
+          eligibleDevices.filter(device => unauthorizedDeviceIds.has(device.id)),
+          WIDGET_NOTIFY_FCM_CONCURRENCY,
+          async (device) => ({ device, result: await sendWidgetDirty(device, refreshedAccessToken) }),
+        );
+        const retriedByDevice = new Map(retried.map(entry => [entry.device.id, entry]));
+        fanoutResults = fanoutResults.map(entry => retriedByDevice.get(entry.device.id) ?? entry);
+        logWidgetEvent('widget_notify_access_token_refreshed', {
+          userId,
+          webhookId,
+          extra: { retriedDeviceCount: retried.length },
         });
-        const result = await sendFcmDataPush({
-          account: serviceAccount,
-          accessToken,
-          deviceToken: device.push_token as string,
-          data: {
-            webhookId,
-            type: 'widget_dirty',
-            table: payload.table,
-            eventType: payload.type,
-            summaryCursor: summaryCursor ?? '',
-            action: 'widget-refresh',
-            ...(focusHintForDevice ? focusHintForDevice : {}),
+      } catch (refreshError) {
+        refreshedOAuthRetryable = refreshError instanceof FcmOAuthTokenError
+          ? refreshError.retryable
+          : true;
+        logWidgetEvent('widget_notify_access_token_refresh_failed', {
+          userId,
+          webhookId,
+          reason: refreshedOAuthRetryable ? 'push-provider-unavailable' : 'push-provider-config-error',
+          extra: {
+            oauthStatusCode: refreshError instanceof FcmOAuthTokenError
+              ? refreshError.statusCode
+              : null,
+            retryable: refreshedOAuthRetryable,
           },
         });
-        return { device, result };
-      },
-    );
-
-    // 清理失效 token：unregistered / invalid-token 触发 push_token 置空。
-    const invalidDeviceIds = fanoutResults
-      .filter(({ result }) => !result.ok && (result.failure === 'unregistered' || result.failure === 'invalid-token'))
-      .map(({ device }) => device.id);
-    if (invalidDeviceIds.length > 0) {
-      const { error: clearTokenError } = await client
-        .from('widget_devices')
-        .update({ push_token: null })
-        .in('id', invalidDeviceIds);
-      if (clearTokenError) {
-        console.error('widget-notify invalidate push_token failed', clearTokenError);
       }
     }
+
+    // 清理失效 token：unregistered / invalid-token 触发 push_token 置空。
+    const rejectedRegistrations = fanoutResults.filter(
+      ({ result }) => !result.ok && (result.failure === 'unregistered' || result.failure === 'invalid-token'),
+    );
+    const pushTokenCleanup = await clearRejectedPushTokens(
+      client,
+      userId,
+      rejectedRegistrations.map(({ device }) => device),
+    );
+    const invalidatedTokenCount = pushTokenCleanup.invalidatedTokenCount;
+    const cleanupFailed = pushTokenCleanup.cleanupFailed;
 
     const successCount = fanoutResults.filter(({ result }) => result.ok).length;
     const failureByReason = fanoutResults.reduce<Record<string, number>>((acc, { result }) => {
@@ -949,10 +1173,27 @@ Deno.serve(async (req) => {
     const failureByReasonJson = JSON.stringify(failureByReason);
 
     const anySuccess = successCount > 0;
-    const finalStatus: WidgetNotifyStatus = anySuccess ? 'accepted-fanout' : 'fanout-failed';
+    const retryableProviderFailure = refreshedOAuthRetryable || fanoutResults.some(({ result }) =>
+      !result.ok && (result.failure === 'provider-unavailable'
+        || result.failure === 'provider-quota-exceeded'));
+    const quotaLimited = fanoutResults.some(({ result }) =>
+      !result.ok && result.failure === 'provider-quota-exceeded');
+    const retryAfterSeconds = retryableProviderFailure ? (quotaLimited ? 60 : 15) : 0;
+    const finalStatus: WidgetNotifyStatus = retryableProviderFailure
+      ? 'provider-unavailable'
+      : anySuccess
+        ? 'accepted-fanout'
+        : 'fanout-failed';
+    if (notifyThrottleClaim) {
+      if (anySuccess && !retryableProviderFailure) {
+        await commitNotifyThrottleBestEffort(client, userId, webhookId, summaryCursor, new Date().toISOString());
+      } else {
+        await releaseNotifyThrottleBestEffort(client, userId, webhookId, notifyThrottleClaim);
+      }
+    }
     await finishNotifyEvent(client, webhookId, finalStatus, userId, summaryCursor);
 
-    if (anySuccess) {
+    if (anySuccess && !retryableProviderFailure) {
       logWidgetEvent('widget_push_dirty_sent', {
         userId,
         webhookId,
@@ -961,7 +1202,8 @@ Deno.serve(async (req) => {
           deliveryMode: 'fcm-v1',
           successCount,
           failureCount: eligibleDevices.length - successCount,
-          invalidatedTokenCount: invalidDeviceIds.length,
+          invalidatedTokenCount,
+          cleanupFailed,
           suppressedDeviceCount: suppressedDecisions.length,
           failureByReasonJson,
         },
@@ -974,28 +1216,46 @@ Deno.serve(async (req) => {
         eligibleDeviceCount: eligibleDevices.length,
         successCount,
         failureCount: eligibleDevices.length - successCount,
+        invalidatedTokenCount,
+        cleanupFailed,
       }, responseHeaders, 202);
     }
 
     logWidgetEvent('widget_push_dirty_dropped', {
       userId,
       webhookId,
-      reason: 'push-provider-unavailable',
+      reason: retryableProviderFailure ? 'push-provider-unavailable' : 'fanout-failed',
       extra: {
         deliveryMode: 'fcm-v1',
         failureByReasonJson,
         eligibleDeviceCount: eligibleDevices.length,
+        successCount,
+        failureCount: eligibleDevices.length - successCount,
+        invalidatedTokenCount,
+        cleanupFailed,
         suppressedDeviceCount: suppressedDecisions.length,
+        retryable: retryableProviderFailure,
       },
     });
     return jsonResponse({
-      status: 'skipped',
-      reason: 'fanout-failed',
+      status: retryableProviderFailure ? 'retryable-failure' : 'skipped',
+      reason: retryableProviderFailure ? 'push-provider-unavailable' : 'fanout-failed',
       code: 'PUSH_PROVIDER_UNAVAILABLE',
+      message: retryableProviderFailure
+        ? 'Widget push provider is temporarily unavailable'
+        : 'Widget push provider rejected every device token',
+      retryable: retryableProviderFailure,
+      ...(retryableProviderFailure ? { retryAfterSeconds } : {}),
       webhookId,
       userId: redactId(userId),
       failureByReason,
-    }, responseHeaders, 202);
+      eligibleDeviceCount: eligibleDevices.length,
+      successCount,
+      failureCount: eligibleDevices.length - successCount,
+      invalidatedTokenCount,
+      cleanupFailed,
+    }, responseHeaders, retryableProviderFailure ? 503 : 202,
+    retryableProviderFailure ? { 'Retry-After': String(retryAfterSeconds) } : undefined);
   } catch (error) {
     try {
       await finishNotifyEvent(client, webhookId, 'internal-error', userId, summaryCursor);
@@ -1011,6 +1271,9 @@ Deno.serve(async (req) => {
       userId: redactId(userId),
       error: error instanceof Error ? error.message : String(error),
     });
-    return jsonResponse({ error: 'Internal webhook processing error', code: 'INTERNAL_ERROR' }, responseHeaders, 500);
+    return withSentryFailure(
+      jsonResponse({ error: 'Internal webhook processing error', code: 'INTERNAL_ERROR' }, responseHeaders, 500),
+      error,
+    );
   }
 });

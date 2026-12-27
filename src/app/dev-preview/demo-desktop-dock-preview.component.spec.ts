@@ -29,6 +29,25 @@ describe('desktop Dock real component memory preview',()=>{
       if(state==='planner' || state==='planner-complete') expect(view.debugElement.query(By.directive(DockPlannerQuickEditPanelComponent))).not.toBeNull();
     }finally{view.destroy();}
   });
+  it('lets the open wait menu escape the current card and restores clipping after selection', async () => {
+    const view = await render('wait-presets');
+    try {
+      const card = view.nativeElement.querySelector('.console-card.is-focus') as HTMLElement;
+      const preset = card.querySelector('[data-testid=dock-v3-wait-preset]') as HTMLButtonElement;
+      const entryId = view.componentInstance.memory.focusingEntry()?.taskId;
+      expect(entryId).toBeDefined();
+      expect(card.classList.contains('has-open-wait-menu')).toBe(true);
+      preset.click();
+      view.detectChanges();
+      const entry = view.componentInstance.memory.entries().find(item => item.taskId === entryId);
+      expect(entry?.status).toBe('suspended_waiting');
+      expect(entry?.waitMinutes).toBe(5);
+      expect(view.nativeElement.querySelector('.has-open-wait-menu')).toBeNull();
+    } finally {
+      view.destroy();
+    }
+  });
+
   it('real console complete/wait/load callbacks update local entries without browser storage',async()=>{
     const write=vi.spyOn(Storage.prototype,'setItem');const view=await render();try{
       const console=view.debugElement.query(By.directive(DockConsoleStackComponent)).componentInstance as DockConsoleStackComponent;

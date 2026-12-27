@@ -11,6 +11,7 @@ import {
 import {
   buildSupabaseKeysetOrFilter,
   fetchAllSupabaseKeysetPagesByCursor,
+  fetchAllSupabaseNullableKeysetPages,
   isSupabaseKeysetCursorAfter,
   supabaseKeysetCursorKey,
   type SupabaseKeysetCursor,
@@ -236,20 +237,17 @@ export class TaskRepositoryService {
     if (!this.supabase.isConfigured) return [];
 
     // 【P2-4 修复】使用具体字段替代 select('*')
-    const { data, error } = await fetchAllSupabaseKeysetPagesByCursor<
-      ConnectionRow,
-      SupabaseKeysetCursor
-    >((cursor) => {
+    const { data, error } = await fetchAllSupabaseNullableKeysetPages<ConnectionRow>((cursor) => {
       let query = this.supabase.client()
         .from('connections')
         .select(FIELD_SELECT_CONFIG.CONNECTION_FULL_FIELDS)
         .eq('project_id', projectId)
         .is('deleted_at', null);
-      if (cursor) query = query.or(buildSupabaseKeysetOrFilter(cursor));
+      if (cursor) query = query.or(buildSupabaseKeysetOrFilter(cursor, true));
       return query
         .order('updated_at', { ascending: true })
         .order('id', { ascending: true });
-    }, { readCursor: readUpdatedAtIdCursor, cursorKey: supabaseKeysetCursorKey, isCursorAfter: isSupabaseKeysetCursorAfter });
+    }, { includeNullUpdatedAt: true });
 
     if (error) {
       this.logger.error('Failed to load connections', error);

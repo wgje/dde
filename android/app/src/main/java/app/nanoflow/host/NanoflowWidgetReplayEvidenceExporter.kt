@@ -63,6 +63,7 @@ internal object NanoflowWidgetReplayEvidenceExporter {
   private val json = Json {
     encodeDefaults = true
     prettyPrint = false
+    ignoreUnknownKeys = true
   }
 
   suspend fun exportIfNeeded(context: Context): File? = exportMutex.withLock {
@@ -127,18 +128,20 @@ internal object NanoflowWidgetReplayEvidenceExporter {
           corruptSegments = corruptSegments.values.toList(),
           ownerGroups = groups,
         )
-        writeAtomic(target, json.encodeToString(NanoflowWidgetReplayEvidencePartialExport.serializer(), payload))
-        NanoflowWidgetTelemetry.info(
-          "widget_replay_evidence_exported_partial",
-          mapOf(
-            "file" to target.name,
-            "groupCount" to groups.size,
-            "liveCount" to live.size,
-            "archiveCount" to archive.size,
-            "corruptCount" to corruptSegments.size,
-            "archiveState" to summary.state,
-          ),
-        )
+        if (!hasSamePartialContent(target, payload)) {
+          writeAtomic(target, json.encodeToString(NanoflowWidgetReplayEvidencePartialExport.serializer(), payload))
+          NanoflowWidgetTelemetry.info(
+            "widget_replay_evidence_exported_partial",
+            mapOf(
+              "file" to target.name,
+              "groupCount" to groups.size,
+              "liveCount" to live.size,
+              "archiveCount" to archive.size,
+              "corruptCount" to corruptSegments.size,
+              "archiveState" to summary.state,
+            ),
+          )
+        }
         return@withContext target
       }
 
@@ -148,20 +151,22 @@ internal object NanoflowWidgetReplayEvidenceExporter {
         activeBindingGeneration = binding?.bindingGeneration,
         ownerGroups = groups,
       )
-      writeAtomic(target, json.encodeToString(NanoflowWidgetReplayEvidenceExport.serializer(), payload))
+      if (!hasSameCompleteContent(target, payload)) {
+        writeAtomic(target, json.encodeToString(NanoflowWidgetReplayEvidenceExport.serializer(), payload))
+        NanoflowWidgetTelemetry.info(
+          "widget_replay_evidence_exported",
+          mapOf(
+            "file" to target.name,
+            "groupCount" to groups.size,
+            "liveCount" to live.size,
+            "archiveCount" to archive.size,
+            "retiredCount" to allEvents.count { it.status == NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER },
+            "needsReviewCount" to allEvents.count { it.status == "needs-review" },
+          ),
+        )
+      }
       // A successful complete export supersedes an older partial support file.
       runCatching { File(appContext.filesDir, PARTIAL_FILE_NAME).delete() }
-      NanoflowWidgetTelemetry.info(
-        "widget_replay_evidence_exported",
-        mapOf(
-          "file" to target.name,
-          "groupCount" to groups.size,
-          "liveCount" to live.size,
-          "archiveCount" to archive.size,
-          "retiredCount" to allEvents.count { it.status == NANOFLOW_WIDGET_REPLAY_RETIRED_OWNER },
-          "needsReviewCount" to allEvents.count { it.status == "needs-review" },
-        ),
-      )
       target
     }
   }
@@ -174,6 +179,28 @@ internal object NanoflowWidgetReplayEvidenceExporter {
     } catch (_: Throwable) {
       // Diagnostic export is best-effort and must not change the business result.
     }
+  }
+
+  private fun hasSamePartialContent(
+    target: File,
+    payload: NanoflowWidgetReplayEvidencePartialExport,
+  ): Boolean = hasSameContent(target) { raw ->
+    json.decodeFromString(NanoflowWidgetReplayEvidencePartialExport.serializer(), raw)
+      .copy(generatedAtMs = 0) == payload.copy(generatedAtMs = 0)
+  }
+
+  private fun hasSameCompleteContent(
+    target: File,
+    payload: NanoflowWidgetReplayEvidenceExport,
+  ): Boolean = hasSameContent(target) { raw ->
+    json.decodeFromString(NanoflowWidgetReplayEvidenceExport.serializer(), raw)
+      .copy(generatedAtMs = 0) == payload.copy(generatedAtMs = 0)
+  }
+
+  private inline fun hasSameContent(target: File, matches: (String) -> Boolean): Boolean {
+    if (!target.isFile) return false
+    val raw = runCatching { target.readText() }.getOrNull() ?: return false
+    return runCatching { matches(raw) }.getOrDefault(false)
   }
 
   private fun writeAtomic(target: File, text: String) {

@@ -16,7 +16,7 @@ const body = (name: string): string => bodies(migration, name).at(-1) ?? '';
 // production upgrade. Dynamic 011 patches preserve these declarations; terminal
 // init uses their tested static postimages rather than replaying the patch twice.
 const reviewedTerminalBodies: Record<string, string> = {
-  sync_upsert_focus_session: 'e4d3b628b8b6cde57b36f73edd9bd7c7',
+  sync_upsert_focus_session: 'f06dcfb0cbd77fab18597d884b9b7dfe',
   sync_upsert_routine_task: '98f34e7abe6b655c396803aa7a1f22b3',
   sync_upsert_user_preferences: 'e5c76546b7ee44482286ef677ab17237',
 };
@@ -39,6 +39,15 @@ describe('sync replay identity forward convergence', () => {
     const productionResolver = bodies(read('supabase/migrations/20261123115247_restore_sync_increment_routine_completion.sql'), 'sync_resolve_operation_replay')[0];
     expect(hash(productionResolver)).toBe('844c0645856e4cbe270027e659b09bcf');
     expect(allowed).toContain(hash(productionResolver));
+  });
+
+  it('binds the guarded Focus revision migration to the same terminal RPC body', () => {
+    const upgrade = read('supabase/migrations/20261225160000_widget_focus_session_base_revision.sql');
+    const name = 'sync_upsert_focus_session';
+    const terminal = bodies(read('scripts/init-supabase.sql'), name).at(-1);
+    expect(bodies(upgrade, name)).toEqual([terminal]);
+    expect(upgrade).toContain(reviewedTerminalBodies[name]);
+    expect(upgrade).toContain('e4d3b628b8b6cde57b36f73edd9bd7c7');
   });
 
   it('requires an explicit UNKNOWN return before a legacy result can be replayed', () => {

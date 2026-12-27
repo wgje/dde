@@ -161,7 +161,11 @@ export function createOfflineSyncCommandEnvelopeDispatcher(
       operationId: command.operationId,
       command: command as unknown as Record<string, unknown>,
     });
-    if (ingest.status !== 'accepted-shadow' && !isAppliedRpcResult(ingest)) {
+    // Repeat submissions can return reconciliation metadata directly from ingest.
+    // Read back the stored envelope before acting on a Focus dependency result.
+    const focusReconciliation = command.entityType === 'focus_session'
+      && ingest.domainApplyStatus === 'reconciliation-pending';
+    if (ingest.status !== 'accepted-shadow' && !isAppliedRpcResult(ingest) && !focusReconciliation) {
       return toReplayDispatchOutcome(ingest);
     }
     if (!client.getOfflineCommandStatus) {
@@ -175,9 +179,13 @@ export function createOfflineSyncCommandEnvelopeDispatcher(
     const binding = offlineSyncCommandReceiptBinding(command, confirmation);
     const domain = offlineSyncCommandDomainReceipt(command, confirmation);
     const success = domain.applied && binding === 'matched';
+    const requiresBinding = claimsAppliedOfflineSyncCommand(confirmation)
+      || isFocusBaseRevisionConflict(domain.decision)
+      || domain.decision === 'focus-base-operation-pending'
+      || domain.decision === 'focus-base-operation-retry-exhausted';
     return {
       success,
-      decision: claimsAppliedOfflineSyncCommand(confirmation) && binding !== 'matched' ? binding : domain.decision,
+      decision: requiresBinding && binding !== 'matched' ? binding : domain.decision,
       rawResponse: { ingest: ingest.raw, confirmation: confirmation.raw },
       ...(!success || confirmation.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: confirmation.serverUpdatedAt }),
     };
@@ -193,6 +201,10 @@ export function reconcileOfflineSyncCommandReceipt(
   if (offlineSyncCommandReceiptBinding(command, status) !== 'matched') return 'unknown';
   const domain = offlineSyncCommandDomainReceipt(command, status);
   if (domain.applied) return 'settled';
+  // Replaying the same Focus command cannot change its original base revision.
+  if (isFocusBaseRevisionConflict(domain.decision)
+    || domain.decision === 'focus-base-operation-retry-exhausted'
+    || domain.decision === 'focus-revision-commit-unverified') return 'unknown';
   return domain.decision === 'domain-apply-status-unavailable' || domain.decision === 'domain-apply-result-unverified'
     ? 'unknown' : 'replay';
 }
@@ -215,11 +227,30 @@ function offlineSyncDomainFailureDecision(receipt: SyncRpcResult): string {
   return failure['retryable'] !== false && retryableState ? 'domain-apply-retryable' : 'domain-apply-terminal';
 }
 
+function isFocusBaseRevisionConflict(reason: unknown): reason is string {
+  return reason === 'focus-base-revision-required' || reason === 'focus-base-revision-changed'
+    || reason === 'focus-base-revision-invalid';
+}
+
 function offlineSyncPendingDomainDecision(command: OfflineSyncCommandEnvelope, receipt: SyncRpcResult): string {
   const raw = asRecord(receipt.raw);
   const result = asRecord(receipt.domainApplyResult === undefined
     ? raw['domainApplyResult'] ?? raw['domain_apply_result'] : receipt.domainApplyResult);
-  if (result['reason'] !== 'operation_in_progress' || result['operation_id'] !== command.operationId) {
+  const reason = result['reason'];
+  if (command.entityType === 'focus_session' && result['operation_id'] === command.operationId
+    && result['focus_session_id'] === command.entityId) {
+    if (isFocusBaseRevisionConflict(reason)) return reason;
+    if (reason === 'focus-base-operation-pending' && result['retryable'] === true) {
+      if (raw['domainRetryable'] === true) return reason;
+      const attempts = raw['domainAttemptCount'];
+      const limit = raw['domainRetryLimit'];
+      if (raw['domainRetryable'] === false && typeof attempts === 'number' && typeof limit === 'number'
+        && Number.isSafeInteger(attempts) && Number.isSafeInteger(limit) && limit > 0 && attempts >= limit) {
+        return 'focus-base-operation-retry-exhausted';
+      }
+    }
+  }
+  if (reason !== 'operation_in_progress' || result['operation_id'] !== command.operationId) {
     return 'domain-apply-result-unverified';
   }
   const retryable = raw['domainRetryable'] ?? result['retryable'];
@@ -245,10 +276,8 @@ function offlineSyncCommandDomainReceipt(
   if (!isAppliedRpcResult(receipt)) return { applied: false, decision: 'domain-apply-result-unverified' };
   const raw = asRecord(receipt.raw);
   const results = [receipt.domainApplyResult, raw['domainApplyResult'], raw['domain_apply_result']].map(asRecord);
-  if (receipt.stalePayload === true || raw['stale_payload'] === true
-    || results.some(result => result['stale_payload'] === true || result['stalePayload'] === true)) {
-    return { applied: false, decision: 'stale-payload' };
-  }
+  const proofFailure = unverifiedAppliedDomainDecision(command, receipt, raw, results);
+  if (proofFailure !== null) return { applied: false, decision: proofFailure };
   const result = asRecord(receipt.domainApplyResult === undefined
     ? raw['domainApplyResult'] ?? raw['domain_apply_result'] : receipt.domainApplyResult);
   const malformedStale = ['stale_payload', 'stalePayload'].some(key =>
@@ -269,6 +298,40 @@ function offlineSyncCommandDomainReceipt(
     }
   }
   return { applied: true, decision: domainStatus };
+}
+
+function hasFocusRevisionCommitProof(
+  receipt: SyncRpcResult,
+  raw: Record<string, unknown>,
+  results: readonly Record<string, unknown>[],
+): boolean {
+  return receipt.focusRevisionCommitted === true
+    || raw['focus_revision_committed'] === true
+    || results.some(result => result['focus_revision_committed'] === true);
+}
+function unverifiedAppliedDomainDecision(
+  command: OfflineSyncCommandEnvelope,
+  receipt: SyncRpcResult,
+  raw: Record<string, unknown>,
+  results: readonly Record<string, unknown>[],
+): string | null {
+  if (receipt.stalePayload === true || raw['stale_payload'] === true
+    || results.some(result => result['stale_payload'] === true || result['stalePayload'] === true)) {
+    return 'stale-payload';
+  }
+  if (focusCommandRequiresRevisionCommit(command)
+    && !hasFocusRevisionCommitProof(receipt, raw, results)) {
+    return 'focus-revision-commit-unverified';
+  }
+  return null;
+}
+function focusCommandRequiresRevisionCommit(command: OfflineSyncCommandEnvelope): boolean {
+  if (command.entityType !== 'focus_session') return false;
+  if (Object.hasOwn(command, 'baseUpdatedAt') && command.baseUpdatedAt !== undefined) return true;
+  const patch = asRecord(command.normalizedResultPatch);
+  const record = asRecord(patch['focusSession'] ?? patch['focus_session'] ?? patch['record'] ?? patch);
+  return ['baseUpdatedAt', 'base_updated_at', 'baseOperationId', 'base_operation_id']
+    .some(key => Object.hasOwn(record, key));
 }
 
 function offlineSyncCommandReceiptBinding(
@@ -497,7 +560,7 @@ export function createOfflineSyncCommandRpcDispatchers(
     const record = readFocusSession(command);
     if (!record) return null;
     const result = await client.upsertFocusSession({ operationId: command.operationId, record });
-    return toReplayDispatchOutcome(result);
+    return toFocusRevisionAwareReplayDispatchOutcome(command, result);
   };
   const routineTask = async (command: OfflineSyncCommandEnvelope): Promise<OfflineSyncCommandReplayDispatchOutcome | null> => {
     const task = readRoutineTask(command);
@@ -564,6 +627,16 @@ function toReplayDispatchOutcome(result: SyncRpcResult): OfflineSyncCommandRepla
   };
 }
 
+function toFocusRevisionAwareReplayDispatchOutcome(
+  command: OfflineSyncCommandEnvelope,
+  result: SyncRpcResult,
+): OfflineSyncCommandReplayDispatchOutcome {
+  const outcome = toReplayDispatchOutcome(result);
+  if (!outcome.success) return outcome;
+  const raw = asRecord(result.raw);
+  const failure = unverifiedAppliedDomainDecision(command, result, raw, [asRecord(result.domainApplyResult)]);
+  return failure === null ? outcome : { ...outcome, success: false, decision: 'focus-revision-commit-unverified' };
+}
 /** A task delete with any skipped ID is not an acknowledged offline command. */
 function toTaskDeleteReplayOutcome(
   result: SyncRpcResult,
@@ -608,13 +681,25 @@ function readFocusSession(command: OfflineSyncCommandEnvelope): FocusSessionReco
   const patch = readPatchRecord(command, ['focusSession', 'focus_session', 'record']);
   if (!patch) return null;
   const record = {
-    ...patch,
-    id: typeof patch['id'] === 'string' ? patch['id'] : command.entityId,
-    userId: typeof patch['userId'] === 'string' ? patch['userId'] : command.ownerUserId,
+    id: patch['id'] ?? command.entityId,
+    userId: patch['userId'] ?? patch['user_id'] ?? command.ownerUserId,
+    startedAt: patch['startedAt'] ?? patch['started_at'],
+    endedAt: Object.hasOwn(patch, 'endedAt') ? patch['endedAt'] : patch['ended_at'],
+    updatedAt: patch['updatedAt'] ?? patch['updated_at'],
+    snapshot: patch['snapshot'] ?? patch['session_state'],
   };
-  return typeof record.id === 'string' && typeof record.userId === 'string'
-    ? record as unknown as FocusSessionRecord
-    : null;
+  if (record.id !== command.entityId || record.userId !== command.ownerUserId) return null;
+
+  const nestedBase = Object.hasOwn(patch, 'baseUpdatedAt') ? patch['baseUpdatedAt'] : patch['base_updated_at'];
+  const base = command.baseUpdatedAt === undefined ? nestedBase : command.baseUpdatedAt;
+  const predecessor = Object.hasOwn(patch, 'baseOperationId') ? patch['baseOperationId'] : patch['base_operation_id'];
+  if (base !== undefined && typeof base !== 'string' && base !== null) return null;
+  if (predecessor !== undefined && typeof predecessor !== 'string') return null;
+  return {
+    ...record,
+    ...(base === undefined ? {} : { baseUpdatedAt: base }),
+    ...(predecessor === undefined ? {} : { baseOperationId: predecessor }),
+  } as unknown as FocusSessionRecord;
 }
 
 function readRoutineTask(command: OfflineSyncCommandEnvelope): RoutineTask | null {
@@ -765,7 +850,8 @@ function toOfflineSyncCommandReplayResult(
 ): OfflineSyncCommandReplayResult {
   if (typeof outcome !== 'boolean' && !outcome.success && [
     'reconciliation-pending', 'command-receipt-identity-unverified', 'domain-apply-status-unavailable',
-    'domain-apply-result-unverified', 'domain-apply-retryable',
+    'domain-apply-result-unverified', 'domain-apply-retryable', 'focus-base-operation-pending',
+    'focus-revision-commit-unverified',
   ].includes(outcome.decision ?? '')) {
     return { status: 'unknown', decision: outcome.decision,
       ...(captureEvidence && outcome.rawResponse !== undefined ? { rawResponse: outcome.rawResponse } : {}),

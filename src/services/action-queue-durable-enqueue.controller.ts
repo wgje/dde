@@ -58,6 +58,7 @@ export class ActionQueueDurableEnqueueController {
     removeRetrySourceOnSuccess: boolean,
     deferProcessing = false,
     writerLeaseCapability?: SyncWriterLeaseCapability,
+    onPersistedAction?: (action: QueuedAction) => void,
   ): Promise<string> {
     const ownerUserId = this.options.getCurrentOwnerUserId();
     const ownerFence = this.captureOwnerFence(ownerUserId);
@@ -91,6 +92,9 @@ export class ActionQueueDurableEnqueueController {
       return '';
     }
 
+    const persistedAction = persistedQueue?.find(item => item.id === mutation.resolvedActionId);
+    if (persistedAction) onPersistedAction?.(persistedAction);
+
     if (!mutation.wasEnqueued && !mutation.wasMergeShrunk) {
       return mutation.resolvedActionId;
     }
@@ -114,7 +118,6 @@ export class ActionQueueDurableEnqueueController {
       return mutation.resolvedActionId;
     }
 
-    const persistedAction = persistedQueue.find(item => item.id === mutation.resolvedActionId);
     this.completeDurableEnqueue(
       action,
       queuedAction,

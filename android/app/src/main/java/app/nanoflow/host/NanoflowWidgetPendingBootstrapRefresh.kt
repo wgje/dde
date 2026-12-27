@@ -3,10 +3,13 @@ package app.nanoflow.host
 import android.appwidget.AppWidgetManager
 import android.content.Context
 import androidx.datastore.preferences.core.MutablePreferences
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.work.Data
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 
 /** Durable proof that a committed bootstrap binding still needs its first authoritative targeted refresh. */
@@ -14,7 +17,10 @@ internal data class NanoflowWidgetPendingBootstrapRefresh(
   val appWidgetId: Int,
   val bindingGeneration: Int,
   val requestedAtMs: Long,
+  val bindingEpoch: Long? = null,
 )
+
+internal val internalBindingMirrorEpochKey = longPreferencesKey("binding.mirror.epoch")
 
 internal const val PENDING_BOOTSTRAP_REFRESH_PREFIX = "binding.refreshPending."
 internal fun pendingBootstrapRefreshKey(id: Int) = stringPreferencesKey("$PENDING_BOOTSTRAP_REFRESH_PREFIX$id")
@@ -28,6 +34,7 @@ internal data class NanoflowWidgetTargetSettlement(
   val targetedWorkId: UUID,
   val settledAtMs: Long,
   val quality: NanoflowWidgetTargetSettlementQuality,
+  val bindingEpoch: Long,
 )
 
 internal enum class NanoflowWidgetTargetSettlementQuality {
@@ -44,20 +51,14 @@ internal class NanoflowWidgetTargetSettlementStore(private val context: Context)
     bindingGeneration: Int,
     targetedWorkId: UUID,
     quality: NanoflowWidgetTargetSettlementQuality,
+    bindingEpoch: Long,
   ) {
     appContext.widgetDataStore.edit { prefs ->
-      val activeGeneration = prefs[internalBindingMirrorGenerationKey]
-      val activePhase = prefs[internalBindingMirrorPhaseKey]
-      if (activeGeneration != bindingGeneration || activePhase != NanoflowWidgetBindingMirrorPhase.ACTIVE.name) {
-        return@edit
-      }
+      if (prefs.activeBootstrapEpoch(bindingGeneration) != bindingEpoch) return@edit
       prefs[targetSettlementKey(appWidgetId)] =
-        "$bindingGeneration:$targetedWorkId:${System.currentTimeMillis()}:${quality.name}"
+        "$bindingGeneration:$targetedWorkId:${System.currentTimeMillis()}:${quality.name}:$bindingEpoch"
     }
   }
-
-  suspend fun isSettled(appWidgetId: Int, targetedWorkId: UUID): Boolean =
-    read(appWidgetId)?.targetedWorkId == targetedWorkId
 
   suspend fun isAuthoritativeSettled(appWidgetId: Int, targetedWorkId: UUID): Boolean =
     read(appWidgetId)?.let {
@@ -70,23 +71,45 @@ internal class NanoflowWidgetTargetSettlementStore(private val context: Context)
         it.quality == NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE
     } == true
 
-  suspend fun read(appWidgetId: Int): NanoflowWidgetTargetSettlement? =
-    decode(appWidgetId, appContext.widgetDataStore.data.first()[targetSettlementKey(appWidgetId)])
+  /** Settle and clear in the same edit, leaving a reusable receipt for WorkManager retries. */
+  suspend fun clearIfAuthoritative(appWidgetId: Int, bindingGeneration: Int, targetedWorkId: UUID): Boolean {
+    var settled = false
+    appContext.widgetDataStore.edit { prefs ->
+      val receipt = readCurrent(prefs, appWidgetId) ?: return@edit
+      if (receipt.bindingGeneration != bindingGeneration || receipt.targetedWorkId != targetedWorkId ||
+        receipt.quality != NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE
+      ) return@edit
 
-  private fun decode(appWidgetId: Int, raw: String?): NanoflowWidgetTargetSettlement? {
-    val fields = raw?.split(':', limit = 4) ?: return null
-    if (fields.size < 3) return null
+      val key = pendingBootstrapRefreshKey(appWidgetId)
+      val marker = decodePendingMarker(appWidgetId, prefs[key], receipt.bindingEpoch)
+      if (prefs[key] != null && (marker?.bindingGeneration != bindingGeneration ||
+          marker.requestedAtMs > receipt.settledAtMs)
+      ) return@edit
+      prefs.remove(key)
+      settled = true
+    }
+    return settled
+  }
+
+  private suspend fun read(appWidgetId: Int): NanoflowWidgetTargetSettlement? =
+    readCurrent(appContext.widgetDataStore.data.first(), appWidgetId)
+
+  private fun readCurrent(prefs: Preferences, appWidgetId: Int): NanoflowWidgetTargetSettlement? {
+    val fields = prefs[targetSettlementKey(appWidgetId)]?.split(':', limit = 5) ?: return null
+    // Older receipts had no local epoch and cannot prove the current binding.
+    if (fields.size != 5) return null
     val generation = fields[0].toIntOrNull()?.takeIf { it > 0 } ?: return null
     val workId = runCatching { UUID.fromString(fields[1]) }.getOrNull() ?: return null
     val settledAtMs = fields[2].toLongOrNull()?.takeIf { it > 0 } ?: return null
-    val quality = fields.getOrNull(3)
-      ?.let { value -> runCatching { NanoflowWidgetTargetSettlementQuality.valueOf(value) }.getOrNull() }
-      ?: NanoflowWidgetTargetSettlementQuality.DEGRADED
-    return NanoflowWidgetTargetSettlement(appWidgetId, generation, workId, settledAtMs, quality)
+    val quality = runCatching { NanoflowWidgetTargetSettlementQuality.valueOf(fields[3]) }.getOrNull() ?: return null
+    val epoch = fields[4].toLongOrNull() ?: return null
+    if (prefs.activeBootstrapEpoch(generation) != epoch) return null
+    return NanoflowWidgetTargetSettlement(appWidgetId, generation, workId, settledAtMs, quality, epoch)
   }
 }
 
 internal fun writePendingBootstrapRefresh(prefs: MutablePreferences, id: Int, generation: Int) {
+  prefs.remove(targetSettlementKey(id))
   prefs[pendingBootstrapRefreshKey(id)] = "$generation:${System.currentTimeMillis()}"
 }
 
@@ -108,54 +131,57 @@ internal class NanoflowWidgetPendingBootstrapRefreshStore(private val context: C
       .filter { it.name.startsWith(PENDING_BOOTSTRAP_REFRESH_PREFIX) }
       .mapNotNull { key ->
         val id = key.name.removePrefix(PENDING_BOOTSTRAP_REFRESH_PREFIX).toIntOrNull()
-        id?.let { decode(it, snapshot[pendingBootstrapRefreshKey(it)]) }
+        id?.let { decodePendingMarker(it, snapshot[pendingBootstrapRefreshKey(it)], snapshot[internalBindingMirrorEpochKey] ?: 0L) }
       }
       .filter { marker -> activeGeneration == marker.bindingGeneration }
   }
 
-  suspend fun clear(appWidgetId: Int, bindingGeneration: Int) {
+  suspend fun clear(marker: NanoflowWidgetPendingBootstrapRefresh) {
     appContext.widgetDataStore.edit { prefs ->
-      val key = pendingBootstrapRefreshKey(appWidgetId)
-      if (decode(appWidgetId, prefs[key])?.bindingGeneration == bindingGeneration) {
-        prefs.remove(key)
-      }
+      val key = pendingBootstrapRefreshKey(marker.appWidgetId)
+      val epoch = prefs.activeBootstrapEpoch(marker.bindingGeneration) ?: return@edit
+      val current = decodePendingMarker(marker.appWidgetId, prefs[key], epoch)
+      if (current == marker) prefs.remove(key)
     }
-  }
-
-  private fun decode(appWidgetId: Int, raw: String?): NanoflowWidgetPendingBootstrapRefresh? {
-    val fields = raw?.split(':', limit = 2) ?: return null
-    if (fields.size != 2) return null
-    val generation = fields[0].toIntOrNull()?.takeIf { it > 0 } ?: return null
-    val requestedAtMs = fields[1].toLongOrNull()?.takeIf { it > 0 } ?: return null
-    return NanoflowWidgetPendingBootstrapRefresh(appWidgetId, generation, requestedAtMs)
   }
 }
 
+private fun Preferences.activeBootstrapEpoch(generation: Int): Long? =
+  (this[internalBindingMirrorEpochKey] ?: 0L).takeIf {
+    this[internalBindingMirrorGenerationKey] == generation &&
+      this[internalBindingMirrorPhaseKey] == NanoflowWidgetBindingMirrorPhase.ACTIVE.name
+  }
+
+private fun decodePendingMarker(appWidgetId: Int, raw: String?, epoch: Long?): NanoflowWidgetPendingBootstrapRefresh? {
+  val fields = raw?.split(':', limit = 2) ?: return null
+  if (fields.size != 2) return null
+  val generation = fields[0].toIntOrNull()?.takeIf { it > 0 } ?: return null
+  val requestedAtMs = fields[1].toLongOrNull()?.takeIf { it > 0 } ?: return null
+  return NanoflowWidgetPendingBootstrapRefresh(appWidgetId, generation, requestedAtMs, epoch)
+}
+
 /** Clears a marker only after the exact targeted work has durable render-settlement evidence. */
-internal suspend fun clearCompletedPendingBootstrapRefresh(context: Context, inputData: Data) {
+internal suspend fun clearCompletedPendingBootstrapRefresh(context: Context, inputData: Data): Boolean {
   val generation = inputData.getInt(NanoflowWidgetTargetedRefresh.PENDING_REFRESH_GENERATION_KEY, 0)
-  if (generation <= 0) return
+  if (generation <= 0) return false
   val appWidgetId = inputData.getInt(
     NanoflowWidgetTargetedRefresh.TARGET_APP_WIDGET_ID_KEY,
     AppWidgetManager.INVALID_APPWIDGET_ID,
   )
-  if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) return
+  if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) return false
   val targetedWorkId = inputData.getString(NanoflowWidgetTargetedRefresh.TARGET_WORK_ID_KEY)
     ?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-    ?: return
-  val settled = try {
-    NanoflowWidgetTargetSettlementStore(context).isAuthoritativeSettled(appWidgetId, generation, targetedWorkId)
-  } catch (error: Throwable) {
-    false
-  }
-  if (!settled) return
-  runCatching {
-    NanoflowWidgetPendingBootstrapRefreshStore(context).clear(appWidgetId, generation)
-  }.onFailure { error ->
+    ?: return false
+  return try {
+    NanoflowWidgetTargetSettlementStore(context).clearIfAuthoritative(appWidgetId, generation, targetedWorkId)
+  } catch (error: CancellationException) {
+    throw error
+  } catch (error: Exception) {
     NanoflowWidgetTelemetry.warn(
       "widget_bootstrap_pending_clear_failed",
       mapOf("appWidgetId" to appWidgetId, "bindingGeneration" to generation),
       error,
     )
+    false
   }
 }

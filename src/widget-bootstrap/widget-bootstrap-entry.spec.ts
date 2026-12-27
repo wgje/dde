@@ -97,14 +97,14 @@ function callbackResult(): AndroidWidgetBootstrapCallbackResult {
   };
 }
 
-function fakeSupabase(ownerId: string | null) {
+function fakeSupabase(ownerId: string | null, clientAvailable = ownerId !== null) {
   const unsubscribe = vi.fn();
   return {
     isConfigured: true,
-    clientAsync: vi.fn(async () => ownerId === null ? null : {
+    clientAsync: vi.fn(async () => !clientAvailable ? null : {
       auth: {
         getSession: vi.fn(async () => ({
-          data: { session: { user: { id: ownerId } } },
+          data: { session: ownerId ? { user: { id: ownerId } } : null },
           error: null,
         })),
         onAuthStateChange: vi.fn(() => ({
@@ -131,6 +131,7 @@ beforeAll(() => {
       message: ['message', 1, null],
       role: ['role', 1, null],
       visible: ['visible', 1, null],
+      canLogin: ['canLogin', 1, null],
     };
   }
 });
@@ -192,11 +193,111 @@ describe('minimal Android widget bootstrap entry', () => {
         ANDROID_WIDGET_BOOTSTRAP_STORAGE_KEY,
         ANDROID_WIDGET_STARTUP_INTENT_STORAGE_KEY,
       ].sort());
+      expect(handle.root.querySelector('[data-testid="widget-bootstrap-login"]')).toBeNull();
       expect(fake.assign).not.toHaveBeenCalled();
       expect(fake.replace).not.toHaveBeenCalled();
     } finally {
       window.removeEventListener('nanoflow:boot-stage', onBootStage);
       handle.destroy();
+    }
+  });
+
+  it.each([
+    ['bootstrap bypass', '?ngsw-bypass=1', '?workspace=real'],
+    ['already in real workspace mode', '?workspace=real', '?workspace=real&ngsw-bypass=1'],
+  ])('offers a clean workspace login for a confirmed signed-out request (%s)', async (_, search, destination) => {
+    const url = new URL(bootstrapHref({ widgetOriginOwnerUserId: null }));
+    url.search = search;
+    const fake = createFakeWindow(url.href);
+    const completeAndroidBootstrap = vi.fn();
+    const handle = await startWidgetBootstrapEntry({
+      windowRef: fake.windowRef,
+      documentRef: document,
+      providers: [{ provide: SupabaseClientService, useValue: fakeSupabase(null, true) }],
+      completeAndroidBootstrap,
+    });
+
+    try {
+      const button = await vi.waitFor(() => {
+        const login = handle.root.querySelector<HTMLButtonElement>('[data-testid="widget-bootstrap-login"]');
+        expect(login).not.toBeNull();
+        expect(login!.textContent).toContain('前往登录');
+        return login!;
+      });
+      expect(fake.replace).not.toHaveBeenCalled();
+      button.click();
+      expect(fake.replace).toHaveBeenCalledExactlyOnceWith(`https://nanoflow.test/${destination}#/projects`);
+      expect(fake.values.has(ANDROID_WIDGET_BOOTSTRAP_STORAGE_KEY)).toBe(false);
+      expect(completeAndroidBootstrap).not.toHaveBeenCalled();
+    } finally {
+      handle.destroy();
+    }
+  });
+
+  it('reopens the same owner-bound ticket after a gateway loses the redemption response', async () => {
+    document.body.innerHTML = '<app-root></app-root>';
+    const fake = createFakeWindow(bootstrapHref());
+    const invoke = vi.fn()
+      .mockResolvedValueOnce({
+        data: null,
+        error: { name: 'FunctionsHttpError', context: new Response(null, { status: 502 }) },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          ok: true,
+          protocolVersion: 3,
+          phase: 'owner-context',
+          ticketId: TICKET_ID,
+          ownerUserId: OWNER_ID,
+          deviceId: DEVICE_ID,
+          installationId: INSTALLATION_ID,
+          hostInstanceId: '342',
+          bootstrapNonce: NONCE,
+          instanceId: INSTANCE_ID,
+        },
+        error: null,
+      });
+    const supabase = {
+      isConfigured: true,
+      clientAsync: async () => ({
+        auth: {
+          getSession: async () => ({
+            data: { session: { user: { id: OWNER_ID }, access_token: 'synthetic-access-token' } },
+            error: null,
+          }),
+          onAuthStateChange: () => ({ data: { subscription: { unsubscribe: vi.fn() } } }),
+        },
+        functions: { invoke },
+      }),
+    };
+    const options = {
+      windowRef: fake.windowRef,
+      documentRef: document,
+      providers: [{ provide: SupabaseClientService, useValue: supabase }],
+    };
+
+    const initial = await startWidgetBootstrapEntry(options);
+    try {
+      await vi.waitFor(() => expect(initial.runtime?.warningMessage()).toBe('绑定结果待确认：刷新页面可继续核对原请求'));
+      expect(fake.readHref()).toBe('https://nanoflow.test/#/widget-bootstrap');
+      expect(fake.storage.getItem(ANDROID_WIDGET_BOOTSTRAP_STORAGE_KEY)).not.toBeNull();
+      initial.runtime?.controller.syncProcessing();
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      initial.destroy();
+    }
+
+    const reloaded = await startWidgetBootstrapEntry(options);
+    try {
+      await vi.waitFor(() => expect(reloaded.runtime?.pendingCallback()).toMatchObject({ protocolVersion: 3, ticketId: TICKET_ID, ownerUserId: OWNER_ID, instanceId: INSTANCE_ID }));
+      expect(invoke).toHaveBeenCalledTimes(2);
+      expect(invoke.mock.calls.map(([name, request]) => [name, request.body])).toEqual([
+        ['widget-bootstrap-ticket', { action: 'redeem', ticketId: TICKET_ID, ticket: TICKET }],
+        ['widget-bootstrap-ticket', { action: 'redeem', ticketId: TICKET_ID, ticket: TICKET }],
+      ]);
+      expect(fake.assign).not.toHaveBeenCalled();
+    } finally {
+      reloaded.destroy();
     }
   });
 
@@ -293,13 +394,13 @@ describe('minimal Android widget bootstrap entry', () => {
       const primary = Array.from(document.querySelectorAll('button'))
         .find(button => button.textContent?.includes('返回小组件')) as HTMLButtonElement;
       primary.click();
-      expect(fake.assign).toHaveBeenCalledWith(expectedCallback.callbackUrl);
+      expect(fake.assign).toHaveBeenCalledWith(expectedCallback.callbackIntentUrl);
       expect(fake.replace).not.toHaveBeenCalled();
 
       const fallback = Array.from(document.querySelectorAll('button'))
         .find(button => button.textContent?.includes('兼容模式回跳')) as HTMLButtonElement;
       fallback.click();
-      expect(fake.replace).toHaveBeenCalledWith(expectedCallback.callbackIntentUrl);
+      expect(fake.replace).toHaveBeenCalledWith(expectedCallback.callbackUrl);
 
       const dismiss = Array.from(document.querySelectorAll('button'))
         .find(button => button.textContent?.includes('暂时留在当前页面')) as HTMLButtonElement;

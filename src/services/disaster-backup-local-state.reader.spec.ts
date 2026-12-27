@@ -2280,7 +2280,7 @@ describe('DisasterBackupLocalStateReader', () => {
           buildLocalPayload: DisasterBackupService.prototype.buildLocalPayload,
           resolveEffectiveUserId: () => 'user-1', externalSourceLinks: { ensureLoaded: vi.fn() },
           buildProjectPayload: () => ({ projects: [], tasks: [], connections: [] }),
-          collectUserPreferences: async () => [], collectBlackBoxEntries: () => [],
+          collectUserPreferences: async () => [], collectBlackBoxBackupState: () => ({ entries: [] }),
           collectRemoteUserState: async () => ({ focusSessions: [], transcriptionUsage: [], routineTasks: [], routineCompletions: [] }),
           localStateReader: createReader(), supabase: { isConfigured: false }, shouldDeferLocalBackupWrite: () => false,
         };

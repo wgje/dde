@@ -188,7 +188,7 @@ describe('DataSafetyAuditPersistence', () => {
         buildLocalPayload: DisasterBackupService.prototype.buildLocalPayload,
         resolveEffectiveUserId: () => 'user-1', externalSourceLinks: { ensureLoaded: vi.fn() },
         buildProjectPayload: () => ({ projects: [], tasks: [], connections: [] }),
-        collectUserPreferences: async () => [], collectBlackBoxEntries: () => [],
+        collectUserPreferences: async () => [], collectBlackBoxBackupState: () => ({ entries: [] }),
         collectRemoteUserState: async () => ({
           focusSessions: [], transcriptionUsage: [], routineTasks: [], routineCompletions: [],
         }),

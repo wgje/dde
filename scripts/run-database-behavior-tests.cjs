@@ -24,6 +24,8 @@ const BEHAVIOR_TEST_FILES = Object.freeze([
   'attachment-cleanup-recovery.sql',
   'attachment-restore-hold-release.sql',
   'blackbox-owner-lifecycle-policy.sql',
+  'blackbox-owner-revision-delta.sql',
+  'blackbox-updated-at-write-invariant.sql',
   'bounded-maintenance.sql',
   'cleanup-dispatch-correlation.sql',
   'connection-identity-pre-request-private-hook.sql',
@@ -52,6 +54,7 @@ const BEHAVIOR_TEST_FILES = Object.freeze([
   'task-structure-claim-write-fences.sql',
   'trigger-helper-acl.sql',
   'vault-helper-owner-only.sql',
+  'widget-black-box-canonical-ack.sql',
   'widget-bootstrap-tickets.test.sql',
   'widget-focus-receipt-generation.sql',
   'widget-notify-bounded-devices.sql',
@@ -61,6 +64,7 @@ const BEHAVIOR_TEST_FILES = Object.freeze([
   'widget-rotate-receipts.sql',
   'widget-summary-binding-finalize.sql',
   'widget-summary-completed-dock.sql',
+  'widget-summary-focus-lifecycle.sql',
   'widget-uninstall-settlement.sql',
 ]);
 const DEFAULT_EXPECT_COUNT = BEHAVIOR_TEST_FILES.length;

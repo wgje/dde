@@ -23,7 +23,7 @@ class NanoflowWidgetReceiverRefreshHandoffContractTest {
 
     assertTrue(onReceive.contains("ACTION_FORCE_REFRESH -> submitRefreshHandoff("))
     assertTrue(clickDispatch.contains("ITEM_TYPE_REFRESH -> handleRefresh("))
-    assertTrue(clickRefresh.contains("submitRefreshHandoff("))
+    assertTrue(clickRefresh.contains("submitRefreshHandoff(context, reason = \"widget-click-refresh\", appWidgetId = appWidgetId)"))
     assertFalse(clickEntry.contains("resetReactiveRefreshGate"))
     assertTrue(clickDispatch.contains("itemType != NanoflowWidgetActionFactory.ITEM_TYPE_REFRESH"))
     val submitIndex = clickRefresh.indexOf("submitRefreshHandoff(")
@@ -53,12 +53,15 @@ class NanoflowWidgetReceiverRefreshHandoffContractTest {
   @Test
   fun `tracked enqueue preserves the existing UUID API and exposes Operation`() {
     val enqueue = blockAfter(worker, "fun enqueue(context: Context, reason: String)")
-    val tracked = blockAfter(worker, "fun enqueueTracked(context: Context, reason: String)")
+    val tracked = blockAfter(worker, "fun enqueueTracked(")
 
     assertTrue(enqueue.contains("enqueueTracked(context, reason).requestId"))
     assertTrue(tracked.contains("enqueueUniqueWork("))
+    val targeted = blockAfter(readSource("NanoflowWidgetTargetedRefresh.kt"), "fun enqueueManualRefresh(")
+    assertTrue(targeted.contains("putInt(TARGET_APP_WIDGET_ID_KEY, appWidgetId)"))
     assertTrue(tracked.contains("NanoflowWidgetRefreshTrackedEnqueue("))
     assertTrue(coordinator.contains("val operation: Operation"))
+    assertTrue(coordinator.contains("enqueueManualRefresh(context, reason, appWidgetId)"))
   }
 
   @Test
@@ -73,6 +76,37 @@ class NanoflowWidgetReceiverRefreshHandoffContractTest {
     assertTrue(coordinator.contains("getAndSet(null)"))
     assertFalse(coordinator.contains("operation.cancel"))
     assertFalse(coordinator.contains("operation.result.cancel"))
+  }
+
+  @Test
+  fun `periodic refresh waits for its first fifteen minute window`() {
+    val sync = blockAfter(worker, "fun syncPeriodicRefresh(")
+    assertTrue(sync.contains("PeriodicWorkRequestBuilder<NanoflowWidgetRefreshWorker>(15, TimeUnit.MINUTES)"))
+    assertTrue(sync.contains(".setInitialDelay(15, TimeUnit.MINUTES)"))
+  }
+
+  @Test
+  fun `resize rerenders the changed widget without scheduling a summary sweep`() {
+    val lifecycle = readSource("NanoflowWidgetLifecycleCallbackCoordinator.kt")
+    val resized = blockAfter(lifecycle, "fun submitOptionsChanged(")
+    val render = blockAfter(lifecycle, "suspend fun NanoflowWidgetLifecycleCallbackAttemptScope.processOptionsChanged(")
+    assertTrue(resized.contains("processOptionsChanged(appContext, appWidgetManager, appWidgetId, newOptions)"))
+    assertFalse(resized.contains("NanoflowWidgetRefreshWorker.enqueue"))
+    assertTrue(render.contains("persistSizeBucket(appWidgetId,"))
+    assertTrue(render.contains("renderAndApplyWidget("))
+    assertTrue(render.contains("notifyActionListsDataChanged(appWidgetManager, appWidgetId)"))
+  }
+
+  @Test
+  fun `authoritative renders recheck launcher dimensions without rewriting an unchanged bucket`() {
+    val repository = readSource("NanoflowWidgetRepository.kt")
+    val model = blockAfter(repository, "private suspend fun buildRenderModelInternal(")
+    val size = blockAfter(repository, "private suspend fun resolveSizeBucket(")
+    assertTrue(model.contains("preparation != null || storedBucket == null"))
+    assertTrue(model.contains("resolveSizeBucket(appWidgetId, preparation, storedBucket)"))
+    assertTrue(size.contains("getAppWidgetOptions(appWidgetId)"))
+    assertTrue(size.contains("resolveNanoflowWidgetSizeBucket(options, storedBucket)"))
+    assertTrue(size.contains("if (sizeBucket != storedBucket)"))
   }
 
   @Test

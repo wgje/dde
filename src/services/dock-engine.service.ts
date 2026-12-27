@@ -18,6 +18,7 @@ import {
   DockZoneSource,
   FragmentDefenseLevel,
   HighLoadCounter,
+  type DockFocusSessionContext,
 } from '../models/parking-dock';
 import { TaskStore } from '../core-bridge';
 import { AuthService } from './auth.service';
@@ -192,9 +193,9 @@ export class DockEngineService {
   private readonly firstMainSelectionWindow = signal<{ taskId: string; expiresAt: number } | null>(null);
   private readonly suspendRecommendationLocked = signal(false);
   private readonly suspendChainRootTaskId = signal<string | null>(null);
-  private readonly focusSessionContext = signal<{ id: string; startedAt: number } | null>(null);
+  private readonly focusSessionContext = signal<DockFocusSessionContext | null>(null);
   /** Public identity for fencing async Focus actions against a replaced session. */
-  readonly focusSessionId = computed(() => this.focusSessionContext()?.id ?? null);
+  readonly focusSessionId = computed(() => this.focusMode() ? this.focusSessionContext()?.id ?? null : null);
   private readonly softLimitNoticeShown = signal(false);
 
   private readonly localPersist = new TimerHandle();
@@ -527,7 +528,8 @@ export class DockEngineService {
       rebalanceAutoZones: () => this.rebalanceAutoZones(),
       clearFirstMainSelectionWindow: () => this.clearFirstMainSelectionWindow(),
       startFirstMainSelectionWindow: (taskId: string) => this.startFirstMainSelectionWindow(taskId),
-      persistDockSnapshotNow: (entries: DockEntry[]) => this.persistDockSnapshotNow(entries),
+      persistDockSnapshotNow: (entries: DockEntry[], focusClose = false) =>
+        this.persistDockSnapshotNow(entries, {}, focusClose),
       insertToConsoleFromRadar: (taskId: string) => this.insertToConsoleFromRadar(taskId),
       cancelRadarMutation: () => this.entryCrud.cancelRadarMutation(),
     });
@@ -536,7 +538,7 @@ export class DockEngineService {
   private buildCloudSyncContext() {
     return {
       exportSnapshot: () => this.exportSnapshot(),
-      restoreSnapshot: (snapshot: DockSnapshot) => this.restoreSnapshot(snapshot),
+      restoreSnapshot: (snapshot: DockSnapshot) => this.lifecycle.restoreHydratedSnapshot(snapshot),
       scheduleLocalPersist: (snapshot: DockSnapshot, userId: string) => this.scheduleLocalPersist(snapshot, userId),
       persistLocalSnapshotImmediately: (snapshot: DockSnapshot, userId: string) =>
         this.persistLocalSnapshotImmediately(snapshot, userId),
@@ -833,16 +835,21 @@ export class DockEngineService {
     return this.snapshotPersistence.persistImmediateSnapshot(() => snapshot, userId);
   }
 
-  private persistDockSnapshotNow(entries: DockEntry[], overrides: DockSnapshotOverrides = {}): Promise<boolean> {
+  private async persistDockSnapshotNow(
+    entries: DockEntry[],
+    overrides: DockSnapshotOverrides = {},
+    focusClose = false,
+  ): Promise<boolean> {
     const userId = this.currentSnapshotUserId;
     if (userId === null) return Promise.resolve(false);
 
     const savedAt = new Date().toISOString();
     this.snapshotSavedAt.set(savedAt);
-    return this.snapshotPersistence.persistImmediateSnapshot(
-      () => this.buildDockSnapshotForImmediatePersist(entries, savedAt, overrides),
-      userId,
-    );
+    const snapshot = this.buildDockSnapshotForImmediatePersist(entries, savedAt, overrides);
+    const persisted = await this.snapshotPersistence.persistImmediateSnapshot(() => snapshot, userId);
+    // Capture the close before a new session can replace the ordinary debounced snapshot.
+    if (persisted && focusClose) await this.cloudSync.enqueuePersistedFocusClose(userId, snapshot);
+    return persisted;
   }
 
   private buildDockSnapshotForImmediatePersist(
@@ -881,8 +888,15 @@ export class DockEngineService {
     this.snapshotManager.computeRecommendationForSuspended(suspendedTaskId, waitMinutes);
   }
 
-  refreshFocusSessionFromCloud(userId: string | null = this.currentSnapshotUserId): void {
+  refreshFocusSessionFromCloud(
+    userId: string | null = this.currentSnapshotUserId,
+    target?: { sessionId: string; isCurrent: () => boolean },
+  ): void | Promise<boolean> {
     if (!userId) return;
+    if (target) {
+      return this.cloudSync.adoptWidgetFocusSession(userId, target.sessionId, target.isCurrent,
+        () => !this.restoringSnapshot() && this.currentSnapshotUserId === userId);
+    }
     this.cloudSync.scheduleCloudPull(userId, true);
   }
 }

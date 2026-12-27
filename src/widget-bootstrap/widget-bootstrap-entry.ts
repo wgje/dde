@@ -104,6 +104,7 @@ export async function startWidgetBootstrapEntry(
     status.setInput('message', nextStatus.message);
     status.setInput('role', nextStatus.role);
     status.setInput('visible', nextStatus.message.length > 0);
+    status.setInput('canLogin', nextStatus.canLogin ?? false);
     status.changeDetectorRef.detectChanges();
     overlay.changeDetectorRef.detectChanges();
   };
@@ -116,6 +117,19 @@ export async function startWidgetBootstrapEntry(
     runtime.warningMessage();
     render();
   }));
+
+  const loginSubscription = status.instance.loginRequested.subscribe(() => {
+    if (!resolveStatus(runtime).canLogin) return;
+
+    const currentUrl = new URL(windowRef.location.href);
+    const loginUrl = new URL('/?workspace=real#/projects', currentUrl.origin);
+    if (loginUrl.pathname === currentUrl.pathname && loginUrl.search === currentUrl.search) {
+      // A hash-only change would keep the minimal bootstrap application mounted.
+      loginUrl.searchParams.set('ngsw-bypass', '1');
+    }
+    // Replace the bootstrap URL so Back cannot reopen a ticket-bearing entry.
+    windowRef.location.replace(loginUrl.href);
+  });
 
   runtime.restorePending();
   if (initialRequest) {
@@ -132,6 +146,7 @@ export async function startWidgetBootstrapEntry(
     destroy: () => {
       if (destroyed) return;
       destroyed = true;
+      loginSubscription.unsubscribe();
       try {
         effectRef.destroy();
       } catch {
@@ -179,6 +194,7 @@ function createOverlaySurface(
 interface ResolvedWidgetBootstrapStatus {
   readonly message: string;
   readonly role: WidgetBootstrapStatusRole;
+  readonly canLogin?: boolean;
 }
 
 function resolveStatus(runtime: WidgetBootstrapRuntime): ResolvedWidgetBootstrapStatus {
@@ -194,8 +210,9 @@ function resolveStatus(runtime: WidgetBootstrapRuntime): ResolvedWidgetBootstrap
   }
   if (!runtime.session.currentUserId()) {
     return {
-      message: '当前没有已登录的 NanoFlow 会话，请先在 NanoFlow 登录后再从小组件重试。',
-      role: 'alert',
+      message: '登录 NanoFlow 后，请再次点击桌面小组件。',
+      role: 'status',
+      canLogin: true,
     };
   }
   if (runtime.pendingBootstrap()) {

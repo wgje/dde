@@ -12,7 +12,8 @@ import {
   DockFocusTransitionState,
   DockPendingDecision,
   DockRuleDecision,
-  HighLoadCounter
+  HighLoadCounter,
+  type DockFocusSessionContext,
 } from '../models/parking-dock';
 import { TaskStore } from '../core-bridge';
 import { LoggerService } from './logger.service';
@@ -46,7 +47,7 @@ export interface DockTaskFlowContext {
   focusMode: WritableSignal<boolean>;
   focusScrimOn: WritableSignal<boolean>;
   schedulerPhase: WritableSignal<DockSchedulerPhase>;
-  focusSessionContext: WritableSignal<{ id: string; startedAt: number } | null>;
+  focusSessionContext: WritableSignal<DockFocusSessionContext | null>;
   lastRuleDecision: WritableSignal<DockRuleDecision | null>;
   lastRecommendationGroups: WritableSignal<import('../models/parking-dock').RecommendationGroup[]>;
   focusTransition: WritableSignal<DockFocusTransitionState | null>;
@@ -69,7 +70,7 @@ export interface DockTaskFlowContext {
   rebalanceAutoZones: () => void;
   clearFirstMainSelectionWindow: () => void;
   startFirstMainSelectionWindow: (taskId: string) => void;
-  persistDockSnapshotNow: (entries: DockEntry[]) => Promise<boolean>;
+  persistDockSnapshotNow: (entries: DockEntry[], focusClose?: boolean) => Promise<boolean>;
   insertToConsoleFromRadar?: (taskId: string) => string | null;
   cancelRadarMutation?: () => void;
 }
@@ -79,7 +80,7 @@ interface DockTaskFlowFocusModeSnapshot {
   focusMode: boolean;
   focusScrimOn: boolean;
   schedulerPhase: DockSchedulerPhase;
-  focusSessionContext: { id: string; startedAt: number } | null;
+  focusSessionContext: DockFocusSessionContext | null;
   lastRuleDecision: DockRuleDecision | null;
   lastRecommendationGroups: import('../models/parking-dock').RecommendationGroup[];
   focusTransition: DockFocusTransitionState | null;
@@ -172,7 +173,7 @@ export class DockTaskFlowService {
     } else {
       this.exitFocusMode();
     }
-    return this.persistCurrentSnapshot().then(persisted => {
+    return this.persistCurrentSnapshot(!next).then(persisted => {
       if (!persisted) {
         this.restoreFocusModeSnapshot(snapshot);
         this.logger.warn('Focus mode snapshot persisted only in memory');
@@ -241,6 +242,7 @@ export class DockTaskFlowService {
     this.ctx.focusSessionContext.set({
       id: crypto.randomUUID(),
       startedAt: Date.now(),
+      baseUpdatedAt: null,
     });
     this.ctx.schedulerPhase.set('active');
     const focused = this.ctx.focusingEntry();
@@ -284,6 +286,10 @@ export class DockTaskFlowService {
       ));
     }
     this.ctx.focusScrimOn.set(false);
+    const session = this.ctx.focusSessionContext();
+    if (session && session.endedAt === undefined) {
+      this.ctx.focusSessionContext.set({ ...session, endedAt: Date.now() });
+    }
     // Keep the ended session ID until the exit snapshot is persisted and enqueued;
     // clearing it first makes buildFocusSessionRecord() mint a new UUID and leaves
     // the original active cloud row open. The next enterFocusMode() replaces it.
@@ -406,7 +412,8 @@ export class DockTaskFlowService {
     if (!this.ctx.pendingDecision()) {
       this.ctx.entries.update(prev => this.completionFlow.enforceSingleMainInvariant(prev));
     }
-    if (!this.ctx.entries().some(item => item.status !== 'completed')) {
+    const closesFocus = this.ctx.focusMode() && !this.ctx.entries().some(item => item.status !== 'completed');
+    if (closesFocus) {
       this.ctx.focusMode.set(false);
       this.exitFocusMode();
     }
@@ -415,6 +422,7 @@ export class DockTaskFlowService {
       this.lifecycle.refreshSuspendRecommendationLock();
     }
     this.ctx.waitEndNotifiedIds.delete(taskId);
+    if (closesFocus) await this.persistCurrentSnapshot(true);
   }
 
   /** 倦怠检测：高负荷任务完成时更新计数器（§7.8 NG-16b） */
@@ -669,8 +677,8 @@ export class DockTaskFlowService {
     return this.persistCurrentSnapshot();
   }
 
-  private persistCurrentSnapshot(): Promise<boolean> {
-    return this.ctx.persistDockSnapshotNow(this.ctx.entries());
+  private persistCurrentSnapshot(focusClose = false): Promise<boolean> {
+    return this.ctx.persistDockSnapshotNow(this.ctx.entries(), focusClose);
   }
 
   /** The card immediately after the active one, skipping waits and completed work. */
@@ -842,6 +850,7 @@ export class DockTaskFlowService {
     this.ctx.entries.update(prev => this.completionFlow.enforceSingleMainInvariant(prev));
     this.ctx.rebalanceAutoZones();
     this.ctx.waitEndNotifiedIds.delete(taskId);
+    const closesFocus = this.ctx.focusMode() && this.ctx.entries().length === 0;
     if (this.ctx.entries().length === 0) {
       this.ctx.pendingDecision.set(null);
       this.ctx.highlightedIds.set(new Set());
@@ -850,13 +859,13 @@ export class DockTaskFlowService {
       // 快照（mainTaskId=null），widget-summary 将返回 focus.valid=false，
       // 小组件显示「今日大门已清空」—— 与专注灯亮的状态矛盾。
       // 见 docs/focus-console-design.md：停泊坞无任务则灯泡置灰。
-      if (this.ctx.focusMode()) {
+      if (closesFocus) {
         this.logger.info('removeFromDock 清空停泊坞，自动退出专注模式以维持快照一致性');
         this.ctx.focusMode.set(false);
         this.exitFocusMode();
       }
     }
     this.lifecycle.refreshSuspendRecommendationLock();
-    return this.persistCurrentSnapshot();
+    return this.persistCurrentSnapshot(closesFocus);
   }
 }

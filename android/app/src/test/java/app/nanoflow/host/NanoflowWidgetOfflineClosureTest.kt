@@ -210,6 +210,19 @@ class NanoflowWidgetOfflineClosureTest {
     }
   }
 
+  @Test
+  fun `summary refresh keeps the wait picker open only for the same front task`() = runBlocking {
+    withBoundStore("wait-menu-refresh", "device-wait-refresh", 7, 391) { _, store, _, id ->
+      val first = focusSummary("task-a").copy(focusSessionId = "session-a")
+      seedSummary(store, id, first)
+      store.persistFocusWaitMenuOpen(id, true)
+      seedSummary(store, id, first.copy(focusSessionUpdatedAt = "2026-12-25T19:20:00Z"))
+      assertTrue(store.readFocusWaitMenuOpen(id))
+      seedSummary(store, id, first.copy(taskId = "task-b"))
+      assertFalse(store.readFocusWaitMenuOpen(id))
+    }
+  }
+
   private suspend fun seedSummary(
     store: NanoflowWidgetStore,
     appWidgetId: Int,

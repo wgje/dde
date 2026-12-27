@@ -6,7 +6,7 @@ import type { TaskRow } from '../../../../models/supabase-types';
 import { isBrowserNetworkSuspendedError, isBrowserNetworkSuspendedWindow } from '../../../../utils/browser-network-suspension';
 import {
   buildSupabaseKeysetOrFilter,
-  fetchAllSupabaseKeysetPages,
+  fetchAllSupabaseNullableKeysetPages,
 } from '../../../../utils/supabase-pagination';
 import { getCompatibleTaskSelectFields, markTaskCompletedAtColumnUnavailable } from '../../../../utils/task-schema-compat';
 import { supabaseErrorToError } from '../../../../utils/supabase-error';
@@ -46,14 +46,15 @@ export class TaskSyncQueryService extends TaskSyncOperationsBase {
   }
 
   private async loadTaskRows(client: SupabaseClient, projectId: string, since?: string) {
-    return await fetchAllSupabaseKeysetPages<TaskRow>((cursor) => {
+    const includeNullUpdatedAt = !since;
+    return await fetchAllSupabaseNullableKeysetPages<TaskRow>((cursor) => {
       let tasksQuery = client
         .from('tasks')
         .select(getCompatibleTaskSelectFields(FIELD_SELECT_CONFIG.TASK_LIST_FIELDS))
         .eq('project_id', projectId);
 
       if (cursor) {
-        tasksQuery = tasksQuery.or(buildSupabaseKeysetOrFilter(cursor));
+        tasksQuery = tasksQuery.or(buildSupabaseKeysetOrFilter(cursor, includeNullUpdatedAt));
       } else if (since) {
         // Legacy callers only provide a timestamp, not the final row id. Include
         // the boundary and let LWW absorb duplicates so equal-time rows cannot be lost.
@@ -63,7 +64,7 @@ export class TaskSyncQueryService extends TaskSyncOperationsBase {
       return tasksQuery
         .order('updated_at', { ascending: true })
         .order('id', { ascending: true });
-    });
+    }, { includeNullUpdatedAt });
   }
 
   private async retryTaskRowsWithSchemaFallback(

@@ -81,6 +81,71 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     }));
   });
 
+  it.each(['preflight-owner', 'authoritative-id'] as const)(
+    'preserves the pending entry when %s returns the wrong row',
+    async (stage) => {
+      const entry = createEntry({
+        id: crypto.randomUUID(),
+        updatedAt: '2026-03-04T00:00:01.000Z',
+        syncStatus: 'pending',
+      });
+      const remoteRow = {
+        id: stage === 'authoritative-id' ? crypto.randomUUID() : entry.id,
+        user_id: stage === 'preflight-owner' ? 'user-2' : 'user-1',
+        content: 'unrelated row',
+        updated_at: stage === 'preflight-owner' ? '2026-03-04T00:00:00.000Z' : '2026-03-04T00:00:05.000Z',
+        is_completed: true,
+      };
+      const maybeSingle = vi.fn().mockResolvedValue({ data: remoteRow, error: null });
+      if (stage === 'authoritative-id') {
+        maybeSingle.mockResolvedValueOnce({ data: null, error: null });
+      }
+      const query = createPreflightQuery(maybeSingle);
+      const from = vi.fn(() => ({ select: vi.fn(() => query) }));
+      const supabase = TestBed.inject(SupabaseClientService) as unknown as { clientAsync: ReturnType<typeof vi.fn> };
+      supabase.clientAsync.mockResolvedValue({ from });
+      mockSyncRpcClient.isFeatureEnabled.mockReturnValue(true);
+      mockSyncRpcClient.upsertBlackboxEntry.mockResolvedValue({
+        status: 'remote-newer', remoteUpdatedAt: '2026-03-04T00:00:05.000Z', raw: {},
+      });
+      const save = vi.spyOn(service, 'saveToLocal').mockResolvedValue(undefined);
+      setBlackBoxEntries([entry]);
+
+      await expect(service.pushToServer(entry, 'user-1', 'op-wrong-readback')).resolves.toBe(false);
+
+      expect(mockSyncRpcClient.upsertBlackboxEntry).toHaveBeenCalledTimes(stage === 'preflight-owner' ? 0 : 1);
+      expect(save).not.toHaveBeenCalled();
+      expect([...blackBoxEntriesMap().values()]).toEqual([entry]);
+    },
+  );
+
+  it.each(['wrong-id', 'missing-timestamp'] as const)(
+    'keeps the direct-write entry pending on a %s acknowledgement',
+    async (fault) => {
+      const entry = createEntry({ id: crypto.randomUUID(), syncStatus: 'pending' });
+      const query = createPreflightQuery(vi.fn().mockResolvedValue({ data: null, error: null }));
+      const single = vi.fn().mockResolvedValue({
+        data: {
+          id: fault === 'wrong-id' ? crypto.randomUUID() : entry.id,
+          updated_at: fault === 'missing-timestamp' ? null : '2026-03-04T00:00:05.000Z',
+        },
+        error: null,
+      });
+      const insert = vi.fn(() => ({ select: vi.fn(() => ({ single })) }));
+      const supabase = TestBed.inject(SupabaseClientService) as unknown as { clientAsync: ReturnType<typeof vi.fn> };
+      supabase.clientAsync.mockResolvedValue({ from: vi.fn(() => ({ select: vi.fn(() => query), insert })) });
+      mockSyncRpcClient.isFeatureEnabled.mockReturnValue(false);
+      const save = vi.spyOn(service, 'saveToLocal').mockResolvedValue(undefined);
+      setBlackBoxEntries([entry]);
+
+      await expect(service.pushToServer(entry, 'user-1')).resolves.toBe(false);
+
+      expect(insert).toHaveBeenCalledTimes(1);
+      expect(save).not.toHaveBeenCalled();
+      expect(blackBoxEntriesMap().get(entry.id)).toEqual(entry);
+    },
+  );
+
   it('should reject sync RPC black box pushes without a stable operationId', async () => {
     const entry = createEntry({
       id: crypto.randomUUID(),
@@ -373,7 +438,7 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
       id: entry.id,
       isCompleted: true,
       syncStatus: 'synced',
-    }));
+    }), expect.objectContaining({ isCurrent: expect.any(Function) }));
     expect(blackBoxEntriesMap().get(entry.id)).toEqual(expect.objectContaining({
       isCompleted: true,
       syncStatus: 'synced',
@@ -469,8 +534,8 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
       id: entry.id,
       isCompleted: true,
       syncStatus: 'synced',
-    }));
-    expect(saveToLocalSpy).not.toHaveBeenCalledWith(expect.objectContaining({
+    }), expect.objectContaining({ isCurrent: expect.any(Function) }));
+    expect(saveToLocalSpy.mock.calls.map(([saved]) => saved)).not.toContainEqual(expect.objectContaining({
       id: entry.id,
       isCompleted: false,
       syncStatus: 'synced',
@@ -525,7 +590,7 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
           single: vi.fn(async () => {
             setBlackBoxEntries([newerEntry]);
             return {
-              data: { updated_at: olderEntry.updatedAt },
+              data: { id: olderEntry.id, updated_at: olderEntry.updatedAt },
               error: null,
             };
           }),

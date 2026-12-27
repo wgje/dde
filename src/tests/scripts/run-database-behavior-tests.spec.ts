@@ -188,6 +188,7 @@ describe('run-database-behavior-tests argument + refusal gate', () => {
     expect(manifest).toContain('task-structure-claim-retention.sql');
     expect(manifest).toContain('widget-register-atomic-generation.sql');
     expect(manifest).toContain('widget-summary-completed-dock.sql');
+    expect(manifest).toContain('widget-summary-focus-lifecycle.sql');
     expect(manifest).toContain('widget-rotate-receipts.sql');
     expect(manifest).toContain('widget-bootstrap-tickets.test.sql');
     expect(manifest).toContain('widget-rollout-compatibility.test.sql');

@@ -1,8 +1,10 @@
 package app.nanoflow.host
 
+import androidx.work.ExistingWorkPolicy
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -211,15 +213,56 @@ class NanoflowWidgetRefreshWorkerContractTest {
   }
 
   @Test
-  fun `worker propagates cancellation and correctness is independent of REPLACE`() {
+  fun `worker propagates cancellation and correctness does not depend on replacement`() {
     assertTrue(worker.contains("NanoflowWidgetRefreshOrchestrator"))
-    assertTrue(worker.contains("rethrowCancellation"))
-    assertTrue(worker.contains("ExistingWorkPolicy.REPLACE"))
+    val tokenAcquisition = readSource("NanoflowWidgetPushTokenAcquisition.kt")
+    assertTrue(tokenAcquisition.contains("catch (cancelled: CancellationException)"))
+    assertTrue(tokenAcquisition.contains("throw cancelled"))
+    assertTrue(worker.contains("ExistingWorkPolicy.KEEP"))
+    assertTrue(worker.contains("ExistingWorkPolicy.APPEND_OR_REPLACE"))
     assertFalse(worker.contains("processEpoch\""))
     val inputData = blockAfter(worker, "fun enqueue(context: Context, reason: String)")
     assertFalse(inputData.contains("processEpoch"))
     assertFalse(inputData.contains("bindingGeneration"))
     assertFalse(inputData.contains("deviceId"))
+  }
+
+  @Test
+  fun `global enqueue and gate cooldown use KEEP instead of cancelling active refreshes`() {
+    val enqueueTracked = blockAfter(worker, "fun enqueueTracked(")
+    val cooldown = blockAfter(worker, "fun scheduleGateReadCooldownRefresh(")
+    assertTrue(enqueueTracked.contains("ExistingWorkPolicy.KEEP"))
+    assertFalse(enqueueTracked.contains("ExistingWorkPolicy.REPLACE"))
+    assertTrue(cooldown.contains("GATE_READ_COOLDOWN_REFRESH_WORK_PREFIX,"))
+    assertTrue(cooldown.contains("ExistingWorkPolicy.KEEP"))
+  }
+
+  @Test
+  fun `focus receipt confirmation joins an active session refresh`() {
+    assertEquals(
+      ExistingWorkPolicy.KEEP,
+      NanoflowWidgetRefreshWorker.focusActionRefreshPolicy("focus-receipt-confirmed"),
+    )
+    assertEquals(
+      ExistingWorkPolicy.APPEND_OR_REPLACE,
+      NanoflowWidgetRefreshWorker.focusActionRefreshPolicy("focus-promote-secondary"),
+    )
+    assertEquals(
+      ExistingWorkPolicy.APPEND_OR_REPLACE,
+      NanoflowWidgetRefreshWorker.focusActionRefreshPolicy("focus-wait-front"),
+    )
+  }
+
+  @Test
+  fun `refresh worker queues list notifications at the publication boundary`() {
+    val render = blockAfter(worker, "render =")
+    assertTrue(render.contains("afterApply = { actionListNotifications.enqueue(ticket.appWidgetId) }"))
+    assertFalse(render.contains("notifyActionListsDataChanged"))
+    assertTrue(worker.contains("actionListNotifications.close()"))
+    assertTrue(worker.contains("shouldSkipAfterGlobalRefresh"))
+    assertTrue(worker.contains("TWA_SESSION_PROBE_AT_KEY"))
+    assertTrue(worker.contains("shouldRecordGlobalCompletion(reason, globalRefresh)"))
+    assertTrue(worker.contains("if (recordGlobalCompletion) NanoflowWidgetRefreshCoalescer.markCompleted(applicationContext)"))
   }
 
   @Test
@@ -229,13 +272,17 @@ class NanoflowWidgetRefreshWorkerContractTest {
 
     assertFalse(refresh.contains(".also"))
     assertFalse(refresh.contains("widget_refresh_succeeded"))
-    assertTrue(render.contains("commitIfCurrent"))
-    assertTrue(render.contains("widget_refresh_succeeded"))
-    assertTrue(render.contains("appWidgetId"))
+    assertTrue(render.contains("commitIfCurrent { NanoflowWidgetTelemetry.refreshApplied(reason, ticket, telemetryState) }"))
+    val applied = blockAfter(readSource("NanoflowWidgetTelemetry.kt"), "internal fun refreshApplied")
+    assertTrue(Regex(
+      """ticket\.completionQuality\s*==\s*NanoflowWidgetTargetSettlementQuality\.AUTHORITATIVE\s*&&\s*telemetryState\.bindingState\s*==\s*"bound"\s*->\s*"widget_refresh_succeeded""""
+    ).containsMatchIn(applied))
+    assertTrue(applied.contains("""else -> "widget_refresh_degraded""""))
+    assertTrue(applied.contains("appWidgetId"))
     assertTrue(render.contains("readRefreshTelemetryState"))
-    assertTrue(render.contains("\"bindingState\" to telemetryState.bindingState"))
-    assertTrue(render.contains("\"summaryCode\" to telemetryState.summaryCode"))
-    assertFalse(render.contains("\"bindingState\" to \"active\""))
+    assertTrue(applied.contains("\"bindingState\" to telemetryState.bindingState"))
+    assertTrue(applied.contains("\"summaryCode\" to telemetryState.summaryCode"))
+    assertFalse(applied.contains("\"bindingState\" to \"active\""))
   }
 
   @Test
@@ -266,8 +313,10 @@ class NanoflowWidgetRefreshWorkerContractTest {
     assertTrue(receiver.trimEnd().lineSequence().count() <= 750)
     // The binding commit marker and nonce recovery share one bounded write path.
     // Uninstall retirement adds guarded per-instance and whole-state clears inside the binding lock.
-    assertTrue(store.trimEnd().lineSequence().count() <= 856)
-    assertTrue(repository.trimEnd().lineSequence().count() <= 2_703)
+    // Push-token acknowledgement uses the existing secure transition fence.
+    assertTrue(store.trimEnd().lineSequence().count() <= 900)
+    // Pending push-token registration and acknowledgement stay inside the summary refresh fence.
+    assertTrue(repository.trimEnd().lineSequence().count() <= 2_730)
     assertTrue(gateHandler.trimEnd().lineSequence().count() <= 320)
     assertTrue(focusCoordinator.trimEnd().lineSequence().count() <= 650)
     assertTrue(readSource("NanoflowWidgetRefreshWorkerTest.kt").lineSequence().count() < 650)

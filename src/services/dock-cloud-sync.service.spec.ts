@@ -3,6 +3,8 @@ import { DockCloudSyncService } from './dock-cloud-sync.service';
 import { registerDockCloudSyncEnqueueSpecs } from './dock-cloud-sync-enqueue.spec-helpers';
 import { registerDockCloudSyncLifecycleSpecs } from './dock-cloud-sync-lifecycle.spec-helpers';
 import { AUTH_CONFIG } from '../config/auth.config';
+import type { DockSnapshot, FocusSessionRecord } from '../models/parking-dock';
+import type { QueuedAction } from './action-queue.types';
 import { TIMEOUT_CONFIG } from '../config/timeout.config';
 import {
   makeCallbacks,
@@ -10,6 +12,8 @@ import {
   mockActionQueue,
   mockFunctionsInvoke,
   mockLoggerCategory,
+  mockQueueBackup,
+  mockSnapshotPersistence,
   mockSupabaseClient,
   mockSyncService,
   setVisibilityState,
@@ -591,6 +595,77 @@ describe('DockCloudSyncService', () => {
   });
 
   describe('scheduleCloudPull', () => {
+    it('keeps a retry-pending snapshot even when the pull started with the same local fingerprint', async () => {
+      const local = makeSnapshot({ focusMode: true, savedAt: '2026-12-25T11:21:00Z' });
+      const remote = makeSnapshot({ savedAt: '2026-12-25T11:21:41Z' });
+      const pending = deferred<{ ok: true; value: typeof remote }>();
+      const callbacks = makeCallbacks({ exportSnapshot: () => local });
+      service.init(callbacks);
+      mockSyncService.loadFocusSession.mockReturnValueOnce(pending.promise);
+      mockSnapshotPersistence.normalizeSnapshot.mockReturnValueOnce(remote);
+      mockSnapshotPersistence.isSnapshotNewer.mockReturnValueOnce(true);
+
+      service.scheduleCloudPull('user-1', true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(mockSyncService.loadFocusSession).toHaveBeenCalledOnce();
+      service.scheduleCloudPush('user-1', local);
+      pending.resolve({ ok: true, value: remote });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(callbacks.restoreSnapshot).not.toHaveBeenCalled();
+      expect(callbacks.scheduleLocalPersist).not.toHaveBeenCalled();
+      service.cancelTimers();
+    });
+
+    it('keeps an ordinary pull from replacing a Focus session with a durable pending action', async () => {
+      const baseline = makeSnapshot({ savedAt: '2026-12-25T11:21:00Z' });
+      const local = { ...baseline, session: { ...baseline.session, focusSessionId: 'local-focus' } };
+      const remote = { ...local, savedAt: '2026-12-25T11:21:41Z',
+        session: { ...local.session, focusSessionId: 'remote-focus' } };
+      const callbacks = makeCallbacks({ exportSnapshot: () => local });
+      service.init(callbacks);
+      mockSyncService.loadFocusSession.mockResolvedValueOnce({ ok: true, value: remote });
+      mockSnapshotPersistence.normalizeSnapshot.mockReturnValueOnce(remote);
+      mockSnapshotPersistence.isSnapshotNewer.mockReturnValueOnce(true);
+      mockQueueBackup.readReloadWitness.mockResolvedValueOnce({
+        status: 'verified',
+        actionQueue: { status: 'verified-present', items: [
+          { entityType: 'focus-session', entityId: 'local-focus' } as QueuedAction,
+        ] },
+        deadLetters: { status: 'verified-absent' },
+      });
+
+      service.scheduleCloudPull('user-1', true);
+      await vi.advanceTimersByTimeAsync(250);
+
+      expect(mockQueueBackup.readReloadWitness).toHaveBeenCalledExactlyOnceWith('user-1');
+      expect(callbacks.restoreSnapshot).not.toHaveBeenCalled();
+      expect(callbacks.scheduleLocalPersist).not.toHaveBeenCalled();
+    });
+
+    it('preserves a newer local Focus edit made during the pull', async () => {
+      let local = makeSnapshot({ savedAt: '2026-12-25T11:21:00Z' });
+      const remote = makeSnapshot({ savedAt: '2026-12-25T11:21:41Z' });
+      const pending = deferred<{ ok: true; value: typeof remote }>();
+      const callbacks = makeCallbacks({ exportSnapshot: () => local });
+      service.init(callbacks);
+      mockSyncService.loadFocusSession.mockReturnValueOnce(pending.promise);
+      mockSnapshotPersistence.normalizeSnapshot.mockReturnValueOnce(remote);
+      mockSnapshotPersistence.isSnapshotNewer.mockImplementationOnce(
+        (incoming, current) => Date.parse(incoming.savedAt) > Date.parse(current.savedAt),
+      );
+
+      service.scheduleCloudPull('user-1', true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(mockSyncService.loadFocusSession).toHaveBeenCalledWith('user-1', local.savedAt);
+      local = { ...local, savedAt: '2026-12-25T11:23:04Z', focusMode: true };
+      pending.resolve({ ok: true, value: remote });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(callbacks.restoreSnapshot).not.toHaveBeenCalled();
+      expect(callbacks.scheduleLocalPersist).not.toHaveBeenCalled();
+    });
+
     it('should skip cloud pull scheduling for local-user', () => {
       service.init(makeCallbacks());
 
@@ -781,6 +856,243 @@ describe('DockCloudSyncService', () => {
         'pullCloudSnapshot: loadFocusSession timed out, keeping local focus snapshot',
         expect.anything(),
       );
+    });
+  });
+
+  describe('durable Focus predecessor binding', () => {
+    const sessionId = 'focus-session-restart';
+    const ownerUserId = 'user-1';
+    const baseRevision = '2026-12-25T11:21:41.136409+00:00';
+    const differentRevision = '2026-12-25T11:22:41.136409+00:00';
+    const sessionStartedAt = 1_795_838_400_000;
+    const firstOperationId = '20000000-0000-4000-8000-000000000301';
+    const secondOperationId = '20000000-0000-4000-8000-000000000302';
+
+    function focusSnapshot(
+      savedAt: string,
+      options: { focusMode?: boolean; sessionId?: string; baseUpdatedAt?: string | null } = {},
+    ): DockSnapshot {
+      const focusMode = options.focusMode ?? false;
+      const snapshot = makeSnapshot({ savedAt, focusMode });
+      return {
+        ...snapshot,
+        session: {
+          ...snapshot.session,
+          focusSessionId: options.sessionId ?? sessionId,
+          focusSessionStartedAt: sessionStartedAt,
+          ...(focusMode ? {} : { focusSessionEndedAt: sessionStartedAt + 60_000 }),
+          focusSessionBaseUpdatedAt: options.baseUpdatedAt === undefined
+            ? baseRevision : options.baseUpdatedAt,
+        },
+      };
+    }
+
+    function persistedFocusAction(options: {
+      actionId: string;
+      operationId: string;
+      snapshot: DockSnapshot;
+      baseUpdatedAt?: string | null;
+      baseOperationId?: string;
+      ownerUserId?: string;
+      sessionId?: string;
+    }): QueuedAction {
+      const owner = options.ownerUserId ?? ownerUserId;
+      const recordSessionId = options.sessionId ?? sessionId;
+      const record: FocusSessionRecord = {
+        id: recordSessionId,
+        userId: owner,
+        startedAt: new Date(sessionStartedAt).toISOString(),
+        endedAt: options.snapshot.focusMode ? null : options.snapshot.savedAt,
+        snapshot: options.snapshot,
+        updatedAt: options.snapshot.savedAt,
+      };
+      if (Object.hasOwn(options, 'baseUpdatedAt')) record.baseUpdatedAt = options.baseUpdatedAt;
+      if (options.baseOperationId !== undefined) record.baseOperationId = options.baseOperationId;
+      return {
+        id: options.actionId,
+        operationId: options.operationId,
+        type: 'update',
+        entityType: 'focus-session',
+        entityId: recordSessionId,
+        payload: { record, sourceUserId: owner },
+        timestamp: 1,
+        localCommittedAt: 1,
+        syncState: 'pending_sync',
+        retryCount: 0,
+        priority: 'critical',
+      };
+    }
+
+    function installPendingFocusQueue(
+      pending: () => QueuedAction[],
+      loadState: 'loading' | 'loaded' | 'unknown' = 'loaded',
+    ): () => void {
+      const queue = mockActionQueue as unknown as {
+        pendingActions?: () => QueuedAction[];
+        getCurrentOwnerStorageLoadState?: () => 'loading' | 'loaded' | 'unknown';
+      };
+      const priorPending = queue.pendingActions;
+      const priorLoadState = queue.getCurrentOwnerStorageLoadState;
+      const hadPending = Object.hasOwn(queue, 'pendingActions');
+      const hadLoadState = Object.hasOwn(queue, 'getCurrentOwnerStorageLoadState');
+      queue.pendingActions = vi.fn(pending);
+      queue.getCurrentOwnerStorageLoadState = vi.fn(() => loadState);
+      return () => {
+        if (hadPending) queue.pendingActions = priorPending;
+        else delete queue.pendingActions;
+        if (hadLoadState) queue.getCurrentOwnerStorageLoadState = priorLoadState;
+        else delete queue.getCurrentOwnerStorageLoadState;
+      };
+    }
+
+    function queuedFocusWrite(): { operationId?: string; payload: { record: FocusSessionRecord } } {
+      const mock = mockActionQueue.enqueueDurablyForOwner as unknown as {
+        mock: { calls: Array<[string, { operationId?: string; payload: { record: FocusSessionRecord } }]> };
+      };
+      return mock.mock.calls[0]?.[1];
+    }
+
+    function readPendingFocusQueue(): QueuedAction[] {
+      return (mockActionQueue as unknown as { pendingActions: () => QueuedAction[] }).pendingActions();
+    }
+
+    it('binds a post-restart successor to the receipt on the restored Focus snapshot', async () => {
+      const predecessorSnapshot = focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true });
+      const predecessor = persistedFocusAction({
+        actionId: 'capture-mirror-id-must-not-be-used',
+        operationId: firstOperationId,
+        snapshot: predecessorSnapshot,
+        baseUpdatedAt: baseRevision,
+      });
+      const restoreQueue = installPendingFocusQueue(() => []);
+      try {
+        service.init(makeCallbacks());
+        mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(predecessor.operationId);
+        service.seedFocusModeBaseline(ownerUserId, predecessorSnapshot);
+        const successorSnapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+
+        await expect(service.enqueueFocusSessionSync(ownerUserId, successorSnapshot)).resolves.toBe(true);
+
+        const successor = queuedFocusWrite();
+        expect(successor.operationId).toBeTypeOf('string');
+        expect(successor.operationId).not.toBe(firstOperationId);
+        expect(successor.payload.record.baseUpdatedAt).toBeUndefined();
+        expect(successor.payload.record.baseOperationId).toBe(firstOperationId);
+        expect(successor.payload.record.baseOperationId).not.toBe(predecessor.id);
+        expect(successor.payload.record.snapshot).toBe(successorSnapshot);
+        expect(predecessor.operationId).toBe(firstOperationId);
+        expect(readPendingFocusQueue()).toEqual([]);
+      } finally {
+        restoreQueue();
+      }
+    });
+
+    it('extends the restored snapshot operation instead of a different pending operation', async () => {
+      const rootSnapshot = focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true });
+      const tailSnapshot = focusSnapshot('2026-12-25T11:21:43.000Z', { focusMode: true });
+      const root = persistedFocusAction({
+        actionId: 'capture-mirror-root',
+        operationId: firstOperationId,
+        snapshot: rootSnapshot,
+        baseUpdatedAt: baseRevision,
+      });
+      const tail = persistedFocusAction({
+        actionId: 'capture-mirror-tail',
+        operationId: secondOperationId,
+        snapshot: tailSnapshot,
+        baseOperationId: firstOperationId,
+      });
+      const restoreQueue = installPendingFocusQueue(() => [root, tail]);
+      try {
+        service.init(makeCallbacks());
+        mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(tail.operationId);
+        service.seedFocusModeBaseline(ownerUserId, tailSnapshot);
+        const successorSnapshot = focusSnapshot('2026-12-25T11:21:44.000Z');
+
+        await expect(service.enqueueFocusSessionSync(ownerUserId, successorSnapshot)).resolves.toBe(true);
+
+        const successor = queuedFocusWrite();
+        expect(successor.payload.record.baseUpdatedAt).toBeUndefined();
+        expect(successor.payload.record.baseOperationId).toBe(secondOperationId);
+        expect(successor.payload.record.baseOperationId).not.toBe(root.operationId);
+        expect(successor.payload.record.baseOperationId).not.toBe(tail.id);
+        expect(readPendingFocusQueue()).toEqual([root, tail]);
+      } finally {
+        restoreQueue();
+      }
+    });
+
+    it.each([
+      'same-session queue exists without a restored receipt',
+      'owner storage is not loaded',
+      'predecessor is absent after restart',
+      'pending owner differs',
+      'pending session differs',
+      'pending observation baseline differs',
+      'pending savedAt is later than the successor',
+    ] as const)('fails closed without binding when %s', async variant => {
+      const successorSnapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      let pending: QueuedAction[] = [persistedFocusAction({
+        actionId: 'capture-mirror-safe',
+        operationId: firstOperationId,
+        snapshot: focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true }),
+        baseUpdatedAt: baseRevision,
+      })];
+      let loadState: 'loading' | 'loaded' | 'unknown' = 'loaded';
+      if (variant === 'owner storage is not loaded') loadState = 'loading';
+      if (variant === 'predecessor is absent after restart') pending = [];
+      if (variant === 'pending owner differs') {
+        pending = [persistedFocusAction({
+          actionId: 'capture-mirror-other-owner',
+          operationId: firstOperationId,
+          snapshot: focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true }),
+          baseUpdatedAt: baseRevision,
+          ownerUserId: 'user-2',
+        })];
+      }
+      if (variant === 'pending session differs') {
+        pending = [persistedFocusAction({
+          actionId: 'capture-mirror-other-session',
+          operationId: firstOperationId,
+          snapshot: focusSnapshot('2026-12-25T11:21:42.000Z', {
+            focusMode: true,
+            sessionId: 'focus-session-other',
+          }),
+          baseUpdatedAt: baseRevision,
+          sessionId: 'focus-session-other',
+        })];
+      }
+      if (variant === 'pending observation baseline differs') {
+        pending = [persistedFocusAction({
+          actionId: 'capture-mirror-other-base',
+          operationId: firstOperationId,
+          snapshot: focusSnapshot('2026-12-25T11:21:42.000Z', {
+            focusMode: true,
+            baseUpdatedAt: differentRevision,
+          }),
+          baseUpdatedAt: differentRevision,
+        })];
+      }
+      if (variant === 'pending savedAt is later than the successor') {
+        pending = [persistedFocusAction({
+          actionId: 'capture-mirror-future',
+          operationId: firstOperationId,
+          snapshot: focusSnapshot('2026-12-25T11:21:44.000Z', { focusMode: true }),
+          baseUpdatedAt: baseRevision,
+        })];
+      }
+      const restoreQueue = installPendingFocusQueue(() => pending, loadState);
+      try {
+        service.init(makeCallbacks());
+
+        await expect(service.enqueueFocusSessionSync(ownerUserId, successorSnapshot)).resolves.toBe(true);
+
+        const successor = queuedFocusWrite();
+        expect(successor.payload.record.baseUpdatedAt).toBe(baseRevision);
+        expect(successor.payload.record.baseOperationId).toBeUndefined();
+      } finally {
+        restoreQueue();
+      }
     });
   });
 

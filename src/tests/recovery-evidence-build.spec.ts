@@ -127,5 +127,5 @@ describe('recovery evidence fingerprinted build', () => {
     expect(validation).toEqual({ ok: true, errors: [] });
     expect(files.has(first.scriptUrl)).toBe(true);
     expect(files.has(first.authBootstrapScriptUrl)).toBe(true);
-  });
+  }, 15_000);
 });

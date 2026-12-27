@@ -1,0 +1,73 @@
+{
+  "version": "5",
+  "specifiers": {
+    "npm:@sentry/deno@11.28.0": "11.28.0"
+  },
+  "npm": {
+    "@opentelemetry/api@1.10.0": {
+      "integrity": "sha512-lMkyes8iHrG+mk6WH7X70MdCLI2RS0FwNBY1PyQ8UemaijE2m5mv5A0Niy3HtbYTFrgkUEQjFMXmSAk2hQDuPQ=="
+    },
+    "@sentry/conventions@0.38.0": {
+      "integrity": "sha512-JMjECG8vRRZUffebxoqx9BVorVd0J0u4t9xJGY3E2VAGce47v/C6JutV+5muoEXHgDrx68OnMFaQA8qNeD/0tw=="
+    },
+    "@sentry/core@11.28.0": {
+      "integrity": "sha512-IebFgw19/TPNorKvUY9GFjwTnKt5nSbgoc9qJLmsKIBMwMpQrCCN4JTjA/lG0hGCZarNPDrtRiqxBH/uxVsUUg==",
+      "dependencies": [
+        "@sentry/conventions"
+      ]
+    },
+    "@sentry/deno@11.28.0": {
+      "integrity": "sha512-iIBkJ8VSzjS9EpUbfZH9DWKp3EBlrnlwy7w8+yC8CnTZLicC9nU9EyHRpAqJ5RRfhvK/+zL5P6wQfmcB792Dwg==",
+      "dependencies": [
+        "@opentelemetry/api",
+        "@sentry/conventions",
+        "@sentry/core",
+        "@sentry/server-runtime-injection",
+        "@sentry/server-utils"
+      ]
+    },
+    "@sentry/server-runtime-injection@11.28.0": {
+      "integrity": "sha512-H5ylLHRdNolYvzbjb4uKnaYiLTpHsZWY5xyHNcM2LOb6IZhV1/PDPUvJtHU10yHJZ1xYmsNL71/xEMHUqcBXbg==",
+      "dependencies": [
+        "@sentry/core",
+        "@sentry/server-utils"
+      ]
+    },
+    "@sentry/server-utils@11.28.0": {
+      "integrity": "sha512-fDUQMyHobKWtER79S5uDOh5AzvQs7655tilFDTjgTv5Ta3hPhWayf2EDF1VIbsHM8C/LSfJrhvF4Fk4qLptD1A==",
+      "dependencies": [
+        "@opentelemetry/api",
+        "@sentry/conventions",
+        "@sentry/core"
+      ]
+    }
+  },
+  "redirects": {
+    "https://esm.sh/@stablelib/base64@^1.0.0?target=denonext": "https://esm.sh/@stablelib/base64@1.0.1?target=denonext",
+    "https://esm.sh/fast-sha256@^1.3.0?target=denonext": "https://esm.sh/fast-sha256@1.3.0?target=denonext",
+    "https://esm.sh/iceberg-js@^0.8.1?target=denonext": "https://esm.sh/iceberg-js@0.8.1?target=denonext"
+  },
+  "remote": {
+    "https://esm.sh/@stablelib/base64@1.0.1/denonext/base64.mjs": "34390feb4ceca61c968c8b802f0da0c3e47b55979dfcad2f0b19724264b026ee",
+    "https://esm.sh/@stablelib/base64@1.0.1?target=denonext": "d6a21d947314ef3a453f3e0dc95c17b7c5d4ca4a29937f10eea783360a736c51",
+    "https://esm.sh/@supabase/auth-js@2.93.2/denonext/auth-js.mjs": "e016afdd5511c2a3fcce7597db4cb35b74d5a94c11d06c876d923c07c8f4294c",
+    "https://esm.sh/@supabase/functions-js@2.93.2/denonext/functions-js.mjs": "0dad3943dd8124afc2a337f3e34e8e3b8579b6dd441d180b67b9889867d52dae",
+    "https://esm.sh/@supabase/postgrest-js@2.93.2/denonext/postgrest-js.mjs": "aa39c48e0c6a905b7ffc6487625d2ce2e65f3ad12d11f6120a9952da6b55ffee",
+    "https://esm.sh/@supabase/realtime-js@2.93.2/denonext/realtime-js.mjs": "c4830ec28db7279301ee71dd63b4450595380f5f2b2d6a3b19d42dbca5495ca4",
+    "https://esm.sh/@supabase/storage-js@2.93.2/denonext/storage-js.mjs": "87005b2cb983a4954c3c56a3fe75455c6d6e3198c37d21ed3281f4f8ee4d7f77",
+    "https://esm.sh/@supabase/supabase-js@2.93.2": "110762d3e483a8b61990c96be0e355ddafb3f5ba14ff3eeecf323e343b8bb1a0",
+    "https://esm.sh/@supabase/supabase-js@2.93.2/denonext/supabase-js.mjs": "71d3382a1f62429f6845e0209440fecb499e50bf408f437697fec6a2f562e15b",
+    "https://esm.sh/fast-sha256@1.3.0/denonext/fast-sha256.mjs": "bcf37227dddce83918628de1aed52ce77d8211499b3ad06c019cc77e0322c0b2",
+    "https://esm.sh/fast-sha256@1.3.0?target=denonext": "e1af1f94f63902ce191180a8ede5eda744b74f6abb885dae5f8b1fd9e13c8575",
+    "https://esm.sh/iceberg-js@0.8.1/denonext/iceberg-js.mjs": "d839d81a2e3966500ca2cdd0c1cb458e9608bacfc91f7bb67a69b2e878dcdb4f",
+    "https://esm.sh/iceberg-js@0.8.1?target=denonext": "58c849d7fe2bf4eca4a84eb501e83c161a7d8c34ca1bec15a962b3bec3062633",
+    "https://esm.sh/standardwebhooks@1.0.0": "b8cafcb7e9a890c14c0eb74cb093f36333000122e2276cc204818f6a680c8ba9",
+    "https://esm.sh/standardwebhooks@1.0.0/denonext/standardwebhooks.mjs": "6e51b5073217b0b65c233748e4d513bbd8659ed1ddeb9adc594aaf1746777645",
+    "https://esm.sh/tslib@2.8.1/denonext/tslib.mjs": "ebce3cd5facb654623020337f867b426ba95f71596ba87acc9e6c6f4e55905ca"
+  },
+  "workspace": {
+    "dependencies": [
+      "npm:@sentry/deno@11.28.0"
+    ]
+  }
+}

@@ -45,7 +45,8 @@ class NanoflowWidgetReceiverLifecycleContractTest {
     val optionsChanged = functionBody("override fun onAppWidgetOptionsChanged")
     val deleted = functionBody("override fun onDeleted")
 
-    assertTrue(update.contains("appWidgetIds.copyOf()"))
+    assertTrue(update.contains("NanoflowWidgetLifecycleCallbackProcessCoordinator.submitUpdate("))
+    assertFalse(update.contains("appWidgetIds"))
     assertTrue(optionsChanged.contains("Bundle(newOptions)"))
     assertTrue(deleted.contains("appWidgetIds.copyOf()"))
     val goAsyncIndex = deleted.indexOf("val pendingResult = goAsync()")
@@ -115,6 +116,13 @@ class NanoflowWidgetReceiverLifecycleContractTest {
       assertFalse(body.contains("renderAndApply"), signature)
       assertFalse(body.contains("syncPeriodicRefresh"), signature)
     }
+  }
+
+  @Test
+  fun `package replacement enqueue is dispatched outside the broadcast main thread`() {
+    val onReceive = functionBody("override fun onReceive")
+    assertTrue(onReceive.contains("NanoflowWidgetPackageReinflateProcessCoordinator.submit("))
+    assertFalse(onReceive.contains("NanoflowWidgetPackageReinflateWorker.enqueue("))
   }
 
   @Test

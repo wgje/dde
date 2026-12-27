@@ -218,6 +218,7 @@ const mockQueueBackupService = {
 };
 
 const mockBlackBoxSyncService = {
+  hasDurableCompletedPullThrough: vi.fn().mockResolvedValue(false),
   forceSync: vi.fn().mockResolvedValue(undefined),
   pullChanges: vi.fn().mockResolvedValue(undefined),
 };

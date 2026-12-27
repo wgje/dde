@@ -17,6 +17,15 @@ class NanoflowWidgetReceiverFocusMutationContractTest {
       ?: error("NanoflowWidgetReceiver.kt was not found from ${Path.of("").toAbsolutePath()}")
     sourcePath.toFile().readText()
   }
+  private val durableSource: String by lazy {
+    val candidates = listOf(
+      Path.of("src/main/java/app/nanoflow/host/NanoflowWidgetDurableReplayCoordinator.kt"),
+      Path.of("app/src/main/java/app/nanoflow/host/NanoflowWidgetDurableReplayCoordinator.kt"),
+      Path.of("android/app/src/main/java/app/nanoflow/host/NanoflowWidgetDurableReplayCoordinator.kt"),
+    )
+    candidates.firstOrNull(Files::exists)?.toFile()?.readText()
+      ?: error("NanoflowWidgetDurableReplayCoordinator.kt was not found")
+  }
 
   @Test
   fun `focus mutation entry points never block the Receiver thread`() {
@@ -50,6 +59,20 @@ class NanoflowWidgetReceiverFocusMutationContractTest {
   }
 
   @Test
+  fun `focus receiver result is released before scheduling or network replay`() {
+    val body = functionBodyFrom(durableSource, "internal suspend fun processFocusEvent(")
+    val persist = body.indexOf("store.persistDurableReplayEvent(event)")
+    val finish = body.indexOf("finishOnce()", persist)
+    val schedule = body.indexOf("scheduleFocusReplayIfNeeded(", persist)
+    val replay = body.indexOf("replayPendingLocked(", persist)
+    assertTrue(persist >= 0)
+    assertTrue(finish > persist, "finishOnce must follow the durable persist")
+    assertTrue(schedule > finish, "work scheduling must happen after receiver completion")
+    assertTrue(replay > finish, "network replay must happen after receiver completion")
+    assertFalse(body.substring(persist, finish).contains(".await()"))
+  }
+
+  @Test
   fun `widget apply is committed through the coordinator generation lock`() {
     val body = functionBody("suspend fun renderAndApplyWidget")
     val commitIndex = body.indexOf("commitIfCurrent {")
@@ -62,18 +85,20 @@ class NanoflowWidgetReceiverFocusMutationContractTest {
     assertFalse(body.contains("shouldApply"))
   }
 
-  private fun functionBody(signature: String): String {
-    val signatureIndex = source.indexOf(signature)
+  private fun functionBody(signature: String): String = functionBodyFrom(source, signature)
+
+  private fun functionBodyFrom(text: String, signature: String): String {
+    val signatureIndex = text.indexOf(signature)
     check(signatureIndex >= 0) { "Missing function signature: $signature" }
-    val openBrace = functionBodyOpenBrace(signatureIndex)
+    val openBrace = functionBodyOpenBrace(text, signatureIndex)
     check(openBrace >= 0) { "Missing function body: $signature" }
 
     var depth = 0
     var index = openBrace
     var state = ScanState.CODE
-    while (index < source.length) {
-      val current = source[index]
-      val next = source.getOrNull(index + 1)
+    while (index < text.length) {
+      val current = text[index]
+      val next = text.getOrNull(index + 1)
       when (state) {
         ScanState.CODE -> when {
           current == '/' && next == '/' -> {
@@ -90,7 +115,7 @@ class NanoflowWidgetReceiverFocusMutationContractTest {
           current == '}' -> {
             depth -= 1
             if (depth == 0) {
-              return source.substring(openBrace + 1, index)
+              return text.substring(openBrace + 1, index)
             }
           }
         }
@@ -114,16 +139,16 @@ class NanoflowWidgetReceiverFocusMutationContractTest {
     error("Unterminated function body: $signature")
   }
 
-  private fun functionBodyOpenBrace(signatureIndex: Int): Int {
-    val parameterOpen = source.indexOf('(', signatureIndex)
+  private fun functionBodyOpenBrace(text: String, signatureIndex: Int): Int {
+    val parameterOpen = text.indexOf('(', signatureIndex)
     check(parameterOpen >= 0) { "Missing function parameters" }
 
     var depth = 0
     var index = parameterOpen
     var state = ScanState.CODE
-    while (index < source.length) {
-      val current = source[index]
-      val next = source.getOrNull(index + 1)
+    while (index < text.length) {
+      val current = text[index]
+      val next = text.getOrNull(index + 1)
       when (state) {
         ScanState.CODE -> when {
           current == '/' && next == '/' -> {
@@ -140,7 +165,7 @@ class NanoflowWidgetReceiverFocusMutationContractTest {
           current == ')' -> {
             depth -= 1
             if (depth == 0) {
-              return source.indexOf('{', index + 1)
+              return text.indexOf('{', index + 1)
             }
           }
         }

@@ -1818,6 +1818,69 @@ describe('DisasterBackupService', () => {
     expect(put).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled(); expect(clear).not.toHaveBeenCalled();
   });
 
+  it('rejects a backup when its owner changes during the final checksum', async () => {
+    let owner = 'user-1';
+    const service = createLocalBackupService([], undefined, undefined, () => owner);
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    let digestCalls = 0;
+    const hashing = vi.spyOn(crypto.subtle, 'digest').mockImplementation(async (...args) => {
+      if (++digestCalls === 1) owner = 'user-2';
+      return digest(...args);
+    });
+    try {
+      await expect(service.buildLocalPayload([createProject()], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      })).rejects.toThrow('Backup owner changed before export completed');
+      expect(digestCalls).toBe(1);
+    } finally {
+      hashing.mockRestore();
+    }
+  });
+
+  it('exports owner-scoped Black Box checkpoint and quarantine evidence in a single read transaction', async () => {
+    const { BLACK_BOX_ENTRIES, SYNC_METADATA } = FOCUS_CONFIG.IDB_STORES;
+    const activeKey = 'black_box_last_sync_time:user-1';
+    const active = { key: activeKey, value: '2026-08-03T00:00:00.000Z' };
+    const archiveKey = 'black_box_cursor_quarantine:user-1:' + crypto.randomUUID();
+    const archive = { key: archiveKey, ownerUserId: 'user-1', value: { key: activeKey, value: 'broken' } };
+    const opaqueKey = 'black_box_cursor_quarantine:user-1:' + crypto.randomUUID();
+    const opaque = { ...archive, key: opaqueKey, value: { key: activeKey, value: new Map([[1, 'raw']]) } };
+    const foreign = {
+      key: 'black_box_cursor_quarantine:user-2:' + crypto.randomUUID(), ownerUserId: 'user-2',
+      value: { key: 'black_box_last_sync_time:user-2', value: 'foreign-secret' },
+    };
+    await seedStore(FOCUS_CONFIG.SYNC.IDB_NAME, FOCUS_CONFIG.SYNC.IDB_VERSION, db => {
+      db.createObjectStore(BLACK_BOX_ENTRIES, { keyPath: 'id' });
+      db.createObjectStore(SYNC_METADATA, { keyPath: 'key' });
+    }, db => new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([BLACK_BOX_ENTRIES, SYNC_METADATA], 'readwrite');
+      tx.objectStore(BLACK_BOX_ENTRIES).put(createBlackBoxRow());
+      const store = tx.objectStore(SYNC_METADATA);
+      for (const record of [active, archive, opaque, foreign]) store.put(record);
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    }));
+    const tx = vi.spyOn(IDBDatabase.prototype, 'transaction');
+    const put = vi.spyOn(IDBObjectStore.prototype, 'put');
+    const payload = await createLocalBackupService().buildLocalPayload([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const result = (JSON.parse(JSON.stringify(payload)) as BackupData).localState?.blackBoxCheckpointEvidence;
+    expect(result).toEqual({
+      schemaVersion: 1, ownerUserId: 'user-1',
+      active: { key: activeKey, exportState: 'captured', recordJson: JSON.stringify(active) },
+      quarantine: expect.arrayContaining([
+        { key: archiveKey, exportState: 'captured', recordJson: JSON.stringify(archive) },
+        { key: opaqueKey, exportState: 'requires-device-inspection' },
+      ]),
+    });
+    expect(result?.quarantine).toHaveLength(2);
+    expect(payload.blackBoxEntries).toHaveLength(1);
+    expect(JSON.stringify(payload)).not.toContain('foreign-secret');
+    expect(tx).toHaveBeenCalledWith([BLACK_BOX_ENTRIES, SYNC_METADATA], 'readonly');
+    expect(put).not.toHaveBeenCalled();
+  });
+
   it('exports the real default keyval store through its existing cached connection', async () => {
     const snapshot = {
       savedAt: '2026-11-27T00:00:00.000Z',

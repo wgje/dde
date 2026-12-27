@@ -599,6 +599,8 @@ export const PARKING_CONFIG = {
   CLOUD_PULL_DEBOUNCE_MS: 250,
   /** 云端拉取最小间隔（毫秒） — 同 TIMEOUT_CONFIG.QUICK (5000) */
   CLOUD_PULL_MIN_INTERVAL_MS: 5000,
+  /** Scan for a newer Focus revision while the session is open in the foreground. */
+  FOCUS_FOREGROUND_PULL_INTERVAL_MS: 15_000,
   /** 云端拉取最大重试次数 */
   CLOUD_PULL_MAX_RETRIES: 5,
   /** 帮助提示自动消失（毫秒）- dock-help-feedback */

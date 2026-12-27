@@ -79,6 +79,32 @@ describe('ActionQueueEnqueueMutationService', () => {
     service = TestBed.inject(ActionQueueEnqueueMutationService);
   });
 
+  it.each([false, true])('preserves both operation identities for based Focus writes (foreign=%s)', foreign => {
+    const id = 'fixture-focus';
+    const original: Extract<EnqueueParams, { entityType: 'focus-session' }> = {
+      type: 'update', entityType: 'focus-session', entityId: id,
+      operationId: '00000000-0000-4000-8000-000000000021',
+      payload: { sourceUserId: 'owner-1', record: {
+        id, userId: 'owner-1', baseUpdatedAt: null, snapshot: { version: 7 },
+      } as never },
+    };
+    const predecessor = service.createQueuedAction(original);
+    const later: typeof original = {
+      ...original,
+      operationId: '00000000-0000-4000-8000-000000000022',
+      payload: { ...original.payload, record: {
+        ...original.payload.record, baseUpdatedAt: undefined, baseOperationId: predecessor.operationId,
+      } },
+    };
+    const successor = service.createQueuedAction(later);
+    const mutation = foreign
+      ? service.buildForeignOwnerEnqueueMutation([predecessor], later, successor, 'owner-1')
+      : service.buildCurrentOwnerEnqueueMutation([predecessor], later, successor);
+    expect(mutation.resolvedActionId).toBe(successor.id);
+    expect(mutation.nextQueue).toEqual([predecessor, successor]);
+    expect(mutation.nextQueue[0].payload).toEqual(original.payload);
+  });
+
   it('keeps the existing operation id when merging an unattempted pending action', () => {
     const existing = createPreferenceQueuedAction({
       id: 'existing-action',

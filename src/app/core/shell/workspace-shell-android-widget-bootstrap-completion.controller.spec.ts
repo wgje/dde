@@ -147,6 +147,23 @@ describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
     expect(navigateToCallback).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ['WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN', '绑定结果待确认', '刷新页面可继续核对原请求', true],
+    ['WIDGET_BOOTSTRAP_TICKET_INVALID', '绑定请求已失效', '请从桌面重新打开 NanoFlow 小组件', false],
+  ] as const)('settles or retains the exact ticket for %s', async (code, title, detail, resumable) => {
+    const { completeAndroidBootstrap, controller, warningToast, settleBootstrapState, navigateToCallback } =
+      createController();
+    const request = { ...BOOTSTRAP_REQUEST, bootstrapTicketId: 'synthetic-id', bootstrapTicket: 'synthetic-ticket' };
+    completeAndroidBootstrap.mockResolvedValue({ ok: false, error: { code, message: 'safe' } });
+
+    await controller.complete(request);
+
+    expect(controller.isAwaitingCallback(request)).toBe(resumable);
+    expect(settleBootstrapState).toHaveBeenCalledTimes(resumable ? 0 : 1);
+    expect(warningToast).toHaveBeenCalledWith(title, detail);
+    expect(navigateToCallback).not.toHaveBeenCalled();
+  });
+
   it('keeps failed completion settled when warning toast delivery fails', async () => {
     const {
       completeAndroidBootstrap,

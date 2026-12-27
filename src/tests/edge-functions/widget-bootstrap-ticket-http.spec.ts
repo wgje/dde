@@ -32,6 +32,7 @@ type FakeOptions = {
   inspect?: RpcResult;
   context?: RpcResult;
   apply?: RpcResult;
+  pushAllowed?: boolean;
   rateLimit?: (scopeType: string, args: Row | undefined) => RpcResult | Promise<RpcResult>;
   onDeviceLookup?: () => void;
   deviceLookupGate?: Promise<void>;
@@ -75,7 +76,7 @@ function createFake(options: FakeOptions = {}) {
           widgetEnabled: true,
           installAllowed: true,
           refreshAllowed: true,
-          pushAllowed: false,
+          pushAllowed: options.pushAllowed === true,
           reason: null,
           rules: [],
         },
@@ -228,6 +229,12 @@ function loadHandler(
     serve: (callback: Handler) => { handler = callback; },
   };
   const dependency = (specifier: string): unknown => {
+    if (specifier.includes('edge-sentry.ts')) {
+      return {
+        serveWithSentry: (_name: string, callback: Handler) => deno.serve(callback),
+        withSentryFailure: (response: Response) => response,
+      };
+    }
     if (specifier.includes('widget-common.ts')) return common;
     if (specifier.includes('bootstrap-ticket-codec.ts')) return codec;
     throw new Error(`fixture: unexpected widget-bootstrap-ticket dependency ${specifier}`);
@@ -245,6 +252,15 @@ function loadHandler(
   );
   if (!handler) throw new Error('fixture: handler was not registered');
   return handler;
+}
+
+function expectRedeemTiming(logs: string[], phase: string, stage: string, status: number): void {
+  const prefix = '[WidgetTelemetry] widget_ticket_redeem_timing ';
+  const entries = logs.filter(line => line.startsWith(prefix))
+    .map(line => JSON.parse(line.slice(prefix.length)) as Row);
+  expect(entries).toEqual([{ surface: 'edge', phase, stage, status, totalMs: expect.any(Number) }]);
+  expect(entries[0]?.['totalMs']).toBeGreaterThanOrEqual(0);
+  expect(entries[0]?.['totalMs']).toBeLessThanOrEqual(600_000);
 }
 
 function issueTimingEntries(logs: string[]): Row[] {
@@ -705,17 +721,20 @@ describe('widget-bootstrap-ticket Edge contract', () => {
 
   it('requires a verified JWT for redeem and does not call binding RPCs', async () => {
     const fake = createFake();
-    const handler = loadHandler(fake);
+    const logs: string[] = [];
+    const handler = loadHandler(fake, SIGNING_KEY, logs);
     const response = await handler(request({ action: 'redeem', ticketId: CONTEXT_TICKET_ID, ticket: 'v1.invalid.invalid' }));
     expect(response.status).toBe(401);
     expect((await response.json() as Row)['code']).toBe('AUTH_REQUIRED');
     expect(fake.calls.filter(call => call.name === 'apply_widget_bootstrap_ticket_binding')).toHaveLength(0);
     expect(fake.calls.filter(call => call.name === 'redeem_widget_bootstrap_context')).toHaveLength(0);
+    expectRedeemTiming(logs, 'unknown', 'auth', 401);
   });
 
   it('redeems owner-context with the JWT owner and returns no widget token', async () => {
     const fake = createFake({ context: { data: validContextResult(), error: null } });
-    const handler = loadHandler(fake);
+    const logs: string[] = [];
+    const handler = loadHandler(fake, SIGNING_KEY, logs);
     const issued = await handler(request(issueBody()));
     const issuedBody = await issued.json() as Row;
     const response = await handler(request({
@@ -730,11 +749,13 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     expect(body['widgetToken']).toBeUndefined();
     expect(fake.calls.filter(call => call.name === 'redeem_widget_bootstrap_context')).toHaveLength(1);
     expect(fake.calls.filter(call => call.name === 'apply_widget_bootstrap_ticket_binding')).toHaveLength(0);
+    expectRedeemTiming(logs, 'owner-context', 'context-settlement', 200);
   });
 
   it('rejects a register ticket redeemed by a different owner before RPC side effects', async () => {
     const fake = createFake();
-    const handler = loadHandler(fake);
+    const logs: string[] = [];
+    const handler = loadHandler(fake, SIGNING_KEY, logs);
     const issued = await handler(request(registerIssueBody()));
     const issuedBody = await issued.json() as Row;
     const response = await handler(request({
@@ -745,6 +766,7 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     expect(response.status).toBe(409);
     expect((await response.json() as Row)['code']).toBe('WIDGET_BOOTSTRAP_OWNER_MISMATCH');
     expect(fake.calls.filter(call => call.name === 'apply_widget_bootstrap_ticket_binding')).toHaveLength(0);
+    expectRedeemTiming(logs, 'register', 'owner-check', 409);
   });
 
   it('applies a register binding with a prebuilt deterministic token and no raw secret', async () => {
@@ -753,7 +775,8 @@ describe('widget-bootstrap-ticket Edge contract', () => {
       inspect: { data: { ok: true, consumed: false }, error: null },
       apply: { data: validRegisterResult(tokenHash), error: null },
     });
-    const handler = loadHandler(fake);
+    const logs: string[] = [];
+    const handler = loadHandler(fake, SIGNING_KEY, logs);
     const issued = await handler(request(registerIssueBody()));
     const issuedBody = await issued.json() as Row;
     const response = await handler(request({
@@ -785,6 +808,7 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     expect((args['p_instance'] as Row)['host_instance_id']).toBe('42');
     expect(JSON.stringify(args)).not.toContain(SECRET);
     expect(fake.calls.filter(call => call.name === 'apply_widget_bootstrap_ticket_binding')).toHaveLength(1);
+    expectRedeemTiming(logs, 'register', 'register-settlement', 200);
   });
 
   it('captures real apply binding arguments for the r160 SQL harness when requested', async () => {
@@ -796,6 +820,7 @@ describe('widget-bootstrap-ticket Edge contract', () => {
       const fake = createFake({
         inspect: { data: { ok: true, consumed: false }, error: null },
         apply: { data: validRegisterResult(tokenHash), error: null },
+        pushAllowed: true,
       });
       const handler = loadHandler(fake);
       const issued = await handler(request(registerIssueBody({ pendingPushToken })));
@@ -837,11 +862,12 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     }
   });
 
-  it('passes a pending push token only when the ticket contains one', async () => {
+  it('passes a pending push token only when the ticket contains one and push is allowed', async () => {
     const tokenHash = await expectedTokenHash();
     const fake = createFake({
       inspect: { data: { ok: true, consumed: false }, error: null },
       apply: { data: validRegisterResult(tokenHash), error: null },
+      pushAllowed: true,
     });
     const handler = loadHandler(fake);
     const issued = await handler(request(registerIssueBody({ pendingPushToken: 'synthetic-push-token' })));
@@ -858,6 +884,27 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     expect(patch['push_token']).toBe('synthetic-push-token');
   });
 
+  it('drops a stale pending push token when server push capability is disabled', async () => {
+    const tokenHash = await expectedTokenHash();
+    const fake = createFake({
+      inspect: { data: { ok: true, consumed: false }, error: null },
+      apply: { data: validRegisterResult(tokenHash), error: null },
+      pushAllowed: false,
+    });
+    const handler = loadHandler(fake);
+    const issued = await handler(request(registerIssueBody({ pendingPushToken: 'synthetic-push-token' })));
+    const issuedBody = await issued.json() as Row;
+    const response = await handler(request({
+      action: 'redeem',
+      ticketId: REGISTER_TICKET_ID,
+      ticket: issuedBody['ticket'],
+    }, OWNER_TOKEN_A));
+    expect(response.status).toBe(200);
+    const apply = fake.calls.find(call => call.name === 'apply_widget_bootstrap_ticket_binding');
+    const patch = (apply?.args as Row)['p_device_patch'] as Row;
+    expect(patch).not.toHaveProperty('push_token');
+  });
+
   it('returns a consumed receipt without applying the binding twice', async () => {
     const tokenHash = await expectedTokenHash();
     const fake = createFake({
@@ -866,7 +913,8 @@ describe('widget-bootstrap-ticket Edge contract', () => {
         error: null,
       },
     });
-    const handler = loadHandler(fake);
+    const logs: string[] = [];
+    const handler = loadHandler(fake, SIGNING_KEY, logs);
     const issued = await handler(request(registerIssueBody()));
     const issuedBody = await issued.json() as Row;
     const response = await handler(request({
@@ -877,6 +925,7 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     expect(response.status).toBe(200);
     expect((await response.json() as Row)['bindingGeneration']).toBe(1);
     expect(fake.calls.filter(call => call.name === 'apply_widget_bootstrap_ticket_binding')).toHaveLength(0);
+    expectRedeemTiming(logs, 'register', 'register-replay', 200);
   });
 
   it('maps a SQL binding conflict without leaking internal details', async () => {
@@ -887,7 +936,8 @@ describe('widget-bootstrap-ticket Edge contract', () => {
         error: null,
       },
     });
-    const handler = loadHandler(fake);
+    const logs: string[] = [];
+    const handler = loadHandler(fake, SIGNING_KEY, logs);
     const issued = await handler(request(registerIssueBody()));
     const issuedBody = await issued.json() as Row;
     const response = await handler(request({
@@ -899,6 +949,7 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     const body = await response.json() as Row;
     expect(body['code']).toBe('WIDGET_DEVICE_STALE');
     expect(JSON.stringify(body)).not.toContain(SECRET);
+    expectRedeemTiming(logs, 'register', 'register-settlement', 409);
   });
 
   it('rejects unknown body fields and oversized bodies before side effects', async () => {

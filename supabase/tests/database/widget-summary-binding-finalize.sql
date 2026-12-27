@@ -56,6 +56,28 @@ BEGIN
 END;
 $contract$;
 
+DO $v2_contract$
+DECLARE
+  routine REGPROCEDURE := 'public.finalize_widget_summary_binding_v2(uuid,uuid,text,text,text,text,boolean,integer,jsonb,uuid,text,text,text)'::REGPROCEDURE;
+  function_row RECORD;
+BEGIN
+  SELECT * INTO function_row FROM pg_catalog.pg_proc WHERE oid = routine;
+  IF NOT FOUND
+    OR NOT function_row.prosecdef
+    OR function_row.proowner <> 'postgres'::regrole
+    OR function_row.proconfig IS DISTINCT FROM ARRAY['search_path=""']::TEXT[]
+  THEN
+    RAISE EXCEPTION 'Widget summary push-token finalizer security contract drifted';
+  END IF;
+  IF has_function_privilege('anon', routine, 'EXECUTE')
+    OR has_function_privilege('authenticated', routine, 'EXECUTE')
+    OR NOT has_function_privilege('service_role', routine, 'EXECUTE')
+  THEN
+    RAISE EXCEPTION 'Widget summary push-token finalizer must be restricted to service_role';
+  END IF;
+END;
+$v2_contract$;
+
 SET LOCAL ROLE service_role;
 DO $behavior$
 DECLARE
@@ -156,6 +178,59 @@ BEGIN
   ) INTO v_result;
   IF v_result->>'status' IS DISTINCT FROM 'device_mismatch' THEN
     RAISE EXCEPTION 'Legacy request must not match a replacement token_hash: %', v_result;
+  END IF;
+
+  UPDATE public.widget_devices
+  SET token_hash = repeat('e', 64), push_token = NULL, push_token_updated_at = NULL,
+      revoked_at = NULL, expires_at = now() + INTERVAL '1 hour'
+  WHERE id = device_id;
+
+  SELECT public.finalize_widget_summary_binding_v2(
+    device_id, owner_id, 'android-widget', 'synthetic-summary-finalize',
+    secret_hash, repeat('e', 64), false, 1, '{"push":true}'::jsonb,
+    instance_id, 'synthetic-summary-host', 'synthetic-token-1', NULL
+  ) INTO v_result;
+  IF v_result->>'status' IS DISTINCT FROM 'matched'
+    OR v_result->>'push_token_status' IS DISTINCT FROM 'registered'
+    OR v_result->>'push_token_accepted_at' IS NULL
+    OR (SELECT push_token FROM public.widget_devices WHERE id = device_id) IS DISTINCT FROM 'synthetic-token-1'
+  THEN
+    RAISE EXCEPTION 'Initial push token CAS should commit with the matched binding: %', v_result;
+  END IF;
+
+  SELECT public.finalize_widget_summary_binding_v2(
+    device_id, owner_id, 'android-widget', 'synthetic-summary-finalize',
+    secret_hash, repeat('e', 64), false, 1, '{"push":true}'::jsonb,
+    instance_id, 'synthetic-summary-host', 'synthetic-token-2', 'synthetic-token-1'
+  ) INTO v_result;
+  IF v_result->>'push_token_status' IS DISTINCT FROM 'registered'
+    OR (SELECT push_token FROM public.widget_devices WHERE id = device_id) IS DISTINCT FROM 'synthetic-token-2'
+  THEN
+    RAISE EXCEPTION 'Matching push token preimage should advance the token: %', v_result;
+  END IF;
+
+  SELECT public.finalize_widget_summary_binding_v2(
+    device_id, owner_id, 'android-widget', 'synthetic-summary-finalize',
+    secret_hash, repeat('e', 64), false, 1, '{"push":true}'::jsonb,
+    instance_id, 'synthetic-summary-host', 'synthetic-token-3', 'synthetic-token-1'
+  ) INTO v_result;
+  IF v_result->>'status' IS DISTINCT FROM 'matched'
+    OR v_result->>'push_token_status' IS DISTINCT FROM 'retryable_failure'
+    OR (SELECT push_token FROM public.widget_devices WHERE id = device_id) IS DISTINCT FROM 'synthetic-token-2'
+  THEN
+    RAISE EXCEPTION 'Stale push token preimage must not overwrite a newer token: %', v_result;
+  END IF;
+
+  UPDATE public.widget_instances SET uninstalled_at = now() WHERE id = instance_id;
+  SELECT public.finalize_widget_summary_binding_v2(
+    device_id, owner_id, 'android-widget', 'synthetic-summary-finalize',
+    secret_hash, repeat('e', 64), false, 1, '{"push":true}'::jsonb,
+    instance_id, 'synthetic-summary-host', 'synthetic-token-4', 'synthetic-token-2'
+  ) INTO v_result;
+  IF v_result->>'status' IS DISTINCT FROM 'instance_mismatch'
+    OR (SELECT push_token FROM public.widget_devices WHERE id = device_id) IS DISTINCT FROM 'synthetic-token-2'
+  THEN
+    RAISE EXCEPTION 'Instance mismatch must roll back the companion push token write: %', v_result;
   END IF;
 END;
 $behavior$;

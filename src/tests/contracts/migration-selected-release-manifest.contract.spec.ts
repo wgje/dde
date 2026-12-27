@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -125,8 +125,8 @@ function assertAssertions(items: Assertion[], label: string): void {
   }
 }
 
-function relativeImports(file: string): string[] {
-  const source = readFileSync(path.join(root, file), 'utf8');
+function relativeImports(revision: string, file: string): string[] {
+  const source = execFileSync('git', ['show', `${revision}:${file}`], { cwd: root, encoding: 'utf8' });
   return [...source.matchAll(/from\s+['"](\.[^'"]+)['"]/g)].map(match => match[1]);
 }
 
@@ -232,11 +232,11 @@ describe('selected Widget hold release manifest', () => {
     ]));
   });
 
-  it('maps all applied hold migrations and the server-assigned finalize identity without pending drift', () => {
+  it('maps all applied hold migrations and the server-assigned finalize identity with its historical pending source', () => {
     const pending = aliases.pendingLocalMigrations ?? [];
-    expect(pending).toEqual([{ version: '20261217040000', name: 'task_metadata_null_equivalence', reason: expect.any(String) }]);
+    expect(pending).toContainEqual({ version: '20261217040000', name: 'task_metadata_null_equivalence', reason: expect.any(String) });
     expect(aliases.aliases).toHaveLength(85);
-    expect(aliases.productionOnly).toHaveLength(1);
+    expect(aliases.productionOnly).toContainEqual(expect.objectContaining({ version: '20261209175430', name: '20261207211500_attachment_thumbnail_object_evidence' }));
     const aliasedPairs = new Set(aliases.aliases.flatMap(entry => entry.appliedAliases.map(alias => `${alias.version}:${alias.name}`)));
     for (const [index, migration] of manifest.migrations.entries()) {
       const expected = expectedAppliedAliases[index];
@@ -274,7 +274,7 @@ describe('selected Widget hold release manifest', () => {
     });
   });
 
-  it('keeps the generic guard red only for the ninety historical unapplied sources', () => {
+  it('keeps the generic guard red only for the remaining historical unapplied sources', () => {
     const now = new Date(Date.parse(ledger.capturedAtUtc) + 1000).toISOString();
     const result = guard.validate({
       root,
@@ -286,7 +286,20 @@ describe('selected Widget hold release manifest', () => {
     });
     const unapplied = result.errors.filter((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'));
     expect(result.errors).toEqual(unapplied);
-    expect(unapplied).toHaveLength(90);
+    const unappliedIdentities = unapplied.map((error: string) => error.split(':').slice(1, 3).join(':'));
+    const followUpIdentities = [
+      '20261220131257:widget_focus_session_lifecycle_selection',
+      '20261225130000:black_box_updated_at_write_invariant',
+      '20261225140000:widget_push_token_cleanup_fence',
+      '20261225150000:widget_focus_notify_semantic_change',
+      '20261225160000:widget_focus_session_base_revision',
+      '20261225170000:widget_focus_offline_command_revision',
+      '20261225180000:widget_focus_dependency_retry',
+      '20261225190000:black_box_owner_revision_delta',
+      '20261226094500:widget_bootstrap_receipt_retention_schedule',
+    ];
+    expect(unappliedIdentities).toEqual(expect.arrayContaining(followUpIdentities));
+    expect(unappliedIdentities.filter((identity: string) => !followUpIdentities.includes(identity))).toHaveLength(88);
     for (const migration of manifest.migrations) {
       expect(unapplied.some((error: string) => error.includes(`${migration.version}:${migration.name}`))).toBe(false);
     }
@@ -317,13 +330,14 @@ describe('selected Widget hold release manifest', () => {
   });
 
   it('declares the full transitive Edge source closure and the signing-key gate', () => {
+    const revision = manifest.sourceGitSha;
+    if (!revision) throw new Error('selected release source revision is missing');
     const closure = new Set<string>();
     const queue = manifest.edge.functions.map(fn => `${fn.source}/index.ts`);
     while (queue.length > 0) {
       const file = queue.pop() as string;
-      for (const spec of relativeImports(file)) {
+      for (const spec of relativeImports(revision, file)) {
         const resolved = resolveRelative(file, spec);
-        expect(existsSync(path.join(root, resolved))).toBe(true);
         if (!closure.has(resolved)) {
           closure.add(resolved);
           queue.push(resolved);

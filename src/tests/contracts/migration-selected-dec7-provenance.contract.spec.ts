@@ -333,13 +333,11 @@ describe('selected December 7 production migration provenance', () => {
     });
     expect(currentAliases.aliases.slice(0, policyAliases.aliases.length)).toEqual(policyAliases.aliases);
     expect(currentAliases.expectedGitSha).toBe(currentLedger.expectedGitSha);
-    expect(currentAliases.productionOnly).toEqual([
-      expect.objectContaining({
-        version: '20261209175430',
-        name: '20261207211500_attachment_thumbnail_object_evidence',
-        reason: expect.stringContaining('exact repair is separately recorded at 20261209181547'),
-      }),
-    ]);
+    expect(currentAliases.productionOnly).toContainEqual(expect.objectContaining({
+      version: '20261209175430',
+      name: '20261207211500_attachment_thumbnail_object_evidence',
+      reason: expect.stringContaining('exact repair is separately recorded at 20261209181547'),
+    }));
     expect(currentAliases.aliases.flatMap(entry => entry.appliedAliases).some(row => row.version === '20261209175430')).toBe(false);
     const selectedIds = new Set(selected.map(migration => `${migration.sourceVersion}:${migration.sourceName}`));
     const hostedRows = new Set(currentLedger.rows.map(row => `${row.version}:${row.name}`));

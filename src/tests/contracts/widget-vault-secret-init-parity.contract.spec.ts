@@ -11,7 +11,8 @@ const roles = ['PUBLIC', 'anon', 'authenticated'] as const;
 const approvedBlock = { bytes: 550, sha256: '947c74b3f76b512652b4aadc971754800459b5c12d82c66b0d4397ebfea67224' } as const;
 // Fresh-init dependency ordering and initial active_tasks prefix repaired after local PostgreSQL replay.
 // Updated after removing duplicate Widget owner-index declarations from fresh-init.
-const frozenPreimageSha = 'ef75bd01bd0268991d6d7ec4d5346d948d4711a5e3d084941212943766229ccd';
+// Advanced after the reviewed Widget/Focus fresh-init convergence; the rest stays pinned.
+const frozenPreimageSha = '69b1c5c82944c80ea439840408c508edef114b0f0e3a3a29c5cb217077606949';
 type Token = { text: string; start: number; quoted?: true; delimiter?: string };
 type Definition = { header: string; body: string };
 function read(relativePath: string): string { return fs.readFileSync(path.join(process.cwd(), relativePath), 'utf8'); }

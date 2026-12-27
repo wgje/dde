@@ -11,6 +11,9 @@ import { ActionQueueService } from '../../../../services/action-queue.service';
 import { ActionQueueSyncWriterLeaseService } from '../../../../services/action-queue-sync-writer-lease.service';
 import type { OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
 import type { OfflineCommandStore } from '../../../../services/sync/offline-command-store';
+import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from '../../../../services/action-queue.types';
+import { FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE } from '../../../../services/action-queue-dead-letter-counts.helpers';
+import { getOfflineSyncActionCaptureHooks } from '../../../../services/sync/offline-sync-action-capture-registry';
 
 describe('offline-sync-owner-capture-coordinator.service', () => {
   it('can be constructed without enabling capture in test environments', () => {
@@ -108,6 +111,7 @@ describe('offline-sync-owner-capture-coordinator.service', () => {
       } },
       { provide: ActionQueueService, useValue: {
         getCurrentOwnerStorageLoadState: () => 'loaded',
+        deadLetterQueue: () => [],
         pendingActions: () => [queuedAction],
       } },
       { provide: ActionQueueSyncWriterLeaseService, useValue: { acquire: acquireLease } },
@@ -459,6 +463,7 @@ interface OwnerCaptureHarnessOptions {
   ownerUserId: string;
   items?: unknown[];
   actions?: unknown[];
+  deadLetters?: DeadLetterItem[];
   lease?: unknown;
   acquireLease?: ReturnType<typeof vi.fn>;
   protocolProbe?: ReturnType<typeof vi.fn>;
@@ -546,6 +551,7 @@ function createOwnerCaptureHarness(options: OwnerCaptureHarnessOptions): OwnerCa
     } },
     { provide: ActionQueueService, useValue: {
       getCurrentOwnerStorageLoadState: () => 'loaded',
+      deadLetterQueue: () => options.deadLetters ?? [],
       pendingActions: () => options.actions ?? [],
     } },
     { provide: ActionQueueSyncWriterLeaseService, useValue: { acquire: acquireLease } },
@@ -593,3 +599,132 @@ function enableOfflineCommandCapture(): () => void {
     else Reflect.deleteProperty(FEATURE_FLAGS, 'OFFLINE_COMMAND_CAPTURE_V1');
   };
 }
+
+function focusAction(ownerUserId: string): QueuedAction {
+  const id = '83e6ae90-344b-4382-b3d0-4b78f53a0091';
+  return {
+    id: '2c384766-1046-44fb-905a-036ad53a9721',
+    operationId: '16406087-aaf6-437f-82f7-c2a6579c7601',
+    entityId: id,
+    entityType: 'focus-session',
+    type: 'update',
+    payload: {
+      sourceUserId: ownerUserId,
+      record: {
+        id, userId: ownerUserId, startedAt: '2026-12-26T03:00:00Z', endedAt: null,
+        updatedAt: '2026-12-26T03:04:00Z', baseUpdatedAt: '2026-12-26T03:02:00Z',
+        snapshot: {
+          version: 7, entries: [], focusMode: true, isDockExpanded: false, muteWaitTone: false,
+          session: { firstDragIntervened: false, focusBlurOn: false, focusScrimOn: false,
+            mainTaskId: null, comboSelectIds: [], backupIds: [] },
+          dailySlots: [], suspendChainRootTaskId: null, suspendRecommendationLocked: false,
+          pendingDecision: null, dailyResetDate: '2026-12-26', savedAt: '2026-12-26T03:04:00Z',
+        },
+      },
+    },
+    timestamp: Date.now(),
+    retryCount: 0,
+  };
+}
+
+describe('Focus handoff ownership', () => {
+  it('drains a durably captured Focus write after network recovery without a browser online event', async () => {
+    const restoreFlag = enableOfflineCommandCapture();
+    let networkAvailable = true;
+    const online = vi.spyOn(window.navigator, 'onLine', 'get').mockImplementation(() => networkAvailable);
+    const ownerUserId = 'focus-quiet-reconnect-owner';
+    const action = focusAction(ownerUserId);
+    const harness = createOwnerCaptureHarness({
+      ownerUserId,
+      lease: { mode: 'weblocks', signal: new AbortController().signal, release: vi.fn().mockResolvedValue(undefined) },
+    });
+    try {
+      harness.commit(ownerUserId);
+      await vi.waitFor(() => expect(harness.pullOfflineProjections).toHaveBeenCalledTimes(2));
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      networkAvailable = false;
+      window.dispatchEvent(new Event('offline'));
+      await getOfflineSyncActionCaptureHooks()!.captureQueuedAction(ownerUserId, action);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(harness.applyOfflineCommand).not.toHaveBeenCalled();
+      expect((await harness.activeStore().getCommand(ownerUserId, action.operationId!))?.status).toBe('pending');
+
+      networkAvailable = true;
+      await vi.advanceTimersByTimeAsync(30_000);
+      vi.useRealTimers();
+      await vi.waitFor(() => expect(harness.applyOfflineCommand).toHaveBeenCalledWith(
+        expect.objectContaining({ operationId: action.operationId }),
+      ));
+      expect(harness.applyOfflineCommand).toHaveBeenCalledTimes(1);
+    } finally {
+      harness.service.dispose();
+      online.mockRestore();
+      restoreFlag();
+      vi.useRealTimers();
+    }
+  });
+
+  it('settles only the captured exact intent and does not dispatch when the receipt is missing', async () => {
+    const restoreFlag = enableOfflineCommandCapture();
+    const ownerUserId = 'focus-offline-handoff-owner';
+    const action = focusAction(ownerUserId);
+    const harness = createOwnerCaptureHarness({ ownerUserId, actions: [action] });
+    try {
+      harness.commit(ownerUserId);
+      await vi.waitFor(async () => {
+        expect((await harness.activeStore().getCommand(ownerUserId, action.operationId!))?.status).toBe('pending');
+      });
+      const state = getOfflineSyncActionCaptureHooks()?.focusReplayState;
+      expect(state).toBeDefined();
+      await expect(state!(ownerUserId, action)).resolves.toBe('waiting');
+      await harness.activeStore().updateReplayResult({
+        ownerUserId, operationId: action.operationId!, status: 'acked', expectedStatus: 'pending',
+      });
+      await expect(state!(ownerUserId, action)).resolves.toBe('acknowledged');
+      await expect(state!(ownerUserId, { ...action, entityId: 'another-session' })).resolves.toBe('review');
+      expect(harness.applyOfflineCommand).not.toHaveBeenCalled();
+    } finally {
+      harness.service.dispose();
+      restoreFlag();
+    }
+  });
+
+  it.each([
+    { legacyBase: '2026-12-26T03:02:00Z', decision: 'legacy-focus-recovery-required' },
+    { legacyBase: '2026-12-26T03:03:00Z', decision: 'legacy-focus-operation-identity-conflict' },
+  ])('holds legacy Focus operation IDs for manual review ($decision)', async ({ legacyBase, decision }) => {
+    const restoreFlag = enableOfflineCommandCapture();
+    const ownerUserId = 'focus-offline-legacy-terminal-owner-' + decision;
+    const action = focusAction(ownerUserId);
+    const payload = action.payload as FocusSessionPayload;
+    const evidence = {
+      action: {
+        ...action,
+        lastError: FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE,
+        payload: { ...payload, record: { ...payload.record, baseUpdatedAt: legacyBase } },
+      },
+      failedAt: '2026-12-26T04:00:00Z',
+      reason: 'business',
+    };
+    const harness = createOwnerCaptureHarness({
+      ownerUserId, actions: [action], deadLetters: [evidence],
+      lease: { mode: 'weblocks', signal: new AbortController().signal, release: vi.fn().mockResolvedValue(undefined) },
+    });
+    try {
+      harness.commit(ownerUserId);
+      await vi.waitFor(async () => {
+        expect((await harness.activeStore().getCommand(ownerUserId, action.operationId!))?.status).toBe('rejected');
+      });
+      await expect(harness.activeStore().getAudit(ownerUserId, action.operationId!)).resolves.toMatchObject({
+        conflictDecision: decision,
+      });
+      await expect(harness.activeStore().getCommand(ownerUserId, action.operationId!)).resolves.toMatchObject({
+        command: { rawResponse: { retainedLegacyConflict: evidence } },
+      });
+      expect(harness.applyOfflineCommand).not.toHaveBeenCalled();
+    } finally {
+      harness.service.dispose();
+      restoreFlag();
+    }
+  });
+});

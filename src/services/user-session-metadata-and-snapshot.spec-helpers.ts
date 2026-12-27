@@ -36,22 +36,30 @@ export function registerUserSessionMetadataAndSnapshotSpecs(getContext: () => Us
         const limitCursors: Array<string | null> = [];
         let pageRequests = 0;
         const createQuery = () => {
-          let cursor: { updatedAt: string; id: string } | null = null;
+          let cursor: { updatedAt: string | null; id: string } | null = null;
+          let includeNullAfter = false;
           let updatedAtAscending = true;
           const readPage = (from: number, to: number) => {
             const ordered = serverProjects
               .filter((row) => {
                 if (!cursor) return true;
-                const updatedAt = String(row['updated_at'] ?? '');
+                const updatedAt = row['updated_at'];
                 const id = String(row['id'] ?? '');
-                const updatedOrder = updatedAt.localeCompare(cursor.updatedAt);
+                if (cursor.updatedAt === null) return updatedAt === null && id > cursor.id;
+                if (updatedAt === null) return includeNullAfter;
+                const updatedOrder = String(updatedAt ?? '').localeCompare(cursor.updatedAt);
                 return updatedAtAscending
                   ? updatedOrder > 0 || updatedOrder === 0 && id > cursor.id
                   : updatedOrder < 0 || updatedOrder === 0 && id > cursor.id;
               })
               .slice()
               .sort((left, right) => {
-                const updatedOrder = String(left['updated_at']).localeCompare(String(right['updated_at']));
+                const leftTime = left['updated_at'];
+                const rightTime = right['updated_at'];
+                const updatedOrder = leftTime === rightTime ? 0
+                  : leftTime === null ? 1
+                  : rightTime === null ? -1
+                  : String(leftTime).localeCompare(String(rightTime));
                 if (updatedOrder !== 0) return updatedAtAscending ? updatedOrder : -updatedOrder;
                 return String(left['id']).localeCompare(String(right['id']));
               });
@@ -70,8 +78,13 @@ export function registerUserSessionMetadataAndSnapshotSpecs(getContext: () => Us
             eq: vi.fn(() => query),
             is: vi.fn(() => query),
             or: vi.fn((filters: string) => {
-              const match = /^updated_at\.gt\.(.*),and\(updated_at\.eq\.(.*),id\.gt\.(.*)\)$/.exec(filters);
-              if (match) cursor = { updatedAt: match[2], id: match[3] };
+              const dated = /^updated_at\.gt\.[^,]+,and\(updated_at\.eq\.([^,]+),id\.gt\.([^()]+)\)(,updated_at\.is\.null)?$/.exec(filters);
+              if (dated) {
+                cursor = { updatedAt: dated[1], id: dated[2] };
+                includeNullAfter = Boolean(dated[3]);
+              }
+              const undated = /^and\(updated_at\.is\.null,id\.gt\.([^()]+)\)$/.exec(filters);
+              if (undated) cursor = { updatedAt: null, id: undated[1] };
               return query;
             }),
             order: vi.fn((column: string, options?: { ascending?: boolean }) => {
@@ -298,12 +311,12 @@ export function registerUserSessionMetadataAndSnapshotSpecs(getContext: () => Us
 
       it('项目列表元数据应使用 keyset 加载并发移动后的全部项目', async () => {
         (context.mockProjectState['projects'] as ReturnType<typeof vi.fn>).mockReturnValue([]);
-        const serverProjects = Array.from({ length: 1001 }, (_, index) => ({
-          id: `proj-${index.toString().padStart(4, '0')}`,
+        const serverProjects = Array.from({ length: 1002 }, (_, index) => ({
+          id: `00000000-0000-4000-8000-${index.toString().padStart(12, '0')}`,
           title: `Project ${index}`,
           description: '',
           created_date: '2026-06-09T00:00:00.000Z',
-          updated_at: new Date(Date.UTC(2026, 5, 9, 0, 0, index)).toISOString(),
+          updated_at: index === 1001 ? null : new Date(Date.UTC(2026, 5, 9, 0, 0, index)).toISOString(),
           version: 1,
           owner_id: 'user-1',
         }));
@@ -315,13 +328,13 @@ export function registerUserSessionMetadataAndSnapshotSpecs(getContext: () => Us
           }
         ).syncProjectListMetadata('user-1');
 
-        expect(result.size).toBe(1001);
-        expect(result.has('proj-0000')).toBe(true);
-        expect(result.has('proj-1000')).toBe(true);
+        expect(result.size).toBe(1002);
+        expect(result.has(serverProjects[0].id)).toBe(true);
+        expect(result.has(serverProjects[1001].id)).toBe(true);
         expect(paged.limitCursors).toHaveLength(2);
         expect(paged.ranges).toEqual([]);
         expect(context.mockProjectState['setProjectsMetadataOnly']).toHaveBeenCalledWith(
-          expect.arrayContaining([expect.objectContaining({ id: 'proj-0000', name: 'Project 0 moved' })]),
+          expect.arrayContaining([expect.objectContaining({ id: serverProjects[0].id, name: 'Project 0 moved' })]),
         );
       });
 

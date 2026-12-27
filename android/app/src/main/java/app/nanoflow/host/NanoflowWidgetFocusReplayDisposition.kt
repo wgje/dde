@@ -7,7 +7,10 @@ internal fun NanoflowWidgetFocusMutationDelivery.toReplayDisposition(): Nanoflow
       else NanoflowWidgetFocusReplayDisposition.RETRY
     is NanoflowWidgetFocusMutationDelivery.ToastOnly -> disposition
     is NanoflowWidgetFocusMutationDelivery.Refresh ->
-      if (reason.endsWith("-retry")) NanoflowWidgetFocusReplayDisposition.RETRY
-      else NanoflowWidgetFocusReplayDisposition.CONFIRMED
+      when {
+        reason.endsWith("-retry") -> NanoflowWidgetFocusReplayDisposition.RETRY
+        reason.endsWith("-rejected") -> NanoflowWidgetFocusReplayDisposition.REJECTED
+        else -> NanoflowWidgetFocusReplayDisposition.CONFIRMED
+      }
     is NanoflowWidgetFocusMutationDelivery.OpenApp -> NanoflowWidgetFocusReplayDisposition.REJECTED
   }

@@ -277,5 +277,72 @@ BEGIN
 END;
 $unknown_and_order$;
 
+-- Keep the Focus domain RPC real for out-of-order snapshots and receipt checks.
+INSERT INTO auth.users (id) VALUES ('79100000-0000-4000-8000-000000000001');
+SELECT set_config('request.jwt.claim.sub','79100000-0000-4000-8000-000000000001',true);
+SELECT set_config('request.jwt.claims','{"sub":"79100000-0000-4000-8000-000000000001","role":"authenticated"}',true);
+INSERT INTO public.app_config(key,value) VALUES ('focus_session_require_base_revision','true') ON CONFLICT (key) DO UPDATE SET value=excluded.value;
+INSERT INTO public.focus_sessions (id,user_id,started_at,session_state,updated_at)
+VALUES ('79100000-0000-4000-8000-000000000002',auth.uid(),'2026-01-01T00:00:00Z','{"savedAt":"2026-01-01T00:00:00Z","marker":"initial"}','2026-01-01T00:00:00Z');
+CREATE FUNCTION pg_temp.focus_envelope(op uuid, logical int, marker text, base_revision jsonb, base_operation uuid)
+RETURNS jsonb LANGUAGE sql AS $body$
+SELECT jsonb_build_object(
+ 'schemaVersion',1,'operationId',op,'ownerUserId',auth.uid(),
+ 'installationId','focus-sql-installation','deviceId','focus-sql-device','logicalClock',
+ jsonb_build_object('physicalMs',floor(extract(epoch from now()) * 1000)::bigint,'logical',logical),
+ 'entityType','focus_session','entityId','79100000-0000-4000-8000-000000000002',
+ 'command','focus_session.update','intent',jsonb_build_object('kind','update'),
+ 'normalizedResultPatch',jsonb_build_object('record',
+   jsonb_build_object('id','79100000-0000-4000-8000-000000000002','userId',auth.uid(),
+     'startedAt','2026-01-01T00:00:00Z','updatedAt','2026-01-01T00:00:02Z',
+     'snapshot',jsonb_build_object('savedAt','2026-01-01T00:00:02Z','marker',marker))
+   || CASE WHEN base_operation IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('baseOperationId',base_operation) END))
+ || CASE WHEN base_revision IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('baseUpdatedAt',base_revision) END;
+$body$;
+DO $focus_predecessor$
+DECLARE
+  predecessor uuid := '79100000-0000-4000-8000-000000000003';
+  successor uuid := '79100000-0000-4000-8000-000000000004';
+  stale_sibling uuid := '79100000-0000-4000-8000-000000000005';
+  original jsonb := pg_temp.focus_envelope(predecessor,1,'predecessor','"2026-01-01T00:00:00Z"'::jsonb,NULL);
+  dependent jsonb := pg_temp.focus_envelope(successor,2,'successor',NULL,predecessor);
+  status jsonb;
+  marker text;
+BEGIN
+  PERFORM public.sync_apply_offline_command(dependent);
+  status := public.sync_get_offline_command_status(jsonb_build_object('operationId',successor));
+  PERFORM pg_temp.offline_retry_assert(
+    status->>'status'='reconciliation-pending'
+    AND status#>>'{domainApplyResult,reason}'='focus-base-operation-pending'
+    AND status->>'domainRetryable'='true'
+    AND NOT EXISTS (SELECT 1 FROM public.sync_operation_log WHERE operation_id=successor)
+    AND (SELECT session_state->>'marker' FROM public.focus_sessions WHERE user_id=auth.uid())='initial',
+    'Focus successor waits without changing the original session or writing a domain receipt');
+  PERFORM public.sync_apply_offline_command(original);
+  status := public.sync_get_offline_command_status(jsonb_build_object('operationId',predecessor));
+  PERFORM pg_temp.offline_retry_assert(status#>>'{domainApplyResult,focus_revision_committed}'='true',
+    'older logical predecessor can still establish a domain revision');
+  PERFORM public.sync_apply_offline_command(dependent);
+  status := public.sync_get_offline_command_status(jsonb_build_object('operationId',successor));
+  SELECT session_state->>'marker' INTO marker FROM public.focus_sessions WHERE user_id=auth.uid();
+  PERFORM pg_temp.offline_retry_assert(marker='successor'
+    AND status#>>'{domainApplyResult,focus_revision_committed}'='true',
+    'exact Focus successor commits once its predecessor exists');
+  PERFORM public.sync_apply_offline_command(dependent);
+  PERFORM pg_temp.offline_retry_assert(
+    (SELECT count(*)=2 FROM public.sync_operation_log WHERE operation_id IN (predecessor,successor))
+    AND (SELECT attempt_count=2 FROM public.sync_command_domain_apply_log WHERE operation_id=successor),
+    'terminal Focus replay does not write another receipt or attempt');
+
+  PERFORM public.sync_apply_offline_command(pg_temp.focus_envelope(stale_sibling,3,'stale sibling',NULL,predecessor));
+  status := public.sync_get_offline_command_status(jsonb_build_object('operationId',stale_sibling));
+  PERFORM pg_temp.offline_retry_assert(
+    status#>>'{domainApplyResult,reason}'='focus-base-revision-changed'
+    AND status->>'domainRetryable'='false' AND status->>'appliedToDomainTables'='false'
+    AND (SELECT session_state->>'marker' FROM public.focus_sessions WHERE user_id=auth.uid())='successor',
+    'once the session advances a sibling with the same old base cannot overwrite it');
+END;
+$focus_predecessor$;
+
 SELECT 'OFFLINE_COMMAND_RETRY_SQL_PASS' AS result;
 ROLLBACK;

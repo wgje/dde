@@ -6457,12 +6457,55 @@ SET value = COALESCE(public.app_config.value, '{}'::jsonb) || jsonb_build_object
     updated_at = NOW();
 
 -- ============================================================
--- FINAL CONVERGENCE: 20260421054415 widget notify webhook timeout and payload parity
+-- FINAL CONVERGENCE: 20261225150000 widget notify semantic Focus change
 -- ============================================================
 
 -- PL/pgSQL 在 CASE 表达式里对 NEW 的所有分支都做字段绑定，即使分支不匹配也会因
 -- "record NEW has no field user_id" 而失败（tasks 表的 NEW 没有 user_id）。
 -- 改为 IF/ELSIF 按表分发，只有命中分支才绑定字段，避免跨表字段引用失败。
+-- Only the semantic change flag leaves the database.
+CREATE OR REPLACE FUNCTION public.widget_focus_notify_projection(p_state jsonb)
+RETURNS jsonb
+LANGUAGE sql
+IMMUTABLE
+SET search_path TO pg_catalog
+AS $function$
+  SELECT jsonb_build_array(
+    p_state->'focusMode',
+    p_state #> '{session,mainTaskId}',
+    p_state #> '{session,comboSelectIds}',
+    p_state #> '{session,backupIds}',
+    p_state->'isActive',
+    p_state->'commandCenterOrderIds',
+    p_state #> '{focusSessionState,isActive}',
+    p_state #> '{focusSessionState,commandCenterOrderIds}',
+    jsonb_object_agg(slots.name, (
+      SELECT COALESCE(jsonb_agg(
+        jsonb_build_array(
+          entry.value->'taskId', entry.value->'isMain', entry.value->'isMaster',
+          entry.value->'status', entry.value->'focusStatus', entry.value->'lane',
+          entry.value->'manualOrder', entry.value->'dockedOrder',
+          entry.value->'waitMinutes', entry.value->'waitStartedAt', entry.value->'waitEndAt'
+        ) ORDER BY entry.position
+      ), '[]'::jsonb)
+      FROM jsonb_array_elements(
+        CASE WHEN jsonb_typeof(slots.items) = 'array' THEN slots.items ELSE '[]'::jsonb END
+      ) WITH ORDINALITY AS entry(value, position)
+    ))
+  )
+  FROM (VALUES
+    ('entries', p_state->'entries'),
+    ('command-center', p_state->'commandCenterTasks'),
+    ('combo', p_state->'comboSelectTasks'),
+    ('backup', p_state->'backupTasks'),
+    ('nested-command-center', p_state #> '{focusSessionState,commandCenterTasks}'),
+    ('nested-combo', p_state #> '{focusSessionState,comboSelectTasks}'),
+    ('nested-backup', p_state #> '{focusSessionState,backupTasks}')
+  ) AS slots(name, items);
+$function$;
+
+REVOKE ALL ON FUNCTION public.widget_focus_notify_projection(jsonb) FROM PUBLIC, anon, authenticated;
+
 CREATE OR REPLACE FUNCTION public.invoke_widget_notify_webhook()
  RETURNS trigger
  LANGUAGE plpgsql
@@ -6478,6 +6521,7 @@ DECLARE
   v_signature TEXT;
   v_new_record JSONB := NULL;
   v_old_record JSONB := NULL;
+  v_widget_focus_changed BOOLEAN := FALSE;
 BEGIN
   v_base_url := public.get_vault_secret('widget_notify_base_url');
   v_secret := regexp_replace(trim(public.get_vault_secret('widget_notify_webhook_secret')), '^v1,whsec_', '');
@@ -6510,6 +6554,14 @@ BEGIN
         'ended_at', OLD.ended_at,
         'updated_at', OLD.updated_at
       );
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+      IF NEW.ended_at IS NULL AND OLD.ended_at IS NULL
+        AND NEW.id = OLD.id AND NEW.user_id = OLD.user_id
+        AND NEW.session_state IS DISTINCT FROM OLD.session_state THEN
+        v_widget_focus_changed := public.widget_focus_notify_projection(NEW.session_state)
+          IS DISTINCT FROM public.widget_focus_notify_projection(OLD.session_state);
+      END IF;
     END IF;
   ELSIF TG_TABLE_NAME = 'black_box_entries' THEN
     IF TG_OP <> 'DELETE' THEN
@@ -6577,6 +6629,10 @@ BEGIN
     'record', v_new_record,
     'old_record', v_old_record
   );
+
+  IF v_widget_focus_changed THEN
+    v_payload := v_payload || jsonb_build_object('widget_focus_changed', true);
+  END IF;
 
   v_signature := encode(
     extensions.hmac(
@@ -16911,7 +16967,53 @@ $$;
 ALTER FUNCTION public.sync_resolve_operation_replay(uuid,uuid,jsonb) OWNER TO postgres;
 REVOKE ALL ON FUNCTION public.sync_resolve_operation_replay(uuid,uuid,jsonb) FROM PUBLIC,anon,authenticated,service_role;
 
--- Tested sync_upsert_focus_session source postimage (blank-line whitespace normalized on emission); body MD5 e4d3b628b8b6cde57b36f73edd9bd7c7.
+-- Conditional Focus snapshot writes and staged retirement of legacy table writers.
+-- Use a server-managed, strictly increasing timestamp for conditional Focus writes.
+CREATE OR REPLACE FUNCTION public.advance_focus_session_updated_at()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO pg_catalog
+AS $function$
+BEGIN
+  NEW.updated_at := GREATEST(clock_timestamp(), OLD.updated_at + interval '1 microsecond');
+  RETURN NEW;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.advance_focus_session_updated_at() FROM PUBLIC, anon, authenticated, service_role;
+DROP TRIGGER IF EXISTS trg_focus_sessions_updated_at ON public.focus_sessions;
+CREATE TRIGGER trg_focus_sessions_updated_at
+  BEFORE UPDATE ON public.focus_sessions
+  FOR EACH ROW EXECUTE FUNCTION public.advance_focus_session_updated_at();
+
+-- Gate legacy writer retirement until both durable clients have been verified.
+CREATE OR REPLACE FUNCTION public.focus_session_write_requires_base()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path TO pg_catalog
+AS $function$
+  SELECT EXISTS (
+    SELECT 1 FROM public.app_config
+    WHERE key = 'focus_session_require_base_revision' AND value = 'true'::jsonb
+  );
+$function$;
+
+REVOKE ALL ON FUNCTION public.focus_session_write_requires_base() FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.focus_session_write_requires_base() TO authenticated;
+
+DROP POLICY IF EXISTS focus_session_legacy_insert ON public.focus_sessions;
+CREATE POLICY focus_session_legacy_insert ON public.focus_sessions AS RESTRICTIVE
+  FOR INSERT TO authenticated WITH CHECK (NOT public.focus_session_write_requires_base());
+DROP POLICY IF EXISTS focus_session_legacy_update ON public.focus_sessions;
+CREATE POLICY focus_session_legacy_update ON public.focus_sessions AS RESTRICTIVE
+  FOR UPDATE TO authenticated USING (NOT public.focus_session_write_requires_base())
+  WITH CHECK (NOT public.focus_session_write_requires_base());
+DROP POLICY IF EXISTS focus_session_legacy_delete ON public.focus_sessions;
+CREATE POLICY focus_session_legacy_delete ON public.focus_sessions AS RESTRICTIVE
+  FOR DELETE TO authenticated USING (NOT public.focus_session_write_requires_base());
+
 CREATE OR REPLACE FUNCTION public.sync_upsert_focus_session(payload jsonb)
  RETURNS jsonb
  LANGUAGE plpgsql
@@ -16944,6 +17046,15 @@ declare
   v_existing_saved_at timestamptz;
   v_written_updated timestamptz;
   v_is_stale boolean := false;
+  v_has_revision_base boolean := payload ? 'base_updated_at';
+  v_has_operation_base boolean := payload ? 'base_operation_id';
+  v_has_base boolean := v_has_revision_base OR v_has_operation_base;
+  v_base_operation uuid;
+  v_base_result jsonb;
+  v_base_text text := payload->>'base_updated_at';
+  v_base timestamptz;
+  v_defer_reason text;
+  v_require_base boolean;
   v_identity_replay_result JSONB;
 BEGIN
   v_identity_replay_result:=public.sync_resolve_operation_replay(v_op_id,v_user,payload);
@@ -16985,21 +17096,105 @@ BEGIN
     values(v_op_id,v_user,'focus-session',v_session_id,'unauthorized','focus_session_owned_by_other_user',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
     return v_result;
   end if;
-  if v_existing_owner=v_user and greatest(v_existing_updated,coalesce(v_existing_saved_at,v_existing_updated)) > greatest(v_local_updated,coalesce(v_local_saved_at,v_local_updated)) then
-    v_is_stale := true; v_written_updated := v_existing_updated;
-  else
-    insert into public.focus_sessions as sessions(id,user_id,started_at,ended_at,session_state,updated_at)
-    values(v_session_id,v_target_user,v_started_at,v_ended_at,v_session_state,v_local_updated)
-    ON CONFLICT (id) DO UPDATE SET started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at, session_state = EXCLUDED.session_state, updated_at = EXCLUDED.updated_at WHERE sessions.user_id = v_user
-    RETURNING sessions.updated_at INTO v_written_updated;
-  IF NOT FOUND THEN
-    v_result := jsonb_build_object('status', 'unauthorized', 'reason', 'focus_session_owned_by_other_user');
-    INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id, status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, payload_digest, result_payload)
-    VALUES (v_op_id, v_user, 'focus-session', v_session_id, 'unauthorized', 'focus_session_owned_by_other_user', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_payload_digest, v_result);
+  v_require_base := public.focus_session_write_requires_base();
+  IF v_has_operation_base THEN
+    IF v_has_revision_base
+      OR jsonb_typeof(payload->'base_operation_id') IS DISTINCT FROM 'string'
+      OR NOT pg_input_is_valid(payload->>'base_operation_id', 'uuid') THEN
+      v_defer_reason := 'focus-base-revision-invalid';
+    ELSE
+      v_base_operation := (payload->>'base_operation_id')::uuid;
+      IF v_base_operation = v_op_id THEN
+        v_defer_reason := 'focus-base-revision-invalid';
+      ELSE
+        SELECT result_payload INTO v_base_result
+        FROM public.sync_operation_log
+        WHERE operation_id = v_base_operation
+          AND user_id = v_user AND entity_type = 'focus-session' AND entity_id = v_session_id;
+        IF NOT FOUND THEN
+          -- The predecessor may arrive later. Leave this operation unclaimed.
+          RETURN jsonb_build_object(
+            'status', 'reconciliation-pending', 'reason', 'focus-base-operation-pending',
+            'operation_id', v_op_id, 'focus_session_id', v_session_id,
+            'decision', 'preserve-local-operation', 'reconciliation_required', true, 'retryable', true
+          );
+        END IF;
+        IF v_base_result @> jsonb_build_object(
+             'status', 'applied', 'operation_id', v_base_operation, 'focus_session_id', v_session_id,
+             'focus_revision_committed', true, 'stale_payload', false
+           )
+           AND pg_input_is_valid(v_base_result->>'updated_at', 'timestamp with time zone') THEN
+          v_base := (v_base_result->>'updated_at')::timestamptz;
+        ELSE
+          -- A stale or quarantined receipt is not an applied predecessor.
+          v_defer_reason := 'focus-base-revision-changed';
+        END IF;
+      END IF;
+    END IF;
+  ELSIF v_has_revision_base AND payload->'base_updated_at' <> 'null'::jsonb THEN
+    IF jsonb_typeof(payload->'base_updated_at') <> 'string'
+      OR v_base_text !~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$'
+      OR NOT pg_input_is_valid(v_base_text, 'timestamp with time zone') THEN
+      v_defer_reason := 'focus-base-revision-invalid';
+    ELSE
+      v_base := v_base_text::timestamptz;
+    END IF;
+  END IF;
+
+  IF v_defer_reason IS NULL THEN
+    IF NOT v_has_base AND v_require_base THEN
+      v_defer_reason := 'focus-base-revision-required';
+    ELSIF v_has_base AND v_base IS DISTINCT FROM v_existing_updated THEN
+      v_defer_reason := 'focus-base-revision-changed';
+    END IF;
+  END IF;
+
+  IF v_defer_reason IS NULL THEN
+    if NOT v_has_base AND v_existing_owner=v_user and greatest(v_existing_updated,coalesce(v_existing_saved_at,v_existing_updated)) > greatest(v_local_updated,coalesce(v_local_saved_at,v_local_updated)) then
+      v_is_stale := true; v_written_updated := v_existing_updated;
+    else
+      insert into public.focus_sessions as sessions(id,user_id,started_at,ended_at,session_state,updated_at)
+      values(v_session_id,v_target_user,v_started_at,v_ended_at,v_session_state,
+        CASE WHEN v_has_base THEN clock_timestamp() ELSE v_local_updated END)
+      ON CONFLICT (id) DO UPDATE SET started_at = EXCLUDED.started_at, ended_at = EXCLUDED.ended_at, session_state = EXCLUDED.session_state, updated_at = EXCLUDED.updated_at
+      WHERE sessions.user_id = v_user
+        AND (NOT (v_has_base OR v_require_base) OR sessions.updated_at = v_base)
+      RETURNING sessions.updated_at INTO v_written_updated;
+      IF NOT FOUND THEN
+        -- An insert outside this RPC may have won between the lookup and upsert.
+        SELECT user_id, updated_at INTO v_existing_owner, v_existing_updated
+        FROM public.focus_sessions WHERE id = v_session_id FOR UPDATE;
+        IF v_existing_owner IS NOT NULL AND v_existing_owner IS DISTINCT FROM v_user THEN
+          v_result := jsonb_build_object('status', 'unauthorized', 'reason', 'focus_session_owned_by_other_user');
+          INSERT INTO public.sync_operation_log (operation_id, user_id, entity_type, entity_id, status, reject_reason, protocol_version, deployment_epoch, deployment_target, client_git_sha, client_origin, payload_digest, result_payload)
+          VALUES (v_op_id, v_user, 'focus-session', v_session_id, 'unauthorized', 'focus_session_owned_by_other_user', v_protocol, v_client_epoch, v_deployment_target, v_client_git, v_client_origin, v_payload_digest, v_result);
+          RETURN v_result;
+        END IF;
+        v_defer_reason := 'focus-base-revision-changed';
+      END IF;
+    end if;
+  END IF;
+
+  IF v_defer_reason IS NOT NULL THEN
+    v_result := jsonb_build_object(
+      'status', 'reconciliation-pending', 'reason', v_defer_reason,
+      'operation_id', v_op_id, 'focus_session_id', v_session_id,
+      'updated_at', v_existing_updated, 'decision', 'preserve-local-operation',
+      'reconciliation_required', true
+    );
+    INSERT INTO public.sync_operation_log(
+      operation_id,user_id,entity_type,entity_id,status,reject_reason,protocol_version,
+      deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload
+    ) VALUES (
+      v_op_id,v_user,'focus-session',v_session_id,'quarantined',v_defer_reason,v_protocol,
+      v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result
+    );
     RETURN v_result;
   END IF;
-  end if;
   v_result := jsonb_build_object('status','applied','operation_id',v_op_id,'focus_session_id',v_session_id,'updated_at',v_written_updated,'stale_payload',v_is_stale);
+  IF v_has_base AND NOT v_is_stale THEN
+    v_result := v_result || jsonb_build_object('focus_revision_committed', true);
+  END IF;
   insert into public.sync_operation_log(operation_id,user_id,entity_type,entity_id,status,protocol_version,deployment_epoch,deployment_target,client_git_sha,client_origin,payload_digest,result_payload)
   values(v_op_id,v_user,'focus-session',v_session_id,'applied',v_protocol,v_client_epoch,v_deployment_target,v_client_git,v_client_origin,v_payload_digest,v_result);
   return v_result;
@@ -33664,3 +33859,638 @@ COMMENT ON FUNCTION public.finalize_widget_summary_binding(UUID, UUID, TEXT, TEX
 
 COMMIT;
 -- END 20261216010000_widget_summary_binding_finalize.sql
+
+-- BEGIN 20261225130000_black_box_updated_at_write_invariant.sql
+-- Keep every newly written Black Box entry reachable by the existing keyset.
+-- Paired rollback: scripts/release-manifests/20261225-black-box-updated-at-write-invariant.rollback.sql
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '20s';
+SET LOCAL search_path = pg_catalog;
+
+LOCK TABLE public.black_box_entries IN ACCESS EXCLUSIVE MODE;
+
+DO $black_box_updated_at_preflight$
+DECLARE
+  v_table CONSTANT regclass := 'public.black_box_entries'::regclass;
+  v_clock CONSTANT regprocedure := to_regprocedure('public.update_updated_at_column()');
+  v_insert_ddl CONSTANT text := 'CREATE TRIGGER black_box_entries_stamp_null_insert_updated_at BEFORE INSERT ON public.black_box_entries FOR EACH ROW WHEN ((new.updated_at IS NULL)) EXECUTE FUNCTION public.update_updated_at_column()';
+  v_insert_trigger record;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+    WHERE p.oid = v_clock AND p.prorettype = 'trigger'::regtype AND l.lanname = 'plpgsql'
+      AND NOT p.prosecdef
+      AND regexp_replace(lower(p.prosrc), '[[:space:]]+', '', 'g') = 'beginnew.updated_at=now();returnnew;end;'
+  ) THEN
+    RAISE EXCEPTION 'black_box_updated_at_unexpected_clock_function';
+  END IF;
+
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgrelid = v_table AND tgname = 'update_black_box_entries_updated_at' AND tgenabled = 'O'
+      AND tgfoid = v_clock AND tgtype = 19 AND tgqual IS NULL AND tgattr = ''::int2vector
+      AND tgnargs = 0 AND NOT tgisinternal
+  ) THEN
+    RAISE EXCEPTION 'black_box_updated_at_unexpected_update_trigger';
+  END IF;
+
+  SELECT tgenabled, pg_get_triggerdef(oid) AS ddl INTO v_insert_trigger
+  FROM pg_trigger WHERE tgrelid = v_table AND tgname = 'black_box_entries_stamp_null_insert_updated_at';
+  IF FOUND THEN
+    IF v_insert_trigger.tgenabled <> 'O' OR v_insert_trigger.ddl IS DISTINCT FROM v_insert_ddl THEN
+      RAISE EXCEPTION 'black_box_updated_at_unexpected_insert_trigger';
+    END IF;
+  ELSE
+    -- Explicit NULL in a legacy full-row restore bypasses the column default.
+    CREATE TRIGGER black_box_entries_stamp_null_insert_updated_at
+      BEFORE INSERT ON public.black_box_entries
+      FOR EACH ROW WHEN (NEW.updated_at IS NULL)
+      EXECUTE FUNCTION public.update_updated_at_column();
+  END IF;
+
+  IF EXISTS (
+    SELECT 1 FROM pg_attribute
+    WHERE attrelid = v_table AND attname = 'updated_at' AND attnotnull AND NOT attisdropped
+  ) THEN
+    RETURN;
+  END IF;
+
+  IF EXISTS (SELECT 1 FROM public.black_box_entries WHERE updated_at IS NULL) THEN
+    RAISE EXCEPTION USING
+      ERRCODE = '23502',
+      MESSAGE = 'black_box_updated_at_historical_recovery_required',
+      HINT = 'Preserve the original rows and reconcile them before enforcing the sync clock.';
+  END IF;
+  ALTER TABLE public.black_box_entries ALTER COLUMN updated_at SET NOT NULL;
+END;
+$black_box_updated_at_preflight$;
+
+COMMIT;
+-- END 20261225130000_black_box_updated_at_write_invariant.sql
+
+-- BEGIN 20261225140000_widget_push_token_cleanup_fence.sql
+-- Clear only the registration that produced a definitive FCM token rejection.
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '20s';
+
+CREATE OR REPLACE FUNCTION public.clear_widget_push_tokens_if_current(
+  p_user_id uuid,
+  p_candidates jsonb
+)
+RETURNS integer
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path TO pg_catalog, pg_temp
+AS $function$
+DECLARE
+  v_count integer;
+BEGIN
+  IF p_user_id IS NULL OR jsonb_typeof(p_candidates) IS DISTINCT FROM 'array' THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'invalid_widget_push_token_cleanup_scope';
+  END IF;
+
+  IF jsonb_array_length(p_candidates) > 100 THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'widget_push_token_cleanup_batch_too_large';
+  END IF;
+
+  UPDATE public.widget_devices AS device
+     SET push_token = NULL
+    FROM jsonb_to_recordset(p_candidates) AS candidate(
+      device_id uuid, binding_generation integer, token_sha256 text
+    )
+   WHERE device.id = candidate.device_id
+     AND device.user_id = p_user_id
+     AND device.platform = 'android-widget'
+     AND device.revoked_at IS NULL
+     AND device.binding_generation = candidate.binding_generation
+     AND device.push_token IS NOT NULL
+     AND encode(sha256(convert_to(device.push_token, 'UTF8')), 'hex') = candidate.token_sha256;
+
+  GET DIAGNOSTICS v_count = ROW_COUNT;
+  RETURN v_count;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.clear_widget_push_tokens_if_current(uuid, jsonb)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.clear_widget_push_tokens_if_current(uuid, jsonb)
+  TO service_role;
+
+COMMIT;
+-- END 20261225140000_widget_push_token_cleanup_fence.sql
+
+
+-- BEGIN 20261225170000_widget_focus_offline_command_revision.sql
+-- Forward Focus commands using their original base and the Sync RPC wire shape.
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '20s';
+
+CREATE OR REPLACE FUNCTION public.sync_offline_focus_rpc_payload(
+  p_operation_id uuid, p_entity_id uuid, p_user_id uuid,
+  p_base_updated_at text, p_envelope jsonb, p_patch jsonb
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+IMMUTABLE
+SET search_path TO pg_catalog
+AS $function$
+DECLARE
+  v_record jsonb := COALESCE(p_patch->'focusSession', p_patch->'focus_session', p_patch->'record', p_patch);
+  v_snapshot jsonb;
+  v_base jsonb;
+  v_base_operation jsonb;
+  v_payload jsonb;
+BEGIN
+  IF jsonb_typeof(v_record) IS DISTINCT FROM 'object' THEN
+    v_record := '{}'::jsonb;
+  END IF;
+  IF COALESCE(v_record->>'id', p_entity_id::text) IS DISTINCT FROM p_entity_id::text
+    OR COALESCE(v_record->>'userId', v_record->>'user_id', p_user_id::text) IS DISTINCT FROM p_user_id::text THEN
+    RETURN jsonb_build_object('operation_id', p_operation_id, 'protocol_version', 1);
+  END IF;
+  v_snapshot := COALESCE(v_record->'snapshot', v_record->'session_state');
+  IF jsonb_typeof(v_snapshot->'session') = 'object' THEN
+    v_snapshot := v_snapshot #- '{session,focusSessionBaseUpdatedAt}';
+  END IF;
+  -- The row column collapses absent and explicit null. Retain JSON presence
+  -- from the recorded envelope or record when the column has no timestamp.
+  v_base := COALESCE(
+    to_jsonb(p_base_updated_at), p_envelope->'baseUpdatedAt',
+    v_record->'baseUpdatedAt', v_record->'base_updated_at'
+  );
+  v_payload := jsonb_build_object(
+    'operation_id', p_operation_id, 'protocol_version', 1,
+    'client_origin', 'offline-command-domain-apply',
+    'focus_session', jsonb_build_object(
+      'id', COALESCE(v_record->>'id', p_entity_id::text),
+      'user_id', COALESCE(v_record->>'userId', v_record->>'user_id', p_user_id::text),
+      'started_at', COALESCE(v_record->>'startedAt', v_record->>'started_at'),
+      'ended_at', CASE WHEN v_record ? 'endedAt' THEN v_record->>'endedAt' ELSE v_record->>'ended_at' END,
+      'updated_at', COALESCE(v_record->>'updatedAt', v_record->>'updated_at'),
+      'session_state', v_snapshot
+    )
+  );
+  v_base_operation := COALESCE(v_record->'baseOperationId', v_record->'base_operation_id');
+  IF v_base IS NOT NULL THEN
+    v_payload := v_payload || jsonb_build_object('base_updated_at', v_base);
+  END IF;
+  RETURN v_payload || CASE WHEN v_base_operation IS NULL THEN '{}'::jsonb
+    ELSE jsonb_build_object('base_operation_id', v_base_operation) END;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.sync_offline_focus_rpc_payload(uuid, uuid, uuid, text, jsonb, jsonb)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+DO $offline_focus_domain_patch$
+DECLARE
+  v_oid oid := to_regprocedure('public.sync_apply_command_domain_tables()');
+  v_definition text;
+  v_source text;
+  v_old CONSTANT text := $old$public.sync_upsert_focus_session(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'focus_session',COALESCE(NEW.normalized_result_patch->'focus_session',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'))$old$;
+  v_new CONSTANT text := $new$public.sync_upsert_focus_session(public.sync_offline_focus_rpc_payload(
+          NEW.operation_id, NEW.entity_id, NEW.user_id, NEW.base_updated_at, NEW.envelope, NEW.normalized_result_patch
+        ))$new$;
+BEGIN
+  SELECT replace(p.prosrc, chr(13) || chr(10), chr(10)),
+         replace(pg_get_functiondef(p.oid), chr(13) || chr(10), chr(10))
+    INTO v_source, v_definition
+    FROM pg_proc p
+   WHERE p.oid = v_oid AND p.prorettype = 'trigger'::regtype AND p.prosecdef;
+
+  IF v_source IS NULL OR md5(replace(v_source, v_new, v_old)) NOT IN (
+      '8cab17cca4e94a7ce18d8d185025e3a9', 'afa82b345cb6f8331c5af6c17840db9e'
+    ) THEN
+    RAISE EXCEPTION 'Unexpected offline domain apply preimage';
+  END IF;
+  IF strpos(v_source, v_new) = 0 THEN
+    IF length(v_source) - length(replace(v_source, v_old, '')) <> length(v_old) THEN
+      RAISE EXCEPTION 'Expected exactly one offline Focus writer';
+    END IF;
+    EXECUTE replace(v_definition, v_old, v_new);
+  ELSE
+    v_source := replace(v_source, v_new, v_old);
+  END IF;
+
+  IF replace((SELECT replace(prosrc, chr(13) || chr(10), chr(10))
+              FROM pg_proc WHERE oid = v_oid), v_new, v_old) IS DISTINCT FROM v_source THEN
+    RAISE EXCEPTION 'Offline Focus domain postimage drift';
+  END IF;
+END;
+$offline_focus_domain_patch$;
+
+COMMIT;
+-- END 20261225170000_widget_focus_offline_command_revision.sql
+
+-- BEGIN 20261225180000_widget_focus_dependency_retry.sql
+-- Admit bounded retries for an exact Focus command waiting for its predecessor.
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '20s';
+
+DO $focus_dependency_retry$
+DECLARE
+  v_target record;
+  v_source text;
+  v_definition text;
+  v_expected text;
+  v_old_status CONSTANT text := $old$    AND v_domain_result->>'reason'='operation_in_progress'
+    AND v_domain_result->>'operation_id'=v_operation_id::TEXT,false);$old$;
+  v_new_status CONSTANT text := $new$    AND v_domain_result->>'operation_id'=v_operation_id::TEXT
+    AND (v_domain_result->>'reason'='operation_in_progress'
+      OR (v_entity_type='focus_session'
+        AND v_domain_result->>'reason'='focus-base-operation-pending'
+        AND v_domain_result->>'focus_session_id'=v_entity_id::TEXT
+        AND v_domain_result->'retryable'='true'::jsonb)),false);$new$;
+  v_old_retry CONSTANT text := $old$      AND v_domain.result->>'reason'='operation_in_progress'
+      AND v_domain.result->>'operation_id'=p_operation_id::TEXT),false) THEN$old$;
+  v_new_retry CONSTANT text := $new$      AND v_domain.result->>'operation_id'=p_operation_id::TEXT
+      AND (v_domain.result->>'reason'='operation_in_progress'
+        OR (v_command.entity_type='focus_session'
+          AND v_domain.result->>'reason'='focus-base-operation-pending'
+          AND v_domain.result->>'focus_session_id'=v_command.entity_id::TEXT
+          AND v_domain.result->'retryable'='true'::jsonb))),false) THEN$new$;
+BEGIN
+  FOR v_target IN
+    SELECT * FROM (VALUES
+      ('public.sync_get_offline_command_status(jsonb)', false, 'a4d42dee11b42c5b013262fc0078af4b',
+        v_old_status, v_new_status),
+      ('public.sync_retry_offline_command_domain(uuid,jsonb,text)', true, 'f3b5762fd31e8afc61eea5c0a3da584f',
+        v_old_retry, v_new_retry)
+    ) AS targets(signature, security_definer, source_md5, original, replacement)
+  LOOP
+    SELECT replace(p.prosrc, chr(13) || chr(10), chr(10)),
+           replace(pg_get_functiondef(p.oid), chr(13) || chr(10), chr(10))
+      INTO v_source, v_definition
+      FROM pg_proc AS p
+     WHERE p.oid = to_regprocedure(v_target.signature) AND p.prorettype = 'jsonb'::regtype
+       AND p.prosecdef = v_target.security_definer;
+    IF v_source IS NULL OR md5(replace(v_source, v_target.replacement, v_target.original))
+         IS DISTINCT FROM v_target.source_md5 THEN
+      RAISE EXCEPTION 'Unexpected offline retry function definition for %', v_target.signature;
+    END IF;
+    IF length(v_source) - length(replace(v_source, v_target.replacement, ''))
+         = length(v_target.replacement) AND strpos(v_source, v_target.original) = 0 THEN
+      CONTINUE;
+    END IF;
+    IF length(v_source) - length(replace(v_source, v_target.original, ''))
+         <> length(v_target.original) OR strpos(v_source, v_target.replacement) <> 0 THEN
+      RAISE EXCEPTION 'Unexpected offline retry source for %', v_target.signature;
+    END IF;
+    v_expected := replace(v_source, v_target.original, v_target.replacement);
+    EXECUTE replace(v_definition, v_target.original, v_target.replacement);
+    IF (SELECT replace(prosrc, chr(13) || chr(10), chr(10)) FROM pg_proc
+        WHERE oid = to_regprocedure(v_target.signature)) IS DISTINCT FROM v_expected THEN
+      RAISE EXCEPTION 'Offline retry source changed unexpectedly for %', v_target.signature;
+    END IF;
+  END LOOP;
+END;
+$focus_dependency_retry$;
+
+COMMIT;
+-- END 20261225180000_widget_focus_dependency_retry.sql
+
+-- BEGIN 20261225190000_black_box_owner_revision_delta.sql
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '30s';
+SET LOCAL search_path = pg_catalog;
+
+-- Prevent a write between seeding the feed and registering its triggers.
+LOCK TABLE public.black_box_entries IN SHARE ROW EXCLUSIVE MODE;
+
+CREATE TABLE public.black_box_sync_heads (
+  user_id uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
+  revision bigint NOT NULL CHECK (revision > 0)
+);
+CREATE TABLE public.black_box_sync_changes (
+  user_id uuid NOT NULL REFERENCES public.black_box_sync_heads(user_id) ON DELETE CASCADE,
+  entry_id uuid NOT NULL,
+  revision bigint NOT NULL CHECK (revision > 0),
+  removed boolean NOT NULL,
+  PRIMARY KEY (user_id, entry_id),
+  UNIQUE (user_id, revision)
+);
+ALTER TABLE public.black_box_sync_heads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.black_box_sync_changes ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.black_box_sync_heads, public.black_box_sync_changes
+  FROM PUBLIC, anon, authenticated, service_role;
+
+INSERT INTO public.black_box_sync_heads (user_id, revision)
+SELECT user_id, count(*) FROM public.black_box_entries GROUP BY user_id;
+
+INSERT INTO public.black_box_sync_changes (user_id, entry_id, revision, removed)
+SELECT user_id, id, row_number() OVER (PARTITION BY user_id ORDER BY id), false
+FROM public.black_box_entries;
+
+ALTER TABLE public.black_box_sync_heads FORCE ROW LEVEL SECURITY;
+ALTER TABLE public.black_box_sync_changes FORCE ROW LEVEL SECURITY;
+
+CREATE FUNCTION public.capture_black_box_sync_changes()
+RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog
+AS $capture$
+DECLARE
+  changed_rows_sql text;
+BEGIN
+  IF TG_OP = 'INSERT' THEN
+    changed_rows_sql := 'SELECT user_id, id, false AS removed FROM new_entries';
+  ELSIF TG_OP = 'DELETE' THEN
+    changed_rows_sql := 'SELECT user_id, id, true AS removed FROM old_entries';
+  ELSE
+    changed_rows_sql := $update$
+      SELECT coalesce(n.user_id, o.user_id) AS user_id,
+             coalesce(n.id, o.id) AS id, n.id IS NULL AS removed
+      FROM old_entries o FULL JOIN new_entries n ON n.id = o.id AND n.user_id = o.user_id
+      WHERE n IS DISTINCT FROM o
+    $update$;
+  END IF;
+
+  -- SQL fragments are constants. The transition tables contain only the current statement.
+  EXECUTE format($capture_sql$
+    WITH changes AS MATERIALIZED (
+      SELECT c.user_id, c.id, c.removed,
+        row_number() OVER (PARTITION BY c.user_id ORDER BY c.id DESC) - 1 AS offset_from_head
+      FROM (%s) c
+      JOIN auth.users u ON u.id = c.user_id
+    ), heads AS (
+      INSERT INTO public.black_box_sync_heads AS h (user_id, revision)
+      SELECT user_id, count(*) FROM changes GROUP BY user_id ORDER BY user_id
+      ON CONFLICT (user_id) DO UPDATE SET revision = h.revision + excluded.revision
+      RETURNING user_id, revision
+    )
+    INSERT INTO public.black_box_sync_changes (user_id, entry_id, revision, removed)
+    SELECT c.user_id, c.id, h.revision - c.offset_from_head, c.removed
+    FROM changes c JOIN heads h USING (user_id)
+    ON CONFLICT (user_id, entry_id) DO UPDATE
+      SET revision = excluded.revision, removed = excluded.removed
+  $capture_sql$, changed_rows_sql);
+  RETURN NULL;
+END;
+$capture$;
+
+ALTER FUNCTION public.capture_black_box_sync_changes() OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.capture_black_box_sync_changes()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE TRIGGER capture_black_box_sync_insert
+  AFTER INSERT ON public.black_box_entries
+  REFERENCING NEW TABLE AS new_entries
+  FOR EACH STATEMENT EXECUTE FUNCTION public.capture_black_box_sync_changes();
+CREATE TRIGGER capture_black_box_sync_update
+  AFTER UPDATE ON public.black_box_entries
+  REFERENCING OLD TABLE AS old_entries NEW TABLE AS new_entries
+  FOR EACH STATEMENT EXECUTE FUNCTION public.capture_black_box_sync_changes();
+CREATE TRIGGER capture_black_box_sync_delete
+  AFTER DELETE ON public.black_box_entries
+  REFERENCING OLD TABLE AS old_entries
+  FOR EACH STATEMENT EXECUTE FUNCTION public.capture_black_box_sync_changes();
+
+CREATE FUNCTION public.get_black_box_sync_delta(
+  p_after bigint DEFAULT 0,
+  p_until bigint DEFAULT NULL,
+  p_limit integer DEFAULT 200
+)
+RETURNS jsonb
+LANGUAGE plpgsql STABLE SECURITY DEFINER
+SET search_path = pg_catalog
+AS $read$
+DECLARE
+  v_user uuid := auth.uid();
+  v_head bigint;
+  v_until bigint;
+  v_result jsonb;
+BEGIN
+  IF v_user IS NULL THEN
+    RAISE EXCEPTION 'black_box_sync_requires_owner' USING ERRCODE = '42501';
+  END IF;
+  IF p_after IS NULL OR p_after < 0 OR p_limit IS NULL OR p_limit NOT BETWEEN 1 AND 200 THEN
+    RAISE EXCEPTION 'black_box_sync_invalid_page' USING ERRCODE = '22023';
+  END IF;
+  SELECT revision INTO v_head FROM public.black_box_sync_heads WHERE user_id = v_user;
+  v_head := coalesce(v_head, 0);
+  v_until := coalesce(p_until, v_head);
+  IF p_after > v_until OR v_until > v_head THEN
+    RAISE EXCEPTION 'black_box_sync_invalid_bounds' USING ERRCODE = '22023';
+  END IF;
+
+  WITH bounded AS MATERIALIZED (
+    SELECT c.entry_id, c.revision, c.removed
+    FROM public.black_box_sync_changes c
+    WHERE c.user_id = v_user AND c.revision > p_after AND c.revision <= v_until
+    ORDER BY c.revision LIMIT p_limit + 1
+  ), page AS (
+    SELECT * FROM bounded ORDER BY revision LIMIT p_limit
+  ), response AS (
+    SELECT p.revision, p.entry_id, p.removed, b.id AS live_id,
+      CASE WHEN b.id IS NOT NULL THEN jsonb_build_object(
+        'id', b.id, 'user_id', b.user_id, 'project_id', b.project_id, 'content', b.content,
+        'focus_meta', b.focus_meta, 'date', b.date, 'created_at', b.created_at,
+        'updated_at', b.updated_at, 'completed_at', b.completed_at, 'is_read', b.is_read,
+        'is_completed', b.is_completed, 'is_archived', b.is_archived,
+        'snooze_until', b.snooze_until, 'snooze_count', b.snooze_count, 'deleted_at', b.deleted_at
+      ) END AS entry
+    FROM page p LEFT JOIN public.black_box_entries b
+      ON NOT p.removed AND b.user_id = v_user AND b.id = p.entry_id
+  )
+  SELECT jsonb_build_object(
+    'until', v_until::text,
+    'next', (CASE WHEN (SELECT count(*) FROM bounded) > p_limit
+      THEN max(revision) ELSE v_until END)::text,
+    'changes', coalesce(jsonb_agg(jsonb_build_object(
+      'revision', revision::text, 'id', entry_id, 'removed', removed, 'entry', entry
+    ) ORDER BY revision), '[]'::jsonb),
+    'inconsistent', coalesce(bool_or(NOT removed AND live_id IS NULL), false)
+  ) INTO v_result FROM response;
+
+  IF (v_result->>'inconsistent')::boolean THEN
+    RAISE EXCEPTION 'black_box_sync_missing_live_row';
+  END IF;
+  RETURN v_result - 'inconsistent';
+END;
+$read$;
+
+ALTER FUNCTION public.get_black_box_sync_delta(bigint, bigint, integer) OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.get_black_box_sync_delta(bigint, bigint, integer)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.get_black_box_sync_delta(bigint, bigint, integer) TO authenticated;
+
+COMMIT;
+-- END 20261225190000_black_box_owner_revision_delta.sql
+
+-- BEGIN 20261226094500_widget_bootstrap_receipt_retention_schedule.sql
+BEGIN;
+SET LOCAL lock_timeout = '5s';
+SET LOCAL statement_timeout = '30s';
+SET LOCAL search_path = pg_catalog;
+
+DO $bootstrap_receipt_schedule$
+DECLARE
+  job_name CONSTANT text := 'nanoflow-widget-bootstrap-ticket-receipt-retention';
+  job_schedule CONSTANT text := '20,50 * * * *';
+  job_command CONSTANT text := 'SELECT public.cleanup_widget_bootstrap_ticket_receipts(1000);';
+  existing_count integer;
+  existing_matches boolean;
+BEGIN
+  IF pg_catalog.to_regprocedure('public.cleanup_widget_bootstrap_ticket_receipts(integer)') IS NULL THEN
+    RAISE EXCEPTION 'Widget bootstrap receipt retention function is missing';
+  END IF;
+
+  IF pg_catalog.to_regclass('cron.job') IS NULL OR
+     pg_catalog.to_regprocedure('cron.schedule(text,text,text)') IS NULL THEN
+    RAISE NOTICE 'pg_cron is unavailable; widget bootstrap receipt retention was not scheduled';
+    RETURN;
+  END IF;
+
+  IF EXISTS (
+    SELECT 1
+    FROM cron.job AS job
+    WHERE job.database = current_database()
+      AND job.active
+      AND position('cleanup_widget_bootstrap_ticket_receipts' IN lower(job.command)) > 0
+      AND job.jobname IS DISTINCT FROM job_name
+  ) THEN
+    RAISE EXCEPTION 'A different active job already schedules widget bootstrap receipt retention';
+  END IF;
+
+  SELECT count(*)::integer, bool_and(
+    job.database = current_database() AND job.username = current_user AND
+    job.schedule = job_schedule AND job.command = job_command
+  )
+  INTO existing_count, existing_matches
+  FROM cron.job AS job
+  WHERE job.jobname = job_name;
+
+  IF existing_count > 0 THEN
+    IF existing_count <> 1 OR existing_matches IS DISTINCT FROM true THEN
+      RAISE EXCEPTION 'Existing widget bootstrap receipt retention job differs from the reviewed schedule';
+    END IF;
+
+    -- Preserve an operator's choice to disable an otherwise matching job.
+    RETURN;
+  END IF;
+
+  PERFORM cron.schedule(job_name, job_schedule, job_command);
+END;
+$bootstrap_receipt_schedule$;
+
+COMMENT ON FUNCTION public.cleanup_widget_bootstrap_ticket_receipts(integer) IS
+  'Deletes at most 1000 bootstrap receipts whose ticket expired more than seven days ago. pg_cron scheduling is configured separately.';
+
+COMMIT;
+-- END 20261226094500_widget_bootstrap_receipt_retention_schedule.sql
+
+-- BEGIN 20261227010000_widget_summary_push_token_atomic_finalize.sql
+BEGIN;
+SET LOCAL statement_timeout = '30s';
+SET LOCAL lock_timeout = '5s';
+SET LOCAL TIME ZONE 'UTC';
+
+CREATE OR REPLACE FUNCTION public.finalize_widget_summary_binding_v2(
+  p_device_id UUID,
+  p_user_id UUID,
+  p_platform TEXT,
+  p_installation_id TEXT,
+  p_secret_hash TEXT,
+  p_token_hash TEXT,
+  p_require_null_token_hash BOOLEAN,
+  p_binding_generation INTEGER,
+  p_capabilities JSONB,
+  p_instance_id UUID,
+  p_host_instance_id TEXT,
+  p_push_token TEXT,
+  p_expected_push_token TEXT
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_summary_binding_finalize_v2$
+DECLARE
+  v_result JSONB;
+  v_device public.widget_devices%ROWTYPE;
+  v_now TIMESTAMPTZ;
+  v_push_status TEXT;
+  v_push_accepted_at TIMESTAMPTZ;
+BEGIN
+  -- Reuse the established device -> instance lock, authorization and touch
+  -- contract. The outer function is one transaction, so a returned mismatch
+  -- discards every write and a later token CAS exercises the same row locks.
+  v_result := public.finalize_widget_summary_binding(
+    p_device_id,
+    p_user_id,
+    p_platform,
+    p_installation_id,
+    p_secret_hash,
+    p_token_hash,
+    p_require_null_token_hash,
+    p_binding_generation,
+    p_capabilities,
+    p_instance_id,
+    p_host_instance_id
+  );
+  IF v_result->>'status' IS DISTINCT FROM 'matched' THEN
+    RETURN v_result;
+  END IF;
+
+  IF p_push_token IS NULL THEN
+    RETURN v_result;
+  END IF;
+
+  v_now := pg_catalog.clock_timestamp();
+  IF p_push_token = ''
+    OR pg_catalog.octet_length(p_push_token) > 4096
+    OR p_push_token <> pg_catalog.btrim(p_push_token)
+  THEN
+    RETURN v_result || pg_catalog.jsonb_build_object('push_token_status', 'rejected');
+  END IF;
+
+  SELECT device.* INTO v_device
+    FROM public.widget_devices AS device
+    WHERE device.id = p_device_id
+    FOR UPDATE;
+
+  IF NOT FOUND
+    OR v_device.revoked_at IS NOT NULL
+    OR v_device.expires_at <= v_now
+  THEN
+    RETURN pg_catalog.jsonb_build_object('status', 'device_mismatch');
+  END IF;
+
+  IF v_device.push_token IS NOT DISTINCT FROM p_push_token THEN
+    v_push_status := 'registered';
+    v_push_accepted_at := v_now;
+  ELSIF v_device.push_token IS NOT DISTINCT FROM p_expected_push_token THEN
+    UPDATE public.widget_devices
+      SET push_token = p_push_token,
+          push_token_updated_at = v_now,
+          updated_at = v_now
+      WHERE id = p_device_id;
+    v_push_status := 'registered';
+    v_push_accepted_at := v_now;
+  ELSE
+    v_push_status := 'retryable_failure';
+  END IF;
+
+  RETURN v_result || pg_catalog.jsonb_build_object(
+    'push_token_status', v_push_status,
+    'push_token_accepted_at', v_push_accepted_at
+  );
+END;
+$widget_summary_binding_finalize_v2$;
+
+ALTER FUNCTION public.finalize_widget_summary_binding_v2(UUID, UUID, TEXT, TEXT, TEXT, TEXT, BOOLEAN, INTEGER, JSONB, UUID, TEXT, TEXT, TEXT)
+  OWNER TO postgres;
+REVOKE ALL ON FUNCTION public.finalize_widget_summary_binding_v2(UUID, UUID, TEXT, TEXT, TEXT, TEXT, BOOLEAN, INTEGER, JSONB, UUID, TEXT, TEXT, TEXT)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.finalize_widget_summary_binding_v2(UUID, UUID, TEXT, TEXT, TEXT, TEXT, BOOLEAN, INTEGER, JSONB, UUID, TEXT, TEXT, TEXT)
+  TO service_role;
+COMMENT ON FUNCTION public.finalize_widget_summary_binding_v2(UUID, UUID, TEXT, TEXT, TEXT, TEXT, BOOLEAN, INTEGER, JSONB, UUID, TEXT, TEXT, TEXT) IS
+  'Atomically finalizes the authorized widget binding and optionally commits a push-token preimage CAS; any binding mismatch leaves all rows unchanged.';
+
+COMMIT;
+-- END 20261227010000_widget_summary_push_token_atomic_finalize.sql

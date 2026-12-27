@@ -20,6 +20,8 @@ const OPERATION_RECEIPT = "99999999-9999-4999-8999-999999999999";
 const OPERATION_ORDER = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const OPERATION_STALE_REPLAY = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 const OMIT_ORIGIN = Symbol("omit-origin");
+const PROJECT_ID = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+const SECOND_SESSION_ID = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
 type Handler = (request: Request) => Response | Promise<Response>;
 type RpcCall = { args: Record<string, unknown> };
@@ -27,6 +29,7 @@ type RpcCall = { args: Record<string, unknown> };
 Deno.env.set("SUPABASE_URL", SUPABASE_URL);
 Deno.env.set("SUPABASE_SERVICE_ROLE_KEY", "test-only-not-a-secret");
 Deno.env.set("ALLOWED_ORIGINS", "http://edge.test");
+Deno.env.set("ALLOW_PREVIEW_ORIGINS", "true");
 
 let deviceGeneration = 12;
 let receiptProbe: unknown = { ok: false, code: "RECEIPT_NOT_FOUND" };
@@ -39,6 +42,10 @@ let applyResult: unknown = {
 let deviceReads = 0;
 let focusSessionReads = 0;
 let rpcCalls: RpcCall[] = [];
+let activeSessionCount = 1;
+let receiptSessionId = SESSION_ID;
+let receiptReads = 0;
+let focusFilters: URLSearchParams[] = [];
 
 const activeSession = {
   id: SESSION_ID,
@@ -48,9 +55,13 @@ const activeSession = {
   session_state: {
     focusMode: true,
     entries: [
-      { taskId: TASK_A, status: "focusing", isMain: true, manualOrder: 0 },
+      {
+        taskId: TASK_A, status: "focusing", isMain: true, manualOrder: 0,
+        sourceKind: "project-task", sourceProjectId: PROJECT_ID,
+      },
       {
         taskId: TASK_B,
+        sourceKind: "project-task", sourceProjectId: PROJECT_ID,
         status: "pending_start",
         isMain: false,
         manualOrder: 1,
@@ -79,6 +90,8 @@ const activeSession = {
   updated_at: "2026-12-08T03:00:00.000Z",
 };
 
+let selectedSession = activeSession;
+
 function jsonResponse(payload: unknown, status = 200): Response {
   return new Response(JSON.stringify(payload), {
     status,
@@ -98,6 +111,11 @@ function resetScenario(): void {
   deviceReads = 0;
   focusSessionReads = 0;
   rpcCalls = [];
+  activeSessionCount = 1;
+  receiptSessionId = SESSION_ID;
+  receiptReads = 0;
+  focusFilters = [];
+  selectedSession = activeSession;
 }
 
 const originalFetch = globalThis.fetch;
@@ -127,7 +145,17 @@ globalThis.fetch = async (
 
   if (url.pathname === "/rest/v1/focus_sessions") {
     focusSessionReads += 1;
-    return jsonResponse(activeSession);
+    focusFilters.push(url.searchParams);
+    const filterId = url.searchParams.get("id");
+    if (filterId) return jsonResponse(filterId === `eq.${SESSION_ID}` ? selectedSession : null);
+    const other = { ...activeSession, id: SECOND_SESSION_ID };
+    return jsonResponse(activeSessionCount === 1 ? [selectedSession] : [other, selectedSession]);
+  }
+
+  if (url.pathname === "/rest/v1/widget_focus_action_receipts") {
+    receiptReads += 1;
+    strictEqual(url.searchParams.get("user_id"), `eq.${USER_ID}`);
+    return jsonResponse({ code: "42501", message: "permission denied for table widget_focus_action_receipts" }, 403);
   }
 
   if (url.pathname === "/rest/v1/rpc/apply_widget_focus_action") {
@@ -136,7 +164,9 @@ globalThis.fetch = async (
       unknown
     >;
     rpcCalls.push({ args });
-    return jsonResponse(args.p_apply === false ? receiptProbe : applyResult);
+    if (args.p_apply === false) return jsonResponse(receiptProbe);
+    const actionResult = args.p_action_result as Record<string, unknown>;
+    return jsonResponse({ ...applyResult as object, ...actionResult, operationId: args.p_operation_id });
   }
 
   throw new Error(`Unexpected fetch target: ${url.pathname}`);
@@ -192,9 +222,10 @@ function completeFrontBody(
   };
 }
 
-function canonicalReceipt() {
+function canonicalReceipt(operationId = OPERATION_RECEIPT) {
   return {
     ok: true,
+    operationId,
     action: "complete-front",
     taskId: TASK_A,
     mainTaskId: TASK_B,
@@ -206,6 +237,29 @@ function canonicalReceipt() {
 
 Deno.test("widget-focus-action origin generation contract", async (t) => {
   try {
+    await t.step("requires a durable operation ID before any business I/O", async () => {
+      resetScenario();
+      const response = await handleRequest(focusRequest({ action: "complete-front", taskId: TASK_A }));
+      strictEqual(response.status, 400);
+      strictEqual((await response.json()).code, "OPERATION_ID_REQUIRED");
+      strictEqual(deviceReads, 0);
+      strictEqual(rpcCalls.length, 0);
+    });
+
+    await t.step("Focus CORS admits the configured origin and exact Pages preview policy", async () => {
+      for (const [origin, allowed] of [
+        ["http://edge.test", true],
+        ["https://test.nanoflow.pages.dev", true],
+        ["https://nested.test.nanoflow.pages.dev", false],
+        ["https://test.nanoflow.pages.dev:444", true],
+        ["https://dde-test.vercel.app", false],
+      ] as const) {
+        const response = await handleRequest(new Request(EDGE_URL, { method: "OPTIONS", headers: { Origin: origin } }));
+        strictEqual(response.status, 200);
+        strictEqual(response.headers.get("Access-Control-Allow-Origin"), allowed ? origin : "http://edge.test");
+      }
+    });
+
     await t.step(
       "non-object request roots reject 400 without device/session/RPC writes",
       async () => {
@@ -357,6 +411,210 @@ Deno.test("widget-focus-action origin generation contract", async (t) => {
         strictEqual(rpcCalls[1]?.args.p_binding_generation, 12);
       },
     );
+
+    await t.step("moves the secondary to the front while retaining the primary and task provenance", async () => {
+      resetScenario();
+      activeSessionCount = 2;
+      const response = await handleRequest(focusRequest({
+        action: "promote-secondary",
+        focusSessionId: SESSION_ID,
+        taskId: TASK_B,
+        operationId: OPERATION_ORDER,
+        originBindingGeneration: 12,
+      }));
+      const body = await response.json();
+      strictEqual(response.status, 200, JSON.stringify(body));
+      strictEqual(body.operationId, OPERATION_ORDER);
+      strictEqual(body.taskId, TASK_B);
+      strictEqual(body.mainTaskId, TASK_A);
+      deepStrictEqual(body.comboSelectIds, [TASK_B]);
+      strictEqual(focusFilters[0]?.get("id"), `eq.${SESSION_ID}`);
+      strictEqual(focusFilters[0]?.get("user_id"), `eq.${USER_ID}`);
+      strictEqual(rpcCalls[0]?.args.p_focus_session_id, SESSION_ID);
+      const apply = rpcCalls[1]?.args;
+      strictEqual(apply?.p_focus_session_id, SESSION_ID);
+      strictEqual(apply?.p_task_patch_id, null);
+      const snapshot = apply?.p_next_session_state as typeof activeSession.session_state;
+      const promoted = snapshot.entries.find(entry => entry.taskId === TASK_B);
+      strictEqual(promoted?.sourceProjectId, PROJECT_ID);
+      strictEqual(promoted?.sourceKind, "project-task");
+      strictEqual(promoted?.status, "focusing");
+      strictEqual(promoted?.manualOrder, 0);
+    });
+
+    await t.step("sends absolute wait minutes and matching task/session to durable apply", async () => {
+      resetScenario();
+      const response = await handleRequest(focusRequest({
+        action: "wait-front", taskId: TASK_A, focusSessionId: SESSION_ID,
+        operationId: OPERATION_LEGACY, waitMinutes: 60, originBindingGeneration: 12,
+      }));
+      const body = await response.json();
+      strictEqual(response.status, 200, JSON.stringify(body));
+      strictEqual(body.operationId, OPERATION_LEGACY);
+      strictEqual(body.action, "wait-front");
+      const apply = rpcCalls[1]?.args;
+      strictEqual(apply?.p_wait_minutes, 60);
+      strictEqual(apply?.p_task_patch_kind, "wait");
+      strictEqual(apply?.p_task_patch_wait_minutes, 60);
+      strictEqual(apply?.p_task_patch_id, TASK_A);
+      strictEqual(apply?.p_focus_session_id, SESSION_ID);
+      const snapshot = apply?.p_next_session_state as typeof activeSession.session_state;
+      strictEqual(snapshot.entries.find(entry => entry.taskId === TASK_A)?.status, "suspended_waiting");
+    });
+
+    await t.step("a PWA primary switch rejects the queued wait for the old front", async () => {
+      resetScenario();
+      const state = activeSession.session_state;
+      const primary = { ...state.entries[1]!, status: "focusing", isMain: true, manualOrder: 0 };
+      const previous = { ...state.entries[0]!, status: "stalled", isMain: false, manualOrder: 1 };
+      selectedSession = {
+        ...activeSession,
+        session_state: {
+          ...state,
+          entries: [primary, previous],
+          session: { ...state.session, mainTaskId: TASK_B, comboSelectIds: [TASK_A] },
+          focusSessionState: {
+            ...state.focusSessionState,
+            commandCenterOrderIds: [TASK_B, TASK_A],
+            commandCenterTasks: [{ taskId: TASK_B, zone: "command", zoneIndex: 0, isMaster: true }],
+            comboSelectTasks: [{ taskId: TASK_A, zone: "combo-select", zoneIndex: 0, isMaster: false }],
+          },
+        },
+      };
+      const response = await handleRequest(focusRequest({
+        action: "wait-front", taskId: TASK_A, focusSessionId: SESSION_ID,
+        operationId: OPERATION_LEGACY, waitMinutes: 60, originBindingGeneration: 12,
+      }));
+      const body = await response.json();
+      strictEqual(response.status, 409, JSON.stringify(body));
+      strictEqual(body.code, "FOCUS_TARGET_CHANGED");
+      deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
+    });
+
+
+    for (const action of ["complete-front", "wait-front"] as const) {
+      for (const waitingStatus of ["suspended_waiting", "wait_finished"] as const) {
+        await t.step(`${action} preserves ${waitingStatus} and focuses the ready successor`, async () => {
+          resetScenario();
+          const nextId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+          const session = selectedSession.session_state;
+          const waitEndAt = "2099-01-01T00:05:00.000Z";
+          const entries = [
+            session.entries[0]!,
+            { ...session.entries[1]!, status: waitingStatus, waitMinutes: 5,
+              waitStartedAt: "2099-01-01T00:00:00.000Z", waitEndAt },
+            { ...session.entries[1]!, taskId: nextId, manualOrder: 2 },
+          ];
+          selectedSession = {
+            ...activeSession,
+            session_state: {
+              ...session, entries,
+              session: { ...session.session, comboSelectIds: [TASK_B, nextId] },
+              focusSessionState: { ...session.focusSessionState, commandCenterOrderIds: [TASK_A, TASK_B, nextId] },
+            },
+          };
+          const response = await handleRequest(focusRequest({
+            action, taskId: TASK_A, focusSessionId: SESSION_ID, operationId: OPERATION_LEGACY,
+            originBindingGeneration: 12, ...(action === "wait-front" ? { waitMinutes: 60 } : {}),
+          }));
+          strictEqual(response.status, 200, await response.text());
+          const snapshot = rpcCalls[1]?.args.p_next_session_state as
+            Omit<typeof activeSession.session_state, "entries"> & { entries: typeof entries };
+          const retained = snapshot.entries.find(entry => entry.taskId === TASK_B);
+          strictEqual(retained?.status, waitingStatus);
+          strictEqual(retained && "waitMinutes" in retained ? retained.waitMinutes : undefined, 5);
+          strictEqual(retained && "waitEndAt" in retained ? retained.waitEndAt : undefined, waitEndAt);
+          strictEqual(snapshot.entries.find(entry => entry.taskId === nextId)?.status, "focusing");
+          strictEqual(snapshot.focusSessionState.commandCenterOrderIds[0], nextId);
+          strictEqual(snapshot.session.mainTaskId, action === "complete-front" ? nextId : TASK_A);
+        });
+      }
+    }
+
+    await t.step("completion with only a waiting successor keeps the timer and leaves no automatic primary", async () => {
+      resetScenario();
+      const session = selectedSession.session_state;
+      const waiting = { ...session.entries[1]!, status: "suspended_waiting", waitMinutes: 5,
+        waitStartedAt: "2099-01-01T00:00:00.000Z", waitEndAt: "2099-01-01T00:05:00.000Z" };
+      selectedSession = { ...activeSession, session_state: { ...session, entries: [session.entries[0]!, waiting] } };
+      const response = await handleRequest(focusRequest(completeFrontBody(OPERATION_LEGACY, 12)));
+      strictEqual(response.status, 200, await response.text());
+      const snapshot = rpcCalls[1]?.args.p_next_session_state as typeof activeSession.session_state;
+      strictEqual(snapshot.session.mainTaskId, null);
+      strictEqual(snapshot.entries.find(entry => entry.taskId === TASK_B)?.status, waiting.status);
+      strictEqual(snapshot.entries.some(entry => entry.status === "focusing"), false);
+    });
+
+    await t.step("rejects ambiguous legacy session instead of applying to the newest session", async () => {
+      resetScenario();
+      activeSessionCount = 2;
+      const response = await handleRequest(focusRequest(completeFrontBody(OPERATION_ORDER, 12)));
+      const body = await response.json();
+      strictEqual(response.status, 409);
+      strictEqual(body.code, "AMBIGUOUS_ACTIVE_SESSION");
+      deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
+    });
+
+    for (const [name, requestedId, status] of [
+      ["same session", SESSION_ID, 200],
+      ["other session", SECOND_SESSION_ID, 409],
+    ] as const) {
+      await t.step(`receipt inspection ${name} never loads editable state or applies again`, async () => {
+        resetScenario();
+        receiptProbe = requestedId === receiptSessionId
+          ? { ...canonicalReceipt(), receiptFocusSessionId: receiptSessionId }
+          : { ok: false, status: 409, code: "OPERATION_ID_CONFLICT" };
+        const response = await handleRequest(focusRequest({
+          action: "inspect-receipt", receiptAction: "complete-front", receiptOnly: true,
+          taskId: TASK_A, focusSessionId: requestedId,
+          operationId: OPERATION_RECEIPT, originBindingGeneration: 12,
+        }));
+        const body = await response.json();
+        strictEqual(response.status, status, JSON.stringify(body));
+        strictEqual(body.receiptOnly, true);
+        strictEqual(body.operationId, OPERATION_RECEIPT);
+        strictEqual(focusSessionReads, 0);
+        strictEqual(receiptReads, 0);
+        strictEqual("receiptFocusSessionId" in body, false);
+        deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
+        strictEqual(rpcCalls[0]?.args.p_focus_session_id, requestedId);
+      });
+    }
+
+    await t.step("explicit terminal rejection retains its status and requires no proof", async () => {
+      resetScenario();
+      receiptProbe = { ok: false, status: 409, code: "TASK_SOURCE_PROVENANCE_UNRESOLVED" };
+      const response = await handleRequest(focusRequest({
+        ...completeFrontBody(OPERATION_RECEIPT, 12), focusSessionId: SESSION_ID,
+      }));
+      const body = await response.json();
+      strictEqual(response.status, 409);
+      strictEqual(body.code, "TASK_SOURCE_PROVENANCE_UNRESOLVED");
+      strictEqual("receiptFocusSessionId" in body, false);
+      strictEqual(focusSessionReads, 0);
+      strictEqual(receiptReads, 0);
+      deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
+    });
+
+    for (const [label, proof, status] of [
+      ["older RPC without proof", undefined, 503],
+      ["wrong proof", SECOND_SESSION_ID, 409],
+    ] as const) {
+      await t.step(`an explicit replay fails safely with ${label}`, async () => {
+        resetScenario();
+        receiptProbe = { ...canonicalReceipt(), receiptFocusSessionId: proof };
+        const response = await handleRequest(focusRequest({
+          ...completeFrontBody(OPERATION_RECEIPT, 12), focusSessionId: SESSION_ID,
+        }));
+        const body = await response.json();
+        strictEqual(response.status, status, JSON.stringify(body));
+        strictEqual(body.ok, false);
+        strictEqual("receiptFocusSessionId" in body, false);
+        strictEqual(focusSessionReads, 0);
+        strictEqual(receiptReads, 0);
+        deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
+      });
+    }
   } finally {
     globalThis.fetch = originalFetch;
   }

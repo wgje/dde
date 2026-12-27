@@ -10,6 +10,8 @@ import {
   type OfflineSyncCapabilityDecision,
 } from '../../../../services/sync/offline-sync-capability-gate';
 import { loadOrCreateOfflineSyncDeviceIdentity, type OfflineSyncDeviceIdentity, type OfflineSyncIdentityStorage } from '../../../../services/sync/offline-sync-device-identity';
+import type { QueuedAction } from '../../../../services/action-queue.types';
+import type { FocusOfflineReplayState } from '../../../../services/sync/offline-sync-action-capture-registry';
 import type { SyncProtocolInfo } from '../../../../services/sync-rpc-client.service';
 import {
   createOfflineSyncCaptureRuntime,
@@ -34,6 +36,13 @@ export interface OfflineSyncOwnerCaptureCoordinatorOptions {
   ) => Promise<void>;
   /** Drains durable commands only after the capability gate enables command mode. */
   readonly capturePendingLegacyCommands?: (ownerUserId: string, store: OfflineCommandStore) => Promise<void>;
+  readonly focusReplayState?: (
+    ownerUserId: string,
+    action: QueuedAction,
+    store: OfflineCommandStore,
+    isCurrentOwner: () => boolean,
+  ) => Promise<FocusOfflineReplayState>;
+  readonly onFocusCommandCaptured?: (ownerUserId: string) => void;
   readonly replayPendingCommands?: (
     ownerUserId: string,
     store: OfflineCommandStore,
@@ -94,6 +103,7 @@ export class OfflineSyncOwnerCaptureCoordinator {
     const store = createOfflineCommandStore(this.options.storeOptions);
     this.activeStore = store;
     const localCaptureDecision = this.unavailableCapability();
+    const generation = this.lifecycleGeneration;
     this.runtime = createOfflineSyncCaptureRuntime({
       store: this.activeStore,
       enabled: true,
@@ -101,10 +111,17 @@ export class OfflineSyncOwnerCaptureCoordinator {
       ownerUserId,
       installationId: this.identity.installationId,
       deviceId: this.identity.deviceId,
+      onFocusCommandCaptured: () => {
+        if (this.isCurrentOwner(ownerUserId, store, generation)) {
+          this.options.onFocusCommandCaptured?.(ownerUserId);
+        }
+      },
+      focusReplayState: (owner, action) => this.options.focusReplayState?.(
+        owner, action, store, () => this.isCurrentOwner(ownerUserId, store, generation),
+      ) ?? Promise.resolve('waiting'),
     });
     this.runtime.install();
     this.capability = localCaptureDecision;
-    const generation = this.lifecycleGeneration;
 
     try {
       return await this.refreshCurrentOwner() ?? localCaptureDecision;

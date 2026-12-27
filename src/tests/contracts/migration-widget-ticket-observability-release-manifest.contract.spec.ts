@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
@@ -12,6 +12,8 @@ const expectedManifestSha256 = '980f689a28a26249f6c0b4399036b3a4260b006461e9420c
 const expectedPredecessorSha256 = 'ab242e392d0d15ca7a8a2db162cd247761377e2c45bebc6e0ed80475d2134cfa';
 const expectedReceiptSha256 = '0b4e11adedb51e247c5578c55748833d20ef3e8081b8577c8cee91b39139a37c';
 const expectedHistoricalTicketSha256 = '700253780b613d4cbcf2e96fd93b13947db68dae6e2e3238d7129d516596f9c8';
+// This commit contains the exact five sources recorded for the historical successor.
+const successorGitSha = 'f74e90c750f5935edee272ced207797b28d03054';
 const expectedCurrentTicketSha256 = 'b679b560a73ce857c63a6430b707430ae020e05e44fcaf4fb2fabc8d2060dc72';
 const expectedRollbackEvidenceSha256 = 'ac6d81da1aded7a599d95313a42b967e9d6a4341f6ddc194387627fdcf2af640';
 const expectedV2EzbrSha256 = '6496db31b901672ee15ccded7c2ab10834a3d96c40221f7a8e3e3e853a4d288f';
@@ -38,7 +40,7 @@ const gitObjectSha256 = (revision: string, relative: string): string =>
   createHash('sha256').update(gitObjectBytes(revision, relative)).digest('hex');
 
 function relativeImports(file: string): string[] {
-  const source = readFileSync(path.join(root, file), 'utf8');
+  const source = gitObjectBytes(successorGitSha, file).toString('utf8');
   return [...source.matchAll(/from\s+['"](\.[^'"]+)['"]/g)].map(match => match[1]);
 }
 
@@ -75,11 +77,12 @@ describe('widget ticket observability successor release manifest', () => {
     });
     expect(gitObjectSha256(manifest.predecessor.reviewHeadGitSha, 'supabase/functions/widget-bootstrap-ticket/index.ts'))
       .toBe(expectedHistoricalTicketSha256);
-    expect(sha256('supabase/functions/widget-bootstrap-ticket/index.ts')).toBe(expectedCurrentTicketSha256);
+    expect(gitObjectSha256(successorGitSha, 'supabase/functions/widget-bootstrap-ticket/index.ts'))
+      .toBe(expectedCurrentTicketSha256);
     expect(expectedCurrentTicketSha256).not.toBe(expectedHistoricalTicketSha256);
   });
 
-  it('locks the exact current five-file transitive Edge closure and hashes', () => {
+  it('locks the historical successor exact transitive Edge closure and hashes', () => {
     const successor = manifest.successor;
     expect(successor.slug).toBe('widget-bootstrap-ticket');
     expect(successor.entrypointPath).toBe('supabase/functions/widget-bootstrap-ticket/index.ts');
@@ -97,7 +100,6 @@ describe('widget ticket observability successor release manifest', () => {
       const file = queue.pop() as string;
       for (const spec of relativeImports(file)) {
         const resolved = resolveRelative(file, spec);
-        expect(existsSync(path.join(root, resolved))).toBe(true);
         if (!closure.has(resolved)) {
           closure.add(resolved);
           queue.push(resolved);
@@ -106,7 +108,7 @@ describe('widget ticket observability successor release manifest', () => {
     }
     expect([...closure].sort()).toEqual(files.map(file => file.path).sort());
     for (const file of files) {
-      expect(sha256(file.path)).toBe(file.sha256.toLowerCase());
+      expect(gitObjectSha256(successorGitSha, file.path)).toBe(file.sha256.toLowerCase());
     }
   });
 

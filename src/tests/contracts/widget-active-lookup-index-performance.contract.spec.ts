@@ -8,9 +8,9 @@ const notifyFunctionPath = 'supabase/functions/widget-notify/index.ts';
 const createMigrationPath =
   'supabase/migrations/20260715018400_widget_active_lookup_indexes.sql';
 const cleanupMigrationPath =
-  'supabase/migrations/20260715018500_widget_active_lookup_index_cleanup.sql';
+  'supabase/migrations/archive/20261225-superseded-widget-sources/20260715018500_widget_active_lookup_index_cleanup.sql';
 const boundedFanoutMigrationPath =
-  'supabase/migrations/20260716001000_widget_notify_bounded_fanout_rpc.sql';
+  'supabase/migrations/20261201021000_widget_notify_bounded_devices_rpc.sql';
 const expiresAtRetirementMigrationPath =
   'supabase/migrations/archive/20261213-retired-index-provenance/20260728000600_widget_devices_expires_at_unused_index_retirement.sql';
 const registerFunctionPath = 'supabase/functions/widget-register/index.ts';
@@ -295,6 +295,16 @@ describe('widget active lookup index performance contract', () => {
     expect(cleanupMigration).toContain(
       'rollback: create index concurrently idx_widget_instances_user_platform on public.widget_instances(user_id, platform, updated_at desc);',
     );
+  });
+
+  it('keeps superseded widget SQL outside active replay and retains the current index coverage', () => {
+    expect(fs.existsSync(path.join(process.cwd(), 'supabase/migrations/20260715018500_widget_active_lookup_index_cleanup.sql'))).toBe(false);
+    expect(fs.existsSync(path.join(process.cwd(), 'supabase/migrations/20260716001000_widget_notify_bounded_fanout_rpc.sql'))).toBe(false);
+    const retirement = normalize(read('supabase/migrations/20261225100000_widget_legacy_updated_at_index_retirement.sql'));
+    expect(retirement).toContain("'widget_instances_device_owner_host_key', 'widget_instances', true, true, '(device_id, user_id, host_instance_id)'");
+    expect(retirement).toContain('drop index if exists public.idx_widget_devices_user_platform_active;');
+    expect(retirement).toContain('drop index if exists public.idx_widget_instances_user_platform;');
+    expect(retirement).not.toContain('drop index if exists public.idx_widget_instances_device_active;');
   });
 
   it('retires the legacy widget device expiry index only after exact identity verification', () => {
