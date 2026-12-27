@@ -327,6 +327,7 @@ Queue recovery is a prerequisite for claiming cloud-save status, not a prerequis
 
 Focus pull freshness uses the snapshot's valid ISO savedAt business timestamp, not the trigger-managed row.updated_at server cursor. Missing/invalid business or supplied local baseline evidence rejects the remote candidate without clearing local state. A non-null ended_at also requires a coherent terminal snapshot (focusMode false, no active nested session, savedAt not before the end). A legacy ended-only mutation with an old active snapshot is unknown, not an empty or auto-reopened session. This safe-read guard does not provide a complete cross-device end-state reconciliation channel; preserve original bytes for inspection and export.
 
+Focus exit identity must use the original shared session ID. The exit snapshot retains `session.focusSessionId` and `focusSessionStartedAt` while setting `focusMode=false`; cloud sync updates that same owner-scoped record with `endedAt`. Clearing `focusSessionContext` before the exit snapshot is built mints a new UUID and leaves the original active row open, so a later pull reopens the overlay. The ended ID remains as last-session evidence until the next `enterFocusMode` allocates a new ID; it is not an active-session signal. Regression coverage: `dock-engine.service.spec.ts` and `dock-cloud-sync.service.spec.ts`.
 
 ## Focus snapshots: unknown version evidence
 
