@@ -88,7 +88,11 @@ import {
 import { ActionQueueFrozenRetryController } from './action-queue-frozen-retry.controller';
 import { ActionQueueRetrySettlementController, type ActionQueueDurableRetrySettlementResult } from './action-queue-retry-settlement.controller';
 import { buildDeadLetterItem, buildDeadLetterRetryAction, upsertDeadLetterRetryAction, removeObservedDeadLetters, recoverUnconfirmedDeadLetters } from './action-queue-storage-dead-letter-transition.helpers';
-import { getDeadLetterRecoveryDigest } from './queue-backup-deadletter-write.helpers';
+import {
+  dedupeDeadLettersByMatchDigest,
+  getDeadLetterRecoveryDigest,
+  getDeadLetterRecoveryMatchDigest,
+} from './queue-backup-deadletter-write.helpers';
 import { createSyncOperationId } from '../utils/sync-operation-id';
 import { authorizeDeadLetterHandoffDurably, isDeadLetterHandoffAuthorized } from './action-queue-held-action.controller';
 import {
@@ -429,7 +433,7 @@ export class ActionQueueStorageService {
   > {
     const ownerUserId = this.getCurrentOwnerUserId();
     if (!ownerUserId || !itemId) return { status: 'source-missing' };
-    const observedDigest = observed ? getDeadLetterRecoveryDigest(ownerUserId, observed) : null;
+    const observedDigest = observed ? getDeadLetterRecoveryMatchDigest(ownerUserId, observed) : null;
     const candidates = new Map<string, DeadLetterItem>();
     let sourceRead = false;
     const add = (items: unknown): boolean => {
@@ -440,9 +444,9 @@ export class ActionQueueStorageService {
         const item = candidate as DeadLetterItem;
         if (item.action?.id !== itemId) continue;
         try {
-          if (observedDigest !== null
-            && getDeadLetterRecoveryDigest(ownerUserId, item) !== observedDigest) continue;
-          candidates.set(canonicalizePersistedValue(item), item);
+          const digest = getDeadLetterRecoveryMatchDigest(ownerUserId, item);
+          if (observedDigest !== null && digest !== observedDigest) continue;
+          candidates.set(digest, item);
         } catch { /* Ignore malformed rows without hiding durable valid evidence. */ }
       }
       return true;
@@ -667,8 +671,8 @@ export class ActionQueueStorageService {
   ): Promise<boolean> {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
-    let matches = dedupeExactPersistedValues(this.deadLetterQueue().filter(item => item.action.id === itemId
-      && (!observed || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, observed))));
+    let matches = dedupeDeadLettersByMatchDigest(ownerUserId, this.deadLetterQueue().filter(item => item.action.id === itemId
+      && (!observed || getDeadLetterRecoveryMatchDigest(ownerUserId, item) === getDeadLetterRecoveryMatchDigest(ownerUserId, observed))));
     if (matches.length === 0) {
       const durable = await this.readDeadLetterForRecovery(itemId, observed);
       if (durable.status === 'ready') matches = [durable.item];
@@ -877,8 +881,8 @@ export class ActionQueueStorageService {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
     if (!this.isCurrentOwnerStorageFence(ownerUserId, fence)) return;
-    const matches = dedupeExactPersistedValues(this.deadLetterQueue().filter(item => item.action.id === itemId
-      && (!selected || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, selected))));
+    const matches = dedupeDeadLettersByMatchDigest(ownerUserId, this.deadLetterQueue().filter(item => item.action.id === itemId
+      && (!selected || getDeadLetterRecoveryMatchDigest(ownerUserId, item) === getDeadLetterRecoveryMatchDigest(ownerUserId, selected))));
     if (matches.length !== 1) return;
     const item = matches[0];
     if (requiresExplicitConflictRecovery(item)) return;
@@ -908,7 +912,7 @@ export class ActionQueueStorageService {
       void this.ownerStorage.removeDeadLettersExactlyForOwner(ownerUserId, observed).then(committed => {
         if (!isCurrent()) return;
         if (committed !== null) {
-          for (const item of observed) state.acknowledged.add(getDeadLetterRecoveryDigest(ownerUserId, item));
+          for (const item of observed) state.acknowledged.add(getDeadLetterRecoveryMatchDigest(ownerUserId, item));
           this.deadLetterQueue.update(current => removeObservedDeadLetters(current, observed, ownerUserId));
           this.deadLetterSize.set(this.deadLetterQueue().length);
           return;
@@ -1112,15 +1116,16 @@ export class ActionQueueStorageService {
   ): Promise<TaskReplayIdentityConflictArchiveResult> {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
-    let matches = dedupeExactPersistedValues(this.deadLetterQueue().filter(candidate =>
+    let matches = dedupeDeadLettersByMatchDigest(ownerUserId, this.deadLetterQueue().filter(candidate =>
       candidate.action.id === itemId
-      && getDeadLetterRecoveryDigest(ownerUserId, candidate)
-        === getDeadLetterRecoveryDigest(ownerUserId, observed)));
+      && getDeadLetterRecoveryMatchDigest(ownerUserId, candidate)
+        === getDeadLetterRecoveryMatchDigest(ownerUserId, observed)));
     if (matches.length === 0) {
       const durable = await this.readDeadLetterForRecovery(itemId, observed);
       if (durable.status === 'ambiguous') return { status: 'rejected', reason: 'identity-conflict' };
       if (durable.status === 'ready') matches = [durable.item];
     }
+    if (matches.length > 1) return { status: 'rejected', reason: 'identity-conflict' };
     if (matches.length !== 1 || !isTaskReplayIdentityConflictDeadLetter(matches[0])) {
       return { status: 'rejected', reason: 'source-missing' };
     }

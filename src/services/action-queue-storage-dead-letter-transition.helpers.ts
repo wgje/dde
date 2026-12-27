@@ -1,7 +1,7 @@
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import { extractTaskConflictEvidenceMarkerSuffix } from './action-queue-task-conflict-evidence.helpers';
 import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
-import { getDeadLetterRecoveryDigest } from './queue-backup-deadletter-write.helpers';
+import { getDeadLetterRecoveryMatchDigest } from './queue-backup-deadletter-write.helpers';
 import { isSyncOperationId } from '../utils/sync-operation-id';
 
 export function buildDeadLetterRetryAction(
@@ -47,12 +47,12 @@ export function buildDeadLetterItem(
   };
 }
 
-/** Complete observed evidence, not action id alone, authorizes a view removal. */
+/** Semantically identical observed evidence, not action id alone, authorizes a view removal. */
 export function removeObservedDeadLetters(
   current: DeadLetterItem[], observed: readonly DeadLetterItem[], ownerUserId: string,
 ): DeadLetterItem[] {
-  const digests = new Set(observed.map(item => getDeadLetterRecoveryDigest(ownerUserId, item)));
-  return current.filter(item => !digests.has(getDeadLetterRecoveryDigest(ownerUserId, item)));
+  const digests = new Set(observed.map(item => getDeadLetterRecoveryMatchDigest(ownerUserId, item)));
+  return current.filter(item => !digests.has(getDeadLetterRecoveryMatchDigest(ownerUserId, item)));
 }
 
 /** Failed optimistic removals remain visible without overwriting concurrent new evidence. */
@@ -60,9 +60,9 @@ export function recoverUnconfirmedDeadLetters(
   current: DeadLetterItem[], observed: readonly DeadLetterItem[], ownerUserId: string,
   acknowledged: ReadonlySet<string>,
 ): DeadLetterItem[] {
-  const seen = new Set(current.map(item => getDeadLetterRecoveryDigest(ownerUserId, item)));
+  const seen = new Set(current.map(item => getDeadLetterRecoveryMatchDigest(ownerUserId, item)));
   const missing = observed.filter(item => {
-    const digest = getDeadLetterRecoveryDigest(ownerUserId, item);
+    const digest = getDeadLetterRecoveryMatchDigest(ownerUserId, item);
     if (seen.has(digest) || acknowledged.has(digest)) return false;
     seen.add(digest);
     return true;

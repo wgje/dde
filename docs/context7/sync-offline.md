@@ -49,6 +49,12 @@ fail closed on ambiguity. Coalescing is idempotent: it never authorizes replay,
 never discards a distinct conflict side, and must not inflate the projected
 count by re-importing exact duplicates from IndexedDB or localStorage.
 
+Recovery matching additionally uses JSON-shaped canonicalization so an
+IndexedDB field stored as `undefined` and the same field omitted by JSON are
+treated as one persisted fact. Raw representations remain preserved for
+inspection and export; different reasons, payloads, operation identities, or
+other concrete values still fail closed as ambiguity.
+
 ## Deferred retry and conflict parity safeguards
 
 Detached `RetryDeferredError` rows use an in-memory schedule keyed by owner/session epoch, queue generation, queue id, operation id, and payload fingerprint. A deferred project parks only that project so unrelated projects continue; the schedule never mutates durable rows and never suppresses `unknown` outcomes, which must reconcile first. Reconciliation-inconclusive reasons use the normal polling interval, while `operation_in_progress` keeps the short retry delay. Manual retry grants one bounded check and still respects owner, lease, and unknown-outcome fences.

@@ -302,4 +302,48 @@ describe('Task replay identity conflict durable archive', () => {
       `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`,
     )!)).toEqual([other]);
   });
+
+  it('matches an IndexedDB undefined field with the JSON-omitted observed source during archive', async () => {
+    const observed = conflictItem([candidate()]);
+    const stored = structuredClone(observed);
+    (stored.action.payload as TaskPayload).task.parkingMeta = undefined;
+    service.deadLetterQueue.set([structuredClone(observed)]);
+    service.deadLetterSize.set(1);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`, JSON.stringify([observed]));
+    await backup.backupDeadLetters([observed, stored], ownerId);
+
+    const result = await service.archiveTaskReplayIdentityConflict(observed.action.id, observed, {
+      decision: 'keep-retry-candidate-preserve-action',
+      retryCandidates: [candidate()],
+      remoteEvidence,
+    }, true);
+
+    expect(result.status).toBe('archived');
+    expect(service.deadLetterQueue()).toEqual([]);
+    expect(service.deadLetterSize()).toBe(0);
+    expect(await backup.restoreDeadLetters(ownerId)).toEqual([]);
+    expect(JSON.parse(localStorage.getItem(
+      `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`,
+    )!)).toEqual([]);
+  });
+
+  it('rejects a distinct same-identity IndexedDB representation instead of coalescing it', async () => {
+    const observed = conflictItem([candidate()]);
+    const stored = structuredClone(observed);
+    stored.reason = 'second failure evidence';
+    service.deadLetterQueue.set([structuredClone(observed)]);
+    service.deadLetterSize.set(1);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`, JSON.stringify([observed]));
+    await backup.backupDeadLetters([observed, stored], ownerId);
+
+    const result = await service.archiveTaskReplayIdentityConflict(observed.action.id, observed, {
+      decision: 'keep-retry-candidate-preserve-action',
+      retryCandidates: [candidate()],
+      remoteEvidence,
+    }, true);
+
+    expect(result).toMatchObject({ status: 'rejected', reason: 'identity-conflict' });
+    expect(service.deadLetterQueue()).toEqual([observed]);
+    expect(await backup.restoreDeadLetters(ownerId)).toEqual([observed, stored]);
+  });
 });
