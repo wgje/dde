@@ -140,6 +140,15 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
         message: '云端结果尚未确认，本地数据已保留；请稍后重新同步核对',
       });
     }
+    if (value === 'review-recover-blackbox-divergent-result') {
+      const operationId = this.memory.legacyReviewOperationId();
+      this.dashboard.legacyReviewResult.set({
+        kind: 'review',
+        operationId: operationId ?? undefined,
+        message: '云端已有不同版本，原记录仍保留。可保留云端并归档，或以本地新建操作。',
+      });
+      this.dashboard.legacyReviewRestorableOperationId.set(operationId);
+    }
     if (value === 'review-recover-unknown-result') {
       this.dashboard.legacyReviewResult.set({
         kind: 'unknown',

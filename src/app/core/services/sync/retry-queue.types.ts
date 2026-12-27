@@ -205,6 +205,7 @@ export type LegacyBlackBoxReviewReconcileResult =
   | { status: 'settled'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
   | { status: 'replay'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
   | { status: 'missing'; receiptConsumed: boolean; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+  | { status: 'divergent'; receiptConsumed: boolean; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
   | { status: 'unknown'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string };
 
 export interface LegacyTaskUpsertReviewRecoveryInput {
@@ -253,7 +254,7 @@ export interface LegacyTaskUpsertReviewRecoveryResult {
 
 export interface LegacyBlackBoxReviewRecoveryInput extends LegacyTaskUpsertReviewRecoveryInput {}
 
-export type LegacyBlackBoxReviewRecoveryStatus = LegacyTaskUpsertReviewRecoveryStatus | 'cloud-missing' | 'restore-queued' | 'already-queued';
+export type LegacyBlackBoxReviewRecoveryStatus = LegacyTaskUpsertReviewRecoveryStatus | 'cloud-missing' | 'remote-divergent' | 'restore-queued' | 'already-queued';
 
 export interface LegacyBlackBoxReviewRecoveryResult extends Omit<LegacyTaskUpsertReviewRecoveryResult, 'taskId' | 'status'> {
   status: LegacyBlackBoxReviewRecoveryStatus;

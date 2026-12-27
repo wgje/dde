@@ -34,10 +34,14 @@ exportable until their entity specific receipt reconciliation is available.
 The retry queue fence is persisted before any later attempt. A missing, corrupt,
 or unverified fence is not evidence that the remote write was absent.
 
-The dashboard's manual reconciliation projects every `cloud-missing` black-box
-review into a per-operation restore candidate. The candidate keeps the original
-evidence and exposes a user-confirmed restore action; it never silently creates
-a replacement remote write.
+The dashboard's manual reconciliation projects every `cloud-missing` or
+`remote-divergent` black-box review into a per-operation restore candidate.
+`remote-divergent` means the owner-scoped remote row was read successfully and
+differs from the retained local version; it is not an unknown outcome. The
+candidate keeps the original evidence and exposes a user-confirmed new-operation
+action. Old operation IDs are never replayed, including receipt-consumed cases;
+archiving the remote evidence is a separate explicit action. The candidate never
+silently creates a replacement remote write.
 
 ## Exact dead-letter duplicate coalescing (2026-12-27)
 

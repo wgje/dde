@@ -305,6 +305,7 @@ The real Dashboard queue center now has `dashboard/queue-storage`, `queue-storag
 - `dashboard/review-sync-before` mounts the real top-level 核对并同步 action with synthetic exported owner-scoped historical evidence. Clicking it rechecks that record before processing ordinary queues; the result is explicit and the original evidence is retained. A foreign-owner record is not acted on.
 - `dashboard/review-sync-result` mounts the memory-only result directly and does not execute reconciliation or queue processing.
 - `dashboard/resync-timeout-before` and `dashboard/resync-timeout-result` cover the separate conflict-tab 重新读取云端 action and its bounded unconfirmed result; this read-only refresh does not claim to retry queue evidence.
+- `dashboard/review-recover-blackbox-divergent` and `dashboard/review-recover-blackbox-divergent-result` mount the real legacy BlackBox conflict choice: remote-divergent is explicit, keeping remote and archiving is separate from creating a new operation from the retained local version, and the direct result link performs no action.
 - `demo-dashboard-preview.component.spec.ts` verifies the prominent sync button interaction, direct result link, bounded conflict-refresh transition, and zero network or durable-storage calls.
 
 ## Historical task position recovery preview

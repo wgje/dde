@@ -96,7 +96,7 @@ interface ManualSyncResult {
 
 type TabKey = 'status' | 'conflicts' | 'queue';
 type ConflictAction = 'local' | 'remote' | 'merge' | 'plan' | 'resume' | 'aligned';
-type LegacyReviewUiResultKind = 'archived' | 'blocked' | 'error' | 'recovered' | 'queued' | 'unknown';
+type LegacyReviewUiResultKind = 'archived' | 'blocked' | 'error' | 'recovered' | 'queued' | 'review' | 'unknown';
 interface LegacyReviewUiResult {
   kind: LegacyReviewUiResultKind;
   message: string;
@@ -1114,9 +1114,9 @@ export class DashboardModalComponent implements OnInit {
           summary.unresolved += 1;
           break;
         }
-        if (result.status === 'cloud-missing' && blackbox) {
-          // The automatic check already established the cloud-missing evidence.
-          // Surface the user-confirmed restore action immediately instead of
+        if ((result.status === 'cloud-missing' || result.status === 'remote-divergent') && blackbox) {
+          // The automatic check already established the observed remote state.
+          // Surface the explicit new-operation choice immediately instead of
           // forcing a second manual re-check for the same operation.
           this.legacyReviewRestorableOperationId.set(operationId);
           this.legacyReviewRestorableOperationIds.update(current => new Set([...current, operationId]));
@@ -1864,7 +1864,7 @@ export class DashboardModalComponent implements OnInit {
         evidenceDigest: entry.evidenceDigest,
       });
       this.legacyReviewResult.set(this.describeLegacyBlackBoxRecoveryResult(result));
-      this.legacyReviewRestorableOperationId.set(result.status === 'cloud-missing' ? operationId : null);
+      this.legacyReviewRestorableOperationId.set(result.status === 'cloud-missing' || result.status === 'remote-divergent' ? operationId : null);
       if (result.status === 'replay-queued' && result.reviewMarked) {
         await this.retryQueue.processQueue(undefined, true);
       }
@@ -1957,10 +1957,16 @@ export class DashboardModalComponent implements OnInit {
     }
     if (result.status === 'cloud-missing') {
       return {
-        kind: 'unknown', operationId,
+        kind: 'review', operationId,
         message: result.receiptConsumed
-          ? '云端当前没有这条记录，但原操作留有处理记录。恢复会创建新操作，旧证据仍保留。'
+          ? '云端当前没有这条记录，但原操作留有处理记录。以本地新建操作会保留旧证据。'
           : '云端没有这条记录。可恢复本地版本；旧操作证据会保留。',
+      };
+    }
+    if (result.status === 'remote-divergent') {
+      return {
+        kind: 'review', operationId,
+        message: '云端已有不同版本，原记录仍保留。可保留云端并归档，或以本地新建操作。',
       };
     }
     if (result.status === 'persistence-unknown') {

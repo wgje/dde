@@ -726,6 +726,37 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     expect(from.mock.calls.map(([table]) => table)).toEqual(['sync_operation_log', 'black_box_entries']);
   });
 
+  it('reports a readable divergent remote row as an explicit conflict without replay', async () => {
+    const entry = createEntry({
+      id: crypto.randomUUID(), syncStatus: 'pending', updatedAt: '2026-03-04T00:00:01.000Z',
+    });
+    const remoteRow = {
+      id: entry.id, project_id: null, user_id: 'user-1', content: entry.content + ' remote',
+      focus_meta: null, date: entry.date, created_at: entry.createdAt,
+      updated_at: '2026-03-04T00:00:03.000Z', is_read: entry.isRead,
+      is_completed: entry.isCompleted, is_archived: entry.isArchived,
+      snooze_until: null, snooze_count: 0, deleted_at: null,
+    };
+    const receiptQuery = createPreflightQuery(vi.fn(async () => ({ data: null, error: null })));
+    const remoteQuery = createPreflightQuery(vi.fn(async () => ({ data: remoteRow, error: null })));
+    const from = vi.fn((table: string) => ({
+      select: vi.fn(() => table === 'sync_operation_log' ? receiptQuery : remoteQuery),
+    }));
+    const supabase = TestBed.inject(SupabaseClientService) as unknown as {
+      clientAsync: ReturnType<typeof vi.fn>;
+    };
+    supabase.clientAsync.mockResolvedValue({ from });
+
+    await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', crypto.randomUUID())).resolves.toMatchObject({
+      status: 'divergent', receiptConsumed: false, reason: 'remote-version-divergent',
+      evidence: {
+        decision: 'remote-divergent',
+        remote: { state: 'present', entry: { content: entry.content + ' remote' } },
+        receipt: { state: 'absent' },
+      },
+    });
+  });
+
   it('does not query the UUID receipt table for a legacy non-UUID operationId and never replays it', async () => {
     const entry = createEntry({
       id: crypto.randomUUID(), syncStatus: 'pending', updatedAt: '2026-03-04T00:00:04.000Z',
@@ -745,7 +776,10 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     supabase.clientAsync.mockResolvedValue({ from });
 
     await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', 'legacy-operation-id'))
-      .resolves.toMatchObject({ status: 'unknown', evidence: { receipt: { state: 'unqueryable', reason: 'invalid-legacy-operation-id' } } });
+      .resolves.toMatchObject({
+        status: 'divergent', receiptConsumed: false, reason: 'remote-version-divergent',
+        evidence: { receipt: { state: 'unqueryable', reason: 'invalid-legacy-operation-id' } },
+      });
     expect(from).toHaveBeenCalledTimes(1);
     expect(from).toHaveBeenCalledWith('black_box_entries');
   });
@@ -777,7 +811,8 @@ export function registerBlackBoxSyncRpcPushSpecs(context: BlackBoxSyncRpcPushSpe
     supabase.clientAsync.mockResolvedValue({ from });
 
     await expect(service.reconcileLegacyReviewEntry(entry, 'user-1', operationId)).resolves.toMatchObject({
-      status: 'unknown', evidence: { decision: 'receipt-consumed', receipt: { state: 'present', operationId, status: 'applied' } },
+      status: 'divergent', receiptConsumed: true, reason: 'applied',
+      evidence: { decision: 'receipt-consumed', receipt: { state: 'present', operationId, status: 'applied' } },
     });
   });
 }

@@ -24,6 +24,7 @@ import type { HistoricalPositionRecoveryChoice } from '../../services/local-muta
 import { TaskReplayIdentityConflictRecoveryService } from '../../services/task-replay-identity-conflict-recovery.service';
 import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
 import type { Connection, Project, Task } from '../../models';
+import type { BlackBoxEntry } from '../../models/focus';
 import type { LegacyRetryReviewDeviceState } from '../../services/legacy-retry-review-backup.helpers';
 import { hasProjectRetryForOwner as hasProjectRetryForOwnerInQueue } from '../core/services/sync/retry-queue-item-selectors.helpers';
 import type {
@@ -32,6 +33,8 @@ import type {
   LegacyRetryReviewExportSnapshot,
   LegacyRetryReviewExportToken,
   LegacyReviewArchiveResult,
+  LegacyBlackBoxReviewRecoveryInput,
+  LegacyBlackBoxReviewRecoveryResult,
   LegacyTaskUpsertReviewRecoveryInput,
   LegacyTaskUpsertReviewRecoveryResult,
   RetryQueueItem,
@@ -78,6 +81,7 @@ export class DemoDashboardMemoryService {
   private readonly deviceReview = signal<LegacyRetryReviewDeviceState | null>(null);
   private reviewExport: LegacyRetryReviewExportToken | null = null;
   private legacyRecoveryMode: 'unknown' | 'settled' | 'replay-queued' = 'unknown';
+  private legacyBlackBoxRecoveryMode: 'remote-divergent' | null = null;
   private legacyRecoveryMarkFails = false;
   readonly conflictData = () => {
     const record = this.conflict;
@@ -97,13 +101,16 @@ export class DemoDashboardMemoryService {
   private seedQueueDiagnostics(state: string): void {
     const reviewRecoveryState = state.startsWith('review-recover');
     const reviewSyncBefore = state === 'review-sync-before';
+    const blackBoxReviewState = state.startsWith('review-recover-blackbox');
     const reviewState = state === 'review' || state === 'review-archived' || reviewRecoveryState || reviewSyncBefore;
     const queueState = state === 'queue' || state === 'queue-retrying' || state.startsWith('queue-storage');
     this.queueSize.set(queueState || reviewState ? 2 : 0);
     this.pendingActions.set(queueState || reviewState ? createActionQueueFixture() : []);
     this.retryItems.set(queueState || reviewState ? createRetryQueueFixture() : []);
     this.notifyPendingWriteStateListeners();
-    const reviewFixture = createLegacyReviewFixture();
+    const reviewFixture = blackBoxReviewState
+      ? [createLegacyBlackBoxReviewFixture()]
+      : createLegacyReviewFixture();
     this.reviewEntries.set(state === 'review' || reviewRecoveryState || reviewSyncBefore ? reviewFixture : []);
     this.reviewArchive.set(state === 'review-archived' || state === 'review-sync-result' ? createLegacyReviewArchiveFixture() : []);
     this.deviceReview.set(state.startsWith('legacy-device-') ? {
@@ -114,7 +121,7 @@ export class DemoDashboardMemoryService {
       coverage: 'complete',
       damaged: false,
     } : null);
-    this.reviewExport = reviewSyncBefore ? {
+    this.reviewExport = reviewSyncBefore || state === 'review-recover-blackbox-divergent-result' ? {
       token: 'preview-exported-evidence', ownerUserId: DEMO_EXPORT_OWNER,
       exportedAt: '2026-12-22T00:00:00.000Z', itemCount: 1,
       digests: [reviewFixture[0].evidenceDigest],
@@ -124,6 +131,7 @@ export class DemoDashboardMemoryService {
       : state === 'review-recover-replay' || state === 'review-recover-mark-failed'
         ? 'replay-queued'
         : 'unknown';
+    this.legacyBlackBoxRecoveryMode = blackBoxReviewState ? 'remote-divergent' : null;
     this.legacyRecoveryMarkFails = state === 'review-recover-mark-failed';
     this.syncState.update(value => ({ ...value, pendingCount: reviewState || state === 'queue-retrying' ? 1 : 0 }));
   }
@@ -536,9 +544,91 @@ export class DemoDashboardMemoryService {
     };
   }
 
+  async recoverLegacyBlackBoxReview(
+    input: LegacyBlackBoxReviewRecoveryInput,
+  ): Promise<LegacyBlackBoxReviewRecoveryResult> {
+    const entry = this.reviewEntries().find(item => item.item.operationId === input.operationId);
+    const failure = (
+      status: LegacyBlackBoxReviewRecoveryResult['status'],
+    ): LegacyBlackBoxReviewRecoveryResult => ({
+      status,
+      operationId: input.operationId,
+      evidenceDigest: input.evidenceDigest,
+    });
+    if (!entry) return failure('not-found');
+    if (!this.reviewExport?.digests.includes(input.evidenceDigest)) return failure('not-exported');
+    const blackBox = entry.item.type === 'blackbox' ? entry.item.data as BlackBoxEntry : null;
+    if (!blackBox || entry.item.operation !== 'upsert'
+      || entry.ownerUserId !== DEMO_EXPORT_OWNER || entry.item.sourceUserId !== DEMO_EXPORT_OWNER) {
+      return failure('unsupported');
+    }
+    if (this.legacyBlackBoxRecoveryMode !== 'remote-divergent') return failure('unknown');
+    return {
+      ...failure('remote-divergent'),
+      reason: 'remote-version-divergent',
+      receiptConsumed: false,
+      entryId: blackBox.id,
+    };
+  }
+
+  async restoreLegacyBlackBoxReview(
+    input: LegacyBlackBoxReviewRecoveryInput,
+  ): Promise<LegacyBlackBoxReviewRecoveryResult> {
+    const entry = this.reviewEntries().find(item => item.item.operationId === input.operationId);
+    const failure = (
+      status: LegacyBlackBoxReviewRecoveryResult['status'],
+    ): LegacyBlackBoxReviewRecoveryResult => ({
+      status,
+      operationId: input.operationId,
+      evidenceDigest: input.evidenceDigest,
+    });
+    if (!entry) return failure('not-found');
+    if (!this.reviewExport?.digests.includes(input.evidenceDigest)) return failure('not-exported');
+    const blackBox = entry.item.type === 'blackbox' ? entry.item.data as BlackBoxEntry : null;
+    if (!blackBox || entry.item.operation !== 'upsert'
+      || entry.ownerUserId !== DEMO_EXPORT_OWNER || entry.item.sourceUserId !== DEMO_EXPORT_OWNER) {
+      return failure('unsupported');
+    }
+    if (this.legacyBlackBoxRecoveryMode !== 'remote-divergent') return failure('unknown');
+    const newOperationId = crypto.randomUUID();
+    const newItem: RetryQueueItem = {
+      ...entry.item,
+      id: crypto.randomUUID(),
+      operationId: newOperationId,
+      data: {
+        ...blackBox,
+        updatedAt: new Date().toISOString(),
+        syncStatus: 'pending',
+        clientOperationId: newOperationId,
+      },
+      sourceUserId: DEMO_EXPORT_OWNER,
+      retryCount: 0,
+      createdAt: Date.now(),
+    };
+    this.retryItems.update(list => [...list, structuredClone(newItem)]);
+    this.reviewEntries.update(list => list.filter(item => item !== entry));
+    this.reviewArchive.update(list => [
+      ...list,
+      this.toRecoveryArchiveRecord(entry, 'restored-as-new', newOperationId),
+    ]);
+    this.notifyPendingWriteStateListeners();
+    return {
+      ...failure('restore-queued'),
+      queued: true,
+      reviewMarked: true,
+      newOperationId,
+      entryId: blackBox.id,
+    };
+  }
+
+  legacyReviewOperationId(): string | null {
+    return this.reviewEntries()[0]?.item.operationId ?? null;
+  }
+
   private toRecoveryArchiveRecord(
     entry: LegacyRetryReviewEntry,
-    reason: 'reconciled-settled' | 'replay-queued',
+    reason: 'reconciled-settled' | 'replay-queued' | 'restored-as-new',
+    replacementOperationId?: string,
   ): LegacyRetryReviewArchiveRecord {
     const now = new Date().toISOString();
     return {
@@ -547,6 +637,7 @@ export class DemoDashboardMemoryService {
       exportedAt: this.reviewExport!.exportedAt,
       evidenceDigest: entry.evidenceDigest,
       operationId: entry.item.operationId,
+      ...(replacementOperationId ? { replacementOperationId } : {}),
       id: entry.item.id,
       reason,
       quarantinedAt: entry.quarantinedAt,
@@ -1165,6 +1256,43 @@ function createLegacyReviewFixture(): LegacyRetryReviewEntry[] {
   crossOwner.ownerUserId = 'other-owner';
   crossOwner.item = { ...crossOwner.item, sourceUserId: 'other-owner' };
   return [make('expired-on-load', '保留的本地任务 A'), crossOwner];
+}
+
+function createLegacyBlackBoxReviewFixture(): LegacyRetryReviewEntry {
+  const now = demoTimestamp();
+  const entryId = crypto.randomUUID();
+  return {
+    ownerUserId: DEMO_EXPORT_OWNER,
+    reason: 'expired-on-load',
+    quarantinedAt: now,
+    item: {
+      id: crypto.randomUUID(), type: 'blackbox', operation: 'upsert',
+      data: {
+        id: entryId,
+        projectId: null,
+        userId: DEMO_EXPORT_OWNER,
+        content: '保留的本地速记',
+        date: now.slice(0, 10),
+        createdAt: now,
+        updatedAt: now,
+        isRead: false,
+        isCompleted: false,
+        isArchived: false,
+        deletedAt: null,
+      } satisfies BlackBoxEntry,
+      retryCount: 3,
+      createdAt: Date.now(),
+      sourceUserId: DEMO_EXPORT_OWNER,
+      operationId: crypto.randomUUID(),
+      lastFailure: {
+        errorType: 'unknown',
+        message: '旧版队列项未自动重放',
+        recordedAt: Date.now(),
+        remoteOutcome: 'unknown',
+      },
+    },
+    evidenceDigest: demoDigest(),
+  };
 }
 
 function createLegacyReviewArchiveFixture(): LegacyRetryReviewArchiveRecord[] {
