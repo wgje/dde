@@ -37,6 +37,7 @@ function createLaunchLoaderHarness(bootStage: 'handoff' | 'ready' | null, href: 
       querySelector: () => null,
     },
     window: windowStub,
+    navigator: { onLine: true },
     setTimeout: (callback: () => void) => { timer = () => { now += 25_100; callback(); }; return 1; },
   });
   vm.runInContext(loaderScript!, context);
