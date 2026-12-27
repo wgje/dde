@@ -97,6 +97,20 @@ describe('strict append-only dead-letter recovery transaction', () => {
       expect(await readRaw(raw.id)).toEqual(raw);
     },
   );
+  it('removes undefined-vs-omitted representations together while retaining distinct failure evidence', async () => {
+    const { service } = fixture(); const owner = crypto.randomUUID();
+    const omitted = item();
+    const withUndefined = structuredClone(omitted);
+    (withUndefined.action.payload as TaskPayload).task.parkingMeta = undefined;
+    const distinct = { ...structuredClone(omitted), reason: 'second failure evidence' };
+    await overwrite({
+      id: service.getDeadLetterBackupRecordId(owner), ownerUserId: owner,
+      deadLetters: [omitted, withUndefined, distinct], savedAt: 'representation-variants',
+    });
+
+    expect(await service.removeDeadLettersExactly([omitted], owner)).toEqual([distinct]);
+    expect(await service.restoreDeadLetters(owner)).toEqual([distinct]);
+  });
   it('uses local migration seeds only when no owner record exists, never resurrecting a dismissed snapshot', async () => {
     const { service } = fixture(); const owner = crypto.randomUUID(); const old = item(); const next = item();
     expect(await service.appendDeadLettersStrictly([old], owner)).toEqual([old]);

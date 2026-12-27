@@ -979,6 +979,52 @@ describe('DisasterBackupService', () => {
     expect((JSON.parse(await blob.text()) as BackupData).localState?.deadLetters).toEqual(expected);
   });
 
+  it('buildLocalBlob preserves JSON-omitted and IndexedDB-undefined dead-letter representations', async () => {
+    const taskId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const base: DeadLetterItem = {
+      action: {
+        id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+        operationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+        type: 'update',
+        entityType: 'task',
+        entityId: taskId,
+        payload: {
+          task: { id: taskId, title: 'Representation evidence' } as never,
+          projectId: 'project-1',
+        },
+        timestamp: 1,
+        retryCount: 0,
+        syncState: 'dead_letter',
+      },
+      failedAt: '2026-06-18T00:00:00.000Z',
+      reason: 'sync failure',
+    };
+    const withUndefined = structuredClone(base);
+    ((withUndefined.action.payload as unknown as { task: Record<string, unknown> }).task).parkingMeta = undefined;
+    const omitted = JSON.parse(JSON.stringify(withUndefined)) as DeadLetterItem;
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`, JSON.stringify([omitted]));
+    const backupInjector = Injector.create({ providers: [
+      QueueBackupService,
+      { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
+    ] });
+    await backupInjector.get(QueueBackupService).backupDeadLetters([withUndefined], 'user-1');
+
+    const { payload, blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const exported = payload.localState?.deadLetters as DeadLetterItem[];
+    const serialized = JSON.parse(await blob.text()) as BackupData;
+
+    expect(exported).toHaveLength(2);
+    expect(exported.some(item => Object.hasOwn(
+      (item.action.payload as unknown as { task: Record<string, unknown> }).task, 'parkingMeta',
+    ))).toBe(true);
+    expect(exported.some(item => !Object.hasOwn(
+      (item.action.payload as unknown as { task: Record<string, unknown> }).task, 'parkingMeta',
+    ))).toBe(true);
+    expect(serialized.localState?.deadLetters).toHaveLength(2);
+  });
+
   it('preserves a scoped-parked ordinary RetryQueue replay across unrelated settlement and active snapshots', async () => {
     const owner = 'user-1';
     const parkedId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

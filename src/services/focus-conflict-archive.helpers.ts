@@ -4,7 +4,7 @@ import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action
 import { FOCUS_CONFLICT_SUPERSEDED_ATTEMPT_MARKER, isFocusReplayIdentityConflictDeadLetter, isPreservedRemoteFocusConflict, readFocusReplayIdentityConflictDeadLetterEvidence } from './action-queue-dead-letter-counts.helpers';
 import { CANONICAL_VALUE_BUDGET, canonicalizePersistedValue, canonicalizeValueWithBudget, dedupeExactPersistedValues } from './action-queue-identity.helpers';
 import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
-import { writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
+import { getDeadLetterRecoveryMatchDigest, writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
 import { createDerivedSyncOperationId, isSyncOperationId } from '../utils/sync-operation-id';
 import { decodeFocusConflictSourceObservation, encodeFocusConflictSourceObservation, type FocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
 
@@ -895,6 +895,7 @@ export async function archiveTaskReplayIdentityConflictInDatabase(
   try {
     if (!isCurrent()) return { status: 'owner-stale' };
     const item = structuredClone(original);
+    const itemMatchDigest = getDeadLetterRecoveryMatchDigest(options.ownerUserId, item);
     const created = await createTaskReplayIdentityConflictArchive({
       ...input,
       ownerUserId: options.ownerUserId,
@@ -912,7 +913,8 @@ export async function archiveTaskReplayIdentityConflictInDatabase(
         if (existing.evidenceKey !== entry.evidenceKey || existing.decision !== entry.decision) {
           return { status: 'rejected', reason: 'identity-conflict' };
         }
-        const sourcePresent = current.some(value => signature(value) === signature(item));
+        const sourcePresent = current.some(value =>
+          getDeadLetterRecoveryMatchDigest(options.ownerUserId, value) === itemMatchDigest);
         if (!removeSource || !sourcePresent) {
           return {
             status: 'already-archived',
@@ -921,7 +923,8 @@ export async function archiveTaskReplayIdentityConflictInDatabase(
             sourceRemoved: !sourcePresent,
           };
         }
-        const deadLetters = current.filter(value => signature(value) !== signature(item));
+        const deadLetters = current.filter(value =>
+          getDeadLetterRecoveryMatchDigest(options.ownerUserId, value) !== itemMatchDigest);
         const nextDeadLetters: DeadLetterRecord = {
           ...snapshot.deadLetters,
           id: options.deadLetterId,
@@ -935,7 +938,8 @@ export async function archiveTaskReplayIdentityConflictInDatabase(
         if (committed === 'retry') continue;
         if (committed !== 'committed') return { status: committed };
         const readback = await readSnapshot(db, options);
-        if ((readback.deadLetters?.deadLetters ?? []).some(value => signature(value) === signature(item))) {
+        if ((readback.deadLetters?.deadLetters ?? []).some(value =>
+          getDeadLetterRecoveryMatchDigest(options.ownerUserId, value) === itemMatchDigest)) {
           return { status: 'storage-failed' };
         }
         return {
@@ -946,9 +950,13 @@ export async function archiveTaskReplayIdentityConflictInDatabase(
           sourceRemoved: true,
         };
       }
-      if (current.filter(value => value.action?.id === item.action.id
-        && value.action.operationId === item.action.operationId).length !== 1
-        || !current.some(value => signature(value) === signature(item))) {
+      const identityVariants = new Set(current
+        .filter(value => value.action?.id === item.action.id
+          && value.action.operationId === item.action.operationId)
+        .map(value => getDeadLetterRecoveryMatchDigest(options.ownerUserId, value)));
+      if (identityVariants.size === 0) return { status: 'rejected', reason: 'source-missing' };
+      if (identityVariants.size > 1) return { status: 'rejected', reason: 'identity-conflict' };
+      if (!identityVariants.has(itemMatchDigest)) {
         return { status: 'rejected', reason: 'source-missing' };
       }
       const nextArchive: FocusConflictArchiveRecord = {
@@ -964,7 +972,8 @@ export async function archiveTaskReplayIdentityConflictInDatabase(
         ],
       };
       const deadLetters = removeSource
-        ? current.filter(value => signature(value) !== signature(item))
+        ? current.filter(value =>
+          getDeadLetterRecoveryMatchDigest(options.ownerUserId, value) !== itemMatchDigest)
         : current;
       const nextDeadLetters: DeadLetterRecord = {
         ...snapshot.deadLetters,
@@ -980,7 +989,8 @@ export async function archiveTaskReplayIdentityConflictInDatabase(
       const archived = readback.archiveRecord?.taskReplayIdentityConflicts
         ?.find(value => value.archiveId === entry.archiveId);
       if (!archived || canonicalizePersistedValue(archived) !== canonicalizePersistedValue(entry)
-        || (removeSource && readback.deadLetters?.deadLetters.some(value => signature(value) === signature(item)))) {
+        || (removeSource && readback.deadLetters?.deadLetters.some(value =>
+          getDeadLetterRecoveryMatchDigest(options.ownerUserId, value) === itemMatchDigest))) {
         return { status: 'storage-failed' };
       }
       return {

@@ -349,6 +349,11 @@ export function canonicalizePersistedValue(value: unknown): string {
   return canonicalizeValueWithBudget(value, 'persisted', CANONICAL_VALUE_BUDGET);
 }
 
+/** JSON-shaped canonicalization: undefined object fields are omitted and array holes become null. */
+export function canonicalizeJsonValue(value: unknown): string {
+  return canonicalizeValueWithBudget(value, 'json', CANONICAL_VALUE_BUDGET);
+}
+
 /**
  * Coalesce exact persisted duplicates without collapsing distinct representations.
  * Persisted canonicalization preserves undefined-vs-omitted and payload/evidence

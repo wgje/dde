@@ -1,6 +1,6 @@
 import type { DeadLetterItem } from './action-queue.types';
 import type { DeadLetterBackupRecord, DeadLetterRemovalRecord } from './queue-backup.service';
-import { canonicalizePersistedValue, dedupeExactPersistedValues, hasExactActionIdentity, isPersistedQueuedAction } from './action-queue-identity.helpers';
+import { canonicalizeJsonValue, canonicalizePersistedValue, dedupeExactPersistedValues, hasExactActionIdentity, isPersistedQueuedAction } from './action-queue-identity.helpers';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 
 function validItem(value: unknown, owner: string): value is DeadLetterItem {
@@ -19,6 +19,36 @@ function validItem(value: unknown, owner: string): value is DeadLetterItem {
  */
 export function getDeadLetterRecoveryDigest(owner: string, item: DeadLetterItem): string {
   return canonicalizePersistedValue({ owner, item });
+}
+
+/**
+ * Recovery matching across JSON mirrors and IndexedDB structured clone. Explicit undefined
+ * object fields and missing fields describe the same persisted fact; real value changes
+ * (payload, reason, failedAt, operation identity, etc.) remain distinct.
+ */
+export function getDeadLetterRecoveryMatchDigest(owner: string, item: DeadLetterItem): string {
+  return canonicalizeJsonValue({ owner, item });
+}
+
+export function dedupeDeadLettersByMatchDigest(
+  owner: string,
+  items: readonly DeadLetterItem[],
+): DeadLetterItem[] {
+  const seen = new Set<string>();
+  const unique: DeadLetterItem[] = [];
+  for (const item of items) {
+    let digest: string;
+    try {
+      digest = getDeadLetterRecoveryMatchDigest(owner, item);
+    } catch {
+      unique.push(item);
+      continue;
+    }
+    if (seen.has(digest)) continue;
+    seen.add(digest);
+    unique.push(item);
+  }
+  return unique;
 }
 
 export function readDeadLetterRemovalDigests(
@@ -53,6 +83,16 @@ function collectDigests(owner: string, items: readonly DeadLetterItem[]): Set<st
   let digests: Set<string> | null = null;
   try {
     digests = new Set(items.map(item => getDeadLetterRecoveryDigest(owner, item)));
+  } catch {
+    digests = null;
+  }
+  return digests;
+}
+
+function collectMatchDigests(owner: string, items: readonly DeadLetterItem[]): Set<string> | null {
+  let digests: Set<string> | null = null;
+  try {
+    digests = new Set(items.map(item => getDeadLetterRecoveryMatchDigest(owner, item)));
   } catch {
     digests = null;
   }
@@ -194,13 +234,26 @@ export function planDeadLetterRecoveryRemoval(
   const rawCurrent = record?.deadLetters ?? [];
   if (![...rawCurrent, ...observed].every(item => validItem(item, owner))) return null;
   const current = dedupeExactPersistedValues(rawCurrent);
-  const observedDigests = collectDigests(owner, observed);
-  if (!observedDigests) return null;
-  const removed = mergeRemovalDigests([...existingRemoved, ...observedDigests]);
+  const observedExactDigests = collectDigests(owner, observed);
+  if (!observedExactDigests) return null;
+  const observedMatchDigests = collectMatchDigests(owner, observed);
+  if (!observedMatchDigests) return null;
+  const removedByMatch = new Set<string>();
   const remaining = current.filter(item => {
-    try { return !observedDigests.has(getDeadLetterRecoveryDigest(owner, item)); } catch { return false; }
+    try {
+      if (!observedMatchDigests.has(getDeadLetterRecoveryMatchDigest(owner, item))) return true;
+      removedByMatch.add(getDeadLetterRecoveryDigest(owner, item));
+      return false;
+    } catch {
+      return false;
+    }
   });
-  const recordChanged = record === undefined ? observedDigests.size > 0
+  const removed = mergeRemovalDigests([
+    ...existingRemoved,
+    ...observedExactDigests,
+    ...removedByMatch,
+  ]);
+  const recordChanged = record === undefined ? observedExactDigests.size > 0
     : canonicalizePersistedValue(rawCurrent) !== canonicalizePersistedValue(remaining);
   const removalChanged = removed.length !== existingRemoved.size
     || removed.some(digest => !existingRemoved.has(digest));
