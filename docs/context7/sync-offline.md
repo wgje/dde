@@ -11,6 +11,7 @@ source_paths:
   - src/services/focus-conflict-*.ts
   - src/services/action-queue-identity.helpers.ts
   - src/services/action-queue-owner-dead-letter-restore.helpers.ts
+  - src/services/action-queue-storage.service.ts
   - src/services/queue-backup-deadletter-write.helpers.ts
 ---
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
@@ -34,10 +35,14 @@ exportable until their entity specific receipt reconciliation is available.
 The retry queue fence is persisted before any later attempt. A missing, corrupt,
 or unverified fence is not evidence that the remote write was absent.
 
-The dashboard's manual reconciliation projects every `cloud-missing` black-box
-review into a per-operation restore candidate. The candidate keeps the original
-evidence and exposes a user-confirmed restore action; it never silently creates
-a replacement remote write.
+The dashboard's manual reconciliation projects every `cloud-missing` or
+`remote-divergent` black-box review into a per-operation restore candidate.
+`remote-divergent` means the owner-scoped remote row was read successfully and
+differs from the retained local version; it is not an unknown outcome. The
+candidate keeps the original evidence and exposes a user-confirmed new-operation
+action. Old operation IDs are never replayed, including receipt-consumed cases;
+archiving the remote evidence is a separate explicit action. The candidate never
+silently creates a replacement remote write.
 
 ## Exact dead-letter duplicate coalescing (2026-12-27)
 
@@ -54,6 +59,14 @@ field stored as `undefined` and the same field omitted by JSON are treated as
 one persisted fact. Raw representations remain preserved for inspection and
 export; different reasons, payloads, operation identities, or other concrete
 values still fail closed as ambiguity.
+
+After a Focus conflict archive is persisted, merging durable survivors back into
+the live queue and localStorage mirror uses that JSON-shaped comparison
+signature. The projection keeps one representation of each equivalent business
+fact, while IndexedDB retains both raw representations for export and audit.
+Archiving one conflict therefore cannot re-inflate the visible count with a
+second representation of an unrelated unarchived conflict; differing payload,
+reason, or operation identity remains distinct and fails closed on ambiguity.
 
 ## Retry queue fallback proof and pressure readback
 
@@ -88,7 +101,7 @@ The reload checkpoint reader reads only the owner-scoped durable snapshot, Retry
 
 Text and Flow deferred-view recovery uses the same verified local checkpoint as a version reload. The app rechecks the owner and local-input witness after releasing the writer barrier, then reopens the same route with a document-level Angular service-worker bypass. The recovery preserves Cache Storage, registrations and pending writes. An offline session or an incomplete checkpoint stays on the current page.
 
-The actual Dashboard recovery download and Settings safety download use DisasterBackupService. Its full localState now includes owner-scoped localMutationRecovery from the same bridge as the IndexedDB data-safety adapter. Restore preflights the inner owner/digest before mutation, imports evidence without making historical actions runnable, and captures inspect-store expected writes in the action-queue stage pre-image for CAS rollback. Reload checkpoint reads intentionally omit the history export to keep reload scheduling bounded.
+The actual Dashboard recovery download and Settings safety download use DisasterBackupService. Its full localState now includes owner-scoped localMutationRecovery from the same bridge as the IndexedDB data-safety adapter. Restore preflights the inner owner/digest before mutation, imports evidence without making historical actions runnable, and captures inspect-store expected writes in the action-queue stage pre-image for CAS rollback. Reload checkpoint reads intentionally omit the history export to keep reload scheduling bounded. The complete recovery export keeps the full snapshot-authority history and computes its binding digest with a separate bounded 256 MiB canonical budget, so a legitimate history just above the generic 64 MiB identity ceiling remains exportable without changing the digest format or dropping evidence.
 
 Local mutation recovery captures the auth incarnation before its first asynchronous read and passes that same fence through current-marker and historical settlement paths. Settlement rechecks the fence after its final header write and aborts before commit on a changed incarnation. Inspect-only recovery JSON records explicit undefined paths plus Date/negative-zero type paths, preserving the persisted identity digest after download. Invalid imported path metadata is retained in unreadableImports; it cannot become runnable work and does not prevent exporting other evidence.
 
@@ -96,7 +109,7 @@ Recovery export distinguishes shared-source purity from current-owner completene
 
 New `localState.retryQueueCoverage` writes use schema 2 and record actual owner completeness, including false for incomplete reads. Restore rejects incomplete or contradictory schema-2 coverage before preview or mutation. Historical packages without coverage, and historical schema-1 coverage without the owner-completeness marker, retain their existing validated restore path without being upgraded to completeness proof. Newly generated incomplete packages must never omit the marker or masquerade as legacy packages to bypass this check. Provider scope, generation and registration epoch are checked across asynchronous evidence capture and final package construction; registration changes invalidate the proof.
 
-A version reload reads owner-scoped queue, dead-letter and removal records plus the legacy slot in one successful readonly IndexedDB transaction. Explicit verified absence can represent an empty durable queue; restore APIs returning null cannot. Corrupt/unreadable storage, legacy ambiguity and mismatched owners remain unavailable evidence. The coordinator rechecks owner, auth fence and checkpoint barrier after the asynchronous read. Reload still requires exact in-memory/durable fingerprints and the existing local snapshot checkpoint; this change does not activate a service worker early, clear cache or remove pending records.
+A version reload reads owner-scoped queue, dead-letter and removal records plus the legacy slot in one successful readonly IndexedDB transaction. Explicit verified absence can represent an empty durable queue; restore APIs returning null cannot. Corrupt/unreadable storage, legacy ambiguity and mismatched owners remain unavailable evidence. The coordinator rechecks owner, auth fence and checkpoint barrier after the asynchronous read. Reload requires every captured in-memory/durable fingerprint and the existing local snapshot checkpoint; durable-only dead-letter evidence is allowed because it is inspect-only and loaded after reload, while missing or changed captured dead letters still fail closed. This change does not activate a service worker early, clear cache or remove pending records.
 
 Clean persistence timers preserve local snapshots without creating a new project timestamp or cloud command. Per-owner project edit generations and captured ChangeTracker evidence distinguish new edits from already durable project handoffs; partial task-only handoffs do not confirm a whole project. Queue presence alone cannot suppress a newly tracked fact after a session reset: coverage requires matching owner, current payload and executable write intent. A save success may clear dirty state, field locks and tracked changes only when the current tracker evidence still matches the request evidence; changed or unreadable evidence remains local and requires another check. Tracking state resets at the session boundary. A retained legacy `pendingSync` flag alone is not an executable write intent; automatic reconstruction without an outbox/journal remains unverified and is not silently counted as synchronized.
 
@@ -314,6 +327,7 @@ Queue recovery is a prerequisite for claiming cloud-save status, not a prerequis
 
 Focus pull freshness uses the snapshot's valid ISO savedAt business timestamp, not the trigger-managed row.updated_at server cursor. Missing/invalid business or supplied local baseline evidence rejects the remote candidate without clearing local state. A non-null ended_at also requires a coherent terminal snapshot (focusMode false, no active nested session, savedAt not before the end). A legacy ended-only mutation with an old active snapshot is unknown, not an empty or auto-reopened session. This safe-read guard does not provide a complete cross-device end-state reconciliation channel; preserve original bytes for inspection and export.
 
+Focus exit identity must use the original shared session ID. The exit snapshot retains `session.focusSessionId` and `focusSessionStartedAt` while setting `focusMode=false`; cloud sync updates that same owner-scoped record with `endedAt`. Clearing `focusSessionContext` before the exit snapshot is built mints a new UUID and leaves the original active row open, so a later pull reopens the overlay. The ended ID remains as last-session evidence until the next `enterFocusMode` allocates a new ID; it is not an active-session signal. Regression coverage: `dock-engine.service.spec.ts` and `dock-cloud-sync.service.spec.ts`.
 
 ## Focus snapshots: unknown version evidence
 

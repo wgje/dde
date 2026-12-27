@@ -522,6 +522,12 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
           receiptConsumed: reconciled.receiptConsumed,
         });
       }
+      if (reconciled.status === 'divergent') {
+        return failure('remote-divergent', {
+          reason: reconciled.reason,
+          receiptConsumed: reconciled.receiptConsumed,
+        });
+      }
       if (reconciled.status === 'unknown') return failure('unknown', { reason: reconciled.reason });
 
       if (reconciled.status === 'settled') {
@@ -611,7 +617,7 @@ export abstract class RetryQueueLegacyReviewLayer extends RetryQueueCapacityLaye
       }
       if (!isCurrent()) return failure('owner-changed');
       if (!hasWriterLease()) return failure('lease-unavailable');
-      if (reconciled.status !== 'missing') {
+      if (reconciled.status !== 'missing' && reconciled.status !== 'divergent') {
         return failure(reconciled.status === 'unknown' ? 'unknown' : 'identity-conflict', {
           reason: reconciled.reason ?? 'remote-state-changed',
         });

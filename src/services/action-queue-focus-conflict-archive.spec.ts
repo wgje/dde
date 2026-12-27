@@ -159,6 +159,31 @@ describe('Focus archive service boundary', () => {
     expect(await backup.restoreFocusConflictArchives('user-1')).toHaveLength(1);
   });
 
+  it('does not re-add a second JSON representation of another unarchived Focus conflict', async () => {
+    const target = focusConflictItem('user-1', 'archive-target');
+    target.action.id = crypto.randomUUID(); target.action.operationId = crypto.randomUUID();
+    const remaining = focusConflictItem('user-1', 'remaining-duplicate');
+    remaining.action.id = crypto.randomUUID(); remaining.action.operationId = crypto.randomUUID();
+    (remaining.action as QueuedAction & { retryQueueSupersessions?: unknown }).retryQueueSupersessions = undefined;
+    const omitted = JSON.parse(JSON.stringify(remaining)) as typeof remaining;
+    const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`;
+
+    service.deadLetterQueue.set([structuredClone(target), structuredClone(omitted)]);
+    service.deadLetterSize.set(2);
+    localStorage.setItem(mirrorKey, JSON.stringify([target, omitted]));
+    await backup.backupDeadLetters([target, remaining, omitted], 'user-1');
+
+    const result = await service.archiveRemoteFocusConflict(
+      target.action.id, focusRemoteEvidence(target), { observed: target },
+    );
+
+    expect(result.status).toBe('archived');
+    expect(service.deadLetterQueue()).toHaveLength(1);
+    expect(service.deadLetterQueue()[0]?.action.operationId).toBe(remaining.action.operationId);
+    expect(service.deadLetterSize()).toBe(1);
+    expect(JSON.parse(localStorage.getItem(mirrorKey) ?? 'null')).toHaveLength(1);
+    expect(await backup.restoreDeadLetters('user-1')).toHaveLength(2);
+  });
   it('retains concurrent same-identity unknown evidence when archive projection cannot prove it', async () => {
     const item = await seed();
     const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`;

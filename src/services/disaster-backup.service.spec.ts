@@ -1417,6 +1417,53 @@ describe('DisasterBackupService', () => {
     } finally { unregisterExportProvider(); source.storage.reset(); restored?.storage.reset(); }
   });
 
+  it('exports both durable Focus conflict representations without re-inflating the live queue', async () => {
+    const owner = 'user-1';
+    const source = createArchiveRoundtripHarness(owner);
+    const exportContext = createLocalBackupServiceContext(
+      [], undefined, undefined, () => owner, [], undefined,
+      [{ provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry }],
+    );
+    const exportRegistry = exportContext.injector.get(RetryQueueMemorySnapshotRegistry);
+    const unregisterExportProvider = exportRegistry.register(
+      exportContext.injector,
+      { id: 'projection-dedup-ready' },
+      () => ({ status: 'ready', items: [] }),
+    );
+    const target = focusConflictItem(owner, 'projection-dedup-target');
+    target.action.id = crypto.randomUUID(); target.action.operationId = crypto.randomUUID();
+    const remaining = focusConflictItem(owner, 'projection-dedup-remaining');
+    remaining.action.id = crypto.randomUUID(); remaining.action.operationId = crypto.randomUUID();
+    (remaining.action as QueuedAction & { retryQueueSupersessions?: unknown }).retryQueueSupersessions = undefined;
+    const omitted = JSON.parse(JSON.stringify(remaining)) as typeof remaining;
+    const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${owner}`;
+    try {
+      await source.backup.backupDeadLetters([target, remaining, omitted], owner);
+      source.storage.deadLetterQueue.set([structuredClone(target), structuredClone(omitted)]);
+      source.storage.deadLetterSize.set(2);
+      localStorage.setItem(mirrorKey, JSON.stringify([target, omitted]));
+
+      const archived = await source.storage.archiveRemoteFocusConflict(
+        target.action.id, focusRemoteEvidence(target), { observed: target },
+      );
+
+      expect(archived.status).toBe('archived');
+      expect(source.storage.deadLetterQueue()).toHaveLength(1);
+      expect(JSON.parse(localStorage.getItem(mirrorKey) ?? 'null')).toHaveLength(1);
+      const { payload, blob } = await exportContext.service.buildLocalBlob([createProject()], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      });
+      const deadLetters = payload.localState?.deadLetters as DeadLetterItem[];
+      expect(deadLetters).toHaveLength(2);
+      expect(deadLetters.map(canonicalizePersistedValue).sort()).toEqual([
+        canonicalizePersistedValue(remaining), canonicalizePersistedValue(omitted),
+      ].sort());
+      expect((JSON.parse(await blob.text()) as BackupData).localState?.deadLetters).toHaveLength(2);
+    } finally {
+      unregisterExportProvider();
+      source.storage.reset();
+    }
+  });
   it('roundtrips resolved project failure archives with original IDs and inspectable evidence through disaster JSON', async () => {
     const owner = 'user-1'; const project = createProject();
     project.tasks[0].completedAt = undefined;

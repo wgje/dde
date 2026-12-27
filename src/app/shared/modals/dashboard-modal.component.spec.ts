@@ -237,6 +237,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     }),
     recoverLegacyTaskUpsertReview: vi.fn(),
     recoverLegacyBlackBoxReview: vi.fn(),
+    restoreLegacyBlackBoxReview: vi.fn(),
   };
 
   const authUserId = signal<string | null>('user-1');
@@ -365,6 +366,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     retryQueueMock.getLegacyReviewExportState.mockReset().mockReturnValue(null);
     retryQueueMock.recoverLegacyTaskUpsertReview.mockReset();
     retryQueueMock.recoverLegacyBlackBoxReview.mockReset();
+    retryQueueMock.restoreLegacyBlackBoxReview.mockReset();
     retryQueueMock.archiveLegacyReviewItem.mockReset();
     actionQueueMock.getPendingActionsForProject.mockReset().mockReturnValue([]);
     retryQueueMock.getItems.mockReset().mockReturnValue([]);
@@ -3034,6 +3036,58 @@ describe('DashboardModalComponent conflict resolution', () => {
     expect(retryQueueMock.recoverLegacyBlackBoxReview).toHaveBeenCalledWith({
       operationId: entry.item.operationId, evidenceDigest: entry.evidenceDigest,
     });
+  });
+
+  it('turns a remote-divergent legacy BlackBox into an explicit new-operation choice', async () => {
+    const entry = createLegacyReviewEntry();
+    entry.item = {
+      ...entry.item,
+      type: 'blackbox',
+      projectId: undefined,
+      data: {
+        ...entry.item.data,
+        id: crypto.randomUUID(),
+        userId: 'user-1',
+        content: '保留的速记',
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        date: '2026-12-22',
+        isRead: false,
+        isCompleted: false,
+        isArchived: false,
+        deletedAt: null,
+      } as never,
+    };
+    retryQueueMock.getLegacyReviewEntries.mockResolvedValue([entry]);
+    retryQueueMock.getLegacyReviewExportState.mockReturnValue({
+      token: 't', ownerUserId: 'user-1', exportedAt: new Date().toISOString(),
+      itemCount: 1, digests: [entry.evidenceDigest],
+    });
+    retryQueueMock.recoverLegacyBlackBoxReview.mockResolvedValueOnce({
+      status: 'remote-divergent', operationId: entry.item.operationId,
+      evidenceDigest: entry.evidenceDigest, reason: 'remote-version-divergent',
+      receiptConsumed: false,
+    });
+    retryQueueMock.restoreLegacyBlackBoxReview.mockResolvedValueOnce({
+      status: 'restore-queued', operationId: entry.item.operationId,
+      evidenceDigest: entry.evidenceDigest, queued: true, reviewMarked: true,
+      newOperationId: crypto.randomUUID(),
+    });
+    await component.loadQueueDiagnostics();
+
+    await component.recoverLegacyBlackBoxReviewEntry(entry);
+
+    expect(component.legacyReviewResult()).toMatchObject({ kind: 'review' });
+    expect(component.legacyReviewResult()?.message).toContain('以本地新建操作');
+    expect(component.legacyReviewRestorableOperationId()).toBe(entry.item.operationId);
+
+    await component.restoreLegacyBlackBoxReviewEntry(entry);
+
+    expect(retryQueueMock.restoreLegacyBlackBoxReview).toHaveBeenCalledWith({
+      operationId: entry.item.operationId,
+      evidenceDigest: entry.evidenceDigest,
+    });
+    expect(retryQueueMock.processQueue).toHaveBeenCalledWith(undefined, true);
   });
 
   it('explains an unknown legacy reconciliation without replaying', async () => {

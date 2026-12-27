@@ -1,5 +1,6 @@
 import { boundQueueBackupLocalMutationJournal, queueBackupLocalMutationEntryRow } from './queue-backup-local-mutation-entry-store';
-import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { CANONICAL_VALUE_BUDGET, canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET } from './local-mutation-data-safety-bridge';
 import { Injector, runInInjectionContext } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { QueueBackupService } from './queue-backup.service';
@@ -40,6 +41,10 @@ async function exported() {
   return pkg;
 }
 describe('real DataSafety export of prepared mutation evidence', () => {
+  it('uses a bounded digest budget large enough for a complete recovery export', () => {
+    expect(LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET.maxBytes).toBe(256 * 1024 * 1024);
+    expect(LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET.maxBytes).toBeGreaterThan(CANONICAL_VALUE_BUDGET.maxBytes);
+  });
   it.each([42, [['missing', 'leaf']], [['journal'], ['journal']]])('retains malformed imported undefined paths without blocking export: %j', async paths => {
     await preparedJournal(true);
     const bridge = await import('./local-mutation-data-safety-bridge');

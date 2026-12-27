@@ -185,7 +185,12 @@ export function verifyReloadCheckpoint(
   if (durable.retryQueue === null || !sameSet(durable.retryQueue, captured.retryQueue)) {
     return { ...base, reason: 'retry-queue-mismatch' };
   }
-  if (durable.deadLetters === null || !sameSet(durable.deadLetters, captured.deadLetters)) {
+  // Dead letters are inspect-only evidence. A durable-only entry is loaded
+  // after reload and must not block an otherwise safe update; every captured
+  // in-memory entry still has to be present in durable storage.
+  const durableDeadLetterSet = new Set(durable.deadLetters ?? []);
+  if (durable.deadLetters === null
+    || captured.deadLetters.some(value => !durableDeadLetterSet.has(value))) {
     return { ...base, reason: 'dead-letter-mismatch' };
   }
   if (durable.cursors === null || canonicalize(durable.cursors) !== canonicalize(captured.cursors)) {

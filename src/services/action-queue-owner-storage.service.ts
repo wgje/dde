@@ -645,7 +645,7 @@ export class ActionQueueOwnerStorageService {
     }
   }
 
-  loadCurrentDeadLettersFromStorage(
+  async loadCurrentDeadLettersFromStorage(
     restoreGeneration: number, restoreOwnerUserId: string,
     getCurrentRestoreGeneration: () => number, runtime: ActionQueueOwnerStorageRuntime, persistRestoredSnapshot = true,
   ): Promise<OwnerStorageRestoreOutcome> {
@@ -660,7 +660,7 @@ export class ActionQueueOwnerStorageService {
         this.logger.warn('legacy dead-letter quarantine failed; freezing writes and retaining raw storage', { error });
         runtime.freezeQueueWrites('storage_failure');
         runtime.triggerStorageFailureEscapeMode();
-        return Promise.resolve('failed');
+        return 'failed';
       }
       this.logger.warn('Failed to read dead letter queue storage; IndexedDB backup restore will still be attempted', { error });
       return this.restoreDeadLetterBackupIntoRuntime(
@@ -683,12 +683,16 @@ export class ActionQueueOwnerStorageService {
         persistRestoredSnapshot,
       );
     }
-    if (!this.hasArchivedFocusConflictFilter()) {
-      return Promise.resolve(this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot));
-    }
-    return this.loadAndPublishArchivedDeadLetters(
-      queue, restoreOwnerUserId, restoreGeneration, getCurrentRestoreGeneration,
-      runtime, persistRestoredSnapshot,
+    const localOutcome = !this.hasArchivedFocusConflictFilter()
+      ? this.publishLoadedDeadLetters(queue, runtime, persistRestoredSnapshot)
+      : await this.loadAndPublishArchivedDeadLetters(
+          queue, restoreOwnerUserId, restoreGeneration, getCurrentRestoreGeneration,
+          runtime, persistRestoredSnapshot,
+        );
+    if (localOutcome !== 'ready') return localOutcome;
+    return this.mergeDeadLetterBackupIntoRuntime(
+      restoreGeneration, restoreOwnerUserId, getCurrentRestoreGeneration, runtime,
+      persistRestoredSnapshot,
     );
   }
 
@@ -768,6 +772,47 @@ export class ActionQueueOwnerStorageService {
       this.logger.info(`${normalized.agedCount} 个死信条目已超过 24 小时未处理，仍保留供导出/重试/放弃`);
     }
     return 'ready';
+  }
+
+  /**
+   * A valid localStorage dead-letter mirror is not proof that the durable backup
+   * has no additional evidence from another tab or an interrupted write. Merge
+   * durable-only entries into the live view without replacing the local queue;
+   * a backup read failure leaves the valid local view intact for fail-closed
+   * reload verification to handle.
+   */
+  private async mergeDeadLetterBackupIntoRuntime(
+    restoreGeneration: number, ownerUserId: string,
+    getCurrentRestoreGeneration: () => number, runtime: ActionQueueOwnerStorageRuntime,
+    persistRestoredSnapshot: boolean,
+  ): Promise<OwnerStorageRestoreOutcome> {
+    try {
+      const backupDeadLetters = await this.queueBackup.restoreDeadLetters(ownerUserId);
+      if (!backupDeadLetters || backupDeadLetters.length === 0) return 'ready';
+      let visibleDeadLetters = backupDeadLetters;
+      try {
+        visibleDeadLetters = (await this.filterArchivedFocusConflictDeadLetters(ownerUserId, backupDeadLetters))
+          ?? backupDeadLetters;
+      } catch (error) {
+        this.logger.warn('读取 Focus 冲突归档失败，合并原始死信备份', { error });
+      }
+      if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
+        return 'stale';
+      }
+      const restoredCount = this.restoreDeadLettersFromBackupItems(
+        ownerUserId, visibleDeadLetters, runtime, persistRestoredSnapshot,
+      );
+      if (restoredCount > 0) {
+        this.toast.info('死信队列恢复', `从备用存储恢复了 ${restoredCount} 个失败操作`);
+      }
+      return 'ready';
+    } catch (error) {
+      if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
+        return 'stale';
+      }
+      this.logger.warn('IndexedDB 死信队列备份合并失败，保留当前本地死信视图', { ownerUserId, error });
+      return 'ready';
+    }
   }
 
   private async restoreDeadLetterBackupIntoRuntime(

@@ -722,6 +722,29 @@ describe('DockEngineService', () => {
     expect(service.focusSessionId()).not.toBe(original.focusSessionId);
   });
 
+  it('exiting Focus keeps the ended session ID so cloud sync updates the original session', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    const startedSessionId = service.focusSessionId();
+    expect(startedSessionId).toBeTruthy();
+
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+
+    const snapshot = service.exportSnapshot();
+    expect(snapshot.focusMode).toBe(false);
+    expect(snapshot.focusSessionState).toBeNull();
+    expect(snapshot.session.focusSessionId).toBe(startedSessionId);
+    expect(snapshot.session.focusSessionStartedAt).toBeTypeOf('number');
+    // Public Focus identity is fenced to the active session; the ended ID stays in the snapshot.
+    expect(service.focusSessionId()).toBeNull();
+
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    expect(service.focusSessionId()).toBeTruthy();
+    expect(service.focusSessionId()).not.toBe(startedSessionId);
+  });
+
   it('first suspend should fall back to relaxed wait-fit recommendations when strict groups are empty', async () => {
     seedTask('A');
     seedTask('B');
