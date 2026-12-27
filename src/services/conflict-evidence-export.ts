@@ -102,6 +102,7 @@ export interface ConflictEvidenceExportBody {
     historicalConflictSnapshots: unknown[];
     historicalOperationConflicts: unknown[];
     retiredLocalHandoffs: unknown[];
+    legacyDigestEvidence: unknown[];
     localHandoff: unknown;
     acknowledged: boolean;
     timestamps: { conflictedAt: string; localUpdatedAt: unknown; remoteUpdatedAt: unknown };
@@ -333,6 +334,7 @@ function buildEvidenceBody(record: ConflictRecord): ConflictEvidenceExportBody['
     historicalConflictSnapshots: asArray(record.historicalConflictSnapshots),
     historicalOperationConflicts: asArray(record.historicalOperationConflicts),
     retiredLocalHandoffs: asArray(record.retiredLocalHandoffs),
+    legacyDigestEvidence: asArray(record.legacyDigestEvidence),
     localHandoff: record.localHandoff ?? null,
     acknowledged: record.acknowledged === true,
     timestamps: {

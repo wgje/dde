@@ -628,3 +628,11 @@ Invalid-row quarantine keys include the original row key and update timestamp so
 
 
 Unknown outcome 对账成功的队列项在当前切片立即视为已处理，避免旧失败状态在持久删除前重复压住后续同项目操作；真正未知的项目继续 fail-closed。
+
+## Conflict digest compaction and legacy evidence archive (2026-12-27)
+
+`payloadDigest` and `conflictFingerprint` are canonical SHA-256 digests (`sha256:<64hex>`), not serialized payloads. Handoff receipts and conflict fingerprints must stay bounded; a new conflict must not embed the previous full payload into the next digest. `remote-project-selection:` payload digests keep their parseable prefix format and are not hashed.
+
+Legacy records that stored raw canonical JSON in these fields are migrated archive-first: the exact raw value is written to `nanoflow-conflict-legacy-digests` before the bounded conflict record is rewritten with compact digests. If the archive write fails, or an unknown legacy digest appears inside the commit transaction, the save aborts and the original record and fallback mirror remain untouched. Active handoff reservation IDs keep legacy raw matching; `isSameLocalHandoffIdentity` and canonical handoff checks accept both legacy raw and compact digests.
+
+The archive is export-only evidence, not a pending conflict: `getAllConflicts({ includeLegacyDigestEvidence: true })` and conflict-evidence export include `legacyDigestEvidence`; normal UI reads do not load it. Restore archives those entries first and strips the envelope from the main conflict record. Genuinely oversized new evidence still fails closed at `MAX_CONFLICT_RECORD_BYTES`.

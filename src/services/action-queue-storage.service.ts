@@ -1563,7 +1563,7 @@ export class ActionQueueStorageService {
         input.legacyRetryReviewDeviceRecovery = legacyRetryReviewDeviceRecovery;
       }
       if (this.conflictStorage) {
-        input.conflicts = await this.conflictStorage.getAllConflicts();
+        input.conflicts = await this.conflictStorage.getAllConflicts({ includeLegacyDigestEvidence: true });
         input.recoveryCoverage = 'queue-materials-and-evidence';
       }
     } catch (error) {

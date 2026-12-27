@@ -689,7 +689,15 @@ export function isRestorableConflictRecord(
         && receipt.ownerUserId === ownerUserId && receipt.projectId === record.projectId
         && ['actionId', 'operationId', 'payloadDigest', 'conflictFingerprint', 'reservationId']
           .every(key => typeof (receipt as unknown as Record<string, unknown>)[key] === 'string'
-            && ((receipt as unknown as Record<string, string>)[key]?.length ?? 0) > 0))));
+            && ((receipt as unknown as Record<string, string>)[key]?.length ?? 0) > 0))))
+    && (record.legacyDigestEvidence === undefined
+      || (Array.isArray(record.legacyDigestEvidence)
+        && record.legacyDigestEvidence.every(entry => entry && typeof entry === 'object'
+          && typeof entry.digest === 'string' && /^sha256:[a-f0-9]{64}$/.test(entry.digest)
+          && (entry.kind === 'payloadDigest' || entry.kind === 'conflictFingerprint')
+          && typeof entry.raw === 'string'
+          && entry.ownerUserId === ownerUserId && entry.projectId === record.projectId
+          && typeof entry.archivedAt === 'string' && entry.archivedAt.length > 0)));
 }
 
 function isRestorableDeferredConflictSnapshots(

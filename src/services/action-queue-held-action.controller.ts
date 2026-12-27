@@ -10,6 +10,7 @@ import type {
 } from './queue-backup.service';
 import { createProjectConflictHandoffReservationId } from './project-operation-conflict-retry-settlement.controller';
 import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
+import { areProjectConflictDigestsEquivalent } from './conflict-storage.helpers';
 
 class IntentionalQueueNoMutation extends Error {}
 
@@ -130,14 +131,14 @@ export class ActionQueueHeldActionController {
           // Ambiguous or competing payloads remain intact and fail closed.
           const candidates = queue.filter(item => item.localHandoff?.ownerUserId === ownerUserId
             && item.localHandoff.projectId === localHandoff.projectId
-            && item.localHandoff.conflictFingerprint === localHandoff.conflictFingerprint);
+            && areProjectConflictDigestsEquivalent(item.localHandoff.conflictFingerprint, localHandoff.conflictFingerprint));
           if (candidates.length) {
             const existing = candidates[0]!;
             const handoff = existing.localHandoff!;
             if (candidates.length !== 1 || existing.syncState !== 'held'
               || !isValidLocalHandoff(existing, handoff)
               || existing.entityType !== action.entityType || existing.entityId !== action.entityId
-              || existing.type !== action.type || handoff.payloadDigest !== localHandoff.payloadDigest
+              || existing.type !== action.type || !areProjectConflictDigestsEquivalent(handoff.payloadDigest, localHandoff.payloadDigest)
               || canonicalizePersistedValue(existing.payload) !== canonicalizePersistedValue(action.payload)) {
               contended = true;
               throw new IntentionalQueueNoMutation();
@@ -175,8 +176,8 @@ export class ActionQueueHeldActionController {
       canonical.localHandoff?.kind !== 'resolved-project-conflict'
       || canonical.localHandoff.ownerUserId !== ownerUserId
       || canonical.localHandoff.projectId !== localHandoff.projectId
-      || canonical.localHandoff.payloadDigest !== localHandoff.payloadDigest
-      || canonical.localHandoff.conflictFingerprint !== localHandoff.conflictFingerprint
+      || !areProjectConflictDigestsEquivalent(canonical.localHandoff.payloadDigest, localHandoff.payloadDigest)
+      || !areProjectConflictDigestsEquivalent(canonical.localHandoff.conflictFingerprint, localHandoff.conflictFingerprint)
     )) return null;
     if (ownerUserId === this.options.getCurrentOwnerUserId()) {
       this.options.applyPersistedCurrentOwnerQueue(persistedQueue);
@@ -385,8 +386,8 @@ function matchesLocalHandoffBaseIdentity(
     && handoff.projectId === identity.projectId
     && handoff.actionId === identity.actionId
     && handoff.operationId === identity.operationId
-    && handoff.payloadDigest === identity.payloadDigest
-    && handoff.conflictFingerprint === identity.conflictFingerprint;
+    && areProjectConflictDigestsEquivalent(handoff.payloadDigest, identity.payloadDigest)
+    && areProjectConflictDigestsEquivalent(handoff.conflictFingerprint, identity.conflictFingerprint);
 }
 
 function isSupportedLocalHandoffTransition(input: LocalHandoffTransitionInput): boolean {

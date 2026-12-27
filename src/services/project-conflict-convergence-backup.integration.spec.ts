@@ -115,7 +115,9 @@ describe('converged conflict backup settlement (real IDB)', () => {
       const archive = await storage.getConflict(original.id, { includeResolved: true });
       expect(archive?.retiredLocalHandoffs).toHaveLength(1);
       expect(archive?.localProject).toEqual(original);
-      expect(archive?.retiredLocalHandoffs?.[0].payloadDigest).toContain('same');
+      expect(exported).toContain('same');
+      expect(archive?.retiredLocalHandoffs?.[0].payloadDigest).toBe(payloadDigest);
+      expect(archive?.retiredLocalHandoffs?.[0].payloadDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
     }
   });
 });
