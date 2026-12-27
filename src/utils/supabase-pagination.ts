@@ -117,11 +117,11 @@ export async function fetchAllSupabaseKeysetPages<Row, ErrorType = unknown>(
 }
 
 /** Full-list variant for tables that allow null updated_at. The query must order nulls last. */
-export async function fetchAllSupabaseNullableKeysetPages<Row, ErrorType = unknown>(
+export function fetchAllSupabaseNullableKeysetPages<Row, ErrorType = unknown>(
   buildQuery: (cursor: SupabaseNullableKeysetCursor | null) => SupabaseLimitQuery<ErrorType>,
   options: SupabasePaginationOptions & { includeNullUpdatedAt: boolean },
 ): Promise<SupabasePageResult<Row, ErrorType>> {
-  return await fetchAllSupabaseKeysetPagesByCursor<Row, SupabaseNullableKeysetCursor, ErrorType>(
+  return fetchAllSupabaseKeysetPagesByCursor<Row, SupabaseNullableKeysetCursor, ErrorType>(
     buildQuery,
     {
       ...options,
