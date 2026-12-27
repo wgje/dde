@@ -43,17 +43,38 @@ a replacement remote write.
 
 Owner-scoped dead-letter reads, snapshot/append transactions, recovery archive
 merges, exact removal, and export coalesce only persisted-canonical exact copies
-of the same evidence. `undefined` versus omitted fields, different reasons or
-payloads, and different operation identities remain distinct and continue to
-fail closed on ambiguity. Coalescing is idempotent: it never authorizes replay,
-never discards a distinct conflict side, and must not inflate the projected
-count by re-importing exact duplicates from IndexedDB or localStorage.
+of the same evidence. Raw representations remain preserved; different reasons or
+payloads and different operation identities remain distinct and continue to fail
+closed on ambiguity. Coalescing is idempotent: it never authorizes replay, never
+discards a distinct conflict side, and must not inflate the projected count by
+re-importing exact duplicates from IndexedDB or localStorage.
 
-Recovery matching additionally uses JSON-shaped canonicalization so an
-IndexedDB field stored as `undefined` and the same field omitted by JSON are
-treated as one persisted fact. Raw representations remain preserved for
-inspection and export; different reasons, payloads, operation identities, or
-other concrete values still fail closed as ambiguity.
+Recovery matching additionally uses JSON-shaped canonicalization so an IndexedDB
+field stored as `undefined` and the same field omitted by JSON are treated as
+one persisted fact. Raw representations remain preserved for inspection and
+export; different reasons, payloads, operation identities, or other concrete
+values still fail closed as ambiguity.
+
+## Retry queue fallback proof and pressure readback
+
+IndexedDB remains the durable authority for RetryQueue. A localStorage mirror may
+carry an owner-bound `idbFallbackProof` when IndexedDB has not yet confirmed the
+same snapshot. An ordinary IndexedDB save must not clear that proof or overwrite
+the mirror while it contains unrelated mirror-only rows. Proof settlement requires
+every fallback row to be present in the committed IndexedDB snapshot, except rows
+already covered by a provable local-removal fence. Unrelated mirror-only rows keep
+the proof for reload recovery; a malformed or foreign-owner proof keeps the pending
+removal fence and original bytes untouched.
+
+Pending removal readback also rejects queue-id corruption and lifecycle drift where
+the mirror row still carries the same owner, queue id, operation id, and business
+payload but a different persisted identity field. Storage-pressure recovery clears
+only after an exact full-envelope readback; the localStorage write probe must read
+back its own bytes, and a silent no-op or concurrent overwrite leaves pressure mode
+active. Unknown-outcome marker verification checks the localStorage mirror first and
+then the durable IndexedDB snapshot before clearing its fail-closed fence, so a lagging
+mirror cannot falsely freeze an already durable marker. Owner/session identity is
+rechecked after IndexedDB awaits before any proof, mirror, or pending-fence settlement.
 
 ## Deferred retry and conflict parity safeguards
 

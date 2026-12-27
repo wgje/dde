@@ -253,6 +253,10 @@ export interface RetryQueueLocalStorageSaveOptions {
   expectedPredecessorPayloads?: ReadonlyMap<string, string | null>;
   expectedPredecessorOperations?: ReadonlyMap<string, string>;
   pendingRemovalIds?: ReadonlySet<string>;
+  /** Require exact envelope readback before treating this write as durable. */
+  verifyEnvelopeReadback?: boolean;
+  /** Caller has proven the unresolved proof is settled and may be cleared with this write. */
+  clearIdbFallbackProof?: boolean;
   /** Mirror writes default to raw rows; false would re-enable the age/quarantine filter. */
   preserveExpiredMirrorRows?: boolean;
 }

@@ -36,6 +36,7 @@ export interface RetryQueueUnknownOutcomeFenceControllerOptions {
   clearPressureMode: () => void;
   getQueuePressureReason: () => string | null;
   tryRecoverStoragePressure: () => void;
+  hasPersistedUnknownOutcomeMarker?: (fence: RetryQueuePendingUnknownOutcomeFence) => Promise<boolean> | boolean;
   warn: (message: string, data?: unknown) => void;
   info: (message: string, data?: unknown) => void;
 }
@@ -131,7 +132,7 @@ export class RetryQueueUnknownOutcomeFenceController {
     if (!persisted) return false;
 
     try {
-      if (expectedUnknownOutcomeFence && !this.hasPersistedUnknownOutcomeMarker(expectedUnknownOutcomeFence)) {
+      if (expectedUnknownOutcomeFence && !await this.hasPersistedUnknownOutcomeMarker(expectedUnknownOutcomeFence)) {
         if (expectedUnknownOutcomeFence.ownerUserId === this.options.getCurrentOwnerUserId()) {
           this.options.enterPressureMode(RETRY_QUEUE_UNKNOWN_OUTCOME_STORAGE_PRESSURE_REASON);
         }
@@ -271,7 +272,7 @@ export class RetryQueueUnknownOutcomeFenceController {
       return;
     }
 
-    if (!this.hasPersistedUnknownOutcomeMarker(record.fence)) {
+    if (!this.hasLocalStorageUnknownOutcomeMarker(record.fence)) {
       this.options.enterPressureMode(RETRY_QUEUE_UNKNOWN_OUTCOME_STORAGE_PRESSURE_REASON);
       this.reportPersistenceFailure(reportFailure, {
         stage: 'storage-readback',
@@ -381,7 +382,19 @@ export class RetryQueueUnknownOutcomeFenceController {
     return uniqueRecords;
   }
 
-  private hasPersistedUnknownOutcomeMarker(
+  private async hasPersistedUnknownOutcomeMarker(
+    fence: RetryQueuePendingUnknownOutcomeFence,
+  ): Promise<boolean> {
+    if (fence.ownerUserId !== this.options.getCurrentOwnerUserId()) return false;
+    if (this.hasLocalStorageUnknownOutcomeMarker(fence)) return true;
+    try {
+      return await this.options.hasPersistedUnknownOutcomeMarker?.(fence) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private hasLocalStorageUnknownOutcomeMarker(
     fence: RetryQueuePendingUnknownOutcomeFence,
   ): boolean {
     if (fence.ownerUserId !== this.options.getCurrentOwnerUserId()) return false;
