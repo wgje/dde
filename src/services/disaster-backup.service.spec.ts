@@ -246,6 +246,7 @@ describe('DisasterBackupService', () => {
       'nanoflow-retry-queue',
       'nanoflow-queue-backup',
       'nanoflow-conflicts',
+      'nanoflow-conflict-legacy-digests',
       'nanoflow-store-cache',
       'nanoflow-offline-command-store',
     ]) {
@@ -2112,6 +2113,9 @@ describe('DisasterBackupService', () => {
     const service = injector.get(DisasterBackupService);
 
     currentUserId = 'user-1';
+    const legacyRaw = JSON.stringify({
+      conflictHandoff: { legacyBlob: 'legacy-digest-evidence' },
+    });
     await conflictStorage.saveConflict({
       projectId: 'project-1',
       localProject: createProject(),
@@ -2120,6 +2124,15 @@ describe('DisasterBackupService', () => {
       reason: 'field_conflict',
       conflictedFields: ['title'],
       acknowledged: false,
+      retiredLocalHandoffs: [{
+        ownerUserId: 'user-1',
+        projectId: 'project-1',
+        actionId: 'legacy-action',
+        operationId: 'legacy-operation',
+        payloadDigest: legacyRaw,
+        conflictFingerprint: legacyRaw,
+        reservationId: 'legacy-reservation',
+      }],
     });
 
     currentUserId = 'user-2';
@@ -2149,6 +2162,21 @@ describe('DisasterBackupService', () => {
         localProject: expect.objectContaining({ name: 'Inbox' }),
       }),
     ]);
+    const exportedConflict = payload.localState?.conflicts?.[0] as {
+      retiredLocalHandoffs?: Array<{ payloadDigest: string; conflictFingerprint: string }>;
+      legacyDigestEvidence?: Array<{ kind: string; raw: string }>;
+    } | undefined;
+    expect(exportedConflict?.retiredLocalHandoffs?.[0]?.payloadDigest)
+      .toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(exportedConflict?.retiredLocalHandoffs?.[0]?.conflictFingerprint)
+      .toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(exportedConflict?.retiredLocalHandoffs?.every(receipt =>
+      receipt.payloadDigest.startsWith('sha256:')
+      && receipt.conflictFingerprint.startsWith('sha256:'))).toBe(true);
+    expect(exportedConflict?.legacyDigestEvidence).toEqual(expect.arrayContaining([
+      expect.objectContaining({ kind: 'payloadDigest', raw: legacyRaw }),
+      expect.objectContaining({ kind: 'conflictFingerprint', raw: legacyRaw }),
+    ]));
   });
 
   registerDisasterBackupLocalStateSpecs({

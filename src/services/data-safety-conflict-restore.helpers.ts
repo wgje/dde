@@ -4,12 +4,14 @@ import {
   getConflictFallbackKey,
   mergeConflictOperationEvidence,
   mergeConflictRecords,
+  planLegacyConflictDigestCompaction,
   selectPreferredConflictRecord,
   toStoredConflictRecord,
   type ConflictRecord,
   type StoredConflictRecord,
 } from './conflict-storage.helpers';
 import { getConflictFallbackKeysForOwner } from './conflict-storage-fallback.helpers';
+import { archiveLegacyConflictDigestEvidence } from './conflict-legacy-digest-archive.helpers';
 import {
   createConflictObjectStore,
   ensureConflictIndexes,
@@ -153,8 +155,20 @@ function invalidConflictRestore(reason: string): Error {
 
 export async function restoreConflicts(pkg: DataSafetyExportPackage): Promise<void> {
   const conflicts = readRestorableConflicts(pkg);
-  const storedRecords = conflicts.map(conflict => toStoredConflictRecord(conflict, pkg.ownerUserId));
-  const fallbackEntries = Object.fromEntries(conflicts.map(conflict => [
+  const archivedAt = new Date().toISOString();
+  const plans = conflicts.map(conflict =>
+    planLegacyConflictDigestCompaction(conflict, pkg.ownerUserId, archivedAt));
+  if (plans.some(plan => plan.invalidEntries.length > 0)) {
+    throw new Error('conflict restore payload contains invalid legacy digest evidence');
+  }
+  const archiveEntries = plans.flatMap(plan => plan.archiveEntries);
+  if (archiveEntries.length > 0
+    && !await archiveLegacyConflictDigestEvidence(archiveEntries)) {
+    throw new Error('legacy conflict digest archive write failed during restore');
+  }
+  const restoredConflicts = plans.map(plan => plan.record);
+  const storedRecords = restoredConflicts.map(conflict => toStoredConflictRecord(conflict, pkg.ownerUserId));
+  const fallbackEntries = Object.fromEntries(restoredConflicts.map(conflict => [
     getConflictFallbackKey(conflict.projectId, pkg.ownerUserId, CONFLICT_FALLBACK_KEY_PREFIX),
     JSON.stringify(conflict),
   ]));

@@ -28,6 +28,9 @@ import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
 import { toDeferredConflictSnapshot } from './conflict-storage-evidence.helpers';
 import { isWholeProjectWriteFenced, resolveStructuralQueueWriteGate } from './structural-queue-write-gate';
 import {
+  areProjectConflictDigestsEquivalent,
+} from './conflict-storage.helpers';
+import {
   createProjectConflictHandoffPayloadDigest,
   createProjectConflictHandoffReservationId,
   isCanonicalProjectConflictHandoffAction,
@@ -142,7 +145,8 @@ export class ProjectConflictDirectSyncService {
       const getConflict = this.conflictStorage.getConflict;
       if (typeof getConflict === 'function') {
         const current = await getConflict.call(this.conflictStorage, input.resolvedProject.id).catch(() => null);
-        if (current?.localHandoff?.conflictFingerprint === conflictFingerprint
+        if (current?.localHandoff
+          && areProjectConflictDigestsEquivalent(current.localHandoff.conflictFingerprint, conflictFingerprint)
           && current.localHandoff.state !== 'complete') {
           return { status: 'deferred' };
         }
@@ -280,8 +284,8 @@ export class ProjectConflictDirectSyncService {
         && receipt.projectId === input.projectId
         && receipt.actionId === input.actionId
         && receipt.operationId === input.operationId
-        && receipt.payloadDigest === input.payloadDigest
-        && receipt.conflictFingerprint === input.conflictFingerprint
+        && areProjectConflictDigestsEquivalent(receipt.payloadDigest, input.payloadDigest)
+        && areProjectConflictDigestsEquivalent(receipt.conflictFingerprint, input.conflictFingerprint)
         && receipt.reservationId === input.reservationId,
       );
       if (!retired) return false;
@@ -299,8 +303,8 @@ export class ProjectConflictDirectSyncService {
       || handoff.projectId !== input.projectId
       || handoff.actionId !== input.actionId
       || handoff.operationId !== input.operationId
-      || handoff.payloadDigest !== input.payloadDigest
-      || handoff.conflictFingerprint !== input.conflictFingerprint
+      || !areProjectConflictDigestsEquivalent(handoff.payloadDigest, input.payloadDigest)
+      || !areProjectConflictDigestsEquivalent(handoff.conflictFingerprint, input.conflictFingerprint)
       || (handoff.state !== 'required' && handoff.reservationId !== input.reservationId)) return false;
     const decisionGeneration = createDerivedSyncOperationId(
       input.operationId,
@@ -569,8 +573,8 @@ export class ProjectConflictDirectSyncService {
       && handoff.projectId === identity.projectId
       && handoff.actionId === identity.actionId
       && handoff.operationId === identity.operationId
-      && handoff.payloadDigest === identity.payloadDigest
-      && handoff.conflictFingerprint === identity.conflictFingerprint
+      && areProjectConflictDigestsEquivalent(handoff.payloadDigest, identity.payloadDigest)
+      && areProjectConflictDigestsEquivalent(handoff.conflictFingerprint, identity.conflictFingerprint)
       && handoff.state !== 'required'
       && handoff.reservationId === identity.reservationId
       && (!syncState || action.syncState === syncState);
@@ -636,8 +640,8 @@ export class ProjectConflictDirectSyncService {
       && receipt.projectId === input.projectId
       && receipt.actionId === input.actionId
       && receipt.operationId === input.operationId
-      && receipt.payloadDigest === input.payloadDigest
-      && receipt.conflictFingerprint === input.conflictFingerprint
+      && areProjectConflictDigestsEquivalent(receipt.payloadDigest, input.payloadDigest)
+      && areProjectConflictDigestsEquivalent(receipt.conflictFingerprint, input.conflictFingerprint)
       && receipt.reservationId === input.reservationId,
     ) === true;
   }

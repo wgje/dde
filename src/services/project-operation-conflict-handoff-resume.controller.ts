@@ -7,10 +7,11 @@
  * - owner/project/handoff 结构不明时必须 fail-closed，保留证据而不是重算。
  */
 import type { QueuedAction } from './action-queue.types';
-import type {
-  ConflictRecord,
-  ProjectConflictLocalHandoffMutationResult,
-  VerifyProjectConflictLocalHandoffInput,
+import {
+  areProjectConflictDigestsEquivalent,
+  type ConflictRecord,
+  type ProjectConflictLocalHandoffMutationResult,
+  type VerifyProjectConflictLocalHandoffInput,
 } from './conflict-storage.helpers';
 import type { ProjectSessionContext } from './project-operation-conflict.types';
 import { doesActiveConflictMatchSnapshot } from './project-operation-conflict-fingerprint';
@@ -197,7 +198,8 @@ export function createStoredConflictHandoffResume(deps: StoredConflictHandoffRes
         && receipt.retiredLocalHandoffs?.some(item =>
           item.ownerUserId === handoff.ownerUserId && item.projectId === handoff.projectId
           && item.actionId === handoff.actionId && item.operationId === handoff.operationId
-          && item.payloadDigest === handoff.payloadDigest && item.conflictFingerprint === handoff.conflictFingerprint
+          && areProjectConflictDigestsEquivalent(item.payloadDigest, handoff.payloadDigest)
+          && areProjectConflictDigestsEquivalent(item.conflictFingerprint, handoff.conflictFingerprint)
           && (handoff.state === 'required' || item.reservationId === handoff.reservationId));
       if (retired && deps.isSessionCurrent(sessionContext)) {
         if (doesActiveConflictMatchSnapshot(deps.getActiveConflict(), {

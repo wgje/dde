@@ -11,6 +11,13 @@ import type {
   TaskDeleteBaseUpdatedAtMap,
 } from './action-queue.types';
 import type { ConflictFieldEvidence } from './conflict-resolution.types';
+import {
+  compactLegacyConflictDigest,
+  isCompactConflictDigest,
+  isLegacyRawConflictDigest,
+  type LegacyConflictDigestEvidence,
+} from './conflict-legacy-digest-archive.helpers';
+import { sha256DigestUtf8 } from '../utils/sha256';
 
 export type OperationConflictEntityType = 'task' | 'connection';
 
@@ -93,6 +100,8 @@ export interface ConflictRecord {
   retiredLocalHandoffs?: Array<ProjectConflictLocalHandoffIdentity & { reservationId: string }>;
   /** 已解决项目重放前必须完成的本地交接证据。 */
   localHandoff?: ProjectConflictLocalHandoff;
+  /** Export/restore envelope for legacy raw digests moved out of the bounded record. */
+  legacyDigestEvidence?: LegacyConflictDigestEvidence[];
   /** Forces a new decision identity after a remote-baseline rejection. */
   decisionGeneration?: string;
   /** 是否已读/已处理 */
@@ -278,7 +287,7 @@ function isRetiredPreimageSave(
   if (candidate.localHandoff) return false;
   const candidateFingerprint = createProjectConflictRecordFingerprint(candidate);
   if (durableRecord.retiredLocalHandoffs?.some(receipt =>
-    receipt.conflictFingerprint === candidateFingerprint)) return true;
+    areProjectConflictDigestsEquivalent(receipt.conflictFingerprint, candidateFingerprint))) return true;
   return durableRecord.acknowledged === true
     && createProjectConflictRecordFingerprint(durableRecord) === candidateFingerprint;
 }
@@ -503,7 +512,7 @@ function selectConflictLocalHandoff(
   return stateRank[incoming.state] > stateRank[existing.state] ? incoming : existing;
 }
 
-export function createProjectConflictRecordFingerprint(record: ConflictRecord): string {
+function createLegacyProjectConflictRecordFingerprint(record: ConflictRecord): string {
   return stableStringify({
     projectId: record.projectId,
     ownerUserId: record.ownerUserId ?? null,
@@ -528,6 +537,127 @@ export function createProjectConflictRecordFingerprint(record: ConflictRecord): 
   });
 }
 
+export function createProjectConflictRecordFingerprint(record: ConflictRecord): string {
+  return sha256DigestUtf8(createLegacyProjectConflictRecordFingerprint(record));
+}
+
+export function matchesProjectConflictRecordFingerprint(value: string, record: ConflictRecord): boolean {
+  return isCompactConflictDigest(value)
+    ? value === createProjectConflictRecordFingerprint(record)
+    : value === createLegacyProjectConflictRecordFingerprint(record);
+}
+
+export function normalizeProjectConflictDigestForIdentity(value: string): string {
+  return isLegacyRawConflictDigest(value) ? compactLegacyConflictDigest(value) : value;
+}
+
+export function areProjectConflictDigestsEquivalent(left: string, right: string): boolean {
+  return normalizeProjectConflictDigestForIdentity(left) === normalizeProjectConflictDigestForIdentity(right);
+}
+
+export interface LegacyConflictDigestCompactionPlan {
+  record: ConflictRecord;
+  archiveEntries: LegacyConflictDigestEvidence[];
+  invalidEntries: string[];
+}
+
+function isLegacyConflictDigestEvidence(value: unknown): value is LegacyConflictDigestEvidence {
+  if (!value || typeof value !== 'object') return false;
+  const entry = value as Partial<LegacyConflictDigestEvidence>;
+  return isCompactConflictDigest(entry.digest)
+    && (entry.kind === 'payloadDigest' || entry.kind === 'conflictFingerprint')
+    && typeof entry.raw === 'string'
+    && typeof entry.ownerUserId === 'string' && entry.ownerUserId.length > 0
+    && typeof entry.projectId === 'string' && entry.projectId.length > 0
+    && typeof entry.archivedAt === 'string' && entry.archivedAt.length > 0;
+}
+
+/**
+ * Legacy builds stored full canonical JSON in payloadDigest/conflictFingerprint.
+ * Plan an idempotent archive-first compaction without rewriting active handoff
+ * identities, whose reservation IDs were derived from the original values.
+ */
+export function planLegacyConflictDigestCompaction(
+  record: ConflictRecord,
+  defaultOwnerUserId: string,
+  archivedAt: string,
+): LegacyConflictDigestCompactionPlan {
+  const archiveEntries = new Map<string, LegacyConflictDigestEvidence>();
+  const invalidEntries: string[] = [];
+  const legacyEvidence = (record as ConflictRecord & { legacyDigestEvidence?: unknown }).legacyDigestEvidence;
+  if (legacyEvidence !== undefined) {
+    if (!Array.isArray(legacyEvidence)) {
+      invalidEntries.push('legacyDigestEvidence:not-array');
+    } else {
+      for (const candidate of legacyEvidence) {
+        if (!isLegacyConflictDigestEvidence(candidate)) {
+          invalidEntries.push('legacyDigestEvidence:invalid');
+          continue;
+        }
+        if (candidate.digest !== compactLegacyConflictDigest(candidate.raw)) {
+          invalidEntries.push(`legacyDigestEvidence:digest-mismatch:${candidate.kind}`);
+          continue;
+        }
+        archiveEntries.set(`${candidate.kind}:${candidate.digest}`, candidate);
+      }
+    }
+  }
+
+  let changed = legacyEvidence !== undefined;
+  const retired = record.retiredLocalHandoffs?.map(receipt => {
+    let next = receipt;
+    for (const kind of ['payloadDigest', 'conflictFingerprint'] as const) {
+      const raw = receipt[kind];
+      if (!isLegacyRawConflictDigest(raw)) continue;
+      const digest = compactLegacyConflictDigest(raw);
+      const key = `${kind}:${digest}`;
+      if (!archiveEntries.has(key)) {
+        archiveEntries.set(key, {
+          digest,
+          kind,
+          raw,
+          ownerUserId: receipt.ownerUserId || defaultOwnerUserId,
+          projectId: receipt.projectId || record.projectId,
+          archivedAt,
+        });
+      }
+      if (next === receipt) next = { ...receipt };
+      next[kind] = digest;
+      changed = true;
+    }
+    return next;
+  });
+
+  const { legacyDigestEvidence: _legacyEvidence, ...rest } = record;
+  return {
+    record: changed
+      ? { ...rest, ...(retired ? { retiredLocalHandoffs: retired } : {}) }
+      : record,
+    archiveEntries: Array.from(archiveEntries.values()),
+    invalidEntries,
+  };
+}
+
+export function compactLegacyConflictDigestEvidence(
+  record: ConflictRecord,
+  knownArchiveKeys: ReadonlySet<string>,
+  archivedAt: string,
+): { record: ConflictRecord; missingKeys: string[] } {
+  const plan = planLegacyConflictDigestCompaction(
+    record,
+    record.ownerUserId ?? LEGACY_UNKNOWN_OWNER_USER_ID,
+    archivedAt,
+  );
+  const missingKeys = [...plan.invalidEntries];
+  for (const entry of plan.archiveEntries) {
+    const key = `${entry.kind}:${entry.digest}`;
+    if (!knownArchiveKeys.has(key)) missingKeys.push(key);
+  }
+  return missingKeys.length > 0
+    ? { record, missingKeys }
+    : { record: plan.record, missingKeys: [] };
+}
+
 export function persistStoredConflictLocalHandoffRequirement(
   db: IDBDatabase,
   storeName: string,
@@ -548,7 +678,7 @@ function attachOrRecoverHandoffRequirement(
     ...input.conflictRecord,
     ownerUserId: input.ownerUserId,
   }, input.ownerUserId);
-  if (createProjectConflictRecordFingerprint(current) !== input.conflictFingerprint) {
+  if (!matchesProjectConflictRecordFingerprint(input.conflictFingerprint, current)) {
     return recoverDriftedHandoffRequirement(storedRecord, current, input);
   }
   if (current.localHandoff) {
@@ -577,7 +707,7 @@ function recoverDriftedHandoffRequirement(
   if (!current.localHandoff || !isSameLocalHandoffIdentity(current.localHandoff, input)
     || input.conflictRecord.ownerUserId !== input.ownerUserId
     || input.conflictRecord.projectId !== input.projectId
-    || createProjectConflictRecordFingerprint(input.conflictRecord) !== input.conflictFingerprint) {
+    || !matchesProjectConflictRecordFingerprint(input.conflictFingerprint, input.conflictRecord)) {
     return { result: { status: 'identity-mismatch' } };
   }
   const frozen = toStoredConflictRecord({
@@ -611,8 +741,8 @@ export function isSameLocalHandoffIdentity(
     && handoff.projectId === identity.projectId
     && handoff.actionId === identity.actionId
     && handoff.operationId === identity.operationId
-    && handoff.payloadDigest === identity.payloadDigest
-    && handoff.conflictFingerprint === identity.conflictFingerprint;
+    && areProjectConflictDigestsEquivalent(handoff.payloadDigest, identity.payloadDigest)
+    && areProjectConflictDigestsEquivalent(handoff.conflictFingerprint, identity.conflictFingerprint);
 }
 
 export function reserveStoredConflictLocalHandoff(
@@ -667,7 +797,7 @@ export function verifyStoredConflictLocalHandoffReservation(
       return { result: { status: 'contended' } };
     }
     if (input.expectedStoredConflictFingerprint !== undefined
-      && createProjectConflictRecordFingerprint(projectArchiveJsonValue(record)) !== input.expectedStoredConflictFingerprint) {
+      && !matchesProjectConflictRecordFingerprint(input.expectedStoredConflictFingerprint, projectArchiveJsonValue(record))) {
       return { result: { status: 'identity-mismatch' } };
     }
     return {
@@ -695,7 +825,7 @@ export function advanceStoredConflictLocalHandoff(
       return { result: { status: 'contended' } };
     }
     if (input.expectedStoredConflictFingerprint !== undefined
-      && createProjectConflictRecordFingerprint(projectArchiveJsonValue(record)) !== input.expectedStoredConflictFingerprint) {
+      && !matchesProjectConflictRecordFingerprint(input.expectedStoredConflictFingerprint, projectArchiveJsonValue(record))) {
       return { result: { status: 'identity-mismatch' } };
     }
     const stateRank: Record<ProjectConflictLocalHandoff['state'], number> = {
@@ -758,7 +888,7 @@ function releaseStaleHandoff(
     return { result: { status: 'contended' } };
   }
   if (input.expectedStoredConflictFingerprint !== undefined
-    && createProjectConflictRecordFingerprint(projectArchiveJsonValue(record)) !== input.expectedStoredConflictFingerprint) {
+    && !matchesProjectConflictRecordFingerprint(input.expectedStoredConflictFingerprint, projectArchiveJsonValue(record))) {
     return { result: { status: 'identity-mismatch' } };
   }
   if (handoff.state === 'complete') return { result: { status: 'state-mismatch' } };
@@ -810,7 +940,7 @@ function releaseCompletedHandoff(
   if (!isSameLocalHandoffIdentity(handoff, input)) return { result: { status: 'identity-mismatch' } };
   if (handoff.reservationId !== input.reservationId) return { result: { status: 'contended' } };
   if (input.expectedStoredConflictFingerprint !== undefined
-    && createProjectConflictRecordFingerprint(projectArchiveJsonValue(record)) !== input.expectedStoredConflictFingerprint) {
+    && !matchesProjectConflictRecordFingerprint(input.expectedStoredConflictFingerprint, projectArchiveJsonValue(record))) {
     return { result: { status: 'identity-mismatch' } };
   }
   if (handoff.state !== 'complete') return { result: { status: 'state-mismatch' } };

@@ -1,4 +1,5 @@
 import { Injector, runInInjectionContext } from '@angular/core';
+import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -333,5 +334,87 @@ describe('conflict restore IDB fallback failures', () => {
       fallbackLocalStorageEntries: { [key]: raw },
     })).rejects.toThrow('IndexedDB unavailable');
     expect(localStorage.getItem(key)).toBe(raw);
+  });
+});
+
+describe('legacy conflict digest restore', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    localStorage.clear();
+  });
+
+  async function readAll(storeName: string, databaseName: string): Promise<unknown[]> {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(databaseName);
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result);
+    });
+    const records = await new Promise<unknown[]>((resolve, reject) => {
+      const transaction = db.transaction([storeName], 'readonly');
+      const request = transaction.objectStore(storeName).getAll();
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => resolve(request.result ?? []);
+    });
+    db.close();
+    return records;
+  }
+
+  it('archives legacy raw digests before writing a compact restored conflict', async () => {
+    vi.stubGlobal('indexedDB', new IDBFactory());
+    const projectId = 'project-legacy-restore';
+    const rawPayloadDigest = JSON.stringify({ conflictHandoff: { legacyBlob: 'r'.repeat(20_000) } });
+    const rawConflictFingerprint = JSON.stringify({ conflictedAt: '2026-06-26T02:00:00.000Z', legacyBlob: 'f'.repeat(2_000) });
+    const conflict = {
+      ...createConflict(projectId, 'legacy restore', '2026-06-26T02:00:00.000Z', 1),
+      acknowledged: true,
+      retiredLocalHandoffs: [{
+        ownerUserId: OWNER_USER_ID,
+        projectId,
+        actionId: 'legacy-action',
+        operationId: 'legacy-operation',
+        payloadDigest: rawPayloadDigest,
+        conflictFingerprint: rawConflictFingerprint,
+        reservationId: 'legacy-reservation',
+      }],
+    } as ConflictRecord;
+
+    await restoreConflicts(createMinimalConflictPackage(conflict));
+
+    const stored = await readAll('conflicts', 'nanoflow-conflicts') as Array<{
+      projectId: string;
+      retiredLocalHandoffs?: Array<{ payloadDigest: string; conflictFingerprint: string }>;
+      legacyDigestEvidence?: unknown;
+    }>;
+    const restored = stored.find(record => record.projectId === projectId);
+    expect(restored?.retiredLocalHandoffs?.[0]?.payloadDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(restored?.retiredLocalHandoffs?.[0]?.conflictFingerprint).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(restored?.legacyDigestEvidence).toBeUndefined();
+
+    const archived = await readAll('entries', 'nanoflow-conflict-legacy-digests') as Array<{ raw: string }>;
+    expect(new Set(archived.map(entry => entry.raw))).toEqual(
+      new Set([rawPayloadDigest, rawConflictFingerprint]),
+    );
+    expect(localStorage.getItem(getConflictFallbackKey(projectId, OWNER_USER_ID))).toBeNull();
+  });
+
+  it('fails closed without writing a fallback mirror when legacy evidence cannot be archived', async () => {
+    const conflict = {
+      ...createConflict('project-legacy-restore-fail', 'legacy fail', '2026-06-26T02:00:00.000Z', 1),
+      retiredLocalHandoffs: [{
+        ownerUserId: OWNER_USER_ID,
+        projectId: 'project-legacy-restore-fail',
+        actionId: 'legacy-action',
+        operationId: 'legacy-operation',
+        payloadDigest: JSON.stringify({ conflictHandoff: { legacyBlob: 'raw' } }),
+        conflictFingerprint: JSON.stringify({ conflictedAt: '2026-06-26T02:00:00.000Z' }),
+        reservationId: 'legacy-reservation',
+      }],
+    } as ConflictRecord;
+    stubIndexedDbOpenFailure();
+
+    await expect(restoreConflicts(createMinimalConflictPackage(conflict)))
+      .rejects.toThrow('legacy conflict digest archive write failed during restore');
+    expect(localStorage.getItem(getConflictFallbackKey('project-legacy-restore-fail', OWNER_USER_ID)))
+      .toBeNull();
   });
 });

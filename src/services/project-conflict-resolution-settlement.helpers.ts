@@ -1,7 +1,7 @@
 import { projectArchiveJsonValue, projectArchiveUndefinedPaths, restoreProjectArchiveUndefined } from './project-conflict-archive-json.helpers';
 import type { DeadLetterItem, ProjectPayload } from './action-queue.types';
 import { buildActionQueuePayloadSignature, canonicalizePersistedValue, isPersistedQueuedAction } from './action-queue-identity.helpers';
-import { createProjectConflictRecordFingerprint, type ConflictRecord } from './conflict-storage.helpers';
+import { matchesProjectConflictRecordFingerprint, type ConflictRecord } from './conflict-storage.helpers';
 
 export interface ProjectConflictResolutionSettlementInput {
   ownerUserId: string;
@@ -52,10 +52,10 @@ export function projectConflictResolutionEvidence(
     || conflict.ownerUserId !== input.ownerUserId || conflict.projectId !== input.projectId
     || conflict.localProject?.id !== input.projectId || !timestamp(conflict.conflictedAt)
     || (input.conflictRecordUndefinedPaths === undefined
-      && createProjectConflictRecordFingerprint(conflict) !== input.conflictFingerprint)) return null;
+      && !matchesProjectConflictRecordFingerprint(input.conflictFingerprint, conflict))) return null;
   const original = input.conflictRecordUndefinedPaths === undefined ? conflict
     : restoreProjectArchiveUndefined(conflict, input.conflictRecordUndefinedPaths);
-  if (createProjectConflictRecordFingerprint(original) !== input.conflictFingerprint) return null;
+  if (!matchesProjectConflictRecordFingerprint(input.conflictFingerprint, original)) return null;
   const conflictRecord = projectArchiveJsonValue(original);
   const paths = projectArchiveUndefinedPaths(original);
   return { ownerUserId: input.ownerUserId, projectId: input.projectId,

@@ -1,6 +1,8 @@
 import type { Project } from '../models';
 import {
+  areProjectConflictDigestsEquivalent,
   createProjectConflictRecordFingerprint,
+  matchesProjectConflictRecordFingerprint,
   type ConflictRecord,
   type PersistProjectConflictLocalHandoffRequirementInput,
   type ProjectConflictLocalHandoffIdentity,
@@ -80,8 +82,9 @@ export function readRemoteProjectSelection(record: ConflictRecord): RemoteProjec
       || selection.ownerUserId !== record.ownerUserId || selection.projectId !== record.projectId
       || selection.ownerUserId !== handoff.ownerUserId || selection.projectId !== handoff.projectId
       || selection.actionId !== handoff.actionId || selection.operationId !== handoff.operationId
-      || createProjectConflictRecordFingerprint(restoreProjectArchiveUndefined(selection.reservationConflictRecord,
-        selection.reservationConflictUndefinedPaths)) !== handoff.conflictFingerprint
+      || !matchesProjectConflictRecordFingerprint(handoff.conflictFingerprint,
+        restoreProjectArchiveUndefined(selection.reservationConflictRecord,
+          selection.reservationConflictUndefinedPaths))
       || selection.selectedProject?.id !== record.projectId || selection.localProjectAtSelection?.id !== record.projectId
       || !Array.isArray(selection.selectedProject.tasks) || !Array.isArray(selection.selectedProject.connections)
       || !projectConflictResolutionEvidence({ ...selection, payloadDigest: handoff.payloadDigest })
@@ -220,5 +223,6 @@ export async function settleRemoteProjectSelection(
 function sameSelection(record: ConflictRecord, identity: ProjectConflictLocalHandoffIdentity): boolean {
   const parsed = readRemoteProjectSelection(record);
   return !!parsed && parsed.actionId === identity.actionId && parsed.operationId === identity.operationId
-    && parsed.payloadDigest === identity.payloadDigest && parsed.conflictFingerprint === identity.conflictFingerprint;
+    && areProjectConflictDigestsEquivalent(parsed.payloadDigest, identity.payloadDigest)
+    && areProjectConflictDigestsEquivalent(parsed.conflictFingerprint, identity.conflictFingerprint);
 }

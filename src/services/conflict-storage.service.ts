@@ -1,5 +1,11 @@
 import { assertConflictRecordCapacity, ConflictEvidenceCapacityError } from './conflict-storage-capacity.helpers';
 import { mergeConflictStorageSources } from './conflict-storage-source-merge.helpers';
+import {
+  archiveLegacyConflictDigestEvidence,
+  collectLegacyConflictDigestArchiveReferences,
+  readLegacyConflictDigestEvidenceForProject,
+  type LegacyConflictDigestEvidence,
+} from './conflict-legacy-digest-archive.helpers';
 /**
  * ConflictStorageService - 冲突数据持久化服务
  *
@@ -13,6 +19,7 @@ import { mergeConflictStorageSources } from './conflict-storage-source-merge.hel
 import { Injectable, inject, signal, computed, effect } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { AuthService } from './auth.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { AUTH_CONFIG } from '../config/auth.config';
 import {
   beginLocalBackupUiRestoreWriter,
@@ -40,6 +47,7 @@ import {
   advanceStoredConflictLocalHandoff,
   supersedeStaleStoredConflictLocalHandoff,
   deleteCompletedStoredConflictLocalHandoff,
+  compactLegacyConflictDigestEvidence,
   createProjectConflictRecordFingerprint,
   getConflictFallbackKey,
   getScopedConflictId,
@@ -47,6 +55,7 @@ import {
   mergeConflictOperationEvidence,
   mergeConflictRecords,
   persistStoredConflictLocalHandoffRequirement,
+  planLegacyConflictDigestCompaction,
   reserveStoredConflictLocalHandoff,
   resolveConflictOwnerUserId,
   toStoredConflictRecord,
@@ -112,6 +121,18 @@ class ConflictEvidenceFallbackAmbiguityError extends Error {
   }
 }
 
+class LegacyConflictDigestArchiveMissError extends Error {
+  constructor(readonly missingCount: number) {
+    super(`legacy conflict digest archive incomplete (${missingCount})`);
+    this.name = 'LegacyConflictDigestArchiveMissError';
+  }
+}
+
+interface ConflictCommitLegacyArchive {
+  knownKeys: ReadonlySet<string>;
+  archivedAt: string;
+}
+
 /** IDB 库存在性：只有列举成功且缺失才算 absent；失败为 unknown。 */
 async function databasePresence(
   factory: IDBFactory,
@@ -132,6 +153,9 @@ export class ConflictStorageService {
   private readonly loggerService = inject(LoggerService);
   private readonly logger = this.loggerService.category('ConflictStorage');
   private readonly authService = inject(AuthService);
+  private readonly sentryLazyLoader = inject(SentryLazyLoaderService, { optional: true });
+  private readonly reportedPersistenceFailures = new Map<string, number>();
+  private static readonly PERSISTENCE_FAILURE_REPORT_COOLDOWN_MS = 60_000;
   private db: IDBDatabase | null = null;
   private dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -299,8 +323,11 @@ export class ConflictStorageService {
     options: ConflictStorageMutationOptions = {},
   ): Promise<boolean> {
     const ownerUserId = record.ownerUserId ?? this.getCurrentOwnerUserId();
+    const archivedAt = new Date().toISOString();
     let existingRecord: StoredConflictRecord | null = null;
     let fallbackRecord: ConflictRecord | null = null;
+    let incomingRecord: ConflictRecord = record;
+    let legacyDigestCompactionApplied = false;
 
     try {
       const db = await this.getDb();
@@ -308,19 +335,35 @@ export class ConflictStorageService {
       fallbackRecord = this.fallbackLoadFromLocalStorage(record.projectId, ownerUserId, {
         bypassVisibility: true,
       });
+      const prepared = await this.prepareLegacyConflictDigestRecords(
+        [existingRecord, fallbackRecord, incomingRecord],
+        archivedAt,
+      );
+      if (!prepared.ok) return false;
+      legacyDigestCompactionApplied = prepared.knownKeys.size > 0;
+      existingRecord = prepared.records[0] as StoredConflictRecord | null;
+      fallbackRecord = prepared.records[1] as ConflictRecord | null;
+      incomingRecord = prepared.records[2] as ConflictRecord;
+
       const recoveredRecord = this.mergeConflictStorageSources(existingRecord, fallbackRecord);
       const mergedRecord = mergeConflictOperationEvidence(
         mergeConflictRecords(recoveredRecord, {
-          ...record,
+          ...incomingRecord,
           ownerUserId,
         }, options),
         existingRecord,
         fallbackRecord,
-        record,
+        incomingRecord,
       );
       assertConflictRecordCapacity(mergedRecord);
       const scopedRecord = toStoredConflictRecord(mergedRecord, ownerUserId);
-      const committed = await this.commitConflictRecord(db, scopedRecord, ownerUserId, options);
+      const committed = await this.commitConflictRecord(
+        db,
+        scopedRecord,
+        ownerUserId,
+        options,
+        { knownKeys: prepared.knownKeys, archivedAt },
+      );
 
       if (!committed) {
         throw new Error('保存冲突数据事务未提交');
@@ -332,21 +375,45 @@ export class ConflictStorageService {
         this.logger.warn('冲突证据达到容量预算，保留已有证据和原待同步动作，请导出安全包', {
           projectId: record.projectId, ownerUserId, byteLength: e.byteLength,
         });
+        this.reportPersistenceFailure(
+          'capacity',
+          record.projectId,
+          { byteLength: e.byteLength, legacyCompacted: legacyDigestCompactionApplied },
+        );
+        return false;
+      }
+      if (e instanceof LegacyConflictDigestArchiveMissError) {
+        this.logger.warn('冲突事务前像包含尚未归档的旧摘要，保留原记录等待下一轮迁移', {
+          projectId: record.projectId, ownerUserId, missingCount: e.missingCount,
+        });
+        this.reportPersistenceFailure(
+          'legacy-digest-archive',
+          record.projectId,
+          { missingCount: e.missingCount },
+        );
         return false;
       }
       this.logger.error('保存冲突数据时发生异常', e);
       fallbackRecord = this.fallbackLoadFromLocalStorage(record.projectId, ownerUserId, {
         bypassVisibility: true,
       }) ?? fallbackRecord;
+      const prepared = await this.prepareLegacyConflictDigestRecords(
+        [existingRecord, fallbackRecord, incomingRecord],
+        archivedAt,
+      );
+      if (!prepared.ok) return false;
+      existingRecord = prepared.records[0] as StoredConflictRecord | null;
+      fallbackRecord = prepared.records[1] as ConflictRecord | null;
+      incomingRecord = prepared.records[2] as ConflictRecord;
       const recoveredRecord = this.mergeConflictStorageSources(existingRecord, fallbackRecord);
       const mergedRecord = mergeConflictOperationEvidence(
         mergeConflictRecords(recoveredRecord, {
-          ...record,
+          ...incomingRecord,
           ownerUserId,
         }, options),
         existingRecord,
         fallbackRecord,
-        record,
+        incomingRecord,
       );
       // Capacity backpressure must not be bypassed by writing a second full mirror.
       try { assertConflictRecordCapacity(mergedRecord); } catch { return false; }
@@ -497,11 +564,111 @@ export class ConflictStorageService {
     });
   }
 
+  private async prepareLegacyConflictDigestRecords(
+    records: Array<ConflictRecord | StoredConflictRecord | null | undefined>,
+    archivedAt: string,
+  ): Promise<{
+    ok: boolean;
+    records: Array<ConflictRecord | StoredConflictRecord | null | undefined>;
+    knownKeys: Set<string>;
+  }> {
+    const plans = records.map(record => record
+      ? planLegacyConflictDigestCompaction(
+          record,
+          record.ownerUserId ?? this.getCurrentOwnerUserId(),
+          archivedAt,
+        )
+      : null);
+    const invalidCount = plans.reduce(
+      (count, plan) => count + (plan?.invalidEntries.length ?? 0),
+      0,
+    );
+    if (invalidCount > 0) {
+      this.logger.warn('旧冲突摘要归档校验失败，保留原始记录并拒绝写入', { invalidCount });
+      this.reportPersistenceFailure(
+        'legacy-digest-archive',
+        records.find(record => record?.projectId)?.projectId ?? 'unknown',
+        { invalidCount },
+      );
+      return { ok: false, records, knownKeys: new Set() };
+    }
+
+    const entries = new Map<string, LegacyConflictDigestEvidence>();
+    for (const plan of plans) {
+      for (const entry of plan?.archiveEntries ?? []) {
+        entries.set(`${entry.kind}:${entry.digest}`, entry);
+      }
+    }
+    const uniqueEntries = Array.from(entries.values());
+    if (uniqueEntries.length > 0
+      && !await archiveLegacyConflictDigestEvidence(uniqueEntries)) {
+      this.logger.warn('旧冲突摘要归档失败，保留原始记录并拒绝写入', {
+        entryCount: uniqueEntries.length,
+      });
+      this.reportPersistenceFailure(
+        'legacy-digest-archive',
+        records.find(record => record?.projectId)?.projectId ?? 'unknown',
+        { entryCount: uniqueEntries.length },
+      );
+      return { ok: false, records, knownKeys: new Set() };
+    }
+
+    return {
+      ok: true,
+      records: plans.map((plan, index) => plan ? plan.record : records[index]),
+      knownKeys: new Set(uniqueEntries.map(entry => `${entry.kind}:${entry.digest}`)),
+    };
+  }
+
+  private reportPersistenceFailure(
+    failureClass: 'capacity' | 'legacy-digest-archive',
+    projectId: string,
+    details: Record<string, unknown>,
+  ): void {
+    const now = Date.now();
+    const key = `${failureClass}:${projectId}`;
+    const last = this.reportedPersistenceFailures.get(key) ?? 0;
+    if (now - last < ConflictStorageService.PERSISTENCE_FAILURE_REPORT_COOLDOWN_MS) return;
+    if (this.reportedPersistenceFailures.size > 1000) {
+      for (const [entryKey, reportedAt] of this.reportedPersistenceFailures) {
+        if (now - reportedAt >= ConflictStorageService.PERSISTENCE_FAILURE_REPORT_COOLDOWN_MS) {
+          this.reportedPersistenceFailures.delete(entryKey);
+        }
+      }
+    }
+    this.reportedPersistenceFailures.set(key, now);
+    try {
+      this.sentryLazyLoader?.captureMessage('conflict_storage_failure', {
+        level: 'warning',
+        tags: { operation: 'conflictStorage', failureClass },
+        extra: details,
+      });
+    } catch {
+      // Observability must never block conflict persistence.
+    }
+  }
+
+  private async attachLegacyConflictDigestEvidence(record: ConflictRecord): Promise<ConflictRecord> {
+    if (record.legacyDigestEvidence && record.legacyDigestEvidence.length > 0) return record;
+    if (!record.ownerUserId || collectLegacyConflictDigestArchiveReferences(record).length === 0) {
+      return record;
+    }
+    const evidence = await readLegacyConflictDigestEvidenceForProject(record.ownerUserId, record.projectId);
+    if (evidence === null) {
+      throw new Error('旧冲突摘要归档读取失败');
+    }
+    return evidence.length > 0 ? { ...record, legacyDigestEvidence: evidence } : record;
+  }
+
   private commitConflictRecord(
     db: IDBDatabase,
     scopedRecord: StoredConflictRecord,
     ownerUserId: string,
     options: ConflictStorageMutationOptions = {},
+    legacyArchive: ConflictCommitLegacyArchive = {
+      knownKeys: new Set(),
+      archivedAt: new Date().toISOString(),
+    },
   ): Promise<boolean> {
     return new Promise<boolean>((resolve, reject) => {
       const transaction = db.transaction([STORE_NAME], 'readwrite');
@@ -514,8 +681,22 @@ export class ConflictStorageService {
       readRequest.onsuccess = () => {
         try {
           const current = readRequest.result as StoredConflictRecord | undefined;
+          let compactedCurrent = current;
+          if (current) {
+            const compacted = compactLegacyConflictDigestEvidence(
+              current,
+              legacyArchive.knownKeys,
+              legacyArchive.archivedAt,
+            );
+            if (compacted.missingKeys.length > 0) {
+              throw new LegacyConflictDigestArchiveMissError(compacted.missingKeys.length);
+            }
+            compactedCurrent = toStoredConflictRecord(compacted.record, ownerUserId);
+          }
           const next = toStoredConflictRecord(mergeConflictOperationEvidence(
-            mergeConflictRecords(current, scopedRecord, options), current, scopedRecord,
+            mergeConflictRecords(compactedCurrent, scopedRecord, options),
+            compactedCurrent,
+            scopedRecord,
           ), ownerUserId);
           assertConflictRecordCapacity(next);
           const request = store.put(next);
@@ -526,7 +707,8 @@ export class ConflictStorageService {
           };
         } catch (error) {
           this.logger.error('合并冲突数据失败，保留原事务状态', error);
-          if (error instanceof ConflictEvidenceCapacityError) reject(error);
+          if (error instanceof ConflictEvidenceCapacityError
+            || error instanceof LegacyConflictDigestArchiveMissError) reject(error);
           transaction.abort();
         }
       };
@@ -608,11 +790,13 @@ export class ConflictStorageService {
       let mergedRecord = this.mergeConflictStorageSources(visibleIndexedRecord, fallbackRecord);
 
       if (mergedRecord && fallbackRecord) {
-        await this.promoteFallbackRecordToIndexedDb(db, mergedRecord);
-        // Promotion may have raced with settlement. Project its durable result,
-        // not the pre-transaction snapshot that could still contain a handoff.
-        const current = await this.readStoredConflictRecord(db, projectId, this.getCurrentOwnerUserId());
-        mergedRecord = this.mergeConflictStorageSources(current, mergedRecord);
+        const promoted = await this.promoteFallbackRecordToIndexedDb(db, mergedRecord);
+        if (promoted !== null) {
+          // Promotion may have raced with settlement. Project its durable result,
+          // not the pre-transaction snapshot that could still contain a handoff.
+          const current = await this.readStoredConflictRecord(db, projectId, this.getCurrentOwnerUserId());
+          mergedRecord = this.mergeConflictStorageSources(current, promoted ?? mergedRecord);
+        }
       }
 
       return mergedRecord?.acknowledged && !options.includeResolved ? null : mergedRecord;
@@ -669,6 +853,13 @@ export class ConflictStorageService {
     }
     if (!fenceCurrent()) return { status: 'owner-changed' };
     if (!indexedDb && !fallback) return { status: 'not-found' };
+    try {
+      if (indexedDb) indexedDb = await this.attachLegacyConflictDigestEvidence(indexedDb);
+      if (fallback) fallback = await this.attachLegacyConflictDigestEvidence(fallback);
+    } catch {
+      return { status: 'storage-failed' };
+    }
+    if (!fenceCurrent()) return { status: 'owner-changed' };
     return { status: 'captured', indexedDb, fallback };
   }
 
@@ -757,7 +948,11 @@ export class ConflictStorageService {
   /**
    * 获取所有待处理的冲突
    */
-  async getAllConflicts(options: { includeResolved?: boolean; requireCompleteRead?: boolean } = {}): Promise<ConflictRecord[]> {
+  async getAllConflicts(options: {
+    includeResolved?: boolean;
+    requireCompleteRead?: boolean;
+    includeLegacyDigestEvidence?: boolean;
+  } = {}): Promise<ConflictRecord[]> {
     try {
       const db = await this.getDb();
 
@@ -799,21 +994,30 @@ export class ConflictStorageService {
       if (fallbackRecordsToPromote.length > 0) {
         await Promise.all(
           fallbackRecordsToPromote.map(async record => {
-            await this.promoteFallbackRecordToIndexedDb(db, record);
+            const promoted = await this.promoteFallbackRecordToIndexedDb(db, record);
+            if (promoted === null) return;
             const current = await this.readStoredConflictRecord(
               db, record.projectId, this.getCurrentOwnerUserId(),
             );
-            const merged = this.mergeConflictStorageSources(current, record);
+            const merged = this.mergeConflictStorageSources(current, promoted ?? record);
             if (merged) mergedRecords.set(record.projectId, merged);
           })
         );
       }
 
-      return Array.from(mergedRecords.values()).filter(record => options.includeResolved || !record.acknowledged);
+      const records = Array.from(mergedRecords.values())
+        .filter(record => options.includeResolved || !record.acknowledged);
+      if (!options.includeLegacyDigestEvidence) return records;
+      return await Promise.all(records.map(record => this.attachLegacyConflictDigestEvidence(record)));
     } catch (e) {
       this.logger.error('读取所有冲突数据时发生异常', e);
       if (options.requireCompleteRead) throw e;
-      return this.getAllLocalStorageFallback().filter(record => options.includeResolved || !record.acknowledged);
+      const fallbackRecords = this.getAllLocalStorageFallback()
+        .filter(record => options.includeResolved || !record.acknowledged);
+      if (!options.includeLegacyDigestEvidence) return fallbackRecords;
+      return await Promise.all(
+        fallbackRecords.map(record => this.attachLegacyConflictDigestEvidence(record)),
+      );
     }
   }
 
@@ -1048,7 +1252,10 @@ export class ConflictStorageService {
     return getConflictFallbackKey(projectId, ownerUserId, this.FALLBACK_KEY_PREFIX);
   }
 
-  private async promoteFallbackRecordToIndexedDb(db: IDBDatabase, record: ConflictRecord): Promise<void> {
+  private async promoteFallbackRecordToIndexedDb(
+    db: IDBDatabase,
+    record: ConflictRecord,
+  ): Promise<ConflictRecord | null> {
     const ownerUserId = this.resolveLegacyConflictOwnerUserId(record);
     return this.runConflictWriter(
       ownerUserId,
@@ -1059,25 +1266,38 @@ export class ConflictStorageService {
   private async promoteFallbackRecordToIndexedDbUntracked(
     db: IDBDatabase,
     record: ConflictRecord,
-  ): Promise<void> {
+  ): Promise<ConflictRecord | null> {
     const ownerUserId = this.resolveLegacyConflictOwnerUserId(record);
-    const scopedRecord = toStoredConflictRecord(record, ownerUserId);
+    const archivedAt = new Date().toISOString();
+    const prepared = await this.prepareLegacyConflictDigestRecords([record], archivedAt);
+    if (!prepared.ok) return null;
+    const compactedRecord = prepared.records[0] as ConflictRecord;
+    const scopedRecord = toStoredConflictRecord(compactedRecord, ownerUserId);
 
     try {
       // A fallback read is only a candidate preimage. Use the same atomic merge
       // as saves, and clear the mirror only after transaction.oncomplete.
-      if (!await this.commitConflictRecord(db, scopedRecord, ownerUserId)) return;
+      if (!await this.commitConflictRecord(
+        db,
+        scopedRecord,
+        ownerUserId,
+        {},
+        { knownKeys: prepared.knownKeys, archivedAt },
+      )) return null;
 
-      this.clearLocalStorageFallback(record.projectId, {
+      this.clearLocalStorageFallback(compactedRecord.projectId, {
         ownerUserId,
         includeLegacyKey: ownerUserId === LEGACY_UNKNOWN_OWNER_USER_ID,
       });
+      return compactedRecord;
     } catch (error) {
       this.logger.warn('迁移 fallback 冲突到 IndexedDB 失败', {
-        projectId: record.projectId,
+        projectId: compactedRecord.projectId,
         ownerUserId,
         error,
       });
+      // eslint-disable-next-line no-restricted-syntax -- null keeps the fallback mirror in place after a failed promotion.
+      return null;
     }
   }
 

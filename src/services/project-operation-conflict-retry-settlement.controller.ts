@@ -11,7 +11,8 @@ import type {
   LocalHandoffTransitionInput,
 } from './action-queue-held-action.controller';
 import {
-  createProjectConflictRecordFingerprint,
+  areProjectConflictDigestsEquivalent,
+  matchesProjectConflictRecordFingerprint,
   type AdvanceProjectConflictLocalHandoffInput,
   type PersistProjectConflictLocalHandoffRequirementInput,
   type ProjectConflictLocalHandoffMutationResult,
@@ -22,6 +23,8 @@ import {
 import { applyPendingProjectActionsToSnapshot } from './user-session-pending-project-actions.helpers';
 import type { LocalBackupUiRestoreWriterContinuation } from './local-backup-ui-restore-writer-quiescence.service';
 import { createDerivedSyncOperationId } from '../utils/sync-operation-id';
+import { isCompactConflictDigest } from './conflict-legacy-digest-archive.helpers';
+import { sha256DigestUtf8 } from '../utils/sha256';
 
 export interface ProjectConflictRetrySettlementInput extends LocalHandoffIdentity {
   sessionGeneration: number;
@@ -43,8 +46,21 @@ export function createProjectConflictHandoffReservationId(
   );
 }
 
-export function createProjectConflictHandoffPayloadDigest(payload: ProjectPayload): string {
+function createLegacyProjectConflictHandoffPayloadDigest(payload: ProjectPayload): string {
   return stableStringify(payload);
+}
+
+export function createProjectConflictHandoffPayloadDigest(payload: ProjectPayload): string {
+  return sha256DigestUtf8(createLegacyProjectConflictHandoffPayloadDigest(payload));
+}
+
+export function matchesProjectConflictHandoffPayloadDigest(
+  value: string,
+  payload: ProjectPayload,
+): boolean {
+  return isCompactConflictDigest(value)
+    ? value === createProjectConflictHandoffPayloadDigest(payload)
+    : value === createLegacyProjectConflictHandoffPayloadDigest(payload);
 }
 
 export function isCanonicalProjectConflictHandoffAction(
@@ -83,8 +99,8 @@ function resolveProjectConflictHandoffCandidate(
     && handoff.projectId === action.entityId && handoff.actionId === action.id
     && handoff.operationId === action.operationId
     && conflictRecord.ownerUserId === ownerUserId && conflictRecord.projectId === action.entityId
-    && handoff.payloadDigest === createProjectConflictHandoffPayloadDigest(payload)
-    && handoff.conflictFingerprint === createProjectConflictRecordFingerprint(conflictRecord);
+    && matchesProjectConflictHandoffPayloadDigest(handoff.payloadDigest, payload)
+    && matchesProjectConflictRecordFingerprint(handoff.conflictFingerprint, conflictRecord);
   return baseIdentityMatches
     ? { action: action as QueuedAction<ProjectPayload>, payload, handoff, conflictRecord, reservationId }
     : null;
@@ -704,8 +720,8 @@ export class ActionQueueProjectConflictHandoffRecoveryController {
       && handoff.projectId === identity.projectId
       && handoff.actionId === identity.actionId
       && handoff.operationId === identity.operationId
-      && handoff.payloadDigest === identity.payloadDigest
-      && handoff.conflictFingerprint === identity.conflictFingerprint
+      && areProjectConflictDigestsEquivalent(handoff.payloadDigest, identity.payloadDigest)
+      && areProjectConflictDigestsEquivalent(handoff.conflictFingerprint, identity.conflictFingerprint)
       && handoff.state !== 'required'
       && handoff.reservationId === identity.reservationId
       && (!expectedSyncState || action.syncState === expectedSyncState);
