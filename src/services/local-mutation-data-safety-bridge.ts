@@ -87,7 +87,7 @@ export function isLocalMutationRecoveryStoreSnapshotForOwner(
  */
 export const LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET = Object.freeze({
   ...CANONICAL_VALUE_BUDGET,
-  maxBytes: 128 * 1024 * 1024,
+  maxBytes: 256 * 1024 * 1024,
 });
 
 async function digest(value: unknown): Promise<string> {

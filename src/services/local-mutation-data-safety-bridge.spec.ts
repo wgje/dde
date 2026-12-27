@@ -42,7 +42,7 @@ async function exported() {
 }
 describe('real DataSafety export of prepared mutation evidence', () => {
   it('uses a bounded digest budget large enough for a complete recovery export', () => {
-    expect(LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET.maxBytes).toBe(128 * 1024 * 1024);
+    expect(LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET.maxBytes).toBe(256 * 1024 * 1024);
     expect(LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET.maxBytes).toBeGreaterThan(CANONICAL_VALUE_BUDGET.maxBytes);
   });
   it.each([42, [['missing', 'leaf']], [['journal'], ['journal']]])('retains malformed imported undefined paths without blocking export: %j', async paths => {
