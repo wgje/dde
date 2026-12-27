@@ -1,5 +1,5 @@
 import { mergeQueueBackupLocalMutationJournalRows, queueBackupLocalMutationEntryRow, queueBackupLocalMutationEntryRowPrefix } from './queue-backup-local-mutation-entry-store';
-import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { CANONICAL_VALUE_BUDGET, canonicalizePersistedValue, canonicalizeValueWithBudget } from './action-queue-identity.helpers';
 import { projectArchiveJsonValue, projectArchiveUndefinedPaths, restoreProjectArchiveUndefined } from './project-conflict-archive-json.helpers';
 import { localMutationPersistedTypes, restoreLocalMutationPersistedTypes, type LocalMutationPersistedType } from './local-mutation-recovery-json.helpers';
 import { SnapshotDurableAuthority, type SnapshotOwnerExport } from './offline-snapshot-durable-authority';
@@ -79,8 +79,23 @@ export function isLocalMutationRecoveryStoreSnapshotForOwner(
     && new Set(expectedWrites.map(row => (row as { id: string }).id)).size === expectedWrites.length
   );
 }
+/**
+ * Full recovery exports include the complete owner-scoped snapshot authority.
+ * That history can legitimately exceed the generic 64 MiB identity budget while
+ * still being a valid local backup, so the digest keeps the same canonical
+ * encoding but uses a larger bounded budget for this explicit export path.
+ */
+export const LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET = Object.freeze({
+  ...CANONICAL_VALUE_BUDGET,
+  maxBytes: 128 * 1024 * 1024,
+});
+
 async function digest(value: unknown): Promise<string> {
-  const bytes = new TextEncoder().encode(canonicalizePersistedValue(value));
+  const bytes = new TextEncoder().encode(canonicalizeValueWithBudget(
+    value,
+    'persisted',
+    LOCAL_MUTATION_RECOVERY_DIGEST_BUDGET,
+  ));
   const result = await crypto.subtle.digest('SHA-256', bytes);
   return `sha256:${Array.from(new Uint8Array(result), byte => byte.toString(16).padStart(2, '0')).join('')}`;
 }
