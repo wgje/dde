@@ -38,6 +38,10 @@ import {
   type DurableLocalWriteReason,
 } from '../../../../services/durable-local-write-failure-telemetry';
 import { RetryQueueRunnerLayer } from './retry-queue-runner.service';
+import {
+  matchesRetryQueuePendingUnknownOutcomeFence,
+  type RetryQueuePendingUnknownOutcomeFence,
+} from './retry-queue-pending-unknown-outcome-fence';
 
 type RetryQueueLocalStorageEnvelope = { version: number; items: PersistedRetryQueueItem[]; savedAt: number; idbFallbackProof?: unknown };
 type RetryQueueIdbFallbackProof = { version: 1; ownerUserId: string; savedAt: number; itemCount: number; snapshotDigest: string; recordedAt: number };
@@ -434,6 +438,24 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     return { clean: raw, dirtyKeys: [] };
   }
 
+  protected override async readPersistedUnknownOutcomeMarkerFromStorage(
+    fence: RetryQueuePendingUnknownOutcomeFence,
+  ): Promise<boolean> {
+    if (fence.ownerUserId !== this.getCurrentOwnerUserId()) return false;
+    const matches = (item: PersistedRetryQueueItem | RetryQueueItem): boolean =>
+      matchesRetryQueuePendingUnknownOutcomeFence(item as RetryQueueItem, fence)
+      && item.lastFailure?.remoteOutcome === 'unknown';
+    const envelope = this.readLocalStorageEnvelope({ logErrors: false });
+    if (envelope && Array.isArray(envelope.items) && envelope.items.some(matches)) return true;
+    try {
+      const db = await this.initDb();
+      if (!db) return false;
+      const items = await this.loadFromIdb(db);
+      return items !== null && items.some(matches);
+    } catch {
+      return false;
+    }
+  }
   protected readRawLocalStorageItemsForPendingConfirmation(): PersistedRetryQueueItem[] | null {
     if (typeof localStorage === 'undefined') return null;
     const raw = localStorage.getItem(this.STORAGE_KEY);
@@ -760,13 +782,21 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       const db = await this.initDb();
       const hasPendingRemovalReadback = (pendingRemovalIds?.size ?? 0) > 0
         || pendingRemovalTokens.size > 0;
+      const previousDurableOperations = new Map(this.durableOperationByQueueId);
+      const previousDurablePayloads = new Map(this.durablePayloadByQueueId);
 
       if (db) {
+        if (!this.isOwnerSessionCurrent(mirrorRecoverySession)) {
+          reportFailure?.({ stage: 'queue-persist', reason: 'owner-stale' });
+          return false;
+        }
         const fallbackSnapshot = this.readIdbFallbackEnvelopeSnapshot();
-        const previousDurableOperations = new Map(this.durableOperationByQueueId);
-        const previousDurablePayloads = new Map(this.durablePayloadByQueueId);
         const saveCapture: RetryQueueIdbSaveCapture = { verifyRemovalWrite: hasPendingRemovalReadback };
         const success = await this.saveToIdb(db, saveCapture, reportFailure);
+        if (!this.isOwnerSessionCurrent(mirrorRecoverySession)) {
+          reportFailure?.({ stage: 'queue-persist', reason: 'owner-stale' });
+          return false;
+        }
         if (success) {
           // Record the transaction's committed observation before any later await.
           // Readback can fail after a concurrent commit, but that must not erase what
@@ -794,12 +824,17 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
             mirrorRecoverySession.ownerUserId === pendingOwnerUserId
               ? { tokens: pendingRemovalTokens, session: mirrorRecoverySession }
               : undefined,
+            pendingOwnerUserId,
           );
           if (hasPendingRemovalReadback && (!mirrorSaved
             || !this.verifyLocalStorageRemovalReadback(
               pendingRemovalIds,
               pendingRemovalTokens,
-              { pendingOwnerUserId },
+              {
+                pendingOwnerUserId,
+                previousDurableOperations,
+                previousDurablePayloads,
+              },
               reportFailure,
             ))) {
             return false;
@@ -828,7 +863,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         if (hasPendingRemovalReadback && !this.verifyLocalStorageRemovalReadback(
           pendingRemovalIds,
           pendingRemovalTokens,
-          { requireEnvelope: true, pendingOwnerUserId },
+          {
+            requireEnvelope: true,
+            pendingOwnerUserId,
+            previousDurableOperations,
+            previousDurablePayloads,
+          },
           reportFailure,
         )) {
           return false;
@@ -838,8 +878,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
           return false;
         }
         this.rememberRawRowProvenance(this.getPersistedItems(), this.getPersistedItems());
-      }
-      return saved;
+      }      return saved;
     } catch (e) {
       if (e instanceof RetryQueueStorageIdentityConflictError
         || e instanceof RetryQueueDurablePredecessorMissingError
@@ -907,18 +946,95 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       tokens: ReadonlyMap<string, number>;
       session: { ownerUserId: string; epoch: number };
     },
+    pendingOwnerUserId: string = this.getCurrentOwnerUserId(),
   ): boolean {
+    if (pendingOwnerUserId !== this.getCurrentOwnerUserId()) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'owner-stale' });
+      return false;
+    }
+    const hasPendingRemovalReadback = (pendingRemovalIds?.size ?? 0) > 0
+      || (recovery?.tokens.size ?? 0) > 0;
     const rawPreimage = recovery?.tokens.size && typeof localStorage !== 'undefined'
       ? localStorage.getItem(this.STORAGE_KEY)
       : null;
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
+    if (!envelope) return true;
+    if (hasPendingRemovalReadback && !this.validateStorageQueueIds(envelope.items as RetryQueueItem[])) {
+      reportFailure?.({
+        stage: 'storage-readback',
+        reason: 'readback-mismatch',
+        failurePath: 'retry-queue.mirror-envelope-unreadable',
+      });
+      return false;
+    }
+    const lifecycleDrifted = hasPendingRemovalReadback && this.hasLifecycleDriftedPendingRemoval(
+      envelope.items,
+      recovery?.tokens,
+      pendingOwnerUserId,
+      previousDurableOperations,
+      previousDurablePayloads,
+    );
+    if (lifecycleDrifted) {
+      reportFailure?.({
+        stage: 'storage-readback',
+        reason: 'readback-mismatch',
+        failurePath: 'retry-queue.mirror-removal-lifecycle-drift',
+      });
+      return false;
+    }
     // A proof that is still unresolved, or was replaced by a concurrent writer,
     // is evidence and must not be overwritten by this IDB success path.
-    if (!envelope || envelope.idbFallbackProof !== undefined) return true;
-    if ((recovery?.tokens.size || pendingRemovalIds?.size) && !this.validateStorageQueueIds(envelope.items)) return true;
-    if (!this.localStorageMirrorMatchesObservedPredecessor(
-      envelope, previousDurableOperations, previousDurablePayloads,
-    )) {
+    if (envelope.idbFallbackProof !== undefined) {
+      if (!hasPendingRemovalReadback) return true;
+      const fallback = this.readIdbFallbackEnvelopeSnapshot(pendingOwnerUserId);
+      if (!fallback) {
+        reportFailure?.({
+          stage: 'storage-readback',
+          reason: 'corrupt-metadata',
+          failurePath: 'retry-queue.mirror-fallback-proof-invalid',
+        });
+        return false;
+      }
+      const retained = this.hasRetainedPendingRemoval(
+        envelope.items,
+        pendingRemovalIds,
+        recovery?.tokens,
+        pendingOwnerUserId,
+      );
+      if (!retained) return true;
+      const pendingTokens = this.collectPendingLocalRemovalTokens(
+        recovery?.tokens,
+        pendingOwnerUserId,
+      );
+      const onlyPendingTargets = envelope.items.every(item =>
+        this.isPendingOwnerRemovalItem(item, pendingRemovalIds, pendingOwnerUserId)
+        || pendingTokens.some(token => this.pendingRemovalTokenMatchesItem(token, item)));
+      if (!onlyPendingTargets) {
+        reportFailure?.({
+          stage: 'storage-readback',
+          reason: 'readback-mismatch',
+          failurePath: 'retry-queue.mirror-removal-retained',
+        });
+        return false;
+      }
+      const refreshed = this.saveToLocalStorage({
+        allowExpectedSupersession: true,
+        allowCurrentDurableSupersession: true,
+        expectedPredecessorPayloads: previousDurablePayloads,
+        pendingRemovalIds,
+        clearIdbFallbackProof: true,
+      }, reportFailure);
+      if (refreshed && this.getPersistedItems().length === 0 && typeof localStorage !== 'undefined') {
+        localStorage.removeItem(this.STORAGE_KEY);
+        this.rememberLocalStorageObservedPreimage([]);
+      }
+      return refreshed;
+    }
+
+    const predecessorMatches = this.localStorageMirrorMatchesObservedPredecessor(
+      envelope, previousDurableOperations, previousDurablePayloads, pendingOwnerUserId,
+    );
+    if (!predecessorMatches) {
       if (!recovery || rawPreimage === null || !this.isOwnerSessionCurrent(recovery.session)
         || localStorage.getItem(this.STORAGE_KEY) !== rawPreimage
         || !this.canResumeInterruptedMirrorRemoval(
@@ -928,11 +1044,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         || !this.isOwnerSessionCurrent(recovery.session)
         || localStorage.getItem(this.STORAGE_KEY) !== rawPreimage) {
         if (this.hasRetainedPendingRemoval(
-          envelope.items, pendingRemovalIds, recovery?.tokens,
-          recovery?.session.ownerUserId ?? this.getCurrentOwnerUserId(),
+          envelope.items,
+          pendingRemovalIds,
+          recovery?.tokens,
+          recovery?.session.ownerUserId ?? pendingOwnerUserId,
         )) {
           reportFailure?.({
-            stage: 'storage-readback', reason: 'readback-mismatch',
+            stage: 'storage-readback',
+            reason: 'readback-mismatch',
             failurePath: 'retry-queue.mirror-predecessor-diverged',
           });
           return false;
@@ -948,6 +1067,64 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       expectedPredecessorPayloads: previousDurablePayloads,
       pendingRemovalIds,
     }, reportFailure);
+  }
+
+  private hasLifecycleDriftedPendingRemoval(
+    items: ReadonlyArray<PersistedRetryQueueItem | RetryQueueItem>,
+    pendingRemovalTokens: ReadonlyMap<string, number> | undefined,
+    pendingOwnerUserId: string,
+    previousDurableOperations: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>,
+    previousDurablePayloads: ReadonlyMap<string, string | null>,
+  ): boolean {
+    const pendingByOwner = new Map<string, Set<string>>();
+    const addPending = (ownerUserId: string, queueId: string): void => {
+      const bucket = pendingByOwner.get(ownerUserId) ?? new Set<string>();
+      bucket.add(queueId);
+      pendingByOwner.set(ownerUserId, bucket);
+    };
+    for (const token of this.collectPendingLocalRemovalTokens(pendingRemovalTokens, pendingOwnerUserId)) {
+      addPending(token.ownerUserId, token.queueId);
+    }
+    if (pendingByOwner.size === 0) return false;
+    for (const raw of items) {
+      if (!raw || typeof raw !== 'object') continue;
+      const ownerUserId = this.resolveItemOwnerUserId(raw as RetryQueueItem);
+      if (!pendingByOwner.get(ownerUserId)?.has(raw.id)) continue;
+      const candidate = raw as RetryQueueItem;
+      if (this.isRetryQueueItemLocallyRemoved(candidate)) continue;
+      const key = this.tryGetQueueOperationKey(candidate);
+      if (!key) return true;
+      const priorOperation = previousDurableOperations.get(key);
+      const priorPayload = previousDurablePayloads.get(key);
+      if (!priorOperation || priorPayload === undefined) continue;
+      const candidatePayload = this.canonicalRetryQueuePayload(candidate);
+      if (priorPayload === null || candidatePayload === null) return true;
+      if (this.durableOperationMatchesItem(priorOperation, candidate)
+        && priorPayload === candidatePayload) return true;
+    }
+    return false;
+  }
+
+  private hasAllFallbackItemsInDurableState(
+    snapshot: RetryQueueIdbFallbackEnvelopeSnapshot,
+    durableItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
+  ): boolean {
+    if (!this.validateStorageQueueIds(snapshot.envelope.items as RetryQueueItem[])
+      || !this.validateStorageQueueIds(durableItems as RetryQueueItem[])) return false;
+    const durableById = new Map(durableItems.map(item => [item.id, item]));
+    for (const item of snapshot.envelope.items) {
+      if (this.isRetryQueueItemLocallyRemoved(item as RetryQueueItem)) continue;
+      const durable = durableById.get(item.id);
+      if (!durable) return false;
+      try {
+        const expected = buildStrictJsonMirrorSignature(this.minifyItem(item as RetryQueueItem));
+        const actual = buildStrictJsonMirrorSignature(this.minifyItem(durable as RetryQueueItem));
+        if (expected !== actual) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
   }
 
   private canResumeInterruptedMirrorRemoval(
@@ -988,7 +1165,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     // Allow only exact old rows covered by the still-pending removal fence.
     // Other owner rows and divergent operation or payload versions stay intact.
     if (retained.length === 0 || !this.localStorageMirrorMatchesObservedPredecessor(
-      { ...envelope, items }, previousDurableOperations, previousDurablePayloads,
+      { ...envelope, items }, previousDurableOperations, previousDurablePayloads, ownerUserId,
     )) return null;
     return retained;
   }
@@ -997,8 +1174,8 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     envelope: RetryQueueLocalStorageEnvelope,
     previousDurableOperations: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>,
     previousDurablePayloads: ReadonlyMap<string, string | null>,
+    ownerUserId: string = this.getCurrentOwnerUserId(),
   ): boolean {
-    const ownerUserId = this.getCurrentOwnerUserId();
     const expectedKeys = new Set([...previousDurableOperations.keys()].filter(key =>
       key.startsWith(`${ownerUserId}\u0000`),
     ));
@@ -1443,9 +1620,11 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       const existingProof = this.parseIdbFallbackProof(
         this.readLocalStorageEnvelope({ logErrors: false })?.idbFallbackProof,
       );
-      const nextProof = options.unresolvedIdbFallback === true || existingProof
-        ? this.buildIdbFallbackProof(minifiedItems, savedAt)
-        : undefined;
+      const nextProof = options.clearIdbFallbackProof === true
+        ? undefined
+        : options.unresolvedIdbFallback === true || existingProof
+          ? this.buildIdbFallbackProof(minifiedItems, savedAt)
+          : undefined;
       const data: RetryQueueLocalStorageEnvelope = {
         version: this.VERSION,
         items: minifiedItems,
@@ -1469,6 +1648,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
 
       const verifyRemovalReadback = options.pendingRemovalIds !== undefined
         && options.pendingRemovalIds.size > 0;
+      const verifyEnvelopeReadback = options.verifyEnvelopeReadback === true || verifyRemovalReadback;
       if (verifyRemovalReadback && this.hasRetainedPendingOwnerRemoval(minifiedItems, options.pendingRemovalIds)) {
         effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch',
           failurePath: 'retry-queue.mirror-removal-retained' });
@@ -1476,7 +1656,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
         return false;
       }
       localStorage.setItem(this.STORAGE_KEY, json);
-      if (verifyRemovalReadback && localStorage.getItem(this.STORAGE_KEY) !== json) {
+      if (verifyEnvelopeReadback && localStorage.getItem(this.STORAGE_KEY) !== json) {
         // A different tab may have written since setItem. It owns the observed bytes.
         effectiveReportFailure({ stage: 'storage-readback', reason: 'readback-mismatch',
           failurePath: 'retry-queue.mirror-write-byte-mismatch' });
@@ -2366,10 +2546,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     return { version: 1, ownerUserId: this.getCurrentOwnerUserId(), savedAt, itemCount: items.length, snapshotDigest: this.computeRetryQueueItemDigest(items), recordedAt: Date.now() };
   }
 
-  private readIdbFallbackEnvelopeSnapshot(): RetryQueueIdbFallbackEnvelopeSnapshot | null {
+  private readIdbFallbackEnvelopeSnapshot(
+    expectedOwnerUserId: string = this.getCurrentOwnerUserId(),
+  ): RetryQueueIdbFallbackEnvelopeSnapshot | null {
     const envelope = this.readLocalStorageEnvelope({ logErrors: false });
     const proof = this.parseIdbFallbackProof(envelope?.idbFallbackProof);
-    if (!envelope || !proof || proof.ownerUserId !== this.getCurrentOwnerUserId()) return null;
+    if (!envelope || !proof || proof.ownerUserId !== expectedOwnerUserId) return null;
     const envelopeItemsDigest = this.computeRetryQueueItemDigest(envelope.items);
     if (proof.savedAt !== envelope.savedAt || proof.itemCount !== envelope.items.length) return null;
     if (proof.snapshotDigest !== envelopeItemsDigest) return null;
@@ -2453,6 +2635,14 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       this.logger.warn(`RetryQueue unresolved IDB fallback ${phase}后回读不一致，保留 localStorage proof`, { ownerUserId: snapshot.proof.ownerUserId });
       return;
     }
+    if (snapshot.proof.ownerUserId !== this.getCurrentOwnerUserId()) {
+      this.logger.warn(`RetryQueue unresolved IDB fallback ${phase}后 owner 已切换，保留 localStorage proof`, { ownerUserId: snapshot.proof.ownerUserId });
+      return;
+    }
+    if (!this.hasAllFallbackItemsInDurableState(snapshot, reloadedItems)) {
+      this.logger.warn(`RetryQueue unresolved IDB fallback ${phase}后仍有未进入 IDB 的独立行，保留 localStorage proof`, { ownerUserId: snapshot.proof.ownerUserId });
+      return;
+    }
     this.replaceIdbFallbackEnvelopeIfCurrent(snapshot, reloadedItems);
   }
 
@@ -2461,6 +2651,7 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     durableItems: Array<PersistedRetryQueueItem | RetryQueueItem>,
   ): void {
     if (typeof localStorage === 'undefined') return;
+    if (snapshot.proof.ownerUserId !== this.getCurrentOwnerUserId()) return;
     if (!this.validateStorageQueueIds(durableItems as RetryQueueItem[])
       || durableItems.some(item => buildMutationFingerprint(item as RetryQueueItem) === null)) {
       this.logger.warn('RetryQueue fallback proof 清理会丢失不可证明载荷，保留原 proof 与镜像');
@@ -2600,7 +2791,12 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
   private verifyLocalStorageRemovalReadback(
     pendingRemovalIds?: ReadonlySet<string>,
     pendingRemovalTokens?: ReadonlyMap<string, number>,
-    options: { requireEnvelope?: boolean; pendingOwnerUserId?: string } = {},
+    options: {
+      requireEnvelope?: boolean;
+      pendingOwnerUserId?: string;
+      previousDurableOperations?: ReadonlyMap<string, RetryQueueDurableOperationIdObservation>;
+      previousDurablePayloads?: ReadonlyMap<string, string | null>;
+    } = {},
     reportFailure?: RetryQueuePersistenceFailureReporter,
   ): boolean {
     const pendingRemovalCount = (pendingRemovalIds?.size ?? 0)
@@ -2627,6 +2823,28 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
       return false;
     }
     const pendingOwnerUserId = options.pendingOwnerUserId ?? this.getCurrentOwnerUserId();
+    if (pendingOwnerUserId !== this.getCurrentOwnerUserId()) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'owner-stale' });
+      return false;
+    }
+    if (envelope.idbFallbackProof !== undefined
+      && !this.readIdbFallbackEnvelopeSnapshot(pendingOwnerUserId)) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'corrupt-metadata',
+        failurePath: 'retry-queue.mirror-fallback-proof-invalid' });
+      return false;
+    }
+    const lifecycleDrifted = this.hasLifecycleDriftedPendingRemoval(
+      envelope.items,
+      pendingRemovalTokens,
+      pendingOwnerUserId,
+      options.previousDurableOperations ?? new Map(),
+      options.previousDurablePayloads ?? new Map(),
+    );
+    if (lifecycleDrifted) {
+      reportFailure?.({ stage: 'storage-readback', reason: 'readback-mismatch',
+        failurePath: 'retry-queue.mirror-removal-lifecycle-drift' });
+      return false;
+    }
     if (this.hasRetainedPendingRemoval(
       envelope.items,
       pendingRemovalIds,
@@ -2643,7 +2861,6 @@ export abstract class RetryQueueStorageLayer extends RetryQueueRunnerLayer {
     }
     return true;
   }
-
   private collectPendingLocalRemovalTokens(
     pendingRemovalTokens: ReadonlyMap<string, number> | undefined,
     pendingOwnerUserId: string,

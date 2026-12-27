@@ -203,8 +203,8 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
       return;
     }
 
-    this.saveToLocalStorageForStoragePressure(undefined, reportStorageRecoveryFailure);
-    if (!this.queuePressure()) {
+    const recovered = this.saveToLocalStorageForStoragePressure(undefined, reportStorageRecoveryFailure);
+    if (recovered && !this.queuePressure()) {
       this.safeCapacityInfo('存储压力已恢复，重试队列重新开放入队', { pressureReason });
     }
   }
@@ -237,6 +237,7 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
     const options = {
       unresolvedIdbFallback: true,
       applyLocallyRemoved: false,
+      verifyEnvelopeReadback: true,
       pendingRemovalIds: this.capturePendingLocalRemovalIds(),
     };
     if (!reportFailure) return this.saveToLocalStorage(options, () => undefined);
@@ -251,10 +252,12 @@ export abstract class RetryQueueCapacityLayer extends RetryQueueItemsLayer {
     const probeKey = `${this.STORAGE_KEY}.probe`;
     try {
       localStorage.setItem(probeKey, '1');
-      localStorage.removeItem(probeKey);
+      if (localStorage.getItem(probeKey) !== '1') return false;
       return true;
     } catch {
       return false;
+    } finally {
+      try { localStorage.removeItem(probeKey); } catch { /* Probe cleanup must not mask writeability. */ }
     }
   }
 

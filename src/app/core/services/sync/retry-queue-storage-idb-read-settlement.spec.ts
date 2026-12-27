@@ -198,6 +198,44 @@ describe('RetryQueue IndexedDB read settlement', () => {
     expect(localStorage.getItem('nanoflow.retry-queue')).toBe(replacementRaw);
     expect(readEnvelope()).toHaveProperty('idbFallbackProof');
   });
+
+  it('does not settle after the owner changes while IndexedDB save is pending', async () => {
+    const harness = ownHarness();
+    expect(harness.service.add('task', 'upsert', createTask('owner-switch-save'), 'p-owner-switch-save')).toBe(true);
+    const storage = getStorageInternals(harness.service);
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>(resolve => { releaseSave = resolve; });
+    harness.initDbSpy.mockResolvedValue({} as IDBDatabase);
+    const saveToIdb = vi.spyOn(storage, 'saveToIdb').mockImplementation(async (_db, capture) => {
+      if (capture) capture.persistedDigest = 'pending-owner-switch';
+      await saveGate;
+      return true;
+    });
+    const persist = harness.service.persistNow();
+    await vi.waitFor(() => expect(saveToIdb).toHaveBeenCalledOnce());
+
+    harness.authServiceMock.currentUserId.mockReturnValue('other-user');
+    releaseSave();
+
+    await expect(persist).resolves.toBe(false);
+  });
+  it('does not write after the owner changes while IndexedDB initialization is pending', async () => {
+    const harness = ownHarness();
+    expect(harness.service.add('task', 'upsert', createTask('owner-switch'), 'p-owner-switch')).toBe(true);
+    const storage = getStorageInternals(harness.service);
+    let releaseDb!: (db: IDBDatabase) => void;
+    const pendingDb = new Promise<IDBDatabase>(resolve => { releaseDb = resolve; });
+    harness.initDbSpy.mockReturnValue(pendingDb);
+    const saveToIdb = vi.spyOn(storage, 'saveToIdb').mockResolvedValue(true);
+    const persist = harness.service.persistNow();
+    await flushMicrotasks();
+
+    harness.authServiceMock.currentUserId.mockReturnValue('other-user');
+    releaseDb({} as IDBDatabase);
+
+    await expect(persist).resolves.toBe(false);
+    expect(saveToIdb).not.toHaveBeenCalled();
+  });
 });
 
 function ownHarness(options: Parameters<typeof createRetryQueueServiceSpecHarness>[0] = {}) {

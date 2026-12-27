@@ -7,6 +7,7 @@ import { DisasterBackupLocalStateReader } from '../../../../services/disaster-ba
 import { createRetryQueueServiceSpecHarness, type RetryQueueServiceSpecHarness } from './retry-queue-service.spec-fixture';
 import { selectRetryQueueEntityWinner } from './retry-queue-item-selection';
 import { createBlackBoxEntry, createProject, createTask } from './retry-queue-test-data.spec-helpers';
+import { createRetryQueuePendingUnknownOutcomeFence } from './retry-queue-pending-unknown-outcome-fence';
 import type { RetryQueueItem } from './retry-queue.types';
 
 const RETRY_QUEUE_DB = 'nanoflow-retry-queue';
@@ -1117,6 +1118,251 @@ describe('RetryQueue storage to strict export mirror', () => {
     expect(harness.service.queuePressureReason()).toBe('storage_quota_exceeded');
   });
 
+  it('keeps a valid fallback proof and mirror-only row across an ordinary IDB save and reload', async () => {
+    const taskA = createTask(crypto.randomUUID());
+    const taskX = createTask(crypto.randomUUID());
+    const itemA = createItem(taskA.id, OLD_OPERATION, '2026-12-14T00:00:00.000Z', 'fallback-proof-a');
+    const itemX = createItem(taskX.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'fallback-proof-x');
+    itemA.createdAt = Date.now();
+    itemX.createdAt = Date.now();
+    await seedRetryQueueDb([itemA]);
+    writeLocalMirror([itemA]);
+
+    harness = await createLoadedHarness(1);
+    const internals = harness.service as unknown as {
+      saveToLocalStorage(options?: { unresolvedIdbFallback?: boolean }): boolean;
+    };
+    setMemoryQueue(harness.service, [itemA, itemX]);
+    expect(internals.saveToLocalStorage({ unresolvedIdbFallback: true })).toBe(true);
+    setMemoryQueue(harness.service, [itemA]);
+
+    await expect(harness.service.persistNow()).resolves.toBe(true);
+    const mirror = readLocalMirror();
+    expect(mirror.idbFallbackProof).toBeDefined();
+    expect(new Set(mirror.items.map(item => item.id))).toEqual(new Set([itemA.id, itemX.id]));
+
+    await harness.teardown();
+    harness = null;
+    harness = await createLoadedHarness(2);
+    expect(new Set(harness.service.getItems().map(item => item.id))).toEqual(new Set([itemA.id, itemX.id]));
+    expect(new Set((await readRetryQueueDb()).map(item => item.id))).toEqual(new Set([itemA.id, itemX.id]));
+  });
+
+  it('keeps pending removal fenced when the mirror has malformed or foreign fallback proof', async () => {
+    for (const mode of ['malformed', 'foreign'] as const) {
+      if (harness) {
+        await harness.teardown();
+        harness = null;
+      }
+      localStorage.clear();
+      await clearRetryQueueStore();
+      const taskA = createTask(crypto.randomUUID());
+      const taskB = createTask(crypto.randomUUID());
+      const taskX = createTask(crypto.randomUUID());
+      const itemA = createItem(taskA.id, OLD_OPERATION, '2026-12-14T00:00:00.000Z', 'proof-fence-a');
+      const itemB = createItem(taskB.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'proof-fence-b');
+      const itemX = createItem(taskX.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'proof-fence-x');
+      itemA.createdAt = Date.now();
+      itemB.createdAt = Date.now();
+      itemX.createdAt = Date.now();
+      await seedRetryQueueDb([itemA, itemB]);
+      writeLocalMirror([itemA, itemB]);
+      harness = await createLoadedHarness(2);
+      const internals = harness.service as unknown as {
+        computeRetryQueueItemDigest(items: unknown[]): string;
+        pendingLocallyRemovedRetryItemIds: Map<string, number>;
+      };
+      harness.service.removeByEntityId(taskB.id);
+      const savedAt = 12345;
+      const snapshotDigest = mode === 'foreign'
+        ? internals.computeRetryQueueItemDigest([itemA, itemX])
+        : 'not-a-valid-digest';
+      const proof = {
+        version: 1,
+        ownerUserId: mode === 'foreign' ? 'other-user' : OWNER,
+        savedAt,
+        itemCount: 2,
+        snapshotDigest,
+        recordedAt: 1,
+      };
+      localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+        version: 1,
+        items: [itemA, itemX],
+        savedAt,
+        idbFallbackProof: proof,
+      }));
+      const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+
+      await expect(harness.service.persistNow()).resolves.toBe(false);
+      expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+      expect(internals.pendingLocallyRemovedRetryItemIds.has(`${OWNER}\u0000${itemB.id}`)).toBe(true);
+    }
+  });
+
+  it('keeps pending removal fenced when a mirror row drifts only in lifecycle metadata', async () => {
+    const taskA = createTask(crypto.randomUUID());
+    const taskB = createTask(crypto.randomUUID());
+    const itemA = createItem(taskA.id, OLD_OPERATION, '2026-12-14T00:00:00.000Z', 'lifecycle-fence-a');
+    const itemB = createItem(taskB.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'lifecycle-fence-b');
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+    harness = await createLoadedHarness(2);
+    const internals = harness.service as unknown as {
+      pendingLocallyRemovedRetryItemIds: Map<string, number>;
+    };
+    harness.service.removeByEntityId(taskB.id);
+    const mirror = readLocalMirror();
+    const drifted = mirror.items.find(item => item.id === itemB.id);
+    expect(drifted).toBeDefined();
+    drifted!.createdAt = itemB.createdAt + 5_000;
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify(mirror));
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+
+    await expect(harness.service.persistNow()).resolves.toBe(false);
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(internals.pendingLocallyRemovedRetryItemIds.has(`${OWNER}\u0000${itemB.id}`)).toBe(true);
+  });
+
+  it('keeps storage pressure when the queue envelope write silently does nothing', async () => {
+    const task = createTask('pressure-silent-noop');
+    const item = createItem(task.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'pressure-silent-noop-item');
+    item.createdAt = Date.now();
+    await seedRetryQueueDb([item]);
+    writeLocalMirror([item]);
+    harness = await createLoadedHarness(1);
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+    const internals = harness.service as unknown as {
+      enterPressureMode(reason: string): void;
+      tryRecoverQueueFullPressure(force?: boolean): void;
+    };
+    internals.enterPressureMode('storage_quota_exceeded');
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const spy = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === 'nanoflow.retry-queue') return;
+      originalSetItem(key, value);
+    });
+
+    internals.tryRecoverQueueFullPressure(true);
+    spy.mockRestore();
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(harness.service.queuePressure()).toBe(true);
+    expect(harness.service.queuePressureReason()).toBe('storage_quota_exceeded');
+  });
+
+  it('keeps storage pressure when the queue envelope is overwritten before readback', async () => {
+    const task = createTask('pressure-overwrite');
+    const item = createItem(task.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'pressure-overwrite-item');
+    item.createdAt = Date.now();
+    await seedRetryQueueDb([item]);
+    writeLocalMirror([item]);
+    harness = await createLoadedHarness(1);
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+    const internals = harness.service as unknown as {
+      enterPressureMode(reason: string): void;
+      tryRecoverQueueFullPressure(force?: boolean): void;
+    };
+    internals.enterPressureMode('storage_quota_exceeded');
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const spy = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === 'nanoflow.retry-queue') {
+        originalSetItem(key, rawBefore!);
+        return;
+      }
+      originalSetItem(key, value);
+    });
+
+    internals.tryRecoverQueueFullPressure(true);
+    spy.mockRestore();
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(harness.service.queuePressure()).toBe(true);
+    expect(harness.service.queuePressureReason()).toBe('storage_quota_exceeded');
+  });
+
+  it('keeps storage pressure when the localStorage write probe does not read back', async () => {
+    const task = createTask('pressure-probe');
+    const item = createItem(task.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'pressure-probe-item');
+    item.createdAt = Date.now();
+    await seedRetryQueueDb([item]);
+    writeLocalMirror([item]);
+    harness = await createLoadedHarness(1);
+    const internals = harness.service as unknown as {
+      enterPressureMode(reason: string): void;
+      tryRecoverQueueFullPressure(force?: boolean): void;
+    };
+    internals.enterPressureMode('storage_quota_exceeded');
+    const originalSetItem = localStorage.setItem.bind(localStorage);
+    const spy = vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key === 'nanoflow.retry-queue.probe') return;
+      originalSetItem(key, value);
+    });
+
+    internals.tryRecoverQueueFullPressure(true);
+    spy.mockRestore();
+    expect(harness.service.queuePressure()).toBe(true);
+    expect(harness.service.queuePressureReason()).toBe('storage_quota_exceeded');
+  });
+  it('reads an unknown-outcome marker from IndexedDB when the localStorage mirror lags', async () => {
+    const task = createTask('idb-unknown-marker');
+    const item = createItem(task.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'idb-unknown-marker-item');
+    item.createdAt = Date.now();
+    item.lastFailure = {
+      errorType: 'TimeoutError',
+      message: 'remote outcome unknown',
+      recordedAt: Date.now(),
+      remoteOutcome: 'unknown',
+    };
+    await seedRetryQueueDb([item]);
+    writeLocalMirror([item]);
+    harness = await createLoadedHarness(1);
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify({ version: 1, items: [], savedAt: 1 }));
+    const fence = createRetryQueuePendingUnknownOutcomeFence(item, OWNER);
+    const internals = harness.service as unknown as {
+      readPersistedUnknownOutcomeMarkerFromStorage(markerFence: ReturnType<typeof createRetryQueuePendingUnknownOutcomeFence>): Promise<boolean>;
+    };
+
+    await expect(internals.readPersistedUnknownOutcomeMarkerFromStorage(fence)).resolves.toBe(true);
+  });
+  it('keeps a valid fallback proof when a pending removal coexists with an unrelated mirror-only row', async () => {
+    const taskA = createTask(crypto.randomUUID());
+    const taskB = createTask(crypto.randomUUID());
+    const taskX = createTask(crypto.randomUUID());
+    const itemA = createItem(taskA.id, OLD_OPERATION, '2026-12-14T00:00:00.000Z', 'mixed-proof-a');
+    const itemB = createItem(taskB.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'mixed-proof-b');
+    const itemX = createItem(taskX.id, CURRENT_OPERATION, '2026-12-14T00:00:00.000Z', 'mixed-proof-x');
+    itemA.createdAt = Date.now();
+    itemB.createdAt = Date.now();
+    itemX.createdAt = Date.now();
+    await seedRetryQueueDb([itemA, itemB]);
+    writeLocalMirror([itemA, itemB]);
+    harness = await createLoadedHarness(2);
+    const internals = harness.service as unknown as {
+      computeRetryQueueItemDigest(items: unknown[]): string;
+      pendingLocallyRemovedRetryItemIds: Map<string, number>;
+    };
+    harness.service.removeByEntityId(taskB.id);
+    const savedAt = 54321;
+    const items = [itemA, itemB, itemX];
+    localStorage.setItem('nanoflow.retry-queue', JSON.stringify({
+      version: 1,
+      items,
+      savedAt,
+      idbFallbackProof: {
+        version: 1,
+        ownerUserId: OWNER,
+        savedAt,
+        itemCount: items.length,
+        snapshotDigest: internals.computeRetryQueueItemDigest(items),
+        recordedAt: 1,
+      },
+    }));
+    const rawBefore = localStorage.getItem('nanoflow.retry-queue');
+
+    await expect(harness.service.persistNow()).resolves.toBe(false);
+    expect(localStorage.getItem('nanoflow.retry-queue')).toBe(rawBefore);
+    expect(internals.pendingLocallyRemovedRetryItemIds.has(`${OWNER}\u0000${itemB.id}`)).toBe(true);
+  });
   it('demonstrates that a different operation can be dropped by the existing entity winner', () => {
     const task = createTask('winner-entity');
     const oldItem = createItem(task.id, 'old-operation', '2026-12-14T00:00:00.000Z', 'old-winner');

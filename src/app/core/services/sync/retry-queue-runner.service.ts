@@ -20,6 +20,7 @@ import type {
 import { RetryQueueCircuitLayer } from './retry-queue-circuit.service';
 import { settleOrDeferUnknownOutcomeRetryItem } from './retry-queue-unknown-outcome.helpers';
 import { RetryQueueUnknownOutcomeFenceController } from './retry-queue-unknown-outcome-fence.controller';
+import type { RetryQueuePendingUnknownOutcomeFence } from './retry-queue-pending-unknown-outcome-fence';
 import { createRetryQueueSliceRuntime } from './retry-queue-slice-runtime.factory';
 import { logRetryQueueTerminalPreflightRemoval } from './retry-queue-preflight-logging.helpers';
 import { pushRetryQueueItem } from './retry-queue-item-dispatch.helpers';
@@ -79,7 +80,13 @@ export abstract class RetryQueueRunnerLayer extends RetryQueueCircuitLayer {
     warn: (message, data) => this.warn(message, data),
     info: (message, data) => this.logger.info(message, data),
     tryRecoverStoragePressure: () => this.tryRecoverQueueFullPressure(true),
+    hasPersistedUnknownOutcomeMarker: fence => this.readPersistedUnknownOutcomeMarkerFromStorage(fence),
   });
+  protected readPersistedUnknownOutcomeMarkerFromStorage(
+    _fence: RetryQueuePendingUnknownOutcomeFence,
+  ): Promise<boolean> {
+    return Promise.resolve(false);
+  }
   private readonly supersessionContinuation = new RetryQueueSupersessionContinuationController({
     decide: (item, lease) => this.handleActionQueueSupersessionBeforeReplay(item, lease), findPersistedItem: id => this.findPersistedItemByQueueId(id), getQueueViewGeneration: () => this.queueViewGeneration });
   private readonly runnerSuccess = new RetryQueueRunnerSuccessController({
