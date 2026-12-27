@@ -76,6 +76,9 @@ export function queuedActionToOfflineCommand(
     throw new Error('ActionQueue action is missing an entity id');
   }
   const payload = toJsonObject(action.payload);
+  const focusRecord = action.entityType === 'focus-session' ? payload['record'] : undefined;
+  const focusPredecessor = focusRecord !== undefined && isJsonObject(focusRecord)
+    ? focusRecord['baseOperationId'] : undefined;
   const sourceUserId = readSourceUserId(action.payload) ?? context.ownerUserId;
   return {
     source: 'action-queue',
@@ -95,7 +98,9 @@ export function queuedActionToOfflineCommand(
       },
       normalizedResultPatch: payload,
       projectId: readActionProjectId(payload),
-      baseUpdatedAt: readActionBaseUpdatedAt(payload),
+      baseUpdatedAt: readActionBaseUpdatedAt(payload, action.entityType === 'focus-session'),
+      dependencyOperationIds: typeof focusPredecessor === 'string' && focusPredecessor
+        ? [focusPredecessor] : undefined,
       operationId: action.operationId,
       idempotencyKey: action.operationId,
       status: queuedActionStatus(action),
@@ -186,10 +191,15 @@ function readActionProjectId(payload: JsonObject): string | undefined {
   return undefined;
 }
 
-function readActionBaseUpdatedAt(payload: JsonObject): string | null | undefined {
-  if (Object.prototype.hasOwnProperty.call(payload, 'baseUpdatedAt')) {
+function readActionBaseUpdatedAt(payload: JsonObject, focusSession: boolean): string | null | undefined {
+  if (Object.hasOwn(payload, 'baseUpdatedAt')) {
     const value = payload['baseUpdatedAt'];
-    return typeof value === 'string' ? value : value === null ? null : undefined;
+    return typeof value === 'string' || value === null ? value : undefined;
+  }
+  if (focusSession) {
+    const record = payload['record'];
+    const value = isJsonObject(record) ? record['baseUpdatedAt'] : undefined;
+    return typeof value === 'string' || value === null ? value : undefined;
   }
   for (const key of ['task', 'project', 'connection', 'entry']) {
     const nested = payload[key];
@@ -223,9 +233,14 @@ function toJsonValue(value: unknown): JsonValue {
   if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return value;
   }
-  if (Array.isArray(value)) return value.map(toJsonValue);
+  // Match the JSON queue/RPC boundary: absent object fields stay absent across reloads.
+  if (Array.isArray(value)) return Array.from(value, item => item === undefined ? null : toJsonValue(item));
   if (typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, nested]) => [key, toJsonValue(nested)]));
+    const entries: [string, JsonValue][] = [];
+    for (const [key, nested] of Object.entries(value)) {
+      if (nested !== undefined) entries.push([key, toJsonValue(nested)]);
+    }
+    return Object.fromEntries(entries);
   }
   return String(value);
 }

@@ -1,8 +1,11 @@
 package app.nanoflow.host
 
 import android.app.Application
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import androidx.test.core.app.ApplicationProvider
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -21,6 +24,21 @@ class NanoflowWidgetClickPendingIntentTest {
   private val context: Context = ApplicationProvider.getApplicationContext()
 
   @Test
+  fun `widget task is private bounded and separate from the desktop task`() {
+    val manager = context.packageManager
+    val widget = manager.getActivityInfo(ComponentName(context, NanoflowWidgetWorkspaceEntryActivity::class.java), PackageManager.GET_META_DATA)
+    val desktop = manager.getActivityInfo(ComponentName(context, NanoflowTwaLauncherActivity::class.java), PackageManager.GET_META_DATA)
+    assertEquals(ActivityInfo.LAUNCH_SINGLE_TASK, widget.launchMode)
+    assertTrue(widget.flags and ActivityInfo.FLAG_EXCLUDE_FROM_RECENTS != 0)
+    assertFalse(widget.exported)
+    assertNotEquals(desktop.taskAffinity, widget.taskAffinity)
+    assertEquals(ActivityInfo.LAUNCH_MULTIPLE, desktop.launchMode)
+    val urlKey = "android.support.customtabs.trusted.DEFAULT_URL"
+    assertNotNull(desktop.metaData.getString(urlKey))
+    assertEquals(desktop.metaData.getString(urlKey), widget.metaData.getString(urlKey))
+  }
+
+  @Test
   fun `root workspace click is a direct explicit activity pending intent`() {
     val pending = NanoflowWidgetReceiver.primaryActionPendingIntent(
       context, 326, WidgetPrimaryAction.OPEN_WORKSPACE,
@@ -32,9 +50,9 @@ class NanoflowWidgetClickPendingIntentTest {
     assertTrue(shadow.isImmutable)
     assertEquals(context.packageName, intent.`package`)
     assertEquals(context.packageName, intent.component?.packageName)
-    assertEquals(NanoflowTwaLauncherActivity::class.java.name, intent.component?.className)
+    assertEquals(NanoflowWidgetWorkspaceEntryActivity::class.java.name, intent.component?.className)
     assertTrue(intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
-    assertEquals(0, intent.flags and Intent.FLAG_ACTIVITY_CLEAR_TASK)
+    assertEquals(0, intent.flags and (Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_NEW_DOCUMENT))
     assertEquals(326, intent.getIntExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, -1))
     assertEquals("nanoflow-widget", intent.data?.scheme)
   }
@@ -50,7 +68,7 @@ class NanoflowWidgetClickPendingIntentTest {
 
     assertNotNull(started)
     assertEquals(context.packageName, started.component?.packageName)
-    assertEquals(NanoflowTwaLauncherActivity::class.java.name, started.component?.className)
+    assertEquals(NanoflowWidgetWorkspaceEntryActivity::class.java.name, started.component?.className)
     assertEquals(326, started.getIntExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, -1))
   }
 
@@ -62,7 +80,7 @@ class NanoflowWidgetClickPendingIntentTest {
     val shadow = Shadows.shadowOf(pending)
     assertTrue(shadow.isActivity)
     assertEquals(context.packageName, shadow.savedIntent.component?.packageName)
-    assertEquals(NanoflowTwaLauncherActivity::class.java.name, shadow.savedIntent.component?.className)
+    assertEquals(NanoflowWidgetWorkspaceEntryActivity::class.java.name, shadow.savedIntent.component?.className)
     assertEquals(NanoFlowLaunchIntent.OPEN_WORKSPACE.name, shadow.savedIntent.getStringExtra("extra.LAUNCH_INTENT"))
   }
 
@@ -74,7 +92,7 @@ class NanoflowWidgetClickPendingIntentTest {
     val shadow = Shadows.shadowOf(pending)
     assertTrue(shadow.isActivity)
     assertFalse(shadow.isImmutable)
-    assertEquals(NanoflowTwaLauncherActivity::class.java.name, shadow.savedIntent.component?.className)
+    assertEquals(NanoflowWidgetWorkspaceEntryActivity::class.java.name, shadow.savedIntent.component?.className)
   }
 
   @Test
@@ -104,9 +122,9 @@ class NanoflowWidgetClickPendingIntentTest {
     assertTrue(shadow.isActivity)
     assertFalse(shadow.isImmutable)
     assertEquals(context.packageName, intent.component?.packageName)
-    assertEquals(NanoflowTwaLauncherActivity::class.java.name, intent.component?.className)
+    assertEquals(NanoflowWidgetWorkspaceEntryActivity::class.java.name, intent.component?.className)
     assertTrue(intent.flags and Intent.FLAG_ACTIVITY_NEW_TASK != 0)
-    assertEquals(0, intent.flags and Intent.FLAG_ACTIVITY_CLEAR_TASK)
+    assertEquals(0, intent.flags and (Intent.FLAG_ACTIVITY_CLEAR_TASK or Intent.FLAG_ACTIVITY_MULTIPLE_TASK or Intent.FLAG_ACTIVITY_NEW_DOCUMENT))
     assertEquals(327, intent.getIntExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, -1))
   }
 

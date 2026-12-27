@@ -1,15 +1,24 @@
 package app.nanoflow.host
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.test.core.app.ApplicationProvider
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import kotlin.test.*
 
 @RunWith(RobolectricTestRunner::class)
@@ -45,7 +54,14 @@ class NanoflowWidgetOwnerRecoveryTest {
     context.widgetDataStore.edit { it.clear() }
   }
 
-  private suspend fun seedActiveBindingWithSummary(appWidgetId: Int): WidgetDeviceIdentity {
+  private suspend fun seedActiveBindingWithSummary(
+    appWidgetId: Int,
+    summary: WidgetSummaryResponse = WidgetSummaryResponse(
+      trustState = "trusted",
+      sourceState = "cloud-confirmed",
+      entryUrl = "./#/projects",
+    ),
+  ): WidgetDeviceIdentity {
     val deviceIdentity = store.ensureDeviceIdentity()
     val ownerUserId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     val scope = NanoflowWidgetOwnerScope(
@@ -89,14 +105,469 @@ class NanoflowWidgetOwnerRecoveryTest {
     assertNotNull(store.commitAuthoritativeRefresh(
       start.ticket,
       NanoflowWidgetAuthoritativeRefreshCommit(
-        summary = WidgetSummaryResponse(
-          trustState = "trusted",
-          sourceState = "cloud-confirmed",
-          entryUrl = "./#/projects",
-        ),
+        summary = summary,
       ),
     ))
     return deviceIdentity
+  }
+
+  @Test fun `ambiguous focus summary keeps the bound widget workspace reachable`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(
+        7,
+        WidgetSummaryResponse(
+          trustState = "provisional",
+          sourceState = "cloud-confirmed",
+          degradedReasons = listOf("ambiguous-active-session"),
+          entryUrl = "./#/projects",
+        ),
+      )
+      val repository = NanoflowWidgetRepository(context, store)
+      assertEquals("provisional", store.readSummary(7)?.trustState)
+      assertFalse(repository.shouldBootstrap(7))
+      val launchUri = repository.buildLaunchUri(7, NanoFlowEntrySource.WIDGET, NanoFlowLaunchIntent.OPEN_WORKSPACE)
+      assertEquals("/projects", launchUri.fragment)
+
+      val refresh = store.beginAuthoritativeRefresh(7)
+      assertNotNull(store.commitAuthoritativeRefresh(
+        refresh.ticket,
+        NanoflowWidgetAuthoritativeRefreshCommit(
+          summary = WidgetSummaryResponse(trustState = "auth-required", code = "INSTANCE_NOT_ACTIVE"),
+        ),
+      ))
+      assertTrue(repository.shouldBootstrap(7))
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `pending replacement token refreshes through summary without forcing bootstrap`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(
+        7,
+        WidgetSummaryResponse(
+          trustState = "provisional",
+          sourceState = "cloud-confirmed",
+          degradedReasons = listOf("push-token-missing"),
+          entryUrl = "./#/projects",
+        ),
+      )
+      val repository = NanoflowWidgetRepository(context, store)
+      assertFalse(repository.shouldBootstrap(7))
+      val launchUri = repository.buildLaunchUri(7, NanoFlowEntrySource.WIDGET, NanoFlowLaunchIntent.OPEN_WORKSPACE)
+      assertEquals("/projects", launchUri.fragment)
+
+      repository.rememberPushToken("synthetic-replacement-push-token")
+      assertFalse(repository.shouldBootstrap(7))
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `pending push token is sent with summary and acknowledged after server registration`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      val repository = NanoflowWidgetRepository(context, store)
+      assertTrue(repository.rememberPushToken("synthetic-replacement-push-token"))
+      var requestBody = ""
+      val serverSummary = WidgetSummaryResponse(
+        trustState = "verified",
+        sourceState = "cloud-confirmed",
+        entryUrl = "./#/projects",
+        pushTokenStatus = "registered",
+        pushTokenRetryable = false,
+        pushTokenAcceptedAt = "2026-12-27T10:00:00Z",
+      )
+      val syncingRepository = NanoflowWidgetRepository(
+        context = context,
+        store = store,
+        summaryTransport = { _, _, body ->
+          requestBody = body
+          NanoflowWidgetRepository.HttpResponse(
+            200,
+            Json.encodeToString(WidgetSummaryResponse.serializer(), serverSummary),
+          )
+        },
+      )
+
+      val ticket = assertNotNull(syncingRepository.refreshWidget(7))
+
+      assertFalse(ticket.retryRequired)
+      assertEquals(
+        "synthetic-replacement-push-token",
+        Json.parseToJsonElement(requestBody).jsonObject["pushToken"]?.jsonPrimitive?.content,
+      )
+      assertNull(store.readPendingPushToken())
+      assertEquals("synthetic-replacement-push-token", store.readRegisteredPushToken())
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `unregistered pending token keeps the summary ticket retryable`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      assertTrue(NanoflowWidgetRepository(context, store).rememberPushToken("synthetic-replacement-push-token"))
+      val serverSummary = WidgetSummaryResponse(
+        trustState = "provisional",
+        sourceState = "cloud-confirmed",
+        entryUrl = "./#/projects",
+        pushTokenStatus = "retryable-failure",
+        pushTokenRetryable = true,
+      )
+      val syncingRepository = NanoflowWidgetRepository(
+        context = context,
+        store = store,
+        summaryTransport = { _, _, _ ->
+          NanoflowWidgetRepository.HttpResponse(
+            200,
+            Json.encodeToString(WidgetSummaryResponse.serializer(), serverSummary),
+          )
+        },
+      )
+
+      val ticket = assertNotNull(syncingRepository.refreshWidget(7))
+
+      assertTrue(ticket.retryRequired)
+      assertEquals("synthetic-replacement-push-token", store.readPendingPushToken())
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `a 5xx summary keeps a pending token ticket retryable even without push metadata`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      assertTrue(NanoflowWidgetRepository(context, store).rememberPushToken("synthetic-replacement-push-token"))
+      val syncingRepository = NanoflowWidgetRepository(
+        context = context,
+        store = store,
+        summaryTransport = { _, _, _ ->
+          NanoflowWidgetRepository.HttpResponse(
+            503,
+            Json.encodeToString(
+              WidgetSummaryResponse.serializer(),
+              WidgetSummaryResponse(error = "temporary failure", code = "WIDGET_TEMPORARILY_UNAVAILABLE"),
+            ),
+          )
+        },
+      )
+
+      val ticket = assertNotNull(syncingRepository.refreshWidget(7))
+
+      assertTrue(ticket.retryRequired)
+      assertEquals("synthetic-replacement-push-token", store.readPendingPushToken())
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `a non-2xx terminal push rejection does not schedule a retry loop`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      assertTrue(NanoflowWidgetRepository(context, store).rememberPushToken("synthetic-replacement-push-token"))
+      val syncingRepository = NanoflowWidgetRepository(
+        context = context,
+        store = store,
+        summaryTransport = { _, _, _ ->
+          NanoflowWidgetRepository.HttpResponse(
+            503,
+            Json.encodeToString(
+              WidgetSummaryResponse.serializer(),
+              WidgetSummaryResponse(
+                trustState = "provisional",
+                sourceState = "cloud-confirmed",
+                code = "WIDGET_REFRESH_DISABLED",
+                pushTokenStatus = "rejected",
+                pushTokenRetryable = false,
+              ),
+            ),
+          )
+        },
+      )
+
+      val ticket = assertNotNull(syncingRepository.refreshWidget(7))
+
+      assertFalse(ticket.retryRequired)
+      assertEquals("synthetic-replacement-push-token", store.readPendingPushToken())
+      assertFalse(syncingRepository.shouldBootstrap(7))
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `display-disabled push capability keeps the pending token without a retry loop`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      assertTrue(NanoflowWidgetRepository(context, store).rememberPushToken("synthetic-replacement-push-token"))
+      val serverSummary = WidgetSummaryResponse(
+        trustState = "provisional",
+        sourceState = "cloud-confirmed",
+        entryUrl = "./#/projects",
+        pushTokenStatus = "rejected",
+        pushTokenRetryable = false,
+      )
+      val syncingRepository = NanoflowWidgetRepository(
+        context = context,
+        store = store,
+        summaryTransport = { _, _, _ ->
+          NanoflowWidgetRepository.HttpResponse(
+            200,
+            Json.encodeToString(WidgetSummaryResponse.serializer(), serverSummary),
+          )
+        },
+      )
+
+      val ticket = assertNotNull(syncingRepository.refreshWidget(7))
+
+      assertFalse(ticket.retryRequired)
+      assertEquals("synthetic-replacement-push-token", store.readPendingPushToken())
+      assertFalse(syncingRepository.shouldBootstrap(7))
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `inactive instance keeps its setup state until registration commits`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      val repository = NanoflowWidgetRepository(context, store)
+      val originalInstance = assertNotNull(store.readInstanceId(7))
+      val inactive = WidgetSummaryResponse(trustState = "auth-required", code = "INSTANCE_NOT_ACTIVE")
+      val refresh = store.beginAuthoritativeRefresh(7)
+      assertNotNull(store.commitAuthoritativeRefresh(
+        refresh.ticket,
+        NanoflowWidgetAuthoritativeRefreshCommit(summary = inactive, clearWidgetContext = true),
+      ))
+
+      assertEquals(inactive, repository.refreshSummary(7))
+      assertNull(store.readInstanceId(7))
+      assertTrue(repository.shouldBootstrap(7))
+
+      // Launcher and bootstrap preparation may allocate an instance before registration.
+      val replacement = store.ensureInstanceId(7)
+      assertNotEquals(originalInstance, replacement)
+      val ticket = assertNotNull(repository.refreshWidget(7))
+      assertEquals(NanoflowWidgetTargetSettlementQuality.DEGRADED, ticket.completionQuality)
+      assertEquals(replacement, store.readInstanceId(7))
+      assertEquals(inactive, store.readSummary(7))
+      assertNull(repository.readFocusSessionPage(7) { _, _, _ ->
+        error("Rejected instance must not request a Focus page")
+      })
+      assertNull(store.readFocusPickerScope(7))
+
+      seedActiveBindingWithSummary(7)
+      assertNotNull(store.readInstanceId(7))
+      assertFalse(ticket.isCurrent())
+      assertNotNull(store.readFocusPickerScope(7))
+      assertFalse(repository.shouldBootstrap(7))
+      assertEquals("cloud-confirmed", store.beginAuthoritativeRefresh(7).summary?.sourceState)
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `binding rejection invalidates an already issued focus hint render ticket`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      val focusHintTicket = assertNotNull(store.issueFocusHintRenderTicket(7))
+      val refresh = store.beginAuthoritativeRefresh(7)
+      val setup = WidgetSummaryResponse(trustState = "auth-required", code = "TOKEN_EXPIRED")
+      assertNotNull(store.commitAuthoritativeRefresh(
+        refresh.ticket,
+        NanoflowWidgetAuthoritativeRefreshCommit(summary = setup, clearBinding = true),
+      ))
+      assertFalse(focusHintTicket.commitIfCurrent { error("Retired binding rendered a Focus hint") })
+      assertEquals(setup, store.readSummary(7))
+      assertEquals(setup, NanoflowWidgetRepository(context, store).refreshSummary(7))
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `secure binding clear failure preserves the setup summary in the invalidated epoch`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      val unavailableSecureStorage = object : SharedPreferences by securePreferences {
+        override fun edit(): SharedPreferences.Editor {
+          val delegate = securePreferences.edit()
+          return object : SharedPreferences.Editor by delegate {
+            override fun remove(key: String?): SharedPreferences.Editor = apply { delegate.remove(key) }
+            override fun commit(): Boolean = false
+          }
+        }
+      }
+      val failingStore = NanoflowWidgetStore(context, unavailableSecureStorage)
+      val refresh = failingStore.beginAuthoritativeRefresh(7)
+      val setup = WidgetSummaryResponse(trustState = "auth-required", code = "TOKEN_EXPIRED")
+      assertFailsWith<IllegalStateException> {
+        failingStore.commitAuthoritativeRefresh(
+          refresh.ticket,
+          NanoflowWidgetAuthoritativeRefreshCommit(summary = setup, clearBinding = true),
+        )
+      }
+      assertEquals(setup, store.readSummary(7))
+      assertNull(store.readFocusPickerScope(7))
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `stale focus picker actions cannot use setup or absent summaries`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(
+        7,
+        WidgetSummaryResponse(trustState = "auth-required", code = "WIDGET_BOOTSTRAP_REQUIRED"),
+      )
+      store.ensureInstanceId(8)
+      val repository = NanoflowWidgetRepository(context, store)
+      for (id in listOf(7, 8)) {
+        assertNull(repository.readFocusSessionPage(id) { _, _, _ ->
+          fail("Widget $id without an eligible summary requested a Focus page")
+        })
+      }
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `focus picker reports a safe reason code for a rejected page request`(): Unit = runBlocking {
+    resetWidgetState()
+    ShadowLog.clear()
+    try {
+      seedActiveBindingWithSummary(7)
+      val repository = NanoflowWidgetRepository(context, store)
+      assertNull(repository.readFocusSessionPage(7) { _, _, _ -> 503 to "must-not-be-logged" })
+      val event = ShadowLog.getLogsForTag("NanoFlowWidget").mapNotNull { log ->
+        runCatching { Json.parseToJsonElement(log.msg).jsonObject }.getOrNull()
+      }.single { it["event"]?.jsonPrimitive?.contentOrNull == "widget_focus_picker_read_failed" }
+      assertEquals("http-error", event["reason"]?.jsonPrimitive?.content)
+      assertEquals(503, event["statusCode"]?.jsonPrimitive?.int)
+      assertFalse(event.toString().contains("must-not-be-logged"))
+    } finally {
+      ShadowLog.clear()
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `focus picker sends explicit first page cursor and preserves the widget summary`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      val instance = assertNotNull(store.readInstanceId(7))
+      val summary = store.readSummary(7)
+      val session = "22222222-2222-4222-8222-222222222222"
+      val repository = NanoflowWidgetRepository(context, store)
+      val page = repository.readFocusSessionPage(7) { url, token, body ->
+        assertEquals("${testWidgetSupabaseUrl()}/functions/v1/widget-summary", url)
+        assertTrue(token == "synthetic-widget-token")
+        val request = Json.parseToJsonElement(body).jsonObject
+        assertEquals(JsonPrimitive(instance), request["instanceId"])
+        assertEquals(JsonPrimitive("7"), request["hostInstanceId"])
+        assertEquals(JsonNull, request["focusSessionListAfter"])
+        assertFalse("focusSessionId" in request)
+        200 to """{"focusSessionList":{"sessions":[{"id":"$session","startedAt":"2026-12-25T00:00:00Z","updatedAt":"2026-12-25T01:00:00+00:00"}],"nextAfter":null}}"""
+      }
+      assertEquals(session, assertNotNull(page).sessions.single().id)
+      assertNull(page.nextAfter)
+      assertEquals(summary, store.readSummary(7))
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `focus picker discards a reply when the instance changes during the request`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7)
+      val repository = NanoflowWidgetRepository(context, store)
+      val page = repository.readFocusSessionPage(7) { _, _, _ ->
+        store.persistInstanceId(7, "33333333-3333-4333-8333-333333333333")
+        200 to """{"focusSessionList":{"sessions":[],"nextAfter":null}}"""
+      }
+      assertNull(page)
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `focus selection survives repository reload and closed session requires another choice`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      val previous = "11111111-1111-4111-8111-111111111111"
+      val selected = "22222222-2222-4222-8222-222222222222"
+      seedActiveBindingWithSummary(7, WidgetSummaryResponse(
+        trustState = "verified", sourceState = "cloud-confirmed", entryUrl = "./#/projects",
+        focus = WidgetFocusSummary(active = true, valid = true, focusSessionId = previous),
+        blackBox = WidgetBlackBoxSummary(pendingCount = 2),
+      ))
+      val stale = store.beginAuthoritativeRefresh(7)
+      val repository = NanoflowWidgetRepository(context, store)
+      val page = assertNotNull(repository.readFocusSessionPage(7) { _, _, _ ->
+        200 to """{"focusSessionList":{"sessions":[{"id":"$selected","startedAt":"2026-12-25T00:00:00Z","updatedAt":"2026-12-25T01:00:00Z"}],"nextAfter":null}}"""
+      })
+      assertEquals(WidgetFocusPickerSelectionResult.UNAVAILABLE, repository.selectFocusSession(page, previous))
+      val replay = NanoflowWidgetReplayEvent(
+        eventId = "pending-old-focus", operationId = "pending-old-focus-operation", kind = "focus-action",
+        appWidgetId = 7, appWidgetInstanceId = page.scope.instanceId, focusSessionId = previous,
+        ownerDeviceId = page.scope.binding.deviceId, bindingGeneration = page.scope.binding.bindingGeneration,
+        focusAction = "wait-preset", status = "failed", createdAtMs = 1, updatedAtMs = 1,
+      )
+      store.persistDurableReplayEvent(replay)
+      assertEquals(WidgetFocusPickerSelectionResult.REPLAY_UNCONFIRMED, repository.selectFocusSession(page, selected))
+      assertTrue(stale.ticket.isCurrent())
+      assertEquals(previous, store.readSummaryForAuthoritativeRender(7)?.focus?.focusSessionId)
+      assertEquals(replay, store.readDurableReplayEvents().single())
+      context.widgetDataStore.edit { it.remove(stringPreferencesKey("replay.durableEvents")) }
+      context.widgetDataStore.edit { it[pendingFocusMutationActionKey(7)] = "wait" }
+      assertEquals(WidgetFocusPickerSelectionResult.REPLAY_UNCONFIRMED, repository.selectFocusSession(page, selected))
+      assertEquals("wait", context.widgetDataStore.data.first()[pendingFocusMutationActionKey(7)])
+      context.widgetDataStore.edit { it.remove(pendingFocusMutationActionKey(7)) }
+      val journalKey = stringPreferencesKey("replay.durableEvents")
+      context.widgetDataStore.edit { it[journalKey] = "{broken" }
+      assertEquals(WidgetFocusPickerSelectionResult.REPLAY_UNCONFIRMED, repository.selectFocusSession(page, selected))
+      assertEquals("{broken", context.widgetDataStore.data.first()[journalKey])
+      context.widgetDataStore.edit { it.remove(journalKey) }
+      assertEquals(WidgetFocusPickerSelectionResult.SELECTED, repository.selectFocusSession(page, selected))
+      assertFalse(stale.ticket.isCurrent())
+
+      val reloaded = NanoflowWidgetStore(context, securePreferences)
+      val refresh = reloaded.beginAuthoritativeRefresh(7)
+      assertEquals(selected, refresh.requestedFocusSession(0L))
+      assertNull(refresh.summary?.focus?.focusSessionId)
+      assertEquals(2, refresh.summary?.blackBox?.pendingCount)
+      assertEquals("", refresh.summary?.entryUrl)
+
+      val closed = WidgetSummaryResponse(
+        sourceState = "cloud-confirmed", degradedReasons = listOf("selected-focus-session-unavailable"),
+      )
+      assertTrue(closed.reportsExplicitFocusSelectionUnavailable())
+      assertNotNull(reloaded.commitAuthoritativeRefresh(refresh.ticket, NanoflowWidgetAuthoritativeRefreshCommit(
+        summary = closed, clearFocusSelection = refresh.focusSelection,
+      )))
+      val needsSelection = reloaded.beginAuthoritativeRefresh(7)
+      assertNotNull(needsSelection.focusSelection)
+      assertNull(needsSelection.requestedFocusSession(0L))
+      assertFalse(WidgetSummaryResponse(focus = WidgetFocusSummary(active = true, focusSessionId = previous))
+        .forWidgetFocusSelection(needsSelection.focusSelection).focus.active)
+
+      store.persistInstanceId(7, "33333333-3333-4333-8333-333333333333")
+      assertNull(reloaded.readFocusSelection(7))
+      assertEquals(WidgetFocusPickerSelectionResult.UNAVAILABLE, repository.selectFocusSession(page, selected))
+    } finally {
+      resetWidgetState()
+    }
   }
 
   @Test fun `corrupt owner identity becomes typed recovery and preserves raw evidence`() = runBlocking {
@@ -432,4 +903,33 @@ class NanoflowWidgetOwnerRecoveryTest {
       resetWidgetState()
     }
   }
+
+  @Test
+  fun `a newer owned Focus hint fences an already issued summary refresh`() = runBlocking {
+    resetWidgetState()
+    try {
+      val device = seedActiveBindingWithSummary(7)
+      val older = NanoflowWidgetFocusHint(
+        true, "11111111-1111-4111-8111-111111111111", 100, "focus-1", device.deviceId, 3,
+      )
+      assertEquals(NanoflowWidgetFocusHintDecision.APPLIED, store.persistPendingFocusActiveHint(7, older))
+      val first = store.beginAuthoritativeRefresh(7)
+      assertEquals(older, first.focusHint?.hint)
+
+      val newer = older.copy(sessionId = "22222222-2222-4222-8222-222222222222", revisionMicros = 101, eventId = "focus-2")
+      assertEquals(NanoflowWidgetFocusHintDecision.APPLIED, store.persistPendingFocusActiveHint(7, newer))
+      assertNull(store.commitAuthoritativeRefresh(first.ticket, NanoflowWidgetAuthoritativeRefreshCommit(
+        summary = WidgetSummaryResponse(entryUrl = "stale"),
+      )))
+      assertEquals("./#/projects", store.readSummary(7)?.entryUrl)
+
+      val second = store.beginAuthoritativeRefresh(7)
+      assertEquals(newer, second.focusHint?.hint)
+      assertEquals(NanoflowWidgetFocusHintDecision.REPLAY, store.persistPendingFocusActiveHint(7, newer))
+      assertTrue(second.ticket.isCurrent())
+    } finally {
+      resetWidgetState()
+    }
+  }
+
 }

@@ -160,7 +160,10 @@ BEGIN
     INTO v_body_hash, v_config
     FROM pg_proc AS p
    WHERE p.oid = v_function;
-  IF v_body_hash IS DISTINCT FROM '18772b41cb1a4394c43ad34b092c6efe809bc95a3646ce1b64494753161529b6'
+  IF v_body_hash IS NULL OR v_body_hash NOT IN (
+       '18772b41cb1a4394c43ad34b092c6efe809bc95a3646ce1b64494753161529b6',
+       'ec9c0cacd670b4f7134a8e7ff4e4495d010992bd20ba509f9690f2e85fdc5e78'
+     )
      OR v_config IS DISTINCT FROM ARRAY['search_path=pg_catalog, public']::text[] THEN
     RAISE EXCEPTION 'widget_summary_wave1 postimage body or search_path drifted';
   END IF;

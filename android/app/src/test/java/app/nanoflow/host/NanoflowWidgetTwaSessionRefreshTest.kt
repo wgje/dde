@@ -2,8 +2,17 @@ package app.nanoflow.host
 
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
+import androidx.work.Configuration
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.testing.SynchronousExecutor
+import androidx.work.testing.WorkManagerTestInitHelper
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -11,12 +20,19 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class NanoflowWidgetTwaSessionRefreshTest {
   private val context: Context = ApplicationProvider.getApplicationContext()
+  private var workManagerInitialized = false
+
+  @After
+  fun closeWorkManager() {
+    if (workManagerInitialized) WorkManagerTestInitHelper.closeWorkDatabase()
+  }
 
   @Before
   fun setUp() {
@@ -36,6 +52,74 @@ class NanoflowWidgetTwaSessionRefreshTest {
         sourceState = "cloud-confirmed",
       ),
     )
+  }
+
+  @Test
+  fun `without push each probe requires a new cloud summary`() {
+    fun skips(summaryUpdatedAtMs: Long, probeAtMs: Long) =
+      NanoflowWidgetTwaSessionRefresh.shouldSkip(
+        reason = "twa-session-from-widget-90s",
+        sessionStartedAtMs = 1_000L,
+        scheduledDirtyEpoch = 4L,
+        currentDirtyEpoch = 4L,
+        summaryUpdatedAtMs = summaryUpdatedAtMs,
+        sourceState = "cloud-confirmed",
+        fallbackProbeAtMs = probeAtMs,
+      )
+
+    assertFalse(skips(summaryUpdatedAtMs = 21_000L, probeAtMs = 91_000L))
+    assertTrue(skips(summaryUpdatedAtMs = 91_000L, probeAtMs = 91_000L))
+    assertFalse(skips(summaryUpdatedAtMs = 21_000L, probeAtMs = 0L))
+  }
+
+  @Test
+  fun `registered push cannot suppress a later probe without a fresh summary`() = runBlocking {
+    val appWidgetId = 424
+    val securePreferences = context.getSharedPreferences("twa-fallback-bound-token-test", Context.MODE_PRIVATE)
+    val store = NanoflowWidgetStore(context, securePreferences)
+    val registeredToken = "registered-test-fcm"
+    store.seedWidgetBinding(
+      WidgetBootstrapPayload(
+        widgetToken = "synthetic-widget-token",
+        installationId = UUID.randomUUID().toString(),
+        deviceId = UUID.randomUUID().toString(),
+        supabaseUrl = testWidgetSupabaseUrl(),
+        bindingGeneration = 7,
+        expiresAt = "2099-01-01T00:00:00Z",
+        bootstrapNonce = "",
+        instanceId = UUID.randomUUID().toString(),
+        hostInstanceId = appWidgetId.toString(),
+      ),
+      acceptedPushToken = registeredToken,
+    )
+    assertEquals(registeredToken, store.readRegisteredPushToken())
+    assertNotNull(
+      store.commitAuthoritativeRefresh(
+        store.beginAuthoritativeRefresh(appWidgetId).ticket,
+        NanoflowWidgetAuthoritativeRefreshCommit(
+          summary = WidgetSummaryResponse(trustState = "verified", sourceState = "cloud-confirmed"),
+        ),
+      ),
+    )
+    val summaryAt = assertNotNull(store.readSummaryUpdatedAt(appWidgetId))
+    val epoch = NanoflowWidgetTwaSessionRefresh.currentDirtyEpoch(context)
+    val reason = "twa-session-from-widget-20s"
+    var pulls = 0
+    val repository = NanoflowWidgetRepository(context, store, summaryTransport = { _, _, _ ->
+      pulls++
+      NanoflowWidgetRepository.HttpResponse(503, "{}")
+    })
+    val covered = NanoflowWidgetTwaSessionRefresh.buildInput(
+      reason = reason, sessionStartedAtMs = summaryAt - 1, dirtyEpoch = epoch, probeAtMs = summaryAt,
+    )
+    NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(covered, context, repository, reason, appWidgetId, store)
+    assertEquals(0, pulls)
+
+    val later = NanoflowWidgetTwaSessionRefresh.buildInput(
+      reason = reason, sessionStartedAtMs = summaryAt - 1, dirtyEpoch = epoch, probeAtMs = summaryAt + 1,
+    )
+    NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(later, context, repository, reason, appWidgetId, store)
+    assertEquals(1, pulls)
   }
 
   @Test
@@ -110,6 +194,53 @@ class NanoflowWidgetTwaSessionRefreshTest {
   }
 
   @Test
+  fun `burst probes are independently replaceable and use absolute delays`() {
+    val source = source(
+      "NanoflowWidgetTwaSessionRefresh.kt",
+      "src/main/java/app/nanoflow/host/NanoflowWidgetTwaSessionRefresh.kt",
+      "app/src/main/java/app/nanoflow/host/NanoflowWidgetTwaSessionRefresh.kt",
+      "android/app/src/main/java/app/nanoflow/host/NanoflowWidgetTwaSessionRefresh.kt",
+    )
+    assertTrue(source.contains("enqueueBurstProbes(workManager, requests)"))
+    assertTrue(source.contains("ExistingWorkPolicy.REPLACE"))
+    assertTrue(source.contains("setInitialDelay(delaySeconds, TimeUnit.SECONDS)"))
+    assertFalse(source.contains("continuation.then"))
+  }
+
+  @Test
+  fun `real WorkManager persists both independently replaceable probes`() {
+    val configuration = Configuration.Builder()
+      .setExecutor(SynchronousExecutor())
+      .setTaskExecutor(SynchronousExecutor())
+      .build()
+    WorkManagerTestInitHelper.initializeTestWorkManager(context, configuration)
+    workManagerInitialized = true
+    val workManager = WorkManager.getInstance(context)
+    val requests = NanoflowWidgetTwaSessionRefresh.buildBurstRequests(
+      context = context,
+      reason = "twa-session-from-launcher",
+      sessionStartedAtMs = 1_000L,
+      delaysSeconds = longArrayOf(8L, 90L),
+    )
+
+    NanoflowWidgetTwaSessionRefresh.enqueueBurstProbes(workManager, requests)
+    val workInfos = workManager
+      .getWorkInfosByTag(NanoflowWidgetTwaSessionRefresh.TWA_SESSION_BURST_TAG)
+      .get(5, TimeUnit.SECONDS)
+
+    assertEquals(2, workInfos.size)
+    assertEquals(setOf(WorkInfo.State.ENQUEUED), workInfos.map { it.state }.toSet())
+  }
+
+  @Test
+  fun `browser session burst stays below the device summary rate budget`() {
+    assertEquals(
+      listOf(8L, 90L),
+      NanoflowWidgetTwaSessionRefresh.TWA_SESSION_BURST_DELAYS_SECONDS.toList(),
+    )
+  }
+
+  @Test
   fun `all burst requests share one captured dirty epoch`() {
     val expectedEpoch = NanoflowWidgetTwaSessionRefresh.currentDirtyEpoch(context)
     val requests = NanoflowWidgetTwaSessionRefresh.buildBurstRequests(
@@ -117,9 +248,18 @@ class NanoflowWidgetTwaSessionRefreshTest {
       reason = "twa-session-from-widget",
       sessionStartedAtMs = 1_000L,
       delaysSeconds = longArrayOf(8L, 20L),
+      appWidgetId = 391,
     )
 
     assertEquals(2, requests.size)
+    assertEquals(listOf(8_000L, 20_000L), requests.map { it.workSpec.initialDelay })
+    assertTrue(requests.all {
+      it.workSpec.input.getInt(NanoflowWidgetTargetedRefresh.TARGET_APP_WIDGET_ID_KEY, -1) == 391
+    })
+    assertEquals(
+      listOf(9_000L, 21_000L),
+      requests.map { it.workSpec.input.getLong("twaSessionProbeAtMs", -1L) },
+    )
     assertEquals(
       listOf(expectedEpoch, expectedEpoch),
       requests.map { it.workSpec.input.getLong(NanoflowWidgetTwaSessionRefresh.TWA_SESSION_DIRTY_EPOCH_KEY, -1L) },
@@ -142,14 +282,14 @@ class NanoflowWidgetTwaSessionRefreshTest {
   }
 
   @Test
-  fun `both global sweep branches and dirty push use the session gate`() {
+  fun `targeted and global refresh branches use the session gate`() {
     val targeted = source(
       "NanoflowWidgetTargetedRefresh.kt",
       "src/main/java/app/nanoflow/host/NanoflowWidgetTargetedRefresh.kt",
       "app/src/main/java/app/nanoflow/host/NanoflowWidgetTargetedRefresh.kt",
       "android/app/src/main/java/app/nanoflow/host/NanoflowWidgetTargetedRefresh.kt",
     )
-    assertEquals(2, Regex("refreshIfCurrentSession\\(inputData").findAll(targeted).count())
+    assertEquals(3, Regex("refreshIfCurrentSession\\(inputData").findAll(targeted).count())
     assertFalse(targeted.contains("repository.refreshWidget(appWidgetId)?.let { emit(it) }"))
 
     val messaging = source(
@@ -160,8 +300,47 @@ class NanoflowWidgetTwaSessionRefreshTest {
     )
     assertTrue(
       messaging.indexOf("NanoflowWidgetTwaSessionRefresh.markDirty(applicationContext)") <
-        messaging.indexOf("reason = \"widget-dirty-push\""),
+        messaging.indexOf("enqueueWidgetDirtyRefresh(applicationContext, focusSessionId)"),
       "dirty evidence must be committed before the replacement refresh is enqueued",
+    )
+  }
+
+  @Test
+  fun `a completed global refresh covers only probes inside its reuse window`() {
+    val sessionStartedAtMs = 100_000L
+    val earlyProbeAtMs = sessionStartedAtMs + 8_000L
+    val lateProbeAtMs = sessionStartedAtMs + 90_000L
+    val preSessionGlobalRefreshAtMs = sessionStartedAtMs - 43_000L
+
+    assertTrue(
+      NanoflowWidgetTwaSessionRefresh.shouldSkipAfterGlobalRefresh(
+        probeAtMs = earlyProbeAtMs,
+        lastGlobalRefreshCompletedAtMs = preSessionGlobalRefreshAtMs,
+      ),
+    )
+    assertFalse(
+      NanoflowWidgetTwaSessionRefresh.shouldSkipAfterGlobalRefresh(
+        probeAtMs = lateProbeAtMs,
+        lastGlobalRefreshCompletedAtMs = preSessionGlobalRefreshAtMs,
+      ),
+    )
+    assertTrue(
+      NanoflowWidgetTwaSessionRefresh.shouldSkipAfterGlobalRefresh(
+        probeAtMs = lateProbeAtMs,
+        lastGlobalRefreshCompletedAtMs = sessionStartedAtMs + 40_000L,
+      ),
+    )
+    assertFalse(
+      NanoflowWidgetTwaSessionRefresh.shouldSkipAfterGlobalRefresh(
+        probeAtMs = lateProbeAtMs,
+        lastGlobalRefreshCompletedAtMs = sessionStartedAtMs + 29_999L,
+      ),
+    )
+    assertFalse(
+      NanoflowWidgetTwaSessionRefresh.shouldSkipAfterGlobalRefresh(
+        probeAtMs = 0L,
+        lastGlobalRefreshCompletedAtMs = 10_000L,
+      ),
     )
   }
 

@@ -20,6 +20,25 @@ object NanoflowWidgetTelemetry {
     log(Log.INFO, event, fields)
   }
 
+  internal fun refreshApplied(
+    reason: String,
+    ticket: NanoflowWidgetAuthoritativeRefreshTicket,
+    telemetryState: NanoflowWidgetRefreshTelemetryState,
+  ) {
+    val event = when {
+      ticket.retryRequired -> "widget_refresh_retry_required"
+      ticket.completionQuality == NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE &&
+        telemetryState.bindingState == "bound" -> "widget_refresh_succeeded"
+      else -> "widget_refresh_degraded"
+    }
+    info(event, mapOf(
+      "reason" to reason,
+      "appWidgetId" to ticket.appWidgetId,
+      "bindingState" to telemetryState.bindingState,
+      "summaryCode" to telemetryState.summaryCode,
+    ))
+  }
+
   fun warn(event: String, fields: Map<String, Any?> = emptyMap(), error: Throwable? = null) {
     log(Log.WARN, event, fields, error)
   }

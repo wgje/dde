@@ -2,6 +2,25 @@ import { describe, expect, it } from 'vitest';
 import { selectRemoteFocusSnapshot } from './focus-console-load';
 
 describe('focus console load helpers', () => {
+  it('attaches the exact database revision to the matching snapshot without changing savedAt', () => {
+    const snapshot = {
+      version: 7, focusMode: true, savedAt: '2026-03-03T03:00:00.000Z',
+      session: { focusSessionId: 'session-1', focusSessionBaseUpdatedAt: '2026-03-03T02:00:00Z' },
+    };
+    const revision = '2026-03-03T03:00:00.123456+00:00';
+    const result = selectRemoteFocusSnapshot({
+      id: 'session-1', ended_at: null, updated_at: revision, session_state: snapshot,
+    });
+    expect(result?.session.focusSessionBaseUpdatedAt).toBe(revision);
+    expect(result?.savedAt).toBe(snapshot.savedAt);
+    expect(snapshot.session.focusSessionBaseUpdatedAt).toBe('2026-03-03T02:00:00Z');
+
+    const mismatched = selectRemoteFocusSnapshot({
+      id: 'session-2', ended_at: null, updated_at: revision, session_state: snapshot,
+    });
+    expect(mismatched?.session.focusSessionBaseUpdatedAt).toBeUndefined();
+  });
+
   it.each([
     [undefined, false, false],
     ['invalid-end-time', false, false],

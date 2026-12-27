@@ -223,6 +223,59 @@ describe('FocusConsoleSyncService', () => {
     }
   });
 
+  it('filters by the exact server revision for a foreground incremental read', async () => {
+    const revision = '2026-03-03T01:00:00.123456+00:00';
+    const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
+    const limit = vi.fn(() => ({ maybeSingle }));
+    const order = vi.fn(() => ({ limit }));
+    const gt = vi.fn(() => ({ order }));
+    const eq = vi.fn(() => ({ gt, order }));
+    const select = vi.fn(() => ({ eq }));
+    mockClient.from.mockReturnValue({ select });
+
+    await expect(service.loadFocusSession('user-1', '2026-03-03T01:00:00Z', revision))
+      .resolves.toMatchObject({ ok: true, value: null });
+    expect(eq).toHaveBeenCalledExactlyOnceWith('user_id', 'user-1');
+    expect(gt).toHaveBeenCalledExactlyOnceWith('updated_at', revision);
+    expect(limit).toHaveBeenCalledExactlyOnceWith(1);
+    expect(maybeSingle).toHaveBeenCalledOnce();
+  });
+
+  it('scopes foreground Focus polling to the requested session as well as the owner', async () => {
+    const revision = '2026-03-03T01:00:00.123456+00:00';
+    const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
+    const limit = vi.fn(() => ({ maybeSingle }));
+    const order = vi.fn(() => ({ limit }));
+    const gt = vi.fn(() => ({ order }));
+    const eqSession = vi.fn(() => ({ gt }));
+    const eqOwner = vi.fn(() => ({ eq: eqSession }));
+    mockClient.from.mockReturnValue({ select: vi.fn(() => ({ eq: eqOwner })) });
+
+    await expect(service.loadFocusSession('user-1', undefined, revision, 'selected-session'))
+      .resolves.toEqual({ ok: true, value: null });
+    expect(eqOwner).toHaveBeenCalledExactlyOnceWith('user_id', 'user-1');
+    expect(eqSession).toHaveBeenCalledExactlyOnceWith('id', 'selected-session');
+    expect(gt).toHaveBeenCalledExactlyOnceWith('updated_at', revision);
+  });
+
+  it('deduplicates only requests for the same owner, session and revision', async () => {
+    const revision = '2026-03-03T01:00:00Z';
+    const maybeSingle = vi.fn().mockResolvedValue({ data: null, error: null });
+    const gt = vi.fn(() => ({ order: () => ({ limit: () => ({ maybeSingle }) }) }));
+    const eqSession = vi.fn(() => ({ gt }));
+    const eqOwner = vi.fn(() => ({ eq: eqSession }));
+    mockClient.from.mockReturnValue({ select: () => ({ eq: eqOwner }) });
+
+    await Promise.all([
+      service.loadFocusSession('user-1', undefined, revision, 'session-a'),
+      service.loadFocusSession('user-1', undefined, revision, 'session-b'),
+      service.loadFocusSession('user-1', undefined, revision, 'session-a'),
+    ]);
+
+    expect(eqSession.mock.calls).toEqual([['id', 'session-a'], ['id', 'session-b']]);
+    expect(maybeSingle).toHaveBeenCalledTimes(2);
+  });
+
   it('loadFocusSession should reuse inflight request even when debug logger fails', async () => {
     let resolveMaybeSingle!: (value: {
       data: null;
@@ -715,6 +768,60 @@ describe('FocusConsoleSyncService', () => {
     expect(mockClient.from).not.toHaveBeenCalled();
   });
 
+  it('preserves a confirmed base conflict for explicit recovery without resending the snapshot', async () => {
+    const serverUpdatedAt = '2026-03-03T02:00:00.123456+00:00';
+    mockSyncRpc.upsertFocusSession.mockResolvedValueOnce({
+      status: 'reconciliation-pending', reason: 'focus-base-revision-changed', serverUpdatedAt, raw: {},
+      operationId: 'op-focus-changed', entityId: 'session-changed',
+    });
+    const record = {
+      id: 'session-changed', userId: 'user-1', startedAt: '2026-03-03T00:00:00Z', endedAt: null,
+      updatedAt: '2026-03-03T03:00:00Z', baseUpdatedAt: '2026-03-03T01:00:00Z',
+      snapshot: { version: 7, entries: [], savedAt: '2026-03-03T03:00:00Z' },
+    } as never;
+    const result = await service.saveFocusSession(record, 'op-focus-changed');
+    expect(result).toMatchObject({ ok: false, error: { details: {
+      retryable: false, reason: 'stale-payload-preserved-remotely',
+      rpcReason: 'focus-base-revision-changed', serverUpdatedAt,
+    } } });
+    expect(mockSyncRpc.upsertFocusSession).toHaveBeenCalledOnce();
+    expect(mockClient.from).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['focus-base-revision-changed', true, 'focus-base-recovery-required', false],
+    ['focus-base-revision-required', true, 'focus-base-recovery-required', false],
+    ['focus-base-revision-invalid', true, 'focus-base-recovery-required', false],
+    ['focus-base-operation-pending', true, 'focus-base-operation-pending', true],
+    ['focus-base-revision-invalid', false, 'focus-snapshot-reconciliation-pending', true],
+    ['focus-base-operation-pending', false, 'focus-snapshot-reconciliation-pending', true],
+  ])('routes Focus version decision %s using exact receipt identity (%s)', async (
+    rpcReason, exactReceipt, reason, retryable,
+  ) => {
+    const record = {
+      id: 'session-recovery', userId: 'user-1', startedAt: '2026-03-03T00:00:00Z', endedAt: null,
+      updatedAt: '2026-03-03T03:00:00Z', baseOperationId: 'prior-focus-op',
+      snapshot: { version: 7, entries: [], savedAt: '2026-03-03T03:00:00Z' },
+    } as never;
+    mockSyncRpc.upsertFocusSession.mockResolvedValueOnce({
+      status: 'reconciliation-pending', reason: rpcReason, operationId: 'op-focus-recovery',
+      entityId: exactReceipt ? 'session-recovery' : 'other-session', raw: {},
+    });
+
+    const result = await service.saveFocusSession(record, 'op-focus-recovery');
+
+    expect(result).toMatchObject({ ok: false, error: { details: {
+      reason, retryable, rpcReason, operationId: 'op-focus-recovery',
+    } } });
+    if (reason !== 'focus-snapshot-reconciliation-pending' && !result.ok) {
+      expect(result.error.details?.['deferred']).not.toBe(true);
+    }
+    expect(mockSyncRpc.upsertFocusSession).toHaveBeenCalledExactlyOnceWith({
+      operationId: 'op-focus-recovery', record,
+    });
+    expect(mockClient.from).not.toHaveBeenCalled();
+  });
+
   it('saveFocusSession should fail when Sync RPC keeps remote state for stale payload', async () => {
     mockSyncRpc.upsertFocusSession.mockResolvedValueOnce({
       status: 'applied',
@@ -761,6 +868,70 @@ describe('FocusConsoleSyncService', () => {
     }
     expect(mockClient.from).not.toHaveBeenCalled();
   });
+
+  it.each(['baseUpdatedAt', 'baseOperationId'] as const)(
+    'rejects a %s Focus apply when the server omits revision-commit proof',
+    async baseKind => {
+      mockSyncRpc.upsertFocusSession.mockResolvedValueOnce({
+        status: 'applied',
+        stalePayload: false,
+        serverUpdatedAt: '2026-03-03T02:00:00.123456+00:00',
+        raw: { status: 'applied', stale_payload: false },
+      });
+      const base = baseKind === 'baseUpdatedAt'
+        ? { baseUpdatedAt: '2026-03-03T01:00:00.123456+00:00' }
+        : { baseOperationId: '00000000-0000-4000-8000-000000000021' };
+      const record = {
+        id: 'session-unproven-base',
+        userId: 'user-1',
+        startedAt: '2026-03-03T00:00:00.000Z',
+        endedAt: null,
+        updatedAt: '2026-03-03T03:00:00.000Z',
+        ...base,
+        snapshot: { version: 7, entries: [], savedAt: '2026-03-03T03:00:00.000Z' },
+      } as never;
+      const operationId = `op-focus-unproven-${baseKind}`;
+
+      const result = await service.saveFocusSession(record, operationId);
+
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.error.details).toMatchObject({
+          retryable: false,
+          reason: 'focus-base-recovery-required',
+          rpcReason: 'focus-revision-commit-unverified',
+          rpcStatus: 'applied',
+          operationId,
+          serverUpdatedAt: '2026-03-03T02:00:00.123456+00:00',
+        });
+      }
+      expect(mockClient.from).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['baseUpdatedAt', 'baseOperationId'] as const)(
+    'accepts a %s Focus apply only with revision-commit proof',
+    async baseKind => {
+      mockSyncRpc.upsertFocusSession.mockResolvedValueOnce({
+        status: 'applied',
+        stalePayload: false,
+        focusRevisionCommitted: true,
+        raw: { status: 'applied', stale_payload: false, focus_revision_committed: true },
+      });
+      const base = baseKind === 'baseUpdatedAt'
+        ? { baseUpdatedAt: '2026-03-03T01:00:00.123456+00:00' }
+        : { baseOperationId: '00000000-0000-4000-8000-000000000021' };
+      const record = {
+        id: 'session-proven-base', userId: 'user-1', startedAt: '2026-03-03T00:00:00.000Z', endedAt: null,
+        updatedAt: '2026-03-03T03:00:00.000Z', ...base,
+        snapshot: { version: 7, entries: [], savedAt: '2026-03-03T03:00:00.000Z' },
+      } as never;
+
+      await expect(service.saveFocusSession(record, `op-focus-proven-${baseKind}`))
+        .resolves.toEqual({ ok: true, value: undefined });
+      expect(mockClient.from).not.toHaveBeenCalled();
+    },
+  );
 
   it('saveFocusSession preserves exact operation/payload mismatch evidence for terminal reconciliation', async () => {
     const operationId = '11111111-1111-4111-8111-111111111111';

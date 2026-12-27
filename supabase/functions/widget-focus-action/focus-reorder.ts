@@ -1,7 +1,9 @@
 export interface FocusTaskSlotLike {
   slotId?: string;
   taskId?: string | null;
+  sourceKind?: string | null;
   sourceProjectId?: string | null;
+  sourceProjectIdExplicit?: boolean;
   inlineTitle?: string | null;
   estimatedMinutes?: number | null;
   waitMinutes?: number | null;
@@ -19,6 +21,7 @@ export interface DockEntryLike {
   taskId?: string | null;
   title?: string | null;
   sourceProjectId?: string | null;
+  sourceProjectIdExplicit?: boolean;
   expectedMinutes?: number | null;
   waitMinutes?: number | null;
   waitStartedAt?: string | null;
@@ -94,6 +97,16 @@ export type FrontTaskActionResult =
 
 const COMBO_VISIBLE_LIMIT = 3;
 const CONSOLE_VISIBLE_LIMIT = 4;
+// Mirrors the tasks.wait_minutes constraint (1..14400) enforced by task sync RPCs.
+export const FOCUS_WAIT_MINUTES_MIN = 1;
+export const FOCUS_WAIT_MINUTES_MAX = 14_400;
+
+export function isValidFocusWaitMinutes(value: unknown): value is number {
+  return typeof value === 'number'
+    && Number.isSafeInteger(value)
+    && value >= FOCUS_WAIT_MINUTES_MIN
+    && value <= FOCUS_WAIT_MINUTES_MAX;
+}
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -108,10 +121,12 @@ function isNonEmptyText(value: unknown): value is string {
 }
 
 function uniqueIds(ids: Array<string | null | undefined>): string[] {
+  const seen = new Set<string>();
   const result: string[] = [];
   for (const id of ids) {
-    if (!isNonEmptyText(id)) continue;
-    if (!result.includes(id)) result.push(id);
+    if (!isNonEmptyText(id) || seen.has(id)) continue;
+    seen.add(id);
+    result.push(id);
   }
   return result;
 }
@@ -124,6 +139,17 @@ function normalizeIsoText(value: unknown): string | null {
   if (typeof value !== 'string' || value.trim().length === 0) return null;
   const time = new Date(value).getTime();
   return Number.isNaN(time) ? null : value;
+}
+
+function hasExplicitSourceProjectId(source: {
+  sourceProjectId?: string | null;
+  sourceProjectIdExplicit?: boolean;
+}): boolean {
+  const validValue = source.sourceProjectId === null || typeof source.sourceProjectId === 'string';
+  if (typeof source.sourceProjectIdExplicit === 'boolean') {
+    return source.sourceProjectIdExplicit && validValue;
+  }
+  return Object.prototype.hasOwnProperty.call(source, 'sourceProjectId') && validValue;
 }
 
 function entryOrder(entry: DockEntryLike): number {
@@ -142,6 +168,80 @@ function sortEntriesByOrder(entries: DockEntryLike[]): DockEntryLike[] {
 
 function taskIdOfEntry(entry: DockEntryLike | undefined): string | null {
   return isNonEmptyText(entry?.taskId) ? entry.taskId : null;
+}
+
+type DockEntryScan = {
+  ok: true;
+  entries: DockEntryLike[];
+  active: DockEntryLike[];
+  activeIds: Set<string>;
+  explicitMainTaskId: string | null;
+  focusingTaskId: string | null;
+};
+
+function scanDockEntries(rawEntries: unknown): DockEntryScan | FocusActionError {
+  if (!Array.isArray(rawEntries)) {
+    return {
+      ok: true,
+      entries: [],
+      active: [],
+      activeIds: new Set<string>(),
+      explicitMainTaskId: null,
+      focusingTaskId: null,
+    };
+  }
+
+  const entries: DockEntryLike[] = [];
+  const active: DockEntryLike[] = [];
+  const seenTaskIds = new Set<string>();
+  const activeIds = new Set<string>();
+  let explicitMainTaskId: string | null = null;
+  let focusingTaskId: string | null = null;
+
+  for (const rawEntry of rawEntries) {
+    if (!isPlainObject(rawEntry)) {
+      return {
+        ok: false,
+        code: 'INVALID_SESSION_STATE',
+        error: 'dock entries must contain only objects',
+      };
+    }
+
+    const entry = rawEntry as DockEntryLike;
+    const taskId = taskIdOfEntry(entry);
+    if (taskId) {
+      if (seenTaskIds.has(taskId)) {
+        return {
+          ok: false,
+          code: 'INVALID_SESSION_STATE',
+          error: 'dock entries contain duplicate taskId values',
+        };
+      }
+      seenTaskIds.add(taskId);
+    }
+
+    entries.push(entry);
+    if (isCompletedEntry(entry)) continue;
+
+    if (taskId) activeIds.add(taskId);
+    active.push(entry);
+
+    if (entry.isMain === true && taskId) {
+      if (explicitMainTaskId !== null) {
+        return {
+          ok: false,
+          code: 'INVALID_SESSION_STATE',
+          error: 'focus snapshot has ambiguous main entries',
+        };
+      }
+      explicitMainTaskId = taskId;
+    }
+    if (entry.status === 'focusing' && taskId && focusingTaskId === null) {
+      focusingTaskId = taskId;
+    }
+  }
+
+  return { ok: true, entries, active, activeIds, explicitMainTaskId, focusingTaskId };
 }
 
 function mapDockStatusToFocusStatus(status: string | undefined): string | undefined {
@@ -170,25 +270,50 @@ function stringArray(value: unknown): string[] {
   return uniqueIds(value.filter((item): item is string => typeof item === 'string'));
 }
 
-function activeEntries(snapshot: DockSnapshotLike): DockEntryLike[] {
-  return Array.isArray(snapshot.entries)
-    ? snapshot.entries.filter(entry => !isCompletedEntry(entry))
-    : [];
-}
-
 function isConsoleVisibleCandidate(entry: DockEntryLike): boolean {
   return entry.isMain === true
     || entry.status === 'focusing'
     || entry.lane === 'combo-select';
 }
 
-function resolveVisibleOrder(snapshot: DockSnapshotLike, active: DockEntryLike[]): string[] {
+function resolveStableActiveOrder(snapshot: DockSnapshotLike, active: DockEntryLike[]): string[] {
+  const activeIds = new Set<string>();
+  for (const entry of active) {
+    const taskId = taskIdOfEntry(entry);
+    if (taskId) activeIds.add(taskId);
+  }
+  const existingState = isPlainObject(snapshot.focusSessionState) ? snapshot.focusSessionState : null;
+  const orderedCandidates = uniqueIds([
+    ...slotTaskIds(existingState?.comboSelectTasks),
+    ...slotTaskIds(existingState?.backupTasks),
+    ...stringArray(snapshot.session?.comboSelectIds),
+    ...stringArray(snapshot.session?.backupIds),
+    ...active
+      .slice()
+      .sort((left, right) => {
+        const orderDelta = entryOrder(left) - entryOrder(right);
+        if (orderDelta !== 0) return orderDelta;
+        return (taskIdOfEntry(left) ?? '').localeCompare(taskIdOfEntry(right) ?? '');
+      })
+      .map(entry => taskIdOfEntry(entry)),
+  ]);
+  return orderedCandidates.filter(taskId => activeIds.has(taskId));
+}
+
+function resolveVisibleOrder(
+  snapshot: DockSnapshotLike,
+  active: DockEntryLike[],
+  activeIds: Set<string>,
+): string[] {
   const fromState = isPlainObject(snapshot.focusSessionState)
     ? stringArray(snapshot.focusSessionState.commandCenterOrderIds)
     : [];
-  const activeIds = new Set(uniqueIds(active.map(entry => taskIdOfEntry(entry))));
   if (fromState.length > 0) {
-    return fromState.filter(taskId => activeIds.has(taskId)).slice(0, CONSOLE_VISIBLE_LIMIT);
+    const visible = fromState
+      .filter(taskId => activeIds.has(taskId))
+      .slice(0, CONSOLE_VISIBLE_LIMIT);
+    if (visible.length > 0) return visible;
+    return resolveStableActiveOrder(snapshot, active).slice(0, CONSOLE_VISIBLE_LIMIT);
   }
 
   return active
@@ -206,39 +331,26 @@ function resolveVisibleOrder(snapshot: DockSnapshotLike, active: DockEntryLike[]
     .slice(0, CONSOLE_VISIBLE_LIMIT);
 }
 
-function resolveMainTaskId(snapshot: DockSnapshotLike, active: DockEntryLike[]): string | null {
-  const explicitMainTaskId = taskIdOfEntry(active.find(entry => entry.isMain === true));
+function resolveMainTaskId(
+  snapshot: DockSnapshotLike,
+  activeIds: Set<string>,
+  explicitMainTaskId: string | null,
+  focusingTaskId: string | null,
+): string | null {
   if (explicitMainTaskId) {
     return explicitMainTaskId;
   }
 
   const sessionMainTaskId = snapshot.session?.mainTaskId;
-  if (isNonEmptyText(sessionMainTaskId) && active.some(entry => taskIdOfEntry(entry) === sessionMainTaskId)) {
+  if (isNonEmptyText(sessionMainTaskId) && activeIds.has(sessionMainTaskId)) {
     return sessionMainTaskId;
   }
 
-  return taskIdOfEntry(active.find(entry => entry.status === 'focusing'));
+  return focusingTaskId;
 }
 
 function resolveSecondaryOrder(snapshot: DockSnapshotLike, activeSecondary: DockEntryLike[]): string[] {
-  const activeSecondaryIds = new Set(uniqueIds(activeSecondary.map(entry => entry.taskId)));
-  const existingState = isPlainObject(snapshot.focusSessionState) ? snapshot.focusSessionState : null;
-  const orderedCandidates = uniqueIds([
-    ...slotTaskIds(existingState?.comboSelectTasks),
-    ...slotTaskIds(existingState?.backupTasks),
-    ...stringArray(snapshot.session?.comboSelectIds),
-    ...stringArray(snapshot.session?.backupIds),
-    ...activeSecondary
-      .slice()
-      .sort((left, right) => {
-        const orderDelta = entryOrder(left) - entryOrder(right);
-        if (orderDelta !== 0) return orderDelta;
-        return (taskIdOfEntry(left) ?? '').localeCompare(taskIdOfEntry(right) ?? '');
-      })
-      .map(entry => entry.taskId),
-  ]);
-
-  return orderedCandidates.filter(id => activeSecondaryIds.has(id));
+  return resolveStableActiveOrder(snapshot, activeSecondary);
 }
 
 function collectExistingSlots(state: FocusSessionStateLike | null): Map<string, FocusTaskSlotLike> {
@@ -267,16 +379,42 @@ function buildSlot(
 ): FocusTaskSlotLike {
   const base = slotByTaskId.get(taskId) ?? {};
   const entry = entryByTaskId.get(taskId);
+  const entryHasSourceProjectId = entry !== undefined && hasExplicitSourceProjectId(entry);
+  const baseHasSourceProjectId = hasExplicitSourceProjectId(base);
+  const sourceProjectIdExplicit = entry !== undefined
+    ? entryHasSourceProjectId
+    : baseHasSourceProjectId;
+  const rawSourceProjectId = entry !== undefined ? entry.sourceProjectId : base.sourceProjectId;
+  const sourceProjectId = sourceProjectIdExplicit && typeof rawSourceProjectId === 'string'
+    ? rawSourceProjectId
+    : null;
+  const sourceKind = entry !== undefined
+    ? (typeof entry.sourceKind === 'string' ? entry.sourceKind : null)
+    : (typeof base.sourceKind === 'string' ? base.sourceKind : null);
+  const hasEntryWaitMinutes = entry !== undefined
+    && Object.prototype.hasOwnProperty.call(entry, 'waitMinutes');
+  const hasEntryWaitStartedAt = entry !== undefined
+    && Object.prototype.hasOwnProperty.call(entry, 'waitStartedAt');
+  const hasEntryWaitEndAt = entry !== undefined
+    && Object.prototype.hasOwnProperty.call(entry, 'waitEndAt');
   return {
     ...base,
     slotId: isNonEmptyText(base.slotId) ? base.slotId : taskId,
     taskId,
-    sourceProjectId: base.sourceProjectId ?? entry?.sourceProjectId ?? null,
+    sourceKind: sourceKind ?? undefined,
+    sourceProjectId,
+    sourceProjectIdExplicit,
     inlineTitle: base.inlineTitle ?? entry?.title ?? null,
     estimatedMinutes: base.estimatedMinutes ?? entry?.expectedMinutes ?? null,
-    waitMinutes: normalizeNumber(entry?.waitMinutes) ?? normalizeNumber(base.waitMinutes),
-    waitStartedAt: normalizeIsoText(entry?.waitStartedAt) ?? normalizeIsoText(base.waitStartedAt),
-    waitEndAt: normalizeIsoText(entry?.waitEndAt) ?? normalizeIsoText(base.waitEndAt),
+    waitMinutes: hasEntryWaitMinutes
+      ? normalizeNumber(entry?.waitMinutes)
+      : normalizeNumber(base.waitMinutes),
+    waitStartedAt: hasEntryWaitStartedAt
+      ? normalizeIsoText(entry?.waitStartedAt)
+      : normalizeIsoText(base.waitStartedAt),
+    waitEndAt: hasEntryWaitEndAt
+      ? normalizeIsoText(entry?.waitEndAt)
+      : normalizeIsoText(base.waitEndAt),
     cognitiveLoad: base.cognitiveLoad ?? entry?.load ?? null,
     focusStatus: mapDockStatusToFocusStatus(entry?.status) ?? base.focusStatus,
     zone,
@@ -289,11 +427,35 @@ function inactiveError(): FocusActionError {
   return { ok: false, code: 'FOCUS_INACTIVE', error: 'focus session is not active' };
 }
 
+function ensureMainVisibleInOrder(
+  order: string[],
+  mainTaskId: string | null,
+  activeIds: Set<string>,
+): string[] {
+  const visible: string[] = [];
+  const seen = new Set<string>();
+  for (const taskId of uniqueIds(order)) {
+    if (!activeIds.has(taskId) || seen.has(taskId)) continue;
+    seen.add(taskId);
+    visible.push(taskId);
+    if (visible.length >= CONSOLE_VISIBLE_LIMIT) break;
+  }
+  if (!mainTaskId || !activeIds.has(mainTaskId) || seen.has(mainTaskId)) {
+    return visible;
+  }
+  if (visible.length < CONSOLE_VISIBLE_LIMIT) {
+    return [...visible, mainTaskId];
+  }
+  return [...visible.slice(0, CONSOLE_VISIBLE_LIMIT - 1), mainTaskId];
+}
+
 function normalizeFrontActionInput(snapshot: unknown): {
   ok: true;
   dockSnapshot: DockSnapshotLike;
   existingFocusState: FocusSessionStateLike | null;
+  entries: DockEntryLike[];
   active: DockEntryLike[];
+  activeIds: Set<string>;
   visibleOrder: string[];
   mainTaskId: string | null;
 } | FocusActionError {
@@ -302,6 +464,9 @@ function normalizeFrontActionInput(snapshot: unknown): {
   }
 
   const dockSnapshot = snapshot as DockSnapshotLike;
+  const entryScan = scanDockEntries(dockSnapshot.entries);
+  if (!entryScan.ok) return entryScan;
+
   const existingFocusState = isPlainObject(dockSnapshot.focusSessionState)
     ? dockSnapshot.focusSessionState
     : null;
@@ -309,10 +474,23 @@ function normalizeFrontActionInput(snapshot: unknown): {
     return inactiveError();
   }
 
-  const active = activeEntries(dockSnapshot);
-  const visibleOrder = resolveVisibleOrder(dockSnapshot, active);
-  const mainTaskId = resolveMainTaskId(dockSnapshot, active);
-  return { ok: true, dockSnapshot, existingFocusState, active, visibleOrder, mainTaskId };
+  const visibleOrder = resolveVisibleOrder(dockSnapshot, entryScan.active, entryScan.activeIds);
+  const mainTaskId = resolveMainTaskId(
+    dockSnapshot,
+    entryScan.activeIds,
+    entryScan.explicitMainTaskId,
+    entryScan.focusingTaskId,
+  );
+  return {
+    ok: true,
+    dockSnapshot,
+    existingFocusState,
+    entries: entryScan.entries,
+    active: entryScan.active,
+    activeIds: entryScan.activeIds,
+    visibleOrder,
+    mainTaskId,
+  };
 }
 
 function buildFocusActionSnapshot(
@@ -350,10 +528,20 @@ function buildFocusActionSnapshot(
     };
   }
 
-  const activeTaskIds = new Set(uniqueIds(active.map(entry => taskIdOfEntry(entry))));
-  const normalizedVisibleOrder = uniqueIds(nextVisibleOrder)
+  const activeTaskIds = new Set<string>();
+  for (const entry of active) {
+    const taskId = taskIdOfEntry(entry);
+    if (taskId) activeTaskIds.add(taskId);
+  }
+  let normalizedVisibleOrder = uniqueIds(nextVisibleOrder)
     .filter(taskId => activeTaskIds.has(taskId))
     .slice(0, CONSOLE_VISIBLE_LIMIT);
+  if (normalizedVisibleOrder.length === 0 && active.length > 0) {
+    const fallbackFront = resolveStableActiveOrder(dockSnapshot, active)[0] ?? null;
+    if (fallbackFront) normalizedVisibleOrder = [fallbackFront];
+  }
+  normalizedVisibleOrder = ensureMainVisibleInOrder(normalizedVisibleOrder, mainTaskId, activeTaskIds);
+
   const activeSecondary = active.filter(entry => {
     const taskId = taskIdOfEntry(entry);
     return taskId !== null && taskId !== mainTaskId && entry.isMain !== true;
@@ -361,8 +549,9 @@ function buildFocusActionSnapshot(
   const previousSecondaryOrder = resolveSecondaryOrder(dockSnapshot, activeSecondary);
   const visibleSecondaryIds = normalizedVisibleOrder.filter(taskId => taskId !== mainTaskId);
   const comboSelectIds = visibleSecondaryIds.slice(0, COMBO_VISIBLE_LIMIT);
+  const comboSelectIdSet = new Set(comboSelectIds);
   const backupIds = uniqueIds(previousSecondaryOrder)
-    .filter(taskId => taskId !== mainTaskId && !comboSelectIds.includes(taskId));
+    .filter(taskId => taskId !== mainTaskId && !comboSelectIdSet.has(taskId));
   const visibleOrderIndex = new Map(normalizedVisibleOrder.map((taskId, index) => [taskId, index]));
   const backupOrder = new Map(backupIds.map((taskId, index) => [taskId, index]));
 
@@ -448,6 +637,28 @@ function buildFocusActionSnapshot(
   };
 }
 
+function selectAutomaticSuccessor(
+  visibleOrder: string[],
+  activeEntries: DockEntryLike[],
+): { nextFocusTaskId: string | null; visibleOrder: string[] } {
+  const readyIds = new Set<string>();
+  for (const entry of activeEntries) {
+    const taskId = taskIdOfEntry(entry);
+    if (taskId && (entry.status === 'pending_start' || entry.status === 'stalled' || entry.status === 'focusing')) {
+      readyIds.add(taskId);
+    }
+  }
+
+  const nextFocusTaskId = visibleOrder.find(taskId => readyIds.has(taskId)) ?? null;
+  if (!nextFocusTaskId || visibleOrder[0] === nextFocusTaskId) {
+    return { nextFocusTaskId, visibleOrder };
+  }
+  return {
+    nextFocusTaskId,
+    visibleOrder: [nextFocusTaskId, ...visibleOrder.filter(taskId => taskId !== nextFocusTaskId)],
+  };
+}
+
 export function completeFrontTask(
   snapshot: unknown,
   expectedTaskId: string | null | undefined,
@@ -464,54 +675,58 @@ export function completeFrontTask(
     return { ok: false, code: 'FOCUS_TARGET_CHANGED', error: 'front task changed before action was applied' };
   }
 
-  const targetEntry = input.active.find(entry => taskIdOfEntry(entry) === currentFrontTaskId) ?? null;
+  const activeByTaskId = new Map<string, DockEntryLike>();
+  for (const entry of input.active) {
+    const taskId = taskIdOfEntry(entry);
+    if (taskId) activeByTaskId.set(taskId, entry);
+  }
+  const targetEntry = activeByTaskId.get(currentFrontTaskId) ?? null;
   if (!targetEntry) {
     return { ok: false, code: 'FOCUS_TARGET_NOT_FOUND', error: 'front task is not in the active dock' };
   }
 
   const targetWasMain = targetEntry.isMain === true || currentFrontTaskId === input.mainTaskId;
-  const nextVisibleOrder = input.visibleOrder.filter(taskId => taskId !== currentFrontTaskId);
-  const nextMainTaskId = targetWasMain
-    ? (nextVisibleOrder[0] ?? null)
-    : input.mainTaskId;
+  const successor = selectAutomaticSuccessor(
+    input.visibleOrder.filter(taskId => taskId !== currentFrontTaskId),
+    input.active,
+  );
+  const nextMainTaskId = targetWasMain ? successor.nextFocusTaskId : input.mainTaskId;
 
-  const nextEntries = Array.isArray(input.dockSnapshot.entries)
-    ? input.dockSnapshot.entries.map(entry => {
-        const taskId = taskIdOfEntry(entry);
-        if (taskId === currentFrontTaskId) {
-          return {
-            ...entry,
-            status: 'completed',
-            isMain: false,
-            waitMinutes: null,
-            waitStartedAt: null,
-            waitEndAt: null,
-          };
-        }
-        if (!taskId || isCompletedEntry(entry)) return entry;
-        if (taskId === nextVisibleOrder[0]) {
-          return {
-            ...entry,
-            status: 'focusing',
-            isMain: taskId === nextMainTaskId,
-            waitMinutes: null,
-            waitStartedAt: null,
-            waitEndAt: null,
-          };
-        }
-        return {
-          ...entry,
-          isMain: taskId === nextMainTaskId,
-          status: entry.status === 'focusing' ? 'stalled' : entry.status,
-        };
-      })
-    : [];
+  const nextEntries = input.entries.map(entry => {
+    const taskId = taskIdOfEntry(entry);
+    if (taskId === currentFrontTaskId) {
+      return {
+        ...entry,
+        status: 'completed',
+        isMain: false,
+        waitMinutes: null,
+        waitStartedAt: null,
+        waitEndAt: null,
+      };
+    }
+    if (!successor.nextFocusTaskId || !taskId || isCompletedEntry(entry)) return entry;
+    if (taskId === successor.nextFocusTaskId) {
+      return {
+        ...entry,
+        status: 'focusing',
+        isMain: taskId === nextMainTaskId,
+        waitMinutes: null,
+        waitStartedAt: null,
+        waitEndAt: null,
+      };
+    }
+    return {
+      ...entry,
+      isMain: taskId === nextMainTaskId,
+      status: entry.status === 'focusing' ? 'stalled' : entry.status,
+    };
+  });
 
   const rebuilt = buildFocusActionSnapshot(
     input.dockSnapshot,
     input.existingFocusState,
     nextEntries,
-    nextVisibleOrder,
+    successor.visibleOrder,
     nextMainTaskId,
     savedAtIso,
   );
@@ -532,10 +747,14 @@ export function suspendFrontTask(
   waitMinutes: number,
   savedAtIso: string,
 ): FrontTaskActionResult {
-  const normalizedWaitMinutes = Math.floor(waitMinutes);
-  if (!Number.isFinite(normalizedWaitMinutes) || normalizedWaitMinutes <= 0) {
-    return { ok: false, code: 'INVALID_WAIT_MINUTES', error: 'waitMinutes must be a positive integer' };
+  if (!isValidFocusWaitMinutes(waitMinutes)) {
+    return {
+      ok: false,
+      code: 'INVALID_WAIT_MINUTES',
+      error: 'waitMinutes must be a safe integer between 1 and 14400',
+    };
   }
+  const normalizedWaitMinutes = waitMinutes;
 
   const input = normalizeFrontActionInput(snapshot);
   if (!input.ok) return input;
@@ -554,42 +773,40 @@ export function suspendFrontTask(
   }
 
   const waitEndAt = addMinutesIso(savedAtIso, normalizedWaitMinutes);
-  const nextVisibleOrder = uniqueIds([
-    ...input.visibleOrder.filter(taskId => taskId !== currentFrontTaskId),
-    currentFrontTaskId,
-  ]).slice(0, CONSOLE_VISIBLE_LIMIT);
-  const nextFocusTaskId = nextVisibleOrder.find(taskId => taskId !== currentFrontTaskId) ?? null;
+  const successor = selectAutomaticSuccessor(
+    input.visibleOrder.filter(taskId => taskId !== currentFrontTaskId),
+    input.active,
+  );
+  const nextVisibleOrder = [...successor.visibleOrder, currentFrontTaskId].slice(0, CONSOLE_VISIBLE_LIMIT);
 
-  const nextEntries = Array.isArray(input.dockSnapshot.entries)
-    ? input.dockSnapshot.entries.map(entry => {
-        const taskId = taskIdOfEntry(entry);
-        if (taskId === currentFrontTaskId) {
-          return {
-            ...entry,
-            status: 'suspended_waiting',
-            waitMinutes: normalizedWaitMinutes,
-            waitStartedAt: savedAtIso,
-            waitEndAt,
-            isMain: entry.isMain === true,
-            systemSelected: false,
-          };
-        }
-        if (!taskId || isCompletedEntry(entry)) return entry;
-        if (taskId === nextFocusTaskId) {
-          return {
-            ...entry,
-            status: 'focusing',
-            waitMinutes: null,
-            waitStartedAt: null,
-            waitEndAt: null,
-          };
-        }
-        return {
-          ...entry,
-          status: entry.status === 'focusing' ? 'stalled' : entry.status,
-        };
-      })
-    : [];
+  const nextEntries = input.entries.map(entry => {
+    const taskId = taskIdOfEntry(entry);
+    if (taskId === currentFrontTaskId) {
+      return {
+        ...entry,
+        status: 'suspended_waiting',
+        waitMinutes: normalizedWaitMinutes,
+        waitStartedAt: savedAtIso,
+        waitEndAt,
+        isMain: entry.isMain === true,
+        systemSelected: false,
+      };
+    }
+    if (!taskId || isCompletedEntry(entry)) return entry;
+    if (taskId === successor.nextFocusTaskId) {
+      return {
+        ...entry,
+        status: 'focusing',
+        waitMinutes: null,
+        waitStartedAt: null,
+        waitEndAt: null,
+      };
+    }
+    return {
+      ...entry,
+      status: entry.status === 'focusing' ? 'stalled' : entry.status,
+    };
+  });
 
   const rebuilt = buildFocusActionSnapshot(
     input.dockSnapshot,
@@ -616,23 +833,16 @@ export function promoteSecondaryTaskToC2(
   targetTaskId: string,
   savedAtIso: string,
 ): PromoteSecondaryResult {
-  if (!isPlainObject(snapshot)) {
-    return { ok: false, code: 'INVALID_SESSION_STATE', error: 'focus session snapshot must be an object' };
-  }
+  const input = normalizeFrontActionInput(snapshot);
+  if (!input.ok) return input;
 
-  const dockSnapshot = snapshot as DockSnapshotLike;
-  const existingFocusState = isPlainObject(dockSnapshot.focusSessionState)
-    ? dockSnapshot.focusSessionState
-    : null;
-  if (dockSnapshot.focusMode !== true && existingFocusState?.isActive !== true) {
-    return { ok: false, code: 'FOCUS_INACTIVE', error: 'focus session is not active' };
+  const { dockSnapshot, existingFocusState, active, activeIds, visibleOrder, mainTaskId } = input;
+  const activeByTaskId = new Map<string, DockEntryLike>();
+  for (const entry of active) {
+    const taskId = taskIdOfEntry(entry);
+    if (taskId) activeByTaskId.set(taskId, entry);
   }
-
-  const active = activeEntries(dockSnapshot);
-  const mainTaskId = resolveMainTaskId(dockSnapshot, active);
-  const visibleOrder = resolveVisibleOrder(dockSnapshot, active);
-  const targetEntry = active.find(entry => taskIdOfEntry(entry) === targetTaskId) ?? null;
-  const targetAlreadyVisible = visibleOrder.includes(targetTaskId);
+  const targetEntry = activeByTaskId.get(targetTaskId) ?? null;
   const currentFrontTaskId = visibleOrder[0] ?? null;
   if (currentFrontTaskId === targetTaskId) {
     return { ok: false, code: 'ALREADY_FRONT', error: 'task is already at the front of the command center' };
@@ -649,66 +859,61 @@ export function promoteSecondaryTaskToC2(
   });
 
   const previousOrder = resolveSecondaryOrder(dockSnapshot, activeSecondary);
-  let nextVisibleOrder = uniqueIds([
-    targetTaskId,
-    ...visibleOrder.filter(taskId => taskId !== targetTaskId),
-  ]);
-  // 主任务归属不随前台换位改变；若主任务当前仍在可见 C 位中，则隐藏备选提位时要保住它。
-  if (
-    !targetAlreadyVisible
-    && mainTaskId
-    && visibleOrder.includes(mainTaskId)
-    && nextVisibleOrder.length > CONSOLE_VISIBLE_LIMIT
-    && !nextVisibleOrder.slice(0, CONSOLE_VISIBLE_LIMIT).includes(mainTaskId)
-  ) {
-    const evictedVisibleTaskId = [...visibleOrder].reverse().find(taskId => taskId !== mainTaskId) ?? null;
-    nextVisibleOrder = uniqueIds([
+  const nextVisibleOrder = ensureMainVisibleInOrder(
+    uniqueIds([
       targetTaskId,
-      ...visibleOrder.filter(taskId => taskId !== targetTaskId && taskId !== evictedVisibleTaskId),
-    ]);
-  }
-  nextVisibleOrder = nextVisibleOrder.slice(0, CONSOLE_VISIBLE_LIMIT);
+      ...visibleOrder.filter(taskId => taskId !== targetTaskId),
+    ]),
+    mainTaskId,
+    activeIds,
+  );
   const visibleSecondaryIds = nextVisibleOrder.filter(taskId => taskId !== mainTaskId);
   const comboSelectIds = visibleSecondaryIds.slice(0, COMBO_VISIBLE_LIMIT);
-  const backupIds = uniqueIds(previousOrder.filter(taskId => !comboSelectIds.includes(taskId)));
+  const comboSelectIdSet = new Set(comboSelectIds);
+  const backupIds = uniqueIds(previousOrder.filter(taskId => !comboSelectIdSet.has(taskId)));
   const backupOrder = new Map(backupIds.map((taskId, index) => [taskId, index]));
   const visibleOrderIndex = new Map(nextVisibleOrder.map((taskId, index) => [taskId, index]));
 
-  const nextEntries = Array.isArray(dockSnapshot.entries)
-    ? dockSnapshot.entries.map(entry => {
-        const taskId = taskIdOfEntry(entry);
-        if (!taskId || isCompletedEntry(entry)) {
-          return entry;
-        }
-        if (visibleOrderIndex.has(taskId)) {
-          const visibleIndex = visibleOrderIndex.get(taskId)!;
-          return {
-            ...entry,
-            lane: 'combo-select',
-            isMain: taskId === mainTaskId,
-            dockedOrder: visibleIndex,
-            manualOrder: visibleIndex,
-            status: taskId === targetTaskId
-              ? 'focusing'
-              : entry.status === 'focusing'
-                ? 'stalled'
-                : entry.status,
-          };
-        }
-        if (!backupOrder.has(taskId)) {
-          return entry.isMain === true ? { ...entry, isMain: false } : entry;
-        }
-        const index = backupOrder.get(taskId)!;
+  const nextEntries = input.entries.map(entry => {
+    const taskId = taskIdOfEntry(entry);
+    if (!taskId || isCompletedEntry(entry)) return entry;
+    if (visibleOrderIndex.has(taskId)) {
+      const visibleIndex = visibleOrderIndex.get(taskId)!;
+      if (taskId === targetTaskId) {
         return {
           ...entry,
-          lane: 'backup',
-          isMain: false,
-          dockedOrder: nextVisibleOrder.length + index,
-          manualOrder: nextVisibleOrder.length + index,
-          status: entry.status === 'focusing' ? 'stalled' : entry.status,
+          lane: 'combo-select',
+          isMain: taskId === mainTaskId,
+          dockedOrder: visibleIndex,
+          manualOrder: visibleIndex,
+          status: 'focusing',
+          waitMinutes: null,
+          waitStartedAt: null,
+          waitEndAt: null,
         };
-      })
-    : [];
+      }
+      return {
+        ...entry,
+        lane: 'combo-select',
+        isMain: taskId === mainTaskId,
+        dockedOrder: visibleIndex,
+        manualOrder: visibleIndex,
+        status: entry.status === 'focusing' ? 'stalled' : entry.status,
+      };
+    }
+    if (!backupOrder.has(taskId)) {
+      return entry.isMain === true ? { ...entry, isMain: false } : entry;
+    }
+    const index = backupOrder.get(taskId)!;
+    return {
+      ...entry,
+      lane: 'backup',
+      isMain: false,
+      dockedOrder: nextVisibleOrder.length + index,
+      manualOrder: nextVisibleOrder.length + index,
+      status: entry.status === 'focusing' ? 'stalled' : entry.status,
+    };
+  });
   const orderedEntries = sortEntriesByOrder(nextEntries);
 
   const entryByTaskId = new Map<string, DockEntryLike>();

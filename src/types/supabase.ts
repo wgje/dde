@@ -339,7 +339,7 @@ export type Database = {
           project_id: string | null
           snooze_count: number
           snooze_until: string | null
-          updated_at: string | null
+          updated_at: string
           user_id: string
         }
         Insert: {
@@ -356,7 +356,7 @@ export type Database = {
           project_id?: string | null
           snooze_count?: number
           snooze_until?: string | null
-          updated_at?: string | null
+          updated_at?: string
           user_id: string
         }
         Update: {
@@ -373,7 +373,7 @@ export type Database = {
           project_id?: string | null
           snooze_count?: number
           snooze_until?: string | null
-          updated_at?: string | null
+          updated_at?: string
           user_id?: string
         }
         Relationships: [

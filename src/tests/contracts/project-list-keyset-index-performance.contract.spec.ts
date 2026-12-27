@@ -52,8 +52,8 @@ describe('project list keyset and index performance', () => {
   it('uses updated-at/id keyset pages for incremental project pulls', () => {
     const source = normalize(read(sourcePath));
 
-    expect(source).toContain('fetchallsupabasekeysetpages<projectrow>');
-    expect(source).toContain('query = query.or(buildsupabasekeysetorfilter(cursor))');
+    expect(source).toContain('fetchallsupabasenullablekeysetpages<projectrow>');
+    expect(source).toContain('query = query.or(buildsupabasekeysetorfilter(cursor, includenullupdatedat))');
     expect(source).toContain(".order('updated_at', { ascending: true })");
     expect(source).toContain(".order('id', { ascending: true })");
   });

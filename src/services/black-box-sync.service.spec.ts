@@ -1,3 +1,4 @@
+import { IDBFactory } from 'fake-indexeddb';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { TestBed } from '@angular/core/testing';
 import { signal } from '@angular/core';
@@ -13,7 +14,11 @@ import { DockDirectWidgetNotifyOutboxService } from './dock-direct-widget-notify
 import { SessionManagerService } from '../app/core/services/sync/session-manager.service';
 import { blackBoxEntriesMap, setBlackBoxEntries } from '../state/focus-stores';
 import type { BlackBoxEntry } from '../models/focus';
+import type { BlackBoxDeltaPage, BlackBoxDeltaPullContext } from './black-box-sync.types';
 import { AUTH_CONFIG } from '../config/auth.config';
+import { blackBoxSyncCursorKey } from './black-box-sync-cursor';
+import { LocalBackupUiRestoreWriterQuiescenceService } from './local-backup-ui-restore-writer-quiescence.service';
+import { getLocalBackupUiRestoreQuiescenceSentinelStorageKey } from './local-backup-ui-restore-writer-quiescence-tracker';
 import {
   ensureBrowserNetworkSuspensionTracking,
   resetBrowserNetworkSuspensionTrackingForTests,
@@ -225,11 +230,260 @@ describe('BlackBoxSyncService', () => {
     expect(internals.lastSyncTime).toBe(currentUserCursor.updatedAt);
   });
 
+  it('keeps pending pushes untouched when a restore has quiesced writers', async () => {
+    const internals = service as unknown as {
+      pendingPushEntries: Map<string, BlackBoxEntry>;
+      flushPendingToRetryQueue(): Promise<void>;
+      doPullChanges(): Promise<boolean>;
+    };
+    const entry = createEntry({ id: crypto.randomUUID(), userId: 'user-1', syncStatus: 'pending' });
+    const flush = vi.spyOn(internals, 'flushPendingToRetryQueue').mockResolvedValue(undefined);
+    const remote = vi.spyOn(internals, 'doPullChanges').mockResolvedValue(false);
+    internals.pendingPushEntries.set(entry.id, entry);
+    const gate = await new LocalBackupUiRestoreWriterQuiescenceService().prepare('user-1');
+    try {
+      await service.pullChanges({ reason: 'resume', force: true });
+      expect(flush).not.toHaveBeenCalled();
+      expect(remote).not.toHaveBeenCalled();
+      expect(internals.pendingPushEntries.get(entry.id)).toEqual(entry);
+    } finally {
+      await gate.abortBeforeMutation();
+    }
+    await service.pullChanges({ reason: 'resume', force: true });
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(remote).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds the restore barrier until a Black Box remote pull settles', async () => {
+    const owner = 'user-1';
+    let entered!: () => void;
+    let settle!: (value: boolean) => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const remote = new Promise<boolean>(resolve => { settle = resolve; });
+    const internals = service as unknown as { doPullChanges(): Promise<boolean> };
+    vi.spyOn(internals, 'doPullChanges').mockImplementationOnce(() => {
+      entered();
+      return remote;
+    });
+    const gate = new LocalBackupUiRestoreWriterQuiescenceService();
+    const sentinel = getLocalBackupUiRestoreQuiescenceSentinelStorageKey(owner);
+    const pull = service.pullChanges({ reason: 'panel-open', force: true });
+    await started;
+    let prepared = false;
+    const restore = gate.prepare(owner, { waitTimeoutMs: 1500 }).then(handle => {
+      prepared = true;
+      return handle;
+    });
+    try {
+      await vi.waitFor(() => expect(localStorage.getItem(sentinel)).toContain('pausing'));
+      expect(prepared).toBe(false);
+    } finally {
+      settle(false);
+      await pull;
+      await (await restore).abortBeforeMutation();
+    }
+    expect(localStorage.getItem(sentinel)).toBeNull();
+  });
+
+  it.each(['malformed timestamp', 'unknown cursor format', 'unknown record format'])('retains a checkpoint with %s before replacement', async scenario => {
+    const internal = service as unknown as {
+      db: IDBDatabase | null;
+      currentSyncUserId: string | null;
+      SYNC_METADATA_STORE: string;
+      lastSyncCursor: unknown;
+      loadLastSyncTime(owner: string): Promise<void>;
+      persistBlackBoxCursorIfNewer(cursor: { updatedAt: string; id: string }): Promise<unknown>;
+    };
+    const owner = 'user-1';
+    const storeName = internal.SYNC_METADATA_STORE;
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = new IDBFactory().open('damaged-black-box-checkpoint', 1);
+      request.onupgradeneeded = () => request.result.createObjectStore(storeName, { keyPath: 'key' });
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    const key = blackBoxSyncCursorKey(owner);
+    const value = { updatedAt: '2026-03-04T00:00:00.000Z', id: '' };
+    const details = new Map([[1, 'raw']]);
+    const broken = scenario === 'unknown record format' ? { key, value, details } : {
+      key,
+      value: scenario === 'malformed timestamp' ? { ...value, updatedAt: 'garbled' } : { ...value, details },
+    };
+    const replacement = { updatedAt: '2026-03-04T00:00:01.000Z', id: crypto.randomUUID() };
+    internal.db = db;
+    internal.currentSyncUserId = owner;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(storeName, 'readwrite');
+        tx.objectStore(storeName).put(broken);
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+      await internal.loadLastSyncTime(owner);
+      expect(internal.lastSyncCursor).toBeNull();
+      await expect(internal.persistBlackBoxCursorIfNewer(replacement)).resolves.toEqual(replacement);
+      const records = await new Promise<unknown[]>((resolve, reject) => {
+        const request = db.transaction(storeName).objectStore(storeName).getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      expect(records).toHaveLength(3);
+      expect(records).toEqual(expect.arrayContaining([
+        { key, value: replacement },
+        { key: 'black_box_cursor_generation:' + owner, value: expect.stringMatching(/^sync:/) },
+        expect.objectContaining({ ownerUserId: owner, reason: 'unusable-sync-checkpoint', value: broken }),
+      ]));
+    } finally {
+      internal.db = null;
+      internal.currentSyncUserId = null;
+      db.close();
+    }
+  });
+
+  it('does not commit a stale timestamp cursor across Black Box restore quiescence', async () => {
+    const internal = service as unknown as {
+      db: IDBDatabase | null;
+      currentSyncUserId: string | null;
+      STORE_NAME: string;
+      SYNC_METADATA_STORE: string;
+      persistBlackBoxCursorIfNewer(cursor: { updatedAt: string; id: string }): Promise<unknown>;
+    };
+    const factory = new IDBFactory();
+    const dbName = `black-box-restore-cursor-${crypto.randomUUID()}`;
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = factory.open(dbName, 1);
+      open.onupgradeneeded = () => {
+        open.result.createObjectStore(internal.STORE_NAME, { keyPath: 'id' });
+        open.result.createObjectStore(internal.SYNC_METADATA_STORE, { keyPath: 'key' });
+      };
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    const owner = 'user-1';
+    const sentinelKey = getLocalBackupUiRestoreQuiescenceSentinelStorageKey(owner);
+    const key = blackBoxSyncCursorKey(owner);
+    const existing = { updatedAt: '2026-03-04T00:00:01.000Z', id: crypto.randomUUID() };
+    const next = { updatedAt: '2026-03-04T00:00:02.000Z', id: crypto.randomUUID() };
+    internal.db = db;
+    internal.currentSyncUserId = owner;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(internal.SYNC_METADATA_STORE, 'readwrite');
+        tx.objectStore(internal.SYNC_METADATA_STORE).put({ key, value: existing });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error);
+      });
+      localStorage.setItem(sentinelKey, JSON.stringify({
+        schemaVersion: 1, ownerUserId: owner, runId: crypto.randomUUID(), state: 'quiesced',
+        storage: 'indexeddb-journal', leaseExpiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }));
+      await expect(internal.persistBlackBoxCursorIfNewer(next)).resolves.toBeNull();
+      const whileQuiesced = await new Promise<unknown>((resolve, reject) => {
+        const tx = db.transaction(internal.SYNC_METADATA_STORE, 'readonly');
+        const request = tx.objectStore(internal.SYNC_METADATA_STORE).get(key);
+        request.onsuccess = () => resolve(request.result?.value);
+        request.onerror = () => reject(request.error);
+      });
+      expect(whileQuiesced).toEqual(existing);
+
+      localStorage.removeItem(sentinelKey);
+      await expect(internal.persistBlackBoxCursorIfNewer(next)).resolves.toEqual(next);
+      const afterRelease = await new Promise<unknown>((resolve, reject) => {
+        const tx = db.transaction(internal.SYNC_METADATA_STORE, 'readonly');
+        const request = tx.objectStore(internal.SYNC_METADATA_STORE).get(key);
+        request.onsuccess = () => resolve(request.result?.value);
+        request.onerror = () => reject(request.error);
+      });
+      expect(afterRelease).toEqual(next);
+    } finally {
+      localStorage.removeItem(sentinelKey);
+      db.close();
+      internal.db = null;
+      internal.currentSyncUserId = null;
+    }
+  });
+
   it('scheduleSync should reject when the local pending snapshot cannot be persisted', async () => {
     const entry = createEntry({ id: crypto.randomUUID(), userId: 'user-1' });
     vi.spyOn(service, 'saveToLocal').mockRejectedValueOnce(new Error('idb write failed'));
 
     await expect(service.scheduleSync(entry)).rejects.toThrow('idb write failed');
+  });
+
+  it('does not overwrite a durable local edit newer than the snapshot used for a remote merge', async () => {
+    const internals = service as unknown as {
+      db: IDBDatabase | null;
+      STORE_NAME: string;
+      loadEntryFromLocal(id: string): Promise<BlackBoxEntry | null>;
+      mergeWithLocal(entry: BlackBoxEntry, preferRemote: boolean, repair: boolean): Promise<void>;
+      pullBlackBoxDeltaPages(context: BlackBoxDeltaPullContext): Promise<unknown>;
+      fetchBlackBoxDeltaPageWithSessionRetry(...args: unknown[]): Promise<BlackBoxDeltaPage>;
+      commitBlackBoxCursor(...args: unknown[]): Promise<void>;
+    };
+    const factory = new IDBFactory();
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const open = factory.open('blackbox-remote-merge-fence', 1);
+      open.onupgradeneeded = () => open.result.createObjectStore(internals.STORE_NAME, { keyPath: 'id' });
+      open.onsuccess = () => resolve(open.result);
+      open.onerror = () => reject(open.error);
+    });
+    internals.db = db;
+
+    try {
+      const original = createEntry({
+        id: crypto.randomUUID(),
+        userId: 'user-1',
+        content: 'last visible content',
+        updatedAt: '2026-04-05T10:00:00.000001Z',
+        syncStatus: 'synced',
+      });
+      const pending = {
+        ...original,
+        content: 'new edit committed before the visible snapshot changed',
+        updatedAt: '2026-04-05T10:00:00.000002Z',
+        syncStatus: 'pending' as const,
+      };
+      await service.saveToLocal(original);
+      setBlackBoxEntries([original]);
+      await service.saveToLocal(pending);
+
+      const remote = { ...original, content: 'remote content', updatedAt: '2026-04-05T10:00:01Z' };
+      await expect(internals.mergeWithLocal(remote, true, false))
+        .rejects.toMatchObject({ name: 'BlackBoxRemoteMergeSupersededError' });
+      expect(await internals.loadEntryFromLocal(original.id)).toMatchObject(pending);
+      expect(blackBoxEntriesMap().get(original.id)?.content).toBe(original.content);
+
+      const client = await TestBed.inject(SupabaseClientService).clientAsync();
+      if (!client) throw new Error('Test Supabase client unavailable');
+      const commit = vi.spyOn(internals, 'commitBlackBoxCursor');
+      vi.spyOn(internals, 'fetchBlackBoxDeltaPageWithSessionRetry').mockResolvedValue({
+        data: [{
+          id: remote.id, user_id: remote.userId, content: remote.content,
+          updated_at: remote.updatedAt, created_at: remote.createdAt, date: remote.date,
+        }],
+        error: null,
+      });
+      await expect(internals.pullBlackBoxDeltaPages({
+        client,
+        scopedUserId: remote.userId,
+        effectiveLastSync: original.updatedAt,
+        upperWatermark: null,
+        preferRemoteForSyncedLocalDuringPull: true,
+        repairingFutureCursor: false,
+        expectedUserId: remote.userId,
+        expectedRealtimeGeneration: undefined,
+      })).rejects.toMatchObject({ name: 'BlackBoxRemoteMergeSupersededError' });
+      expect(commit).not.toHaveBeenCalled();
+      expect(await internals.loadEntryFromLocal(original.id)).toMatchObject(pending);
+
+      await service.saveToLocal(original);
+      await internals.mergeWithLocal(remote, true, false);
+      expect(await internals.loadEntryFromLocal(original.id)).toMatchObject(remote);
+    } finally {
+      db.close();
+      internals.db = null;
+    }
   });
 
   registerBlackBoxSyncCoreSpecs({
@@ -418,6 +672,7 @@ describe('BlackBoxSyncService', () => {
           preferRemoteForSyncedLocalDuringPull: boolean,
           expectedUserId?: string,
           expectedRealtimeGeneration?: number,
+          prefetchedRemoteWatermark?: string | null,
         ) => Promise<boolean>;
       },
       'doPullChanges'
@@ -456,7 +711,7 @@ describe('BlackBoxSyncService', () => {
     resolveFirstPull!();
     await Promise.all([realtimePull, panelOpenPull]);
     expect(doPullSpy).toHaveBeenCalledTimes(2);
-    expect(doPullSpy).toHaveBeenNthCalledWith(2, false, 'user-1', undefined);
+    expect(doPullSpy).toHaveBeenNthCalledWith(2, false, 'user-1', undefined, undefined);
   });
 
   it('should defer resume pull until session validation is ready', async () => {

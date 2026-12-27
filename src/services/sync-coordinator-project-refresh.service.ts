@@ -54,7 +54,6 @@ export class SyncCoordinatorProjectRefreshService {
   private readonly tombstone = inject(TombstoneService);
 
   private readonly projectManifestWatermarkKeyPrefix = 'nanoflow.project-manifest-watermark';
-  private readonly blackBoxManifestWatermarkKeyPrefix = 'nanoflow.blackbox-manifest-watermark';
 
   async downloadAndMerge(userId: string): Promise<void> {
     if (!this.isRefreshOwnerCurrent(userId)) return;
@@ -197,37 +196,30 @@ export class SyncCoordinatorProjectRefreshService {
     if (!this.isRefreshOwnerCurrent(userId)) {
       return { skipped: true, ...(remoteWatermark ? { watermark: remoteWatermark } : {}) };
     }
-    if (!remoteWatermark) {
-      await this.blackBoxSync.pullChanges({ reason: reason.includes('resume') ? 'resume' : 'startup' });
-      return { skipped: false };
+    const covered = remoteWatermark && userId
+      && await this.blackBoxSync.hasDurableCompletedPullThrough(userId, remoteWatermark);
+    if (!this.isRefreshOwnerCurrent(userId)) {
+      return { skipped: true, ...(remoteWatermark ? { watermark: remoteWatermark } : {}) };
     }
-
-    const localWatermark = this.readBlackBoxManifestWatermark(userId);
-    const remoteMs = new Date(remoteWatermark).getTime();
-    const localMs = localWatermark ? new Date(localWatermark).getTime() : 0;
-
-    if (Number.isFinite(remoteMs) && Number.isFinite(localMs) && remoteMs <= localMs) {
+    if (remoteWatermark && covered) {
       this.sentryLazyLoader.addBreadcrumb({
         category: 'sync',
         message: 'blackbox.refresh.fast_path_hit',
         level: 'info',
-        data: { reason, remoteWatermark, localWatermark },
+        data: { reason, remoteWatermark },
       });
       return { skipped: true, watermark: remoteWatermark };
     }
 
-    await this.blackBoxSync.pullChanges({ reason: reason.includes('resume') ? 'resume' : 'startup' });
-    if (!this.isRefreshOwnerCurrent(userId)) {
-      return { skipped: true, watermark: remoteWatermark };
-    }
-    this.writeBlackBoxManifestWatermark(remoteWatermark, userId);
-    this.sentryLazyLoader.addBreadcrumb({
-      category: 'sync',
-      message: 'blackbox.refresh.applied',
-      level: 'info',
-      data: { reason, remoteWatermark, localWatermark },
+    await this.blackBoxSync.pullChanges({
+      reason: reason.includes('resume') ? 'resume' : 'startup',
+      expectedUserId: userId ?? undefined,
+      prefetchedRemoteWatermark: remoteWatermark,
     });
-    return { skipped: false, watermark: remoteWatermark };
+    if (!this.isRefreshOwnerCurrent(userId)) {
+      return { skipped: true, ...(remoteWatermark ? { watermark: remoteWatermark } : {}) };
+    }
+    return { skipped: false, ...(remoteWatermark ? { watermark: remoteWatermark } : {}) };
   }
 
   private async loadDownloadMergeRemoteProjects(userId: string): Promise<DownloadMergeRemoteSnapshot> {
@@ -760,14 +752,6 @@ export class SyncCoordinatorProjectRefreshService {
 
   private writeProjectManifestWatermark(watermark: string, userId: string | null): void {
     this.writeScopedWatermark(this.projectManifestWatermarkKeyPrefix, userId, watermark, '写入项目清单水位失败');
-  }
-
-  private readBlackBoxManifestWatermark(userId: string | null): string | null {
-    return this.readScopedWatermark(this.blackBoxManifestWatermarkKeyPrefix, userId);
-  }
-
-  private writeBlackBoxManifestWatermark(watermark: string, userId: string | null): void {
-    this.writeScopedWatermark(this.blackBoxManifestWatermarkKeyPrefix, userId, watermark, '写入黑匣子水位失败');
   }
 
   private readScopedWatermark(prefix: string, userId: string | null): string | null {

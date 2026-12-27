@@ -24,6 +24,16 @@ describe('offline command stores', () => {
   let indexedDb: IDBFactory;
   beforeEach(() => { indexedDb = new IDBFactory(); });
 
+  it.each(['indexeddb', 'local-storage'] as const)('looks up the exact owner and operation in %s', async backend => {
+    const store = backend === 'indexeddb'
+      ? new IndexedDbOfflineCommandStore({ indexedDb, dbName: 'exact-command-identity' })
+      : new LocalStorageOfflineCommandStore({ storage: localStorage, dbName: 'exact-command-identity' });
+    await store.commitLocalChange(write);
+    await expect(store.getCommand('user-1', 'op-1')).resolves.toMatchObject({ entityId: 'task-1', status: 'pending' });
+    await expect(store.getCommand('user-2', 'op-1')).resolves.toBeNull();
+    await expect(store.getCommand('user-1', 'different-operation')).resolves.toBeNull();
+  });
+
   it('commits projection, command and audit in one transaction', async () => {
     const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName: `test-${Math.random()}` });
     await store.commitLocalChange(write);

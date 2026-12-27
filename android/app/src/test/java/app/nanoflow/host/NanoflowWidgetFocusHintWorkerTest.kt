@@ -9,10 +9,14 @@ import androidx.work.testing.SynchronousExecutor
 import androidx.work.testing.WorkManagerTestInitHelper
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -227,6 +231,60 @@ class NanoflowWidgetFocusHintWorkerTest {
     var applied = false
     assertTrue(recreatedTicket.commitIfCurrent { applied = true })
     assertTrue(applied)
+  }
+
+  @Test
+  fun `render ticket issue stays nonblocking while another publication is blocked`() = runBlocking {
+    val binding = NanoflowWidgetBindingIdentity("device-a", 7)
+    val fence = NanoflowWidgetProcessCommitFence()
+    fence.replaceBinding(binding)
+    val first = assertNotNull(fence.issue(42))
+    val entered = CountDownLatch(1)
+    val release = CountDownLatch(1)
+    val publishing = async(Dispatchers.Default) {
+      first.commitIfCurrent {
+        entered.countDown()
+        assertTrue(release.await(5, TimeUnit.SECONDS))
+      }
+    }
+    assertTrue(entered.await(5, TimeUnit.SECONDS))
+    val newer = withTimeout(2_000) {
+      async(Dispatchers.Default) { fence.issue(42) }.await()
+    }
+    assertNotNull(newer)
+    release.countDown()
+    assertTrue(publishing.await())
+    assertTrue(newer.commitIfCurrent {})
+  }
+
+  @Test
+  fun `another widget publication cannot block per-widget invalidation or unchanged binding sync`() = runBlocking {
+    val binding = NanoflowWidgetBindingIdentity("device-a", 7)
+    val fence = NanoflowWidgetProcessCommitFence()
+    fence.replaceBinding(binding)
+    val slowTicket = assertNotNull(fence.issue(2))
+    val entered = CountDownLatch(1)
+    val release = CountDownLatch(1)
+    val publishing = async(Dispatchers.Default) {
+      slowTicket.commitIfCurrent {
+        entered.countDown()
+        assertTrue(release.await(5, TimeUnit.SECONDS))
+      }
+    }
+    try {
+      assertTrue(entered.await(5, TimeUnit.SECONDS))
+      withTimeout(2_000) {
+        async(Dispatchers.Default) { fence.invalidateWidget(1) }.await()
+        async(Dispatchers.Default) { fence.replaceBinding(binding) }.await()
+      }
+      val otherWidgetTicket = assertNotNull(fence.issue(1))
+      assertTrue(withTimeout(2_000) {
+        async(Dispatchers.Default) { otherWidgetTicket.commitIfCurrent {} }.await()
+      })
+    } finally {
+      release.countDown()
+      assertTrue(publishing.await())
+    }
   }
 
   @Test

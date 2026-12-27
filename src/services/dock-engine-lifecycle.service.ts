@@ -129,7 +129,7 @@ export class DockEngineLifecycleService {
   private readonly localModeRevision = signal(0);
   private isDestroyed = false;
   private nonCriticalWorkHoldUntil = 0;
-  private visibilityListener: (() => void) | null = null;
+  private cloudResumeListener: ((event: Event) => void) | null = null;
   private localModeListener: (() => void) | null = null;
   private lastPersistenceFingerprint: string | null = null;
   private preserveNextEmptyRestoreForUnconfirmedInMemoryState = false;
@@ -327,17 +327,20 @@ export class DockEngineLifecycleService {
   // ---------------------------------------------------------------------------
 
   registerVisibilityListener(): void {
-    if (this.visibilityListener || typeof document === 'undefined') {
+    if (this.cloudResumeListener || typeof document === 'undefined') {
       return;
     }
 
-      this.visibilityListener = () => {
-        if (document.visibilityState !== 'visible') return;
-        const userId = this.ctx.getCurrentSnapshotUserId();
-        if (!userId) return;
-        this.cloudSync.scheduleCloudPull(userId, false);
-      };
-      document.addEventListener('visibilitychange', this.visibilityListener);
+    this.cloudResumeListener = event => {
+      if (document.visibilityState !== 'visible') return;
+      const userId = this.ctx.getCurrentSnapshotUserId();
+      if (!userId) return;
+      const reconnect = event.type === 'online';
+      if (reconnect && (this.ctx.restoringSnapshot() || userId !== this.auth.currentUserId())) return;
+      this.cloudSync.scheduleCloudPull(userId, reconnect);
+    };
+    document.addEventListener('visibilitychange', this.cloudResumeListener);
+    document.defaultView?.addEventListener('online', this.cloudResumeListener);
   }
 
   /** Capture hydration synchronously, before the persistence effect can observe it. */
@@ -475,14 +478,17 @@ export class DockEngineLifecycleService {
   }
 
   private removeVisibilityListener(): void {
-    const visibilityListener = this.visibilityListener;
-    this.visibilityListener = null;
-    if (!visibilityListener || typeof document === 'undefined') {
+    const listener = this.cloudResumeListener;
+    this.cloudResumeListener = null;
+    if (!listener || typeof document === 'undefined') {
       return;
     }
 
     this.runDestroyCleanup('document.visibilitychange', () => {
-      document.removeEventListener('visibilitychange', visibilityListener);
+      document.removeEventListener('visibilitychange', listener);
+    });
+    this.runDestroyCleanup('window.online', () => {
+      document.defaultView?.removeEventListener('online', listener);
     });
   }
 
@@ -668,6 +674,12 @@ export class DockEngineLifecycleService {
   //  Local snapshot persistence delegation
   // ---------------------------------------------------------------------------
 
+  restoreHydratedSnapshot(snapshot: DockSnapshot): void {
+    this.ctx.restoreSnapshot(snapshot);
+    // Angular may run the persistence effect after the restore flag is cleared.
+    this.lastPersistenceFingerprint = this.buildPersistenceFingerprint(this.ctx.persistenceDeps());
+  }
+
   async restoreLocalSnapshot(
     userId: string | null,
     emptyRestoreBaselineFingerprint: string | null = null,
@@ -682,7 +694,7 @@ export class DockEngineLifecycleService {
     if (userId !== this.ctx.getCurrentSnapshotUserId()) return;
     if (normalized) {
       this.cloudSync.seedFocusModeBaseline(userId, normalized);
-      this.ctx.restoreSnapshot(normalized);
+      this.restoreHydratedSnapshot(normalized);
       return;
     }
     if (this.shouldPreserveInMemoryStateOnEmptyRestore(emptyRestoreBaselineFingerprint)

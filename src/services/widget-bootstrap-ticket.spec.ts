@@ -148,6 +148,7 @@ describe('one-time Android widget bootstrap ticket client', () => {
     expect(invoke.mock.calls[0]?.[1]).toEqual({
       body: { action: 'redeem', ticketId: TICKET_ID, ticket: TICKET },
       headers: { Authorization: 'Bearer synthetic-access-token' },
+      signal: expect.any(AbortSignal),
     });
     if (!result.ok) throw new Error('expected ticket context success');
     if (result.value.bootstrapPhase !== 'owner-context') throw new Error('expected context callback');

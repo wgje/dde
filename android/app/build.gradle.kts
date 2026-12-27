@@ -53,6 +53,12 @@ val widgetClientVersion = propertyOrEnv(
   defaultValue = "android-widget/$androidVersionName",
 )
 
+val sentryDsn = propertyOrEnv(
+  name = "nanoflow.sentryDsn",
+  envName = "SENTRY_DSN",
+  defaultValue = "",
+).trim()
+
 val assetStatements = """[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"web","site":"$webOrigin"}}]"""
 
 android {
@@ -76,6 +82,7 @@ android {
     buildConfigField("String", "NANOFLOW_TWA_FOCUS_PATH", quoted("/#/projects?entry=twa&intent=open-focus-tools"))
     buildConfigField("String", "NANOFLOW_TWA_BLACKBOX_PATH", quoted("/#/projects?entry=twa&intent=open-blackbox-recorder"))
     buildConfigField("Boolean", "NANOFLOW_FCM_ENABLED", hasGoogleServices.toString())
+    buildConfigField("String", "NANOFLOW_SENTRY_DSN", quoted(sentryDsn))
     resValue("string", "nanoflow_default_url", quoted("$webOrigin/#/projects?entry=twa&intent=open-workspace"))
     resValue("string", "asset_statements", quoted(assetStatements))
   }
@@ -125,6 +132,7 @@ dependencies {
   implementation("androidx.glance:glance-material3:1.1.1")
   implementation("com.google.androidbrowserhelper:androidbrowserhelper:2.5.0")
   implementation("com.google.firebase:firebase-messaging-ktx:24.1.0")
+  implementation("io.sentry:sentry-android:8.66.0")
   implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
   // 2026-04-21 FCM 接入：kotlinx-coroutines-play-services 提供 Task.await() 扩展，
   // 让 FirebaseMessaging.getInstance().token 可在 suspend 函数里直接 await。

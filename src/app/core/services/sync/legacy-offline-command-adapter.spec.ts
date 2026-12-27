@@ -113,6 +113,67 @@ describe('legacy-offline-command-adapter', () => {
     expect(result.command.intent['writeIntent']).toBe('task_text_update');
   });
 
+  it.each([undefined, null, '2026-12-25T11:21:41.136409+00:00'])(
+    'captures the original Focus base %s without changing the snapshot',
+    baseUpdatedAt => {
+      const payload = {
+        record: {
+          updatedAt: '2026-12-25T11:23:04Z',
+          ...(baseUpdatedAt === undefined ? {} : { baseUpdatedAt }),
+        },
+      };
+      const { command } = queuedActionToOfflineCommand(action({
+        entityType: 'focus-session', payload: payload as never,
+      }), context);
+      expect(command.normalizedResultPatch).toEqual(payload);
+      expect(command.baseUpdatedAt).toBe(baseUpdatedAt);
+      expect(Object.hasOwn(command, 'baseUpdatedAt')).toBe(baseUpdatedAt !== undefined);
+    },
+  );
+
+  it('keeps a captured Focus command identical to its JSON-reloaded queue record', () => {
+    const baseOperationId = '00000000-0000-4000-8000-000000000021';
+    const payload = {
+      record: {
+        baseUpdatedAt: undefined,
+        baseOperationId,
+        snapshot: {
+          session: { focusSessionEndedAt: undefined },
+          lastRuleDecision: { rootTaskId: undefined, remainingMinutes: undefined, explanation: 'undefined' },
+        },
+      },
+    };
+    const persistedPayload = JSON.parse(JSON.stringify(payload));
+    const captured = queuedActionToOfflineCommand(action({
+      entityType: 'focus-session', payload: payload as never,
+    }), context).command;
+    const reloaded = queuedActionToOfflineCommand(action({
+      entityType: 'focus-session', payload: persistedPayload,
+    }), context).command;
+
+    expect(captured.normalizedResultPatch).toEqual(persistedPayload);
+    expect(captured.normalizedResultPatch).toEqual(reloaded.normalizedResultPatch);
+    expect(captured.dependencyOperationIds).toEqual([baseOperationId]);
+    expect(captured.baseUpdatedAt).toBeUndefined();
+  });
+
+  it('retains null and array positions while omitting undefined object fields', () => {
+    const payload = { value: [undefined, null, 'undefined', { optional: undefined, explicit: null }] };
+    const captured = queuedActionToOfflineCommand(action({ payload: payload as never }), context).command;
+    expect(captured.normalizedResultPatch).toEqual({ value: [null, null, 'undefined', { explicit: null }] });
+  });
+
+  it('records a Focus predecessor as a dependency while preserving the queued record', () => {
+    const predecessor = '00000000-0000-4000-8000-000000000021';
+    const payload = { record: { baseOperationId: predecessor, snapshot: { version: 7 } } };
+    const { command } = queuedActionToOfflineCommand(action({
+      entityType: 'focus-session', payload: payload as never,
+    }), context);
+    expect(command.dependencyOperationIds).toEqual([predecessor]);
+    expect(command.normalizedResultPatch).toEqual(payload);
+    expect(Object.hasOwn(command, 'baseUpdatedAt')).toBe(false);
+  });
+
   it('preserves legacy RPC decision and maps accepted results to acked', () => {
     const command = retryQueueItemToOfflineCommand(retryItem(), context).command;
     const result: SyncRpcResult = {

@@ -108,6 +108,19 @@ class NanoflowWidgetReplayEvidenceExporterTest {
   }
 
   @Test
+  fun `unchanged partial evidence is not rewritten on every refresh`() = runBlocking {
+    archive.quarantineLegacy("legacy-bytes", "legacy-archive")
+
+    val first = assertNotNull(NanoflowWidgetReplayEvidenceExporter.exportIfNeeded(context))
+    val firstText = first.readText()
+    Thread.sleep(20)
+    val second = assertNotNull(NanoflowWidgetReplayEvidenceExporter.exportIfNeeded(context))
+
+    assertEquals(first.name, second.name)
+    assertEquals(firstText, second.readText())
+  }
+
+  @Test
   fun `complete export preserves owner groups and live archive source`() = runBlocking {
     val store = NanoflowWidgetReplayStore(context)
     store.persist(event("same-event", "owner-a", 2, "pending"))

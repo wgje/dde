@@ -6,8 +6,10 @@ import { setBlackBoxEntries } from '../state/focus-stores';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { createSyncOperationId } from '../utils/sync-operation-id';
 import { BlackBoxSyncService } from './black-box-sync.service';
+import { blackBoxCursorGenerationKey, blackBoxCursorQuarantineKey, blackBoxSyncCursorKey, isBlackBoxCursorGeneration, isValidBlackBoxCursor, parseStoredSyncCursor, readBlackBoxCursorGeneration } from './black-box-sync-cursor';
 import type {
   LocalBackupUiBlackBoxPersistedEntry,
+  LocalBackupUiBlackBoxRestoreCursor,
   LocalBackupUiBlackBoxRestoreDependencies,
   LocalBackupUiBlackBoxRestoreSnapshot,
 } from './local-backup-ui-black-box-restore.types';
@@ -24,6 +26,7 @@ export class LocalBackupUiBlackBoxRestoreService {
   private readonly dependencies: LocalBackupUiBlackBoxRestoreDependencies = {
     createGeneration: createSyncOperationId,
     withDatabase: operation => this.sync.withLocalRestoreDatabase(operation),
+    invalidateSyncCursor: owner => this.sync.invalidateLocalRestoreSyncCursor(owner),
     publish: setBlackBoxEntries,
   };
 
@@ -60,7 +63,7 @@ export async function prepareLocalBackupUiBlackBoxRestore(
 ): Promise<LocalBackupUiBlackBoxRestoreSnapshot> {
   requireOwnerAndDigest(input.ownerUserId, input.sourceDigest);
   const restored = validateBackupEntries(input.backup, input.ownerUserId);
-  const allRows = await readAllRows(dependencies);
+  const { rows: allRows, cursorRecord, generation: beforeGeneration } = await readDurableState(input.ownerUserId, dependencies);
   const before = ownerRows(allRows, input.ownerUserId);
   const foreignIds = new Set(allRows.filter(row => row.userId !== input.ownerUserId).map(row => row.id));
   if (restored.some(entry => foreignIds.has(entry.id))) {
@@ -74,13 +77,21 @@ export async function prepareLocalBackupUiBlackBoxRestore(
     if (!isUuid(generation)) throw new Error('Black Box restore generation authority returned an invalid value');
     targetById.set(entry.id, { ...entry, _localVersion: generation });
   }
-  return {
-    schemaVersion: 1,
+  const image = {
     ownerUserId: input.ownerUserId,
     sourceDigest: input.sourceDigest,
     before,
     target: sortRows([...targetById.values()]),
   };
+  const cursorKey = blackBoxSyncCursorKey(input.ownerUserId);
+  const restoreId = dependencies.createGeneration();
+  if (!isUuid(restoreId)) throw new Error('Black Box restore ID is invalid');
+  const evidence = { schemaVersion: 4 as const, ...image, restoreId, beforeGeneration };
+  try {
+    return { ...evidence, cursor: { beforeCursor: readCursorRecord(cursorRecord, cursorKey) } };
+  } catch {
+    return { ...evidence, cursor: { beforeCursorRecord: encodeDamagedCursorRecord(cursorRecord, cursorKey) } };
+  }
 }
 
 export async function applyLocalBackupUiBlackBoxRestore(
@@ -94,19 +105,19 @@ export async function applyLocalBackupUiBlackBoxRestore(
     snapshot.sourceDigest,
   );
   await checkpoint();
-  await mutateExactOwnerState(validated, dependencies, 'apply');
-  const readBack = await readLocalBackupUiBlackBoxRestoreOwnerState(
-    validated.ownerUserId,
-    dependencies,
-  );
-  if (!sameRows(readBack, validated.target)) {
+  const restoredCount = await mutateExactOwnerState(validated, dependencies, 'apply');
+  const invalidated = changesRestoreCheckpoint(validated);
+  const expectedCursor = invalidated ? undefined : snapshotCursorRecord(validated);
+  const readBack = await readDurableState(validated.ownerUserId, dependencies, invalidated || validated.schemaVersion !== 1);
+  if (!sameRows(ownerRows(readBack.rows, validated.ownerUserId), validated.target)
+    || (invalidated || validated.schemaVersion !== 1) && !sameValue(readBack.cursorRecord, expectedCursor)
+    || validated.schemaVersion === 4 && readBack.generation !== (invalidated ? 'apply:' + validated.restoreId : validated.beforeGeneration)) {
     throw new Error('Black Box restore durable readback mismatch');
   }
   await checkpoint();
-  dependencies.publish(stripLocalVersions(readBack));
-  return validated.target.filter(target => (
-    !validated.before.some(before => before.id === target.id && sameValue(before, target))
-  )).length;
+  if (invalidated) dependencies.invalidateSyncCursor?.(validated.ownerUserId);
+  dependencies.publish(stripLocalVersions(ownerRows(readBack.rows, validated.ownerUserId)));
+  return restoredCount;
 }
 
 export async function readLocalBackupUiBlackBoxRestoreOwnerState(
@@ -114,7 +125,7 @@ export async function readLocalBackupUiBlackBoxRestoreOwnerState(
   dependencies: LocalBackupUiBlackBoxRestoreDependencies,
 ): Promise<LocalBackupUiBlackBoxRestoreSnapshot['before']> {
   if (!ownerUserId) throw new Error('Black Box restore owner is required');
-  return ownerRows(await readAllRows(dependencies), ownerUserId);
+  return ownerRows((await readDurableState(ownerUserId, dependencies, false)).rows, ownerUserId);
 }
 
 export async function rollbackLocalBackupUiBlackBoxRestore(
@@ -129,15 +140,16 @@ export async function rollbackLocalBackupUiBlackBoxRestore(
   );
   await checkpoint();
   await mutateExactOwnerState(validated, dependencies, 'rollback');
-  const readBack = await readLocalBackupUiBlackBoxRestoreOwnerState(
-    validated.ownerUserId,
-    dependencies,
-  );
-  if (!sameRows(readBack, validated.before)) {
+  const readBack = await readDurableState(validated.ownerUserId, dependencies, validated.schemaVersion !== 1);
+  if (!sameRows(ownerRows(readBack.rows, validated.ownerUserId), validated.before)
+    || validated.schemaVersion !== 1 && !sameValue(readBack.cursorRecord, snapshotCursorRecord(validated))
+    || validated.schemaVersion === 4 && readBack.generation !== validated.beforeGeneration
+      && readBack.generation !== 'rollback:' + validated.restoreId) {
     throw new Error('Black Box restore rollback readback mismatch');
   }
   await checkpoint();
-  dependencies.publish(stripLocalVersions(readBack));
+  dependencies.invalidateSyncCursor?.(validated.ownerUserId);
+  dependencies.publish(stripLocalVersions(ownerRows(readBack.rows, validated.ownerUserId)));
 }
 
 export function decodeLocalBackupUiBlackBoxRestoreSnapshot(
@@ -145,10 +157,15 @@ export function decodeLocalBackupUiBlackBoxRestoreSnapshot(
   ownerUserId: string,
   sourceDigest: string,
 ): LocalBackupUiBlackBoxRestoreSnapshot {
-  if (!isRecord(value) || !hasExactKeys(value, [
-    'schemaVersion', 'ownerUserId', 'sourceDigest', 'before', 'target',
-  ]) || value['schemaVersion'] !== 1 || value['ownerUserId'] !== ownerUserId
-    || value['sourceDigest'] !== sourceDigest) {
+  if (!isRecord(value) || value['ownerUserId'] !== ownerUserId || value['sourceDigest'] !== sourceDigest) {
+    throw new Error('Black Box restore snapshot is invalid');
+  }
+  const version = value['schemaVersion'];
+  const keys = ['schemaVersion', 'ownerUserId', 'sourceDigest', 'before', 'target'];
+  if (version === 2) keys.push('beforeCursor');
+  if (version === 3) keys.push('quarantineId', 'beforeCursorRecord');
+  if (version === 4) keys.push('restoreId', 'beforeGeneration', 'cursor');
+  if ((version !== 1 && version !== 2 && version !== 3 && version !== 4) || !hasExactKeys(value, keys)) {
     throw new Error('Black Box restore snapshot is invalid');
   }
   const beforeValue = value['before'];
@@ -163,64 +180,222 @@ export function decodeLocalBackupUiBlackBoxRestoreSnapshot(
     || !uniqueIds(before) || !uniqueIds(target)) {
     throw new Error('Black Box restore snapshot owner or identity is invalid');
   }
-  return { schemaVersion: 1, ownerUserId, sourceDigest, before, target };
+  const image = { ownerUserId, sourceDigest, before, target };
+  if (version === 1) return { schemaVersion: 1, ...image };
+  if (version === 2) return { schemaVersion: 2, ...image, beforeCursor: validateCursor(value['beforeCursor']) };
+
+  if (version === 4) {
+    const { restoreId, beforeGeneration, cursor } = value;
+    if (!isUuid(restoreId) || beforeGeneration !== null && !isBlackBoxCursorGeneration(beforeGeneration)
+      || !isRecord(cursor)) throw new Error('Black Box restore generation marker is invalid');
+    if (hasExactKeys(cursor, ['beforeCursor'])) {
+      return { schemaVersion: 4, ...image, restoreId, beforeGeneration, cursor: { beforeCursor: validateCursor(cursor['beforeCursor']) } };
+    }
+    if (!hasExactKeys(cursor, ['beforeCursorRecord'])) throw new Error('Black Box restore cursor marker is invalid');
+    const beforeCursorRecord = validateEncodedCursor(cursor['beforeCursorRecord'], ownerUserId);
+    return { schemaVersion: 4, ...image, restoreId, beforeGeneration, cursor: { beforeCursorRecord } };
+  }
+
+  const { quarantineId } = value;
+  if (!isUuid(quarantineId)) throw new Error('Black Box restore quarantine ID is invalid');
+  const beforeCursorRecord = validateEncodedCursor(value['beforeCursorRecord'], ownerUserId);
+  return { schemaVersion: 3, ...image, quarantineId, beforeCursorRecord };
+}
+
+function validateEncodedCursor(beforeCursorRecord: unknown, ownerUserId: string): string {
+  if (typeof beforeCursorRecord !== 'string' || beforeCursorRecord.length > 65_536) {
+    throw new Error('Black Box restore quarantine marker is invalid');
+  }
+  const cursorKey = blackBoxSyncCursorKey(ownerUserId);
+  const record: unknown = JSON.parse(beforeCursorRecord);
+  if (encodeDamagedCursorRecord(record, cursorKey) !== beforeCursorRecord) {
+    throw new Error('Black Box restore quarantine marker has a noncanonical record');
+  }
+  return beforeCursorRecord;
 }
 
 async function mutateExactOwnerState(
   snapshot: LocalBackupUiBlackBoxRestoreSnapshot,
   dependencies: LocalBackupUiBlackBoxRestoreDependencies,
   mode: 'apply' | 'rollback',
-): Promise<void> {
-  await dependencies.withDatabase((db, storeName) => new Promise<void>((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
+): Promise<number> {
+  return await dependencies.withDatabase((db, storeName, metadataStoreName) => new Promise<number>((resolve, reject) => {
+    const tx = db.transaction([storeName, metadataStoreName], 'readwrite');
     const store = tx.objectStore(storeName);
+    const metadata = tx.objectStore(metadataStoreName);
+    const cursorKey = blackBoxSyncCursorKey(snapshot.ownerUserId);
     const request = store.getAll();
+    const cursorRequest = metadata.get(cursorKey);
+    const generationKey = blackBoxCursorGenerationKey(snapshot.ownerUserId);
+    const generationRequest = metadata.get(generationKey);
+    const beforeCursorRecord = snapshotCursorRecord(snapshot);
+    const quarantineId = restoreQuarantineId(snapshot);
+    const archive = quarantineId ? {
+      key: blackBoxCursorQuarantineKey(snapshot.ownerUserId, quarantineId),
+      ownerUserId: snapshot.ownerUserId,
+      sourceDigest: snapshot.sourceDigest,
+      value: beforeCursorRecord,
+    } : undefined;
+    const archiveRequest = archive ? metadata.get(archive.key) : undefined;
     let failure: unknown = null;
-    request.onerror = () => { failure = request.error; tx.abort(); };
-    request.onsuccess = () => {
+    let putCount = 0;
+    const mutate = () => {
+      if (request.readyState !== 'done' || cursorRequest.readyState !== 'done' || generationRequest.readyState !== 'done'
+        || archiveRequest && archiveRequest.readyState !== 'done') return;
       try {
         const rows = normalizePersistedRows(request.result);
         const current = ownerRows(rows, snapshot.ownerUserId);
-        if (mode === 'apply' && !sameRows(current, snapshot.before)) {
-          throw new Error('Black Box restore preimage changed before commit');
-        }
-        if (mode === 'rollback' && sameRows(current, snapshot.before)) return;
-        if (mode === 'rollback' && !sameRows(current, snapshot.target)) {
-          throw new Error('Black Box restore successor prevents rollback');
+        const currentCursorRecord: unknown = cursorRequest.result;
+        const generation = readBlackBoxCursorGeneration(generationRequest.result, generationKey);
+        const applyGeneration = snapshot.schemaVersion === 4 ? 'apply:' + snapshot.restoreId : null;
+        const rollbackGeneration = snapshot.schemaVersion === 4 ? 'rollback:' + snapshot.restoreId : null;
+        const matchesBefore = sameRows(current, snapshot.before)
+          && (snapshot.schemaVersion === 1 || sameValue(currentCursorRecord, beforeCursorRecord));
+        const appliedArchive = !!archive && sameValue(archiveRequest?.result, archive);
+        const matchesTarget = sameRows(current, snapshot.target)
+          && (snapshot.schemaVersion === 1 || currentCursorRecord === undefined);
+        if (mode === 'apply') {
+          const alreadyApplied = snapshot.schemaVersion === 4 ? generation === applyGeneration : appliedArchive;
+          if (alreadyApplied && matchesTarget && (!archive || appliedArchive)) return;
+          if (!matchesBefore || archiveRequest?.result !== undefined
+            || snapshot.schemaVersion === 4 && generation !== snapshot.beforeGeneration) {
+            throw new Error('Black Box restore preimage changed before commit');
+          }
+        } else {
+          const priorGeneration = snapshot.schemaVersion !== 4 || generation === snapshot.beforeGeneration
+            || generation === rollbackGeneration;
+          if (matchesBefore && archiveRequest?.result === undefined && priorGeneration) return;
+          if (!matchesTarget || archive && !appliedArchive
+            || snapshot.schemaVersion === 4 && generation !== applyGeneration) {
+            throw new Error('Black Box restore successor prevents rollback');
+          }
         }
         const replacement = mode === 'apply' ? snapshot.target : snapshot.before;
+        if (sameRows(current, replacement) && !archive) return;
         const foreignIds = new Set(rows.filter(row => row.userId !== snapshot.ownerUserId).map(row => row.id));
         if (replacement.some(row => foreignIds.has(row.id))) {
           throw new Error('Black Box restore foreign-owner collision');
         }
-        for (const row of current) store.delete(row.id);
-        for (const row of replacement) store.put(row);
+        const currentById = new Map(current.map(row => [row.id, row]));
+        const replacementIds = new Set(replacement.map(row => row.id));
+        for (const row of current) {
+          if (!replacementIds.has(row.id)) store.delete(row.id);
+        }
+        for (const row of replacement) {
+          const before = currentById.get(row.id);
+          if (before && sameValue(before, row)) continue;
+          store.put(row);
+          putCount += 1;
+        }
+        if (mode === 'rollback' && beforeCursorRecord !== undefined) {
+          metadata.put(beforeCursorRecord);
+          if (archive) metadata.delete(archive.key);
+        } else if (currentCursorRecord !== undefined) {
+          if (archive) metadata.add({ ...archive, value: currentCursorRecord });
+          metadata.delete(cursorKey);
+        }
+        const nextGeneration = mode === 'apply' ? applyGeneration : rollbackGeneration;
+        metadata.put({ key: generationKey, value: nextGeneration ?? 'sync:' + crypto.randomUUID() });
       } catch (error) {
         failure = error;
         tx.abort();
       }
     };
-    tx.oncomplete = () => resolve();
+    request.onsuccess = cursorRequest.onsuccess = generationRequest.onsuccess = mutate;
+    if (archiveRequest) archiveRequest.onsuccess = mutate;
+    tx.oncomplete = () => resolve(putCount);
     tx.onerror = () => reject(failure ?? tx.error ?? new Error('Black Box restore transaction failed'));
     tx.onabort = () => reject(failure ?? tx.error ?? new Error('Black Box restore transaction aborted'));
   }));
 }
 
-function readAllRows(
+function readDurableState(
+  ownerUserId: string,
   dependencies: LocalBackupUiBlackBoxRestoreDependencies,
-): Promise<LocalBackupUiBlackBoxPersistedEntry[]> {
-  return dependencies.withDatabase((db, storeName) => new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readonly');
-    const request = tx.objectStore(storeName).getAll();
-    let rows: LocalBackupUiBlackBoxPersistedEntry[] | null = null;
-    request.onsuccess = () => { rows = normalizePersistedRows(request.result); };
-    request.onerror = () => reject(request.error);
-    tx.oncomplete = () => rows === null
-      ? reject(new Error('Black Box restore read completed without rows'))
-      : resolve(rows);
-    tx.onerror = () => reject(tx.error ?? request.error);
-    tx.onabort = () => reject(tx.error ?? request.error ?? new Error('Black Box restore read aborted'));
+  includeCursor = true,
+): Promise<{ rows: LocalBackupUiBlackBoxPersistedEntry[]; cursorRecord: unknown; generation: string | null }> {
+  return dependencies.withDatabase((db, storeName, metadataStoreName) => new Promise((resolve, reject) => {
+    const tx = db.transaction(includeCursor ? [storeName, metadataStoreName] : storeName, 'readonly');
+    const rows = tx.objectStore(storeName).getAll();
+    const cursorKey = blackBoxSyncCursorKey(ownerUserId);
+    const metadata = includeCursor ? tx.objectStore(metadataStoreName) : undefined;
+    const cursor = metadata?.get(cursorKey);
+    const generationKey = blackBoxCursorGenerationKey(ownerUserId);
+    const generation = metadata?.get(generationKey);
+    tx.oncomplete = () => {
+      try {
+        resolve({ rows: normalizePersistedRows(rows.result), cursorRecord: cursor?.result,
+          generation: readBlackBoxCursorGeneration(generation?.result, generationKey) });
+      } catch (error) {
+        reject(error);
+      }
+    };
+    tx.onerror = () => reject(tx.error ?? rows.error ?? cursor?.error);
+    tx.onabort = () => reject(tx.error ?? new Error('Black Box restore read aborted'));
   }));
+}
+
+function snapshotCursorRecord(snapshot: LocalBackupUiBlackBoxRestoreSnapshot): Record<string, unknown> | undefined {
+  if (snapshot.schemaVersion === 1) return undefined;
+  const cursor = snapshot.schemaVersion === 4 ? snapshot.cursor : snapshot;
+  if ('beforeCursorRecord' in cursor) return JSON.parse(cursor.beforeCursorRecord) as Record<string, unknown>;
+  return cursor.beforeCursor === null ? undefined : {
+    key: blackBoxSyncCursorKey(snapshot.ownerUserId), value: cursor.beforeCursor,
+  };
+}
+
+function restoreQuarantineId(snapshot: LocalBackupUiBlackBoxRestoreSnapshot): string | undefined {
+  if (snapshot.schemaVersion === 3) return snapshot.quarantineId;
+  if (snapshot.schemaVersion === 4 && 'beforeCursorRecord' in snapshot.cursor) return snapshot.restoreId;
+  return undefined;
+}
+
+function changesRestoreCheckpoint(snapshot: LocalBackupUiBlackBoxRestoreSnapshot): boolean {
+  return restoreQuarantineId(snapshot) !== undefined || !sameRows(snapshot.before, snapshot.target);
+}
+
+function encodeDamagedCursorRecord(value: unknown, key: string): string {
+  if (!isRecord(value) || value['key'] !== key) throw new Error('Black Box restore cursor evidence is invalid');
+  let invalid = false;
+  try {
+    readCursorRecord(value, key);
+  } catch {
+    invalid = true;
+  }
+  if (!invalid) throw new Error('Black Box restore refuses to quarantine a valid checkpoint');
+  const signature = canonicalizePersistedValue(value);
+  const seen = new Set<object>();
+  const json = JSON.stringify(value, (_key, item: unknown) => {
+    if (typeof item === 'object' && item !== null) {
+      if (seen.has(item) || Array.isArray(item) && Object.keys(item).length !== item.length) {
+        throw new Error('Black Box restore cursor evidence cannot round-trip');
+      }
+      seen.add(item);
+    }
+    return item;
+  });
+  if (json.length > 65_536 || canonicalizePersistedValue(JSON.parse(json)) !== signature) {
+    throw new Error('Black Box restore cursor evidence cannot round-trip');
+  }
+  return json;
+}
+
+function readCursorRecord(value: unknown, key: string): LocalBackupUiBlackBoxRestoreCursor {
+  if (value === undefined) return null;
+  if (!isRecord(value) || !hasExactKeys(value, ['key', 'value']) || value['key'] !== key || value['value'] === null) {
+    throw new Error('Black Box restore cursor record is invalid');
+  }
+  return validateCursor(value['value']);
+}
+
+function validateCursor(value: unknown): LocalBackupUiBlackBoxRestoreCursor {
+  if (value === null) return null;
+  const parsed = parseStoredSyncCursor(value);
+  if (!parsed || !isValidBlackBoxCursor(parsed)
+    || typeof value !== 'string' && (!isRecord(value) || !hasExactKeys(value, ['updatedAt', 'id']))) {
+    throw new Error('Black Box restore cursor value is invalid');
+  }
+  return typeof value === 'string' ? value : parsed;
 }
 
 function validateBackupEntries(backup: BackupData, ownerUserId: string): LocalBackupUiBlackBoxPersistedEntry[] {

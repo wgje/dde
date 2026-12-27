@@ -175,8 +175,9 @@ describe('android host contract', () => {
     expect(acceptedIndex).toBeGreaterThan(wrappedConsumeIndex);
     expect(durableScheduleIndex).toBeGreaterThan(acceptedIndex);
     expect(bootstrapCoordinator).toMatch(
-      /if \(consumption\.accepted\) \{\s*NanoflowWidgetTargetedRefresh\.enqueueAcceptedBootstrapRefresh\(\s*appContext,\s*consumption\.appWidgetId,\s*consumption\.bindingGeneration,\s*\)/,
+      /if \(consumption\.accepted\) \{\s*val refreshWorkId = NanoflowWidgetTargetedRefresh\.enqueueAcceptedBootstrapRefresh\(\s*appContext,\s*consumption\.appWidgetId,\s*consumption\.bindingGeneration,\s*\)/,
     );
+    expect(bootstrapCoordinator).toContain('consumption.copy(refreshWorkId = refreshWorkId)');
     expect(bootstrapCoordinator).not.toContain('widget-register');
     expect(bootstrapActivity).toContain('returnToWidgetHostSurface');
     expect(bootstrapActivity).toContain('Intent.ACTION_MAIN');
@@ -188,7 +189,7 @@ describe('android host contract', () => {
     expect(bootstrapProtocol).toContain('persistRuntimeBinding: false');
     expect(bootstrapProtocol).toContain('callbackIntentUrl');
     expect(bootstrapProtocol).toContain("ANDROID_WIDGET_HOST_PACKAGE = 'app.nanoflow.twa'");
-    expect(bootstrapProtocol).toContain('package=${ANDROID_WIDGET_HOST_PACKAGE}');
+    expect(bootstrapProtocol).toContain('package=${hostPackage}');
     expect(startupEntryIntent).toContain('resolveAndroidWidgetBootstrapRequest');
     expect(startupEntryIntent).toContain('widgetBootstrapReturnUri');
     expect(workspaceShell).toContain('createWorkspaceShellControllerGraph');
@@ -325,7 +326,9 @@ describe('android host contract', () => {
     expect(repository).toContain('resolveEffectiveSummaryWithFocusHint');
     expect(repository).toContain('cloud-pending-local-hint');
     expect(repository).toContain('store.clearPendingFocusActiveHint(appWidgetId)');
-    expect(repository).toContain('hintProjection = resolveEffectiveSummaryWithFocusHint(appWidgetId, normalizedSummary)');
+    expect(repository).toContain('hintProjection = if (attempt.focusSelection != null)');
+    expect(repository).toContain('NanoflowWidgetFocusProjection(scopedSummary)');
+    expect(repository).toContain('resolveEffectiveSummaryWithFocusHint(appWidgetId, normalizedSummary, requestedSessionId = focusSessionId)');
   });
 
   it('keeps optimistic focus wait order from being overwritten by stale summary refreshes', () => {
@@ -350,7 +353,7 @@ describe('android host contract', () => {
     const renderer = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRenderer.kt');
     const strings = readText('android/app/src/main/res/values/strings.xml');
     const repository = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt');
-    const worker = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRefreshWorker.kt');
+    const waitRefresh = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetFocusWaitRefresh.kt');
 
     expect(layout).toContain('nano_widget_focus_actions_list');
     expect(layout).toContain('nano_widget_focus_wait_presets_list');
@@ -369,7 +372,8 @@ describe('android host contract', () => {
     expect(focusMutationCoordinator).toContain('repository.suspendFrontFocusTask');
     expect(repository).toContain('applyOptimisticFocusCompletion');
     expect(repository).toContain('applyOptimisticFocusWait');
-    expect(worker).toContain('scheduleFocusWaitReminder');
+    expect(repository).toContain('NanoflowWidgetFocusWaitRefresh.schedule(context, appWidgetId, durableSummary)');
+    expect(waitRefresh).toContain('NanoflowWidgetTargetedRefresh');
   });
 
   it('rolls back optimistic wait preset state when remote wait submission is rejected', () => {
@@ -382,10 +386,10 @@ describe('android host contract', () => {
     expect(waitFlow).toContain('repository.suspendFrontFocusTask');
     expect(waitFlow).toContain('rollbackFocus(context, repository, appWidgetId, optimisticSnapshot, generation)');
     expect(coordinator).toContain('repository.rollbackOptimisticFocusPromotion(appWidgetId, snapshot)');
-    expect(waitFlow).toContain('focus-wait-front-retry');
-    expect(waitFlow).toContain('focus-wait-front", waitMinutes');
-    expect(coordinator).toContain('delivery.waitReminderMinutes?.let');
-    expect(coordinator).toContain('NanoflowWidgetRefreshWorker.scheduleFocusWaitReminder');
+    const outcomes = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetFocusReceiptSettlement.kt');
+    expect(waitFlow).toContain('if (outcome == WidgetFocusRemoteOutcome.CONFIRMED)');
+    expect(waitFlow).toContain('outcome.failureReason("focus-wait-front")');
+    expect(outcomes).toContain('if (this == REJECTED) "$action-rejected" else "$action-retry"');
   });
 
   it('keeps the focus widget advertised as a 4x2 launcher widget', () => {

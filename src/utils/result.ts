@@ -46,6 +46,8 @@ export const ErrorCodes = {
   // 通用错误
   UNKNOWN: 'UNKNOWN',
   OPERATION_FAILED: 'OPERATION_FAILED',
+  WIDGET_BOOTSTRAP_TICKET_INVALID: 'WIDGET_BOOTSTRAP_TICKET_INVALID',
+  WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN: 'WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN',
   
   // Focus 模式错误码
   FOCUS_QUOTA_EXCEEDED: 'FOCUS_QUOTA_EXCEEDED',
@@ -111,6 +113,8 @@ export const ErrorMessages: Record<ErrorCode, string> = {
   [ErrorCodes.PERMISSION_DENIED]: '没有权限执行此操作',
   [ErrorCodes.UNKNOWN]: '未知错误',
   [ErrorCodes.OPERATION_FAILED]: '操作失败',
+  [ErrorCodes.WIDGET_BOOTSTRAP_TICKET_INVALID]: '小组件绑定请求已失效',
+  [ErrorCodes.WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN]: '暂时无法确认小组件绑定结果',
   // Focus 模式错误消息
   [ErrorCodes.FOCUS_QUOTA_EXCEEDED]: '今日转写次数已达上限',
   [ErrorCodes.FOCUS_TRANSCRIBE_FAILED]: '语音转写失败，请重试',

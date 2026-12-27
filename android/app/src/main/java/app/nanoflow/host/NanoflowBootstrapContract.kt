@@ -40,6 +40,7 @@ data class WidgetBridgeContext(
   val originOwnerUserId: String? = null,
   val bootstrapTicket: String? = null,
   val bootstrapTicketId: String? = null,
+  val bootstrapActionExpiresAtMs: Long? = null,
 )
 
 internal data class WidgetLaunchUriSummary(
@@ -101,6 +102,7 @@ object NanoflowBootstrapContract {
   const val PARAM_SERVICE_WORKER_BYPASS = "ngsw-bypass"
   const val PARAM_BOOTSTRAP_TICKET = "widgetBootstrapTicket"
   const val PARAM_BOOTSTRAP_TICKET_ID = "widgetBootstrapTicketId"
+  const val PARAM_BOOTSTRAP_ACTION_EXPIRES_AT = "widgetBootstrapActionExpiresAtMs"
   const val PARAM_SIZE_BUCKET = "widgetSizeBucket"
   const val PARAM_PENDING_PUSH_TOKEN = "widgetPendingPushToken"
   const val PARAM_WIDGET_TOKEN = "widgetToken"
@@ -116,6 +118,7 @@ object NanoflowBootstrapContract {
     bridgeContext: WidgetBridgeContext?,
     routeUrl: String? = null,
     gateEntryId: String? = null,
+    focusSessionId: String? = null,
   ): Uri {
     val params = linkedMapOf(
       "entry" to entrySource.queryValue,
@@ -124,6 +127,11 @@ object NanoflowBootstrapContract {
 
     if (!gateEntryId.isNullOrBlank()) {
       params[PARAM_GATE_ENTRY_ID] = gateEntryId
+    }
+    if (bridgeContext == null && entrySource == NanoFlowEntrySource.WIDGET &&
+      launchIntent == NanoFlowLaunchIntent.OPEN_WORKSPACE && focusSessionId?.let(canonicalUuid::matches) == true
+    ) {
+      params["widgetFocusSessionId"] = focusSessionId
     }
 
     if (bridgeContext != null) {
@@ -135,6 +143,7 @@ object NanoflowBootstrapContract {
         bridgeContext.bootstrapTicketId?.let(canonicalUuid::matches) == true) { "Bootstrap ticket required" }
       params[PARAM_BOOTSTRAP_TICKET] = bridgeContext.bootstrapTicket
       params[PARAM_BOOTSTRAP_TICKET_ID] = checkNotNull(bridgeContext.bootstrapTicketId)
+      bridgeContext.bootstrapActionExpiresAtMs?.let { params[PARAM_BOOTSTRAP_ACTION_EXPIRES_AT] = it.toString() }
       params[PARAM_CLIENT_VERSION] = bridgeContext.clientVersion
       params[PARAM_INSTANCE_ID] = bridgeContext.instanceId
       params[PARAM_HOST_INSTANCE_ID] = bridgeContext.hostInstanceId
@@ -153,8 +162,7 @@ object NanoflowBootstrapContract {
       "$key=${Uri.encode(value)}"
     }
 
-    val builder = Uri.parse(BuildConfig.NANOFLOW_WEB_ORIGIN)
-      .buildUpon()
+    val builder = buildWidgetWorkspaceOrigin(Uri.parse(BuildConfig.NANOFLOW_WEB_ORIGIN))
       .appendQueryParameter(PARAM_TOP_LEVEL_CACHE_BUST, System.currentTimeMillis().toString())
     if (bridgeContext != null) {
       // Only ticket bootstrap bypasses the shell worker. Ordinary offline launches keep their cache path.
@@ -163,6 +171,14 @@ object NanoflowBootstrapContract {
     return builder
       .encodedFragment("${resolveHashRoutePath(routeUrl)}?$query")
       .build()
+  }
+
+  internal fun buildWidgetWorkspaceOrigin(origin: Uri): Uri.Builder = origin.buildUpon().apply {
+    // A USB-hosted development build can default to the demo workspace. Widget entry
+    // needs the real workspace on this same origin so its login and callback state agree.
+    if (origin.scheme == "http" && origin.host.equals("localhost", ignoreCase = true)) {
+      appendQueryParameter("workspace", "real")
+    }
   }
 
   internal fun summarizeLaunchUri(uri: Uri): WidgetLaunchUriSummary {

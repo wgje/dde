@@ -10,6 +10,8 @@ const parkingDockStyles = readFileSync(resolve(process.cwd(), 'src/app/features/
 import { DockConsoleStackComponent } from './dock-console-stack.component';
 import { DockEngineService } from '../../../../services/dock-engine.service';
 import { DynamicModalService } from '../../../../services/dynamic-modal.service';
+import { ActionQueueService } from '../../../../services/action-queue.service';
+import { WorkspaceModalCoordinatorService } from '../../../../services/workspace-modal-coordinator.service';
 import { FocusDockLeaderService } from '../../../../services/focus-dock-leader.service';
 import { ProjectStateService } from '../../../../services/project-state.service';
 import { GateService } from '../../../../services/gate.service';
@@ -72,6 +74,8 @@ describe('ParkingDockComponent v4', () => {
   const focusMode = signal(false);
   const focusScrimOn = signal(true);
   const focusSessionId = signal<string | null>('focus-session-1');
+  const deadLetterQueue = signal<Array<{ action: { entityType: string; entityId: string } }>>([]);
+  const openDashboard = vi.fn().mockResolvedValue(undefined);
   const focusTransition = signal<DockFocusTransitionState | null>(null);
   const focusChromeRestoring = signal(false);
   const dockExpanded = signal(true);
@@ -308,6 +312,8 @@ describe('ParkingDockComponent v4', () => {
     mockFocusHudWindow.close.mockClear();
     mockModalLoader.loadSettingsModal.mockResolvedValue(ParkingDockComponent);
     mockDynamicModal.open.mockClear();
+    deadLetterQueue.set([]);
+    openDashboard.mockClear();
     mockDynamicModal.close.mockClear();
     mockToast.error.mockClear();
     mockToast.warning.mockClear();
@@ -329,6 +335,8 @@ describe('ParkingDockComponent v4', () => {
         { provide: GateService, useValue: mockGateService },
         { provide: ModalLoaderService, useValue: mockModalLoader },
         { provide: DynamicModalService, useValue: mockDynamicModal },
+        { provide: ActionQueueService, useValue: { deadLetterQueue } },
+        { provide: WorkspaceModalCoordinatorService, useValue: { openDashboard } },
         { provide: PerformanceTierService, useValue: mockPerformanceTier },
         { provide: FocusHudWindowService, useValue: mockFocusHudWindow },
         { provide: ToastService, useValue: mockToast },
@@ -884,6 +892,22 @@ describe('ParkingDockComponent v4', () => {
     expect(takeover).toBeTruthy();
     takeover?.click();
     expect(mockFocusLeader.tryTakeover).toHaveBeenCalled();
+  });
+
+  it('routes only a failed write for the active Focus session to the existing queue', () => {
+    focusMode.set(true);
+    const host = fixture.nativeElement as HTMLElement;
+    const getEntry = () => host.querySelector<HTMLButtonElement>('[data-testid="focus-sync-recovery"]');
+    deadLetterQueue.set([{ action: { entityType: 'focus-session', entityId: 'other-session' } }]);
+    fixture.detectChanges();
+    expect(getEntry()).toBeNull();
+    deadLetterQueue.set([{ action: { entityType: 'focus-session', entityId: focusSessionId()! } }]);
+    fixture.detectChanges();
+    const entry = getEntry();
+    expect(entry?.closest('[inert]')).toBeNull();
+    entry?.click();
+    expect(openDashboard).toHaveBeenCalledExactlyOnceWith({ initialTab: 'queue' });
+    expect(focusMode()).toBe(true);
   });
 
   it('keeps the mobile Focus heading and dock entry available while the status panel is closed', () => {

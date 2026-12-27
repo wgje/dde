@@ -15,55 +15,73 @@ export function registerSyncCoordinatorBlackBoxWatermarkSpecs(
     mockSyncService = context.mockSyncService();
     mockAuthService = context.mockAuthService();
     mockBlackBoxSyncService = context.mockBlackBoxSyncService();
+    mockBlackBoxSyncService.hasDurableCompletedPullThrough.mockResolvedValue(false);
   });
 
   describe('black-box manifest watermark refresh', () => {
-    it('refreshBlackBoxWatermarkIfNeeded 命中快路时应跳过明细拉取', async () => {
+    it('revalidates an old manifest marker without a completed pull', async () => {
       (FEATURE_FLAGS as unknown as Record<string, boolean>).BLACKBOX_WATERMARK_PROBE_V1 = true;
+      const watermark = '2026-02-16T10:00:00.000Z';
       mockAuthService.currentUserId.mockReturnValue('user-123');
-      localStorage.setItem('nanoflow.blackbox-manifest-watermark.user-123', '2026-02-16T10:00:00.000Z');
-      mockSyncService.getBlackBoxSyncWatermark.mockResolvedValueOnce('2026-02-16T10:00:00.000Z');
+      localStorage.setItem('nanoflow.blackbox-manifest-watermark.user-123', watermark);
+      mockSyncService.getBlackBoxSyncWatermark.mockResolvedValueOnce(watermark);
 
       const result = await service.refreshBlackBoxWatermarkIfNeeded('resume:test');
 
-      expect(result).toEqual({
-        skipped: true,
-        watermark: '2026-02-16T10:00:00.000Z',
-      });
+      expect(result.skipped).toBe(false);
+      expect(mockBlackBoxSyncService.pullChanges).toHaveBeenCalledOnce();
+    });
+
+    it('skips details only when the sync service verifies the same owner and watermark', async () => {
+      (FEATURE_FLAGS as unknown as Record<string, boolean>).BLACKBOX_WATERMARK_PROBE_V1 = true;
+      const watermark = '2026-02-16T10:00:00.000Z';
+      mockAuthService.currentUserId.mockReturnValue('user-123');
+      mockSyncService.getBlackBoxSyncWatermark.mockResolvedValueOnce(watermark);
+      mockBlackBoxSyncService.hasDurableCompletedPullThrough.mockResolvedValueOnce(true);
+
+      expect(await service.refreshBlackBoxWatermarkIfNeeded('resume:test')).toEqual({ skipped: true, watermark });
+      expect(mockBlackBoxSyncService.hasDurableCompletedPullThrough).toHaveBeenCalledWith('user-123', watermark);
       expect(mockBlackBoxSyncService.pullChanges).not.toHaveBeenCalled();
     });
 
-    it('refreshBlackBoxWatermarkIfNeeded 远端前进时应拉取并更新本地水位', async () => {
+    it('passes the observed watermark into the pull and retries if coverage is unconfirmed', async () => {
       (FEATURE_FLAGS as unknown as Record<string, boolean>).BLACKBOX_WATERMARK_PROBE_V1 = true;
+      const watermark = '2026-02-16T10:05:00.000Z';
       mockAuthService.currentUserId.mockReturnValue('user-123');
-      localStorage.setItem('nanoflow.blackbox-manifest-watermark.user-123', '2026-02-16T10:00:00.000Z');
-      mockSyncService.getBlackBoxSyncWatermark.mockResolvedValueOnce('2026-02-16T10:05:00.000Z');
+      mockSyncService.getBlackBoxSyncWatermark.mockResolvedValueOnce(watermark).mockResolvedValueOnce(watermark);
 
-      const result = await service.refreshBlackBoxWatermarkIfNeeded('resume:test');
-
-      expect(result).toEqual({
-        skipped: false,
-        watermark: '2026-02-16T10:05:00.000Z',
-      });
-      expect(mockBlackBoxSyncService.pullChanges).toHaveBeenCalledWith({ reason: 'resume' });
-      expect(localStorage.getItem('nanoflow.blackbox-manifest-watermark.user-123')).toBe('2026-02-16T10:05:00.000Z');
+      expect(await service.refreshBlackBoxWatermarkIfNeeded('resume:test')).toEqual({ skipped: false, watermark });
+      expect(await service.refreshBlackBoxWatermarkIfNeeded('resume:retry')).toEqual({ skipped: false, watermark });
+      expect(mockBlackBoxSyncService.pullChanges.mock.calls).toEqual([
+        [{ reason: 'resume', expectedUserId: 'user-123', prefetchedRemoteWatermark: watermark }],
+        [{ reason: 'resume', expectedUserId: 'user-123', prefetchedRemoteWatermark: watermark }],
+      ]);
+      expect(localStorage.getItem('nanoflow.blackbox-manifest-watermark.user-123')).toBeNull();
     });
 
-    it('refreshBlackBoxWatermarkIfNeeded 使用预加载水位时不应重复调用 RPC', async () => {
+    it('uses the prefetched watermark for the detail request without rereading the RPC', async () => {
       (FEATURE_FLAGS as unknown as Record<string, boolean>).BLACKBOX_WATERMARK_PROBE_V1 = true;
+      const watermark = '2026-02-16T10:00:00.000Z';
       mockAuthService.currentUserId.mockReturnValue('user-123');
-      localStorage.setItem('nanoflow.blackbox-manifest-watermark.user-123', '2026-02-16T10:00:00.000Z');
 
-      const result = await service.refreshBlackBoxWatermarkIfNeeded('resume:test', {
-        prefetchedRemoteWatermark: '2026-02-16T10:00:00.000Z',
-      });
-
-      expect(result).toEqual({
-        skipped: true,
-        watermark: '2026-02-16T10:00:00.000Z',
-      });
+      expect(await service.refreshBlackBoxWatermarkIfNeeded('resume:test', { prefetchedRemoteWatermark: watermark }))
+        .toEqual({ skipped: false, watermark });
       expect(mockSyncService.getBlackBoxSyncWatermark).not.toHaveBeenCalled();
-      expect(mockBlackBoxSyncService.pullChanges).not.toHaveBeenCalled();
+      expect(mockBlackBoxSyncService.pullChanges).toHaveBeenCalledWith({
+        reason: 'resume', expectedUserId: 'user-123', prefetchedRemoteWatermark: watermark,
+      });
+    });
+
+    it('passes an explicit empty prefetched watermark through without a redundant probe', async () => {
+      (FEATURE_FLAGS as unknown as Record<string, boolean>).BLACKBOX_WATERMARK_PROBE_V1 = true;
+      mockAuthService.currentUserId.mockReturnValue('user-123');
+
+      expect(await service.refreshBlackBoxWatermarkIfNeeded('resume:test', { prefetchedRemoteWatermark: null }))
+        .toEqual({ skipped: false });
+      expect(mockSyncService.getBlackBoxSyncWatermark).not.toHaveBeenCalled();
+      expect(mockBlackBoxSyncService.pullChanges).toHaveBeenCalledWith({
+        reason: 'resume', expectedUserId: 'user-123', prefetchedRemoteWatermark: null,
+      });
     });
 
     it('refreshBlackBoxWatermarkIfNeeded 远端水位返回前 owner 变化时不应拉取或写入旧结果', async () => {
@@ -93,7 +111,7 @@ export function registerSyncCoordinatorBlackBoxWatermarkSpecs(
       expect(localStorage.getItem('nanoflow.blackbox-manifest-watermark.user-456')).toBe('2026-02-16T09:00:00.000Z');
     });
 
-    it('refreshBlackBoxWatermarkIfNeeded 并发刷新晚到时不应回退本地水位', async () => {
+    it('overlapping refreshes cannot rewrite the legacy marker', async () => {
       (FEATURE_FLAGS as unknown as Record<string, boolean>).BLACKBOX_WATERMARK_PROBE_V1 = true;
       mockAuthService.currentUserId.mockReturnValue('user-123');
       localStorage.setItem('nanoflow.blackbox-manifest-watermark.user-123', '2026-02-16T10:00:00.000Z');
@@ -117,7 +135,7 @@ export function registerSyncCoordinatorBlackBoxWatermarkSpecs(
       resolveFirstPull();
       await first;
 
-      expect(localStorage.getItem('nanoflow.blackbox-manifest-watermark.user-123')).toBe('2026-02-16T10:10:00.000Z');
+      expect(localStorage.getItem('nanoflow.blackbox-manifest-watermark.user-123')).toBe('2026-02-16T10:00:00.000Z');
     });
   });
 }

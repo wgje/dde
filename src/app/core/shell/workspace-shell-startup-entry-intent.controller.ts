@@ -25,7 +25,7 @@ export interface WorkspaceShellStartupEntryIntentControllerOptions {
     widgetGateEntryId: string | null;
   }) => Promise<unknown> | unknown;
   primeWidgetWorkspaceGateSync: () => void;
-  refreshFocusSessionFromCloud: (userId: string | null) => unknown;
+  refreshFocusSessionFromCloud: (userId: string | null, target?: { sessionId: string; isCurrent: () => boolean }) => unknown;
   recheckGate: (options: { source: 'widget-open-workspace'; reloadLocal: false }) => Promise<void> | void;
   clearDeferredStartupEntryIntent: () => void;
   resolveMobileRootProjectId: () => string | null;

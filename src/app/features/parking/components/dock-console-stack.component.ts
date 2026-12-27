@@ -111,6 +111,11 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
       box-shadow: 0 18px 48px rgba(0, 0, 0, 0.2);
     }
 
+    .console-card.is-focus.has-open-wait-menu {
+      overflow: visible;
+      contain: layout style;
+    }
+
     .console-card.is-depth {
       border: 1px solid #354238;
       background: #202e26;
@@ -543,10 +548,12 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
         @let isAnimating = motion !== null;
         @let showFocusChrome = isFocusChrome(card, motion);
         @let showFocusDetail = isFocusDetailVisible(card, motion);
+        @let waitMenuOpen = showFocusDetail && isWaitPresetVisible(card.taskId);
         <div
           class="console-card"
           [class.is-animating]="isAnimating"
           [class.is-focus]="showFocusChrome"
+          [class.has-open-wait-menu]="waitMenuOpen"
           [class.is-depth]="card.interactionEnabled && !showFocusChrome"
           [attr.data-pose]="!showFocusChrome ? card.poseKey : null"
           [style.z-index]="getRenderCardZIndex(card, motion)"
@@ -657,14 +664,14 @@ const consoleMotion = PARKING_CONFIG.MOTION.console;
                     (click)="toggleWaitPresets(card.taskId)"
                     [disabled]="!canMutate || interactionLocked()"
                     class="task-wait"
-                    [attr.aria-expanded]="isWaitPresetVisible(card.taskId)"
+                    [attr.aria-expanded]="waitMenuOpen"
                     data-testid="dock-v3-wait-trigger">
                     等待
                   </button>
 
                   <div
                     class="wait-menu"
-                    [class.visible]="isWaitPresetVisible(card.taskId)"
+                    [class.visible]="waitMenuOpen"
                     data-testid="dock-v3-wait-menu">
                     <div class="wait-menu-head">
                       <span class="wait-menu-title">先挂起多久？</span>

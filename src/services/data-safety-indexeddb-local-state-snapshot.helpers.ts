@@ -1,3 +1,4 @@
+import { getByKey } from './disaster-backup-browser-storage.helpers';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { PARKING_CONFIG } from '../config/parking.config';
@@ -304,17 +305,13 @@ async function readParkedTaskCacheFromDb(
   db: IDBDatabase,
   ownerUserId: string,
 ): Promise<ParkedTaskCacheRestoreSnapshot> {
-  const [entries, metadataRows] = await Promise.all([
+  const ownerCursorKey = getParkingSyncCursorKey(ownerUserId);
+  const [entries, metadataRow] = await Promise.all([
     getAllFromStore<UnknownRecord>(db, FOCUS_CONFIG.IDB_STORES.PARKED_TASKS),
-    getAllFromStore<{ key: string; value: unknown }>(db, FOCUS_CONFIG.IDB_STORES.SYNC_METADATA),
+    getByKey<{ key: string; value: unknown }>(db, FOCUS_CONFIG.IDB_STORES.SYNC_METADATA, ownerCursorKey),
   ]);
   const ownerRows = entries.filter(entry => entry['ownerUserId'] === ownerUserId);
-  const ownerCursorKey = getParkingSyncCursorKey(ownerUserId);
-  const syncMetadata = Object.fromEntries(
-    metadataRows
-      .filter((row): row is { key: string; value: unknown } => !!row && row.key === ownerCursorKey)
-      .map(row => [row.key, row.value]),
-  );
+  const syncMetadata = metadataRow?.key === ownerCursorKey ? { [ownerCursorKey]: metadataRow.value } : {};
   const snapshot = normalizeParkedTaskCacheRestoreSnapshot({
     present: ownerRows.length > 0 || Object.keys(syncMetadata).length > 0,
     entries: ownerRows,

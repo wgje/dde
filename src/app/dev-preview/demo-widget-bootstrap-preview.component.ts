@@ -4,17 +4,28 @@ import {
   Input,
   OnChanges,
   SimpleChanges,
+  computed,
   signal,
 } from '@angular/core';
 
+import {
+  WIDGET_BOOTSTRAP_OUTCOME_PENDING_NOTICE,
+  WIDGET_BOOTSTRAP_TICKET_INVALID_NOTICE,
+} from '../core/shell/workspace-shell-android-widget-bootstrap-completion.controller';
 import { WorkspaceStartupHintOverlaysComponent } from '../core/shell/workspace-startup-hint-overlays.component';
 import type { WorkspaceShellTemplateSurface } from '../core/shell/workspace-shell-template-surface.factory';
 import { WidgetBootstrapStatusComponent } from '../../widget-bootstrap/widget-bootstrap-status.component';
 
 export type WidgetBootstrapPreviewState =
+  | 'signed-out'
+  | 'login-requested'
   | 'session-pending'
   | 'session-unavailable'
+  | 'outcome-unknown'
+  | 'ticket-invalid'
   | 'callback-pending'
+  | 'callback-register'
+  | 'callback-finished'
   | 'callback-dismissed';
 
 /**
@@ -39,7 +50,9 @@ export type WidgetBootstrapPreviewState =
       <app-widget-bootstrap-status
         [message]="statusMessage()"
         [role]="statusRole()"
-        [visible]="statusVisible()" />
+        [visible]="statusVisible()"
+        [canLogin]="state === 'signed-out' && !result()"
+        (loginRequested)="previewLogin()" />
       <app-workspace-startup-hint-overlays [template]="surface" />
     </main>
   `,
@@ -59,7 +72,8 @@ export type WidgetBootstrapPreviewState =
 export class DemoWidgetBootstrapPreviewComponent implements OnChanges {
   @Input() state: WidgetBootstrapPreviewState | string = 'session-pending';
 
-  readonly pending = signal(false);
+  readonly pendingCallback = signal<{ bootstrapPhase: 'owner-context' | 'register' } | null>(null);
+  readonly pending = computed(() => this.pendingCallback() !== null);
   readonly statusVisible = signal(true);
   readonly result = signal('');
   readonly callbackCalls = signal(0);
@@ -73,7 +87,7 @@ export class DemoWidgetBootstrapPreviewComponent implements OnChanges {
       },
     },
     startup: {
-      pendingAndroidWidgetManualCallback: this.pending,
+      pendingAndroidWidgetManualCallback: this.pendingCallback,
       androidWidgetLazyLoad: {
         continueManualCallback: () => this.finish('primary'),
         useIntentFallback: () => this.finish('fallback'),
@@ -90,26 +104,39 @@ export class DemoWidgetBootstrapPreviewComponent implements OnChanges {
     if (changes['state']) this.reset();
   }
 
+  previewLogin(): void {
+    this.statusVisible.set(false);
+    this.result.set('已打开登录入口（预览）');
+  }
+
   statusMessage(): string {
+    if (this.state === 'signed-out') {
+      return '登录 NanoFlow 后，请再次点击桌面小组件。';
+    }
     if (this.state === 'session-unavailable') {
       return '当前登录会话暂不可用；待同步操作未执行，请稍后重试。';
     }
-    if (this.state === 'callback-pending' || this.state === 'callback-dismissed') return '';
+    const notice = this.state === 'outcome-unknown' ? WIDGET_BOOTSTRAP_OUTCOME_PENDING_NOTICE
+      : this.state === 'ticket-invalid' ? WIDGET_BOOTSTRAP_TICKET_INVALID_NOTICE : null;
+    if (notice) return `${notice.title}：${notice.detail}`;
+    if (!this.statusVisible()) return '';
     return '正在确认登录会话…';
   }
 
   statusRole(): 'status' | 'alert' {
-    return this.state === 'session-unavailable' ? 'alert' : 'status';
+    return ['session-unavailable', 'outcome-unknown', 'ticket-invalid'].includes(this.state) ? 'alert' : 'status';
   }
 
   private reset(): void {
-    const callbackState = this.state === 'callback-pending' || this.state === 'callback-dismissed';
-    this.pending.set(this.state === 'callback-pending');
-    this.statusVisible.set(!callbackState);
+    this.pendingCallback.set(this.state === 'callback-pending' ? { bootstrapPhase: 'owner-context' }
+      : this.state === 'callback-register' ? { bootstrapPhase: 'register' } : null);
+    this.statusVisible.set(['signed-out', 'session-pending', 'session-unavailable', 'outcome-unknown', 'ticket-invalid']
+      .includes(this.state));
     this.result.set(
-      this.state === 'callback-dismissed'
+      this.state === 'login-requested' ? '已打开登录入口（预览）'
+        : this.state === 'callback-dismissed'
         ? '已暂时留在当前页面（预览不执行真实清理）。'
-        : '',
+        : this.state === 'callback-finished' ? '已完成最终回跳（预览不执行真实回跳）。' : '',
     );
     this.callbackCalls.set(0);
   }
@@ -117,11 +144,16 @@ export class DemoWidgetBootstrapPreviewComponent implements OnChanges {
   private finish(action: 'primary' | 'fallback' | 'dismiss'): void {
     this.callbackCalls.update(value => value + 1);
     if (action === 'dismiss') {
-      this.pending.set(false);
+      this.pendingCallback.set(null);
       this.result.set('已暂时留在当前页面（预览不执行真实清理）。');
       return;
     }
-    this.pending.set(true);
+    if (this.pendingCallback()?.bootstrapPhase === 'register') {
+      this.pendingCallback.set(null);
+      this.result.set('已完成最终回跳（预览不执行真实回跳）。');
+      return;
+    }
+    this.pendingCallback.set({ bootstrapPhase: 'register' });
     this.result.set(
       action === 'primary'
         ? '已触发返回小组件（预览不执行真实回跳）。'

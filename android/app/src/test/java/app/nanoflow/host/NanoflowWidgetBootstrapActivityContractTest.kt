@@ -82,6 +82,8 @@ class NanoflowWidgetBootstrapActivityContractTest {
     val body = functionBody("private fun handleBootstrapOutcome")
     assertTrue(body.contains("outcome.ownerRecoveryRequired"))
     assertTrue(body.contains("relaunchOwnerContinuation(outcome.appWidgetId)"))
+    val continuation = functionBody("private fun relaunchOwnerContinuation")
+    assertFalse(continuation.contains("Intent.FLAG_ACTIVITY_MULTIPLE_TASK"))
   }
 
   @Test

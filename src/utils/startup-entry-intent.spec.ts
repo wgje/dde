@@ -24,6 +24,20 @@ describe('resolveStartupEntryIntent', () => {
     });
   });
 
+  it('passes only one canonical Focus target from a widget workspace link', () => {
+    const sessionId = 'abcdef09-5555-4555-8555-555555555555';
+    const target = 'widgetFocusSessionId=' + sessionId;
+    const intent = resolveStartupEntryIntent('/projects?entry=widget&intent=open-workspace&' + target);
+    expect(intent?.widgetFocusSessionId).toBe(sessionId);
+    expect(normalizeStartupEntryIntent(intent)).toEqual(intent);
+    for (const url of [
+      '/projects?entry=twa&intent=open-workspace&' + target,
+      '/projects?entry=widget&intent=open-focus-tools&' + target,
+      '/projects?entry=widget&intent=open-workspace&' + target + '&' + target,
+      '/projects?entry=widget&intent=open-workspace&widgetFocusSessionId=' + sessionId.toUpperCase(),
+    ]) expect(resolveStartupEntryIntent(url)?.widgetFocusSessionId).toBeUndefined();
+  });
+
   it('should parse explicit twa startup envelopes', () => {
     expect(resolveStartupEntryIntent('/projects?entry=twa&intent=open-workspace')).toEqual({
       entry: 'twa',
@@ -313,6 +327,18 @@ describe('Android widget bootstrap ticket envelope', () => {
       bootstrapTicket: ticket,
       bootstrapTicketId: ticketId,
     });
+  });
+
+  it('round trips a native action deadline through persisted ticket recognition', () => {
+    const request = resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapActionExpiresAtMs: '1798246000000' }));
+    expect(request?.bootstrapActionExpiresAtMs).toBe(1798246000000);
+    expect(normalizeAndroidWidgetBootstrapRequest(JSON.parse(JSON.stringify(request)))).toEqual(request);
+    for (const invalid of ['0', '1e12', '-10', '9999999999999999']) {
+      expect(resolveAndroidWidgetBootstrapRequest(ticketRoute({ widgetBootstrapActionExpiresAtMs: invalid }))).toBeNull();
+    }
+    expect(resolveAndroidWidgetBootstrapRequest(
+      ticketRoute({ widgetBootstrapActionExpiresAtMs: '1798246000000' }) + '&widgetBootstrapActionExpiresAtMs=1798246000001',
+    )).toBeNull();
   });
 
   it('allows owner-context without a pinned owner', () => {

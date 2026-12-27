@@ -182,9 +182,38 @@ describe('widget notify committed focus hint binding', () => {
     expect(dataPayload).toContain('...(focusHintForDevice ? focusHintForDevice : {})');
   });
 
+  it('requires explicit semantic evidence from a committed webhook to bypass the shared window', async () => {
+    const { isCommittedActiveFocusChange } = await loadHelper();
+    const previous = {
+      id: 'session-1', user_id: 'owner-1', ended_at: null, updated_at: '2026-07-30T02:11:12.123456Z',
+    };
+    const next = { ...previous, updated_at: '2026-07-30T02:11:12.123457Z' };
+    const payload = {
+      type: 'UPDATE', table: 'focus_sessions', record: next, old_record: previous, widget_focus_changed: true,
+    } as const;
+
+    expect(isCommittedActiveFocusChange('committed-db-webhook', payload)).toBe(true);
+    expect(isCommittedActiveFocusChange('committed-db-webhook', { ...payload, widget_focus_changed: false })).toBe(false);
+    expect(isCommittedActiveFocusChange('direct-notify', payload)).toBe(false);
+    for (const record of [
+      { ...next, id: 'session-2' },
+      { ...next, user_id: 'owner-2' },
+      { ...next, user_id: '' },
+      { ...next, ended_at: '2026-07-30T02:12:00Z' },
+      { ...next, ended_at: undefined },
+    ]) {
+      expect(isCommittedActiveFocusChange('committed-db-webhook', { ...payload, record })).toBe(false);
+    }
+    expect(isCommittedActiveFocusChange('committed-db-webhook', { ...payload, table: 'tasks' })).toBe(false);
+    expect(isCommittedActiveFocusChange('committed-db-webhook', { ...payload, old_record: null })).toBe(false);
+  });
+
   it('binds evidence to the eligible device inside the bounded fanout callback', () => {
     const source = read(indexPath);
-    const fanout = source.slice(source.indexOf('const fanoutResults = await mapWithConcurrency'));
+    const fanout = source.slice(
+      source.indexOf('const sendWidgetDirty = async'),
+      source.indexOf('let fanoutResults'),
+    );
 
     expect(fanout).toContain('const focusHintForDevice = buildFocusHintPayload({');
     expect(fanout).toContain('eventId: webhookId');

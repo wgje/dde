@@ -5,7 +5,10 @@ import { type BlackBoxEntry } from '../models/focus';
 import { blackBoxEntriesMap, updateBlackBoxEntry } from '../state/focus-stores';
 import { isBrowserNetworkSuspendedError, isBrowserNetworkSuspendedWindow } from '../utils/browser-network-suspension';
 import { supabaseErrorToError } from '../utils/supabase-error';
+import { compareLwwTimestamp } from '../utils/timestamp-order';
 import {
+  isValidBlackBoxDeltaPage,
+  isValidBlackBoxCursor,
   type BlackBoxSyncCursor,
 } from './black-box-sync-cursor';
 import {
@@ -14,6 +17,7 @@ import {
   createBlackBoxPullContext as createBlackBoxPullContextPure,
   fetchBlackBoxDeltaPageQuery,
   mapBlackBoxRowToEntry,
+  parseBlackBoxRemoteWatermark,
   mergeQueuedForcedGateReviewPullGuard,
   readBlackBoxRemoteWatermark,
   resolveBlackBoxCursorWindowProbe,
@@ -22,39 +26,74 @@ import {
   resolveBlackBoxPullFreshnessSkip,
   resolveNextBlackBoxDeltaPageCursor as resolveNextBlackBoxDeltaPageCursorPure,
   shouldSkipBlackBoxPullForCooldown as shouldSkipBlackBoxPullForCooldownPure,
-  shouldUseBlackBoxWatermarkFastPath,
 } from './black-box-sync-pull.helpers';
 import { handleBlackBoxPullErrorWithLocalFallback } from './black-box-sync-pull-error.helpers';
 import { BlackBoxSyncPushLayer } from './black-box-sync-push.service';
-import { type BlackBoxCompletedDeltaPullResult, type BlackBoxDeltaPage, type BlackBoxDeltaPageCursorOutcome, type BlackBoxDeltaPullContext, type BlackBoxDeltaPullResult, type BlackBoxMergeMode, type BlackBoxPullContext, type BlackBoxPullCursorWindowOutcome, type BlackBoxPullGuardOutcome, type BlackBoxPullInFlightOutcome, type BlackBoxPullReason, type BlackBoxRemotePullPreparationOutcome, type BlackBoxSupabaseClient, type PullChangesOptions } from './black-box-sync.types';
+import { BlackBoxRemoteMergeSupersededError, type BlackBoxCompletedDeltaPullResult, type BlackBoxDeltaPage, type BlackBoxDeltaPageCursorOutcome, type BlackBoxDeltaPullContext, type BlackBoxDeltaPullResult, type BlackBoxMergeMode, type BlackBoxPullContext, type BlackBoxPullCursorWindowOutcome, type BlackBoxPullGuardOutcome, type BlackBoxPullInFlightOutcome, type BlackBoxPullReason, type BlackBoxRemotePullPreparationOutcome, type BlackBoxSupabaseClient, type PullChangesOptions } from './black-box-sync.types';
 import { SupabaseClientService } from './supabase-client.service';
+import { LocalBackupUiRestoreWriterPausedError, trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restore-writer-quiescence-tracker';
 
 export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
+  private observedPullWindow: {
+    owner: string;
+    watermark: string | null;
+    cursor: BlackBoxSyncCursor;
+    resumeAfter: BlackBoxSyncCursor | null;
+    drained: boolean;
+    observedAt: number;
+  } | null = null;
+
+  hasCompletedPullThrough(owner: string, watermark: string): boolean {
+    const window = this.observedPullWindow;
+    return !!window?.drained && window.owner === owner && this.currentSyncUserId === owner
+      && this.resolveRemoteSessionUserId() === owner && window.cursor === this.lastSyncCursor
+      && compareLwwTimestamp(window.watermark, watermark) === 0
+      && performance.now() - window.observedAt < SYNC_CONFIG.CURSOR_SAFETY_LOOKBACK_MS
+      && this.getPendingEntriesForRemoteReconciliation().length === 0;
+  }
+
+  async hasDurableCompletedPullThrough(owner: string, watermark: string): Promise<boolean> {
+    if (!this.db || !this.hasCompletedPullThrough(owner, watermark)) return false;
+    try {
+      await this.loadLastSyncTime(owner, true);
+      return this.hasCompletedPullThrough(owner, watermark);
+    } catch (error) {
+      this.logger.debug('Black Box cursor revalidation failed', { error });
+      return false;
+    }
+  }
+
   async pullChanges(options?: PullChangesOptions): Promise<void> {
     const context = this.createBlackBoxPullContext(options);
     const guard = await this.guardBlackBoxPull(context, options);
-    if (guard.status === 'done') {
-      return;
-    }
-
+    if (guard.status === 'done') return;
     if (await this.loadLocalIfBlackBoxRemoteUnavailable()) {
       return;
     }
 
-    await this.flushPendingPushesBeforeRecoveryPull(context.reason);
+    const { reason, force, expectedUserId, expectedRealtimeGeneration } = context;
+    if (!expectedUserId) {
+      await this.loadFromLocal();
+      return;
+    }
 
     const inFlight = await this.handleBlackBoxPullInFlight(context);
     if (inFlight.status === 'done') {
       return;
     }
 
-    const { reason, force, expectedUserId, expectedRealtimeGeneration } = context;
     this.activePullOptions = { reason, force, expectedUserId, expectedRealtimeGeneration };
-    this.pullInFlight = this.doPullChanges(
-      guard.preferRemoteForSyncedLocalDuringPull,
-      expectedUserId,
-      expectedRealtimeGeneration,
-    )
+    this.pullInFlight = Promise.resolve()
+      .then(() => trackLocalBackupUiRestoreWriterPromise(expectedUserId, 'black-box', async () => {
+        if (!this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)) return false;
+        await this.flushPendingPushesBeforeRecoveryPull(reason);
+        return this.doPullChanges(
+          guard.preferRemoteForSyncedLocalDuringPull,
+          expectedUserId,
+          expectedRealtimeGeneration,
+          options?.prefetchedRemoteWatermark,
+        );
+      }))
       .then((didAttemptRemoteRead) => {
         if (!this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)) {
           this.logger.info('黑匣子拉取完成后跳过 freshness 更新：Realtime 订阅上下文已变化');
@@ -71,6 +110,10 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
         return didAttemptRemoteRead;
       })
       .catch((err) => {
+        if (err instanceof LocalBackupUiRestoreWriterPausedError) {
+          this.logger.debug('Black Box pull paused during local backup restore');
+          return false;
+        }
         // 【监控 2026-02-14】拉取失败记录 Sentry breadcrumb，便于事后排查
         this.sentryLazyLoader.addBreadcrumb({
           category: 'sync.blackbox',
@@ -147,7 +190,8 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     }
 
     const preferRemoteForSyncedLocalDuringPull = await this.resolveBlackBoxPullClockPreference(context.reason);
-    if (this.shouldSkipBlackBoxPullForCooldown(context) || this.shouldSkipBlackBoxPullForFreshness(context)) {
+    if (await this.shouldSkipRecentBlackBoxPull(context)
+      || !this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)) {
       return { status: 'done' };
     }
 
@@ -209,30 +253,40 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     return !effectiveClockResult?.reliable;
   }
 
-  protected shouldSkipBlackBoxPullForCooldown(context: BlackBoxPullContext): boolean {
-    if (!shouldSkipBlackBoxPullForCooldownPure(context, {
+  private async shouldSkipRecentBlackBoxPull(context: BlackBoxPullContext): Promise<boolean> {
+    const now = Date.now();
+    const cooldown = shouldSkipBlackBoxPullForCooldownPure(context, {
       enabled: FEATURE_FLAGS.BLACKBOX_PULL_COOLDOWN_V1,
-      now: Date.now(),
+      now,
       lastResumePullAt: this.lastResumePullAt,
       cooldownMs: APP_LIFECYCLE_CONFIG.RESUME_PULL_COOLDOWN_MS,
-    })) {
-      return false;
-    }
-
-    this.logger.debug('Resume pull skipped by cooldown');
-    return true;
-  }
-
-  protected shouldSkipBlackBoxPullForFreshness(context: BlackBoxPullContext): boolean {
+    });
     const freshnessWindow = SYNC_CONFIG.BLACKBOX_PULL_FRESHNESS_WINDOW;
     const freshness = resolveBlackBoxPullFreshnessSkip(context, {
-      now: Date.now(),
+      now,
       lastPullTime: this.lastPullTime,
       freshnessWindowMs: freshnessWindow,
     });
-    if (!freshness.skip) {
-      return false;
+    if (!cooldown && !freshness.skip) return false;
+
+    // A restore in another tab may have invalidated this checkpoint during the window.
+    const owner = context.expectedUserId;
+    const cursor = this.lastSyncCursor;
+    if (this.db && owner && cursor) {
+      try {
+        await this.loadLastSyncTime(owner, true);
+      } catch (error) {
+        this.logger.debug('Black Box recent pull cursor revalidation failed', { error });
+        return false;
+      }
+      if (this.lastSyncCursor !== cursor) return false;
     }
+
+    if (cooldown) {
+      this.logger.debug('Resume pull skipped by cooldown');
+      return true;
+    }
+    if (!freshness.skip) return false;
 
     this.logger.debug(`Freshness window 内跳过拉取 (${freshness.elapsedSec}s < ${freshness.freshnessWindowSec}s)`);
     this.sentryLazyLoader.addBreadcrumb({
@@ -333,15 +387,22 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     preferRemoteForSyncedLocalDuringPull: boolean,
     expectedUserId?: string,
     expectedRealtimeGeneration?: number,
+    prefetchedRemoteWatermark?: string | null,
   ): Promise<boolean> {
+    const generation = expectedRealtimeGeneration ?? this.realtimeSubscriptionGeneration;
     try {
-      const preparation = await this.prepareBlackBoxRemotePull(expectedUserId, expectedRealtimeGeneration);
+      const preparation = await this.prepareBlackBoxRemotePull(expectedUserId, generation);
       if (preparation.status === 'done') {
         return preparation.result;
       }
       const { client, scopedUserId } = preparation.context;
+      // A restore in another tab can clear the durable cursor while this tab still has it cached.
+      if (this.lastSyncCursor || this.lastSyncTime) await this.loadLastSyncTime(scopedUserId, true);
+      if (!this.isExpectedRealtimeContextCurrent(scopedUserId, generation)) return false;
 
-      const cursorWindow = await this.resolveBlackBoxPullCursorWindow(client, scopedUserId, expectedRealtimeGeneration);
+      const cursorWindow = await this.resolveBlackBoxPullCursorWindow(
+        client, scopedUserId, generation, prefetchedRemoteWatermark,
+      );
       if (cursorWindow.status === 'done') {
         return cursorWindow.result;
       }
@@ -353,10 +414,11 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
         client,
         scopedUserId,
         effectiveLastSync,
+        upperWatermark: cursorWindow.upperWatermark,
         preferRemoteForSyncedLocalDuringPull,
         repairingFutureCursor: cursorWindow.repairingFutureCursor,
         expectedUserId: scopedUserId,
-        expectedRealtimeGeneration,
+        expectedRealtimeGeneration: generation,
       };
       const deltaPull = await this.pullBlackBoxDeltaPages(deltaPullContext);
       if (deltaPull.status === 'aborted') {
@@ -365,6 +427,11 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
 
       return await this.finishBlackBoxDeltaPull(deltaPullContext, deltaPull);
     } catch (error) {
+      if (error instanceof BlackBoxRemoteMergeSupersededError || error instanceof LocalBackupUiRestoreWriterPausedError) {
+        this.logger.debug('黑匣子拉取期间本地条目已变化，保留游标并重新读取本地状态');
+        await this.loadFromLocal();
+        return false;
+      }
       // 【鲁棒性 2026-04-16】浏览器网络挂起：debug，不污染错误日志
       if (isBrowserNetworkSuspendedError(error) || isBrowserNetworkSuspendedWindow()) {
         this.logger.debug('BlackBox 浏览器网络挂起，跳过本轮增量拉取');
@@ -387,6 +454,7 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     }
 
     if (deltaPull.error) {
+      this.updateObservedPullWindow(context, deltaPull);
       return await this.handleBlackBoxPullError(deltaPull.error);
     }
 
@@ -398,17 +466,46 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
       context.expectedRealtimeGeneration,
     );
 
+    if (!this.isExpectedRealtimeContextCurrent(context.expectedUserId, context.expectedRealtimeGeneration)) {
+      return false;
+    }
+
+    this.updateObservedPullWindow(context, deltaPull);
     this.logger.info(`Pulled changes from server: ${deltaPull.pulledRowCount} entries`);
-    return true;
+    const durableCursor = this.lastSyncCursor;
+    return deltaPull.drained && (!deltaPull.resumeCursor || (
+      durableCursor !== null && this.currentSyncUserId === context.scopedUserId
+      && this.compareBlackBoxCursor(durableCursor, deltaPull.resumeCursor) >= 0
+    ));
+  }
+
+  private updateObservedPullWindow(context: BlackBoxDeltaPullContext, deltaPull: BlackBoxCompletedDeltaPullResult): void {
+    const { upperWatermark, scopedUserId } = context;
+    const durableCursor = this.lastSyncCursor;
+    this.observedPullWindow = null;
+    if (!durableCursor || !isValidBlackBoxCursor(durableCursor) || this.currentSyncUserId !== scopedUserId) return;
+
+    const covered = !!durableCursor.id && deltaPull.drained && upperWatermark !== null
+      && compareLwwTimestamp(durableCursor.updatedAt, upperWatermark) === 0;
+    // A budgeted safety lookback can have committed local rows before the durable cursor.
+    const resumeAfter = !deltaPull.drained && deltaPull.resumeCursor
+      && this.compareBlackBoxCursor(deltaPull.resumeCursor, durableCursor) <= 0
+      ? deltaPull.resumeCursor : null;
+    if (covered || resumeAfter) {
+      this.observedPullWindow = {
+        owner: scopedUserId, watermark: upperWatermark, cursor: durableCursor,
+        resumeAfter, drained: covered, observedAt: performance.now(),
+      };
+    }
   }
 
   protected async pullBlackBoxDeltaPages(context: BlackBoxDeltaPullContext): Promise<BlackBoxDeltaPullResult> {
     let pulledRowCount = 0;
     let error: unknown = null;
-    let pageCursor: BlackBoxSyncCursor = { updatedAt: context.effectiveLastSync, id: '' };
-    const upperWatermark = FEATURE_FLAGS.BLACKBOX_WATERMARK_PROBE_V1
-      ? await this.getRemoteBlackBoxWatermark(context.client)
-      : null;
+    let resumeCursor = this.resolvePartialPullCursor(context);
+    if (this.observedPullWindow?.drained) this.observedPullWindow = null;
+    let pageCursor = resumeCursor ?? { updatedAt: context.effectiveLastSync, id: '' };
+    let drained = false;
     const pullStartedAt = Date.now();
     let pulledPageCount = 0;
 
@@ -418,11 +515,22 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
         break;
       }
 
-      const page = await this.fetchBlackBoxDeltaPageWithSessionRetry(context, pageCursor, upperWatermark);
+      const page = await this.fetchBlackBoxDeltaPageWithSessionRetry(context, pageCursor, context.upperWatermark);
       error = page.error;
       if (error) break;
+      if (!Array.isArray(page.data)) {
+        this.logger.warn('黑匣子明细分页缺少有效结果');
+        break;
+      }
 
-      const pageRows = (page.data ?? []) as Record<string, unknown>[];
+      const pageRows = page.data as Record<string, unknown>[];
+      if (!isValidBlackBoxDeltaPage(pageRows, pageCursor, context.scopedUserId, context.upperWatermark)) {
+        this.logger.warn('黑匣子明细分页超出账号或游标范围，保留上一页的同步进度', {
+          pageNumber: pulledPageCount + 1,
+          rowCount: pageRows.length,
+        });
+        break;
+      }
       pulledPageCount += 1;
       pulledRowCount += pageRows.length;
 
@@ -431,14 +539,32 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
         return { status: 'aborted', result: false };
       }
 
-      const cursorOutcome = await this.resolveNextBlackBoxDeltaPageCursor(pageRows, context.scopedUserId);
+      const lastRow = pageRows.at(-1);
+      if (lastRow) {
+        resumeCursor = { updatedAt: lastRow.updated_at, id: lastRow.id };
+        await this.commitBlackBoxCursor(resumeCursor, context.scopedUserId);
+      }
+      const cursorOutcome = this.resolveNextBlackBoxDeltaPageCursor(pageRows);
       if (cursorOutcome.status === 'done') {
+        drained = pageRows.length < this.BLACKBOX_PULL_PAGE_SIZE;
         break;
       }
       pageCursor = cursorOutcome.pageCursor;
     }
 
-    return { status: 'completed', pulledRowCount, error };
+    return { status: 'completed', pulledRowCount, error, drained, resumeCursor };
+  }
+
+  private resolvePartialPullCursor(context: BlackBoxDeltaPullContext): BlackBoxSyncCursor | null {
+    const previous = this.observedPullWindow;
+    if (!previous?.resumeAfter || context.repairingFutureCursor
+      || previous.owner !== context.scopedUserId || previous.cursor !== this.lastSyncCursor) {
+      return null;
+    }
+    if (context.upperWatermark === null) return previous.resumeAfter;
+
+    const minimumUpperBound = previous.watermark ?? previous.cursor.updatedAt;
+    return compareLwwTimestamp(context.upperWatermark, minimumUpperBound) >= 0 ? previous.resumeAfter : null;
   }
 
   protected isBlackBoxPullBudgetExhausted(pulledPageCount: number, pullStartedAt: number): boolean {
@@ -476,32 +602,28 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     pageRows: Record<string, unknown>[],
     context: BlackBoxDeltaPullContext,
   ): Promise<boolean> {
-    if (!this.isExpectedRealtimeContextCurrent(context.expectedUserId, context.expectedRealtimeGeneration)) {
+    const isCurrent = () => this.isExpectedRealtimeContextCurrent(context.scopedUserId, context.expectedRealtimeGeneration);
+    if (!isCurrent()) {
       this.logger.info('黑匣子拉取在分页远端返回后中止：Realtime 订阅上下文已变化');
       return false;
     }
 
     for (const row of pageRows) {
-      if (!this.isExpectedRealtimeContextCurrent(context.expectedUserId, context.expectedRealtimeGeneration)) {
+      if (!isCurrent()) {
         this.logger.info('黑匣子明细合并中止：Realtime 订阅上下文已变化');
         return false;
       }
 
       const entry = this.mapRowToEntry(row);
-      await this.mergeWithLocal(entry, context.preferRemoteForSyncedLocalDuringPull, context.repairingFutureCursor);
+      await this.mergeWithLocal(entry, context.preferRemoteForSyncedLocalDuringPull, context.repairingFutureCursor, 'remote-pull', isCurrent);
     }
 
-    return true;
+    return isCurrent();
   }
 
-  protected async resolveNextBlackBoxDeltaPageCursor(
+  protected resolveNextBlackBoxDeltaPageCursor(
     pageRows: Record<string, unknown>[],
-    expectedUserId: string,
-  ): Promise<BlackBoxDeltaPageCursorOutcome> {
-    if (pageRows.length > 0) {
-      await this.commitBlackBoxCursorFromRows(pageRows, expectedUserId);
-    }
-
+  ): BlackBoxDeltaPageCursorOutcome {
     const decision = resolveNextBlackBoxDeltaPageCursorPure(pageRows, this.BLACKBOX_PULL_PAGE_SIZE);
     if (decision.missingCursorWarning) {
       this.logger.warn('黑匣子分页游标缺少关键字段，停止本轮拉取以避免跳页', decision.missingCursorWarning);
@@ -570,16 +692,18 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     client: BlackBoxSupabaseClient,
     expectedUserId: string,
     expectedRealtimeGeneration?: number,
+    prefetchedRemoteWatermark?: string | null,
   ): Promise<BlackBoxPullCursorWindowOutcome> {
     let effectiveLastSync = this.lastSyncCursor?.updatedAt ?? this.lastSyncTime ?? '1970-01-01T00:00:00Z';
     let repairingFutureCursor = false;
-    const pendingEntriesNeedRemoteReconciliation = this.getPendingEntriesForRemoteReconciliation().length > 0;
 
     if (!FEATURE_FLAGS.BLACKBOX_WATERMARK_PROBE_V1) {
-      return { status: 'continue', effectiveLastSync, repairingFutureCursor };
+      return { status: 'continue', effectiveLastSync, repairingFutureCursor, upperWatermark: null };
     }
 
-    const remoteWatermark = await this.getRemoteBlackBoxWatermark(client);
+    const remoteWatermark = prefetchedRemoteWatermark === undefined
+      ? await this.getRemoteBlackBoxWatermark(client)
+      : parseBlackBoxRemoteWatermark(prefetchedRemoteWatermark);
     if (!this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)) {
       this.logger.info('黑匣子 watermark 快路在 RPC 返回后中止：Realtime 订阅上下文已变化');
       return { status: 'done', result: false };
@@ -589,65 +713,41 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     ({ effectiveLastSync, repairingFutureCursor } = cursorProbe);
     if (cursorProbe.futureCursorWarning) {
       this.logger.warn('检测到未来黑匣子游标，回退到安全全量拉取', cursorProbe.futureCursorWarning);
+      const reset = await this.rewindFutureBlackBoxCursor(effectiveLastSync, expectedUserId, expectedRealtimeGeneration);
+      if (!reset) return { status: 'done', result: false };
     }
 
-    const fastPath = await this.resolveBlackBoxWatermarkFastPath(
-      remoteWatermark,
-      cursorProbe.remoteMs,
-      cursorProbe.localMs,
-      effectiveLastSync,
-      pendingEntriesNeedRemoteReconciliation,
-      expectedUserId,
-      expectedRealtimeGeneration,
-    );
-    if (fastPath) {
-      return fastPath;
+    if (remoteWatermark && this.hasCompletedPullThrough(expectedUserId, remoteWatermark)) {
+      this.logger.debug('BlackBox watermark 快路命中，跳过明细拉取', { remoteWatermark });
+      return { status: 'done', result: true };
     }
 
-    return { status: 'continue', effectiveLastSync, repairingFutureCursor };
+    return { status: 'continue', effectiveLastSync, repairingFutureCursor, upperWatermark: remoteWatermark };
   }
 
-  protected async resolveBlackBoxWatermarkFastPath(
-    remoteWatermark: string | null,
-    remoteMs: number,
-    localMs: number,
-    effectiveLastSync: string,
-    pendingEntriesNeedRemoteReconciliation: boolean,
-    expectedUserId: string,
-    expectedRealtimeGeneration?: number,
-  ): Promise<BlackBoxPullCursorWindowOutcome | null> {
-    if (!remoteWatermark || !shouldUseBlackBoxWatermarkFastPath({
-      remoteWatermark,
-      remoteMs,
-      localMs,
-      effectiveLastSync,
-      lastSyncCursorId: this.lastSyncCursor?.id,
-      pendingEntriesNeedRemoteReconciliation,
-    })) {
-      return null;
+  private async rewindFutureBlackBoxCursor(
+    updatedAt: string,
+    owner: string,
+    generation: number | undefined,
+  ): Promise<boolean> {
+    const expected = this.lastSyncCursor;
+    if (!expected) return false;
+    const isCurrent = () => this.currentSyncUserId === owner && this.lastSyncCursor === expected
+      && this.isExpectedRealtimeContextCurrent(owner, generation);
+
+    const expectedGeneration = this.lastSyncCursorGeneration;
+    const reset = await this.persistBlackBoxCursorIfNewer({ updatedAt, id: '' }, { expected, expectedGeneration, isCurrent });
+    if (!isCurrent()) return false;
+    if (!reset) {
+      // Another tab may already have repaired or advanced this cursor.
+      await this.loadLastSyncTime(owner);
+      return false;
     }
 
-    if (!this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)) {
-      this.logger.info('黑匣子 watermark 快路在保存游标前中止：Realtime 订阅上下文已变化');
-      return { status: 'done', result: false };
-    }
-
-    await this.commitBlackBoxCursor(
-      this.lastSyncCursor ?? { updatedAt: remoteWatermark, id: '' },
-      expectedUserId,
-    );
-    if (
-      this.currentSyncUserId !== expectedUserId
-      || !this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)
-    ) {
-      this.logger.info('黑匣子 watermark 快路在游标持久化后中止：用户上下文已变化');
-      return { status: 'done', result: false };
-    }
-    this.logger.debug('BlackBox watermark 快路命中，跳过明细拉取', {
-      remoteWatermark,
-      localCursor: effectiveLastSync
-    });
-    return { status: 'done', result: true };
+    this.observedPullWindow = null;
+    this.lastSyncCursor = reset;
+    this.lastSyncTime = reset.updatedAt;
+    return true;
   }
 
   protected async fetchBlackBoxDeltaPage(
@@ -691,8 +791,11 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     preferRemoteForSyncedLocalDuringPull: boolean,
     repairingFutureCursor: boolean,
     mergeMode: BlackBoxMergeMode = 'remote-pull',
+    isCurrent: () => boolean = () => true,
   ): Promise<void> {
+    if (!isCurrent()) return;
     const local = blackBoxEntriesMap().get(remote.id);
+    const canPublish = () => isCurrent() && blackBoxEntriesMap().get(remote.id) === local;
     const decision = resolveBlackBoxMergeDecision(local, remote, {
       preferRemoteForSyncedLocalDuringPull,
       repairingFutureCursor,
@@ -716,13 +819,13 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
       }
 
       const safeRemote = this.hydrateBlankContentFromSource(remote, local, 'local-merge');
-      await this.saveToLocal(safeRemote);
-      updateBlackBoxEntry(safeRemote);
+      await this.saveToLocal(safeRemote, { expected: local ?? null, isCurrent: canPublish });
+      if (canPublish()) updateBlackBoxEntry(safeRemote);
       return;
     }
 
     if (decision.action === 'merge-monotonic') {
-      await this.saveMonotonicPendingMerge(decision.merged, decision.local, remote);
+      await this.saveMonotonicPendingMerge(decision.merged, decision.local, remote, canPublish);
       return;
     }
 
@@ -734,10 +837,11 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
     });
   }
 
-  protected async saveMonotonicPendingMerge(
+  private async saveMonotonicPendingMerge(
     merged: BlackBoxEntry,
     local: BlackBoxEntry,
     remote: BlackBoxEntry,
+    isCurrent: () => boolean,
   ): Promise<void> {
     if (this.canConvergeMonotonicMergeToRemote(merged, remote)) {
       const converged: BlackBoxEntry = {
@@ -751,8 +855,8 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
         localUpdatedAt: local.updatedAt,
         remoteUpdatedAt: remote.updatedAt,
       });
-      await this.saveToLocal(converged);
-      updateBlackBoxEntry(converged);
+      await this.saveToLocal(converged, { expected: local, isCurrent });
+      if (isCurrent()) updateBlackBoxEntry(converged);
       return;
     }
 
@@ -764,7 +868,8 @@ export abstract class BlackBoxSyncPullLayer extends BlackBoxSyncPushLayer {
       mergedIsCompleted: merged.isCompleted,
       mergedDeletedAt: merged.deletedAt,
     });
-    await this.saveToLocal(merged);
+    await this.saveToLocal(merged, { expected: local, isCurrent });
+    if (!isCurrent()) return;
     updateBlackBoxEntry(merged);
     await this.ensureLatestLocalEnqueued(merged, 'merge-monotonic');
   }

@@ -29,6 +29,31 @@ describe('mobile Focus real component preview', () => {
     return fixture;
   };
 
+  it('opens retained Focus failures directly from the active task surface', async () => {
+    const fixture = await render('mobile-focus-sync');
+    const entry: HTMLButtonElement = fixture.nativeElement.querySelector('[data-testid="focus-sync-recovery"]');
+    expect(entry).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="focus-conflict-recovery"]')).toBeNull();
+    entry.click(); fixture.detectChanges();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="focus-conflict-recovery"]')).not.toBeNull();
+    fixture.destroy();
+  });
+
+  it('starts the result preview in the existing queue and resets a fresh entry preview', async () => {
+    const result = await render('mobile-focus-sync-result');
+    expect(result.nativeElement.querySelector('[data-testid="focus-conflict-recovery"]')).not.toBeNull();
+    result.destroy();
+    TestBed.resetTestingModule();
+    const fresh = await render('mobile-focus-sync');
+    expect(fresh.nativeElement.querySelector('[data-testid="focus-conflict-recovery"]')).toBeNull();
+    fresh.destroy();
+    TestBed.resetTestingModule();
+    const healthy = await render('mobile-focus');
+    expect(healthy.nativeElement.querySelector('[data-testid="focus-sync-recovery"]')).toBeNull();
+    healthy.destroy();
+  });
+
   it('renders the real main card and real drawer on first mount', async () => {
     const fixture = await render('mobile-focus');
     const drawer = fixture.debugElement.query(By.directive(DockMobileDrawerComponent)).componentInstance as DockMobileDrawerComponent;

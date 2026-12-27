@@ -175,13 +175,17 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
     sessionUserId: string,
     reason: BlackBoxRemoteReconcileReason,
   ): Promise<boolean> {
+    const generation = this.realtimeSubscriptionGeneration;
+    const isCurrent = () => this.isExpectedRealtimeContextCurrent(sessionUserId, generation);
     const remoteEntry = await this.fetchRemoteEntryById(client, entry.id, sessionUserId, reason);
-    if (!remoteEntry) {
+    if (!remoteEntry || !isCurrent()) {
       return false;
     }
 
-    await this.mergeWithLocal(remoteEntry, false, false, 'authoritative-reconcile');
+    await this.mergeWithLocal(remoteEntry, false, false, 'authoritative-reconcile', isCurrent);
+    if (!isCurrent()) return false;
     const latestLocal = await this.resolveLatestLocalEntry(entry.id);
+    if (!isCurrent()) return false;
     const clearedPending = latestLocal?.syncStatus !== 'pending';
     if (!clearedPending) {
       this.logger.debug('黑匣子远端权威对账后仍保留 pending，等待最新本地快照续推', {
@@ -224,7 +228,7 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
         return null;
       }
 
-      remoteEntry = this.mapRowToEntry(data as Record<string, unknown>);
+      remoteEntry = this.mapExpectedRemoteBlackBoxEntry(data, entryId, sessionUserId);
     } catch (error) {
       this.logger.warn('黑匣子远端权威对账异常，保留 pending 状态', {
         entryId,
@@ -233,6 +237,14 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
       });
     }
     return remoteEntry;
+  }
+
+  private mapExpectedRemoteBlackBoxEntry(row: unknown, entryId: string, ownerId: string): BlackBoxEntry {
+    const entry = this.mapRowToEntry(row as Record<string, unknown>);
+    if (entry.id !== entryId || entry.userId !== ownerId) {
+      throw new Error('blackbox_remote_entry_scope_mismatch');
+    }
+    return entry;
   }
 
   /**
@@ -636,7 +648,7 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
 
       return await this.handleBlackBoxPushPreflightServerRow(
         entry,
-        this.mapRowToEntry(rowOutcome.serverRow as Record<string, unknown>),
+        this.mapExpectedRemoteBlackBoxEntry(rowOutcome.serverRow, entry.id, sessionUserId),
       );
     } catch (preflightException) {
       this.logger.debug('黑匣子推送预检异常，延后推送等待下次对账', {
@@ -659,21 +671,21 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
       sessionUserId,
       preflightServerEntry,
     );
-    if (!error && !savedRow) {
-      return false;
-    }
     if (error) {
       const enhanced = supabaseErrorToError(error);
       this.logger.error('Failed to push entry to server', enhanced.message);
       return false;
     }
 
-    const serverUpdatedAt = typeof savedRow?.updated_at === 'string'
-      ? savedRow.updated_at
-      : entry.updatedAt;
-    if (serverUpdatedAt) {
-      this.clockSync.recordServerTimestamp(serverUpdatedAt, entry.id);
+    if (!savedRow) return false;
+    const serverUpdatedAt = savedRow.updated_at;
+    if (savedRow.id !== entry.id || typeof serverUpdatedAt !== 'string' || !Number.isFinite(Date.parse(serverUpdatedAt))) {
+      this.logger.warn('黑匣子直接写入回执缺少可验证的条目或服务端时间，保留本地 pending', {
+        entryId: entry.id,
+      });
+      return false;
     }
+    this.clockSync.recordServerTimestamp(serverUpdatedAt, entry.id);
 
     const previousSyncStatus = entry.syncStatus ?? 'unknown';
     await this.applyBlackBoxUpsertSuccess(entry, serverUpdatedAt);

@@ -1,3 +1,4 @@
+import { serveWithSentry, withSentryFailure } from '../_shared/edge-sentry.ts';
 import {
   buildWidgetClientCapabilitiesPatch,
   consumeWidgetRateLimit,
@@ -11,8 +12,7 @@ import {
   hasServiceRoleConfig,
   isWidgetRequestBodyTooLargeError,
   jsonResponse,
-  loadWidgetCapabilities,
-  loadWidgetLimits,
+  loadWidgetSummaryConfig,
   logWidgetEvent,
   mergeJsonObjects,
   normalizeWidgetPlatform,
@@ -48,7 +48,10 @@ interface WidgetSummaryRequest {
   clientSchemaVersion?: number;
   clientVersion?: string;
   supportsPush?: boolean;
+  pushToken?: string;
   lastKnownSummaryVersion?: string;
+  focusSessionId?: string;
+  focusSessionListAfter?: string | null;
   instanceId?: string;
   hostInstanceId?: string;
   platform?: WidgetPlatform;
@@ -869,9 +872,8 @@ function resolveCommandCenterSlots(state: FocusSessionStateLike): FocusTaskSlotL
   return visibleOrder(fallbackOrdered);
 }
 
-function pickPrimaryFocusSlot(state: FocusSessionStateLike): FocusTaskSlotLike | null {
-  return resolveCommandCenterSlots(state).find(slot => slot.focusAuthorityAmbiguous !== true)
-    ?? null;
+function pickPrimaryFocusSlot(slots: FocusTaskSlotLike[]): FocusTaskSlotLike | null {
+  return slots.find(slot => slot.focusAuthorityAmbiguous !== true) ?? null;
 }
 
 function isRenderableFocusSlot(slot: FocusTaskSlotLike | null | undefined): slot is FocusTaskSlotLike {
@@ -904,27 +906,32 @@ function uniqueIds(values: Array<string | null | undefined>): string[] {
   return [...new Set(values.filter((value): value is string => typeof value === 'string' && value.length > 0))];
 }
 
+type OpenFocusPickerRow = { id: string; user_id: string; started_at: string; updated_at: string };
+
+function isOpenFocusPickerPage(
+  rows: unknown,
+  owner: string,
+  after: string | null,
+  limit: number,
+): rows is OpenFocusPickerRow[] {
+  if (!Array.isArray(rows) || rows.length > limit) return false;
+  let previousId = after ?? '';
+  for (const row of rows) {
+    if (!isPlainObject(row) || row.user_id !== owner || typeof row.id !== 'string' ||
+      !isUuidLike(row.id) || typeof row.started_at !== 'string' || normalizeIsoTimestamp(row.started_at) === null ||
+      typeof row.updated_at !== 'string' || normalizeIsoTimestamp(row.updated_at) === null) {
+      return false;
+    }
+    const id = row.id.toLowerCase();
+    if (id <= previousId) return false;
+    previousId = id;
+  }
+  return true;
+}
+
 function normalizeIsoTimestamp(value: string | null | undefined): string | null {
   if (!value) return null;
   return Number.isFinite(Date.parse(value)) ? value : null;
-}
-
-function maxIsoTimestamp(values: Array<string | null | undefined>): string | null {
-  let best: string | null = null;
-  let bestMs = Number.NEGATIVE_INFINITY;
-
-  for (const candidate of values) {
-    const normalized = normalizeIsoTimestamp(candidate);
-    if (!normalized) continue;
-
-    const candidateMs = Date.parse(normalized);
-    if (candidateMs > bestMs) {
-      best = normalized;
-      bestMs = candidateMs;
-    }
-  }
-
-  return best;
 }
 
 async function readSummaryRequest(req: Request): Promise<WidgetSummaryRequest> {
@@ -938,12 +945,30 @@ async function readSummaryRequest(req: Request): Promise<WidgetSummaryRequest> {
     throw new Error('INVALID_JSON');
   }
 
+  const focusSessionId = parsed.focusSessionId;
+  if (focusSessionId != null && (typeof focusSessionId !== 'string' || !isUuidLike(focusSessionId))) {
+    throw new Error('INVALID_FOCUS_SESSION_ID');
+  }
+  const focusSessionListAfter = parsed.focusSessionListAfter;
+  if (focusSessionListAfter !== undefined && (focusSessionId != null ||
+    (focusSessionListAfter !== null && (typeof focusSessionListAfter !== 'string' || !isUuidLike(focusSessionListAfter))))) {
+    throw new Error('INVALID_FOCUS_SESSION_LIST_CURSOR');
+  }
+  const pushToken = parsed.pushToken;
+  if (pushToken !== undefined && (typeof pushToken !== 'string'
+    || pushToken.length < 1 || pushToken.length > 4_096 || pushToken.trim() !== pushToken)) {
+    throw new Error('INVALID_PUSH_TOKEN');
+  }
+
   return {
+    focusSessionId: typeof focusSessionId === 'string' ? focusSessionId.toLowerCase() : undefined,
+    focusSessionListAfter: typeof focusSessionListAfter === 'string' ? focusSessionListAfter.toLowerCase() : focusSessionListAfter,
     clientSchemaVersion: typeof parsed.clientSchemaVersion === 'number' && Number.isFinite(parsed.clientSchemaVersion)
       ? Math.trunc(parsed.clientSchemaVersion)
       : undefined,
     clientVersion: normalizeOptionalText(parsed.clientVersion, 256) ?? undefined,
     supportsPush: typeof parsed.supportsPush === 'boolean' ? parsed.supportsPush : undefined,
+    pushToken: typeof pushToken === 'string' ? pushToken : undefined,
     lastKnownSummaryVersion: typeof parsed.lastKnownSummaryVersion === 'string' && parsed.lastKnownSummaryVersion.trim().length > 0
       ? parsed.lastKnownSummaryVersion.trim()
       : undefined,
@@ -1063,7 +1088,7 @@ function summaryTouchFailedResponse(
   });
 }
 
-Deno.serve(async (req: Request) => {
+serveWithSentry('widget-summary', async (req: Request) => {
   const origin = req.headers.get('Origin');
   const corsHeaders = getCorsHeaders(origin, 'POST, OPTIONS');
   const responseHeaders = withPrivateNoStoreHeaders(corsHeaders);
@@ -1094,6 +1119,25 @@ Deno.serve(async (req: Request) => {
       });
     }
 
+    if (error instanceof Error && error.message === 'INVALID_PUSH_TOKEN') {
+      return summaryResponse(responseHeaders, 400, {
+        error: 'Invalid push token',
+        code: 'INVALID_PUSH_TOKEN',
+        degradedReasons: ['invalid-push-token'],
+        warnings: ['open-app-to-restore-push'],
+      });
+    }
+
+    if (error instanceof Error && (error.message === 'INVALID_FOCUS_SESSION_ID' ||
+      error.message === 'INVALID_FOCUS_SESSION_LIST_CURSOR')) {
+      return summaryResponse(responseHeaders, 400, {
+        error: 'Invalid Focus session selector',
+        code: error.message,
+        degradedReasons: [error.message === 'INVALID_FOCUS_SESSION_ID'
+          ? 'invalid-focus-session-id'
+          : 'invalid-focus-session-list-cursor'],
+      });
+    }
     return summaryResponse(responseHeaders, 400, {
       error: 'Invalid JSON body',
       code: 'INVALID_JSON',
@@ -1150,11 +1194,12 @@ Deno.serve(async (req: Request) => {
     });
   }
 
+  const configStart = performance.now();
   const client = createServiceRoleClient();
-  const capabilities = await loadWidgetCapabilities(client);
+  const { capabilities, limits } = await loadWidgetSummaryConfig(client);
+  const admissionStart = performance.now();
   const baseCapabilities = toPublicWidgetCapabilities(capabilities);
 
-  const limits = await loadWidgetLimits(client);
   const preAuthIpScopeKey = await sha256Hex(`widget-summary-ip:${getClientIp(req)}`);
   const preAuthIpRate = await consumeWidgetRateLimit(
     client,
@@ -1199,13 +1244,13 @@ Deno.serve(async (req: Request) => {
       tokenHash: redactId(tokenHash),
       message: error instanceof Error ? error.message : 'unknown',
     });
-    return summaryResponse(responseHeaders, 500, {
+    return withSentryFailure(summaryResponse(responseHeaders, 500, {
       error: 'Failed to load widget binding',
       code: 'DEVICE_LOOKUP_FAILED',
       degradedReasons: ['device-lookup-failed'],
       capabilities: baseCapabilities,
       warnings: ['open-app-to-finish-setup'],
-    });
+    }), error);
   }
 
   if (!device) {
@@ -1228,13 +1273,13 @@ Deno.serve(async (req: Request) => {
         deviceId: redactId(parsedToken.deviceId),
         message: error instanceof Error ? error.message : 'unknown',
       });
-      return summaryResponse(responseHeaders, 500, {
+      return withSentryFailure(summaryResponse(responseHeaders, 500, {
         error: 'Failed to load widget binding',
         code: 'DEVICE_LOOKUP_FAILED',
         degradedReasons: ['device-lookup-failed'],
         capabilities: baseCapabilities,
         warnings: ['open-app-to-finish-setup'],
-      });
+      }), error);
     }
   }
 
@@ -1391,7 +1436,7 @@ Deno.serve(async (req: Request) => {
   const clientSupportsPush = body.supportsPush
     ?? extractWidgetPushSupport(nextDeviceCapabilities)
     ?? false;
-  const shouldRepairPushToken = capabilityDecision.pushAllowed && clientSupportsPush && pushTokenMissing;
+  let shouldRepairPushToken = capabilityDecision.pushAllowed && clientSupportsPush && pushTokenMissing;
   const publicCapabilities = toPublicWidgetCapabilities(capabilityDecision);
   if (!capabilityDecision.widgetEnabled || !capabilityDecision.refreshAllowed) {
     const disabledTouchNowIso = new Date().toISOString();
@@ -1443,17 +1488,146 @@ Deno.serve(async (req: Request) => {
       degradedReasons: ['refresh-disabled'],
       capabilities: publicCapabilities,
       warnings: ['open-app-to-finish-setup'],
+      ...(body.pushToken !== undefined
+        ? { pushTokenStatus: 'rejected', pushTokenRetryable: false }
+        : {}),
     });
   }
 
-  // 2026-04-22 颠覆性压缩：Wave 1（focus_sessions/projects/black_box count/preview + dock count/watermark）
-  // 合并到单个 PL/pgSQL RPC（widget_summary_wave1），把 4-5 个 PostgREST HTTP roundtrip
-  // 压成 1 个。观测的 4-5s widget-summary 延迟中 1.5-2s 花在 PostgREST 请求排队 + JSON 解析上。
-  const wave1RpcResult = await client.rpc('widget_summary_wave1', {
-    p_user_id: device.user_id,
-    p_today: todayIsoDate,
-    p_preview_limit: MAX_BLACK_BOX_PREVIEW_COUNT,
-  });
+  let pushTokenStatus: 'registered' | 'retryable-failure' | 'rejected' | null = null;
+  let pushTokenRetryable = false;
+  let pushTokenAcceptedAt: string | null = null;
+  const pushTokenRegistrationRequested = body.pushToken !== undefined;
+  const pushTokenRegistrationAllowed = pushTokenRegistrationRequested
+    && capabilityDecision.pushAllowed
+    && clientSupportsPush;
+  if (pushTokenRegistrationRequested && !pushTokenRegistrationAllowed) {
+    pushTokenStatus = 'rejected';
+    pushTokenRetryable = false;
+    shouldRepairPushToken = false;
+  } else if (pushTokenRegistrationAllowed) {
+    // The response carries the explicit pending-token registration state, so
+    // the older missing-token warning would contradict a successful result.
+    shouldRepairPushToken = false;
+  }
+
+  const finalizeBinding = async (): Promise<Response | null> => {
+    // Lock and revalidate device -> instance, and commit an optional push-token
+    // preimage CAS in the same transaction. A failed finalizer can therefore
+    // never leave a token write behind that authorization did not accept.
+    const finalizeArgs: Record<string, unknown> = {
+      p_device_id: device.id,
+      p_user_id: device.user_id,
+      p_platform: body.platform,
+      p_installation_id: device.installation_id,
+      p_secret_hash: device.secret_hash,
+      p_token_hash: parsedToken ? null : tokenHash,
+      p_require_null_token_hash: Boolean(parsedToken),
+      p_binding_generation: device.binding_generation,
+      p_capabilities: nextDeviceCapabilities,
+      p_instance_id: instance.id,
+      p_host_instance_id: body.hostInstanceId,
+    };
+    if (pushTokenRegistrationAllowed) {
+      finalizeArgs.p_push_token = body.pushToken;
+      finalizeArgs.p_expected_push_token = device.push_token ?? null;
+    }
+    const finalizePromise = pushTokenRegistrationAllowed
+      ? client.rpc('finalize_widget_summary_binding_v2', finalizeArgs)
+      : client.rpc('finalize_widget_summary_binding', finalizeArgs);
+    const { data: finalizeData, error: finalizeError } = await finalizePromise;
+    const bindingFinalize = interpretWidgetBindingFinalizeResult(
+      finalizeData,
+      finalizeError?.message ?? null,
+    );
+
+    if (bindingFinalize.status === 'error') {
+      console.warn('[WidgetSummary] failed to finalize binding touch', {
+        deviceId: redactId(device.id),
+        instanceId: redactId(instance.id),
+        message: bindingFinalize.errorMessage,
+      });
+      return summaryTouchFailedResponse(responseHeaders, publicCapabilities);
+    }
+
+    if (bindingFinalize.status !== 'matched') {
+      return summaryBindingMismatchResponse(
+        responseHeaders,
+        publicCapabilities,
+        bindingFinalize.status === 'device_mismatch' ? 'device' : 'instance',
+      );
+    }
+
+    if (pushTokenRegistrationAllowed) {
+      const finalizePayload = isPlainObject(finalizeData) ? finalizeData : {};
+      if (finalizePayload.push_token_status === 'registered') {
+        pushTokenStatus = 'registered';
+        pushTokenRetryable = false;
+        shouldRepairPushToken = false;
+        pushTokenAcceptedAt = typeof finalizePayload.push_token_accepted_at === 'string'
+          ? finalizePayload.push_token_accepted_at
+          : nowIso;
+      } else if (finalizePayload.push_token_status === 'rejected') {
+        pushTokenStatus = 'rejected';
+        pushTokenRetryable = false;
+        shouldRepairPushToken = false;
+      } else {
+        pushTokenStatus = 'retryable-failure';
+        pushTokenRetryable = true;
+      }
+    }
+    return null;
+  };
+
+  if (body.focusSessionListAfter !== undefined) {
+    const pageSize = 20;
+    const openSessions = client.from('focus_sessions')
+      .select('id,started_at,updated_at,user_id')
+      .eq('user_id', device.user_id)
+      .is('ended_at', null)
+      .order('id', { ascending: true })
+      .limit(pageSize + 1);
+    const { data, error } = await (body.focusSessionListAfter === null
+      ? openSessions
+      : openSessions.gt('id', body.focusSessionListAfter));
+    if (error || !isOpenFocusPickerPage(data, device.user_id, body.focusSessionListAfter, pageSize + 1)) {
+      return summaryResponse(responseHeaders, 500, {
+        error: 'Failed to list open Focus sessions',
+        code: 'FOCUS_SESSION_LIST_FAILED',
+        degradedReasons: ['focus-session-list-failed'],
+      });
+    }
+    const sessions = data.slice(0, pageSize).map(row => ({
+      id: row.id,
+      startedAt: row.started_at,
+      updatedAt: row.updated_at,
+    }));
+    const bindingFailure = await finalizeBinding();
+    if (bindingFailure) return bindingFailure;
+
+    return jsonResponse({
+      focusSessionList: { sessions, nextAfter: data.length > pageSize ? sessions.at(-1)?.id : null },
+      ...(pushTokenStatus !== null
+        ? { pushTokenStatus, pushTokenRetryable, ...(pushTokenAcceptedAt ? { pushTokenAcceptedAt } : {}) }
+        : {}),
+    }, responseHeaders, 200);
+  }
+
+  const hydrationStart = performance.now();
+  // Gate and Dock aggregates do not select a Focus session. Resolve the
+  // owner-scoped session independently and in parallel with those aggregates.
+  const openSessions = client.from('focus_sessions')
+    .select('id,updated_at,session_state')
+    .eq('user_id', device.user_id)
+    .is('ended_at', null);
+  const [wave1RpcResult, activeFocusSessionsResult] = await Promise.all([
+    client.rpc('widget_summary_wave1', {
+      p_user_id: device.user_id,
+      p_today: todayIsoDate,
+      p_preview_limit: MAX_BLACK_BOX_PREVIEW_COUNT,
+    }),
+    body.focusSessionId ? openSessions.eq('id', body.focusSessionId).limit(1) : openSessions.limit(2),
+  ]);
 
   if (wave1RpcResult.error) {
     console.error('[WidgetSummary] widget_summary_wave1 rpc failed', {
@@ -1470,18 +1644,44 @@ Deno.serve(async (req: Request) => {
   }
 
   interface Wave1Payload {
-    focusSession: FocusSessionRow | null;
     accessibleProjectIds: string[];
     pendingBlackBoxCount: number;
     unreadBlackBoxCount: number;
     nextGateReviewAt: string | null;
     blackBoxPreview: BlackBoxRow[];
     blackBoxWatermark: string | null;
+    focusSessionsWatermark: string | null;
+    focusSession: { id?: string } | null;
     dockCount: number;
     dockWatermark: string | null;
   }
   const wave1 = (wave1RpcResult.data ?? {}) as Partial<Wave1Payload>;
-  const latestSession: FocusSessionRow | null = wave1.focusSession ?? null;
+  if (activeFocusSessionsResult.error || !Array.isArray(activeFocusSessionsResult.data)) {
+    return summaryResponse(responseHeaders, 500, {
+      error: 'Failed to load open Focus sessions',
+      code: 'FOCUS_SESSION_LOOKUP_FAILED',
+      degradedReasons: ['focus-session-lookup-failed'],
+    });
+  }
+  const openFocusRows = activeFocusSessionsResult.data as FocusSessionRow[];
+  const onlyOpenSession = openFocusRows.length === 1 ? openFocusRows[0] : null;
+  const latestLifecycleId = wave1.focusSession?.id;
+  // Only the lifecycle-aware RPC orders by generation, including ended rows.
+  // An unscoped refresh must not promote an older leftover session automatically.
+  const lifecycleMismatch = !body.focusSessionId && onlyOpenSession !== null
+    && normalizeIsoTimestamp(wave1.focusSessionsWatermark) !== null
+    && typeof latestLifecycleId === 'string' && isUuidLike(latestLifecycleId)
+    && latestLifecycleId !== onlyOpenSession.id;
+  const latestSession = lifecycleMismatch ? null : onlyOpenSession;
+  const focusSelectionReason = openFocusRows.length > 1
+    ? 'ambiguous-active-session'
+    : lifecycleMismatch
+      ? 'focus-lifecycle-mismatch'
+      : body.focusSessionId && !latestSession
+        ? 'selected-focus-session-unavailable'
+        : null;
+  const focusSessionId = latestSession?.id ?? null;
+  const focusSessionUpdatedAt = normalizeIsoTimestamp(latestSession?.updated_at ?? null);
   const accessibleProjectIds: string[] = Array.isArray(wave1.accessibleProjectIds) ? wave1.accessibleProjectIds : [];
   const rawPendingBlackBoxCount = typeof wave1.pendingBlackBoxCount === 'number' ? wave1.pendingBlackBoxCount : 0;
   const rawUnreadBlackBoxCount = typeof wave1.unreadBlackBoxCount === 'number' ? wave1.unreadBlackBoxCount : rawPendingBlackBoxCount;
@@ -1502,7 +1702,7 @@ Deno.serve(async (req: Request) => {
   const dockTasksWatermark = normalizeIsoTimestamp(wave1.dockWatermark ?? null);
   const state = toFocusSessionState(latestSession?.session_state ?? null);
   const commandCenterSlots = resolveCommandCenterSlots(state);
-  const primarySlot = commandCenterSlots.find(slot => slot.focusAuthorityAmbiguous !== true) ?? null;
+  const primarySlot = pickPrimaryFocusSlot(commandCenterSlots);
   const visibleDockSlots = commandCenterSlots.filter(slot => slot !== primarySlot);
   const seenDockTaskIds = new Set<string>();
   const allDockSlots = [
@@ -1525,16 +1725,25 @@ Deno.serve(async (req: Request) => {
     primarySlot?.taskId ?? null,
     ...allDockSlots.map(slot => slot.taskId),
   ]);
+  const accessibleProjectIdSet = new Set(accessibleProjectIds);
   const projectIds = uniqueIds([
     primarySlot?.sourceProjectId ?? null,
     ...allDockSlots.map(slot => slot.sourceProjectId),
-  ]);
+    ...blackBoxPreviewRows.map(row => row.project_id),
+  ]).filter(id => accessibleProjectIdSet.has(id));
+  const plannedProjectIds = new Set(projectIds);
+  const lookupProjects = (ids: string[]) => collectWidgetSummaryRowsById<ProjectRow>(
+    ids,
+    chunk => client
+      .from('projects')
+      .select<ProjectRow[]>('id,title,updated_at')
+      .in('id', chunk)
+      .eq('owner_id', device.user_id)
+      .is('deleted_at', null),
+  );
 
-  // Wave 2：tasks 校验 / projects 校验 这 2 个查询依赖 wave1 解出的 taskIds/projectIds，
-  // dockCount/dockWatermark 已在 wave1 RPC 内一次性算出，这里无需再查。
-  const accessibleProjectIdSet = new Set(accessibleProjectIds);
-  const needsTaskLookup = taskIds.length > 0 && accessibleProjectIds.length > 0;
-  const needsProjectLookup = projectIds.length > 0 && accessibleProjectIds.length > 0;
+  // Resolve known project references for Focus and Gate alongside the live task lookup.
+  const needsTaskLookup = taskIds.length > 0 && accessibleProjectIdSet.size > 0;
   const [
     taskLookupResult,
     projectLookupResult,
@@ -1549,17 +1758,7 @@ Deno.serve(async (req: Request) => {
             .is('deleted_at', null),
         )
       : Promise.resolve({ data: [], error: null } as const),
-    needsProjectLookup
-      ? collectWidgetSummaryRowsById<ProjectRow>(
-          projectIds,
-          chunk => client
-            .from('projects')
-            .select<ProjectRow[]>('id,title,updated_at')
-            .in('id', chunk)
-            .eq('owner_id', device.user_id)
-            .is('deleted_at', null),
-        )
-      : Promise.resolve({ data: [], error: null } as const),
+    lookupProjects(projectIds),
   ]);
 
   if (taskLookupResult.error) {
@@ -1571,7 +1770,19 @@ Deno.serve(async (req: Request) => {
       warnings: ['open-app-to-finish-setup'],
     });
   }
-  if (projectLookupResult.error) {
+  const taskMap = new Map<string, TaskRow>();
+  const additionalProjectIds = new Set<string>();
+  for (const row of taskLookupResult.data ?? []) {
+    if (!accessibleProjectIdSet.has(row.project_id)) continue;
+    taskMap.set(row.id, row);
+    // A task can move after its Focus snapshot or omit the source project.
+    if (!plannedProjectIds.has(row.project_id)) additionalProjectIds.add(row.project_id);
+  }
+
+  const additionalProjectLookup = !projectLookupResult.error && additionalProjectIds.size > 0
+    ? await lookupProjects([...additionalProjectIds])
+    : { data: [], error: null } as const;
+  if (projectLookupResult.error || additionalProjectLookup.error) {
     return summaryResponse(responseHeaders, 500, {
       error: 'Failed to validate project references',
       code: 'PROJECT_LOOKUP_FAILED',
@@ -1581,14 +1792,9 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  const taskMap = new Map<string, TaskRow>();
-  for (const row of (taskLookupResult.data ?? []) as TaskRow[]) {
-    if (!accessibleProjectIdSet.has(row.project_id)) continue;
-    taskMap.set(row.id, row);
-  }
   const projectMap = new Map<string, ProjectRow>();
-  for (const row of (projectLookupResult.data ?? []) as ProjectRow[]) {
-    projectMap.set(row.id, row);
+  for (const row of [...(projectLookupResult.data ?? []), ...(additionalProjectLookup.data ?? [])]) {
+    if (accessibleProjectIdSet.has(row.id)) projectMap.set(row.id, row);
   }
 
   const toDockItem = (slot: FocusTaskSlotLike) => {
@@ -1654,34 +1860,6 @@ Deno.serve(async (req: Request) => {
   const focusProjectId = focusTask?.project_id ?? primarySlot?.sourceProjectId ?? null;
   const focusProject = focusProjectId ? projectMap.get(focusProjectId) ?? null : null;
   const hasRenderableFocusTarget = isRenderableFocusSlot(primarySlot);
-  const missingBlackBoxProjectIds = [...new Set(
-    blackBoxPreviewRows
-      .map(row => row.project_id)
-      .filter((projectId): projectId is string => typeof projectId === 'string' && projectId.length > 0)
-      .filter(projectId => accessibleProjectIds.includes(projectId) && !projectMap.has(projectId)),
-  )];
-  if (missingBlackBoxProjectIds.length > 0) {
-    const { data: blackBoxProjectData, error: blackBoxProjectError } = await client
-      .from('projects')
-      .select('id,title,updated_at')
-      .eq('owner_id', device.user_id)
-      .is('deleted_at', null)
-      .in('id', missingBlackBoxProjectIds);
-
-    if (blackBoxProjectError) {
-      return summaryResponse(responseHeaders, 500, {
-        error: 'Failed to validate black box project references',
-        code: 'BLACK_BOX_PROJECT_LOOKUP_FAILED',
-        degradedReasons: ['black-box-project-lookup-failed'],
-        capabilities: publicCapabilities,
-        warnings: ['open-app-to-finish-setup'],
-      });
-    }
-
-    for (const row of (blackBoxProjectData ?? []) as ProjectRow[]) {
-      projectMap.set(row.id, row);
-    }
-  }
   const blackBoxPreviews = blackBoxPreviewRows.map(row => {
     const content = typeof row.content === 'string' && row.content.trim().length > 0
       ? row.content.trim()
@@ -1734,9 +1912,10 @@ Deno.serve(async (req: Request) => {
     dockItems,
   });
 
-  const degradedReasons = hasSoftDeleteTarget
-    ? ['soft-delete-target']
-    : [];
+  const degradedReasons = [
+    ...(hasSoftDeleteTarget ? ['soft-delete-target'] : []),
+    ...(focusSelectionReason ? [focusSelectionReason] : []),
+  ];
 
   if (shouldRepairPushToken) {
     degradedReasons.push('push-token-missing');
@@ -1749,6 +1928,7 @@ Deno.serve(async (req: Request) => {
 
   const summaryVersionCursor = buildSummaryVersionCursor({
     latestSessionUpdatedAt: latestSession?.updated_at ?? null,
+    focusSessionsWatermark: wave1.focusSessionsWatermark,
     dockTasksWatermark,
     blackBoxWatermark,
     focusTaskUpdatedAt: focusTask?.updated_at ?? null,
@@ -1769,6 +1949,8 @@ Deno.serve(async (req: Request) => {
 
   const summarySignature = await sha256Hex(JSON.stringify({
     focus: {
+      focusSessionId,
+      focusSessionUpdatedAt,
       active: state.isActive === true && focusValid,
       taskId: primarySlot?.taskId ?? null,
       projectId: focusProjectId,
@@ -1832,6 +2014,8 @@ Deno.serve(async (req: Request) => {
     capabilities: publicCapabilities,
     entryUrl,
     focus: {
+      focusSessionId,
+      focusSessionUpdatedAt,
       active: state.isActive === true && focusValid,
       taskId: primarySlot?.taskId ?? null,
       projectId: focusProjectId,
@@ -1862,48 +2046,18 @@ Deno.serve(async (req: Request) => {
     warnings: [
       'cloud-state-only',
       ...(shouldRepairPushToken ? ['open-app-to-restore-push'] : []),
-      ...(latestSession ? [] : ['no-focus-session']),
+      ...(focusSelectionReason === 'ambiguous-active-session' ? [focusSelectionReason] : []),
+      ...(!latestSession && focusSelectionReason !== 'ambiguous-active-session' ? ['no-focus-session'] : []),
       ...(body.lastKnownSummaryVersion && body.lastKnownSummaryVersion === summaryVersion ? ['client-already-current'] : []),
       ...(summaryVersionRegressed ? ['summary-version-regressed'] : []),
     ],
   });
 
-  // A single RPC locks and revalidates both rows before any touch so device-only
-  // revokes cannot slip between separate device and instance CAS transactions.
-  const { data: finalizeData, error: finalizeError } = await client.rpc('finalize_widget_summary_binding', {
-    p_device_id: device.id,
-    p_user_id: device.user_id,
-    p_platform: body.platform,
-    p_installation_id: device.installation_id,
-    p_secret_hash: device.secret_hash,
-    p_token_hash: parsedToken ? null : tokenHash,
-    p_require_null_token_hash: Boolean(parsedToken),
-    p_binding_generation: device.binding_generation,
-    p_capabilities: nextDeviceCapabilities,
-    p_instance_id: instance.id,
-    p_host_instance_id: body.hostInstanceId,
-  });
-  const bindingFinalize = interpretWidgetBindingFinalizeResult(
-    finalizeData,
-    finalizeError?.message ?? null,
-  );
-
-  if (bindingFinalize.status === 'error') {
-    console.warn('[WidgetSummary] failed to finalize binding touch', {
-      deviceId: redactId(device.id),
-      instanceId: redactId(instance.id),
-      message: bindingFinalize.errorMessage,
-    });
-    return summaryTouchFailedResponse(responseHeaders, publicCapabilities);
-  }
-
-  if (bindingFinalize.status !== 'matched') {
-    return summaryBindingMismatchResponse(
-      responseHeaders,
-      publicCapabilities,
-      bindingFinalize.status === 'device_mismatch' ? 'device' : 'instance',
-    );
-  }
+  const finalizeStart = performance.now();
+  const bindingFailure = await finalizeBinding();
+  if (bindingFailure) return bindingFailure;
+  const completedAt = performance.now();
+  const elapsedMs = (start: number, end: number) => Math.min(600_000, Math.max(0, Math.round(end - start)));
 
   logWidgetEvent('widget_summary_fetch_success', {
     userId: device.user_id,
@@ -1916,6 +2070,12 @@ Deno.serve(async (req: Request) => {
     sourceState: 'cloud-confirmed',
     degradedReasons: degradedReasons.length > 0 ? degradedReasons : null,
     summaryVersion,
+    extra: {
+      configMs: elapsedMs(configStart, admissionStart),
+      admissionMs: elapsedMs(admissionStart, hydrationStart),
+      hydrationMs: elapsedMs(hydrationStart, finalizeStart),
+      finalizeMs: elapsedMs(finalizeStart, completedAt),
+    },
   });
   if (freshnessState !== 'fresh') {
     logWidgetEvent('widget_stale_render', {
@@ -1938,5 +2098,10 @@ Deno.serve(async (req: Request) => {
     });
   }
 
-  return jsonResponse(summary, responseHeaders, 200);
+  return jsonResponse({
+    ...summary,
+    ...(pushTokenStatus !== null
+      ? { pushTokenStatus, pushTokenRetryable, ...(pushTokenAcceptedAt ? { pushTokenAcceptedAt } : {}) }
+      : {}),
+  }, responseHeaders, 200);
 });

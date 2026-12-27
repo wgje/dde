@@ -148,6 +148,7 @@ const QUEUE_RETRY_ERROR_KEYWORDS: ReadonlyArray<{
 const STRUCTURED_TERMINAL_BUSINESS_REASONS = new Set([
   'stale-payload-preserved-remotely',
   'operation_id_payload_mismatch',
+  'focus-base-recovery-required',
 ]);
 
 function includesAnyKeyword(message: string, keywords: readonly string[]): boolean {

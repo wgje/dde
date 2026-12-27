@@ -1,4 +1,4 @@
-import { ChangeDetectionStrategy, Component, input } from '@angular/core';
+import { ChangeDetectionStrategy, Component, EventEmitter, input, Output } from '@angular/core';
 
 export type WidgetBootstrapStatusRole = 'status' | 'alert';
 
@@ -22,6 +22,10 @@ export type WidgetBootstrapStatusRole = 'status' | 'alert';
       [hidden]="!visible()"
       class="widget-bootstrap-status">
       {{ message() }}
+      @if (canLogin()) {
+        <button type="button" class="widget-bootstrap-action" data-testid="widget-bootstrap-login"
+          (click)="loginRequested.emit()">前往登录</button>
+      }
     </div>
   `,
   styles: [`
@@ -33,10 +37,24 @@ export type WidgetBootstrapStatusRole = 'status' | 'alert';
       text-align: center;
     }
     .widget-bootstrap-status[hidden] { display: none; }
+    .widget-bootstrap-action {
+      display: block;
+      min-height: 44px;
+      margin: 12px auto 0;
+      padding: 0 16px;
+      border: 1px solid currentColor;
+      border-radius: 8px;
+      color: inherit;
+      background: transparent;
+      font: inherit;
+      cursor: pointer;
+    }
   `],
 })
 export class WidgetBootstrapStatusComponent {
   readonly message = input('');
   readonly role = input<WidgetBootstrapStatusRole>('status');
   readonly visible = input(true);
+  readonly canLogin = input(false);
+  @Output() readonly loginRequested = new EventEmitter<void>();
 }

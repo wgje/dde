@@ -1,6 +1,7 @@
 import { Injectable, inject } from '@angular/core';
-import { isStructuralTaskPayload } from '../../../../services/action-queue.types';
+import { isStructuralTaskPayload, type QueuedAction } from '../../../../services/action-queue.types';
 import { AuthService } from '../../../../services/auth.service';
+import { canonicalizePersistedValue } from '../../../../services/action-queue-identity.helpers';
 import { SyncRpcClientService } from '../../../../services/sync-rpc-client.service';
 import { FEATURE_FLAGS } from '../../../../config/feature-flags.config';
 import { OFFLINE_SYNC_REMOTE_CAPABILITIES } from '../../../../services/sync/offline-sync-capability-gate';
@@ -8,12 +9,14 @@ import { AUTH_CONFIG } from '../../../../config/auth.config';
 import type { OfflineCommandStore, OfflineCommandRecord } from '../../../../services/sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
 import { getAuthOwnerTransition } from '../../../../services/auth-owner-transition.controller';
+import { readFocusConflictArchiveBackupRecord } from '../../../../services/focus-conflict-archive-backup.helpers';
+import { requiresExplicitConflictRecovery } from '../../../../services/queue-conflict-recovery.helpers';
 import { createOfflineSyncProjectionRpcTransport, pullAndApplyOfflineSyncProjections } from '../../../../services/sync/offline-sync-projection-rpc-adapter';
 import { LoggerService } from '../../../../services/logger.service';
 import { RetryQueueService } from './retry-queue.service';
 import { ActionQueueService } from '../../../../services/action-queue.service';
 import { getOfflineSyncCaptureHooks } from './offline-sync-capture-registry';
-import { getOfflineSyncActionCaptureHooks } from '../../../../services/sync/offline-sync-action-capture-registry';
+import { getOfflineSyncActionCaptureHooks, type FocusOfflineReplayState } from '../../../../services/sync/offline-sync-action-capture-registry';
 import {
   queuedActionToOfflineCommand,
   retryQueueItemToOfflineCommand,
@@ -55,8 +58,8 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
   private browserEventsWindow: Window | null = null;
   private connectivityRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private connectivityRetryAttempt = 0;
+  private focusCaptureGeneration = 0;
   private readonly onlineHandler = () => { void this.refreshCurrentOwner('online'); };
-  private readonly offlineHandler = () => this.clearConnectivityRetryTimer();
   private readonly lifecycleResumedHandler = (event: Event) => {
     const reason = (event as CustomEvent<{ reason?: unknown }>).detail?.reason;
     void this.refreshCurrentOwner(typeof reason === 'string' ? reason : 'resume');
@@ -70,6 +73,12 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
       requiredCapabilities: OFFLINE_SYNC_REMOTE_CAPABILITIES,
       protocolProbe: () => this.syncRpc.checkProtocol(),
       capturePendingLegacyCommands: (ownerUserId, store) => this.capturePendingLegacyCommands(ownerUserId, store),
+      onFocusCommandCaptured: ownerUserId => {
+        this.focusCaptureGeneration += 1;
+        if (this.connectivityRetryTimer === null) this.scheduleConnectivityRetry(ownerUserId);
+      },
+      focusReplayState: (ownerUserId, action, store, isCurrentOwner) =>
+        this.readFocusReplayState(ownerUserId, action, store, isCurrentOwner),
       pullProjections: (ownerUserId, store, isCurrentOwner) => pullAndApplyOfflineSyncProjections({
         ownerUserId,
         store,
@@ -86,7 +95,6 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
     if (typeof window !== 'undefined') {
       this.browserEventsWindow = window;
       this.browserEventsWindow.addEventListener('online', this.onlineHandler);
-      this.browserEventsWindow.addEventListener('offline', this.offlineHandler);
       this.browserEventsWindow.addEventListener('nanoflow:lifecycle-resumed', this.lifecycleResumedHandler);
     }
     const transition = getAuthOwnerTransition(this.auth);
@@ -105,7 +113,7 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
           this.logger.warn('离线 command owner runtime 安装失败，保持旧同步链', { ownerUserId, error });
           this.scheduleConnectivityRetry(ownerUserId);
         });
-    });
+    }, { replayCurrent: true });
   }
 
   dispose(): void {
@@ -113,7 +121,6 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
     this.unsubscribeOwnerCommit = null;
     if (this.browserEventsWindow) {
       this.browserEventsWindow.removeEventListener('online', this.onlineHandler);
-      this.browserEventsWindow.removeEventListener('offline', this.offlineHandler);
       this.browserEventsWindow.removeEventListener('nanoflow:lifecycle-resumed', this.lifecycleResumedHandler);
       this.browserEventsWindow = null;
     }
@@ -145,6 +152,8 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
         authIdentityFence,
       );
       if (!isReplayCurrent()) return;
+      await this.preserveLegacyFocusConflicts(ownerUserId, store, isReplayCurrent);
+      if (!isReplayCurrent()) return;
       const processor = new OfflineSyncCommandReplayProcessor({
         store,
         ownerUserId,
@@ -160,6 +169,41 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
     } finally {
       await lease.release().catch(error => {
         this.logger.warn('offline command replay writer lease release failed', { ownerUserId, error });
+      });
+    }
+  }
+
+  private async preserveLegacyFocusConflicts(
+    ownerUserId: string,
+    store: OfflineCommandStore,
+    isReplayCurrent: () => boolean,
+  ): Promise<void> {
+    const archive = await readFocusConflictArchiveBackupRecord(ownerUserId);
+    if (!isReplayCurrent()) return;
+    const retained = [
+      ...this.actionQueue.deadLetterQueue().filter(requiresExplicitConflictRecovery),
+      ...(archive?.archives.map(entry => entry.item) ?? []),
+      ...(archive?.supersededAttempts?.map(entry => entry.item) ?? []),
+    ];
+    const identity = this.coordinator.currentDeviceIdentity();
+    for (const item of retained) {
+      if (!isReplayCurrent()) return;
+      if (item.action.entityType !== 'focus-session' || !item.action.operationId) continue;
+      const record = await store.getCommand<OfflineSyncCommandEnvelope>(ownerUserId, item.action.operationId);
+      if (!isReplayCurrent()) return;
+      if (record?.status !== 'pending') continue;
+      const expected = queuedActionToOfflineCommand(item.action, { ...identity, ownerUserId }).command;
+      if (expected.ownerUserId !== ownerUserId) continue;
+      // Even a different snapshot cannot reuse a legacy operation ID that already has terminal evidence.
+      const decision = sameOfflineCommandIntent(record.command, expected)
+        ? 'legacy-focus-recovery-required' : 'legacy-focus-operation-identity-conflict';
+      await store.updateReplayResult({
+        ownerUserId,
+        operationId: record.operationId,
+        expectedStatus: 'pending',
+        status: 'rejected',
+        decision,
+        rawResponse: { retainedLegacyConflict: item },
       });
     }
   }
@@ -202,6 +246,27 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
     } catch {
       return false;
     }
+  }
+
+  private async readFocusReplayState(
+    ownerUserId: string,
+    action: QueuedAction,
+    store: OfflineCommandStore,
+    isCurrentOwner: () => boolean,
+  ): Promise<FocusOfflineReplayState> {
+    if (!this.isReplayOwnerCurrent(ownerUserId, isCurrentOwner)) return 'waiting';
+    const identity = this.coordinator.currentDeviceIdentity();
+    const expected = queuedActionToOfflineCommand(action, { ...identity, ownerUserId }).command;
+    if (expected.ownerUserId !== ownerUserId) return 'review';
+    const existing = await store.getCommand<OfflineSyncCommandEnvelope>(ownerUserId, expected.operationId);
+    if (!this.isReplayOwnerCurrent(ownerUserId, isCurrentOwner)) return 'waiting';
+    if (existing && !sameOfflineCommandIntent(existing.command, expected)) return 'review';
+    if (existing?.status === 'acked') return 'acknowledged';
+    if (existing?.status === 'rejected' || existing?.status === 'superseded') return 'review';
+
+    // The ActionQueue still holds the writer lease here. Refresh after its pass can release it.
+    if (this.connectivityRetryTimer === null) this.scheduleConnectivityRetry(ownerUserId);
+    return 'waiting';
   }
 
   private async capturePendingLegacyCommands(ownerUserId: string, store: OfflineCommandStore): Promise<void> {
@@ -316,8 +381,10 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
       return;
     }
     const capability = this.coordinator.currentCapability();
+    const focusCaptureGeneration = this.focusCaptureGeneration;
     const hasReplayWork = await this.coordinator.hasReplayWork(ownerUserId);
-    if (this.coordinator.currentOwnerUserId() !== ownerUserId) return;
+    if (this.coordinator.currentOwnerUserId() !== ownerUserId
+      || this.focusCaptureGeneration !== focusCaptureGeneration) return;
     if (capability?.mode !== 'command'
       || this.coordinator.requiresConnectivityRetry(ownerUserId)
       || hasReplayWork) {
@@ -331,12 +398,19 @@ export class OfflineSyncOwnerCaptureCoordinatorService {
   private scheduleConnectivityRetry(ownerUserId: string): void {
     this.clearConnectivityRetryTimer();
     if (this.coordinator.currentOwnerUserId() !== ownerUserId) return;
-    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
-    const delay = Math.min(CONNECTIVITY_RETRY_INITIAL_MS * (2 ** this.connectivityRetryAttempt), CONNECTIVITY_RETRY_MAX_MS);
-    this.connectivityRetryAttempt = Math.min(this.connectivityRetryAttempt + 1, 8);
+    const offline = this.browserEventsWindow?.navigator.onLine === false;
+    const delay = offline ? CONNECTIVITY_RETRY_INITIAL_MS
+      : Math.min(CONNECTIVITY_RETRY_INITIAL_MS * (2 ** this.connectivityRetryAttempt), CONNECTIVITY_RETRY_MAX_MS);
     this.connectivityRetryTimer = setTimeout(() => {
       this.connectivityRetryTimer = null;
-      void this.refreshCurrentOwner('online');
+      if (this.coordinator.currentOwnerUserId() !== ownerUserId) return;
+      // Keep a local wake-up armed for captured work when Android misses the browser online event.
+      if (this.browserEventsWindow?.navigator.onLine === false) {
+        this.scheduleConnectivityRetry(ownerUserId);
+        return;
+      }
+      this.connectivityRetryAttempt = Math.min(this.connectivityRetryAttempt + 1, 8);
+      void this.refreshCurrentOwner('retry');
     }, delay);
   }
 
@@ -369,7 +443,7 @@ function sameOfflineCommandIntent(
       .filter(([key]) => !['source', 'operation', 'operationType', 'syncState', 'priority'].includes(key)));
     const patchProjectId = typeof patch['projectId'] === 'string' ? patch['projectId']
       : typeof patch['project_id'] === 'string' ? patch['project_id'] : undefined;
-    return JSON.stringify({
+    return canonicalizePersistedValue({
       ownerUserId: command.ownerUserId,
       operationId: command.operationId,
       entityType: command.entityType,

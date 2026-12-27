@@ -101,6 +101,21 @@ async function signRs256(key: CryptoKey, data: string): Promise<string> {
   return base64UrlEncode(new Uint8Array(signature));
 }
 
+export class FcmOAuthTokenError extends Error {
+  constructor(
+    message: string,
+    readonly retryable: boolean,
+    readonly statusCode: number | null,
+  ) {
+    super(message);
+    this.name = 'FcmOAuthTokenError';
+  }
+}
+
+export function isRetryableFcmOAuthStatus(statusCode: number | null): boolean {
+  return statusCode === null || statusCode === 408 || statusCode === 429 || statusCode >= 500;
+}
+
 async function fetchFreshAccessToken(account: FcmServiceAccount): Promise<AccessTokenCache> {
   const nowSec = Math.floor(Date.now() / 1000);
   const header = { alg: 'RS256', typ: 'JWT' };
@@ -113,8 +128,13 @@ async function fetchFreshAccessToken(account: FcmServiceAccount): Promise<Access
   };
 
   const unsigned = `${base64UrlEncodeString(JSON.stringify(header))}.${base64UrlEncodeString(JSON.stringify(claim))}`;
-  const key = await importServiceAccountPrivateKey(account.privateKey);
-  const signature = await signRs256(key, unsigned);
+  let signature: string;
+  try {
+    const key = await importServiceAccountPrivateKey(account.privateKey);
+    signature = await signRs256(key, unsigned);
+  } catch {
+    throw new FcmOAuthTokenError('FCM OAuth signing configuration is invalid', false, null);
+  }
   const assertion = `${unsigned}.${signature}`;
 
   const body = new URLSearchParams({
@@ -122,22 +142,35 @@ async function fetchFreshAccessToken(account: FcmServiceAccount): Promise<Access
     assertion,
   });
 
-  const response = await fetch(GOOGLE_OAUTH_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body,
-  });
-
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`FCM OAuth token exchange failed (${response.status}): ${text.slice(0, 256)}`);
+  let response: Response;
+  try {
+    response = await fetch(GOOGLE_OAUTH_TOKEN_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+    });
+  } catch {
+    throw new FcmOAuthTokenError('FCM OAuth token request failed', true, null);
   }
 
-  const json = (await response.json()) as { access_token?: unknown; expires_in?: unknown };
+  if (!response.ok) {
+    throw new FcmOAuthTokenError(
+      `FCM OAuth token exchange failed (${response.status})`,
+      isRetryableFcmOAuthStatus(response.status),
+      response.status,
+    );
+  }
+
+  let json: { access_token?: unknown; expires_in?: unknown };
+  try {
+    json = (await response.json()) as { access_token?: unknown; expires_in?: unknown };
+  } catch {
+    throw new FcmOAuthTokenError('FCM OAuth response was unreadable', true, response.status);
+  }
   const token = typeof json.access_token === 'string' ? json.access_token : null;
   const expiresIn = typeof json.expires_in === 'number' ? json.expires_in : null;
   if (!token || !expiresIn) {
-    throw new Error('FCM OAuth response missing access_token / expires_in');
+    throw new FcmOAuthTokenError('FCM OAuth response was incomplete', true, response.status);
   }
 
   return {
@@ -155,17 +188,31 @@ export async function getFcmAccessToken(account: FcmServiceAccount): Promise<str
   return accessTokenCache.token;
 }
 
-function classifyFcmErrorStatus(statusCode: number, errorStatus: string | null): FcmPushFailureReason {
-  if (statusCode === 404 || errorStatus === 'NOT_FOUND' || errorStatus === 'UNREGISTERED') {
+function classifyFcmErrorStatus(
+  statusCode: number,
+  errorStatus: string | null,
+  details: unknown[],
+): FcmPushFailureReason {
+  let tokenErrorCode: unknown;
+  let hasBadRequest = false;
+  for (const detail of details) {
+    if (typeof detail !== 'object' || detail === null) continue;
+    const error = detail as Record<string, unknown>;
+    if (error['@type'] === 'type.googleapis.com/google.rpc.BadRequest') hasBadRequest = true;
+    if (error['@type'] === 'type.googleapis.com/google.firebase.fcm.v1.FcmError') {
+      tokenErrorCode = error.errorCode;
+    }
+  }
+  if (!hasBadRequest && statusCode === 404 && tokenErrorCode === 'UNREGISTERED') {
     return 'unregistered';
   }
-  if (statusCode === 400 || errorStatus === 'INVALID_ARGUMENT') {
+  if (!hasBadRequest && statusCode === 400 && tokenErrorCode === 'INVALID_ARGUMENT') {
     return 'invalid-token';
   }
   if (statusCode === 429 || errorStatus === 'QUOTA_EXCEEDED' || errorStatus === 'RESOURCE_EXHAUSTED') {
     return 'provider-quota-exceeded';
   }
-  if (statusCode >= 500 && statusCode <= 599) {
+  if (statusCode === 408 || (statusCode >= 500 && statusCode <= 599)) {
     return 'provider-unavailable';
   }
   return 'provider-error';
@@ -219,11 +266,11 @@ export async function sendFcmDataPush(input: FcmDataPushInput): Promise<FcmPushR
   }
 
   let errorStatus: string | null = null;
+  let details: unknown[] = [];
   try {
-    const errJson = (await response.json()) as { error?: { status?: unknown } };
-    if (errJson?.error && typeof errJson.error.status === 'string') {
-      errorStatus = errJson.error.status;
-    }
+    const errJson = (await response.json()) as { error?: { status?: unknown; details?: unknown } };
+    if (typeof errJson?.error?.status === 'string') errorStatus = errJson.error.status;
+    if (Array.isArray(errJson?.error?.details)) details = errJson.error.details;
   } catch (_err) {
     // 忽略解析失败
   }
@@ -232,13 +279,17 @@ export async function sendFcmDataPush(input: FcmDataPushInput): Promise<FcmPushR
     ok: false,
     statusCode: response.status,
     errorStatus: errorStatus ?? undefined,
-    failure: classifyFcmErrorStatus(response.status, errorStatus),
+    failure: classifyFcmErrorStatus(response.status, errorStatus, details),
   };
 }
 
 /**
  * 单元测试钩子：清空内存缓存。
  */
-export function resetFcmAccessTokenCacheForTests(): void {
+export function invalidateFcmAccessTokenCache(): void {
   accessTokenCache = null;
+}
+
+export function resetFcmAccessTokenCacheForTests(): void {
+  invalidateFcmAccessTokenCache();
 }

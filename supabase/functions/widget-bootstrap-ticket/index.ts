@@ -1,3 +1,5 @@
+import { serveWithSentry, withSentryFailure } from '../_shared/edge-sentry.ts';
+
 import {
   buildWidgetClientCapabilitiesPatch,
   buildWidgetToken,
@@ -42,7 +44,7 @@ const ISSUE_KEYS = new Set([
 const REDEEM_KEYS = new Set(['action', 'ticketId', 'ticket']);
 const HEX64 = /^[0-9a-f]{64}$/;
 const RPC_CODE = /^[A-Z][A-Z0-9_]{2,95}$/;
-const ISSUE_TIMING_MAX_MS = 600_000;
+const TICKET_TIMING_MAX_MS = 600_000;
 
 type TicketIssueTimingStages = {
   limitsMs: number | null;
@@ -72,7 +74,7 @@ function loadWidgetLimitsShared(client: Client): ReturnType<typeof loadWidgetLim
 function boundedElapsedMs(startedAt: number): number {
   const elapsed = performance.now() - startedAt;
   if (!Number.isFinite(elapsed) || elapsed <= 0) return 0;
-  return Math.min(ISSUE_TIMING_MAX_MS, Math.round(elapsed));
+  return Math.min(TICKET_TIMING_MAX_MS, Math.round(elapsed));
 }
 
 function classifyIssueTimingOutcome(error: unknown): string {
@@ -573,6 +575,7 @@ async function prepareBinding(
   ticket: BootstrapTicketPayload,
   ownerUserId: string,
   limits: { tokenTtlDays: number },
+  pushAllowed: boolean,
 ): Promise<{
   devicePatch: Record<string, unknown>;
   observedDevice: Record<string, unknown> | null;
@@ -629,7 +632,7 @@ async function prepareBinding(
     binding_generation: bindingGeneration,
     expires_at: expiresAt,
     last_bound_user_hash: await sha256Hex(ownerUserId),
-    ...(ticket.pendingPushToken !== null ? { push_token: ticket.pendingPushToken } : {}),
+    ...(pushAllowed && ticket.pendingPushToken !== null ? { push_token: ticket.pendingPushToken } : {}),
   };
   const observedDevice = existing
     ? {
@@ -655,10 +658,39 @@ async function prepareBinding(
   return { devicePatch, observedDevice, instancePatch };
 }
 
+type TicketRedeemTrace = {
+  phase: BootstrapTicketPhase | 'unknown';
+  stage: 'auth' | 'config' | 'ip-rate-limit' | 'ticket-proof' | 'owner-check' | 'user-rate-limit'
+    | 'context-settlement' | 'register-inspect' | 'register-capabilities' | 'register-replay'
+    | 'register-prepare' | 'register-settlement';
+};
+
+async function redeemWithTiming(
+  req: Request,
+  request: RedeemRequest,
+  headers: Record<string, string>,
+): Promise<Response> {
+  const startedAt = performance.now();
+  const trace: TicketRedeemTrace = { phase: 'unknown', stage: 'auth' };
+  let status = 500;
+  try {
+    const response = await handleRedeem(req, request, headers, trace);
+    status = response.status;
+    return response;
+  } catch (error) {
+    if (error instanceof RequestError) status = error.status;
+    throw error;
+  } finally {
+    const payload = { surface: 'edge', phase: trace.phase, stage: trace.stage, status, totalMs: boundedElapsedMs(startedAt) };
+    console.log(`[WidgetTelemetry] widget_ticket_redeem_timing ${JSON.stringify(payload)}`);
+  }
+}
+
 async function handleRedeem(
   req: Request,
   request: RedeemRequest,
   headers: Record<string, string>,
+  trace: TicketRedeemTrace,
 ): Promise<Response> {
   let auth: { userId: string } | null;
   try {
@@ -669,10 +701,12 @@ async function handleRedeem(
   if (!auth) {
     throw new RequestError(401, 'AUTH_REQUIRED', 'Unauthorized');
   }
+  trace.stage = 'config';
   const signingKey = requireSigningKey();
   // Construct privileged RPC authority in this lexical flow, once and only after JWT verification.
   const client = createServiceRoleClient();
   const limits = await loadWidgetLimitsShared(client);
+  trace.stage = 'ip-rate-limit';
   await enforceRateLimit(
     client,
     'ip',
@@ -681,6 +715,7 @@ async function handleRedeem(
     limits.blockSeconds,
   );
 
+  trace.stage = 'ticket-proof';
   let ticket: BootstrapTicketPayload;
   try {
     ticket = await openBootstrapTicket(request.ticket, signingKey);
@@ -690,6 +725,8 @@ async function handleRedeem(
   if (request.ticketId !== ticket.ticketId) {
     throw new RequestError(400, 'TICKET_ID_MISMATCH', 'Widget bootstrap ticket identity does not match');
   }
+  trace.phase = ticket.phase;
+  trace.stage = 'owner-check';
   if (ticket.phase === 'register') {
     if (ticket.originOwnerUserId !== auth.userId) {
       throw new RequestError(409, 'WIDGET_BOOTSTRAP_OWNER_MISMATCH', 'Widget bootstrap owner does not match');
@@ -697,6 +734,7 @@ async function handleRedeem(
   } else if (ticket.originOwnerUserId !== null && ticket.originOwnerUserId !== auth.userId) {
     throw new RequestError(409, 'WIDGET_BOOTSTRAP_OWNER_MISMATCH', 'Widget bootstrap owner does not match');
   }
+  trace.stage = 'user-rate-limit';
   await enforceRateLimit(
     client,
     'user',
@@ -706,6 +744,7 @@ async function handleRedeem(
   );
 
   if (ticket.phase === 'owner-context') {
+    trace.stage = 'context-settlement';
     const { data, error } = await client.rpc('redeem_widget_bootstrap_context', {
       p_ticket: ticket,
       p_user_id: auth.userId,
@@ -718,6 +757,7 @@ async function handleRedeem(
     return jsonResponse(assertContextResult(data, ticket, auth.userId), headers, 200);
   }
 
+  trace.stage = 'register-inspect';
   const inspect = await client.rpc('inspect_widget_bootstrap_ticket', {
     p_ticket: ticket,
     p_user_id: auth.userId,
@@ -731,6 +771,7 @@ async function handleRedeem(
     throw new RequestError(500, 'TICKET_RESULT_INVALID', 'Widget bootstrap result is invalid');
   }
 
+  trace.stage = 'register-capabilities';
   const capabilitiesConfig = await loadWidgetCapabilities(client);
   const decision = evaluateWidgetCapabilities(capabilitiesConfig, {
     platform: 'android-widget',
@@ -741,6 +782,7 @@ async function handleRedeem(
   const publicCapabilities = toPublicWidgetCapabilities(decision);
 
   if (inspect.data.consumed) {
+    trace.stage = 'register-replay';
     const receipt = assertRegisterReceipt(inspect.data.result, ticket, auth.userId);
     return jsonResponse(
       await buildRegisterSuccess(receipt, ticket, auth.userId, publicCapabilities),
@@ -760,7 +802,9 @@ async function handleRedeem(
     }, headers, 503);
   }
 
-  const prepared = await prepareBinding(client, ticket, auth.userId, limits);
+  trace.stage = 'register-prepare';
+  const prepared = await prepareBinding(client, ticket, auth.userId, limits, decision.pushAllowed);
+  trace.stage = 'register-settlement';
   const apply = await client.rpc('apply_widget_bootstrap_ticket_binding', {
     p_ticket: ticket,
     p_user_id: auth.userId,
@@ -781,7 +825,7 @@ async function handleRedeem(
   );
 }
 
-Deno.serve(async (req: Request) => {
+serveWithSentry('widget-bootstrap-ticket', async (req: Request) => {
   const corsHeaders = getCorsHeaders(req.headers.get('Origin'), 'POST, OPTIONS');
   const headers = withPrivateNoStoreHeaders(corsHeaders);
   if (req.method === 'OPTIONS') {
@@ -805,7 +849,7 @@ Deno.serve(async (req: Request) => {
     }
     if (body.action === 'redeem') {
       const request = parseRedeemRequest(body);
-      return await handleRedeem(req, request, headers);
+      return await redeemWithTiming(req, request, headers);
     }
     throw new RequestError(400, 'INVALID_ACTION', 'Unsupported widget bootstrap action');
   } catch (error) {
@@ -828,9 +872,12 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ error: 'Invalid JSON body', code: 'INVALID_JSON' }, headers, 400);
     }
     console.error('[WidgetBootstrapTicket] request failed');
-    return jsonResponse({
-      error: 'Widget bootstrap request failed',
-      code: 'WIDGET_BOOTSTRAP_FAILED',
-    }, headers, 500);
+    return withSentryFailure(
+      jsonResponse({
+        error: 'Widget bootstrap request failed',
+        code: 'WIDGET_BOOTSTRAP_FAILED',
+      }, headers, 500),
+      error,
+    );
   }
 });

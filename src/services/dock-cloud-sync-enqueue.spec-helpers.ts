@@ -16,11 +16,16 @@ interface DockCloudSyncEnqueueSpecContext {
 
 export function registerDockCloudSyncEnqueueSpecs(context: DockCloudSyncEnqueueSpecContext): void {
   describe('enqueueFocusSessionSync', () => {
-    it('should enqueue a focus-session action', () => {
+    it('should enqueue a focus-session action', async () => {
       const service = context.getService();
       service.init(context.makeCallbacks());
-      const snapshot = context.makeSnapshot();
-      service.enqueueFocusSessionSync('user-1', snapshot);
+      const base = context.makeSnapshot();
+      const revision = '2026-12-25T11:21:41.136409+00:00';
+      const snapshot = {
+        ...base,
+        session: { ...base.session, focusSessionId: 'hydrated-session', focusSessionBaseUpdatedAt: revision },
+      };
+      await service.enqueueFocusSessionSync('user-1', snapshot);
 
       expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledWith(
         'user-1',
@@ -29,7 +34,9 @@ export function registerDockCloudSyncEnqueueSpecs(context: DockCloudSyncEnqueueS
           entityType: 'focus-session',
           payload: expect.objectContaining({
             sourceUserId: 'user-1',
-            record: expect.objectContaining({ userId: 'user-1' }),
+            record: expect.objectContaining({
+              userId: 'user-1', id: 'hydrated-session', baseUpdatedAt: revision, snapshot,
+            }),
           }),
           priority: 'critical',
         }),
@@ -95,6 +102,21 @@ export function registerDockCloudSyncEnqueueSpecs(context: DockCloudSyncEnqueueS
 
       resolveDurable('durable-action-id');
       await expect(Promise.all([first, second])).resolves.toEqual([true, true]);
+    });
+
+    it('retains the operation identity and payload while retrying a failed based enqueue', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      const base = context.makeSnapshot();
+      const snapshot = { ...base, session: { ...base.session, focusSessionId: 'session-1', focusSessionBaseUpdatedAt: null } };
+      const enqueue = vi.mocked(context.mockActionQueue.enqueueDurablyForOwner);
+      (enqueue as unknown as { mockResolvedValueOnce: (value: string) => unknown }).mockResolvedValueOnce('');
+      await expect(service.enqueueFocusSessionSync('user-1', snapshot)).resolves.toBe(false);
+      await expect(service.enqueueFocusSessionSync('user-1', snapshot)).resolves.toBe(true);
+
+      const calls = (enqueue as unknown as { mock: { calls: unknown[][] } }).mock.calls;
+      expect(calls[0][1]).toMatchObject({ operationId: expect.any(String) });
+      expect(calls[1][1]).toEqual(calls[0][1]);
     });
 
     it('durable 入队失败后应允许相同 focus 快照再次入队', async () => {

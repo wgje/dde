@@ -6,7 +6,7 @@ export interface WorkspaceShellWidgetWorkspaceGateControllerOptions {
   currentUserId: () => string | null;
   isApplicationReady: () => boolean;
   primeWidgetWorkspaceGateSync: () => void;
-  refreshFocusSessionFromCloud: (userId: string | null) => unknown;
+  refreshFocusSessionFromCloud: (userId: string | null, target?: { sessionId: string; isCurrent: () => boolean }) => unknown;
   recheckGate: (options: {
     source: 'widget-open-workspace';
     reloadLocal: false;
@@ -19,6 +19,7 @@ export class WorkspaceShellWidgetWorkspaceGateController {
   private pendingRecheckKey: string | null = null;
   private recheckInFlightKey: string | null = null;
   private isTornDown = false;
+  private focusTarget: { key: string; id: string; owner: string | null; started: boolean } | null = null;
 
   constructor(private readonly options: WorkspaceShellWidgetWorkspaceGateControllerOptions) {}
 
@@ -44,6 +45,12 @@ export class WorkspaceShellWidgetWorkspaceGateController {
     }
 
     const currentUserId = this.options.currentUserId();
+    const targetId = startupEntryIntent.widgetFocusSessionId;
+    if (targetId && this.focusTarget?.key !== primeKey) {
+      this.focusTarget = { key: primeKey, id: targetId, owner: currentUserId, started: false };
+    } else if (!targetId) {
+      this.focusTarget = null;
+    }
     if (!currentUserId) {
       this.pendingRecheckKey = primeKey;
       return;
@@ -55,7 +62,7 @@ export class WorkspaceShellWidgetWorkspaceGateController {
 
     this.primedKey = primeKey;
     this.options.primeWidgetWorkspaceGateSync();
-    this.refreshFocusSessionFromCloud(currentUserId);
+    if (!targetId) this.refreshFocusSessionFromCloud(currentUserId);
 
     this.pendingRecheckKey = primeKey;
     this.flush();
@@ -78,9 +85,18 @@ export class WorkspaceShellWidgetWorkspaceGateController {
     if (this.primedKey !== this.pendingRecheckKey) {
       this.primedKey = this.pendingRecheckKey;
       this.options.primeWidgetWorkspaceGateSync();
-      this.refreshFocusSessionFromCloud(currentUserId);
+      if (this.focusTarget?.key !== this.pendingRecheckKey) this.refreshFocusSessionFromCloud(currentUserId);
     }
 
+    const target = this.focusTarget;
+    if (target?.key === this.pendingRecheckKey && !target.started && (target.owner === null || target.owner === currentUserId)) {
+      target.started = true;
+      target.owner = currentUserId;
+      this.refreshFocusSessionFromCloud(currentUserId, {
+        sessionId: target.id,
+        isCurrent: () => !this.isTornDown && this.focusTarget === target && this.options.currentUserId() === currentUserId,
+      });
+    }
     this.recheck(this.pendingRecheckKey);
   }
 
@@ -89,11 +105,14 @@ export class WorkspaceShellWidgetWorkspaceGateController {
     this.primedKey = null;
     this.pendingRecheckKey = null;
     this.recheckInFlightKey = null;
+    this.focusTarget = null;
   }
 
-  private refreshFocusSessionFromCloud(userId: string): void {
+  private refreshFocusSessionFromCloud(userId: string, target?: { sessionId: string; isCurrent: () => boolean }): void {
     try {
-      void Promise.resolve(this.options.refreshFocusSessionFromCloud(userId)).catch(
+      const refresh = target ? this.options.refreshFocusSessionFromCloud(userId, target)
+        : this.options.refreshFocusSessionFromCloud(userId);
+      void Promise.resolve(refresh).catch(
         (error: unknown) => {
           if (this.isTornDown) {
             return;

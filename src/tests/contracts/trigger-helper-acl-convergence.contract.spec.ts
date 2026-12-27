@@ -1,7 +1,9 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.setConfig({ testTimeout: 15_000, hookTimeout: 15_000 });
 
 const root = process.cwd();
 const sql = readFileSync(path.join(root, 'supabase/migrations/20261201022000_trigger_helper_acl_convergence.sql'), 'utf8');

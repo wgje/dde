@@ -11,8 +11,8 @@ const cachePath = 'src/app/core/external-sources/external-source-cache.service.t
 const servicePath = 'src/app/core/external-sources/external-source-link.service.ts';
 const marker = '-- FINAL CONVERGENCE: 20260731000000 external source link operation identity';
 const banner = '-- ============================================================\n-- 初始化完成';
-// Updated after removing duplicate Widget owner-index declarations from fresh-init.
-const initPreimage = '7b69b9d7eb948022a1db0280845d8223d1181c8915b0dfd020d6d54185edd715';
+// Advanced after the reviewed Widget/Focus fresh-init convergence; this preimage remains frozen.
+const initPreimage = 'b4ca3d6465c1479dad00f740f2ae9e91a273cfecf883cada97e5dc7562dac19f';
 const widgetMarker = '-- FINAL CONVERGENCE: 20260729000000 widget black box action idempotency';
 const quotaMarker = '-- FINAL CONVERGENCE: 20260730000000 transcription usage quota immutability';
 const widgetHash = 'b8c0e4eaf5598216f2efc5afb8b0841879fc36de03e32939f6b2ac457b539ff1';

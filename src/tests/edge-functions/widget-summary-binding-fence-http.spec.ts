@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createHash, webcrypto } from 'node:crypto';
@@ -16,9 +17,10 @@ const SECRET = 'synthetic-device-secret-for-summary';
 const ROTATED_SECRET = 'synthetic-rotated-device-secret-for-summary';
 const INITIAL_SEEN_AT = '2026-12-14T00:00:00.000Z';
 const RACE_SEEN_AT = '2026-12-15T01:00:00.000Z';
-const HANDLER_PATH = 'supabase/functions/widget-summary/index.ts';
-const COMMON_PATH = 'supabase/functions/_shared/widget-common.ts';
-const SUMMARY_VERSION_PATH = 'supabase/functions/widget-summary/summary-version.ts';
+const FUNCTIONS_ROOT = process.env['NANOFLOW_WIDGET_SUMMARY_TEST_ROOT'] ?? 'supabase/functions';
+const HANDLER_PATH = path.join(FUNCTIONS_ROOT, 'widget-summary/index.ts');
+const COMMON_PATH = path.join(FUNCTIONS_ROOT, '_shared/widget-common.ts');
+const SUMMARY_VERSION_PATH = path.join(FUNCTIONS_ROOT, 'widget-summary/summary-version.ts');
 
 type Handler = (request: Request) => Promise<Response>;
 type Row = Record<string, unknown>;
@@ -30,6 +32,9 @@ interface FakeOptions {
   duringSummaryRead?: (tables: TableStore) => void;
   beforeFinalize?: (tables: TableStore) => void;
   finalizeError?: string;
+  finalizeInPostgres?: (args: Row) => Row;
+  refreshDisabled?: boolean;
+  beforeDisabledTouch?: (tables: TableStore) => void;
 }
 
 const silentConsole = { log: () => undefined, warn: () => undefined, error: () => undefined };
@@ -108,6 +113,9 @@ function createFake(options: FakeOptions = {}) {
   const tokenHash = options.tokenHash === undefined ? sha256Hex(TOKEN) : options.tokenHash;
   const tables: TableStore = {
     app_config: [{
+      key: 'widget_capabilities',
+      value: { refreshAllowed: !options.refreshDisabled },
+    }, {
       key: 'widget_limits',
       value: {
         registerUserPerMinute: 10, registerIpPerMinute: 20,
@@ -135,12 +143,22 @@ function createFake(options: FakeOptions = {}) {
   }
 
   function query(table: string) {
-    const state: { filters: Filter[]; mutation: Row | null; selection: string | null } = {
+    const state: { filters: Filter[]; mutation: Row | null; selection: string | null; order?: { column: string; ascending: boolean } } = {
       filters: [], mutation: null, selection: null,
     };
     const execute = (single: boolean) => {
+      if (table === 'widget_devices' && state.mutation) {
+        options.beforeDisabledTouch?.(tables);
+      }
       const rows = tables[table] ?? [];
       const matched = rows.filter(row => matches(row, state.filters));
+      if (state.order) {
+        const { column, ascending } = state.order;
+        matched.sort((a, b) => {
+          const order = String(a[column]).localeCompare(String(b[column]));
+          return ascending ? order : -order;
+        });
+      }
       if (state.mutation) {
         for (const row of matched) Object.assign(row, state.mutation);
         const write: WriteRecord = {
@@ -172,6 +190,14 @@ function createFake(options: FakeOptions = {}) {
     api.is = (column: string, value: unknown) => { state.filters.push({ op: 'is', column, value }); return api; };
     api.gt = (column: string, value: unknown) => { state.filters.push({ op: 'gt', column, value }); return api; };
     api.in = (column: string, value: unknown[]) => { state.filters.push({ op: 'in', column, value }); return api; };
+    api.order = (column: string, options: { ascending: boolean }) => {
+      state.order = { column, ascending: options.ascending };
+      return api;
+    };
+    api.limit = async (count: number) => {
+      const { data, error } = execute(false);
+      return { data: Array.isArray(data) ? data.slice(0, count) : data, error };
+    };
     api.maybeSingle = async () => execute(true);
     api.single = api.maybeSingle;
     api.then = (resolve: (value: unknown) => unknown, reject: (reason: unknown) => unknown) => (
@@ -205,6 +231,7 @@ function createFake(options: FakeOptions = {}) {
       };
     }
     if (name === 'finalize_widget_summary_binding') {
+      if (options.finalizeInPostgres) return { data: options.finalizeInPostgres(args), error: null };
       options.beforeFinalize?.(tables);
       if (options.finalizeError) {
         return { data: null, error: { message: options.finalizeError } };
@@ -339,6 +366,12 @@ function loadHandler(fake: ReturnType<typeof createFake>): Handler {
     serve: (callback: Handler) => { handler = callback; },
   };
   const dependency = (specifier: string): unknown => {
+    if (specifier.includes('edge-sentry.ts')) {
+      return {
+        serveWithSentry: (_name: string, callback: Handler) => { handler = callback; },
+        withSentryFailure: (response: Response) => response,
+      };
+    }
     if (specifier.includes('widget-common.ts')) return common;
     if (specifier.includes('summary-version.ts')) return summaryVersion;
     throw new Error(`fixture: unexpected handler dependency ${specifier}`);
@@ -676,6 +709,30 @@ describe('widget-summary binding fence HTTP boundary', () => {
     expect(fake.writes).toHaveLength(0);
   });
 
+  it('preserves the disabled response and only touches the authorized device', async () => {
+    const fake = createFake({ refreshDisabled: true });
+    const response = await loadHandler(fake)(request());
+    expect(response.status).toBe(503);
+    expect(await response.json()).toMatchObject({ code: 'WIDGET_REFRESH_DISABLED' });
+    expect(fake.writes.map(write => [write.table, write.matchedRowIds])).toEqual([['widget_devices', [DEVICE_ID]]]);
+    expect(fake.rpc.mock.calls.some(([name]) => name === 'widget_summary_wave1')).toBe(false);
+    expect(fake.rpc.mock.calls.some(([name]) => name === 'finalize_widget_summary_binding')).toBe(false);
+  });
+
+  it('guards the disabled device touch if its binding changed after admission', async () => {
+    const fake = createFake({
+      refreshDisabled: true,
+      beforeDisabledTouch(tables) { tables.widget_devices[0].token_hash = sha256Hex(ROTATED_TOKEN); },
+    });
+    const response = await loadHandler(fake)(request());
+    expect(response.status).toBe(401);
+    expect(await response.json()).toMatchObject({ code: 'BINDING_MISMATCH' });
+    expect(fake.writes.flatMap(write => write.matchedRowIds)).toEqual([]);
+    expect(fake.tables.widget_devices[0].last_seen_at).toBe(INITIAL_SEEN_AT);
+    expect(fake.tables.widget_instances[0].last_seen_at).toBe(INITIAL_SEEN_AT);
+  });
+
+
   it('returns 503 without partial touches when atomic finalization fails', async () => {
     const fake = createFake({ finalizeError: 'synthetic finalizer outage' });
 
@@ -686,5 +743,95 @@ describe('widget-summary binding fence HTTP boundary', () => {
     expect(fake.tables.widget_devices[0].last_seen_at).toBe(INITIAL_SEEN_AT);
     expect(fake.tables.widget_instances[0].last_seen_at).toBe(INITIAL_SEEN_AT);
     expect(fake.writes).toHaveLength(0);
+  });
+});
+const sandboxContainer = process.env['NANOFLOW_WIDGET_FINALIZE_SANDBOX_CONTAINER'];
+const sandboxId = process.env['NANOFLOW_WIDGET_FINALIZE_SANDBOX_ID'];
+
+describe.skipIf(!sandboxContainer && !sandboxId)('widget-summary against the real isolated PostgreSQL finalizer', () => {
+  it.each([
+    { state: 'matched', revoked: false, uninstalled: false, expected: 200, code: null },
+    { state: 'device_mismatch', revoked: true, uninstalled: false, expected: 401, code: 'BINDING_MISMATCH' },
+    { state: 'instance_mismatch', revoked: false, uninstalled: true, expected: 401, code: 'INSTANCE_BINDING_MISMATCH' },
+  ])('settles $state in PostgreSQL before sending the Edge response', async fixture => {
+    if (!sandboxContainer || !/^[a-f0-9]{64}$/.test(sandboxContainer) ||
+        !sandboxId || !/^[a-f0-9-]{36}$/.test(sandboxId)) {
+      throw new Error('An exact managed sandbox container and sandbox ID are required');
+    }
+
+    const docker = (args: string[], input?: string) => execFileSync('docker', ['--context', 'desktop-linux', ...args], {
+      input, encoding: 'utf8', timeout: 10_000, windowsHide: true,
+    }).trim();
+    const inspection = JSON.parse(docker(['inspect', '--format', '{{json .}}', sandboxContainer]));
+    expect(inspection.Id).toBe(sandboxContainer);
+    expect(inspection.State.Running).toBe(true);
+    expect(inspection.Config.Labels['codex.postgres-sandbox.managed']).toBe('true');
+    expect(inspection.Config.Labels['codex.postgres-sandbox.id']).toBe(sandboxId);
+    expect(inspection.HostConfig.NetworkMode).toBe('none');
+    expect(inspection.HostConfig.RestartPolicy.Name).toBe('no');
+
+    const finalizeInPostgres = vi.fn((args: Row): Row => {
+      // Transfer request arguments as data. The sandbox only receives synthetic IDs and tokens.
+      const data = Buffer.from(JSON.stringify(args), 'utf8').toString('hex');
+      const result = docker([
+        'exec', '-i', sandboxContainer, 'psql', '-X', '-h', '/tmp', '-U', 'postgres', '-d', 'sandbox',
+        '-q', '-A', '-t', '-v', 'ON_ERROR_STOP=1', '-f', '-',
+      ], `
+        BEGIN;
+        SET LOCAL statement_timeout = '5s';
+        INSERT INTO auth.users (id) VALUES ('${OWNER_ID}');
+        INSERT INTO public.widget_devices (
+          id, user_id, platform, installation_id, token_hash, secret_hash, capabilities,
+          binding_generation, expires_at, revoked_at, last_seen_at, last_bound_user_hash
+        ) VALUES (
+          '${DEVICE_ID}', '${OWNER_ID}', 'android-widget', '${INSTALLATION_ID}', '${sha256Hex(TOKEN)}',
+          '${sha256Hex(SECRET)}', '{"existing":true}', 1,
+          now() + interval '1 hour', ${fixture.revoked ? 'now()' : 'NULL'}, '${INITIAL_SEEN_AT}', repeat('a', 64)
+        );
+        INSERT INTO public.widget_instances (
+          id, device_id, user_id, platform, host_instance_id, size_bucket, binding_generation, last_seen_at, uninstalled_at
+        ) VALUES (
+          '${INSTANCE_ID}', '${DEVICE_ID}', '${OWNER_ID}', 'android-widget', '${HOST_ID}',
+          '2x2', 1, '${INITIAL_SEEN_AT}', ${fixture.uninstalled ? 'now()' : 'NULL'}
+        );
+        SET LOCAL ROLE service_role;
+        SELECT public.finalize_widget_summary_binding(
+          p_device_id => a.p_device_id, p_user_id => a.p_user_id, p_platform => a.p_platform,
+          p_installation_id => a.p_installation_id, p_secret_hash => a.p_secret_hash, p_token_hash => a.p_token_hash,
+          p_require_null_token_hash => a.p_require_null_token_hash, p_binding_generation => a.p_binding_generation,
+          p_capabilities => a.p_capabilities, p_instance_id => a.p_instance_id, p_host_instance_id => a.p_host_instance_id
+        )
+        FROM jsonb_to_record(convert_from(decode('${data}', 'hex'), 'UTF8')::jsonb) AS a(
+          p_device_id uuid, p_user_id uuid, p_platform text, p_installation_id text, p_secret_hash text,
+          p_token_hash text, p_require_null_token_hash boolean, p_binding_generation integer,
+          p_capabilities jsonb, p_instance_id uuid, p_host_instance_id text
+        );
+        SELECT jsonb_build_object(
+          'deviceTouched', d.last_seen_at > '${INITIAL_SEEN_AT}'::timestamptz,
+          'instanceTouched', i.last_seen_at > '${INITIAL_SEEN_AT}'::timestamptz,
+          'sameTouch', d.last_seen_at = i.last_seen_at,
+          'capabilities', d.capabilities
+        ) FROM public.widget_devices d JOIN public.widget_instances i ON i.device_id = d.id
+        WHERE d.id = '${DEVICE_ID}' AND i.id = '${INSTANCE_ID}';
+        ROLLBACK;
+      `);
+      const [rpc, readback] = result.split(/\r?\n/).map(line => JSON.parse(line));
+      const matched = fixture.state === 'matched';
+      expect(rpc).toEqual({ status: fixture.state });
+      expect(readback).toEqual({
+        deviceTouched: matched, instanceTouched: matched, sameTouch: true,
+        capabilities: matched ? args.p_capabilities : { existing: true },
+      });
+      return rpc;
+    });
+
+    const response = await loadHandler(createFake({ finalizeInPostgres }))(request());
+    expect(response.status).toBe(fixture.expected);
+    expect(finalizeInPostgres).toHaveBeenCalledOnce();
+    if (fixture.code) {
+      const body = await response.json();
+      expect(body.code).toBe(fixture.code);
+      expect(body.focus?.active ?? false).toBe(false);
+    }
   });
 });

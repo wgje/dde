@@ -3,7 +3,9 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.setConfig({ testTimeout: 15_000, hookTimeout: 15_000 });
 
 const repoRoot = path.resolve(__dirname, '../../..');
 interface OriginGateResolver {

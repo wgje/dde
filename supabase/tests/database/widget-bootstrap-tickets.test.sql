@@ -480,6 +480,8 @@ DECLARE
   v_owner UUID := 'd1600000-0000-4000-8000-000000000001';
   v_other UUID := 'd1600000-0000-4000-8000-000000000002';
   v_ticket_id UUID := 'd1600000-0000-4000-8000-000000002001';
+  v_context_id UUID := 'd1640000-0000-4000-8000-000000000901';
+  v_context_nonce UUID := 'd1600000-0000-4000-8000-000000004009';
   v_device_id UUID := 'd1600000-0000-4000-8000-000000000101';
   v_installation_id TEXT := 'd1600000-0000-4000-8000-000000001101';
   v_nonce UUID := 'd1600000-0000-4000-8000-000000004001';
@@ -488,6 +490,8 @@ DECLARE
   v_secret_hash TEXT := pg_temp.r160_token('register-new-secret');
   v_token_hash TEXT := pg_temp.r160_token('register-new-token');
   v_ticket JSONB;
+  v_context_ticket JSONB;
+  v_context_result JSONB;
   v_changed_ticket JSONB;
   v_patch JSONB;
   v_instance JSONB;
@@ -497,9 +501,24 @@ DECLARE
   v_conflict JSONB;
   v_receipt public.widget_bootstrap_receipts%ROWTYPE;
 BEGIN
+  v_context_ticket := pg_temp.r160_ticket(
+    v_context_id, 'owner-context', v_device_id, v_installation_id, '66',
+    v_context_nonce, v_instance_id, 'small', '1.0.0', NULL, NULL, v_secret_hash,
+    v_now, v_now + 300000
+  );
+  v_context_result := pg_temp.r160_context(v_context_ticket, v_owner);
+  IF v_context_result->>'ok' IS DISTINCT FROM 'true'
+    OR v_context_result->>'ownerUserId' IS DISTINCT FROM v_owner::TEXT
+    OR v_context_result->>'phase' IS DISTINCT FROM 'owner-context'
+    OR EXISTS (SELECT 1 FROM public.widget_instances WHERE device_id = v_device_id)
+    OR EXISTS (SELECT 1 FROM public.widget_devices WHERE id = v_device_id)
+  THEN
+    RAISE EXCEPTION 'first callback did not confirm the owner without a binding';
+  END IF;
+
   v_ticket := pg_temp.r160_ticket(
     v_ticket_id, 'register', v_device_id, v_installation_id, '66',
-    v_nonce, v_instance_id, 'small', '1.0.0', NULL, v_owner, v_secret_hash,
+    v_nonce, v_instance_id, 'small', '1.0.0', NULL, (v_context_result->>'ownerUserId')::UUID, v_secret_hash,
     v_now, v_now + 300000
   );
   v_patch := pg_temp.r160_device_patch(
@@ -591,6 +610,15 @@ BEGIN
     OR (SELECT count(*) FROM public.widget_instances WHERE device_id = v_device_id) <> 1
   THEN
     RAISE EXCEPTION 'register retry repeated the core binding';
+  END IF;
+
+  IF (SELECT count(*) FROM public.widget_bootstrap_receipts
+      WHERE user_id = v_owner AND device_id = v_device_id AND instance_id = v_instance_id
+        AND host_instance_id = '66' AND installation_id = v_installation_id) <> 2
+    OR NOT EXISTS (SELECT 1 FROM public.widget_bootstrap_receipts
+      WHERE ticket_id = v_context_id AND phase = 'owner-context' AND result = v_context_result)
+  THEN
+    RAISE EXCEPTION 'two-phase binding changed the first receipt or created duplicate receipts';
   END IF;
 
   v_inspect := pg_temp.r160_inspect(v_ticket, v_owner);

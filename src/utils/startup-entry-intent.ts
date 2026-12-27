@@ -24,6 +24,7 @@ const ANDROID_WIDGET_BOOTSTRAP_PARAMS = [
   'widgetDeviceSecret',
   'widgetBootstrapTicket',
   'widgetBootstrapTicketId',
+  'widgetBootstrapActionExpiresAtMs',
   'widgetClientVersion',
   'widgetInstanceId',
   'widgetHostInstanceId',
@@ -43,6 +44,7 @@ export interface StartupEntryIntent {
   androidWidgetBootstrap?: true;
   /** 历史小组件 gate entry ID 兼容字段；Web 启动入口不执行 gate mutation，解析结果恒为 null。 */
   widgetGateEntryId: string | null;
+  widgetFocusSessionId?: string;
 }
 
 export interface AndroidWidgetBootstrapRequest {
@@ -61,6 +63,8 @@ export interface AndroidWidgetBootstrapRequest {
   /** Short-lived opaque ticket. Mutually exclusive with deviceSecret. */
   bootstrapTicket?: string;
   bootstrapTicketId?: string;
+  /** Native action deadline for the return button. Server and native checks remain authoritative. */
+  bootstrapActionExpiresAtMs?: number;
 }
 
 function buildAndroidWidgetBootstrapRequest(input: {
@@ -78,6 +82,7 @@ function buildAndroidWidgetBootstrapRequest(input: {
   bootstrapPhase: AndroidWidgetBootstrapPhase | null;
   bootstrapTicket: string | null;
   bootstrapTicketId: string | null;
+  bootstrapActionExpiresAtMs: unknown;
 }): AndroidWidgetBootstrapRequest | null {
   if (!isAndroidBootstrapCallbackUri(input.callbackUri)) {
     return null;
@@ -98,6 +103,10 @@ function buildAndroidWidgetBootstrapRequest(input: {
   if (input.bootstrapPhase === 'register' && input.originOwnerUserId === null) {
     return null;
   }
+
+  const actionExpiry = input.bootstrapActionExpiresAtMs;
+  if (actionExpiry != null && (!ticketMode || typeof actionExpiry !== 'number'
+    || !Number.isSafeInteger(actionExpiry) || actionExpiry <= 0)) return null;
 
   if (ticketMode) {
     // New clients never send the long-lived device secret or a raw push token.
@@ -137,6 +146,7 @@ function buildAndroidWidgetBootstrapRequest(input: {
   if (ticketMode) {
     request.bootstrapTicket = input.bootstrapTicket!;
     request.bootstrapTicketId = input.bootstrapTicketId!;
+    if (typeof actionExpiry === 'number') request.bootstrapActionExpiresAtMs = actionExpiry;
   }
 
   return request;
@@ -252,7 +262,17 @@ export function resolveStartupEntryIntent(routeUrl: string | null): StartupEntry
     intent.androidWidgetBootstrap = true;
   }
 
+  const targets = params.getAll('widgetFocusSessionId');
+  if (rawEntry === 'widget' && parsedIntent === 'open-workspace' && targets.length === 1
+    && isWidgetFocusSessionId(targets[0])) {
+    intent.widgetFocusSessionId = targets[0];
+  }
+
   return intent;
+}
+
+function isWidgetFocusSessionId(value: unknown): value is string {
+  return typeof value === 'string' && UUID_LIKE_PATTERN.test(value) && value === value.toLowerCase();
 }
 
 export function normalizeStartupEntryIntent(value: unknown): StartupEntryIntent | null {
@@ -284,6 +304,10 @@ export function normalizeStartupEntryIntent(value: unknown): StartupEntryIntent 
 
   if (rawEntry === 'twa' && record.androidWidgetBootstrap === true) {
     intentValue.androidWidgetBootstrap = true;
+  }
+
+  if (rawEntry === 'widget' && parsedIntent === 'open-workspace' && isWidgetFocusSessionId(record.widgetFocusSessionId)) {
+    intentValue.widgetFocusSessionId = record.widgetFocusSessionId;
   }
 
   return intentValue;
@@ -318,6 +342,8 @@ export function resolveAndroidWidgetBootstrapRequest(routeUrl: string | null): A
   if (originOwnerUserId === 'invalid') return null;
   const bootstrapTicket = params.get('widgetBootstrapTicket');
   const bootstrapTicketId = params.get('widgetBootstrapTicketId');
+  const actionExpiry = params.get('widgetBootstrapActionExpiresAtMs');
+  if (actionExpiry !== null && !/^[1-9][0-9]{0,15}$/.test(actionExpiry)) return null;
 
   return buildAndroidWidgetBootstrapRequest({
     callbackUri,
@@ -334,6 +360,7 @@ export function resolveAndroidWidgetBootstrapRequest(routeUrl: string | null): A
     bootstrapPhase: rawPhase,
     bootstrapTicket,
     bootstrapTicketId,
+    bootstrapActionExpiresAtMs: actionExpiry === null ? null : Number(actionExpiry),
   });
 }
 
@@ -368,6 +395,7 @@ export function normalizeAndroidWidgetBootstrapRequest(value: unknown): AndroidW
     bootstrapPhase,
     bootstrapTicket: typeof record.bootstrapTicket === 'string' ? record.bootstrapTicket : null,
     bootstrapTicketId: typeof record.bootstrapTicketId === 'string' ? record.bootstrapTicketId : null,
+    bootstrapActionExpiresAtMs: record.bootstrapActionExpiresAtMs,
   });
 }
 

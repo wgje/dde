@@ -211,6 +211,102 @@ describe('DockDirectWidgetNotifyOutboxService', () => {
     ]);
   });
 
+  it('keeps an event-in-progress 409 pending because the server still owns the webhook', async () => {
+    await service.enqueueLatest({
+      focusSessionId: 'focus-session-event-in-progress',
+      focusActive: true,
+      updatedAt: '2026-06-29T00:00:00.000Z',
+      ownerUserId: 'owner-user-1',
+    });
+    const invoke = vi.fn().mockResolvedValue({
+      data: null,
+      error: {
+        message: 'event-in-progress',
+        context: {
+          status: 409,
+          json: async () => ({ reason: 'event-in-progress', retryAfterSeconds: 5 }),
+        },
+      },
+    });
+    const client = { functions: { invoke } } as unknown as DockDirectWidgetNotifyClient;
+
+    const result = await service.flushPendingNotifications(client);
+
+    expect(result).toEqual({
+      ok: false,
+      sentCount: 0,
+      remainingCount: 1,
+      errors: ['event-in-progress'],
+    });
+    expect(await service.listPendingNotifications()).toEqual([
+      expect.objectContaining({
+        focusSessionId: 'focus-session-event-in-progress',
+        attemptCount: 1,
+        lastError: 'event-in-progress',
+      }),
+    ]);
+  });
+
+  it('keeps retryable provider-unavailable responses pending even when the transport resolved', async () => {
+    await service.enqueueLatest({
+      focusSessionId: 'focus-session-provider-retry',
+      focusActive: true,
+      updatedAt: '2026-06-29T00:00:00.000Z',
+      ownerUserId: 'owner-user-1',
+    });
+    const invoke = vi.fn().mockResolvedValue({
+      data: {
+        status: 'skipped',
+        reason: 'push-provider-unavailable',
+        code: 'PUSH_PROVIDER_UNAVAILABLE',
+        error: 'Widget push provider is temporarily unavailable',
+        retryable: true,
+      },
+      error: null,
+    });
+    const client = { functions: { invoke } } as unknown as DockDirectWidgetNotifyClient;
+
+    const result = await service.flushPendingNotifications(client);
+
+    expect(result).toEqual({
+      ok: false,
+      sentCount: 0,
+      remainingCount: 1,
+      errors: ['Widget push provider is temporarily unavailable'],
+    });
+    expect(await service.listPendingNotifications()).toEqual([
+      expect.objectContaining({
+        focusSessionId: 'focus-session-provider-retry',
+        attemptCount: 1,
+        lastError: 'Widget push provider is temporarily unavailable',
+      }),
+    ]);
+  });
+
+  it('drops a resolved provider refusal when the server explicitly marks it non-retryable', async () => {
+    await service.enqueueLatest({
+      focusSessionId: 'focus-session-provider-terminal',
+      focusActive: true,
+      updatedAt: '2026-06-29T00:00:00.000Z',
+      ownerUserId: 'owner-user-1',
+    });
+    const invoke = vi.fn().mockResolvedValue({
+      data: {
+        status: 'skipped',
+        reason: 'push-provider-unavailable',
+        code: 'PUSH_PROVIDER_UNAVAILABLE',
+        retryable: false,
+      },
+      error: null,
+    });
+    const client = { functions: { invoke } } as unknown as DockDirectWidgetNotifyClient;
+
+    const result = await service.flushPendingNotifications(client);
+
+    expect(result).toEqual({ ok: true, sentCount: 1, remainingCount: 0, errors: [] });
+    expect(await service.listPendingNotifications()).toEqual([]);
+  });
+
   it('旧 focus operation 的失败回写不得覆盖同 session 的新 pending', async () => {
     vi.spyOn(crypto, 'randomUUID')
       .mockReturnValueOnce('00000000-0000-4000-8000-000000000321')

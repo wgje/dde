@@ -16,6 +16,12 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.locks.ReentrantLock
+import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.concurrent.read
+import kotlin.concurrent.withLock
+import kotlin.concurrent.write
 import kotlinx.coroutines.CancellationException
 
 internal data class NanoflowWidgetBindingIdentity(val deviceId: String, val bindingGeneration: Int)
@@ -131,32 +137,77 @@ internal class NanoflowWidgetProcessCommitFence {
     val serial: Long,
     val appWidgetId: Int,
     val binding: NanoflowWidgetBindingIdentity,
+    val widgetSerial: Long,
   )
 
+  private class PublicationState {
+    val fence = ReentrantReadWriteLock(true)
+    val lock = ReentrantLock(true)
+  }
+
   private val lock = Any()
+  private val publicationFence = ReentrantReadWriteLock(true)
+  private val publications = ConcurrentHashMap<Int, PublicationState>()
+  private val widgetSerials = ConcurrentHashMap<Int, Long>()
   private val processEpoch = UUID.randomUUID().toString()
   private var serial = 0L
   private var binding: NanoflowWidgetBindingIdentity? = null
 
-  fun replaceBinding(next: NanoflowWidgetBindingIdentity?) = synchronized(lock) {
-    if (binding != next) {
-      binding = next
-      serial += 1
+  fun replaceBinding(next: NanoflowWidgetBindingIdentity?) {
+    val changed = synchronized(lock) { binding != next }
+    if (!changed) return
+    publicationFence.write {
+      synchronized(lock) {
+        if (binding != next) {
+          binding = next
+          serial += 1
+        }
+      }
     }
   }
 
-  fun invalidate() = synchronized(lock) { serial += 1 }
+  fun invalidate() = publicationFence.write {
+    synchronized(lock) { serial += 1 }
+  }
+
+  fun invalidateWidget(appWidgetId: Int) {
+    val state = publicationState(appWidgetId)
+    state.fence.write {
+      synchronized(lock) {
+        widgetSerials[appWidgetId] = (widgetSerials[appWidgetId] ?: 0L) + 1L
+      }
+    }
+  }
 
   fun issue(appWidgetId: Int): NanoflowWidgetRenderTicket? = synchronized(lock) {
     val current = binding ?: return@synchronized null
-    NanoflowWidgetRenderTicket(this, Token(processEpoch, serial, appWidgetId, current))
+    NanoflowWidgetRenderTicket(
+      this,
+      Token(processEpoch, serial, appWidgetId, current, widgetSerials[appWidgetId] ?: 0L),
+    )
   }
 
-  internal fun commitIfCurrent(token: Token, block: () -> Unit): Boolean = synchronized(lock) {
-    if (token.processEpoch != processEpoch || token.serial != serial || token.binding != binding) return@synchronized false
-    block()
-    true
-  }
+  internal fun commitIfCurrent(token: Token, block: () -> Unit): Boolean =
+    publicationFence.read {
+      val state = publicationState(token.appWidgetId)
+      state.fence.read {
+        state.lock.withLock {
+          val current = synchronized(lock) {
+            token.processEpoch == processEpoch && token.serial == serial && token.binding == binding &&
+              token.widgetSerial == (widgetSerials[token.appWidgetId] ?: 0L)
+          }
+          if (current) {
+            block()
+            true
+          } else {
+            false
+          }
+        }
+      }
+    }
+
+  private fun publicationState(appWidgetId: Int): PublicationState =
+    publications.computeIfAbsent(appWidgetId) { PublicationState() }
 }
 
 internal object NanoflowWidgetFocusHintPayload {

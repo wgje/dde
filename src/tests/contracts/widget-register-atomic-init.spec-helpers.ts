@@ -7,6 +7,13 @@ const reviewed = {
   summary: ['20261213040000_widget_summary_dock_completion_filter.sql', '5b1f890859971b6893e59526be9d03b4875b6aa5a442d9721720282688e4e30d'],
   ticket: ['20261213050000_widget_bootstrap_tickets.sql', '2bbaaa01d17c00f8d2018756c8110a920fb6d2974c4f43166d57d9e62561ec68'],
   finalize: ['20261216010000_widget_summary_binding_finalize.sql', '40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607'],
+  blackBoxUpdatedAtInvariant: ['20261225130000_black_box_updated_at_write_invariant.sql', '936557910a9e250dfe6cb53e98fcabf0d9fab1b7fa95a42b4dce94175256389a'],
+  pushTokenCleanupFence: ['20261225140000_widget_push_token_cleanup_fence.sql', '21883aeb28968b7d880d07d7fbdac582e178f9b55ee458fbf458ec54071dabbb'],
+  offlineCommandRevision: ['20261225170000_widget_focus_offline_command_revision.sql', 'd219dfe3038f4fcf225d3fe4e05ddcaf306918197d4518fa1205bfc7a324c68f'],
+  dependencyRetry: ['20261225180000_widget_focus_dependency_retry.sql', '4a39d23beab5884dd1e89bea1f905bdcdb85c984e86300655859726e29b327b6'],
+  blackBoxOwnerRevisionDelta: ['20261225190000_black_box_owner_revision_delta.sql', '8b131e091ead17040a7c33ad15bef5be8b1f52f6978bfa947ca7c1f62db27288'],
+  bootstrapReceiptRetention: ['20261226094500_widget_bootstrap_receipt_retention_schedule.sql', 'e24ffc5368513a2c1352c9a8e1b2e51b7e6d08f9809234467221acd083cf8e9d'],
+  pushTokenAtomicFinalize: ['20261227010000_widget_summary_push_token_atomic_finalize.sql', '7ba25c32ad9ba7e60873099b1973924dee186858899665692c0b47d1371e461c'],
 } as const;
 function block(key: keyof typeof reviewed, trimTrailingNewline = false): string {
   const [name, hash] = reviewed[key];
@@ -19,12 +26,32 @@ export const reviewedOwnerHistoryGenerationFinalBlock = (): string => block('own
 export const reviewedAttachmentReleaseFinalBlock = (): string => block('release');
 
 export function stripReviewedMainAppendices(init: string): string {
-  const suffix = reviewedOwnerHistoryGenerationFinalBlock() + '\n\n' + reviewedAttachmentReleaseFinalBlock() + '\n\n' + block('rotate') + '\n\n' + block('summary') + '\n\n' + block('ticket') + '\n\n' + block('finalize', true) + '\n';
-  if (!init.endsWith(suffix)) throw new Error('Unexpected reviewed main appendix bytes/order');
-  for (const marker of ['-- BEGIN 20261213020000_widget_register_owner_history_generation.sql\n', '-- BEGIN 20261213010000_attachment_restore_hold_release.sql\n', '-- BEGIN 20261213030000_widget_rotate_receipts.sql\n', '-- BEGIN 20261213040000_widget_summary_dock_completion_filter.sql\n', '-- BEGIN 20261213050000_widget_bootstrap_tickets.sql\n', '-- BEGIN 20261216010000_widget_summary_binding_finalize.sql\n']) {
+  const suffix = reviewedOwnerHistoryGenerationFinalBlock() + '\n\n' + reviewedAttachmentReleaseFinalBlock() + '\n\n' + block('rotate') + '\n\n' + block('summary') + '\n\n' + block('ticket') + '\n\n' + block('finalize', true);
+  const postReleaseBlocks = [
+    block('blackBoxUpdatedAtInvariant', true),
+    block('pushTokenCleanupFence', true),
+    block('offlineCommandRevision', true),
+    block('dependencyRetry', true),
+    block('blackBoxOwnerRevisionDelta', true),
+    block('bootstrapReceiptRetention', true),
+    block('pushTokenAtomicFinalize', true),
+  ];
+  let withoutPostRelease = init;
+  for (const reviewedBlock of [...postReleaseBlocks].reverse()) {
+    const start = withoutPostRelease.lastIndexOf(reviewedBlock);
+    if (start < 0 || start !== withoutPostRelease.indexOf(reviewedBlock)
+      || withoutPostRelease.slice(start + reviewedBlock.length).trim().length > 0) {
+      throw new Error('Unexpected reviewed main appendix bytes/order');
+    }
+    withoutPostRelease = withoutPostRelease.slice(0, start).trimEnd();
+  }
+  if (!withoutPostRelease.endsWith(suffix)) throw new Error('Unexpected reviewed main appendix bytes/order');
+  const reviewedBlockNames = Object.values(reviewed).map(([name]) => name);
+  for (const name of reviewedBlockNames) {
+    const marker = '-- BEGIN ' + name + '\n';
     if (init.split(marker).length !== 2) throw new Error('Duplicate reviewed main appendix');
   }
-  let prefix = init.slice(0, -suffix.length);
+  let prefix = withoutPostRelease.slice(0, -suffix.length);
   const segments = [["20261210100000_external_source_links_lowercase_constraint_repair.sql", "20261211010000_connection_relation_kind.sql", "8a97e04ea76852de1e2995ccbdded5161628a34a155f377e81911a39ee977c04"], ["20261211160000_task_structure_lifecycle_claims.sql", "20261212180000_claimed_task_upsert_update_path.sql", "00277ae2dd6d7ef449c1222e73c848fcac9e15deee13d48b39b0092a1f96e156"]] as const;
   for (const [first, last, hash] of segments) {
     const start = prefix.indexOf('BEGIN;\n-- Source migration ' + first);

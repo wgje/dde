@@ -245,8 +245,8 @@ function main() {
     report.freshInitUnsafeViewPrivileges,
     [],
   );
-  expectCount(errors, 'production RPC reference sites', rpcReport.references.length, 56);
-  expectCount(errors, 'production RPC function names', rpcReport.rpcNames.length, 54);
+  expectCount(errors, 'production RPC reference sites', rpcReport.references.length, 58);
+  expectCount(errors, 'production RPC function names', rpcReport.rpcNames.length, 56);
   expectList(
     errors,
     'unresolved production RPC reference sites',
@@ -277,7 +277,7 @@ function main() {
     errors,
     'generated RPC function types missing',
     rpcReport.missingFromGeneratedTypes.length,
-    0,
+    Object.keys(manifest.freshInitRpcFunctionsAheadOfGeneratedTypes).length,
   );
 
   const unknownActiveTypeDrift = report.activeRefsMissingFromGeneratedTypes.filter(

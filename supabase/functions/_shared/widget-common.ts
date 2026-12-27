@@ -87,20 +87,18 @@ export interface WidgetRateLimitResult {
 const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SUPABASE_SERVICE_ROLE_KEY = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
 
-const ALLOWED_ORIGINS: string[] = (() => {
-  const envOrigins = Deno.env.get('ALLOWED_ORIGINS');
-  if (envOrigins) {
-    return envOrigins.split(',').map(origin => origin.trim()).filter(Boolean);
-  }
-  return [
-    'https://dde-eight.vercel.app',
-    'https://nanoflow.app',
-    'https://nanoflow.pages.dev',  // Cloudflare canonical writable origin
-    'http://localhost:3020',
-    'http://localhost:4200',
-    'http://localhost:5173',
-  ];
-})();
+const originsEnv = Deno.env.get('ALLOWED_ORIGINS');
+const configuredOrigins = originsEnv
+  ? originsEnv.split(',').map(origin => origin.trim()).filter(Boolean)
+  : undefined;
+const pagesOrigins = configuredOrigins ?? [
+  'https://nanoflow.app',
+  'https://nanoflow.pages.dev',
+  'http://localhost:3020',
+  'http://localhost:4200',
+  'http://localhost:5173',
+];
+const ALLOWED_ORIGINS = configuredOrigins ?? ['https://dde-eight.vercel.app', ...pagesOrigins];
 
 const VERCEL_PREVIEW_PREFIX = 'dde-';
 const ALLOW_PREVIEW_ORIGINS = Deno.env.get('ALLOW_PREVIEW_ORIGINS') === 'true';
@@ -562,7 +560,11 @@ export type WidgetTelemetryEvent =
   | 'widget_account_switch_cleanup'
   | 'widget_sw_activate_refresh'
   | 'widget_push_dirty_sent'
-  | 'widget_push_dirty_dropped';
+  | 'widget_push_dirty_dropped'
+  | 'widget_notify_throttle_persist_failed'
+  | 'widget_notify_throttle_release_failed'
+  | 'widget_notify_access_token_refreshed'
+  | 'widget_notify_access_token_refresh_failed';
 
 export interface WidgetTelemetryDetail {
   platform?: WidgetPlatform | null;
@@ -641,24 +643,30 @@ export function serviceNotConfiguredPayload(): { error: string; code: 'SERVICE_N
 export function getCorsHeaders(
   origin: string | null,
   allowedMethods = 'GET, POST, OPTIONS',
+  previewPolicy: 'legacy' | 'pages' = 'legacy',
 ): Record<string, string> {
+  const allowedOrigins = previewPolicy === 'pages' ? pagesOrigins : ALLOWED_ORIGINS;
   let isAllowed = false;
   if (origin) {
-    if (ALLOWED_ORIGINS.includes(origin)) {
+    if (allowedOrigins.includes(origin)) {
       isAllowed = true;
     } else {
       try {
         const parsed = new URL(origin);
         // Vercel 预览
-        if (ALLOW_PREVIEW_ORIGINS
+        if (previewPolicy === 'legacy' && ALLOW_PREVIEW_ORIGINS
           && parsed.protocol === 'https:'
           && parsed.hostname.startsWith(VERCEL_PREVIEW_PREFIX)
           && parsed.hostname.endsWith('.vercel.app')) {
           isAllowed = true;
         }
         // Cloudflare Pages PR preview：*.nanoflow.pages.dev
+        const pagesSuffix = '.nanoflow.pages.dev';
+        const previewLabel = parsed.hostname.slice(0, -pagesSuffix.length);
+        const singlePreviewOrigin = parsed.origin === origin && !!previewLabel && !previewLabel.includes('.');
         if (!isAllowed && ALLOW_PREVIEW_ORIGINS && parsed.protocol === 'https:'
-          && parsed.hostname.endsWith('.nanoflow.pages.dev')) {
+          && parsed.hostname.endsWith(pagesSuffix)
+          && (previewPolicy === 'legacy' || singlePreviewOrigin)) {
           isAllowed = true;
         }
       } catch {
@@ -668,7 +676,7 @@ export function getCorsHeaders(
   }
 
   return {
-    'Access-Control-Allow-Origin': isAllowed ? origin! : ALLOWED_ORIGINS[0],
+    'Access-Control-Allow-Origin': isAllowed ? origin! : allowedOrigins[0],
     'Access-Control-Allow-Headers': buildSupabaseCorsAllowHeaders(),
     'Access-Control-Allow-Methods': allowedMethods,
     'Vary': 'Origin',
@@ -965,6 +973,26 @@ export async function loadWidgetLimits(
 ): Promise<WidgetLimits> {
   const value = await readAppConfigValue(client, 'widget_limits');
   return normalizeLimits(value);
+}
+
+export async function loadWidgetSummaryConfig(
+  client: SupabaseAdminClient,
+): Promise<{ capabilities: WidgetCapabilityConfig; limits: WidgetLimits }> {
+  const { data, error } = await client
+    .from('app_config')
+    .select<{ key: string; value: unknown }[]>('key,value')
+    .in('key', ['widget_capabilities', 'widget_limits']);
+
+  if (error) {
+    // Keep the independent read and default behavior when the combined query fails.
+    const [capabilities, limits] = await Promise.all([loadWidgetCapabilities(client), loadWidgetLimits(client)]);
+    return { capabilities, limits };
+  }
+
+  return {
+    capabilities: normalizeCapabilities(data?.find(row => row.key === 'widget_capabilities')?.value ?? null),
+    limits: normalizeLimits(data?.find(row => row.key === 'widget_limits')?.value ?? null),
+  };
 }
 
 export async function consumeWidgetRateLimit(

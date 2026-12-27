@@ -91,9 +91,13 @@ export class WorkspaceShellAndroidWidgetBootstrapController {
     return this.completionController.isAwaitingCallback?.(bootstrapRequest) === true;
   }
 
+  clearAwaitingCallback(): void {
+    this.completionController.clearAwaitingCallback?.();
+  }
+
   /** The user explicitly dismissed the pending callback: release the durable request. */
   settleCallbackHandoff(): void {
-    this.completionController.clearAwaitingCallback?.();
+    this.clearAwaitingCallback();
     this.captureController.clearCompletedBootstrapState();
   }
 

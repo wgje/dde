@@ -7,7 +7,10 @@
     "widget_devices_legacy_retired": "The linked generated-type snapshot still contains the upgrade-only widget-device archive table intentionally omitted from fresh-init.",
     "widget_instances_legacy_retired": "The linked generated-type snapshot still contains the upgrade-only widget-instance archive table intentionally omitted from fresh-init."
   },
-  "freshInitAheadOfGeneratedTypes": {},
+  "freshInitAheadOfGeneratedTypes": {
+    "black_box_sync_changes": "The owner revision change feed is present in the forward candidate and fresh-init. The linked production schema has not deployed this migration, so its generated types do not include the table yet.",
+    "black_box_sync_heads": "The owner revision head table is present in the forward candidate and fresh-init. The linked production schema has not deployed this migration, so its generated types do not include the table yet."
+  },
   "freshInitColumnsAheadOfGeneratedTypes": {},
   "migrationReplayColumnsAheadOfFreshInit": {},
   "generatedTypeColumnsAheadOfFreshInit": {},
@@ -20,6 +23,9 @@
   "freshInitRequiredInsertAheadOfGeneratedTypes": {},
   "migrationReplayRequiredInsertAheadOfFreshInit": {},
   "freshInitRequiredInsertAheadOfMigrationReplay": {},
-  "freshInitRpcFunctionsAheadOfGeneratedTypes": {},
+  "freshInitRpcFunctionsAheadOfGeneratedTypes": {
+    "clear_widget_push_tokens_if_current": "The service-only cleanup RPC is staged in fresh-init and forward migration. The linked type snapshot reflects production until that migration is applied and the types are regenerated.",
+    "finalize_widget_summary_binding_v2": "The service-only atomic push-token finalizer is staged in fresh-init and the forward migration. The linked type snapshot reflects production until that migration is applied and the types are regenerated."
+  },
   "migrationReplayColumnsMissingFromFreshInit": {}
 }

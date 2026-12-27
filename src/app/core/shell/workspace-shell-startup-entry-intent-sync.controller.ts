@@ -137,5 +137,6 @@ function areSameStartupEntryIntent(
     && left.intent === right.intent
     && left.rawIntent === right.rawIntent
     && left.widgetGateEntryId === right.widgetGateEntryId
+    && left.widgetFocusSessionId === right.widgetFocusSessionId
     && left.androidWidgetBootstrap === right.androidWidgetBootstrap;
 }

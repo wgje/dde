@@ -83,20 +83,28 @@ describe('widget focus action durable receipt candidate', () => {
     expect(edge).toContain('p_expected_updated_at: session.updated_at');
     expect(edge).toContain('p_next_session_state: actionResult.snapshot');
     expect(edge).toContain('operationId');
-    expect(edge).toContain('if (operationId)');
+    expect(edge).toContain("'OPERATION_ID_REQUIRED'");
     expect(edge).toContain('loadDevice(client, token)');
-    expect(edge).toContain('loadLatestActiveFocusSession(client, device.user_id)');
+    expect(edge).toContain('loadActiveFocusSessionById(client, device.user_id, requestedFocusSessionId)');
+    expect(edge).toContain("'AMBIGUOUS_ACTIVE_SESSION'");
     expect(migration).toContain("focus.updated_at = p_expected_updated_at");
     expect(migration).toContain("task.updated_at = v_task_base_updated_at");
     expect(migration).toContain("project.owner_id = p_user_id");
   });
 
-  it('keeps legacy callers on the existing response-compatible CAS path', () => {
+  it('routes inspection and mutation through the same durable RPC without direct receipt reads', () => {
     const edge = read(edgePath);
-    expect(edge).toContain('if (operationId) {');
-    expect(edge).toContain(".from('focus_sessions')");
-    expect(edge).toContain(".eq('updated_at', session.updated_at)");
-    expect(edge).toContain("errorResponse(responseHeaders, 409, 'FOCUS_SESSION_CHANGED', 'Focus session changed before update')");
-    expect(edge).toContain('return jsonResponse(');
+    expectOrder(edge, [
+      "'OPERATION_ID_REQUIRED'",
+      'const replayProbe = await client.rpc',
+      'p_apply: false',
+      'const { receiptFocusSessionId, ...replay }',
+      'if (requestedFocusSessionId && replay.ok === true)',
+      'const inspectionSuccess =',
+      'const rpcResult = await client.rpc',
+      'p_apply: true',
+    ]);
+    expect(edge).not.toContain(".from('widget_focus_action_receipts')");
+    expect(edge).not.toContain(".from('tasks')");
   });
 });

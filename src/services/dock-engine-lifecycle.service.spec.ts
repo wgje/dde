@@ -221,6 +221,41 @@ describe('DockEngineLifecycleService', () => {
     TestBed.resetTestingModule();
   });
 
+  it('does not give restored Focus state a new write timestamp when effects flush after restore', async () => {
+    const context = createContext('user-a');
+    const restored = {
+      ...context.exportSnapshot(),
+      entries: [createDockEntry()],
+      focusMode: true,
+    };
+    vi.mocked(context.restoreSnapshot).mockImplementation(snapshot => {
+      context.entries.set(snapshot.entries);
+      context.focusMode.set(snapshot.focusMode);
+      context.__setPersistenceDeps([snapshot.entries, snapshot.focusMode]);
+    });
+    mockSnapshotPersistence.restoreLocalSnapshot.mockResolvedValueOnce(restored);
+    service.init(context);
+    TestBed.runInInjectionContext(() => service.registerEffects());
+    await flushEffects();
+    vi.mocked(context.setSnapshotSavedAt).mockClear();
+    mockCloudSync.scheduleCloudPush.mockClear();
+
+    await service.restoreLocalSnapshot('user-a');
+    await flushEffects();
+
+    expect(context.entries()).toEqual(restored.entries);
+    expect(context.setSnapshotSavedAt).not.toHaveBeenCalled();
+    expect(mockCloudSync.scheduleCloudPush).not.toHaveBeenCalled();
+
+    context.entries.update(entries => entries.map(entry => ({ ...entry, title: 'Local edit' })));
+    context.__setPersistenceDeps([context.entries(), context.focusMode()]);
+    await flushEffects();
+
+    expect(context.setSnapshotSavedAt).toHaveBeenCalledTimes(1);
+    expect(mockCloudSync.scheduleCloudPush).toHaveBeenCalledWith('user-a',
+      expect.objectContaining({ entries: [expect.objectContaining({ title: 'Local edit' })] }));
+  });
+
   it('restoreLocalSnapshot 开始前应取消旧的 cloud sync timers', async () => {
     service.init(createContext('user-b'));
 
@@ -250,6 +285,36 @@ describe('DockEngineLifecycleService', () => {
 
     expect(mockCloudSync.seedFocusModeBaseline).toHaveBeenCalledWith('user-b', restoredSnapshot);
     expect(context.restoreSnapshot).toHaveBeenCalledWith(restoredSnapshot);
+  });
+
+  it('refreshes Focus once on foreground reconnect for the confirmed snapshot owner', () => {
+    const context = createContext('user-a');
+    service.init(context);
+    service.registerDestroyCleanup(() => undefined);
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    try {
+      service.registerVisibilityListener();
+      service.registerVisibilityListener();
+      window.dispatchEvent(new Event('online'));
+      expect(mockCloudSync.scheduleCloudPull.mock.calls).toEqual([['user-a', true]]);
+
+      context.restoringSnapshot.set(true);
+      window.dispatchEvent(new Event('online'));
+      context.restoringSnapshot.set(false);
+      context.setCurrentSnapshotUserId('old-owner');
+      window.dispatchEvent(new Event('online'));
+      context.setCurrentSnapshotUserId('user-a');
+      visibility.mockReturnValue('hidden');
+      window.dispatchEvent(new Event('online'));
+      expect(mockCloudSync.scheduleCloudPull).toHaveBeenCalledOnce();
+
+      visibility.mockReturnValue('visible');
+      TestBed.resetTestingModule();
+      window.dispatchEvent(new Event('online'));
+      expect(mockCloudSync.scheduleCloudPull).toHaveBeenCalledOnce();
+    } finally {
+      visibility.mockRestore();
+    }
   });
 
   it('重复注册 visibility listener 时一次恢复只应调度一次 cloud pull', () => {

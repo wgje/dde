@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, readdirSync } from 'node:fs';
+import { mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -261,6 +262,52 @@ describe('2026-12-01 migration forward-plan provenance', () => {
       expect(pending.some((error: string) => error.includes(`${name.slice(0, 14)}:${name.slice(15, -4)}`))).toBe(false);
     }
     expect(result.report.ledgerSnapshot.rowCount).toBe(december7BeforeSnapshot.rowCount);
+  });
+
+  it('requires exact archive bytes and a matching statement digest for observed production-only rows', () => {
+    const entry = currentAliases.productionOnly.find((candidate: { version: string }) =>
+      candidate.version === '20261217132257');
+    expect(entry).toBeDefined();
+    const identity = { version: entry.version, name: entry.name };
+    const rows = [...currentSnapshot.rows, identity];
+    const archiveRoot = mkdtempSync(path.join(tmpdir(), 'nanoflow-ledger-archive-'));
+    const fixturePath = path.join(archiveRoot, 'ledger.json');
+    const aliasesPath = path.join(archiveRoot, 'aliases.json');
+    const validateFixture = (statementSha256: string, archivePath = entry.archivePath) => {
+      writeFileSync(fixturePath, JSON.stringify({
+        ...currentSnapshot,
+        rows,
+        rowCount: rows.length,
+        canonicalRowsSha256: guard.canonicalRowsSha256(rows),
+        sourceEvidence: { ...currentSnapshot.sourceEvidence, resultRowCount: rows.length },
+        statementDigests: [...currentSnapshot.statementDigests, {
+          ...identity, statement_count: 1, joined_lf_sha256: statementSha256,
+        }],
+      }));
+      writeFileSync(aliasesPath, JSON.stringify({
+        ...currentAliases,
+        productionOnly: currentAliases.productionOnly.map((candidate: { version: string }) =>
+          candidate.version === identity.version ? { ...entry, archivePath } : candidate),
+      }));
+      return guard.validate({
+        root, manifest: path.join(root, 'scripts/migration-dry-run-manifest.json'),
+        aliasManifest: aliasesPath, ledgerSnapshot: fixturePath, currentTargetSha: currentTarget, now,
+      }).errors as string[];
+    };
+
+    try {
+      const pair = identity.version + ':' + identity.name;
+      expect(validateFixture(entry.statementSha256).filter(error => error.includes(pair))).toEqual([]);
+      expect(validateFixture('0'.repeat(64))).toContain('migration-ledger-archive-statement-mismatch:' + pair);
+      expect(validateFixture(entry.statementSha256, 'supabase/migrations/archive/missing.sql'))
+        .toContain('migration-ledger-archive-unavailable:' + pair);
+      expect(validateFixture(entry.statementSha256, 'supabase/migrations/archive/../../../../outside.sql'))
+        .toContain('migration-ledger-archive-declaration-invalid:' + pair);
+    } finally {
+      unlinkSync(fixturePath);
+      unlinkSync(aliasesPath);
+      rmdirSync(archiveRoot);
+    }
   });
 
   it('keeps the current generic report red only for locally unapplied sources', () => {

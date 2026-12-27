@@ -4,9 +4,9 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const initPath = 'scripts/init-supabase.sql';
-const replayPath = 'supabase/migrations/20260421054415_widget_notify_webhook_if_elsif_fix.sql';
+const replayPath = 'supabase/migrations/20261225150000_widget_focus_notify_semantic_change.sql';
 const functionName = 'public.invoke_widget_notify_webhook';
-const finalMarker = '-- FINAL CONVERGENCE: 20260421054415 widget notify webhook timeout and payload parity';
+const finalMarker = '-- FINAL CONVERGENCE: 20261225150000 widget notify semantic Focus change';
 const limitsMarker = '-- [MIGRATION] 20260413121000_widget_notify_limits_backfill.sql';
 const nextAnchor = '-- Sync protocol / disaster-recovery final-state overlay (2026-06-06)';
 const revokeStatement = 'REVOKE ALL ON FUNCTION public.invoke_widget_notify_webhook() FROM PUBLIC, anon, authenticated;';
@@ -175,6 +175,8 @@ describe('widget notify webhook fresh-init parity', () => {
     ));
     expect(normalized).toContain(normalizeSql("'x-widget-webhook-signature', v_signature"));
     expect(normalized).toContain(normalizeSql('body := v_payload'));
+    expect(normalized).toContain(normalizeSql("jsonb_build_object('widget_focus_changed', true)"));
+    expect(normalized).toContain(normalizeSql('public.widget_focus_notify_projection(NEW.session_state)'));
     expect(normalized).toContain(normalizeSql('timeout_milliseconds := 30000'));
   });
 });

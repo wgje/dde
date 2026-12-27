@@ -3,6 +3,7 @@ import { type BlackBoxEntry } from '../models/focus';
 import { blackBoxEntriesMap, setBlackBoxEntries, updateBlackBoxEntry } from '../state/focus-stores';
 import { supabaseErrorToError } from '../utils/supabase-error';
 import { createSyncOperationId } from '../utils/sync-operation-id';
+import { compareLwwTimestamp } from '../utils/timestamp-order';
 import { isValidUUID } from '../utils/validation';
 import { hasEquivalentEntryState as hasEquivalentEntryStatePure } from './black-box-entry-equivalence';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
@@ -14,7 +15,7 @@ import {
   type BlackBoxLocalHydrationLogEvent,
 } from './black-box-sync-local-hydration.helpers';
 import { BlackBoxSyncQueueRealtimeLayer } from './black-box-sync-queue-realtime.service';
-import { type BlackBoxMergeMode, type BlackBoxSupabaseClient, type IDBBlackBoxEntry, type LoadBlackBoxLocalOptions } from './black-box-sync.types';
+import { BlackBoxRemoteMergeSupersededError, type BlackBoxMergeMode, type BlackBoxRemoteMergeGuard, type BlackBoxSupabaseClient, type IDBBlackBoxEntry, type LoadBlackBoxLocalOptions } from './black-box-sync.types';
 import { trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restore-writer-quiescence-tracker';
 
 type PersistedBlackBoxEntry = Omit<IDBBlackBoxEntry, '_localVersion'> & {
@@ -34,7 +35,7 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
     updateVisibleEntry: entry => updateBlackBoxEntry(entry),
   });
 
-  async saveToLocal(entry: BlackBoxEntry): Promise<void> {
+  async saveToLocal(entry: BlackBoxEntry, remoteMerge?: BlackBoxRemoteMergeGuard): Promise<void> {
     if (!this.db) {
       await this.initIndexedDB();
     }
@@ -78,16 +79,33 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
         const existing = result
           ? (({ _localVersion: _localVersion, ...rest }) => rest)(result)
           : null;
+        if (remoteMerge && (!remoteMerge.isCurrent() || !this.matchesRemoteMergeSnapshot(entry.userId, existing, remoteMerge.expected))) {
+          settle('reject', new BlackBoxRemoteMergeSupersededError());
+          tx.abort();
+          return;
+        }
         putEntry(this.hydrateBlankContentFromSource(entry, existing, 'local-idb'));
       };
       existingRequest.onerror = () => {
-        if (this.isBlankOrMissingContent(entry.content)) {
+        if (remoteMerge || this.isBlankOrMissingContent(entry.content)) {
           settle('reject', existingRequest.error ?? new Error('Unable to read existing BlackBox entry before blank-content write'));
           return;
         }
         putEntry(entry);
       };
     }));
+  }
+
+  private matchesRemoteMergeSnapshot(
+    owner: string,
+    persisted: BlackBoxEntry | null,
+    expected: BlackBoxEntry | null,
+  ): boolean {
+    if (!persisted || !expected) return persisted === expected;
+    return persisted.userId === owner && expected.userId === owner
+      && persisted.syncStatus === expected.syncStatus
+      && compareLwwTimestamp(persisted.updatedAt, expected.updatedAt) === 0
+      && this.hasEquivalentEntryState(persisted, expected);
   }
 
   /**
@@ -439,7 +457,7 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
     source: BlackBoxEntry | null | undefined,
     sourceLabel: 'latest-local' | 'server-preflight' | 'local-merge' | 'local-idb',
   ): BlackBoxEntry {
-    if (!this.isBlankOrMissingContent(entry.content) || !this.hasMeaningfulContent(source?.content)) {
+    if (source?.userId !== entry.userId || !this.isBlankOrMissingContent(entry.content) || !this.hasMeaningfulContent(source.content)) {
       return entry;
     }
 
@@ -530,11 +548,7 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
     sourcePendingEntries?: BlackBoxEntry[],
     mergeMode: BlackBoxMergeMode = 'remote-pull',
   ): Promise<void> {
-    if (!client) {
-      return;
-    }
-
-    if (!this.canStartPendingReconciliation(expectedUserId, expectedRealtimeGeneration)) {
+    if (!client || !this.canStartPendingReconciliation(expectedUserId, expectedRealtimeGeneration)) {
       return;
     }
 
@@ -546,13 +560,15 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
     const pendingIds = pendingEntries.map(entry => entry.id);
     const batchSize = 50;
     const sourcePendingEntryMap = sourcePendingEntries ? new Map(sourcePendingEntries.map(entry => [entry.id, entry])) : null;
+    const generation = expectedRealtimeGeneration ?? this.realtimeSubscriptionGeneration;
+    const isCurrent = () => this.isExpectedRealtimeContextCurrent(expectedUserId, generation);
 
     this.logger.debug('黑匣子存在 pending 本地条目，开始按 ID 对账远端权威状态', {
       pendingCount: pendingIds.length,
     });
 
     for (let offset = 0; offset < pendingIds.length; offset += batchSize) {
-      if (!this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)) {
+      if (!isCurrent()) {
         this.logger.info('黑匣子 pending 对账中止：Realtime 订阅上下文已变化');
         return;
       }
@@ -563,7 +579,7 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
       }
 
       for (const row of rows) {
-        if (!this.isExpectedRealtimeContextCurrent(expectedUserId, expectedRealtimeGeneration)) {
+        if (!isCurrent()) {
           this.logger.info('黑匣子 pending 对账停止写入：Realtime 订阅上下文已变化');
           return;
         }
@@ -574,6 +590,7 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
           preferRemoteForSyncedLocalDuringPull,
           repairingFutureCursor,
           mergeMode,
+          isCurrent,
         );
       }
     }
@@ -622,34 +639,55 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
     }
 
     const { data, error } = await inQuery('id', batchIds) as { data: unknown[] | null; error: unknown };
-    if (!error) {
-      return data ?? [];
+    if (error) {
+      const enhanced = supabaseErrorToError(error);
+      this.logger.warn('黑匣子 pending 对账失败，保留本地 pending 状态', {
+        message: enhanced.message,
+        batchSize: batchIds.length,
+      });
+      return null;
     }
 
-    const enhanced = supabaseErrorToError(error);
-    this.logger.warn('黑匣子 pending 对账失败，保留本地 pending 状态', {
-      message: enhanced.message,
-      batchSize: batchIds.length,
-    });
-    return null;
+    const rows = data ?? [];
+    const requestedIds = new Set(batchIds);
+    if (!Array.isArray(rows) || !rows.every(row => typeof row === 'object' && row !== null
+      && 'user_id' in row && row.user_id === expectedUserId
+      && 'id' in row && typeof row.id === 'string' && requestedIds.delete(row.id))) {
+      this.logger.warn('黑匣子 pending 对账响应超出账号或条目范围，保留本地 pending 状态', {
+        batchSize: batchIds.length,
+      });
+      return null;
+    }
+    return rows;
   }
 
-  protected async reconcilePendingRemoteRow(
+  private async reconcilePendingRemoteRow(
     row: unknown,
     sourcePendingEntryMap: Map<string, BlackBoxEntry> | null,
     preferRemoteForSyncedLocalDuringPull: boolean,
     repairingFutureCursor: boolean,
     mergeMode: BlackBoxMergeMode,
+    isCurrent: () => boolean,
   ): Promise<void> {
-    const remoteEntry = this.mapRowToEntry(row as Record<string, unknown>);
-    const localEntry = sourcePendingEntryMap?.get(remoteEntry.id) ?? blackBoxEntriesMap().get(remoteEntry.id);
+    let remoteEntry: BlackBoxEntry;
+    try {
+      remoteEntry = this.mapRowToEntry(row as Record<string, unknown>);
+    } catch (error) {
+      this.logger.warn('黑匣子远端记录无法对账，保留本地待同步状态', {
+        reason: error instanceof Error ? error.message : 'invalid-remote-entry',
+      });
+      return;
+    }
+    const visible = blackBoxEntriesMap().get(remoteEntry.id);
+    const localEntry = visible ?? sourcePendingEntryMap?.get(remoteEntry.id);
     if (localEntry?.syncStatus === 'pending' && this.hasEquivalentEntryState(localEntry, remoteEntry)) {
-      await this.saveToLocal(remoteEntry);
-      updateBlackBoxEntry(remoteEntry);
+      const canPublish = () => isCurrent() && blackBoxEntriesMap().get(remoteEntry.id) === visible;
+      await this.saveToLocal(remoteEntry, { expected: localEntry, isCurrent: canPublish });
+      if (canPublish()) updateBlackBoxEntry(remoteEntry);
       return;
     }
 
-    await this.mergeWithLocal(remoteEntry, preferRemoteForSyncedLocalDuringPull, repairingFutureCursor, mergeMode);
+    await this.mergeWithLocal(remoteEntry, preferRemoteForSyncedLocalDuringPull, repairingFutureCursor, mergeMode, isCurrent);
   }
 
   /**
@@ -665,11 +703,20 @@ export abstract class BlackBoxSyncLocalLayer extends BlackBoxSyncQueueRealtimeLa
   }
 
   async withLocalRestoreDatabase<T>(
-    operation: (db: IDBDatabase, storeName: string) => Promise<T>,
+    operation: (db: IDBDatabase, storeName: string, metadataStoreName: string) => Promise<T>,
   ): Promise<T> {
     if (!this.db) await this.initIndexedDB();
     if (!this.db) throw new Error('Black Box IndexedDB is unavailable');
-    return await operation(this.db, this.STORE_NAME);
+    return await operation(this.db, this.STORE_NAME, this.SYNC_METADATA_STORE);
+  }
+
+  invalidateLocalRestoreSyncCursor(ownerUserId: string): void {
+    if (this.currentSyncUserId !== ownerUserId) return;
+    this.lastSyncCursor = null;
+    this.lastSyncCursorGeneration = null;
+    this.lastSyncTime = null;
+    this.lastPullTime = 0;
+    this.lastResumePullAt = 0;
   }
 
   protected readAllLocalEntries(): Promise<BlackBoxEntry[]> {

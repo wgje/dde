@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { AUTH_CONFIG } from '../config/auth.config';
 import { createWidgetBootstrapSessionBridge } from './widget-bootstrap-session';
 
-function fakeClient(session: { user?: { id?: string | null } } | null, error: unknown = null) {
+type FakeSession = { user?: { id?: string | null }; access_token?: string };
+
+function fakeClient(session: FakeSession | null, error: unknown = null) {
   const authChange = createAuthChangeChannel();
   const unsubscribe = vi.fn();
   return {
@@ -15,11 +18,11 @@ function fakeClient(session: { user?: { id?: string | null } } | null, error: un
       },
     },
     unsubscribe,
-    emit: (next: { user?: { id?: string | null } } | null) => authChange.emit(null, next),
+    emit: (next: FakeSession | null, event: unknown = null) => authChange.emit(event, next),
   };
 }
 
-type AuthChangeCallback = (event: unknown, next: { user?: { id?: string | null } } | null) => void;
+type AuthChangeCallback = (event: unknown, next: FakeSession | null) => void;
 
 function createAuthChangeChannel() {
   const callbacks: AuthChangeCallback[] = [];
@@ -27,7 +30,7 @@ function createAuthChangeChannel() {
     register(callback: AuthChangeCallback): void {
       callbacks.push(callback);
     },
-    emit(event: unknown, next: { user?: { id?: string | null } } | null): void {
+    emit(event: unknown, next: FakeSession | null): void {
       const callback = callbacks[0];
       if (!callback) throw new Error('auth callback not registered');
       callback(event, next);
@@ -46,6 +49,83 @@ function deferred<T>() {
 }
 
 describe('widget bootstrap minimal session bridge', () => {
+  it('keeps the same login revision through token refresh and invalidates it across sign-out and relogin', async () => {
+    const owner = { user: { id: 'owner-a' }, access_token: 'initial-token' };
+    const fake = fakeClient(owner);
+    const bridge = createWidgetBootstrapSessionBridge({ clientAsync: vi.fn(async () => fake.client as never) });
+    await bridge.start();
+    const initialRevision = bridge.readLoginRevision();
+
+    const refreshed = { ...owner, access_token: 'refreshed-token' };
+    fake.emit(refreshed, 'TOKEN_REFRESHED');
+    fake.emit(refreshed, 'SIGNED_IN');
+    expect(bridge.readLoginRevision()).toBe(initialRevision);
+    fake.emit({ ...owner, access_token: 'new-login-token' }, 'SIGNED_IN');
+    expect(bridge.readLoginRevision()).toBeGreaterThan(initialRevision);
+    const beforeSignOut = bridge.readLoginRevision();
+    fake.emit(null, 'SIGNED_OUT');
+    fake.emit(owner, 'SIGNED_IN');
+    expect(bridge.currentUserId()).toBe('owner-a');
+    expect(bridge.readLoginRevision()).toBeGreaterThan(beforeSignOut);
+    bridge.dispose();
+  });
+
+  it('leaves loading when the official session read stalls and accepts a newer auth event', async () => {
+    vi.useFakeTimers();
+    const fake = fakeClient(null);
+    const read = deferred<Awaited<ReturnType<typeof fake.client.auth.getSession>>>();
+    fake.client.auth.getSession.mockReturnValueOnce(read.promise);
+    const onStartupTimeout = vi.fn();
+    const bridge = createWidgetBootstrapSessionBridge(
+      { clientAsync: vi.fn(async () => fake.client as never) }, undefined, onStartupTimeout,
+    );
+    try {
+      const startup = bridge.start();
+      await vi.advanceTimersByTimeAsync(AUTH_CONFIG.SESSION_CHECK_TIMEOUT);
+      expect(bridge.sessionUnavailable()).toBe(true);
+      expect(bridge.sessionInitialized()).toBe(true);
+      expect(bridge.currentUserId()).toBeNull();
+      await startup;
+
+      expect(onStartupTimeout.mock.calls).toEqual([['session-read']]);
+      fake.emit({ user: { id: 'current-owner' } }, 'SIGNED_IN');
+      read.resolve({ data: { session: { user: { id: 'stale-owner' } } }, error: null });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.currentUserId()).toBe('current-owner');
+      expect(bridge.sessionUnavailable()).toBe(false);
+    } finally {
+      bridge.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it('recovers when Supabase client initialization completes after the startup deadline', async () => {
+    vi.useFakeTimers();
+    const fake = fakeClient({ user: { id: 'current-owner' } });
+    const pendingClient = deferred<typeof fake.client>();
+    const onStartupTimeout = vi.fn();
+    const bridge = createWidgetBootstrapSessionBridge(
+      { clientAsync: vi.fn(() => pendingClient.promise as never) }, undefined, onStartupTimeout,
+    );
+    try {
+      const startup = bridge.start();
+      await vi.advanceTimersByTimeAsync(AUTH_CONFIG.SESSION_CHECK_TIMEOUT);
+      expect(bridge.sessionUnavailable()).toBe(true);
+      expect(bridge.currentUserId()).toBeNull();
+      await startup;
+
+      expect(onStartupTimeout.mock.calls).toEqual([['client-initialization']]);
+      pendingClient.resolve(fake.client);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(bridge.currentUserId()).toBe('current-owner');
+      expect(bridge.sessionUnavailable()).toBe(false);
+      expect(fake.client.auth.onAuthStateChange).toHaveBeenCalledOnce();
+    } finally {
+      bridge.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it('reads one official Supabase session without exposing a token', async () => {
     const fake = fakeClient({ user: { id: '  synthetic-owner  ' } } as never);
     const onChange = vi.fn();

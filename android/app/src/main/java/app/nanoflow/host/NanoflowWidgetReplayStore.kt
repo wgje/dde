@@ -111,6 +111,20 @@ internal class NanoflowWidgetReplayStore(
     readLocked(context.widgetDataStore.data.first())
   }
 
+  internal fun hasUnsettledFocusAction(snapshot: Preferences, scope: WidgetFocusPickerScope): Boolean =
+    try {
+      readLocked(snapshot).any { event ->
+        event.kind == "focus-action" && isReplayable(event.status) &&
+          event.appWidgetId == scope.appWidgetId && event.ownerDeviceId == scope.binding.deviceId &&
+          event.bindingGeneration == scope.binding.bindingGeneration &&
+          (event.appWidgetInstanceId == null || event.appWidgetInstanceId == scope.instanceId)
+      }
+    } catch (_: IllegalStateException) {
+      // A damaged live journal cannot prove that the widget is safe to switch.
+      NanoflowWidgetTelemetry.warn("widget_focus_selection_replay_unreadable")
+      true
+    }
+
   suspend fun persist(event: NanoflowWidgetReplayEvent) = mutex.withLock {
     ensureLegacyArchiveMigratedLocked()
     archiveInactiveAndNeedsReviewLocked(event.ownerDeviceId, event.bindingGeneration)
@@ -256,7 +270,7 @@ internal class NanoflowWidgetReplayStore(
       left.delta == right.delta && left.gateAction == right.gateAction && left.entryId == right.entryId &&
       left.focusAction == right.focusAction && left.taskId == right.taskId && left.waitMinutes == right.waitMinutes && left.targetIndex == right.targetIndex &&
       left.ownerDeviceId == right.ownerDeviceId && left.bindingGeneration == right.bindingGeneration &&
-      left.appWidgetInstanceId == right.appWidgetInstanceId
+      left.appWidgetInstanceId == right.appWidgetInstanceId && left.focusSessionId == right.focusSessionId
 
   private fun isReplayable(status: String): Boolean = status == "pending" || status == "processing" || status == "failed"
 

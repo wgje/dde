@@ -1,12 +1,12 @@
-import type {
-  OfflineAuditRecord,
-  OfflineCommandRecord,
-  OfflineCommandReplayQuarantineEvidence,
-  OfflineCommandReplayUpdate,
-  OfflineCommandStore,
-  OfflineCommandStoreCommandStatus,
+import {
+  OFFLINE_COMMAND_STORE_SCHEMA_VERSION,
+  type OfflineAuditRecord,
+  type OfflineCommandRecord,
+  type OfflineCommandReplayQuarantineEvidence,
+  type OfflineCommandReplayUpdate,
+  type OfflineCommandStore,
+  type OfflineCommandStoreCommandStatus,
 } from '../../../../services/sync/offline-command-store';
-import { OFFLINE_COMMAND_STORE_SCHEMA_VERSION } from '../../../../services/sync/offline-command-store';
 import type { OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
 import {
   replayOfflineSyncCommand,

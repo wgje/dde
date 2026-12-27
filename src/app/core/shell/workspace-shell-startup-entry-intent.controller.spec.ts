@@ -114,6 +114,25 @@ describe('WorkspaceShellStartupEntryIntentController', () => {
     expect(refreshFocusSessionFromCloud).toHaveBeenCalledWith('user-1');
   });
 
+  it('waits for readiness and invalidates a superseded widget Focus target', () => {
+    const { controller, refreshFocusSessionFromCloud, setApplicationReady, setRouteUrl } = createController();
+    const first = '10000000-0000-4000-8000-000000000000';
+    const second = '20000000-0000-4000-8000-000000000000';
+    const intent = widgetWorkspaceIntent();
+    controller.primeWidgetWorkspaceGateSync({ ...intent, widgetFocusSessionId: first });
+    expect(refreshFocusSessionFromCloud).not.toHaveBeenCalled();
+    setApplicationReady(true);
+    controller.flushWidgetWorkspaceGateRecheck();
+    controller.flushWidgetWorkspaceGateRecheck();
+    expect(refreshFocusSessionFromCloud).toHaveBeenCalledExactlyOnceWith('user-1', expect.objectContaining({ sessionId: first }));
+    const firstGuard = refreshFocusSessionFromCloud.mock.calls[0][1] as { isCurrent: () => boolean };
+    expect(firstGuard.isCurrent()).toBe(true);
+    setRouteUrl('/projects/project-2?entry=widget&intent=open-workspace');
+    controller.primeWidgetWorkspaceGateSync({ ...intent, widgetFocusSessionId: second });
+    expect(firstGuard.isCurrent()).toBe(false);
+    expect(refreshFocusSessionFromCloud).toHaveBeenLastCalledWith('user-1', expect.objectContaining({ sessionId: second }));
+  });
+
   it('isolates widget workspace gate cloud refresh failures during priming', async () => {
     const {
       controller,

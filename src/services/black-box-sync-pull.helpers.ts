@@ -1,4 +1,5 @@
 import type { BlackBoxEntry } from '../models/focus';
+import { compareLwwTimestamp } from '../utils/timestamp-order';
 import {
   createSafeBlackBoxKeysetFilter,
   isBlackBoxCursorRow,
@@ -60,15 +61,6 @@ export interface BlackBoxCursorWindowProbe {
     localCursor: string;
     remoteWatermark: string;
   };
-}
-
-export interface BlackBoxWatermarkFastPathInput {
-  remoteWatermark: string | null;
-  remoteMs: number;
-  localMs: number;
-  effectiveLastSync: string;
-  lastSyncCursorId: string | undefined;
-  pendingEntriesNeedRemoteReconciliation: boolean;
 }
 
 export interface BlackBoxDeltaPageCursorDecision {
@@ -162,6 +154,11 @@ export function mapBlackBoxRowToEntry(
   row: Record<string, unknown>,
   now: () => Date = () => new Date(),
 ): BlackBoxEntry {
+  const updatedAt = row?.['updated_at'];
+  if (typeof updatedAt !== 'string' || !Number.isFinite(Date.parse(updatedAt))) {
+    throw new Error('blackbox_remote_updated_at_invalid');
+  }
+
   const fallbackNow = now().toISOString();
   return {
     id: row['id'] as string,
@@ -171,7 +168,7 @@ export function mapBlackBoxRowToEntry(
     focusMeta: (row['focus_meta'] as BlackBoxEntry['focusMeta']) ?? null,
     date: (row['date'] as string) || fallbackNow.split('T')[0],
     createdAt: (row['created_at'] as string) || fallbackNow,
-    updatedAt: (row['updated_at'] as string) || fallbackNow,
+    updatedAt,
     completedAt: (row['completed_at'] as string | null) ?? null,
     isRead: (row['is_read'] as boolean) ?? false,
     isCompleted: (row['is_completed'] as boolean) ?? false,
@@ -297,7 +294,7 @@ export function resolveBlackBoxCursorWindowProbe(
 ): BlackBoxCursorWindowProbe {
   const remoteMs = remoteWatermark ? new Date(remoteWatermark).getTime() : NaN;
   const localMs = new Date(effectiveLastSync).getTime();
-  if (remoteWatermark && Number.isFinite(remoteMs) && Number.isFinite(localMs) && localMs > remoteMs) {
+  if (remoteWatermark && Number.isFinite(remoteMs) && Number.isFinite(localMs) && compareLwwTimestamp(effectiveLastSync, remoteWatermark) > 0) {
     return {
       effectiveLastSync: '1970-01-01T00:00:00Z',
       repairingFutureCursor: true,
@@ -310,26 +307,9 @@ export function resolveBlackBoxCursorWindowProbe(
   return { effectiveLastSync, repairingFutureCursor: false, remoteMs, localMs };
 }
 
-export function shouldUseBlackBoxWatermarkFastPath(input: BlackBoxWatermarkFastPathInput): boolean {
-  return Boolean(input.remoteWatermark)
-    && Number.isFinite(input.remoteMs)
-    && Number.isFinite(input.localMs)
-    && Boolean(input.lastSyncCursorId)
-    && input.remoteMs <= input.localMs
-    && input.effectiveLastSync !== '1970-01-01T00:00:00Z'
-    && !input.pendingEntriesNeedRemoteReconciliation;
-}
-
 export function parseBlackBoxRemoteWatermark(data: unknown): string | null {
-  if (typeof data === 'string') {
-    return data;
-  }
-
-  if (Array.isArray(data) && data.length > 0 && typeof data[0] === 'string') {
-    return data[0];
-  }
-
-  return null;
+  const value = Array.isArray(data) ? data[0] : data;
+  return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : null;
 }
 
 export async function readBlackBoxRemoteWatermark(

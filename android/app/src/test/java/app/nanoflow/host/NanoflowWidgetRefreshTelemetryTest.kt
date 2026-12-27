@@ -40,6 +40,11 @@ class NanoflowWidgetRefreshTelemetryTest {
       ),
       acceptedPushToken = null,
     )
+    store.ensureInstanceId(78)
+    assertEquals(
+      NanoflowWidgetRefreshTelemetryState("registration-required", "INSTANCE_NOT_ACTIVE"),
+      repository.readRefreshTelemetryState(78),
+    )
     val start = store.beginAuthoritativeRefresh(77)
     store.commitAuthoritativeRefresh(
       start.ticket,
@@ -49,6 +54,17 @@ class NanoflowWidgetRefreshTelemetryTest {
     )
     assertEquals(
       NanoflowWidgetRefreshTelemetryState("bound", "WIDGET_REFRESH_DISABLED"),
+      repository.readRefreshTelemetryState(77),
+    )
+    val rejected = store.beginAuthoritativeRefresh(77)
+    store.commitAuthoritativeRefresh(
+      rejected.ticket,
+      NanoflowWidgetAuthoritativeRefreshCommit(
+        summary = WidgetSummaryResponse(trustState = "auth-required", code = "INSTANCE_BINDING_MISMATCH"),
+      ),
+    )
+    assertEquals(
+      NanoflowWidgetRefreshTelemetryState("registration-required", "INSTANCE_BINDING_MISMATCH"),
       repository.readRefreshTelemetryState(77),
     )
     assertEquals(

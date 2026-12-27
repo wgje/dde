@@ -458,6 +458,33 @@ export function registerProjectDataCloudLoadSpecs(): void {
         ]);
       });
 
+      it.each([999, 1000])('pullProjects without a watermark keeps nullable project rows after %i dated rows', async datedCount => {
+        const rows = Array.from({ length: 1001 }, (_, index) => ({
+          id: `00000000-0000-4000-8000-${index.toString().padStart(12, '0')}`,
+          title: `Project ${index}`,
+          updated_at: index < datedCount ? '2026-06-09T00:00:00.000Z' : null,
+        }));
+        const query = createProjectDataRangeQuery(rows);
+        const from = vi.fn(() => query);
+        const service = createProjectDataCloudLoadInjector({ supabase: { isConfigured: true } }).get(ProjectDataService);
+        const rowToProject = vi.fn((row: { id?: string }) => ({ id: row.id ?? '' }) as Project);
+
+        const projects = await service.pullProjects(undefined, {
+          getClient: vi.fn(async () => ({ from }) as never),
+          getRecentValidatedUserId: vi.fn(() => 'user-1'),
+          rowToProject,
+        });
+
+        expect(projects.map(project => project.id)).toEqual(rows.map(row => row.id));
+        expect(query.eq).toHaveBeenCalledWith('owner_id', 'user-1');
+        const boundaryId = rows[999].id;
+        const date = '2026-06-09T00:00:00.000Z';
+        const expectedFilter = datedCount === 999
+          ? `and(updated_at.is.null,id.gt.${boundaryId})`
+          : `updated_at.gt.${date},and(updated_at.eq.${date},id.gt.${boundaryId}),updated_at.is.null`;
+        expect(query.or).toHaveBeenCalledWith(expectedFilter);
+      });
+
       it('loadProjectsFromCloud 全部项目详细数据加载失败时应返回 null', async () => {
         const projectsQuery = createProjectDataRangeQuery([
           { id: 'proj-sequential-1' },

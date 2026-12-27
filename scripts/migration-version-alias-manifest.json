@@ -1351,6 +1351,26 @@
   },
   "pendingLocalMigrations": [
     {
+      "version": "20261227010000",
+      "name": "widget_summary_push_token_atomic_finalize",
+      "reason": "Applied to production as server version 20261227151457 after the frozen 254-row ledger snapshot; refresh ledger evidence in a separate readback receipt."
+    },
+    {
+      "version": "20261225120000",
+      "name": "widget_focus_open_session_index",
+      "reason": "Pending coordinated release with the owner-scoped widget Focus picker query. The index is additive and only covers open rows."
+    },
+    {
+      "version": "20261225110000",
+      "name": "widget_black_box_canonical_ack",
+      "reason": "Brings checked initialization and canonical replay to the already-observed production Gate receipt contract. The exact deployed body exits without replacement."
+    },
+    {
+      "version": "20261225100000",
+      "name": "widget_legacy_updated_at_index_retirement",
+      "reason": "Pending selected deployment against the widget owner-history schema. The older index cleanup requires a superseded uniqueness constraint."
+    },
+    {
       "version": "20261217040000",
       "name": "task_metadata_null_equivalence",
       "reason": "Applied to production after the frozen 254-row ledger snapshot; refresh ledger evidence in a separate release receipt after readback."
@@ -1378,9 +1398,86 @@
   },
   "productionOnly": [
     {
+      "version": "20261217043912",
+      "name": "task_metadata_null_equivalence_20261217040000",
+      "reason": "Historical production SQL retained with its original comment and terminal byte. The checked-in source remains a distinct release artifact.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261217043912_task_metadata_null_equivalence_20261217040000.sql",
+      "statementSha256": "11240f66f41bb09bac8b54e0a38aafd643158d880258de226991a1510dd7ac4f"
+    },
+    {
+      "version": "20261217132257",
+      "name": "widget_focus_action_receipt_atomicity",
+      "reason": "Historical production SQL retained for evidence. The archive is outside the active migration sequence.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261217132257_widget_focus_action_receipt_atomicity.sql",
+      "statementSha256": "54deb39740714d0dd0ca71a9b6b9e5ec30ff20d811d3af05340eb3e13792452d"
+    },
+    {
+      "version": "20261218063350",
+      "name": "20261217010000_widget_focus_action_receipt_atomicity",
+      "reason": "Historical production ledger identity with identical statement bytes to 20261217132257. No separate archive bytes or replay are required.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261217132257_widget_focus_action_receipt_atomicity.sql",
+      "statementSha256": "54deb39740714d0dd0ca71a9b6b9e5ec30ff20d811d3af05340eb3e13792452d"
+    },
+    {
+      "version": "20261218063352",
+      "name": "20261217150000_widget_focus_action_transaction_boundary",
+      "reason": "Historical production SQL retained for evidence. The archive is outside the active migration sequence.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261218063352_20261217150000_widget_focus_action_transaction_boundary.sql",
+      "statementSha256": "1f69c6ec0f8bfc9126241d4921e5e2ff96dc1c8f07bf58e377686c79342904d3"
+    },
+    {
+      "version": "20261218063354",
+      "name": "20261218120000_widget_focus_action_task_actionability",
+      "reason": "Historical production SQL retained for evidence. The archive is outside the active migration sequence.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261218063354_20261218120000_widget_focus_action_task_actionability.sql",
+      "statementSha256": "e2fae0619f9ff7f68cd851b9548bca28f0b7e1e12d93b7e97dc5257020761115"
+    },
+    {
+      "version": "20261220024859",
+      "name": "widget_focus_action_wait_expected_minutes",
+      "reason": "Historical production SQL retained for evidence. The archive is outside the active migration sequence.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261220024859_widget_focus_action_wait_expected_minutes.sql",
+      "statementSha256": "49c81cb72f4127454431da971f2ced646ef07bc27e699b3dc9dbe5360c3a6f10"
+    },
+    {
+      "version": "20261220131257",
+      "name": "widget_focus_session_lifecycle_selection",
+      "reason": "Production ledger statement retained as the byte reference for the restored active migration of the same version.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261220131257_widget_focus_session_lifecycle_selection.sql",
+      "statementSha256": "bc9b3e076e939c28e2d326fbb7598301ecb2fc43536ab04b9e5377dc5018abcd"
+    },
+    {
+      "version": "20261222192232",
+      "name": "widget_action_canonical_ack",
+      "reason": "Historical production SQL retained for evidence. The archive is outside the active migration sequence.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261222192232_widget_action_canonical_ack.sql",
+      "statementSha256": "e6e8a5235440f93519ae6a7541d6ae58a630bac84520edc7d22ccf761766ec76"
+    },
+    {
+      "version": "20261222234440",
+      "name": "widget_focus_action_session_identity_fence",
+      "reason": "Historical production SQL retained for evidence. The archive is outside the active migration sequence.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261222234440_widget_focus_action_session_identity_fence.sql",
+      "statementSha256": "a36a5f73c68d8755727097d86d6543dea48ec124e0f43c4184b1c81a159337d6"
+    },
+    {
       "version": "20261209175430",
       "name": "20261207211500_attachment_thumbnail_object_evidence",
       "reason": "Known manual transcription retained for provenance only; statement bytes differ from checked-in source and exact repair is separately recorded at 20261209181547. Do not alias this row to the source."
+    },
+    {
+      "version": "20261225061104",
+      "name": "widget_focus_open_session_index",
+      "statementSha256": "5c403ebb94f50f8bd538673707cad8520e483d3659c044f2d4e2687606054d45",
+      "reason": "Exact production index and catalog-assertion statement. The active 20261225120000 source has additional transaction and session settings, so its source identity stays separate.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261225061104_widget_focus_open_session_index.sql"
+    },
+    {
+      "version": "20261225084200",
+      "name": "widget_focus_receipt_scope_proof",
+      "statementSha256": "82d050fdebf9890e7cf8c0e74c8ff9fa0d49c53e94a52bbaf0d75bceb828b257",
+      "reason": "Exact production statement from the guarded release forward SQL for Widget Focus Action v22. Historical ledger provenance only.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261225084200_widget_focus_receipt_scope_proof.sql"
     }
   ],
   "december10LedgerProvenance": {

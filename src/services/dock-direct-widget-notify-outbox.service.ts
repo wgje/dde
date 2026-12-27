@@ -376,7 +376,7 @@ export class DockDirectWidgetNotifyOutboxService {
     record: PendingDockDirectWidgetNotifyRecord,
   ): Promise<DockDirectWidgetNotifySendResult> {
     try {
-      const { error } = await client.functions.invoke('widget-notify', {
+      const { data, error } = await client.functions.invoke('widget-notify', {
         timeout: TIMEOUT_CONFIG.QUICK,
         body: this.buildInvokeBody(record),
       });
@@ -385,6 +385,10 @@ export class DockDirectWidgetNotifyOutboxService {
         const message = await extractSupabaseFunctionErrorMessage(error, 'Widget direct notify failed');
         return this.recordSendFailure(record, message, readSupabaseFunctionErrorStatus(error));
       }
+      const retryableResponseError = this.readRetryableProviderResponseError(data);
+      if (retryableResponseError !== null) {
+        return this.recordSendFailure(record, retryableResponseError, 503);
+      }
 
       await this.removeRecord(record);
       return { sentCount: 1 };
@@ -392,6 +396,21 @@ export class DockDirectWidgetNotifyOutboxService {
       const message = await extractSupabaseFunctionErrorMessage(error, 'Widget direct notify failed');
       return this.recordSendFailure(record, message, readSupabaseFunctionErrorStatus(error));
     }
+  }
+
+  private readRetryableProviderResponseError(data: unknown): string | null {
+    if (!data || typeof data !== 'object') return null;
+    const payload = data as { code?: unknown; error?: unknown; reason?: unknown; retryable?: unknown };
+    if (payload.retryable === false) return null;
+    const legacyProviderFailure = payload.code === 'PUSH_PROVIDER_UNAVAILABLE'
+      && payload.reason === 'push-provider-unavailable';
+    if (payload.retryable !== true && !legacyProviderFailure) return null;
+    const message = typeof payload.error === 'string'
+      ? payload.error
+      : typeof payload.code === 'string'
+        ? payload.code
+        : 'Widget notify provider is temporarily unavailable';
+    return message.trim().slice(0, 200) || 'Widget notify provider is temporarily unavailable';
   }
 
   private async recordSendFailure(
@@ -409,7 +428,7 @@ export class DockDirectWidgetNotifyOutboxService {
   }
 
   /**
-   * 4xx 业务拒绝（401 会话可刷新 / 408 超时 / 429 限流除外）和达到重试上限的记录不再保留：
+   * 4xx 业务拒绝（401 会话可刷新 / 408 超时 / 409 事件处理中 / 429 限流除外）和达到重试上限的记录不再保留：
    * 直连通知只是加速通道，小组件轮询会最终对齐，无限重放只会持续消耗流量
    */
   private isPermanentSendFailure(
@@ -424,7 +443,8 @@ export class DockDirectWidgetNotifyOutboxService {
       return false;
     }
 
-    return status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429;
+    return status >= 400 && status < 500
+      && status !== 401 && status !== 408 && status !== 409 && status !== 429;
   }
 
   private async writeRecord(record: PendingDockDirectWidgetNotifyRecord): Promise<void> {

@@ -1,3 +1,9 @@
 {
-  "nodeModulesDir": "auto"
+  "nodeModulesDir": "auto",
+  "compilerOptions": {
+    "lib": ["deno.window", "dom", "dom.iterable", "esnext"]
+  },
+  "imports": {
+    "@sentry/deno": "npm:@sentry/deno@11.28.0"
+  }
 }

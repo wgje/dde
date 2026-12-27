@@ -13,6 +13,19 @@ const excludedPaths = new Set([]);
 const excludedPathPatterns = [
   /^docs\/archive\/.+\.corrupted-[^/]+\.md$/u,
 ];
+// These seven historical SQL byte references end in CRLF in the immutable
+// production/archive evidence. Re-normalizing them changes the SHA-256 values
+// pinned by the migration provenance contracts; all other encoding checks
+// still run on them.
+const allowedCrlfPaths = new Set([
+  'supabase/migrations/20261220131257_widget_focus_session_lifecycle_selection.sql',
+  'supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261217132257_widget_focus_action_receipt_atomicity.sql',
+  'supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261218063352_20261217150000_widget_focus_action_transaction_boundary.sql',
+  'supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261218063354_20261218120000_widget_focus_action_task_actionability.sql',
+  'supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261220131257_widget_focus_session_lifecycle_selection.sql',
+  'supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261222192232_widget_action_canonical_ack.sql',
+  'supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261222234440_widget_focus_action_session_identity_fence.sql',
+]);
 const binaryExtensions = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.ico',
   '.pdf', '.zip', '.gz', '.7z', '.tar',
@@ -108,7 +121,7 @@ function validateFile(relativePath, raw) {
   }
 
   const crlfCount = countCrlfSequences(content);
-  if (crlfCount > 0) {
+  if (crlfCount > 0 && !allowedCrlfPaths.has(relativePath)) {
     issues.push({
       type: 'crlf_line_endings',
       line: 1,

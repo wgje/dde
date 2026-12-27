@@ -442,6 +442,8 @@ source_paths:
   - `INSTANCE_NOT_ACTIVE`
   - `INSTANCE_BINDING_MISMATCH`
 
+刷新日志还可能包含 `widget_push_token_repair_skipped`（如 `token-fetch-deferred`）或 `widget_notify_events.last_status = skipped-no-devices`。这表示设备没有可用 FCM 推送令牌，不能当作推送已送达。
+
 ### 当前实现允许你先做什么
 
 1. 先确认手机上的当前账号和网络。
@@ -458,6 +460,13 @@ source_paths:
 | `Widget 连接未完成...` | bootstrap 回调被拒绝、过期，或桌面实例上下文已变 |
 | `网络繁忙，请稍后重试` | Gate / Focus 的乐观更新被远端失败回滚，本地动画不等于提交成功 |
 | `Startup entry widget gate mutation failed` | widget gate 相关远端变更失败，需要按失败路径重试，而不是假定状态已经落地 |
+| `widget_push_token_repair_skipped` / `token-fetch-deferred` | 客户端未能取得 FCM 令牌；先查 Firebase Installations 响应。若返回 `API_KEY_INVALID`，需从当前 Firebase 项目下载匹配 `app.nanoflow.twa` 的 `google-services.json`，用同一签名重建并重验 |
+| `widget_push_token_ensure_failed` | 查看安全的 `failureCode` 与 `firebaseStatus`：`firebase-bad-config` 是配置终态；`firebase-unavailable` 或 `firebase-too-many-requests` 会按退避重试 |
+| HTTP `503` + `PUSH_PROVIDER_UNAVAILABLE` | 临时 OAuth/FCM 故障可重领同一 `webhookId`；客户端保留 outbox，不把该响应当作送达成功 |
+| `cleanupFailed=true` | 向失效令牌清理 RPC 的结果不可确认；事件响应会显式标记，不能当成“已清理所有失效令牌” |
+| `skipped-no-devices` | 服务端事件已处理，但没有带有效推送令牌的受信任设备；修复令牌注册后再复测，不能被手动刷新结果替代 |
+
+Focus 会话在前台时每 15 秒检查一次较新的远端修订；切到后台后不会用这条前台轮询代替推送。FCM 未配置、令牌缺失或 Firebase 返回 `API_KEY_INVALID` 时，只能依赖打开应用、解锁、手动刷新或系统周期刷新；要验收实时后台刷新，必须先修复 `google-services.json` 和令牌绑定，再按真实推送事件复测。
 
 ### 明确不要做什么
 

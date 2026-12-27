@@ -15,6 +15,7 @@ import { registerActionQueueOutboxStateSpecs } from './action-queue-outbox-state
 import { registerActionQueueProcessingNetworkRetrySpecs } from './action-queue-processing-network-retry.spec-helpers';
 import { registerActionQueueProcessingRetrySpecs } from './action-queue-processing-retry.spec-helpers';
 import { registerActionQueuePersistenceSpecs } from './action-queue-persistence.spec-helpers';
+import { configureOfflineSyncActionCaptureHooks } from './sync/offline-sync-action-capture-registry';
 import {
   createActionQueueServiceTestInjector,
   createMockProject,
@@ -286,6 +287,200 @@ describe('ActionQueueService', () => {
 
     consoleWarnSpy?.mockRestore();
     consoleErrorSpy?.mockRestore();
+    configureOfflineSyncActionCaptureHooks(null);
+  });
+
+  describe('durable enqueue capture mirror', () => {
+    it('captures the exact persisted merged action for the current owner', async () => {
+      setNetworkStatus(false);
+      const entityId = 'capture-current-owner';
+      const firstOperationId = '10000000-0000-4000-8000-000000000201';
+      const secondOperationId = '10000000-0000-4000-8000-000000000202';
+      const firstId = await service.enqueueDurablyForOwner('test-user', {
+        operationId: firstOperationId,
+        type: 'update',
+        entityType: 'preference',
+        entityId,
+        payload: {
+          sourceUserId: 'test-user',
+          userId: 'test-user',
+          preferences: { theme: 'default' },
+        },
+      });
+      const original = structuredClone(service.pendingActions()[0]);
+      const captured: Array<{ ownerUserId: string; action: QueuedAction }> = [];
+
+      configureOfflineSyncActionCaptureHooks({
+        enabled: true,
+        captureQueuedAction: async (ownerUserId, action) => {
+          captured.push({ ownerUserId, action });
+        },
+      });
+
+      const secondId = await service.enqueueDurablyForOwner('test-user', {
+        operationId: secondOperationId,
+        type: 'update',
+        entityType: 'preference',
+        entityId,
+        payload: {
+          sourceUserId: 'test-user',
+          userId: 'test-user',
+          preferences: { localBackupEnabled: true },
+        },
+      });
+
+      await vi.waitFor(() => expect(captured).toHaveLength(1));
+      expect(secondId).toBe(firstId);
+      expect(captured[0].ownerUserId).toBe('test-user');
+      expect(captured[0].action).toEqual(service.pendingActions()[0]);
+      expect(captured[0].action).toMatchObject({
+        id: firstId,
+        operationId: firstOperationId,
+        timestamp: original.timestamp,
+        localCommittedAt: original.localCommittedAt,
+        payload: {
+          preferences: {
+            theme: 'default',
+            localBackupEnabled: true,
+          },
+        },
+      });
+      expect(captured[0].action.operationId).not.toBe(secondOperationId);
+    });
+
+    it('captures the exact persisted merged action for a foreign owner', async () => {
+      setNetworkStatus(false);
+      const ownerUserId = 'owner-capture-foreign';
+      const entityId = 'capture-foreign-owner';
+      const firstOperationId = '10000000-0000-4000-8000-000000000211';
+      const secondOperationId = '10000000-0000-4000-8000-000000000212';
+      const firstId = await service.enqueueDurablyForOwner(ownerUserId, {
+        operationId: firstOperationId,
+        type: 'update',
+        entityType: 'preference',
+        entityId,
+        payload: {
+          sourceUserId: ownerUserId,
+          userId: ownerUserId,
+          preferences: { theme: 'default' },
+        },
+      });
+      const originalQueue = await service.storage.loadQueueSnapshotForOwner(ownerUserId);
+      const original = originalQueue.find(action => action.id === firstId)!;
+      const captured: Array<{ ownerUserId: string; action: QueuedAction }> = [];
+
+      configureOfflineSyncActionCaptureHooks({
+        enabled: true,
+        captureQueuedAction: async (capturedOwnerUserId, action) => {
+          captured.push({ ownerUserId: capturedOwnerUserId, action });
+        },
+      });
+
+      const secondId = await service.enqueueDurablyForOwner(ownerUserId, {
+        operationId: secondOperationId,
+        type: 'update',
+        entityType: 'preference',
+        entityId,
+        payload: {
+          sourceUserId: ownerUserId,
+          userId: ownerUserId,
+          preferences: { localBackupEnabled: true },
+        },
+      });
+
+      await vi.waitFor(() => expect(captured).toHaveLength(1));
+      const persistedQueue = await service.storage.loadQueueSnapshotForOwner(ownerUserId);
+      expect(secondId).toBe(firstId);
+      expect(captured[0].ownerUserId).toBe(ownerUserId);
+      expect(captured[0].action).toEqual(persistedQueue[0]);
+      expect(captured[0].action).toMatchObject({
+        id: firstId,
+        operationId: firstOperationId,
+        timestamp: original.timestamp,
+        localCommittedAt: original.localCommittedAt,
+        payload: {
+          preferences: {
+            theme: 'default',
+            localBackupEnabled: true,
+          },
+        },
+      });
+      expect(captured[0].action.operationId).not.toBe(secondOperationId);
+    });
+
+    it('preserves the current-owner durable enqueue result when command capture rejects', async () => {
+      setNetworkStatus(false);
+      const captureError = new Error('current capture failed');
+      const operationId = '10000000-0000-4000-8000-000000000221';
+      const action: EnqueueParams = {
+        operationId,
+        type: 'update',
+        entityType: 'preference',
+        entityId: 'capture-current-rejection',
+        payload: {
+          sourceUserId: 'test-user',
+          userId: 'test-user',
+          preferences: { theme: 'ocean' },
+        },
+      };
+      configureOfflineSyncActionCaptureHooks({
+        enabled: true,
+        captureQueuedAction: vi.fn().mockRejectedValue(captureError),
+      });
+
+      const actionId = await service.enqueueDurablyForOwner('test-user', action);
+
+      expect(actionId).not.toBe('');
+      expect(service.pendingActions()).toEqual([
+        expect.objectContaining({
+          id: actionId,
+          operationId,
+          payload: action.payload,
+        }),
+      ]);
+      await vi.waitFor(() => expect(mockLoggerCategory.warn).toHaveBeenCalledWith(
+        '离线 ActionQueue command capture 失败，保留现有 ActionQueue 结果',
+        expect.objectContaining({ error: captureError, operationId }),
+      ));
+    });
+
+    it('preserves the foreign-owner durable enqueue result when command capture rejects', async () => {
+      setNetworkStatus(false);
+      const ownerUserId = 'owner-capture-failure';
+      const captureError = new Error('foreign capture failed');
+      const operationId = '10000000-0000-4000-8000-000000000222';
+      const action: EnqueueParams = {
+        operationId,
+        type: 'update',
+        entityType: 'preference',
+        entityId: 'capture-foreign-rejection',
+        payload: {
+          sourceUserId: ownerUserId,
+          userId: ownerUserId,
+          preferences: { theme: 'forest' },
+        },
+      };
+      configureOfflineSyncActionCaptureHooks({
+        enabled: true,
+        captureQueuedAction: vi.fn().mockRejectedValue(captureError),
+      });
+
+      const actionId = await service.enqueueDurablyForOwner(ownerUserId, action);
+
+      expect(actionId).not.toBe('');
+      expect(service.pendingActions()).toEqual([]);
+      expect(await service.storage.loadQueueSnapshotForOwner(ownerUserId)).toEqual([
+        expect.objectContaining({
+          id: actionId,
+          operationId,
+          payload: action.payload,
+        }),
+      ]);
+      await vi.waitFor(() => expect(mockLoggerCategory.warn).toHaveBeenCalledWith(
+        '离线 ActionQueue command capture 失败，保留现有 ActionQueue 结果',
+        expect.objectContaining({ error: captureError, operationId }),
+      ));
+    });
   });
 
   registerActionQueueBasicOperationSpecs({

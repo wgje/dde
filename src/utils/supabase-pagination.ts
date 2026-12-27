@@ -34,6 +34,8 @@ export interface SupabaseKeysetCursor {
   id: string;
 }
 
+export type SupabaseNullableKeysetCursor = Omit<SupabaseKeysetCursor, 'updatedAt'> & { updatedAt: string | null };
+
 export interface SupabaseLimitQuery<ErrorType = unknown> {
   limit(
     count: number,
@@ -48,17 +50,23 @@ export interface FetchAllSupabaseKeysetPagesByCursorOptions<Row, Cursor>
 }
 
 /** PostgREST (updated_at, id) keyset 过滤器（与黑匣子增量拉取同一范式）。 */
-export function buildSupabaseKeysetOrFilter(cursor: SupabaseKeysetCursor): string {
-  return `updated_at.gt.${cursor.updatedAt},and(updated_at.eq.${cursor.updatedAt},id.gt.${cursor.id})`;
+export function buildSupabaseKeysetOrFilter(cursor: SupabaseNullableKeysetCursor, includeNullUpdatedAt = false): string {
+  if (cursor.updatedAt === null) return `and(updated_at.is.null,id.gt.${cursor.id})`;
+  const after = `updated_at.gt.${cursor.updatedAt},and(updated_at.eq.${cursor.updatedAt},id.gt.${cursor.id})`;
+  return includeNullUpdatedAt ? `${after},updated_at.is.null` : after;
 }
 
-export function supabaseKeysetCursorKey(cursor: SupabaseKeysetCursor): string {
+export function supabaseKeysetCursorKey(cursor: SupabaseNullableKeysetCursor): string {
   return `${cursor.updatedAt}:${cursor.id}`;
 }
 
-export function isSupabaseKeysetCursorAfter(previous: SupabaseKeysetCursor, next: SupabaseKeysetCursor): boolean {
-  if (next.updatedAt !== previous.updatedAt) return next.updatedAt > previous.updatedAt;
-  return next.id > previous.id;
+export function isSupabaseKeysetCursorAfter(
+  previous: SupabaseNullableKeysetCursor,
+  next: SupabaseNullableKeysetCursor,
+): boolean {
+  if (next.updatedAt === previous.updatedAt) return next.id > previous.id;
+  // PostgreSQL orders nulls last for ascending updated_at.
+  return next.updatedAt === null || (previous.updatedAt !== null && next.updatedAt > previous.updatedAt);
 }
 
 /** 保留旧调用方使用的 offset 分页 API；增量同步路径使用 keyset 分页。 */
@@ -108,6 +116,22 @@ export async function fetchAllSupabaseKeysetPages<Row, ErrorType = unknown>(
   );
 }
 
+/** Full-list variant for tables that allow null updated_at. The query must order nulls last. */
+export async function fetchAllSupabaseNullableKeysetPages<Row, ErrorType = unknown>(
+  buildQuery: (cursor: SupabaseNullableKeysetCursor | null) => SupabaseLimitQuery<ErrorType>,
+  options: SupabasePaginationOptions & { includeNullUpdatedAt: boolean },
+): Promise<SupabasePageResult<Row, ErrorType>> {
+  return await fetchAllSupabaseKeysetPagesByCursor<Row, SupabaseNullableKeysetCursor, ErrorType>(
+    buildQuery,
+    {
+      ...options,
+      readCursor: options.includeNullUpdatedAt ? readSupabaseNullableKeysetCursor : readSupabaseKeysetCursor,
+      cursorKey: supabaseKeysetCursorKey,
+      isCursorAfter: isSupabaseKeysetCursorAfter,
+    },
+  );
+}
+
 /** 使用调用方定义的稳定游标进行 keyset 翻页。 */
 export async function fetchAllSupabaseKeysetPagesByCursor<
   Row,
@@ -146,13 +170,18 @@ export async function fetchAllSupabaseKeysetPagesByCursor<
 }
 
 function readSupabaseKeysetCursor(row: unknown): SupabaseKeysetCursor | null {
+  const cursor = readSupabaseNullableKeysetCursor(row);
+  return cursor?.updatedAt != null ? { updatedAt: cursor.updatedAt, id: cursor.id } : null;
+}
+
+function readSupabaseNullableKeysetCursor(row: unknown): SupabaseNullableKeysetCursor | null {
   if (!row || typeof row !== 'object') {
     return null;
   }
   const candidate = row as { updated_at?: unknown; id?: unknown };
   if (
-    typeof candidate.updated_at !== 'string'
-    || !Number.isFinite(Date.parse(candidate.updated_at))
+    (candidate.updated_at !== null
+      && (typeof candidate.updated_at !== 'string' || !Number.isFinite(Date.parse(candidate.updated_at))))
     || typeof candidate.id !== 'string'
     || !isValidUUID(candidate.id)
   ) {

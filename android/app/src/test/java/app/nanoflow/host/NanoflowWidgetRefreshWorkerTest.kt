@@ -39,6 +39,7 @@ class NanoflowWidgetRefreshWorkerTest {
 
   @After
   fun closeWorkManager() {
+    NanoflowWidgetRefreshCoalescer.takePending(context)
     if (workManagerInitialized) WorkManagerTestInitHelper.closeWorkDatabase()
   }
 
@@ -569,7 +570,7 @@ class NanoflowWidgetRefreshWorkerTest {
   }
 
   @Test
-  fun `real WorkManager REPLACE cancels the older unique refresh`() {
+  fun `real WorkManager KEEP preserves the older unique refresh and coalesces the newer reason`() {
     val workerExecutor = HoldingExecutor()
     val configuration = Configuration.Builder()
       .setExecutor(workerExecutor)
@@ -582,12 +583,13 @@ class NanoflowWidgetRefreshWorkerTest {
     val secondId = NanoflowWidgetRefreshWorker.enqueue(context, "second")
 
     val workManager = WorkManager.getInstance(context)
-    val first = workManager.getWorkInfoById(firstId).get(5, TimeUnit.SECONDS)
-    val second = assertNotNull(workManager.getWorkInfoById(secondId).get(5, TimeUnit.SECONDS))
+    val first = assertNotNull(workManager.getWorkInfoById(firstId).get(5, TimeUnit.SECONDS))
+    val second = workManager.getWorkInfoById(secondId).get(5, TimeUnit.SECONDS)
     val unique = workManager.getWorkInfosForUniqueWork("nanoflow-widget-refresh").get(5, TimeUnit.SECONDS)
-    assertTrue(first == null || first.state == WorkInfo.State.CANCELLED)
-    assertTrue(second.state == WorkInfo.State.ENQUEUED || second.state == WorkInfo.State.RUNNING)
-    assertEquals(listOf(secondId), unique.map { it.id })
+    assertTrue(first.state == WorkInfo.State.ENQUEUED || first.state == WorkInfo.State.RUNNING)
+    assertNull(second)
+    assertEquals(listOf(firstId), unique.map { it.id })
+    assertEquals("second", NanoflowWidgetRefreshCoalescer.takePending(context))
     assertTrue(workerExecutor.commands.isNotEmpty())
   }
 

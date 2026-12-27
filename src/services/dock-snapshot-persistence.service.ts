@@ -23,9 +23,10 @@ import {
   type LegacyFocusSessionState,
 } from '../models/parking-dock';
 import { LoggerService } from './logger.service';
-import { del, get, set } from 'idb-keyval';
+import { del, get, set, update } from 'idb-keyval';
 import { TimerHandle } from '../utils/timer-handle';
 import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.helpers';
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import {
   beginLocalBackupUiRestoreWriter,
   type LocalBackupUiRestoreWriterHandle,
@@ -48,6 +49,14 @@ interface PersistedSnapshotCandidate {
   source: 'idb-current' | 'idb-anonymous' | 'legacy-current' | 'legacy-anonymous';
 }
 
+interface DockSnapshotQueueReceipt {
+  ownerUserId: string;
+  sessionId: string;
+  operationId: string;
+}
+
+type DockSnapshotWithLocalReceipt = DockSnapshot & { localQueueReceipt?: DockSnapshotQueueReceipt };
+
 @Injectable({
   providedIn: 'root',
 })
@@ -62,8 +71,35 @@ export class DockSnapshotPersistenceService {
     userId: string | null;
   } | null = null;
   private pendingWriter: { ownerUserId: string; handle: LocalBackupUiRestoreWriterHandle } | null = null;
+  private readonly restoredQueueReceipts = new WeakMap<DockSnapshot, DockSnapshotQueueReceipt>();
 
   // ─── Local IDB Persistence ───────────────────
+
+  /** Attach the committed operation only if this exact snapshot is still durable. */
+  async recordQueuedSnapshot(userId: string, snapshot: DockSnapshot, operationId: string): Promise<void> {
+    const sessionId = snapshot.session.focusSessionId;
+    if (!sessionId) return;
+    let writer: LocalBackupUiRestoreWriterHandle | null = null;
+    try {
+      writer = this.beginStandaloneWriter(userId);
+      const expected = canonicalizePersistedValue(snapshot);
+      await update<DockSnapshotWithLocalReceipt | undefined>(this.localCacheKey(userId), current => {
+        if (!current) return current;
+        const { localQueueReceipt, ...stored } = current;
+        if (localQueueReceipt || canonicalizePersistedValue(stored) !== expected) return current;
+        return { ...stored, localQueueReceipt: { ownerUserId: userId, sessionId, operationId } };
+      });
+    } catch (error) {
+      this.logger.warn('Focus queue receipt could not be attached to the local snapshot', error);
+    } finally {
+      writer?.release();
+    }
+  }
+
+  getRestoredQueueOperation(userId: string, snapshot: DockSnapshot): string | undefined {
+    const receipt = this.restoredQueueReceipts.get(snapshot);
+    return receipt?.ownerUserId === userId ? receipt.operationId : undefined;
+  }
 
   scheduleLocalPersist(
     snapshotFn: () => DockSnapshot,
@@ -504,8 +540,17 @@ export class DockSnapshotPersistenceService {
 
   private async readNormalizedIdbSnapshot(key: string, ctx: SnapshotNormalizeContext): Promise<DockSnapshot | null> {
     try {
-      const raw = await get(key);
-      return this.normalizeSnapshot(raw, ctx);
+      const raw = await get<DockSnapshotWithLocalReceipt>(key);
+      const snapshot = this.normalizeSnapshot(raw, ctx);
+      const receipt = raw?.localQueueReceipt;
+      if (snapshot && receipt && typeof receipt.ownerUserId === 'string'
+        && key === this.localCacheKey(receipt.ownerUserId)
+        && receipt.sessionId === snapshot.session.focusSessionId
+        && typeof receipt.operationId === 'string'
+        && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(receipt.operationId)) {
+        this.restoredQueueReceipts.set(snapshot, receipt);
+      }
+      return snapshot;
     } catch (err) {
       this.logger.warn('IDB restore failed', {
         code: ErrorCodes.DOCK_IDB_RESTORE_FAILED,
@@ -781,13 +826,19 @@ function normalizeSessionFields(
   source: SessionSource,
   entries: DockEntry[],
   ctx: SnapshotNormalizeContext,
-): Pick<DockSessionState, 'highLoadCounter' | 'burnoutTriggeredAt' | 'focusSessionId' | 'focusSessionStartedAt' | 'overflowMeta'> {
+): Pick<DockSessionState, 'highLoadCounter' | 'burnoutTriggeredAt' | 'focusSessionId' | 'focusSessionStartedAt' | 'focusSessionEndedAt' | 'focusSessionBaseUpdatedAt' | 'overflowMeta'> {
   const burnoutAt = source?.burnoutTriggeredAt;
   return {
     highLoadCounter: normalizeHighLoadCounter(source?.highLoadCounter),
     burnoutTriggeredAt: burnoutAt == null ? null : Number.isFinite(burnoutAt) ? Number(burnoutAt) : null,
     focusSessionId: typeof source?.focusSessionId === 'string' && source.focusSessionId ? source.focusSessionId : undefined,
     focusSessionStartedAt: Number.isFinite(source?.focusSessionStartedAt) ? Number(source?.focusSessionStartedAt) : undefined,
+    focusSessionEndedAt: Number.isSafeInteger(source?.focusSessionEndedAt) &&
+      Number(source?.focusSessionEndedAt) >= Number(source?.focusSessionStartedAt) &&
+      Number(source?.focusSessionEndedAt) <= 8_640_000_000_000_000
+      ? Number(source?.focusSessionEndedAt) : undefined,
+    focusSessionBaseUpdatedAt: source?.focusSessionBaseUpdatedAt === null
+      || typeof source?.focusSessionBaseUpdatedAt === 'string' ? source.focusSessionBaseUpdatedAt : undefined,
     overflowMeta: source?.overflowMeta && typeof source.overflowMeta === 'object'
       ? {
           comboSelectOverflow: Math.max(0, Number((source.overflowMeta as { comboSelectOverflow?: unknown }).comboSelectOverflow ?? 0) || 0),

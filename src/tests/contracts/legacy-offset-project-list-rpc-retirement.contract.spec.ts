@@ -71,7 +71,7 @@ describe('legacy offset project list RPC retirement', () => {
     expect(cloudList).toContain(".from('projects')");
     expect(cloudList).toContain(".gt('id', cursor)");
     expect(cloudList).toContain(".order('id', { ascending: true })");
-    expect(cloudList).toContain('fetchAllSupabaseKeysetPages<ProjectRow>');
-    expect(cloudList).toContain('buildSupabaseKeysetOrFilter(cursor)');
+    expect(cloudList).toContain('fetchAllSupabaseNullableKeysetPages<ProjectRow>');
+    expect(cloudList).toContain('buildSupabaseKeysetOrFilter(cursor, includeNullUpdatedAt)');
   });
 });

@@ -343,12 +343,13 @@ export class ActionQueueService {
   });
   private readonly durableEnqueueRuntime: ActionQueueDurableEnqueueRuntime = {
     getCurrentOwnerUserId: () => this.getCurrentOwnerUserId(),
-    enqueueCurrent: (action, removeRetrySourceOnSuccess, deferProcessing, writerLeaseCapability) =>
+    enqueueCurrent: (action, removeRetrySourceOnSuccess, deferProcessing, writerLeaseCapability, onPersistedAction) =>
       this.durableEnqueue.enqueueDurably(
         action,
         removeRetrySourceOnSuccess,
         deferProcessing,
         writerLeaseCapability,
+        onPersistedAction,
       ),
     enqueueManyCurrent: actions => this.enqueueManyDurably(actions),
     enqueueForOwner: (ownerUserId, action) => this.enqueueDurablyForOwner(ownerUserId, action),

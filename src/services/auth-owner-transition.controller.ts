@@ -32,15 +32,27 @@ export class AuthOwnerTransitionController {
   private nextTicketId = 1;
   private captureVersion = 0;
   private destroyed = false;
+  private committedOwner: { userId: string; generation: number } | null = null;
   private readonly activeTickets = new Map<number, AuthOwnerTransitionTicket>();
   private readonly consumedTickets = new WeakSet<AuthOwnerTransitionTicket>();
   private readonly committedListeners = new Set<AuthOwnerTransitionCommittedListener>();
 
   constructor(private readonly options: AuthOwnerTransitionControllerOptions) {}
 
-  onCommitted(listener: AuthOwnerTransitionCommittedListener): () => void {
+  onCommitted(
+    listener: AuthOwnerTransitionCommittedListener,
+    options: { replayCurrent?: boolean } = {},
+  ): () => void {
     if (this.destroyed) return () => undefined;
     this.committedListeners.add(listener);
+    const committedOwner = this.committedOwner;
+    const pendingOwner = this.options.pendingOwnerUserId();
+    if (options.replayCurrent && committedOwner
+      && this.options.generation() === committedOwner.generation
+      && this.options.currentOwnerUserId() === committedOwner.userId
+      && (pendingOwner === null || pendingOwner === committedOwner.userId)) {
+      this.invokeCommittedListener(listener, committedOwner.userId);
+    }
     return () => this.committedListeners.delete(listener);
   }
 
@@ -102,6 +114,9 @@ export class AuthOwnerTransitionController {
       return { status: 'stale', reason: 'reentrant-change' };
     }
     this.options.publishTargetOwner(ticket.targetOwnerUserId);
+    this.committedOwner = ticket.targetOwnerUserId === null
+      ? null
+      : { userId: ticket.targetOwnerUserId, generation: committedGeneration };
     this.notifyCommittedListeners(ticket.targetOwnerUserId);
     return { status: 'committed', generation: committedGeneration };
   }
@@ -115,6 +130,7 @@ export class AuthOwnerTransitionController {
   advanceGeneration(): void {
     if (this.destroyed) return;
     this.consumeActiveTickets();
+    this.committedOwner = null;
     this.options.advanceGeneration();
   }
 
@@ -131,12 +147,14 @@ export class AuthOwnerTransitionController {
   }
 
   private notifyCommittedListeners(ownerUserId: string | null): void {
-    for (const listener of this.committedListeners) {
-      try {
-        listener(ownerUserId);
-      } catch {
-        // Listener failures must not alter the committed owner transition.
-      }
+    for (const listener of this.committedListeners) this.invokeCommittedListener(listener, ownerUserId);
+  }
+
+  private invokeCommittedListener(listener: AuthOwnerTransitionCommittedListener, ownerUserId: string | null): void {
+    try {
+      listener(ownerUserId);
+    } catch {
+      // Listener failures must not alter the committed owner transition.
     }
   }
 

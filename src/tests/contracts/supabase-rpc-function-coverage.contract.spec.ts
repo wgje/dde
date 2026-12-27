@@ -66,7 +66,10 @@ const freshInitDeferralManifest = JSON.parse(readFileSync(path.join(projectRoot,
   targetOriginMain: string;
   deferredRpcDeclarations: Array<{ rpcName: string; declarationSourcePath: string; declarationSourceSha256: string }>;
 };
-const generatedTypeGaps: string[] = [];
+const generatedTypeGaps = [
+  'clear_widget_push_tokens_if_current',
+  'finalize_widget_summary_binding_v2',
+];
 const intentionallyDeferredFreshInitRpcNames = freshInitDeferralManifest.deferredRpcDeclarations.map(entry => entry.rpcName);
 const syncTransportNames = [
   'sync_apply_offline_command', 'sync_apply_task_structure_keep_children_v1', 'sync_delete_project', 'sync_delete_tasks',
@@ -99,11 +102,13 @@ const repositoryRpcIdentityRows = [
   'direct-rpc|supabase/functions/virus-scan/index.ts|claim_attachment_scan_rescan',
   'direct-rpc|supabase/functions/virus-scan/index.ts|claim_due_attachment_scan_rescans',
   'direct-rpc|supabase/functions/cleanup-attachments/cleanup-outbox.ts|claim_task_attachment_cleanup',
+  'direct-rpc|supabase/functions/widget-notify/index.ts|clear_widget_push_tokens_if_current',
   'direct-rpc|supabase/functions/cleanup-attachments/cleanup-outbox.ts|complete_attachment_cleanup_job',
   'direct-rpc|supabase/functions/transcribe/index.ts|consume_transcription_quota',
   'direct-rpc|supabase/functions/_shared/widget-common.ts|consume_widget_rate_limit',
   'direct-rpc|supabase/functions/cleanup-attachments/cleanup-outbox.ts|fail_attachment_cleanup_job',
   'direct-rpc|supabase/functions/widget-summary/index.ts|finalize_widget_summary_binding',
+  'direct-rpc|supabase/functions/widget-summary/index.ts|finalize_widget_summary_binding_v2',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_accessible_project_probe',
   'direct-rpc|src/app/core/services/sync/project-sync-probe.service.ts|get_black_box_sync_watermark',
   'direct-rpc|src/services/black-box-sync-pull.helpers.ts|get_black_box_sync_watermark',
@@ -691,6 +696,23 @@ class ProjectDataService {
     );
   });
 
+  it('recognizes a static trigger action inside DO without treating it as dynamic SQL', () => {
+    const sql = (extra: string) => `
+      CREATE FUNCTION public.alpha() RETURNS void LANGUAGE sql AS $$ SELECT $$;
+      DO $body$ BEGIN
+        IF runtime_flag THEN
+          CREATE TRIGGER black_box_stamp BEFORE INSERT ON public.black_box_entries
+            FOR EACH ROW WHEN (NEW.updated_at IS NULL)
+            EXECUTE FUNCTION public.update_updated_at_column();
+        END IF;
+        ${extra}
+      END; $body$;
+    `;
+    expect(coverage.analyzeFreshInitRpcDeclarationCoverage(sql(''), ['alpha']))
+      .toEqual({ indeterminate: [], missing: [], present: ['alpha'] });
+    expectIndeterminate(sql('EXECUTE dynamic_statement;'), ['alpha']);
+  });
+
   it('joins bounded procedural control paths without treating source order as dominance', () => {
     const report = coverage.analyzeFreshInitRpcDeclarationCoverage(`
       CREATE FUNCTION public.alpha() RETURNS void LANGUAGE sql AS $$ SELECT $$;
@@ -782,13 +804,13 @@ class ProjectDataService {
     expect(report.missing).toEqual(['alpha']);
   });
 
-  it('binds the current repository to the exact 56-site identity matrix with no generated-type gaps', () => {
+  it('binds the current repository to the exact 58-site identity matrix and the candidate-only type gap', () => {
     const report = coverage.analyzeRepositoryRpcFunctionCoverage(projectRoot);
 
     expect(report.references.map(reference =>
       `${reference.kind}|${reference.path}|${reference.name}`
     )).toEqual(repositoryRpcIdentityRows);
-    expect(report.rpcNames).toHaveLength(54);
+    expect(report.rpcNames).toHaveLength(56);
     expect(report.references.filter(reference => reference.kind === 'sync-rpc-transport'))
       .toHaveLength(18);
     expect(report.references

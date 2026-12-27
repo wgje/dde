@@ -1078,27 +1078,18 @@ export class ActionQueueStorageService {
         return { status: 'storage-failed' };
       }
       if (!isCurrent()) return { status: 'owner-stale' };
-      const retained = dedupeExactPersistedValues(
-        filterArchivedFocusDeadLetters(this.deadLetterQueue(), archiveRecord),
+      const retained = this.mergeFocusArchiveSurvivors(
+        filterArchivedFocusDeadLetters(this.deadLetterQueue(), archiveRecord), result.deadLetters,
       );
-      const signatures = new Set(retained.map(canonicalizePersistedValue));
-      for (const candidate of dedupeExactPersistedValues(result.deadLetters)) {
-        const signature = canonicalizePersistedValue(candidate);
-        if (!signatures.has(signature)) { retained.push(candidate); signatures.add(signature); }
-      }
       if (typeof localStorage !== 'undefined') {
         const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`;
         const raw = localStorage.getItem(key);
         const mirror: unknown = raw === null ? [] : JSON.parse(raw);
         if (!Array.isArray(mirror)) return { status: 'storage-failed' };
-        const mirrorRetained = dedupeExactPersistedValues(
-          filterArchivedFocusDeadLetters(mirror, archiveRecord),
+        const mirrorRetained = this.mergeFocusArchiveSurvivors(
+          filterArchivedFocusDeadLetters(mirror, archiveRecord), retained,
         );
-        const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
-        for (const candidate of retained) {
-          if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);
-        }
-        localStorage.setItem(key, JSON.stringify(dedupeExactPersistedValues(mirrorRetained)));
+        localStorage.setItem(key, JSON.stringify(mirrorRetained));
       }
       this.deadLetterQueue.set(retained);
       this.deadLetterSize.set(retained.length);
@@ -1106,6 +1097,21 @@ export class ActionQueueStorageService {
       return { ...result, deadLetters: retained };
     } catch { return { status: 'storage-failed' }; }
     finally { writer.release(); }
+  }
+
+  private mergeFocusArchiveSurvivors(
+    existing: readonly DeadLetterItem[], incoming: readonly DeadLetterItem[],
+  ): DeadLetterItem[] {
+    const seen = new Set<string>();
+    return [...existing, ...incoming].filter(item => {
+      // The localStorage mirror omits undefined object properties. Compare the complete
+      // wire record so distinct payloads or failure observations remain separate.
+      const wire = item.action.entityType === 'focus-session' ? focusRecoveryComparisonSignature(item) : null;
+      const signature = wire === null ? 'exact:' + canonicalizePersistedValue(item) : 'wire:' + wire;
+      if (seen.has(signature)) return false;
+      seen.add(signature);
+      return true;
+    });
   }
 
   async archiveTaskReplayIdentityConflict(

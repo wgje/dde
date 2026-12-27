@@ -5,6 +5,7 @@ import { AuthService } from '../../../../services/auth.service';
 import { LoggerService } from '../../../../services/logger.service';
 import { SyncRpcClientService, type SyncRpcResult } from '../../../../services/sync-rpc-client.service';
 import { DataSafetyWriteAuditService } from '../../../../services/data-safety-write-audit.service';
+import { FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE } from '../../../../services/action-queue-dead-letter-counts.helpers';
 import { SessionRuntimeResetRegistry } from '../../../../services/session-runtime-reset.service';
 import { SessionManagerService } from './session-manager.service';
 import {
@@ -358,7 +359,9 @@ export class FocusConsoleSyncService implements OnDestroy {
       return this.buildReplayFenceFailure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, '专注会话重放上下文已失效');
     }
     const localTimestamp = Date.now();
-    const updatedAtBaseline = record.updatedAt || null;
+    const updatedAtBaseline = record.baseOperationId !== undefined
+      ? null
+      : record.baseUpdatedAt === undefined ? record.updatedAt || null : record.baseUpdatedAt;
     const result = await this.syncRpc.upsertFocusSession({
       operationId,
       record,
@@ -377,14 +380,9 @@ export class FocusConsoleSyncService implements OnDestroy {
       updatedAtBaseline,
     });
     if (result.status === 'unauthorized' && result.reason === FOCUS_REPLAY_IDENTITY_CONFLICT_RPC_REASON) return this.buildReplayIdentityConflictFailure(record, operationId, result);
-    // Unknown baseline: preserve the operation; never manufacture a fresh CAS.
     if (result.status === 'reconciliation-pending') {
-      return failure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, '专注快照版本待核对，本地操作已保留', {
-        retryable: true, deferred: true,
-        reason: 'focus-snapshot-reconciliation-pending', operationId,
-      });
+      return this.resolvePendingFocusRevision(record, operationId, result);
     }
-
     if (result.stalePayload === true) {
       return this.buildStalePayloadFailure(
         ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED,
@@ -392,16 +390,66 @@ export class FocusConsoleSyncService implements OnDestroy {
         result,
       );
     }
-
+    const revisionCommitFailure = this.buildFocusRevisionCommitFailure(record, operationId, result);
+    if (revisionCommitFailure) return revisionCommitFailure;
     if (result.status === 'applied' || result.status === 'idempotent-replay') {
       return success(undefined);
     }
-
     this.logWarn('saveFocusSession RPC 未应用', {
       operationId, status: result.status, reason: result.reason,
       stalePayload: result.stalePayload,
     });
     return failure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, '保存专注会话失败');
+  }
+
+  private buildFocusRevisionCommitFailure(
+    record: FocusSessionRecord,
+    operationId: string,
+    result: SyncRpcResult,
+  ): Result<void, OperationError> | null {
+    const requiresRevisionCommit = record.baseUpdatedAt !== undefined || record.baseOperationId !== undefined;
+    if (!requiresRevisionCommit || (result.status !== 'applied' && result.status !== 'idempotent-replay')
+      || result.focusRevisionCommitted === true) {
+      return null;
+    }
+    return failure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE, {
+      retryable: false,
+      reason: 'focus-base-recovery-required',
+      rpcReason: 'focus-revision-commit-unverified',
+      rpcStatus: result.status,
+      operationId,
+      ...(result.serverUpdatedAt === undefined ? {} : { serverUpdatedAt: result.serverUpdatedAt }),
+    });
+  }
+  private resolvePendingFocusRevision(
+    record: FocusSessionRecord, operationId: string, result: SyncRpcResult,
+  ): Result<void, OperationError> {
+    const evidence = { operationId, rpcReason: result.reason, serverUpdatedAt: result.serverUpdatedAt };
+    if (result.operationId === operationId && result.entityId === record.id) {
+      if (result.reason === 'focus-base-revision-changed' && result.serverUpdatedAt
+        && (record.baseUpdatedAt !== undefined || record.baseOperationId !== undefined)) {
+        return this.buildStalePayloadFailure(
+          ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, '远端专注会话已更新，本地变更已保留等待处理', result,
+        );
+      }
+      switch (result.reason) {
+        case 'focus-base-operation-pending':
+          // This operation was not claimed. Use the queue's bounded retry budget.
+          return failure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, '专注会话的前序操作待同步', {
+            ...evidence, reason: result.reason, retryable: true,
+          });
+        case 'focus-base-revision-changed':
+        case 'focus-base-revision-required':
+        case 'focus-base-revision-invalid':
+          // A stored reconciliation result for this operation is immutable.
+          return failure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE, {
+            ...evidence, reason: 'focus-base-recovery-required', retryable: false,
+          });
+      }
+    }
+    return failure(ErrorCodes.FOCUS_CONSOLE_SAVE_FAILED, '专注快照版本待核对，本地操作已保留', {
+      ...evidence, reason: 'focus-snapshot-reconciliation-pending', retryable: true, deferred: true,
+    });
   }
 
   private async upsertRoutineTaskViaSyncRpc(
@@ -519,6 +567,7 @@ export class FocusConsoleSyncService implements OnDestroy {
         endedAt: row.ended_at,
         snapshot,
         updatedAt: row.updated_at,
+        baseUpdatedAt: row.updated_at,
       });
     } catch (error) {
       this.logWarn('readFocusSessionById failed', error);
@@ -529,20 +578,22 @@ export class FocusConsoleSyncService implements OnDestroy {
   async loadFocusSession(
     userId: string,
     localUpdatedAt?: string,
+    afterServerRevision?: string,
+    sessionId?: string,
   ): Promise<Result<DockSnapshot | null, OperationError>> {
     const generation = this.readGeneration;
     if (!this.isReadRequestCurrent(userId, generation)) {
       return success(null);
     }
 
-    const inflightKey = this.buildLoadInflightKey(userId, localUpdatedAt);
+    const inflightKey = this.buildLoadInflightKey(userId, localUpdatedAt, afterServerRevision, sessionId);
     const existing = this.loadInflight.get(inflightKey);
     if (existing) {
       this.logDebug('loadFocusSession: 复用已有 inflight 请求', { userId: userId.substring(0, 8) });
       return existing;
     }
 
-    const promise = this.doLoadFocusSession(userId, generation, localUpdatedAt);
+    const promise = this.doLoadFocusSession(userId, generation, localUpdatedAt, afterServerRevision, sessionId);
     this.loadInflight.set(inflightKey, promise);
     try {
       return await promise;
@@ -557,12 +608,17 @@ export class FocusConsoleSyncService implements OnDestroy {
     client: SupabaseClient,
     userId: string,
     generation: number,
+    afterServerRevision?: string,
+    sessionId?: string,
   ): Promise<FocusSessionRow | null> {
     return this.withAuthRetry('loadFocusSession', userId, generation, async () => {
-      const { data: row, error } = await client
+      const query = client
         .from('focus_sessions')
         .select('id,user_id,started_at,ended_at,session_state,updated_at')
-        .eq('user_id', userId)
+        .eq('user_id', userId);
+      const scopedRows = sessionId === undefined ? query : query.eq('id', sessionId);
+      const matchingRows = afterServerRevision === undefined ? scopedRows : scopedRows.gt('updated_at', afterServerRevision);
+      const { data: row, error } = await matchingRows
         .order('updated_at', { ascending: false })
         .limit(1)
         .maybeSingle();
@@ -575,6 +631,8 @@ export class FocusConsoleSyncService implements OnDestroy {
     userId: string,
     generation: number,
     localUpdatedAt?: string,
+    afterServerRevision?: string,
+    sessionId?: string,
   ): Promise<Result<DockSnapshot | null, OperationError>> {
     if (isBrowserNetworkSuspendedWindow()) {
       this.logDebug('loadFocusSession: 浏览器网络挂起窗口内跳过远端读取');
@@ -593,7 +651,8 @@ export class FocusConsoleSyncService implements OnDestroy {
     }
 
     try {
-      const row = await this.fetchLatestFocusSessionRow(client, userId, generation);
+      const row = await this.fetchLatestFocusSessionRow(client, userId, generation, afterServerRevision, sessionId);
+      if (sessionId !== undefined && row?.id !== sessionId) return success(null);
       return success(selectRemoteFocusSnapshot(row, localUpdatedAt));
     } catch (error) {
       if (error instanceof StaleFocusConsoleReadError) {
@@ -722,8 +781,8 @@ export class FocusConsoleSyncService implements OnDestroy {
     }
   }
 
-  private buildLoadInflightKey(userId: string, localUpdatedAt?: string): string {
-    return `${userId}\u0000${localUpdatedAt ?? ''}`;
+  private buildLoadInflightKey(userId: string, localUpdatedAt?: string, afterServerRevision?: string, sessionId?: string): string {
+    return `${userId}\u0000${localUpdatedAt ?? ''}\u0000${afterServerRevision ?? ''}\u0000${sessionId ?? ''}`;
   }
 
   private isReadRequestCurrent(userId: string, generation: number): boolean {

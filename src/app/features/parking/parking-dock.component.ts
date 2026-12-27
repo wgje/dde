@@ -42,6 +42,7 @@ import { hasTaskDragTypes } from '../../../utils/task-drag-payload';
 import { DockPendingDecisionComponent } from './components/dock-pending-decision.component';
 import { DockFragmentCountdownComponent } from './components/dock-fragment-countdown.component';
 import { DockConsoleStackComponent } from './components/dock-console-stack.component';
+import { DockFocusSyncRecoveryComponent } from './components/dock-focus-sync-recovery.component';
 import { DockRadarZoneComponent } from './components/dock-radar-zone.component';
 import { DockMobileDrawerComponent } from './components/dock-mobile-drawer.component';
 import { DockStatusMachineComponent } from './components/dock-status-machine.component';
@@ -85,6 +86,7 @@ type FocusExitConfirmAction =
     NgClass,
     NgStyle,
     DockConsoleStackComponent,
+    DockFocusSyncRecoveryComponent,
     DockPendingDecisionComponent,
     DockFragmentCountdownComponent,
     DockRadarZoneComponent,

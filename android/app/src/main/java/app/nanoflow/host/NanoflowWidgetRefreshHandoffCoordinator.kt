@@ -9,7 +9,11 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 
 internal data class NanoflowWidgetRefreshTrackedEnqueue(
   val requestId: UUID,
@@ -51,6 +55,7 @@ internal class NanoflowWidgetRefreshHandoffCoordinator(
   private val observeOperation: (Operation, () -> Unit) -> Unit,
   private val reportConfirmed: (UUID) -> Unit,
   private val reportUnconfirmed: (UUID?, String, Throwable?) -> Unit,
+  private val dispatch: (() -> Unit) -> Unit = { command -> command() },
 ) {
   fun submit(
     enqueue: () -> NanoflowWidgetRefreshTrackedEnqueue,
@@ -61,42 +66,50 @@ internal class NanoflowWidgetRefreshHandoffCoordinator(
       reportConfirmed = reportConfirmed,
       reportUnconfirmed = reportUnconfirmed,
     )
-    val tracked = try {
-      enqueue()
-    } catch (error: Throwable) {
-      settlement.fail(null, "submit-failed", error)
-      return
-    }
     val cancelWatchdog = try {
       scheduleWatchdog(HANDOFF_WATCHDOG_MS) {
-        settlement.fail(tracked.requestId, "watchdog-timeout", null)
+        settlement.fail(null, "watchdog-timeout", null)
       }
     } catch (error: Throwable) {
-      settlement.fail(tracked.requestId, "watchdog-schedule-failed", error)
+      settlement.fail(null, "watchdog-schedule-failed", error)
       return
     }
-    if (settlement.isSettled()) {
-      runCatching(cancelWatchdog)
-      return
-    }
-    try {
-      observeOperation(tracked.operation) {
-        val won = try {
-          tracked.operation.result.get()
-          settlement.confirm(tracked.requestId)
-        } catch (error: Throwable) {
-          settlement.fail(
-            tracked.requestId,
-            "operation-result-failed",
-            error.unwrapExecutionFailure(),
-          )
+    if (settlement.isSettled()) { runCatching(cancelWatchdog); return }
+
+    fun startEnqueue() {
+      if (settlement.isSettled()) return
+      val tracked = try {
+        enqueue()
+      } catch (error: Throwable) {
+        if (settlement.fail(null, "submit-failed", error)) runCatching(cancelWatchdog)
+        return
+      }
+      if (settlement.isSettled()) return
+      try {
+        observeOperation(tracked.operation) {
+          val won = try {
+            tracked.operation.result.get()
+            settlement.confirm(tracked.requestId)
+          } catch (error: Throwable) {
+            settlement.fail(
+              tracked.requestId,
+              "operation-result-failed",
+              error.unwrapExecutionFailure(),
+            )
+          }
+          if (won) runCatching(cancelWatchdog)
         }
-        if (won) runCatching(cancelWatchdog)
+      } catch (error: Throwable) {
+        if (settlement.fail(tracked.requestId, "operation-observer-failed", error)) {
+          runCatching(cancelWatchdog)
+        }
       }
+    }
+
+    try {
+      dispatch(::startEnqueue)
     } catch (error: Throwable) {
-      if (settlement.fail(tracked.requestId, "operation-observer-failed", error)) {
-        runCatching(cancelWatchdog)
-      }
+      if (settlement.fail(null, "dispatch-failed", error)) runCatching(cancelWatchdog)
     }
   }
 
@@ -110,6 +123,7 @@ internal class NanoflowWidgetRefreshHandoffCoordinator(
 
 internal object NanoflowWidgetRefreshHandoffProcessCoordinator {
   private val directExecutor = Executor { command -> command.run() }
+  private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private val coordinator = NanoflowWidgetRefreshHandoffCoordinator(
     scheduleWatchdog = { delayMs, callback ->
       val handler = Handler(Looper.getMainLooper())
@@ -124,6 +138,7 @@ internal object NanoflowWidgetRefreshHandoffProcessCoordinator {
     reportConfirmed = {
       NanoflowWidgetTelemetry.info("widget_refresh_handoff_confirmed")
     },
+    dispatch = { command -> scope.launch { command() } },
     reportUnconfirmed = { _, reason, error ->
       val fields = mapOf(
         "reason" to reason,
@@ -137,9 +152,19 @@ internal object NanoflowWidgetRefreshHandoffProcessCoordinator {
     },
   )
 
-  fun submit(context: Context, reason: String, finish: () -> Unit) {
+  fun submit(
+    context: Context,
+    reason: String,
+    appWidgetId: Int?,
+    finish: () -> Unit,
+    beforeEnqueue: () -> Unit = {},
+  ) {
     coordinator.submit(
-      enqueue = { NanoflowWidgetRefreshWorker.enqueueTracked(context, reason) },
+      enqueue = {
+        beforeEnqueue()
+        if (appWidgetId == null) NanoflowWidgetRefreshWorker.enqueueTracked(context, reason)
+        else NanoflowWidgetTargetedRefresh.enqueueManualRefresh(context, reason, appWidgetId)
+      },
       finish = finish,
     )
   }

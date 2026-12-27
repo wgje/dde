@@ -14,6 +14,7 @@ import {
 import {
   configureOfflineSyncActionCaptureHooks,
   getOfflineSyncActionCaptureHooks,
+  type FocusOfflineReplayState,
   type OfflineSyncActionCaptureHooks,
 } from '../../../../services/sync/offline-sync-action-capture-registry';
 import {
@@ -31,6 +32,8 @@ export interface OfflineSyncCaptureRuntimeOptions {
   readonly ownerUserId: string;
   readonly installationId: string;
   readonly deviceId: string;
+  readonly focusReplayState?: (ownerUserId: string, action: QueuedAction) => Promise<FocusOfflineReplayState>;
+  readonly onFocusCommandCaptured?: () => void;
 }
 
 export interface OfflineSyncCaptureRuntime {
@@ -69,13 +72,14 @@ interface CaptureHooksInput {
   readonly rollout: OfflineSyncRolloutDecision;
   readonly baseContext: LegacyOfflineCommandAdapterContext;
   readonly commit: (adapted: LegacyOfflineCommandAdapterResult) => Promise<void>;
+  readonly focusReplayState?: OfflineSyncCaptureRuntimeOptions['focusReplayState'];
 }
 
 function createCaptureHooks(input: CaptureHooksInput): {
   retryHooks: OfflineSyncCaptureHooks;
   actionHooks: OfflineSyncActionCaptureHooks;
 } {
-  const { enabled, isCurrent, rollout, baseContext, commit } = input;
+  const { enabled, isCurrent, rollout, baseContext, commit, focusReplayState } = input;
   return {
     retryHooks: {
       enabled,
@@ -87,6 +91,13 @@ function createCaptureHooks(input: CaptureHooksInput): {
     },
     actionHooks: {
       enabled,
+      ...(focusReplayState && {
+        focusReplayState: async (ownerUserId, action) => {
+          assertCaptureAllowed(isCurrent, rollout);
+          assertExplicitSourceOwner(ownerUserId, baseContext.ownerUserId);
+          return await focusReplayState(ownerUserId, action);
+        },
+      }),
       captureQueuedAction: async (ownerUserId: string, action: QueuedAction) => {
         assertCaptureAllowed(isCurrent, rollout);
         assertExplicitSourceOwner(ownerUserId, baseContext.ownerUserId);
@@ -116,7 +127,11 @@ export function createOfflineSyncCaptureRuntime(
     && getOfflineSyncActionCaptureHooks() === actionHooks;
   /** Commits under the immutable runtime owner; callers must pass the guards first. */
   const commit = async (adapted: LegacyOfflineCommandAdapterResult): Promise<void> => {
-    await coordinator.commitEnvelope(adapted.command, adapted.command.normalizedResultPatch);
+    const result = await coordinator.commitEnvelope(adapted.command, adapted.command.normalizedResultPatch);
+    if (adapted.command.entityType === 'focus_session' && result.persistence === 'written'
+      && result.command.status === 'pending' && isCurrent()) {
+      options.onFocusCommandCaptured?.();
+    }
   };
   const { retryHooks, actionHooks } = createCaptureHooks({
     enabled: rollout.mode !== 'legacy',
@@ -124,6 +139,7 @@ export function createOfflineSyncCaptureRuntime(
     rollout,
     baseContext,
     commit,
+    focusReplayState: options.focusReplayState,
   });
   const retireHooks = (): void => {
     if (getOfflineSyncCaptureHooks() === retryHooks) configureOfflineSyncCaptureHooks(null);

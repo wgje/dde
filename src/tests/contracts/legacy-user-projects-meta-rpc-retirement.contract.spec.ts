@@ -70,7 +70,7 @@ describe('legacy user-project metadata RPC retirement', () => {
 
     const cloudList = read('src/app/core/services/sync/project-cloud-list.service.ts');
     expect(cloudList).toContain('fetchAllSupabaseKeysetPagesByCursor');
-    expect(cloudList).toContain('fetchAllSupabaseKeysetPages<ProjectRow>');
+    expect(cloudList).toContain('fetchAllSupabaseNullableKeysetPages<ProjectRow>');
 
     const probes = read('src/app/core/services/sync/project-sync-probe.service.ts');
     expect(probes).toContain("client.rpc('list_project_heads_page'");

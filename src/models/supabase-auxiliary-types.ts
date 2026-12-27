@@ -172,7 +172,7 @@ export interface BlackBoxEntryRow {
   focus_meta: Json | null;
   date: string;
   created_at: string | null;
-  updated_at: string | null;
+  updated_at: string;
   completed_at: string | null;
   is_read: boolean | null;
   is_completed: boolean | null;
@@ -191,7 +191,7 @@ export interface BlackBoxEntryInsert {
   project_id?: string | null;
   user_id: string;
   created_at?: string | null;
-  updated_at?: string | null;
+  updated_at?: string;
   completed_at?: string | null;
   is_read?: boolean | null;
   is_completed?: boolean | null;
@@ -214,7 +214,7 @@ export interface BlackBoxEntryUpdate {
   snooze_until?: string | null;
   snooze_count?: number | null;
   deleted_at?: string | null;
-  updated_at?: string | null;
+  updated_at?: string;
   completed_at?: string | null;
 }
 

@@ -3,9 +3,8 @@ import { FOCUS_CONFIG } from '../config/focus.config';
 import { gateState } from '../state/focus-stores';
 import { BlackBoxSyncBase } from './black-box-sync-base.service';
 import {
+  blackBoxSyncCursorKey,
   compareBlackBoxCursor as compareBlackBoxCursorPure,
-  computeBlackBoxCursorFromRows as computeBlackBoxCursorFromRowsPure,
-  parseStoredSyncCursor as parseStoredSyncCursorPure,
   type BlackBoxSyncCursor,
 } from './black-box-sync-cursor';
 import { effect } from '@angular/core';
@@ -183,30 +182,12 @@ export abstract class BlackBoxSyncLifecycleLayer extends BlackBoxSyncBase {
   }
 
   protected readonly SYNC_METADATA_STORE = FOCUS_CONFIG.IDB_STORES.SYNC_METADATA;
-  protected readonly LAST_SYNC_TIME_KEY_PREFIX = 'black_box_last_sync_time';
-
   protected getLastSyncTimeKey(userId: string): string {
-    return `${this.LAST_SYNC_TIME_KEY_PREFIX}:${userId}`;
-  }
-
-  protected parseStoredSyncCursor(value: unknown): BlackBoxSyncCursor | null {
-    return parseStoredSyncCursorPure(value);
+    return blackBoxSyncCursorKey(userId);
   }
 
   protected compareBlackBoxCursor(left: BlackBoxSyncCursor, right: BlackBoxSyncCursor): number {
     return compareBlackBoxCursorPure(left, right);
-  }
-
-  protected computeBlackBoxCursorFromRows(rows: Array<Record<string, unknown>>): BlackBoxSyncCursor | null {
-    return computeBlackBoxCursorFromRowsPure(rows);
-  }
-
-  protected async commitBlackBoxCursorFromRows(
-    rows: Array<Record<string, unknown>>,
-    expectedUserId: string,
-  ): Promise<void> {
-    const nextCursor = this.computeBlackBoxCursorFromRows(rows);
-    await this.commitBlackBoxCursor(nextCursor, expectedUserId);
   }
 
   protected async commitBlackBoxCursor(

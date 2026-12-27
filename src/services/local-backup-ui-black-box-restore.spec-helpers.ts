@@ -1,5 +1,6 @@
 import type { BlackBoxEntry } from '../models/focus';
 import type { BackupData, BackupBlackBoxEntry } from '../../supabase/functions/_shared/backup-utils';
+import { blackBoxSyncCursorKey } from './black-box-sync-cursor';
 import type {
   LocalBackupUiBlackBoxPersistedEntry,
   LocalBackupUiBlackBoxRestoreDependencies,
@@ -7,6 +8,7 @@ import type {
 
 const DB_NAME = 'local-backup-ui-black-box-restore-spec';
 const STORE_NAME = 'black_box_entries';
+const METADATA_STORE_NAME = 'sync_metadata';
 
 export const OWNER_A = 'owner-a';
 export const OWNER_B = 'owner-b';
@@ -113,6 +115,34 @@ export async function seedBlackBoxRows(
   }
 }
 
+export async function seedBlackBoxCursor(ownerUserId: string, cursor: unknown): Promise<void> {
+  const db = await openSpecDatabase();
+  try {
+    const tx = db.transaction(METADATA_STORE_NAME, 'readwrite');
+    tx.objectStore(METADATA_STORE_NAME).put({ key: blackBoxSyncCursorKey(ownerUserId), value: cursor });
+    await waitForTransaction(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export async function readBlackBoxCursor(ownerUserId: string): Promise<unknown> {
+  const record = await readBlackBoxMetadata(blackBoxSyncCursorKey(ownerUserId));
+  return record?.value ?? null;
+}
+
+export async function readBlackBoxMetadata(key: string): Promise<{ value?: unknown } | undefined> {
+  const db = await openSpecDatabase();
+  try {
+    return await new Promise((resolve, reject) => {
+      const request = db.transaction(METADATA_STORE_NAME).objectStore(METADATA_STORE_NAME).get(key);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  } finally {
+    db.close();
+  }
+}
 export async function readBlackBoxRows(): Promise<LocalBackupUiBlackBoxPersistedEntry[]> {
   const db = await openSpecDatabase();
   try {
@@ -137,7 +167,7 @@ export function createBlackBoxRestoreDependencies(
     withDatabase: async operation => {
       const db = await openSpecDatabase();
       try {
-        return await operation(db, STORE_NAME);
+        return await operation(db, STORE_NAME, METADATA_STORE_NAME);
       } finally {
         db.close();
       }
@@ -157,6 +187,7 @@ function openSpecDatabase(): Promise<IDBDatabase> {
       if (!request.result.objectStoreNames.contains(STORE_NAME)) {
         request.result.createObjectStore(STORE_NAME, { keyPath: 'id' });
       }
+      request.result.createObjectStore(METADATA_STORE_NAME, { keyPath: 'key' });
     };
     request.onsuccess = () => resolve(request.result);
   });

@@ -1,5 +1,15 @@
+import { ErrorCodes } from '../../../utils/result';
 import type { AndroidWidgetBootstrapCallbackResult } from '../../../services/widget-binding.service';
 import type { AndroidWidgetBootstrapRequest } from '../../../utils/startup-entry-intent';
+
+export const WIDGET_BOOTSTRAP_OUTCOME_PENDING_NOTICE = {
+  title: '绑定结果待确认',
+  detail: '刷新页面可继续核对原请求',
+} as const;
+export const WIDGET_BOOTSTRAP_TICKET_INVALID_NOTICE = {
+  title: '绑定请求已失效',
+  detail: '请从桌面重新打开 NanoFlow 小组件',
+} as const;
 
 export type WorkspaceShellAndroidWidgetBootstrapCompleteResult =
   | { ok: true; value: AndroidWidgetBootstrapCallbackResult }
@@ -58,14 +68,19 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
       }
 
       if (!result.ok) {
-        this.awaitingRequest = null;
-        this.options.settleBootstrapState();
+        // An unconfirmed ticket may already have a server receipt. Preserve the
+        // owner-bound request for reload and defer automatic retries in this page.
+        const canResume = result.error.code === ErrorCodes.WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN
+          && !!bootstrapRequest.bootstrapTicketId
+          && !!bootstrapRequest.bootstrapTicket;
+        this.awaitingRequest = canResume ? bootstrapRequest : null;
+        if (!canResume) this.options.settleBootstrapState();
         this.safeWarn('Android widget bootstrap 失败', {
           code: result.error.code,
           message: result.error.message,
           hostInstanceId: bootstrapRequest.hostInstanceId,
         });
-        this.safeWarningToast('Android 小组件初始化失败', '绑定未完成，请重新打开 NanoFlow 小组件');
+        this.showFailure(result.error.code, canResume);
         return;
       }
 
@@ -78,6 +93,15 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
     } finally {
       this.inFlight = false;
     }
+  }
+
+  private showFailure(code: string, canResume: boolean): void {
+    if (canResume || code === ErrorCodes.WIDGET_BOOTSTRAP_TICKET_INVALID) {
+      const notice = canResume ? WIDGET_BOOTSTRAP_OUTCOME_PENDING_NOTICE : WIDGET_BOOTSTRAP_TICKET_INVALID_NOTICE;
+      this.safeWarningToast(notice.title, notice.detail);
+      return;
+    }
+    this.safeWarningToast('Android 小组件初始化失败', '绑定未完成，请重新打开 NanoFlow 小组件');
   }
 
   private dispatchCallback(
@@ -113,6 +137,7 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
       && left.bootstrapTicketId === right.bootstrapTicketId
       && left.bootstrapTicket === right.bootstrapTicket
       && left.bootstrapPhase === right.bootstrapPhase
+      && left.bootstrapActionExpiresAtMs === right.bootstrapActionExpiresAtMs
       && left.originOwnerUserId === right.originOwnerUserId;
   }
   private isCompletionScopeCurrent(

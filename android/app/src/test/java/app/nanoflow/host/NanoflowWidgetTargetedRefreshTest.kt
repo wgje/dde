@@ -20,13 +20,16 @@ import java.util.UUID
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -69,6 +72,156 @@ class NanoflowWidgetTargetedRefreshTest {
   @After
   fun tearDown() {
     if (workManagerInitialized) WorkManagerTestInitHelper.closeWorkDatabase()
+  }
+
+  @Test
+  fun `sweep order prioritizes only installed Focus selections for the current instance and epoch`() = runBlocking {
+    val secure = context.getSharedPreferences("targeted-refresh-secure", Context.MODE_PRIVATE)
+    val store = NanoflowWidgetStore(context, secure)
+    val installed = intArrayOf(326, 327, 328, 329, 390, 391, 392, 394)
+    assertEquals(installed.toList(), store.focusFirstRefreshOrder(installed).toList())
+    try {
+      store.seedWidgetBinding(
+        WidgetBootstrapPayload(
+          widgetToken = "periodic-test-token",
+          installationId = "periodic-test-installation",
+          deviceId = "periodic-test-device",
+          supabaseUrl = testWidgetSupabaseUrl(),
+          bindingGeneration = 8,
+          expiresAt = "2035-01-01T00:00:00Z",
+          bootstrapNonce = "periodic-test-nonce",
+          instanceId = "instance-391",
+          hostInstanceId = "391",
+        ),
+        acceptedPushToken = null,
+      )
+      val mirror = store.readBindingMirror(context.widgetDataStore.data.first())!!
+      val sessionId = "11111111-1111-4111-8111-111111111111"
+      context.widgetDataStore.edit { prefs ->
+        fun select(id: Int, epoch: Long = mirror.epoch, instance: String = "instance-$id", session: String? = sessionId) {
+          prefs[instanceIdKey(id)] = "instance-$id"
+          prefs[widgetFocusSelectionKey(id)] = Json.encodeToString(WidgetFocusSelection.serializer(), WidgetFocusSelection(epoch, instance, session))
+        }
+        select(327, epoch = mirror.epoch - 1)
+        select(328, instance = "replaced-instance")
+        select(329, session = null)
+        select(391)
+        select(392)
+        select(393)
+        val otherSession = "22222222-2222-4222-8222-222222222222"
+        select(395, session = otherSession)
+        select(396)
+        prefs[awaitingRegistrationInstanceKey(396)] = "instance-396"
+        select(397, session = otherSession)
+        prefs[ownerRecoveryStatusKey(397)] = "test-recovery"
+        prefs[legacyWidgetFocusSelectionKey(329)] = "${mirror.epoch}:instance-329:$sessionId"
+        prefs[instanceIdKey(390)] = "instance-390"
+        prefs[legacyWidgetFocusSelectionKey(390)] = "${mirror.epoch - 1}:instance-390:$sessionId"
+        prefs[instanceIdKey(394)] = "instance-394"
+        prefs[legacyWidgetFocusSelectionKey(394)] = "${mirror.epoch}:instance-394:$sessionId"
+      }
+      assertEquals(listOf(391, 392, 394, 326, 327, 328, 329, 390), store.focusFirstRefreshOrder(installed).toList())
+      assertEquals(sessionId, store.readFocusSelection(394)?.sessionId)
+      assertNull(store.readFocusSelection(329)?.sessionId)
+      assertNull(store.readFocusSelection(390))
+      assertEquals(
+        listOf(391, 326, 327, 328, 329, 390, 392, 394, 397),
+        store.focusActionRefreshOrder(installed + intArrayOf(395, 396, 397), 391, sessionId).toList(),
+      )
+      val deadline = java.time.Instant.parse("2035-01-01T00:05:00Z").toEpochMilli()
+      val summary = WidgetSummaryResponse(
+        sourceState = "cloud-confirmed",
+        trustState = "verified",
+        focus = WidgetFocusSummary(active = true, valid = true, focusSessionId = sessionId),
+        dock = WidgetDockSummary(items = listOf(
+          WidgetDockItem(taskId = "waiting-task", valid = true, waitEndAt = "2035-01-01T00:05:00Z"),
+          WidgetDockItem(taskId = "second-task", valid = true, waitEndAt = "2035-01-01T00:07:00Z"),
+        )),
+        commandCenter = WidgetCommandCenterSummary(slots = listOf(
+          WidgetCommandCenterSlot(taskId = "expired-task", valid = true, waitExpired = true, waitEndAt = "2035-01-01T00:04:00Z"),
+          WidgetCommandCenterSlot(taskId = "invalid-task", valid = true, waitEndAt = "invalid"),
+        )),
+      )
+      val waitTicket = store.beginAuthoritativeRefresh(392).ticket
+      checkNotNull(store.commitAuthoritativeRefresh(waitTicket, NanoflowWidgetAuthoritativeRefreshCommit(summary)))
+      val scope = installed + intArrayOf(395, 396, 397)
+      assertEquals(
+        listOf(392),
+        store.focusActionRefreshOrder(scope, 395, sessionId, deadline).toList(),
+      )
+      val remainingMs = TimeUnit.MINUTES.toMillis(2)
+      val now = deadline - remainingMs
+      val beforeEnqueue = System.currentTimeMillis()
+      NanoflowWidgetFocusWaitRefresh.schedule(context, 391, summary, now)
+      NanoflowWidgetFocusWaitRefresh.schedule(context, 392, summary, now)
+      val work = WorkManager.getInstance(context)
+      val pending = work.getWorkInfosForUniqueWork(NanoflowWidgetFocusWaitRefresh.workName(sessionId, deadline))
+        .get(5, TimeUnit.SECONDS)
+      assertEquals(1, pending.size)
+      assertTrue(pending.single().nextScheduleTimeMillis in
+        (beforeEnqueue + remainingMs)..(System.currentTimeMillis() + remainingMs))
+      val laterDeadline = deadline + TimeUnit.MINUTES.toMillis(2)
+      val laterName = NanoflowWidgetFocusWaitRefresh.workName(sessionId, laterDeadline)
+      assertTrue(work.getWorkInfosForUniqueWork(laterName).get(5, TimeUnit.SECONDS).isEmpty())
+      NanoflowWidgetFocusWaitRefresh.schedule(context, 392, summary, deadline)
+      assertEquals(1, work.getWorkInfosForUniqueWork(laterName).get(5, TimeUnit.SECONDS).size)
+
+      val cacheOnly = summary.copy(sourceState = "cache-only")
+      val cachedTicket = store.beginAuthoritativeRefresh(392).ticket
+      checkNotNull(store.commitAuthoritativeRefresh(cachedTicket, NanoflowWidgetAuthoritativeRefreshCommit(cacheOnly)))
+      assertEquals(listOf(392), store.focusActionRefreshOrder(scope, 395, sessionId, deadline).toList())
+      val newer = summary.copy(dock = WidgetDockSummary(items = summary.dock.items.drop(1)))
+      val newerTicket = store.beginAuthoritativeRefresh(392).ticket
+      checkNotNull(store.commitAuthoritativeRefresh(newerTicket, NanoflowWidgetAuthoritativeRefreshCommit(newer)))
+      assertTrue(store.focusActionRefreshOrder(scope, 391, sessionId, deadline).isEmpty())
+      assertEquals(
+        listOf(392),
+        store.focusActionRefreshOrder(scope, 391, sessionId, laterDeadline).toList(),
+      )
+      assertEquals(listOf(326), store.focusFirstRefreshOrder(intArrayOf(326)).toList())
+
+      val manager = AppWidgetManager.getInstance(context)
+      org.robolectric.Shadows.shadowOf(manager).bindAppWidgetId(
+        392, android.content.ComponentName(context, NanoflowWidgetReceiver::class.java),
+      )
+      manager.updateAppWidgetOptions(392, android.os.Bundle())
+      val dueAt = java.time.Instant.ofEpochMilli(System.currentTimeMillis() - 1_000)
+      val dueSummary = summary.copy(dock = WidgetDockSummary(items = listOf(
+        WidgetDockItem(taskId = "due-task", valid = true, waitEndAt = dueAt.toString()),
+      )))
+      val dueTicket = store.beginAuthoritativeRefresh(392).ticket
+      checkNotNull(store.commitAuthoritativeRefresh(dueTicket, NanoflowWidgetAuthoritativeRefreshCommit(dueSummary)))
+      val rendersWhenTransportStarts = mutableListOf<Int>()
+      val repository = NanoflowWidgetRepository(context = context, store = store, summaryTransport = { _, _, _ ->
+        rendersWhenTransportStarts += ShadowLog.getLogsForTag("NanoFlowWidget").count {
+          it.msg.contains("widget_focus_wait_deadline_rendered_locally")
+        }
+        throw java.net.SocketTimeoutException()
+      })
+      ShadowLog.clear()
+      val expired = NanoflowWidgetFocusWaitRefresh.Deadline(sessionId, dueAt.toEpochMilli())
+      assertTrue(checkNotNull(repository.refreshWidget(392, expired)).retryRequired)
+      assertTrue(checkNotNull(repository.refreshWidget(392, expired.copy(atMs = expired.atMs - 1))).retryRequired)
+      assertEquals(listOf(1, 1), rendersWhenTransportStarts, ShadowLog.getLogsForTag("NanoFlowWidget")
+        .filter { it.msg.contains("deadline") }.joinToString { it.msg })
+    } finally {
+      store.clearBindingState()
+      secure.edit().clear().commit()
+    }
+  }
+
+  @Test
+  fun `latest Focus selection replaces pending targeted work and manual refresh can coalesce`() {
+    val id = 327
+    val first = NanoflowWidgetTargetedRefresh.enqueueManualRefresh(context, "widget-focus-selection", id)
+    first.operation.result.get(5, TimeUnit.SECONDS)
+    val latest = NanoflowWidgetTargetedRefresh.enqueueManualRefresh(context, "widget-focus-selection", id)
+    latest.operation.result.get(5, TimeUnit.SECONDS)
+    val manual = NanoflowWidgetTargetedRefresh.enqueueManualRefresh(context, "manual-refresh", id)
+    manual.operation.result.get(5, TimeUnit.SECONDS)
+    val jobs = WorkManager.getInstance(context).getWorkInfosForUniqueWork("nanoflow-widget-refresh-click-$id")
+      .get(5, TimeUnit.SECONDS)
+    assertEquals(latest.requestId, jobs.single { !it.state.isFinished }.id)
   }
 
   @Test
@@ -381,19 +534,55 @@ class NanoflowWidgetTargetedRefreshTest {
       )
       val workId = UUID.randomUUID()
       val settlementStore = NanoflowWidgetTargetSettlementStore(context)
-      settlementStore.record(330, 8, workId, NanoflowWidgetTargetSettlementQuality.DEGRADED)
+      val epoch = requireNotNull(store.readBindingMirror(context.widgetDataStore.data.first())).epoch
+      settlementStore.record(330, 8, workId, NanoflowWidgetTargetSettlementQuality.DEGRADED, epoch)
       val inputData = Data.Builder()
         .putInt(NanoflowWidgetTargetedRefresh.TARGET_APP_WIDGET_ID_KEY, 330)
         .putInt(NanoflowWidgetTargetedRefresh.PENDING_REFRESH_GENERATION_KEY, 8)
         .putString(NanoflowWidgetTargetedRefresh.TARGET_WORK_ID_KEY, workId.toString())
         .build()
 
-      clearCompletedPendingBootstrapRefresh(context, inputData)
-      assertEquals(1, NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().size)
+      val pending = NanoflowWidgetPendingBootstrapRefreshStore(context)
+      assertFalse(clearCompletedPendingBootstrapRefresh(context, inputData))
+      val firstMarker = pending.readAll().single()
 
-      settlementStore.record(330, 8, workId, NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE)
-      clearCompletedPendingBootstrapRefresh(context, inputData)
-      assertTrue(NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().isEmpty())
+      context.widgetDataStore.edit {
+        it[targetSettlementKey(330)] = "8:$workId:${System.currentTimeMillis()}:AUTHORITATIVE"
+      }
+      assertFalse(clearCompletedPendingBootstrapRefresh(context, inputData))
+      assertEquals(firstMarker, pending.readAll().single())
+
+      settlementStore.record(330, 8, workId, NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE, epoch)
+      val nextEpoch = epoch + 1
+      context.widgetDataStore.edit {
+        it[internalBindingMirrorEpochKey] = nextEpoch
+        writePendingBootstrapRefresh(it, 330, 8)
+      }
+      pending.clear(firstMarker)
+      val newerMarker = pending.readAll().single()
+      assertEquals(nextEpoch, newerMarker.bindingEpoch)
+
+      settlementStore.record(330, 8, workId, NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE, epoch)
+      assertFalse(clearCompletedPendingBootstrapRefresh(context, inputData))
+      assertEquals(newerMarker, pending.readAll().single())
+
+      val retryWorkId = UUID.randomUUID()
+      settlementStore.record(330, 8, retryWorkId, NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE, nextEpoch)
+      assertFalse(clearCompletedPendingBootstrapRefresh(context, inputData))
+      val retryInput = Data.Builder().putAll(inputData)
+        .putString(NanoflowWidgetTargetedRefresh.TARGET_WORK_ID_KEY, retryWorkId.toString())
+        .build()
+      ShadowLog.clear()
+      val retry = androidx.work.testing.TestListenableWorkerBuilder<NanoflowWidgetRefreshWorker>(context)
+        .setRunAttemptCount(1)
+        .setInputData(retryInput)
+        .build()
+      assertEquals(ListenableWorker.Result.success(), retry.doWork())
+      assertTrue(ShadowLog.getLogsForTag("NanoFlowWidget").any {
+        it.msg.contains("widget_bootstrap_refresh_reused_settlement")
+      })
+      assertTrue(pending.readAll().isEmpty())
+      assertTrue(clearCompletedPendingBootstrapRefresh(context, retryInput))
     } finally {
       store.clearBindingState()
       secure.edit().clear().commit()
@@ -423,7 +612,9 @@ class NanoflowWidgetTargetedRefreshTest {
     assertTrue(source.contains("ExistingWorkPolicy.APPEND_OR_REPLACE"))
     assertTrue(source.contains("recoverPendingBootstrapRefreshesIfPeriodic"))
     assertTrue(source.contains("enqueueAcceptedBootstrapRefresh(context, marker.appWidgetId, marker.bindingGeneration)"))
-    assertFalse(source.contains("ExistingWorkPolicy.REPLACE"), "REPLACE would cancel a running pass and drop other evidence")
+    val bootstrapEnqueue = source.substringAfter("private fun enqueueTargeted(").substringBefore("internal fun manualRefreshPendingIntent(")
+    assertTrue(bootstrapEnqueue.contains("ExistingWorkPolicy.APPEND_OR_REPLACE"))
+    assertFalse(bootstrapEnqueue.contains("ExistingWorkPolicy.REPLACE"), "Bootstrap must preserve unsettled evidence")
   }
 
   @Test

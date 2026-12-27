@@ -299,7 +299,20 @@ export interface BackupPendingOfflineSnapshotWrite {
   reason: 'write-failed' | 'writer-paused' | 'superseded' | null;
 }
 
+export type BackupBlackBoxCheckpointRecord =
+  | { key: string; exportState: 'captured'; recordJson: string }
+  | { key: string; exportState: 'requires-device-inspection' };
+
+export interface BackupBlackBoxCheckpointEvidence {
+  schemaVersion: 1;
+  ownerUserId: string;
+  active: BackupBlackBoxCheckpointRecord | null;
+  quarantine: BackupBlackBoxCheckpointRecord[];
+}
+
 export interface BackupLocalState {
+  /** Owner-scoped inspect evidence only. Never installed as an active sync checkpoint by restore. */
+  blackBoxCheckpointEvidence?: BackupBlackBoxCheckpointEvidence;
   offlineSnapshot?: {
     localStorage?: string | null;
     indexedDb?: string | null;

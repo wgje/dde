@@ -19,7 +19,8 @@ const MANIFESTS_OLD = 'e0c5f772f714c133ab547fbb3f6befbd';
 const MANIFESTS_NEW = '14aaaf87120a738bf76d35f9e7adab64';
 const MEMBERS_OLD = '185dbf9bf88181a129a70ea5ab999661';
 const MEMBERS_NEW = '3de380ca0ce92f9ddb994969f04a3f68';
-const INIT_BASELINE = '0546deb4b273cc393e291b4e5d2b2d564e38afe9e418677ccc3b0348d0c12f76';
+// Advanced after the reviewed Widget/Focus fresh-init convergence; bytes before the 120 block stay pinned.
+const INIT_BASELINE = '1d01900e47815ef666520d57ecda3d7c54500e3ae2402af4e14244ae5334fd38';
 const PRIOR_110_SHA = 'aa5baaf0168c355e2545ba3805be26d5201098934eccd5be1d29364e562238e0';
 
 const INIT_BLOCK = '\n-- ============================================================\n-- 120_task_structure_manifest_policy_initplan';
@@ -85,7 +86,7 @@ describe('task structure manifest policy initplan contract', () => {
     expect(count(initSql, /-- 120_task_structure_manifest_policy_initplan/g)).toBe(1);
     // Exact byte check: everything before the appended block is the frozen file.
     expect(sha256(initSql.slice(0, blockStart))).toBe(INIT_BASELINE);
-    expect(Buffer.byteLength(initSql.slice(0, blockStart), 'utf8')).toBe(1024835);
+    expect(Buffer.byteLength(initSql.slice(0, blockStart), 'utf8')).toBe(1033704);
     // The former tail (routine completion function) is still present.
     expect(initSql).toContain('sync_increment_routine_completion__unguarded_20260628');
     expect(initSql.indexOf('CREATE POLICY task_structure_manifests_owner_access')).toBeLessThan(blockStart);

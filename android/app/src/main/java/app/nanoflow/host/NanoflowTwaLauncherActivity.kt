@@ -42,29 +42,42 @@ internal fun selectSafeActivityLaunch(
 }
 
 internal const val BOOTSTRAP_TWA_SESSION_ID: Int = 0x4E460002
+internal const val WORKSPACE_TWA_SESSION_ID: Int = 0x4E460003
 
 internal enum class TwaLaunchSessionPolicy(val telemetryValue: String) {
-  DEFAULT_WORKSPACE("default-workspace"),
+  WORKSPACE("workspace"),
   ISOLATED_BOOTSTRAP("isolated-bootstrap"),
 }
 
 internal data class TwaLaunchPolicy(
   val sessionPolicy: TwaLaunchSessionPolicy,
-  val sessionId: Int?,
+  val sessionId: Int,
 )
 
-internal fun resolveTwaLaunchPolicy(launchUri: Uri): TwaLaunchPolicy =
-  if (NanoflowBootstrapContract.isBootstrapLaunchUri(launchUri)) {
+private fun localTwaPort(launchUri: Uri): Int? =
+  if (launchUri.scheme == "http" && launchUri.host.equals("localhost", ignoreCase = true)) {
+    launchUri.port.takeIf { it in 1..65535 } ?: 80
+  } else null
+
+internal fun resolveTwaLaunchPolicy(launchUri: Uri): TwaLaunchPolicy {
+  val port = localTwaPort(launchUri)
+  // Chrome can foreground a tab from an earlier run without loading the new URL.
+  // Reserve distinct ID ranges for real workspace entry and legacy demo entry on the same port.
+  val realWorkspace = port != null && launchUri.getQueryParameter("workspace") == "real"
+  return if (NanoflowBootstrapContract.isBootstrapLaunchUri(launchUri)) {
+    val localSessionBase = if (realWorkspace) 0x4E490000 else 0x4E470000
     TwaLaunchPolicy(
       sessionPolicy = TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP,
-      sessionId = BOOTSTRAP_TWA_SESSION_ID,
+      sessionId = port?.let { localSessionBase + it } ?: BOOTSTRAP_TWA_SESSION_ID,
     )
   } else {
+    val localSessionBase = if (realWorkspace) 0x4E4A0000 else 0x4E480000
     TwaLaunchPolicy(
-      sessionPolicy = TwaLaunchSessionPolicy.DEFAULT_WORKSPACE,
-      sessionId = null,
+      sessionPolicy = TwaLaunchSessionPolicy.WORKSPACE,
+      sessionId = port?.let { localSessionBase + it } ?: WORKSPACE_TWA_SESSION_ID,
     )
   }
+}
 
 internal fun buildTwaLaunchTelemetryFields(
   launchUrl: Uri,
@@ -81,6 +94,7 @@ internal fun buildTwaLaunchTelemetryFields(
     "entrySource" to entrySource,
     "launchIntent" to launchIntent,
     "launchPath" to summary.routePath,
+    "localOriginPort" to localTwaPort(launchUrl),
     "providerLaunchMode" to providerLaunchMode,
     "providerPackage" to providerPackage,
     "widgetLaunch" to (appWidgetId != null),
@@ -94,7 +108,7 @@ internal fun buildTwaLaunchTelemetryFields(
   )
 }
 
-class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
+open class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
   private val lifecycleRegistry = LifecycleRegistry(this)
   override val lifecycle: Lifecycle
     get() = lifecycleRegistry
@@ -197,11 +211,9 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
 
   override fun createTwaLauncher(): TwaLauncher {
     val launchUri = cachedLaunchUri ?: return super.createTwaLauncher()
-    val policy = resolveTwaLaunchPolicy(launchUri)
-    val sessionId = policy.sessionId ?: return super.createTwaLauncher()
-    // ABH 2.5.0's default LauncherActivity session is 96375. B2 uses a fixed bootstrap-only
-    // session so retries reuse the minimal bootstrap island without reopening a B1 bootstrap
-    // tab that already loaded the full workspace, and without touching the workspace TWA.
+    val sessionId = resolveTwaLaunchPolicy(launchUri).sessionId
+    // Older builds could leave a bootstrap tab in ABH's default session. Use a dedicated
+    // workspace session so upgrades can open the workspace while that tab still exists.
     return TwaLauncher(this, null, sessionId, SharedPreferencesTokenStore(this))
   }
 
@@ -298,9 +310,12 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
       NanoFlowEntrySource.WIDGET -> "twa-session-from-widget"
       NanoFlowEntrySource.TWA -> "twa-session-from-launcher"
     }
-    NanoflowWidgetRefreshWorker.scheduleTwaSessionRefreshBurst(
+    NanoflowWidgetTwaSessionRefresh.scheduleBurst(
       context = applicationContext,
       reason = reason,
+      appWidgetId = request.appWidgetId.takeIf {
+        request.entrySource == NanoFlowEntrySource.WIDGET && it != AppWidgetManager.INVALID_APPWIDGET_ID
+      },
     )
   }
 
@@ -508,7 +523,7 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
       // Keep the installed applicationId and the host class name explicit. Widget PendingIntents
       // are created outside the Activity process; a component/package mismatch otherwise appears
       // as a silent launcher no-op with no receiver broadcast and no app-side log.
-      val component = ComponentName(context.packageName, NanoflowTwaLauncherActivity::class.java.name)
+      val component = ComponentName(context.packageName, NanoflowWidgetWorkspaceEntryActivity::class.java.name)
       return Intent().apply {
         this.component = component
         setPackage(context.packageName)
@@ -530,5 +545,58 @@ class NanoflowTwaLauncherActivity : LauncherActivity(), LifecycleOwner {
         }
       }
     }
+  }
+}
+
+class NanoflowWidgetWorkspaceEntryActivity : NanoflowTwaLauncherActivity() {
+  private var widgetTwaLauncher: TwaLauncher? = null
+  private var handoffGeneration = 0L
+  private var returningWithoutWidgetIntent = false
+  private var handedOff = false
+
+  override fun onRestart() {
+    returningWithoutWidgetIntent = handedOff
+    super.onRestart()
+  }
+
+  override fun onResume() {
+    super.onResume()
+    if (returningWithoutWidgetIntent) finish()
+  }
+
+
+  override fun createTwaLauncher(): TwaLauncher {
+    disposeWidgetLauncher()
+    val generation = handoffGeneration
+    val sessionId = resolveTwaLaunchPolicy(getLaunchingUrl()).sessionId
+    return object : TwaLauncher(this, null, sessionId, SharedPreferencesTokenStore(this)) {
+      override fun launch(
+        builder: androidx.browser.trusted.TrustedWebActivityIntentBuilder,
+        callback: androidx.browser.customtabs.CustomTabsCallback?,
+        splash: com.google.androidbrowserhelper.trusted.splashscreens.SplashScreenStrategy?,
+        onLaunched: Runnable?,
+        fallback: FallbackStrategy,
+      ) {
+        super.launch(builder, callback, splash, {
+          if (generation == handoffGeneration && !isFinishing) {
+            // The widget task can be re-entered to handle another explicit widget intent.
+            handedOff = true
+          }
+        }, fallback)
+      }
+    }.also { widgetTwaLauncher = it }
+  }
+
+  override fun onNewIntent(intent: Intent) {
+    returningWithoutWidgetIntent = false
+    handedOff = false
+    disposeWidgetLauncher()
+    super.onNewIntent(intent)
+  }
+
+  private fun disposeWidgetLauncher() {
+    handoffGeneration++
+    widgetTwaLauncher?.destroy()
+    widgetTwaLauncher = null
   }
 }

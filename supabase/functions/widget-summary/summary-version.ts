@@ -1,5 +1,6 @@
 export interface SummaryVersionCursorInput {
   latestSessionUpdatedAt?: string | null;
+  focusSessionsWatermark?: string | null;
   dockTasksWatermark?: string | null;
   blackBoxWatermark?: string | null;
   focusTaskUpdatedAt?: string | null;
@@ -53,6 +54,7 @@ export function maxIsoTimestamp(values: Array<string | null | undefined>): strin
 export function buildSummaryVersionCursor(input: SummaryVersionCursorInput): string | null {
   return maxIsoTimestamp([
     input.latestSessionUpdatedAt ?? null,
+    input.focusSessionsWatermark ?? null,
     input.dockTasksWatermark ?? null,
     input.blackBoxWatermark ?? null,
     input.focusTaskUpdatedAt ?? null,

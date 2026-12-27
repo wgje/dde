@@ -207,6 +207,45 @@ describe('DockCloudPushSchedulerController', () => {
     expect(enqueueFocusSessionSync).not.toHaveBeenCalled();
   });
 
+  it('retries the same pending snapshot if storage then queue briefly fail', async () => {
+    const snapshot = makeSnapshot();
+    const persist = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const enqueue = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const controller = createController({ enqueueFocusSessionSync: enqueue });
+    controller.scheduleCloudPush('user-1', snapshot, makeCallbacks({ persistLocalSnapshotImmediately: persist }), 0);
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(controller.hasUncommittedPush).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith('user-1', snapshot);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(enqueue.mock.calls).toEqual([['user-1', snapshot], ['user-1', snapshot]]);
+    expect(persist).toHaveBeenCalledTimes(2);
+    expect(controller.hasUncommittedPush).toBe(false);
+  });
+
+  it('releases the retry without enqueueing after the owner changes', async () => {
+    let isCurrentOwner = true;
+    const persist = vi.fn().mockResolvedValue(false);
+    const enqueue = vi.fn().mockResolvedValue(true);
+    const controller = createController({ isCurrentUser: () => isCurrentOwner, enqueueFocusSessionSync: enqueue });
+    controller.scheduleCloudPush('user-1', makeSnapshot(), makeCallbacks({ persistLocalSnapshotImmediately: persist }), 0);
+
+    await vi.advanceTimersByTimeAsync(0);
+    isCurrentOwner = false;
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(persist).toHaveBeenCalledTimes(1);
+    expect(enqueue).not.toHaveBeenCalled();
+    expect(controller.hasUncommittedPush).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it('does not enqueue an older same-owner snapshot after a newer push completes', async () => {
     const firstPersist = createDeferred<boolean>();
     const secondPersist = createDeferred<boolean>();

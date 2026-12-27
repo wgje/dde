@@ -274,7 +274,7 @@ class NanoflowTwaLauncherActivityContractTest {
     val body = functionBody("fun intentForWidget")
 
     assertTrue(body.contains("ComponentName(context.packageName"))
-    assertTrue(body.contains("NanoflowTwaLauncherActivity::class.java.name"))
+    assertTrue(body.contains("NanoflowWidgetWorkspaceEntryActivity::class.java.name"))
     assertTrue(body.contains("setPackage(context.packageName)"))
     assertTrue(body.contains("Intent.FLAG_ACTIVITY_NEW_TASK"))
     assertFalse(body.contains("Intent.FLAG_ACTIVITY_CLEAR_TASK"))
@@ -292,18 +292,21 @@ class NanoflowTwaLauncherActivityContractTest {
   }
 
   @Test
-  fun `ordinary workspace launch retains the default ABH TWA session`() {
+  fun `workspace launch avoids legacy and bootstrap browser sessions`() {
     val ordinaryUri = NanoflowBootstrapContract.buildLaunchUri(
       entrySource = NanoFlowEntrySource.TWA,
       launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
       bridgeContext = null,
-    )
+    ).asHostedFixture()
     val plan = resolveTwaLaunchPolicy(ordinaryUri)
-    assertEquals(TwaLaunchSessionPolicy.DEFAULT_WORKSPACE, plan.sessionPolicy)
-    assertEquals(null, plan.sessionId)
+    assertEquals(TwaLaunchSessionPolicy.WORKSPACE, plan.sessionPolicy)
+    assertEquals(WORKSPACE_TWA_SESSION_ID, plan.sessionId)
+    assertNotEquals(96375, plan.sessionId)
+    assertNotEquals(0x4E460001, plan.sessionId)
+    assertNotEquals(BOOTSTRAP_TWA_SESSION_ID, plan.sessionId)
 
     val telemetry = telemetryFieldsFor(ordinaryUri)
-    assertEquals("default-workspace", telemetry["twaSessionPolicy"])
+    assertEquals("workspace", telemetry["twaSessionPolicy"])
     assertEquals(false, telemetry["bootstrapSession"])
     assertEquals(false, telemetry["bootstrapLaunch"])
     assertEquals(false, telemetry["bootstrapTicketPresent"])
@@ -311,7 +314,48 @@ class NanoflowTwaLauncherActivityContractTest {
     val createTwaLauncher = functionBody("override fun createTwaLauncher")
     assertTrue(createTwaLauncher.contains("super.createTwaLauncher()"))
     assertTrue(createTwaLauncher.contains("resolveTwaLaunchPolicy"))
-    assertTrue(createTwaLauncher.contains("policy.sessionId ?: return super.createTwaLauncher()"))
+    assertTrue(createTwaLauncher.contains("TwaLauncher(this, null, sessionId"))
+  }
+
+  @Test
+  fun `localhost widget entry opts into the real workspace before hash routing`() {
+    val entry = NanoflowBootstrapContract.buildWidgetWorkspaceOrigin(Uri.parse("http://localhost:3020"))
+      .encodedFragment("/projects?entry=widget").build()
+    assertEquals("real", entry.getQueryParameter("workspace"))
+    assertEquals("/projects?entry=widget", entry.encodedFragment)
+    val hosted = NanoflowBootstrapContract.buildWidgetWorkspaceOrigin(Uri.parse("https://nanoflow.pages.dev")).build()
+    assertEquals(null, hosted.getQueryParameter("workspace"))
+  }
+
+  @Test
+  fun `loopback ports keep browser sessions separate from production and each other`() {
+    val workspace = Uri.parse("http://localhost:3020/#/projects")
+    val bootstrap = bootstrapLaunchUri().buildUpon().scheme("http").encodedAuthority("localhost:3020").build()
+    val otherLocal = workspace.buildUpon().encodedAuthority("localhost:4200").build()
+    val workspaceId = resolveTwaLaunchPolicy(workspace).sessionId
+    val bootstrapPolicy = resolveTwaLaunchPolicy(bootstrap)
+    assertEquals(TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP, bootstrapPolicy.sessionPolicy)
+    assertNotEquals(workspaceId, bootstrapPolicy.sessionId)
+    assertNotEquals(WORKSPACE_TWA_SESSION_ID, workspaceId)
+    assertNotEquals(BOOTSTRAP_TWA_SESSION_ID, bootstrapPolicy.sessionId)
+    assertNotEquals(workspaceId, resolveTwaLaunchPolicy(otherLocal).sessionId)
+    assertEquals(workspaceId, resolveTwaLaunchPolicy(workspace.buildUpon().appendQueryParameter("retry", "1").build()).sessionId)
+    assertEquals(3020, telemetryFieldsFor(workspace)["localOriginPort"])
+  }
+
+  @Test
+  fun `same loopback port keeps real workspace and bootstrap out of legacy demo sessions`() {
+    val legacyWorkspace = Uri.parse("http://localhost:3020/#/projects")
+    val legacyBootstrap = bootstrapLaunchUri().buildUpon().scheme("http").encodedAuthority("localhost:3020").build()
+    val realWorkspace = legacyWorkspace.buildUpon().appendQueryParameter("workspace", "real").build()
+    val realBootstrap = legacyBootstrap.buildUpon().appendQueryParameter("workspace", "real").build()
+
+    val plans = listOf(legacyWorkspace, legacyBootstrap, realWorkspace, realBootstrap).map(::resolveTwaLaunchPolicy)
+    assertEquals(4, plans.map { it.sessionId }.toSet().size)
+    assertEquals(TwaLaunchSessionPolicy.WORKSPACE, plans[2].sessionPolicy)
+    assertEquals(TwaLaunchSessionPolicy.ISOLATED_BOOTSTRAP, plans[3].sessionPolicy)
+    assertEquals(plans[2], resolveTwaLaunchPolicy(realWorkspace.buildUpon().appendQueryParameter("retry", "1").build()))
+    assertEquals(plans[3], resolveTwaLaunchPolicy(realBootstrap.buildUpon().appendQueryParameter("retry", "1").build()))
   }
 
   @Test
@@ -379,12 +423,17 @@ class NanoflowTwaLauncherActivityContractTest {
       343,
       NanoFlowLaunchIntent.OPEN_WORKSPACE,
     )
-    val bootstrapUri = bootstrapLaunchUri()
+    val bootstrapUri = bootstrapLaunchUri(useConfiguredOrigin = true)
     val ordinaryUri = NanoflowBootstrapContract.buildLaunchUri(
       entrySource = NanoFlowEntrySource.TWA,
       launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
       bridgeContext = null,
     )
+    val configuredOrigin = Uri.parse(BuildConfig.NANOFLOW_WEB_ORIGIN)
+    val loopbackPort = configuredOrigin.takeIf { it.scheme == "http" && it.host.equals("localhost", ignoreCase = true) }
+      ?.let { it.port.takeIf { port -> port in 1..65535 } ?: 80 }
+    val bootstrapSession = loopbackPort?.let { 0x4E490000 + it } ?: BOOTSTRAP_TWA_SESSION_ID
+    val workspaceSession = loopbackPort?.let { 0x4E4A0000 + it } ?: WORKSPACE_TWA_SESSION_ID
     val preparationGate = CountDownLatch(1)
     NanoflowTwaLauncherActivity.widgetLaunchUriBuilderForTest = { _, appWidgetId, _, _, _, _, _ ->
       if (appWidgetId == 342) {
@@ -406,7 +455,7 @@ class NanoflowTwaLauncherActivityContractTest {
       assertTrue(readCachedLaunchUri(activity) == null)
 
       preparationGate.countDown()
-      val bootstrapLauncher = awaitTwaLauncher(activity, previous = null, expectedSessionId = BOOTSTRAP_TWA_SESSION_ID)
+      val bootstrapLauncher = awaitTwaLauncher(activity, previous = null, expectedSessionId = bootstrapSession)
       assertNotEquals(96375, sessionIdOf(bootstrapLauncher))
 
       // onNewIntent must evaluate the new prepared URL rather than retaining the prior launcher.
@@ -414,7 +463,7 @@ class NanoflowTwaLauncherActivityContractTest {
       val workspaceLauncher = awaitTwaLauncher(
         activity,
         previous = bootstrapLauncher,
-        expectedSessionId = 96375,
+        expectedSessionId = workspaceSession,
       )
       assertNotEquals(workspaceLauncher, bootstrapLauncher)
 
@@ -422,7 +471,7 @@ class NanoflowTwaLauncherActivityContractTest {
       val secondBootstrapLauncher = awaitTwaLauncher(
         activity,
         previous = workspaceLauncher,
-        expectedSessionId = BOOTSTRAP_TWA_SESSION_ID,
+        expectedSessionId = bootstrapSession,
       )
       assertNotEquals(secondBootstrapLauncher, workspaceLauncher)
 
@@ -430,9 +479,9 @@ class NanoflowTwaLauncherActivityContractTest {
       val retryLauncher = awaitTwaLauncher(
         activity,
         previous = secondBootstrapLauncher,
-        expectedSessionId = BOOTSTRAP_TWA_SESSION_ID,
+        expectedSessionId = bootstrapSession,
       )
-      assertEquals(BOOTSTRAP_TWA_SESSION_ID, sessionIdOf(retryLauncher))
+      assertEquals(bootstrapSession, sessionIdOf(retryLauncher))
       controller.destroy()
     } finally {
       NanoflowTwaLauncherActivity.resetLaunchTestState()
@@ -541,9 +590,18 @@ class NanoflowTwaLauncherActivityContractTest {
     field.isAccessible = true
     return field.getInt(launcher)
   }
+  @Test
+  fun `ticket URL includes the native action deadline`() {
+    val launch = bootstrapLaunchUri(actionExpiry = 1_798_246_000_000L)
+    assertTrue(launch.fragment.orEmpty().contains("widgetBootstrapActionExpiresAtMs=1798246000000"))
+    assertFalse(bootstrapLaunchUri().fragment.orEmpty().contains("widgetBootstrapActionExpiresAtMs"))
+  }
+
   private fun bootstrapLaunchUri(
     ticketId: String = "55555555-5555-4555-8555-555555555555",
     nonce: String = syntheticBootstrapNonce,
+    actionExpiry: Long? = null,
+    useConfiguredOrigin: Boolean = false,
   ): Uri = NanoflowBootstrapContract.buildLaunchUri(
     entrySource = NanoFlowEntrySource.WIDGET,
     launchIntent = NanoFlowLaunchIntent.OPEN_WORKSPACE,
@@ -561,10 +619,23 @@ class NanoflowTwaLauncherActivityContractTest {
       originOwnerUserId = "66666666-6666-4666-8666-666666666666",
       bootstrapTicket = syntheticBootstrapTicket,
       bootstrapTicketId = ticketId,
+      bootstrapActionExpiresAtMs = actionExpiry,
     ),
     routeUrl = null,
     gateEntryId = null,
-  )
+  ).let { if (useConfiguredOrigin) it else it.asHostedFixture() }
+
+  // Policy tests supply their own origin; only the lifecycle test follows the actual build profile.
+  private fun Uri.asHostedFixture(): Uri = buildUpon()
+    .scheme("https")
+    .encodedAuthority("nanoflow.pages.dev")
+    .clearQuery()
+    .apply {
+      for (name in queryParameterNames - "workspace") {
+        for (value in this@asHostedFixture.getQueryParameters(name)) appendQueryParameter(name, value)
+      }
+    }
+    .build()
 
   private fun telemetryFieldsFor(launchUri: Uri): Map<String, Any?> =
     buildTwaLaunchTelemetryFields(

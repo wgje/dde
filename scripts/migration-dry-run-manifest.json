@@ -2,6 +2,97 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "path": "supabase/migrations/20261227010000_widget_summary_push_token_atomic_finalize.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds a service-only finalizer that commits binding authorization, device/instance touches and an optional push-token preimage CAS in one lock-ordered transaction.",
+      "rollbackStrategy": "Restore the previous Edge handler that calls finalize_widget_summary_binding before retiring the v2 RPC. Capture the function and ACL preimages in a synthetic clone; preserve device tokens and instance history. A pre-commit error rolls back; after commit correct forward with a reviewed RPC replacement.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261226094500_widget_bootstrap_receipt_retention_schedule.sql",
+      "category": "explicit-transaction",
+      "reason": "Schedules the bounded seven-day widget bootstrap receipt cleanup at a reviewed half-hour cadence while preserving matching or operator-paused pg_cron jobs.",
+      "rollbackStrategy": "Record the pre-apply cron job row. If this migration created the reviewed job, remove only that exact job after verifying its name, owner, schedule and command; otherwise restore the captured pre-apply state. Preserve all receipt rows and prior cleanup evidence.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225190000_black_box_owner_revision_delta.sql",
+      "category": "explicit-transaction",
+      "reason": "Seeds an owner-scoped revision feed and installs change capture atomically while preserving entity timestamps and IDs.",
+      "rollbackStrategy": "Disable the new client read path before rolling back. Keep change capture and deletion markers available to clients that already hold a revision. Revoke the RPC and retire capture only after those clients have migrated to a verified replacement or full reconciliation. Export the feed before retirement.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225150000_widget_focus_notify_semantic_change.sql",
+      "category": "explicit-transaction",
+      "reason": "Classifies Focus notifications by meaningful task and wait changes so revision-only writes do not enqueue redundant refreshes.",
+      "rollbackStrategy": "Save the webhook definition, owner, grants and comment. Roll back the matching Edge handler before executing scripts/release-manifests/20261225-widget-focus-notify-semantic-change.rollback.sql against the verified postimage. Preserve queued notifications.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225160000_widget_focus_session_base_revision.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds conditional Focus writes and a monotonic database revision while retaining legacy clients behind the existing default-off enforcement gate.",
+      "rollbackStrategy": "Disable revision enforcement before rollback. Reconcile in-flight Focus commands and roll back dependent clients first. Use scripts/release-manifests/20261225-widget-focus-revision-chain.rollback.sql for the verified base-only catalog or the verified complete three-migration catalog. Review any other catalog before proceeding.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225170000_widget_focus_offline_command_revision.sql",
+      "category": "explicit-transaction",
+      "reason": "Forwards the original Focus base revision and predecessor receipt from the offline command into the guarded write.",
+      "rollbackStrategy": "Use the same guarded Focus revision chain rollback as 20261225160000. It restores the offline dispatcher before removing the payload helper. Preserve sealed commands, retry state and receipts.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225180000_widget_focus_dependency_retry.sql",
+      "category": "explicit-transaction",
+      "reason": "Limits retries for Focus writes awaiting a predecessor to the recorded operation and session and a bounded attempt count.",
+      "rollbackStrategy": "Use the same guarded Focus revision chain rollback as 20261225160000. It restores both retry and status definitions before reversing the dispatcher and revision migration.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225140000_widget_push_token_cleanup_fence.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds one service-only, owner-scoped cleanup call guarded by the generation and digest of the rejected FCM token.",
+      "rollbackStrategy": "Restore the previous Edge handler first, then execute scripts/release-manifests/20261225-widget-push-token-cleanup-fence.rollback.sql. Preserve the device rows and require fresh registration for tokens already retired.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225130000_black_box_updated_at_write_invariant.sql",
+      "category": "explicit-transaction",
+      "reason": "Fences concurrent writes while checking for historical NULL timestamps, then makes explicit NULL inserts visible to the existing delta cursor and enforces NOT NULL.",
+      "rollbackStrategy": "Capture the nullable column and missing insert trigger preimage, then use scripts/release-manifests/20261225-black-box-updated-at-write-invariant.rollback.sql to restore that schema. The rollback refuses trigger drift and preserves all row timestamps.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261220131257_widget_focus_session_lifecycle_selection.sql",
+      "category": "explicit-transaction",
+      "reason": "Replays the already-applied production lifecycle definition at its original version, with exact predecessor and privilege checks.",
+      "rollbackStrategy": "Capture the target function body, owner, comment and ACL before replay. Restore the preimage only on a disposable target that started with the predecessor and passed the exact postimage guard.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225120000_widget_focus_open_session_index.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds a partial owner and cursor index for open Focus session pagination without indexing completed history.",
+      "rollbackStrategy": "Record whether the exact index exists before apply. If it was absent, use the matching guarded index rollback; preserve pre-existing indexes and all session rows.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225110000_widget_black_box_canonical_ack.sql",
+      "category": "explicit-transaction",
+      "reason": "Checks the private RPC identity and both historical body preimages before converging to the production ACK in one transaction.",
+      "rollbackStrategy": "Capture exact function DDL, comment, owner and ACL before apply. A pre-commit error rolls back. Restore the captured preimage only on the matching source and avoid downgrading a database that already had the acknowledged body.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261225100000_widget_legacy_updated_at_index_retirement.sql",
+      "category": "explicit-transaction",
+      "reason": "Validates replacement indexes and retires two legacy indexes in one bounded-lock transaction.",
+      "rollbackStrategy": "Capture the target index definitions, verify the plans on a synthetic clone, and run the paired index recreation SQL if a deployed lookup regresses.",
+      "requiresDataSafetyExport": true
+    },
+    {
       "path": "supabase/migrations/20260411084529_connection_endpoint_tombstone_hardening.sql",
       "category": "explicit-transaction",
       "reason": "This migration owns BEGIN/COMMIT, so it cannot be nested inside the generated rollback dry-run wrapper.",

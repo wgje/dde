@@ -5,6 +5,8 @@ import {
 } from '../utils/sync-replay-reconciliation-error';
 import type { WritableSignal } from '@angular/core';
 import { QUEUE_CONFIG } from '../config';
+import { FEATURE_FLAGS } from '../config/feature-flags.config';
+import { getOfflineSyncActionCaptureHooks } from './sync/offline-sync-action-capture-registry';
 import { pushStartupTrace } from '../utils/startup-trace';
 import { hasExactActionIdentity, type ActionQueueTransitionReason } from './action-queue-durable-removal.controller';
 import { getActionEntityKey, getQueuedActionSkipDecision } from './action-queue-processing.helpers';
@@ -947,6 +949,22 @@ export class ActionQueueProcessingController {
       this.recordBlocked(result, action, 'local-handoff-waiting', 'writer-lease-required');
       return true;
     }
+    let dispatch = processor;
+    if (FEATURE_FLAGS.OFFLINE_COMMAND_CAPTURE_V1 && settledAction.entityType === 'focus-session') {
+      const state = await getOfflineSyncActionCaptureHooks()?.focusReplayState?.(
+        context.processOwnerUserId, settledAction,
+      ).catch(() => 'waiting' as const);
+      if (!this.createProcessorFence(settledAction, context)()) {
+        this.recordBlocked(result, action, 'stale', 'focus-offline-owner-fence');
+        return true;
+      }
+      if (state !== 'acknowledged') {
+        this.recordBlocked(result, action, 'held', state === 'review' ? 'focus-command-review' : 'focus-command-pending');
+        return false;
+      }
+      // The command's durable receipt already settled the remote write.
+      dispatch = () => Promise.resolve(true);
+    }
     const syncingAction = this.isSelfSettledAttachmentReplay(settledAction) || settledAction.localHandoff
       ? settledAction
       : await this.deps.transitionToSyncing(
@@ -983,8 +1001,8 @@ export class ActionQueueProcessingController {
         processorKey: syncingAction.entityType + ':' + syncingAction.type,
       });
       const processResult = context.leaseSignal
-        ? await processor(syncingAction, { leaseSignal: context.leaseSignal, isCurrent })
-        : await processor(syncingAction);
+        ? await dispatch(syncingAction, { leaseSignal: context.leaseSignal, isCurrent })
+        : await dispatch(syncingAction);
       if (this.isFullFenceReplay(syncingAction) && !isCurrent()) {
         return this.stopStaleFullFenceProcessing(syncingAction, context, result);
       }

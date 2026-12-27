@@ -3,9 +3,10 @@ import { type BlackBoxEntry } from '../models/focus';
 import { blackBoxEntriesMap } from '../state/focus-stores';
 import { openIndexedDBAdaptive } from '../utils/indexeddb-open';
 import { isValidUUID } from '../utils/validation';
-import { type BlackBoxSyncCursor } from './black-box-sync-cursor';
+import { blackBoxCursorGenerationKey, blackBoxCursorQuarantineKey, isValidBlackBoxCursor, parseBlackBoxCursorRecord, readBlackBoxCursorGeneration, type BlackBoxCursorRewind, type BlackBoxSyncCursor } from './black-box-sync-cursor';
 import { BlackBoxSyncLifecycleLayer } from './black-box-sync-lifecycle.service';
 import { type RetryQueueHandler } from './black-box-sync.types';
+import { LocalBackupUiRestoreWriterPausedError, trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restore-writer-quiescence-tracker';
 
 export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLayer {
   setRetryQueueHandler(handler: RetryQueueHandler): void {
@@ -222,7 +223,10 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
   /**
    * 从 IndexedDB 加载上次同步时间
    */
-  protected async loadLastSyncTime(userId: string | null = this.currentSyncUserId): Promise<void> {
+  protected async loadLastSyncTime(
+    userId: string | null = this.currentSyncUserId,
+    revalidateCachedCursor = false,
+  ): Promise<void> {
     if (!this.db) return;
 
     if (!userId) {
@@ -230,34 +234,59 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
       return;
     }
 
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       try {
         const tx = this.db!.transaction(this.SYNC_METADATA_STORE, 'readonly');
         const store = tx.objectStore(this.SYNC_METADATA_STORE);
-        const request = store.get(this.getLastSyncTimeKey(userId));
+        const key = this.getLastSyncTimeKey(userId);
+        const request = store.get(key);
+        const generationKey = blackBoxCursorGenerationKey(userId);
+        const generationRequest = store.get(generationKey);
 
-        request.onsuccess = () => {
+        const complete = () => {
+          if (request.readyState !== 'done' || generationRequest.readyState !== 'done') return;
           if (this.currentSyncUserId !== userId) {
             resolve();
             return;
           }
 
-          if (request.result) {
-            this.lastSyncCursor = this.parseStoredSyncCursor(request.result.value);
-            this.lastSyncTime = this.lastSyncCursor?.updatedAt ?? null;
-            this.logger.debug(`Loaded lastSyncTime: ${this.lastSyncTime}`);
-          } else {
-            this.lastSyncCursor = null;
-            this.lastSyncTime = null;
+          const stored = parseBlackBoxCursorRecord(request.result, key);
+          let generation: string | null;
+          try {
+            generation = readBlackBoxCursorGeneration(generationRequest.result, generationKey);
+          } catch (error) {
+            reject(error);
+            return;
           }
+          if (revalidateCachedCursor) {
+            const cached = this.lastSyncCursor;
+            if (stored && cached && stored.updatedAt === cached.updatedAt && stored.id === cached.id && generation === this.lastSyncCursorGeneration) {
+              resolve();
+              return;
+            }
+            this.lastPullTime = 0;
+            this.lastResumePullAt = 0;
+          }
+          this.lastSyncCursor = stored;
+          this.lastSyncCursorGeneration = generation;
+          this.lastSyncTime = stored?.updatedAt ?? null;
           resolve();
         };
 
-        request.onerror = () => {
+        request.onsuccess = generationRequest.onsuccess = complete;
+        request.onerror = generationRequest.onerror = () => {
+          if (revalidateCachedCursor) {
+            reject(tx.error ?? new Error('Black Box cursor read failed'));
+            return;
+          }
           this.logger.warn('Failed to load lastSyncTime');
           resolve();
         };
       } catch (e) {
+        if (revalidateCachedCursor) {
+          reject(e);
+          return;
+        }
         // 降级处理：Store 可能不存在（首次升级前）
         this.logger.debug('IndexedDB store 不存在', { error: e });
         resolve();
@@ -265,35 +294,58 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
     });
   }
 
-  protected async persistBlackBoxCursorIfNewer(cursor: BlackBoxSyncCursor): Promise<BlackBoxSyncCursor | null> {
-    if (!this.db || !this.currentSyncUserId) return null;
-
-    const cursorMs = new Date(cursor.updatedAt).getTime();
-    if (!Number.isFinite(cursorMs)) return null;
+  protected async persistBlackBoxCursorIfNewer(
+    cursor: BlackBoxSyncCursor,
+    rewind?: BlackBoxCursorRewind,
+  ): Promise<BlackBoxSyncCursor | null> {
+    if (!this.db || !this.currentSyncUserId || !isValidBlackBoxCursor(cursor)) return null;
 
     const currentSyncUserId = this.currentSyncUserId;
     const key = this.getLastSyncTimeKey(currentSyncUserId);
+    const scopeGeneration = this.realtimeSubscriptionGeneration;
 
-    return new Promise((resolve) => {
-      try {
-        const tx = this.db!.transaction(this.SYNC_METADATA_STORE, 'readwrite');
+    try {
+      return await trackLocalBackupUiRestoreWriterPromise(currentSyncUserId, 'black-box', () => new Promise<BlackBoxSyncCursor | null>((resolve) => {
+        try {
+          const tx = this.db!.transaction(this.SYNC_METADATA_STORE, 'readwrite');
         const store = tx.objectStore(this.SYNC_METADATA_STORE);
-        let committedCursor: BlackBoxSyncCursor = cursor;
+        let committedCursor: BlackBoxSyncCursor | null = cursor;
+        let writtenGeneration: string | null = null;
 
-        tx.oncomplete = () => resolve(committedCursor);
-        tx.onerror = () => {
-          this.logger.debug('保存黑匣子同步游标失败', { userId: currentSyncUserId, error: tx.error });
+        tx.oncomplete = () => {
+          if (writtenGeneration && this.currentSyncUserId === currentSyncUserId
+            && this.realtimeSubscriptionGeneration === scopeGeneration) {
+            this.lastSyncCursorGeneration = writtenGeneration;
+          }
+          resolve(committedCursor);
+        };
+        tx.onerror = event => {
+          this.logger.debug('保存黑匣子同步游标未完成', { userId: currentSyncUserId, error: tx.error, type: event.type });
           resolve(null);
         };
-        tx.onabort = () => {
-          this.logger.debug('保存黑匣子同步游标中止', { userId: currentSyncUserId, error: tx.error });
-          resolve(null);
-        };
+        tx.onabort = tx.onerror;
 
         const request = store.get(key);
-        request.onsuccess = () => {
-          const existing = this.parseStoredSyncCursor(request.result?.value);
-          if (existing && this.compareBlackBoxCursor(cursor, existing) < 0) {
+        const generationKey = blackBoxCursorGenerationKey(currentSyncUserId);
+        const generationRequest = rewind ? store.get(generationKey) : undefined;
+        const commit = () => {
+          if (generationRequest && (request.readyState !== 'done' || generationRequest.readyState !== 'done')) return;
+          const existing = parseBlackBoxCursorRecord(request.result, key);
+          if (rewind) {
+            let generation: string | null;
+            try {
+              generation = readBlackBoxCursorGeneration(generationRequest?.result, generationKey);
+            } catch (error) {
+              this.logger.debug('Black Box rewind generation read failed', { error });
+              tx.abort();
+              return;
+            }
+            if (!rewind.isCurrent() || generation !== rewind.expectedGeneration
+              || existing?.updatedAt !== rewind.expected.updatedAt || existing.id !== rewind.expected.id) {
+              committedCursor = null;
+              return;
+            }
+          } else if (existing && this.compareBlackBoxCursor(cursor, existing) < 0) {
             this.sentryLazyLoader.addBreadcrumb({
               category: 'sync',
               message: 'blackbox.cursor_persist_ignored_stale',
@@ -304,8 +356,28 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
             return;
           }
 
-          store.put({ key, value: cursor });
+          try {
+            const currentRecord: unknown = request.result;
+            if (currentRecord !== undefined && !existing) {
+              store.add({
+                key: blackBoxCursorQuarantineKey(currentSyncUserId, crypto.randomUUID()),
+                ownerUserId: currentSyncUserId,
+                reason: 'unusable-sync-checkpoint',
+                value: currentRecord,
+              });
+            }
+            if (existing?.updatedAt === cursor.updatedAt && existing.id === cursor.id
+              && typeof request.result?.value === 'object') return;
+            store.put({ key, value: cursor });
+            writtenGeneration = 'sync:' + crypto.randomUUID();
+            store.put({ key: blackBoxCursorGenerationKey(currentSyncUserId), value: writtenGeneration });
+          } catch (error) {
+            this.logger.debug('Black Box cursor transaction could not queue its writes', { error });
+            tx.abort();
+          }
         };
+        request.onsuccess = commit;
+        if (generationRequest) generationRequest.onsuccess = commit;
         request.onerror = () => {
           this.logger.debug('读取黑匣子同步游标失败', { userId: currentSyncUserId, error: request.error });
           resolve(null);
@@ -313,14 +385,22 @@ export abstract class BlackBoxSyncRecoveryLayer extends BlackBoxSyncLifecycleLay
       } catch (e) {
         this.logger.debug('保存黑匣子同步游标失败', { error: e });
         resolve(null);
+        }
+      }));
+    } catch (error) {
+      if (error instanceof LocalBackupUiRestoreWriterPausedError) {
+        this.logger.debug('Black Box cursor persistence paused during backup restore', { userId: currentSyncUserId });
+        return null;
       }
-    });
+      throw error;
+    }
   }
 
   protected async syncCursorScope(userId: string | null): Promise<void> {
     this.currentSyncUserId = userId;
     this.lastSyncTime = null;
     this.lastSyncCursor = null;
+    this.lastSyncCursorGeneration = null;
     this.lastPullTime = 0;
     this.lastResumePullAt = 0;
     await this.loadLastSyncTime(userId);

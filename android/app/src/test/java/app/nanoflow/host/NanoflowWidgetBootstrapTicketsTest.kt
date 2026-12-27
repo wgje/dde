@@ -290,6 +290,35 @@ class NanoflowWidgetBootstrapTicketsTest {
     }
   }
 
+  @Test fun `replayed owner callback and late push token preserve live registration`() = runBlocking {
+    val context = ApplicationProvider.getApplicationContext<Context>()
+    context.widgetDataStore.edit { it.clear() }
+    try {
+      val secure = context.getSharedPreferences("tickets-continuation-${System.nanoTime()}", Context.MODE_PRIVATE)
+      val store = NanoflowWidgetStore(context, secure)
+      val identity = store.ensureDeviceIdentity()
+      val scope = NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, "7")
+      val contextState = store.ownerBinding.prepare(7, identity, null, nowMs = 1_000).requireReady()
+      val contextAttempt = checkNotNull(contextState.pending)
+      val payload = WidgetOwnerContextPayload(
+        identity.installationId, identity.deviceId, "7", contextAttempt.nonce, uuid(20), null,
+      )
+      assertTrue(store.ownerBinding.select(payload, scope, nowMs = 1_100))
+      val initialRegister = store.ownerBinding.prepare(7, identity, null, nowMs = 1_200).requireReady()
+      val recoveredStore = NanoflowWidgetStore(context, secure)
+      assertTrue(recoveredStore.ownerBinding.select(payload, scope, nowMs = 1_300))
+      assertFalse(recoveredStore.ownerBinding.select(payload.copy(ownerUserId = uuid(21)), scope, nowMs = 1_300))
+      assertFalse(recoveredStore.ownerBinding.select(payload.copy(instanceId = uuid(99)), scope, nowMs = 1_300))
+      val continued = recoveredStore.ownerBinding.prepare(7, identity, "late-fcm-token", nowMs = 1_400)
+        as NanoflowWidgetOwnerPreparation.Ready
+      assertEquals(initialRegister, continued.state)
+      assertNull(continued.requestedPushToken)
+      assertFalse(recoveredStore.ownerBinding.select(payload, scope, nowMs = contextAttempt.expiresAtMs))
+    } finally {
+      context.widgetDataStore.edit { it.clear() }
+    }
+  }
+
   @Test fun `owner context adopts the server instance id for a returning owner`() = runBlocking {
     val context = ApplicationProvider.getApplicationContext<Context>()
     context.widgetDataStore.edit { it.clear() }

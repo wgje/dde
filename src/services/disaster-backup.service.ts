@@ -11,6 +11,7 @@ import {
   calculateChecksum,
   type BackupData,
   type BackupPreferenceEvidenceCoverage,
+  type BackupBlackBoxCheckpointEvidence,
   type BackupBlackBoxEntry,
   type BackupConnection,
   type BackupFocusSession,
@@ -67,7 +68,7 @@ import {
 import { LocalStorageOfflineCommandStore } from './sync/offline-command-store';
 import { canonicalDurableSnapshotProjects, canonicalize, durableSnapshotCursorFingerprints, retryFingerprints, type DurableBackupWitness } from './local-reload-checkpoint.helpers';
 import { SyncStateService, type RetryQueueItem } from '../core-bridge';
-import { FOCUS_CONFIG } from '../config/focus.config';
+import { readDurableBlackBoxBackupState } from './black-box-backup-evidence';
 import { isValidBlackBoxId, isValidBlackBoxProjectId } from './black-box-sync-push-uuid-guard';
 import { offlineSnapshotWriteOrder } from './offline-snapshot-write-order.controller';
 import {
@@ -260,7 +261,7 @@ export class DisasterBackupService {
       throw createBackupPreferenceEvidenceIncompleteError();
     }
     const userPreferences = preferenceEvidence.userPreferences;
-    const blackBoxEntries = await this.collectBlackBoxEntries(backupOwnerUserId);
+    const blackBox = await this.collectBlackBoxBackupState(backupOwnerUserId);
     const remoteState = await this.collectRemoteUserState(userId, remoteReadState);
     const localState = await this.localStateReader.readLocalState(
       backupOwnerUserId,
@@ -280,12 +281,17 @@ export class DisasterBackupService {
     const payload = await createLocalDisasterBackupPayload({
       payloadBase,
       userPreferences,
-      blackBoxEntries,
+      blackBoxEntries: blackBox.entries,
       remoteState,
-      localState,
+      localState: blackBox.checkpointEvidence
+        ? { ...localState, blackBoxCheckpointEvidence: blackBox.checkpointEvidence }
+        : localState,
       coverage,
       calculateChecksum: json => calculateChecksum(json),
     });
+    if (this.resolveEffectiveUserId() !== userId) {
+      throw new Error('Backup owner changed before export completed');
+    }
     if (exportedMemoryProvider?.status === 'active') {
       const finalProvider = this.memorySnapshotRegistry?.inspect(this.injector);
       if (!finalProvider
@@ -677,15 +683,19 @@ export class DisasterBackupService {
     };
   }
 
-  private async collectBlackBoxEntries(ownerUserId: string): Promise<BackupBlackBoxEntry[]> {
-    const durable = projectBlackBoxRows(await readDurableBlackBoxRows(), ownerUserId);
+  private async collectBlackBoxBackupState(ownerUserId: string): Promise<{
+    entries: BackupBlackBoxEntry[];
+    checkpointEvidence?: BackupBlackBoxCheckpointEvidence;
+  }> {
+    const snapshot = await readDurableBlackBoxBackupState(ownerUserId);
+    const durable = projectBlackBoxRows(snapshot.rows, ownerUserId);
     const memorySource = this.readValue<unknown>(this.blackBoxService.entriesMap);
     if (!(memorySource instanceof Map)) throw new Error('Black Box export memory evidence is invalid');
     const memory = projectBlackBoxRows([...memorySource.entries()].map(([key, value]) => ({ key, value })), ownerUserId, true);
     if (memory.length > 0 && !sameValue(memory, durable)) {
       throw new Error('Black Box export durable and memory evidence diverged');
     }
-    return durable;
+    return { entries: durable, checkpointEvidence: snapshot.checkpointEvidence };
   }
 
   private async collectRemoteUserState(
@@ -924,42 +934,6 @@ export class DisasterBackupService {
 }
 
 type UnknownRecord = Record<string, unknown>;
-
-async function readDurableBlackBoxRows(): Promise<unknown[]> {
-  const db = await openExistingBlackBoxDb();
-  if (!db) return [];
-  try {
-    const storeName = FOCUS_CONFIG.IDB_STORES.BLACK_BOX_ENTRIES;
-    if (!db.objectStoreNames.contains(storeName)) return [];
-    return await new Promise<unknown[]>((resolve, reject) => {
-      const tx = db.transaction(storeName, 'readonly');
-      const request = tx.objectStore(storeName).getAll();
-      let rows: unknown[] | null = null;
-      request.onsuccess = () => { rows = request.result ?? []; };
-      tx.oncomplete = () => rows === null
-        ? reject(new Error('Black Box export read completed without rows'))
-        : resolve(rows);
-      tx.onerror = () => reject(tx.error ?? request.error ?? new Error('Black Box export transaction failed'));
-      tx.onabort = () => reject(tx.error ?? request.error ?? new Error('Black Box export transaction aborted'));
-    });
-  } catch (error) {
-    throw new Error(`Black Box export durable read failed: ${error instanceof Error ? error.message : String(error)}`);
-  } finally {
-    db.close();
-  }
-}
-
-function openExistingBlackBoxDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
-  return new Promise((resolve, reject) => {
-    let absent = false;
-    const request = indexedDB.open(FOCUS_CONFIG.SYNC.IDB_NAME);
-    request.onupgradeneeded = () => { absent = true; request.transaction?.abort(); };
-    request.onsuccess = () => { absent ? (request.result.close(), resolve(null)) : resolve(request.result); };
-    request.onerror = () => absent ? resolve(null) : reject(request.error ?? new Error('Black Box export open failed'));
-    request.onblocked = () => reject(new Error('Black Box export open blocked'));
-  });
-}
 
 function projectBlackBoxRows(rows: unknown[], ownerUserId: string, keyed = false): BackupBlackBoxEntry[] {
   const projected: BackupBlackBoxEntry[] = [];

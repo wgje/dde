@@ -897,10 +897,15 @@ function normalizeMarkerQueueRestoreSnapshot(
     }
   }
   if (!legacyRetryReviewArchiveStorageValid) return null;
+  let legacyRetryReviewReconcileEvidenceValid = true;
   if (legacyRetryReviewReconcileEvidenceLocalStorageValue !== undefined && legacyRetryReviewReconcileEvidenceLocalStorageValue !== null) {
-    try { parseLegacyRetryReviewReconcileEvidence(JSON.parse(legacyRetryReviewReconcileEvidenceLocalStorageValue), ownerUserId); }
-    catch { return null; }
+    try {
+      parseLegacyRetryReviewReconcileEvidence(JSON.parse(legacyRetryReviewReconcileEvidenceLocalStorageValue), ownerUserId);
+    } catch {
+      legacyRetryReviewReconcileEvidenceValid = false;
+    }
   }
+  if (!legacyRetryReviewReconcileEvidenceValid) return null;
   let legacyRetryReviewDeviceArchiveStorageValid = true;
   if (legacyRetryReviewDeviceArchiveLocalStorageValue !== undefined) {
     try {

@@ -138,6 +138,27 @@ describe('Focus archive service boundary', () => {
     expect(await backup.restoreDeadLetters('user-1')).toEqual([unmatched]);
   });
 
+  it('keeps one visible copy of wire-equivalent survivors of the same Focus session', async () => {
+    const selected = await seed();
+    const survivor = focusConflictItem('user-1', 'same-session-survivor');
+    survivor.action.entityId = selected.action.entityId;
+    const record = (survivor.action.payload as FocusSessionPayload).record;
+    record.id = selected.action.entityId;
+    record.snapshot.session.focusSessionBaseUpdatedAt = undefined;
+    const wire = JSON.parse(JSON.stringify(survivor)) as typeof survivor;
+    const alternate = { ...wire, failedAt: '2026-01-01T00:01:01.000Z' };
+    const mirrorKey = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.user-1';
+    service.deadLetterQueue.set([selected, survivor, wire, alternate]);
+    localStorage.setItem(mirrorKey, JSON.stringify([selected, wire, alternate]));
+    await backup.backupDeadLetters([selected, survivor, wire, alternate], 'user-1');
+    const result = await service.archiveRemoteFocusConflict(selected.action.id, focusRemoteEvidence(selected));
+    expect(result.status).toBe('archived');
+    expect(service.deadLetterQueue()).toEqual([survivor, alternate]);
+    expect(service.deadLetterSize()).toBe(2);
+    expect(JSON.parse(localStorage.getItem(mirrorKey) ?? 'null')).toEqual([wire, alternate]);
+    expect(await backup.restoreFocusConflictArchives('user-1')).toHaveLength(1);
+  });
+
   it('retains concurrent same-identity unknown evidence when archive projection cannot prove it', async () => {
     const item = await seed();
     const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`;

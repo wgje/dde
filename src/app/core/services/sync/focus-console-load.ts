@@ -1,6 +1,7 @@
 import type { DockSnapshot } from '../../../../models/parking-dock';
 
 export interface FocusSessionLoadRow {
+  id?: unknown;
   session_state?: unknown;
   updated_at?: unknown;
   ended_at?: unknown;
@@ -56,5 +57,17 @@ export function selectRemoteFocusSnapshot(
     }
   }
 
-  return row.session_state;
+  const snapshot = row.session_state;
+  const session = snapshot.session;
+  if (!session || typeof session !== 'object' || Array.isArray(session)) return snapshot;
+
+  const revision = row.updated_at;
+  const matchesSession = typeof row.id === 'string' && session.focusSessionId === row.id;
+  if (matchesSession && typeof revision === 'string' && toEpochMs(revision) !== null) {
+    return { ...snapshot, session: { ...session, focusSessionBaseUpdatedAt: revision } };
+  }
+  if (!Object.hasOwn(session, 'focusSessionBaseUpdatedAt')) return snapshot;
+  const sessionWithoutRevision = { ...session };
+  delete sessionWithoutRevision.focusSessionBaseUpdatedAt;
+  return { ...snapshot, session: sessionWithoutRevision };
 }

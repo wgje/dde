@@ -18,7 +18,7 @@ const sourcePaths = [facadeSourcePath, 'scripts/lib/codegraph-overlay-query-term
 // generation limit was audited in 90d35e60. The current diagnostic-only receipt
 // changes are byte-reviewed separately; the frozen release fixture stays pinned.
 const currentExecutionSourceShas = new Map([
-  [facadeSourcePath, '67560b9f61961988f3d7abbc8d5adc6f1ddafa179cf1c79590cf91818b2c6497'],
+  [facadeSourcePath, '5ac4635c09ad9b07e770cdf45abc108eb479ebb7d3aa61150855a2bc56d4daca'],
   [currentReceiptSourcePath, '45863ee3e895f7eb019da6dc1ab51c0a5ee8da8fa80d27d1110b3f7d1d3925fe'],
   [sourcePaths[1], '0ab0960ba8085eb459b948341f3306679971ba847524553de0010bee13fbdb2d'],
   [sourcePaths[2], '6c59275f5bb62fa62d3eb2663e26d81a7d0217f2901ad48c7f4e9885bc78bcdd'],
@@ -29,7 +29,7 @@ const currentExecutionSourceShas = new Map([
   [sourcePaths[7], 'c77e44e5679ab8ed04ac48580c9abfe75fb284c998e02792f17c305c08ad8eed'],
 ]);
 // Reviewed diagnostic-only source delta preserves all six owner reachability sets.
-const releasedNormalizedDigest = 'a34863d564e820ea1f20dec77c7f6075105c85a52612aad9b31d2ca27bb870aa';
+const releasedNormalizedDigest = 'bede84daadc08e7d5c32e41a6c084fab743bff0f417e8f2edcb4bf6ed47f958c';
 const manifestPath = path.join(repoRoot, 'docs', 'codegraph-nanoflow-dedup-contract.json');
 const ownerNames = ['queryOverlay', 'scoreCandidate', 'selectGraphResults', 'formatStrictNativeMarkdown',
   'toNativeJsonFormatterResponse', 'formatNativeMarkdown'] as const;
@@ -105,12 +105,12 @@ const wrapperBackedRoots = [['queryOverlay', 'queryOverlay', sourcePaths[3]], ['
   ['formatStrictNativeMarkdown', 'formatStrictNativeMarkdown', sourcePaths[7]],
   ['toNativeJsonFormatterResponse', 'toNativeJsonFormatterResponse', sourcePaths[7]]] as const satisfies ReadonlyArray<readonly [OwnerName, string, string]>;
 const releasedFacadeRootCalls = [
-  ['queryOverlay', 'queryOverlay', 366, 52, 366, 97],
-  ['selectGraphResults', 'selectGraphResults', 367, 65, 367, 125],
-  ['formatStrictNativeMarkdown', 'buildSourceBlocks', 432, 64, 438, 4],
-  ['formatStrictNativeMarkdown', 'buildNativeCodeBlocks', 441, 66, 447, 4],
-  ['formatNativeMarkdown', 'formatNativeMarkdown', 474, 68, 474, 112],
-  ['formatStrictNativeMarkdown', 'formatStrictNativeMarkdown', 477, 56, 477, 92],
+  ['queryOverlay', 'queryOverlay', 669, 52, 669, 97],
+  ['selectGraphResults', 'selectGraphResults', 670, 65, 670, 125],
+  ['formatStrictNativeMarkdown', 'buildSourceBlocks', 735, 64, 741, 4],
+  ['formatStrictNativeMarkdown', 'buildNativeCodeBlocks', 744, 66, 750, 4],
+  ['formatNativeMarkdown', 'formatNativeMarkdown', 777, 68, 777, 112],
+  ['formatStrictNativeMarkdown', 'formatStrictNativeMarkdown', 780, 56, 780, 92],
 ] as const satisfies ReadonlyArray<readonly [OwnerName, string, number, number, number, number]>;
 const priorReleasedFacadeRootCalls = [
   ['queryOverlay', 'queryOverlay', 283, 52, 283, 97],
@@ -655,7 +655,7 @@ describe('CodeGraph callback reachability real manifest', { timeout: 30_000 }, (
       .find(value => value.identity === executionRoot.identity)?.predecessors
       .find(edge => edge.kind === 'root-call');
     expect(executionRootCall, 'entry module calls current execution function').toMatchObject({
-      sourcePath: facadeSourcePath, line: 295, column: 18, endLine: 295, endColumn: 49,
+      sourcePath: facadeSourcePath, line: 305, column: 18, endLine: 305, endColumn: 49,
     });
     const executionOnlyRows = allExpectedGaps.filter(row => EXECUTION_ONLY_CHILDREN.has(row.child));
     expect(executionOnlyRows).toHaveLength(EXECUTION_ONLY_CHILDREN.size);

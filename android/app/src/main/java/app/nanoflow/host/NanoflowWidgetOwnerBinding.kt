@@ -17,6 +17,33 @@ import java.security.MessageDigest
 import java.util.UUID
 
 internal fun ownerIdentityKey(id: Int) = stringPreferencesKey("instance.$id.ownerIdentity")
+internal val pendingBootstrapOwnerCommitKey = stringPreferencesKey("binding.mirror.bootstrapOwnerCommit")
+
+internal fun MutablePreferences.stageBootstrapOwnerCommit(ownerCommit: NanoflowWidgetOwnerIdentityState?) {
+  if (ownerCommit == null) remove(pendingBootstrapOwnerCommitKey)
+  else this[pendingBootstrapOwnerCommitKey] = NanoflowWidgetOwnerIdentity.encode(ownerCommit)
+}
+
+internal fun recoverBootstrapOwnerCommit(
+  raw: String,
+  installationId: String,
+  deviceId: String,
+  hostId: Int,
+  instanceId: String,
+  nonce: String,
+): NanoflowWidgetOwnerIdentityState? =
+  NanoflowWidgetOwnerIdentity.decode(raw, NanoflowWidgetOwnerScope(installationId, deviceId, hostId.toString()))
+    ?.takeIf { it.pending == null && it.activeInstanceId == instanceId && it.lastCommitted?.nonce == nonce }
+
+internal fun requiresWidgetOwnerRecovery(
+  snapshot: Preferences, widgetId: Int, installationId: String?, deviceId: String,
+): Boolean {
+  if (snapshot[ownerRecoveryStatusKey(widgetId)] != null) return true
+  val raw = snapshot[ownerIdentityKey(widgetId)] ?: return false
+  if (installationId.isNullOrBlank()) return true
+  val scope = NanoflowWidgetOwnerScope(installationId, deviceId, widgetId.toString())
+  return NanoflowWidgetOwnerIdentity.decode(raw, scope) == null
+}
 
 internal const val OWNER_RECOVERY_STATUS_REQUIRED = "required"
 internal const val OWNER_RECOVERY_STATUS_IN_PROGRESS = "in-progress"
@@ -57,7 +84,10 @@ internal data class NanoflowWidgetOwnerRecoveryEvidence(
 )
 
 internal sealed interface NanoflowWidgetOwnerPreparation {
-  data class Ready(val state: NanoflowWidgetOwnerIdentityState) : NanoflowWidgetOwnerPreparation
+  data class Ready(
+    val state: NanoflowWidgetOwnerIdentityState,
+    val requestedPushToken: String?,
+  ) : NanoflowWidgetOwnerPreparation
   data class RecoveryRequired(val evidence: NanoflowWidgetOwnerRecoveryEvidence) : NanoflowWidgetOwnerPreparation
 }
 
@@ -119,10 +149,13 @@ internal class NanoflowWidgetOwnerBinding(
     }
     val normalizedPushToken = requestedPushToken?.trim()?.takeIf { it.isNotBlank() }
     val current = state.pending
+    val storedPushToken = snapshot[stringPreferencesKey(pendingBootstrapPushTokenKey(appWidgetId))]
     val reusable = current != null && nowMs >= current.issuedAtMs && nowMs < current.expiresAtMs &&
       snapshot[stringPreferencesKey(pendingBootstrapNonceKey(appWidgetId))] == current.nonce &&
-      snapshot[stringPreferencesKey(pendingBootstrapPushTokenKey(appWidgetId))] == normalizedPushToken
-    if (reusable) return@withLock NanoflowWidgetOwnerPreparation.Ready(state)
+      snapshot[longPreferencesKey(pendingBootstrapIssuedAtKey(appWidgetId))] == current.issuedAtMs &&
+      (current.stage == NanoflowWidgetOwnerStage.REGISTER_PENDING || storedPushToken == normalizedPushToken)
+    // A late push token is still pending in secure preferences and can be maintained after registration.
+    if (reusable) return@withLock NanoflowWidgetOwnerPreparation.Ready(state, storedPushToken)
     val nonce = UUID.randomUUID().toString()
     val transition = NanoflowWidgetOwnerIdentity.begin(state, nonce, nowMs)
     check(transition.accepted) { "Widget owner attempt rejected: ${transition.reason}" }
@@ -133,7 +166,7 @@ internal class NanoflowWidgetOwnerBinding(
       val pushKey = stringPreferencesKey(pendingBootstrapPushTokenKey(appWidgetId))
       if (normalizedPushToken == null) prefs.remove(pushKey) else prefs[pushKey] = normalizedPushToken
     }
-    NanoflowWidgetOwnerPreparation.Ready(transition.state)
+    NanoflowWidgetOwnerPreparation.Ready(transition.state, normalizedPushToken)
   }
 
   /**
@@ -153,7 +186,21 @@ internal class NanoflowWidgetOwnerBinding(
     if (snapshot[ownerRecoveryStatusKey(id)] == OWNER_RECOVERY_STATUS_REQUIRED) return@withLock false
     val raw = snapshot[ownerIdentityKey(id)] ?: return@withLock false
     val state = NanoflowWidgetOwnerIdentity.decode(raw, expectedScope) ?: return@withLock false
-    if (snapshot[stringPreferencesKey(pendingBootstrapNonceKey(id))] != payload.bootstrapNonce) return@withLock false
+    val storedNonce = snapshot[stringPreferencesKey(pendingBootstrapNonceKey(id))]
+    val register = state.pending
+    val selectedContext = state.lastSuperseded
+    if (storedNonce != payload.bootstrapNonce) {
+      // The same activity callback can be delivered again after owner selection was persisted.
+      return@withLock register != null && selectedContext != null &&
+        selectedContext.stage == NanoflowWidgetOwnerStage.OWNER_CONTEXT_PENDING &&
+        selectedContext.nonce == payload.bootstrapNonce &&
+        register.stage == NanoflowWidgetOwnerStage.REGISTER_PENDING && register.nonce == storedNonce &&
+        register.issuedAtMs == selectedContext.issuedAtMs && register.expiresAtMs == selectedContext.expiresAtMs &&
+        nowMs >= register.issuedAtMs && nowMs < register.expiresAtMs &&
+        snapshot[longPreferencesKey(pendingBootstrapIssuedAtKey(id))] == register.issuedAtMs &&
+        snapshot[instanceIdKey(id)] == register.instanceId && register.ownerUserId == payload.ownerUserId &&
+        (payload.instanceId == null || payload.instanceId == register.instanceId)
+    }
     val selected = NanoflowWidgetOwnerIdentity.selectOwner(
       state = state,
       contextNonce = payload.bootstrapNonce,
@@ -187,9 +234,12 @@ internal class NanoflowWidgetOwnerBinding(
     }
     val pending = checkNotNull(selected.state.pending)
     val instanceId = checkNotNull(pending.instanceId)
+    val instanceChanged = snapshot[instanceIdKey(id)] != instanceId
+    if (instanceChanged) NanoflowWidgetStore.authoritativeRefreshAttempts.invalidateWidget(id)
     context.widgetDataStore.edit { prefs ->
       prefs[ownerIdentityKey(id)] = NanoflowWidgetOwnerIdentity.encode(selected.state)
       prefs[instanceIdKey(id)] = instanceId
+      if (instanceChanged) prefs[awaitingRegistrationInstanceKey(id)] = instanceId
       prefs[stringPreferencesKey(pendingBootstrapNonceKey(id))] = pending.nonce
       prefs[longPreferencesKey(pendingBootstrapIssuedAtKey(id))] = pending.issuedAtMs
     }
@@ -238,13 +288,8 @@ internal class NanoflowWidgetOwnerBinding(
   }
 
   /** True while an instance is undecodable or has an unconfirmed/in-progress explicit recovery. */
-  internal suspend fun recoveryRequired(appWidgetId: Int, identity: WidgetDeviceIdentity): Boolean {
-    val snapshot = context.widgetDataStore.data.first()
-    if (snapshot[ownerRecoveryStatusKey(appWidgetId)] != null) return true
-    val scope = NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, appWidgetId.toString())
-    val raw = snapshot[ownerIdentityKey(appWidgetId)] ?: return false
-    return NanoflowWidgetOwnerIdentity.decode(raw, scope) == null
-  }
+  internal suspend fun recoveryRequired(appWidgetId: Int, identity: WidgetDeviceIdentity): Boolean =
+    requiresWidgetOwnerRecovery(context.widgetDataStore.data.first(), appWidgetId, identity.installationId, identity.deviceId)
 
   internal suspend fun recoveryEvidence(appWidgetId: Int): NanoflowWidgetOwnerRecoveryEvidence? =
     decodeRecoveryEvidence(context.widgetDataStore.data.first()[ownerRecoveryEvidenceKey(appWidgetId)])
