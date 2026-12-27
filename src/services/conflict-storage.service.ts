@@ -19,6 +19,7 @@ import {
 import { Injectable, inject, signal, computed, effect } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { AuthService } from './auth.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { AUTH_CONFIG } from '../config/auth.config';
 import {
   beginLocalBackupUiRestoreWriter,
@@ -152,6 +153,9 @@ export class ConflictStorageService {
   private readonly loggerService = inject(LoggerService);
   private readonly logger = this.loggerService.category('ConflictStorage');
   private readonly authService = inject(AuthService);
+  private readonly sentryLazyLoader = inject(SentryLazyLoaderService, { optional: true });
+  private readonly reportedPersistenceFailures = new Map<string, number>();
+  private static readonly PERSISTENCE_FAILURE_REPORT_COOLDOWN_MS = 60_000;
   private db: IDBDatabase | null = null;
   private dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -323,6 +327,7 @@ export class ConflictStorageService {
     let existingRecord: StoredConflictRecord | null = null;
     let fallbackRecord: ConflictRecord | null = null;
     let incomingRecord: ConflictRecord = record;
+    let legacyDigestCompactionApplied = false;
 
     try {
       const db = await this.getDb();
@@ -335,6 +340,7 @@ export class ConflictStorageService {
         archivedAt,
       );
       if (!prepared.ok) return false;
+      legacyDigestCompactionApplied = prepared.knownKeys.size > 0;
       existingRecord = prepared.records[0] as StoredConflictRecord | null;
       fallbackRecord = prepared.records[1] as ConflictRecord | null;
       incomingRecord = prepared.records[2] as ConflictRecord;
@@ -369,12 +375,22 @@ export class ConflictStorageService {
         this.logger.warn('冲突证据达到容量预算，保留已有证据和原待同步动作，请导出安全包', {
           projectId: record.projectId, ownerUserId, byteLength: e.byteLength,
         });
+        this.reportPersistenceFailure(
+          'capacity',
+          record.projectId,
+          { byteLength: e.byteLength, legacyCompacted: legacyDigestCompactionApplied },
+        );
         return false;
       }
       if (e instanceof LegacyConflictDigestArchiveMissError) {
         this.logger.warn('冲突事务前像包含尚未归档的旧摘要，保留原记录等待下一轮迁移', {
           projectId: record.projectId, ownerUserId, missingCount: e.missingCount,
         });
+        this.reportPersistenceFailure(
+          'legacy-digest-archive',
+          record.projectId,
+          { missingCount: e.missingCount },
+        );
         return false;
       }
       this.logger.error('保存冲突数据时发生异常', e);
@@ -569,6 +585,11 @@ export class ConflictStorageService {
     );
     if (invalidCount > 0) {
       this.logger.warn('旧冲突摘要归档校验失败，保留原始记录并拒绝写入', { invalidCount });
+      this.reportPersistenceFailure(
+        'legacy-digest-archive',
+        records.find(record => record?.projectId)?.projectId ?? 'unknown',
+        { invalidCount },
+      );
       return { ok: false, records, knownKeys: new Set() };
     }
 
@@ -584,6 +605,11 @@ export class ConflictStorageService {
       this.logger.warn('旧冲突摘要归档失败，保留原始记录并拒绝写入', {
         entryCount: uniqueEntries.length,
       });
+      this.reportPersistenceFailure(
+        'legacy-digest-archive',
+        records.find(record => record?.projectId)?.projectId ?? 'unknown',
+        { entryCount: uniqueEntries.length },
+      );
       return { ok: false, records, knownKeys: new Set() };
     }
 
@@ -592,6 +618,34 @@ export class ConflictStorageService {
       records: plans.map((plan, index) => plan ? plan.record : records[index]),
       knownKeys: new Set(uniqueEntries.map(entry => `${entry.kind}:${entry.digest}`)),
     };
+  }
+
+  private reportPersistenceFailure(
+    failureClass: 'capacity' | 'legacy-digest-archive',
+    projectId: string,
+    details: Record<string, unknown>,
+  ): void {
+    const now = Date.now();
+    const key = `${failureClass}:${projectId}`;
+    const last = this.reportedPersistenceFailures.get(key) ?? 0;
+    if (now - last < ConflictStorageService.PERSISTENCE_FAILURE_REPORT_COOLDOWN_MS) return;
+    if (this.reportedPersistenceFailures.size > 1000) {
+      for (const [entryKey, reportedAt] of this.reportedPersistenceFailures) {
+        if (now - reportedAt >= ConflictStorageService.PERSISTENCE_FAILURE_REPORT_COOLDOWN_MS) {
+          this.reportedPersistenceFailures.delete(entryKey);
+        }
+      }
+    }
+    this.reportedPersistenceFailures.set(key, now);
+    try {
+      this.sentryLazyLoader?.captureMessage('conflict_storage_failure', {
+        level: 'warning',
+        tags: { operation: 'conflictStorage', failureClass },
+        extra: details,
+      });
+    } catch {
+      // Observability must never block conflict persistence.
+    }
   }
 
   private async attachLegacyConflictDigestEvidence(record: ConflictRecord): Promise<ConflictRecord> {

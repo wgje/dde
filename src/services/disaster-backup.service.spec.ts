@@ -2170,6 +2170,9 @@ describe('DisasterBackupService', () => {
       .toMatch(/^sha256:[a-f0-9]{64}$/);
     expect(exportedConflict?.retiredLocalHandoffs?.[0]?.conflictFingerprint)
       .toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(exportedConflict?.retiredLocalHandoffs?.every(receipt =>
+      receipt.payloadDigest.startsWith('sha256:')
+      && receipt.conflictFingerprint.startsWith('sha256:'))).toBe(true);
     expect(exportedConflict?.legacyDigestEvidence).toEqual(expect.arrayContaining([
       expect.objectContaining({ kind: 'payloadDigest', raw: legacyRaw }),
       expect.objectContaining({ kind: 'conflictFingerprint', raw: legacyRaw }),

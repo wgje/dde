@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Project } from '../models';
 import { AuthService } from './auth.service';
 import { LoggerService } from './logger.service';
+import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import {
   ConflictStorageService,
   createProjectConflictRecordFingerprint,
@@ -96,13 +97,14 @@ describe('conflict digest compaction (real IndexedDB)', () => {
   let service: ConflictStorageService;
   let injector: Injector;
 
-  function buildService(): ConflictStorageService {
+  function buildService(sentry?: { captureMessage: ReturnType<typeof vi.fn> }): ConflictStorageService {
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     injector = Injector.create({
       providers: [
         ConflictStorageService,
         { provide: AuthService, useValue: { currentUserId: () => owner } },
         { provide: LoggerService, useValue: { category: () => logger } },
+        ...(sentry ? [{ provide: SentryLazyLoaderService, useValue: sentry }] : []),
       ],
     });
     return injector.get(ConflictStorageService);
@@ -275,6 +277,33 @@ describe('conflict digest compaction (real IndexedDB)', () => {
     });
     expect(reopened[0]?.legacyDigestEvidence?.map(entry => entry.raw).sort())
       .toEqual([raw, rawFingerprint].sort());
+  });
+
+  it('reports bounded capacity failures without leaking owner or project identifiers', async () => {
+    await service.closeStorageConnections();
+    (injector as Injector & { destroy(): void }).destroy();
+    const sentry = { captureMessage: vi.fn() };
+    service = buildService(sentry);
+    const oversized = conflict('Oversized new evidence');
+    oversized.operationConflicts = [{
+      ...operation('oversized-operation'),
+      localEntity: { id: 'task-a', content: 'x'.repeat(MAX_CONFLICT_RECORD_BYTES) } as never,
+    }];
+
+    expect(await service.saveConflict(oversized)).toBe(false);
+    expect(sentry.captureMessage).toHaveBeenCalledTimes(1);
+    const [message, rawOptions] = sentry.captureMessage.mock.calls[0] as [string, {
+      tags: Record<string, string>;
+      extra: Record<string, unknown>;
+    }];
+    expect(message).toBe('conflict_storage_failure');
+    expect(rawOptions.tags).toEqual({ operation: 'conflictStorage', failureClass: 'capacity' });
+    expect(rawOptions.extra).toEqual({
+      byteLength: expect.any(Number),
+      legacyCompacted: false,
+    });
+    expect(JSON.stringify(rawOptions)).not.toContain(projectId);
+    expect(JSON.stringify(rawOptions)).not.toContain(owner);
   });
 
   it('still recognizes an active handoff whose reservation id used legacy raw digests', () => {
