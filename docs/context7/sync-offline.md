@@ -11,6 +11,7 @@ source_paths:
   - src/services/focus-conflict-*.ts
   - src/services/action-queue-identity.helpers.ts
   - src/services/action-queue-owner-dead-letter-restore.helpers.ts
+  - src/services/action-queue-storage.service.ts
   - src/services/queue-backup-deadletter-write.helpers.ts
 ---
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
@@ -58,6 +59,14 @@ field stored as `undefined` and the same field omitted by JSON are treated as
 one persisted fact. Raw representations remain preserved for inspection and
 export; different reasons, payloads, operation identities, or other concrete
 values still fail closed as ambiguity.
+
+After a Focus conflict archive is persisted, merging durable survivors back into
+the live queue and localStorage mirror uses that JSON-shaped comparison
+signature. The projection keeps one representation of each equivalent business
+fact, while IndexedDB retains both raw representations for export and audit.
+Archiving one conflict therefore cannot re-inflate the visible count with a
+second representation of an unrelated unarchived conflict; differing payload,
+reason, or operation identity remains distinct and fails closed on ambiguity.
 
 ## Retry queue fallback proof and pressure readback
 
