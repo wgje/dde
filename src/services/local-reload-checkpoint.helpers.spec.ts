@@ -174,6 +174,15 @@ describe('local reload checkpoint witness', () => {
     expect(verifyReloadCheckpoint(captured(), durable({ deadLetters: [] })).reason).toBe('dead-letter-mismatch');
   });
 
+  it('allows durable-only dead-letter evidence while requiring every captured dead letter', () => {
+    const durableSuperset = deadLetterFingerprints([deadLetter('d1'), deadLetter('d2')]);
+    expect(verifyReloadCheckpoint(captured(), durable({ deadLetters: durableSuperset })).ok).toBe(true);
+
+    const durableMissingCaptured = deadLetterFingerprints([deadLetter('d2')]);
+    expect(verifyReloadCheckpoint(captured(), durable({ deadLetters: durableMissingCaptured })).reason)
+      .toBe('dead-letter-mismatch');
+  });
+
   it('rejects a cursor whose durable value differs', () => {
     const proof = verifyReloadCheckpoint(captured(), durable({
       cursors: cursorFingerprints({ 'project-1': { projectId: 'project-1', updatedAt: '2026-12-08T00:00:00.000Z', tasks: {}, connections: {} } as never }),
