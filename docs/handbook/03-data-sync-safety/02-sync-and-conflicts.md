@@ -2,13 +2,16 @@
 title: 同步与冲突处理
 status: canonical
 audience: user, operator
-last_verified: 2026-12-21
+last_verified: 2026-12-27
 category: data-sync-safety
 source_paths:
   - README.md
   - src/app/core/services/simple-sync.service.ts
   - src/app/core/services/sync/
   - src/services/sync-coordinator.service.ts
+  - src/services/action-queue-owner-storage.service.ts
+  - src/services/local-reload-checkpoint.helpers.ts
+  - src/services/app-lifecycle-reload.coordinator.ts
   - src/services/preference.service.ts
   - src/services/conflict-auto-resolver.service.ts
   - src/app/shared/modals/settings-modal.component.ts
@@ -40,6 +43,8 @@ source_paths:
 ## 更新前的本地保存核对
 
 如果应用提示无法加载最新组件，点击「立即刷新」会先检查本地改动和待同步队列。检查未完成时会暂缓刷新并保留本机数据。
+
+刷新校验会逐项核对页面中的本地快照、待同步队列、重试队列和同步游标；这些记录缺失或内容变化时仍会暂缓刷新。若耐久存储中另外保留了其他写入留下的只读失败记录，刷新不会把它误判为当前页面丢数据；加载新版本后，这些记录会合并进本地镜像并保留原始内容，既不替换现有队列，也不代表云端已经确认。
 
 同步面板的“导出恢复包”和设置中的完整导出会包含当前账号的本地变更历史、原始操作和快照验证材料。恢复时这些历史仅供检查，不会自动重发旧操作；内容、账号或校验摘要不匹配时会暂停恢复。
 

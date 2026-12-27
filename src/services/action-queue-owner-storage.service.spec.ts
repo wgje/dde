@@ -835,6 +835,29 @@ describe('ActionQueueOwnerStorageService', () => {
     expect(restoredRuntime.triggerStorageFailureEscapeMode).not.toHaveBeenCalled();
   });
 
+  it('merges durable-only dead letters into a valid local snapshot on startup', async () => {
+    const local = createDeadLetter('local-only');
+    const durable = createDeadLetter('durable-only');
+    const storageKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-a`;
+    localStorage.setItem(storageKey, JSON.stringify([local]));
+    queueBackupService.restoreDeadLetters.mockResolvedValueOnce([durable]);
+    queueBackupService.filterArchivedFocusConflictDeadLetters.mockResolvedValueOnce([durable]);
+    const runtime = createRuntime([]);
+
+    const outcome = await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime);
+
+    expect(outcome).toBe('ready');
+    expect(runtime.setDeadLetterQueue).toHaveBeenCalledWith(expect.arrayContaining([
+      expect.objectContaining({ action: expect.objectContaining({ id: local.action.id }) }),
+      expect.objectContaining({ action: expect.objectContaining({ id: durable.action.id }) }),
+    ]));
+    const persisted = JSON.parse(localStorage.getItem(storageKey) ?? '[]') as DeadLetterItem[];
+    expect(persisted.map(item => item.action.id)).toEqual(expect.arrayContaining([
+      local.action.id, durable.action.id,
+    ]));
+    expect(queueBackupService.backupDeadLetters).toHaveBeenCalledOnce();
+  });
+
   it('preserves a different operation added by another tab while filtering a stale removal', async () => {
     const removedAction = createQueuedAction('removed-in-this-tab');
     const otherTabAction = createQueuedAction('added-in-other-tab');
