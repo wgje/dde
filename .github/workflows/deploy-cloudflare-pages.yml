@@ -495,7 +495,8 @@ jobs:
           SENTRY_DIST: ${{ env.DEPLOYMENT_TARGET }}
           SENTRY_DEPLOY_URL: ${{ env.DEPLOYMENT_TARGET == 'production' && env.CANONICAL_PRODUCTION_ORIGIN || steps.deploy.outputs.deploy_url }}
           SENTRY_ACCEPTANCE_NONCE: ${{ steps.sentry_probe.outputs.nonce }}
-          SENTRY_ACCEPTANCE_TIMEOUT_MS: '240000'
+          # Sentry log search can lag span/metric ingestion; wait up to 10 minutes without increasing probe volume.
+          SENTRY_ACCEPTANCE_TIMEOUT_MS: '600000'
           SENTRY_REQUIRE_CORE_WEB_VITALS: 'true'
           SENTRY_MIN_WEB_VITAL_SAMPLES: '20'
           SENTRY_ALERT_RULE_ID: '6545543'
