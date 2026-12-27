@@ -251,6 +251,8 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"review-recover-settled","title":"仪表盘 · 核对已匹配","steps":"真实 Dashboard 队列页；先导出恢复包，再点重新核对，显示已匹配并保留原始证据。"},
   {"widget":"dashboard","state":"review-recover-replay","title":"仪表盘 · 核对后入队","steps":"真实 Dashboard 队列页；先导出恢复包，再点重新核对，显示已入队待重试，不宣称同步成功。"},
   {"widget":"dashboard","state":"review-recover-mark-failed","title":"仪表盘 · 证据标记失败","steps":"真实 Dashboard 队列页；入队成功但核对证据标记未确认时，明确保留原隔离记录。"},
+  {"widget":"dashboard","state":"review-recover-blackbox-divergent","title":"仪表盘 · 黑匣子远端版本不同","steps":"真实 Dashboard 队列页；导出后重新核对会显示保留远端归档或以本地新建操作，仅作用于内存样例。"},
+  {"widget":"dashboard","state":"review-recover-blackbox-divergent-result","title":"仪表盘 · 黑匣子冲突选择","steps":"直接打开核对后的冲突选择；不执行导出、恢复或云端写入。"},
   {"widget":"dashboard","state":"review-sync-before","title":"仪表盘 · 核对并同步前","steps":"真实 Dashboard 顶部按钮会先核对已导出的历史证据，再处理普通队列；不自动选择冲突版本。"},
   {"widget":"dashboard","state":"review-sync-result","title":"仪表盘 · 核对并同步结果","steps":"显示历史记录已核对的结果；原始证据仍保留，打开链接不执行远端写入。"},
   {"widget":"dashboard","state":"review-archived","title":"仪表盘 · 已归档证据","steps":"真实 Dashboard 队列页的已归档证据样例；归档不代表云端同步。"},

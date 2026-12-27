@@ -244,7 +244,9 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
    * plus any receipt is returned as explicit evidence so a user-confirmed new
    * operation can restore the retained local version. Only a strictly older
    * remote baseline without a receipt can replay through the normal CAS writer.
-   * Newer/divergent rows and read/auth failures stay unknown for review.
+   * Newer/divergent rows are returned as explicit reviewable conflicts so the
+   * user can either keep remote evidence or create a new operation from the
+   * retained local version. Read/auth failures stay unknown.
    */
   async reconcileLegacyReviewEntry(
     entry: BlackBoxEntry,
@@ -255,6 +257,7 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
     | 'replay'
     | 'unknown'
     | { status: 'missing'; receiptConsumed: boolean; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
+    | { status: 'divergent'; receiptConsumed: boolean; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
     | { status: 'settled' | 'replay' | 'unknown'; evidence?: LegacyBlackBoxReconcileEvidenceV1; reason?: string }
   > {
     const sessionUserId = this.resolveRemoteSessionUserId();
@@ -369,11 +372,50 @@ export abstract class BlackBoxSyncPushLayer extends BlackBoxSyncLocalLayer {
       // it again can only return its historical result, which may falsely mark
       // the current row as synced. A new user-directed recovery must use a new
       // operationId after the local and remote versions are reviewed.
+      const receiptEvidence = receipt
+        ? {
+            state: 'present' as const,
+            operationId: receipt.operation_id,
+            userId: receipt.user_id,
+            entityType: 'blackbox' as const,
+            entityId: receipt.entity_id,
+            status: receipt.status,
+          }
+        : hasQueryableReceiptId
+          ? { state: 'absent' as const }
+          : { state: 'unqueryable' as const, reason: 'invalid-legacy-operation-id' as const };
       if (receipt) {
-        return { status: 'unknown', evidence: this.createLegacyBlackBoxReconcileEvidence(entry, expectedOwnerUserId, operationId, 'receipt-consumed', receipt.status, { state: 'present', digest: blackBoxEvidenceDigest(remote), entry: remote }, { state: 'present', operationId: receipt.operation_id, userId: receipt.user_id, entityType: 'blackbox', entityId: receipt.entity_id, status: receipt.status }) };
+        return {
+          status: 'divergent',
+          receiptConsumed: true,
+          reason: receipt.status,
+          evidence: this.createLegacyBlackBoxReconcileEvidence(
+            entry, expectedOwnerUserId, operationId, 'receipt-consumed', receipt.status,
+            { state: 'present', digest: blackBoxEvidenceDigest(remote), entry: remote },
+            receiptEvidence,
+          ),
+        };
       }
-      const decision = hasQueryableReceiptId && this.isEntryNewer(entry, remote) ? 'replay' : 'unknown';
-      return { status: decision, evidence: this.createLegacyBlackBoxReconcileEvidence(entry, expectedOwnerUserId, operationId, decision === 'replay' ? 'replay' : 'remote-divergent', 'remote-version-divergent', { state: 'present', digest: blackBoxEvidenceDigest(remote), entry: remote }, hasQueryableReceiptId ? { state: 'absent' } : { state: 'unqueryable', reason: 'invalid-legacy-operation-id' }) };
+      if (hasQueryableReceiptId && this.isEntryNewer(entry, remote)) {
+        return {
+          status: 'replay',
+          evidence: this.createLegacyBlackBoxReconcileEvidence(
+            entry, expectedOwnerUserId, operationId, 'replay', 'remote-version-divergent',
+            { state: 'present', digest: blackBoxEvidenceDigest(remote), entry: remote },
+            receiptEvidence,
+          ),
+        };
+      }
+      return {
+        status: 'divergent',
+        receiptConsumed: false,
+        reason: 'remote-version-divergent',
+        evidence: this.createLegacyBlackBoxReconcileEvidence(
+          entry, expectedOwnerUserId, operationId, 'remote-divergent', 'remote-version-divergent',
+          { state: 'present', digest: blackBoxEvidenceDigest(remote), entry: remote },
+          receiptEvidence,
+        ),
+      };
     } catch {
       return {
         status: 'unknown',

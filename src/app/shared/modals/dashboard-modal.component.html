@@ -826,7 +826,7 @@
           </div>
           @if (legacyReviewResult(); as result) {
             <p class="conflict-notice" [class.conflict-notice--danger]="result.kind === 'error'"
-               [class.conflict-notice--warning]="result.kind === 'blocked' || result.kind === 'unknown'"
+               [class.conflict-notice--warning]="result.kind === 'blocked' || result.kind === 'review' || result.kind === 'unknown'"
                [attr.data-result]="result.kind" role="status" data-testid="legacy-review-result">
               <span class="conflict-notice-copy">{{ result.message }}</span>
             </p>
@@ -860,11 +860,11 @@
                         {{ legacyReviewBusyOperationId() === entry.item.operationId ? '正在核对…' : canRecoverLegacyBlackBoxEntry(entry) ? '重新核对' : '需先导出恢复包' }}
                       </button>
                       @if (legacyReviewRestorableOperationId() === entry.item.operationId || legacyReviewRestorableOperationIds().has(entry.item.operationId)) {
-                        <span class="conflict-meta-copy">云端没有这条记录；恢复会创建新的云端操作。</span>
+                        <span class="conflict-meta-copy">会创建新的云端操作，旧记录证据仍保留。</span>
                         <button type="button" class="conflict-button conflict-button--primary" data-testid="legacy-review-blackbox-restore"
                           [disabled]="!!legacyReviewBusyOperationId()"
                           (click)="restoreLegacyBlackBoxReviewEntry(entry)">
-                          {{ legacyReviewBusyOperationId() === entry.item.operationId ? '正在恢复…' : '恢复本地版本' }}
+                          {{ legacyReviewBusyOperationId() === entry.item.operationId ? '正在恢复…' : '以本地新建操作' }}
                         </button>
                       }
                     }

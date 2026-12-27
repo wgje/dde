@@ -1632,6 +1632,60 @@ describe('DemoDashboardPreviewComponent', () => {
       .toBe(true);
   });
 
+  it('turns a remote-divergent legacy BlackBox into an explicit new-operation choice in preview memory only', async () => {
+    const createObjectURL = vi.fn(() => 'blob:preview');
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      const fixture = await render('review-recover-blackbox-divergent');
+      const element = fixture.nativeElement as HTMLElement;
+      const recover = element.querySelector('[data-testid=legacy-review-blackbox-recover]') as HTMLButtonElement;
+      expect(recover.disabled).toBe(true);
+      (element.querySelector('[data-testid=legacy-review-export]') as HTMLButtonElement).click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(recover.disabled).toBe(false);
+      recover.click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(element.querySelector('[data-testid=legacy-review-result]')?.textContent)
+        .toContain('云端已有不同版本');
+      const restore = element.querySelector('[data-testid=legacy-review-blackbox-restore]') as HTMLButtonElement;
+      expect(restore).toBeTruthy();
+      restore.click();
+      await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+      expect(element.querySelector('[data-testid=legacy-review-result]')?.textContent)
+        .toContain('已创建新的云端恢复操作');
+      expect(fixture.componentInstance.memory.getLegacyReviewArchive()).toHaveLength(1);
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+      fixture.destroy();
+    } finally {
+      click.mockRestore();
+      network.mockRestore();
+      storage.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('opens the remote-divergent BlackBox choice without executing an action', async () => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    try {
+      const fixture = await render('review-recover-blackbox-divergent-result');
+      const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid=legacy-review-result]')?.textContent)
+        .toContain('云端已有不同版本');
+      expect(element.querySelector('[data-testid=legacy-review-blackbox-restore]')).toBeTruthy();
+      expect(network).not.toHaveBeenCalled();
+      expect(storage).not.toHaveBeenCalled();
+      fixture.destroy();
+    } finally {
+      network.mockRestore();
+      storage.mockRestore();
+    }
+  });
+
   it('shows archived evidence without pretending the queue synced', async () => {
     const fixture = await render('review-archived');
     const element = fixture.nativeElement as HTMLElement;
