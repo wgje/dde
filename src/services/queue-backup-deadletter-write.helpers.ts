@@ -1,6 +1,6 @@
 import type { DeadLetterItem } from './action-queue.types';
 import type { DeadLetterBackupRecord, DeadLetterRemovalRecord } from './queue-backup.service';
-import { canonicalizePersistedValue, hasExactActionIdentity, isPersistedQueuedAction } from './action-queue-identity.helpers';
+import { canonicalizePersistedValue, dedupeExactPersistedValues, hasExactActionIdentity, isPersistedQueuedAction } from './action-queue-identity.helpers';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 
 function validItem(value: unknown, owner: string): value is DeadLetterItem {
@@ -105,12 +105,14 @@ export function planDeadLetterRecoveryAppend(value: unknown, recordId: string, o
   const record = value as Partial<DeadLetterBackupRecord> | undefined;
   if (record !== undefined && (!record || record.id !== recordId || record.ownerUserId !== owner
     || !Array.isArray(record.deadLetters))) return null;
-  const existing = record?.deadLetters ?? seed;
-  if (![...existing, ...incoming].every(item => validItem(item, owner))) return null;
+  const rawExisting = record?.deadLetters ?? seed;
+  if (![...rawExisting, ...incoming].every(item => validItem(item, owner))) return null;
+  const existing = dedupeExactPersistedValues(rawExisting);
   const next = [...existing];
   const identityIndex: DeadLetterAppendIndex = { byId: new Map(), byOperation: new Map() };
-  // Existing duplicates are raw ambiguity and remain verbatim in place. They must not prevent
-  // an unrelated recovery item from being appended to the owner record.
+  // Exact canonical duplicates are idempotent copies of one failure and are coalesced
+  // before identity indexing. Distinct same-identity representations remain verbatim
+  // raw ambiguity and must not prevent an unrelated recovery item from being appended.
   for (const item of existing) indexDeadLetterIdentity(identityIndex, item);
   for (const item of incoming) {
     const decision = classifyDeadLetterAppend(identityIndex, item);
@@ -145,9 +147,11 @@ export function planDeadLetterSnapshot(
   if (!removed) return null;
   const existing = record?.deadLetters ?? [];
   if (![...existing, ...incoming].every(item => validItem(item, owner))) return null;
-  const current = withoutRemoved(owner, existing, removed);
-  const candidates = withoutRemoved(owner, incoming, removed);
-  if (!current || !candidates) return null;
+  const currentRaw = withoutRemoved(owner, existing, removed);
+  const candidatesRaw = withoutRemoved(owner, incoming, removed);
+  if (!currentRaw || !candidatesRaw) return null;
+  const current = dedupeExactPersistedValues(currentRaw);
+  const candidates = dedupeExactPersistedValues(candidatesRaw);
   const next = [...current];
   const seen = collectDigests(owner, current);
   if (!seen) return null;
@@ -187,8 +191,9 @@ export function planDeadLetterRecoveryRemoval(
     || !Array.isArray(record.deadLetters))) return null;
   const existingRemoved = readDeadLetterRemovalDigests(removalValue, removalRecordId, owner);
   if (!existingRemoved) return null;
-  const current = record?.deadLetters ?? [];
-  if (![...current, ...observed].every(item => validItem(item, owner))) return null;
+  const rawCurrent = record?.deadLetters ?? [];
+  if (![...rawCurrent, ...observed].every(item => validItem(item, owner))) return null;
+  const current = dedupeExactPersistedValues(rawCurrent);
   const observedDigests = collectDigests(owner, observed);
   if (!observedDigests) return null;
   const removed = mergeRemovalDigests([...existingRemoved, ...observedDigests]);
@@ -196,7 +201,7 @@ export function planDeadLetterRecoveryRemoval(
     try { return !observedDigests.has(getDeadLetterRecoveryDigest(owner, item)); } catch { return false; }
   });
   const recordChanged = record === undefined ? observedDigests.size > 0
-    : canonicalizePersistedValue(current) !== canonicalizePersistedValue(remaining);
+    : canonicalizePersistedValue(rawCurrent) !== canonicalizePersistedValue(remaining);
   const removalChanged = removed.length !== existingRemoved.size
     || removed.some(digest => !existingRemoved.has(digest));
   return { remaining, removed, recordChanged, removalChanged };
@@ -207,7 +212,8 @@ export function filterDeadLettersByRemovals(
   items: readonly DeadLetterItem[],
   removed: ReadonlySet<string>,
 ): DeadLetterItem[] | null {
-  return withoutRemoved(owner, items, removed);
+  const visible = withoutRemoved(owner, items, removed);
+  return visible ? dedupeExactPersistedValues(visible) : null;
 }
 
 /** Resolve only from transaction completion, never from request success. Read/merge/write share one transaction. */

@@ -2,7 +2,7 @@ import { assertProjectConflictResolutionArchives, createProjectConflictResolutio
 import type { FocusSessionRecord } from '../models/parking-dock';
 import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { FOCUS_CONFLICT_SUPERSEDED_ATTEMPT_MARKER, isFocusReplayIdentityConflictDeadLetter, isPreservedRemoteFocusConflict, readFocusReplayIdentityConflictDeadLetterEvidence } from './action-queue-dead-letter-counts.helpers';
-import { CANONICAL_VALUE_BUDGET, canonicalizePersistedValue, canonicalizeValueWithBudget } from './action-queue-identity.helpers';
+import { CANONICAL_VALUE_BUDGET, canonicalizePersistedValue, canonicalizeValueWithBudget, dedupeExactPersistedValues } from './action-queue-identity.helpers';
 import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import { writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
 import { createDerivedSyncOperationId, isSyncOperationId } from '../utils/sync-operation-id';
@@ -756,7 +756,7 @@ export async function archiveFocusConflictInDatabase(
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (!isCurrent()) return { status: 'owner-stale' };
       const snapshot = await readSnapshot(db, options);
-      const current = snapshot.deadLetters?.deadLetters ?? [];
+      const current = dedupeExactPersistedValues(snapshot.deadLetters?.deadLetters ?? []);
       const supersededEntries: FocusConflictSupersededAttempt[] = [];
       const supersededSignatures = new Set<string>();
       const processedSuperseded = new Set<string>();
@@ -905,7 +905,7 @@ export async function archiveTaskReplayIdentityConflictInDatabase(
     for (let attempt = 0; attempt < 4; attempt += 1) {
       if (!isCurrent()) return { status: 'owner-stale' };
       const snapshot = await readSnapshot(db, options);
-      const current = snapshot.deadLetters?.deadLetters ?? [];
+      const current = dedupeExactPersistedValues(snapshot.deadLetters?.deadLetters ?? []);
       const existing = snapshot.archiveRecord?.taskReplayIdentityConflicts
         ?.find(value => value.resolutionKey === entry.resolutionKey);
       if (existing) {
@@ -1005,7 +1005,7 @@ export async function readFocusConflictArchivesInDatabase(db: IDBDatabase, optio
   return (await readSnapshot(db, options)).archiveRecord?.archives ?? [];
 }
 export async function filterArchivedFocusConflictsInDatabase(db: IDBDatabase, options: StoreOptions, items: DeadLetterItem[]): Promise<DeadLetterItem[]> {
-  return withoutArchived(items, (await readSnapshot(db, options)).archiveRecord);
+  return dedupeExactPersistedValues(withoutArchived(items, (await readSnapshot(db, options)).archiveRecord));
 }
 /**
  * Generic snapshots stay additive and capacity-exact; only archived Focus material is filtered.
@@ -1024,10 +1024,10 @@ export async function backupDeadLettersWithFocusArchives(db: IDBDatabase, option
   for (let attempt = 0; attempt < 4; attempt += 1) {
     archive = await validateArchiveRecord(
       (await readValues(db, options.storeName, [options.archiveRecordId]))[0], options) ?? null;
-    const filtered = withoutArchived(items, archive ?? undefined);
+    const filtered = dedupeExactPersistedValues(withoutArchived(items, archive ?? undefined));
     const record = await writeDeadLetterSnapshotTransaction(db, options.storeName, options.deadLetterId,
       `dead-letter-removal:${options.ownerUserId}`, options.ownerUserId, filtered);
-    if (record !== null) return withoutArchived(record, archive ?? undefined);
+    if (record !== null) return dedupeExactPersistedValues(withoutArchived(record, archive ?? undefined));
   }
   return null;
 }

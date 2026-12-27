@@ -2,13 +2,16 @@
 title: Sync and Offline Behavior
 status: canonical
 audience: ai-agent, maintainer, operator
-last_verified: 2026-12-22
+last_verified: 2026-12-27
 source_paths:
   - src/config/sync.config.ts
   - src/app/core/services/sync/
   - src/app/core/state/store-persistence.service.ts
   - src/services/sync-coordinator*.ts
   - src/services/focus-conflict-*.ts
+  - src/services/action-queue-identity.helpers.ts
+  - src/services/action-queue-owner-dead-letter-restore.helpers.ts
+  - src/services/queue-backup-deadletter-write.helpers.ts
 ---
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
@@ -35,6 +38,16 @@ The dashboard's manual reconciliation projects every `cloud-missing` black-box
 review into a per-operation restore candidate. The candidate keeps the original
 evidence and exposes a user-confirmed restore action; it never silently creates
 a replacement remote write.
+
+## Exact dead-letter duplicate coalescing (2026-12-27)
+
+Owner-scoped dead-letter reads, snapshot/append transactions, recovery archive
+merges, exact removal, and export coalesce only persisted-canonical exact copies
+of the same evidence. `undefined` versus omitted fields, different reasons or
+payloads, and different operation identities remain distinct and continue to
+fail closed on ambiguity. Coalescing is idempotent: it never authorizes replay,
+never discards a distinct conflict side, and must not inflate the projected
+count by re-importing exact duplicates from IndexedDB or localStorage.
 
 ## Deferred retry and conflict parity safeguards
 

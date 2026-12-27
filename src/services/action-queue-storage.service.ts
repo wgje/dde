@@ -29,7 +29,7 @@ import { ConflictStorageService } from './conflict-storage.service';
 import { captureLegacyRetryReviewDeviceRecovery, readOwnerScopedLegacyRetryReviewStorageValue,
   parseLegacyRetryReviewStorageValue } from './legacy-retry-review-backup.helpers';
 import { preserveQueueBackupWithoutWrite, QueueBackupService, type QueueBackupStrictUpdateResult } from './queue-backup.service';
-import { canonicalizePersistedValue, hasExactActionIdentity } from './action-queue-identity.helpers';
+import { canonicalizePersistedValue, dedupeExactPersistedValues, hasExactActionIdentity } from './action-queue-identity.helpers';
 import { saveLocalQueueMirrorForOwner } from './action-queue-owner-storage-queue-persistence';
 import { isPreservedRemoteFocusConflict } from './action-queue-dead-letter-counts.helpers';
 import {
@@ -586,7 +586,7 @@ export class ActionQueueStorageService {
     this.restoreBarrier.beginDeadLetters(generation);
     const result = await restore(guardedCheckpoint);
     await guardedCheckpoint();
-    const restored = await readFocusArchiveRestoredDeadLetters(ownerUserId);
+    const restored = dedupeExactPersistedValues(await readFocusArchiveRestoredDeadLetters(ownerUserId));
     await guardedCheckpoint();
     this.deadLetterQueue.set(restored);
     this.deadLetterSize.set(restored.length);
@@ -601,8 +601,12 @@ export class ActionQueueStorageService {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
     if (!this.isCurrentOwnerStorageFence(ownerUserId, fence)) return;
-    const preserved = this.deadLetterQueue().filter(item => requiresExplicitConflictRecovery(item));
-    const observed = this.deadLetterQueue().filter(item => !requiresExplicitConflictRecovery(item));
+    const preserved = dedupeExactPersistedValues(
+      this.deadLetterQueue().filter(item => requiresExplicitConflictRecovery(item)),
+    );
+    const observed = dedupeExactPersistedValues(
+      this.deadLetterQueue().filter(item => !requiresExplicitConflictRecovery(item)),
+    );
     this.deadLetterQueue.set(preserved);
     this.deadLetterSize.set(preserved.length);
     this.removeDeadLettersExactlyInBackground(observed, ownerUserId, fence, 'clear-dead-letter-queue');
@@ -663,8 +667,8 @@ export class ActionQueueStorageService {
   ): Promise<boolean> {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
-    let matches = this.deadLetterQueue().filter(item => item.action.id === itemId
-      && (!observed || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, observed)));
+    let matches = dedupeExactPersistedValues(this.deadLetterQueue().filter(item => item.action.id === itemId
+      && (!observed || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, observed))));
     if (matches.length === 0) {
       const durable = await this.readDeadLetterForRecovery(itemId, observed);
       if (durable.status === 'ready') matches = [durable.item];
@@ -873,8 +877,8 @@ export class ActionQueueStorageService {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
     if (!this.isCurrentOwnerStorageFence(ownerUserId, fence)) return;
-    const matches = this.deadLetterQueue().filter(item => item.action.id === itemId
-      && (!selected || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, selected)));
+    const matches = dedupeExactPersistedValues(this.deadLetterQueue().filter(item => item.action.id === itemId
+      && (!selected || getDeadLetterRecoveryDigest(ownerUserId, item) === getDeadLetterRecoveryDigest(ownerUserId, selected))));
     if (matches.length !== 1) return;
     const item = matches[0];
     if (requiresExplicitConflictRecovery(item)) return;
@@ -1026,12 +1030,11 @@ export class ActionQueueStorageService {
     } = {},
   ): Promise<FocusConflictArchiveResult> {
     const ownerUserId = this.getCurrentOwnerUserId();
-    const localMatches = this.deadLetterQueue().filter(candidate => candidate.action.id === itemId
+    const localMatches = dedupeExactPersistedValues(this.deadLetterQueue().filter(candidate => candidate.action.id === itemId
       && (!options.observed
         || getDeadLetterRecoveryDigest(ownerUserId, candidate)
-          === getDeadLetterRecoveryDigest(ownerUserId, options.observed)));
-    const uniqueLocalMatches = [...new Map(localMatches.map(candidate =>
-      [canonicalizePersistedValue(candidate), candidate])).values()];
+          === getDeadLetterRecoveryDigest(ownerUserId, options.observed))));
+    const uniqueLocalMatches = dedupeExactPersistedValues(localMatches);
     if (uniqueLocalMatches.length > 1) return { status: 'rejected', reason: 'identity-conflict' };
     let item = uniqueLocalMatches[0];
     if (!item) {
@@ -1071,9 +1074,11 @@ export class ActionQueueStorageService {
         return { status: 'storage-failed' };
       }
       if (!isCurrent()) return { status: 'owner-stale' };
-      const retained = filterArchivedFocusDeadLetters(this.deadLetterQueue(), archiveRecord);
+      const retained = dedupeExactPersistedValues(
+        filterArchivedFocusDeadLetters(this.deadLetterQueue(), archiveRecord),
+      );
       const signatures = new Set(retained.map(canonicalizePersistedValue));
-      for (const candidate of result.deadLetters) {
+      for (const candidate of dedupeExactPersistedValues(result.deadLetters)) {
         const signature = canonicalizePersistedValue(candidate);
         if (!signatures.has(signature)) { retained.push(candidate); signatures.add(signature); }
       }
@@ -1082,12 +1087,14 @@ export class ActionQueueStorageService {
         const raw = localStorage.getItem(key);
         const mirror: unknown = raw === null ? [] : JSON.parse(raw);
         if (!Array.isArray(mirror)) return { status: 'storage-failed' };
-        const mirrorRetained = filterArchivedFocusDeadLetters(mirror, archiveRecord);
+        const mirrorRetained = dedupeExactPersistedValues(
+          filterArchivedFocusDeadLetters(mirror, archiveRecord),
+        );
         const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
         for (const candidate of retained) {
           if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);
         }
-        localStorage.setItem(key, JSON.stringify(mirrorRetained));
+        localStorage.setItem(key, JSON.stringify(dedupeExactPersistedValues(mirrorRetained)));
       }
       this.deadLetterQueue.set(retained);
       this.deadLetterSize.set(retained.length);
@@ -1105,10 +1112,10 @@ export class ActionQueueStorageService {
   ): Promise<TaskReplayIdentityConflictArchiveResult> {
     const ownerUserId = this.getCurrentOwnerUserId();
     const fence = this.captureCurrentOwnerStorageFence();
-    let matches = this.deadLetterQueue().filter(candidate =>
+    let matches = dedupeExactPersistedValues(this.deadLetterQueue().filter(candidate =>
       candidate.action.id === itemId
       && getDeadLetterRecoveryDigest(ownerUserId, candidate)
-        === getDeadLetterRecoveryDigest(ownerUserId, observed));
+        === getDeadLetterRecoveryDigest(ownerUserId, observed)));
     if (matches.length === 0) {
       const durable = await this.readDeadLetterForRecovery(itemId, observed);
       if (durable.status === 'ambiguous') return { status: 'rejected', reason: 'identity-conflict' };
@@ -1129,10 +1136,10 @@ export class ActionQueueStorageService {
       if (!isCurrent()) return { status: 'owner-stale' };
       if (!result.sourceRemoved) return result;
       const source = canonicalizePersistedValue(result.archive.item);
-      const retained = this.deadLetterQueue().filter(candidate =>
-        canonicalizePersistedValue(candidate) !== source);
+      const retained = dedupeExactPersistedValues(this.deadLetterQueue().filter(candidate =>
+        canonicalizePersistedValue(candidate) !== source));
       const signatures = new Set(retained.map(canonicalizePersistedValue));
-      for (const candidate of result.deadLetters) {
+      for (const candidate of dedupeExactPersistedValues(result.deadLetters)) {
         const signature = canonicalizePersistedValue(candidate);
         if (!signatures.has(signature)) { retained.push(candidate); signatures.add(signature); }
       }
@@ -1141,13 +1148,13 @@ export class ActionQueueStorageService {
         const raw = localStorage.getItem(key);
         const mirror: unknown = raw === null ? [] : JSON.parse(raw);
         if (!Array.isArray(mirror)) return { status: 'storage-failed' };
-        const mirrorRetained = mirror.filter(candidate =>
-          canonicalizePersistedValue(candidate) !== source);
+        const mirrorRetained = dedupeExactPersistedValues(mirror.filter(candidate =>
+          canonicalizePersistedValue(candidate) !== source));
         const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
         for (const candidate of retained) {
           if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);
         }
-        localStorage.setItem(key, JSON.stringify(mirrorRetained));
+        localStorage.setItem(key, JSON.stringify(dedupeExactPersistedValues(mirrorRetained)));
       }
       this.deadLetterQueue.set(retained);
       this.deadLetterSize.set(retained.length);

@@ -12,6 +12,7 @@ import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
 import { trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restore-writer-quiescence-tracker';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import { dedupeExactPersistedValues } from './action-queue-identity.helpers';
 import {
   getAccessibleLocalStorage,
   LOCAL_QUEUE_CONFIG,
@@ -619,20 +620,25 @@ export class ActionQueueOwnerStorageService {
 
   saveCurrentDeadLettersToStorage(runtime: ActionQueueOwnerStorageRuntime): boolean {
     const ownerUserId = this.getCurrentOwnerUserId();
+    const queue = dedupeExactPersistedValues(runtime.deadLetterQueue());
+    if (queue.length !== runtime.deadLetterQueue().length) {
+      runtime.setDeadLetterQueue(queue);
+      runtime.setDeadLetterSize(queue.length);
+    }
     if (!getAccessibleLocalStorage()) {
-      this.backupDeadLetterSnapshotForOwner(ownerUserId, runtime.deadLetterQueue(), 'localStorage-unavailable');
+      this.backupDeadLetterSnapshotForOwner(ownerUserId, queue, 'localStorage-unavailable');
       return false;
     }
 
     try {
       const deadLetterStorageKey = this.getScopedStorageKey(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY);
-      localStorage.setItem(deadLetterStorageKey, JSON.stringify(runtime.deadLetterQueue()));
+      localStorage.setItem(deadLetterStorageKey, JSON.stringify(queue));
       this.clearLegacyGlobalStorageIfLocalOwner(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY);
-      this.backupDeadLetterSnapshotForOwner(ownerUserId, runtime.deadLetterQueue(), 'save-current');
+      this.backupDeadLetterSnapshotForOwner(ownerUserId, queue, 'save-current');
       return true;
     } catch (e) {
       this.logger.warn('Failed to save dead letter queue to storage', { error: e });
-      this.backupDeadLetterSnapshotForOwner(ownerUserId, runtime.deadLetterQueue(), 'localStorage-write-failed');
+      this.backupDeadLetterSnapshotForOwner(ownerUserId, queue, 'localStorage-write-failed');
       runtime.freezeQueueWrites('storage_failure');
       runtime.triggerStorageFailureEscapeMode();
       return false;
@@ -749,9 +755,14 @@ export class ActionQueueOwnerStorageService {
     runtime.setDeadLetterQueue(normalized.queue);
     runtime.setDeadLetterSize(normalized.queue.length);
     runtime.syncSentryContext();
-    if (normalized.repairedCount > 0 && persistRestoredSnapshot) {
+    if ((normalized.repairedCount > 0 || normalized.dedupedCount > 0) && persistRestoredSnapshot) {
       this.saveCurrentDeadLettersToStorage(runtime);
-      this.logger.warn(`修复了 ${normalized.repairedCount} 个死信条目的非法 failedAt 时间戳`);
+      if (normalized.repairedCount > 0) {
+        this.logger.warn(`修复了 ${normalized.repairedCount} 个死信条目的非法 failedAt 时间戳`);
+      }
+      if (normalized.dedupedCount > 0) {
+        this.logger.info(`合并了 ${normalized.dedupedCount} 个完全相同的死信副本`);
+      }
     }
     if (normalized.agedCount > 0) {
       this.logger.info(`${normalized.agedCount} 个死信条目已超过 24 小时未处理，仍保留供导出/重试/放弃`);
@@ -907,7 +918,11 @@ export class ActionQueueOwnerStorageService {
   async appendDeadLetterRecoveryForOwner(ownerUserId: string, queue: DeadLetterItem[]): Promise<DeadLetterItem[] | null> {
     try {
       const committed = await this.trackBackup(ownerUserId,
-        () => this.queueBackup.appendDeadLettersStrictly(queue, ownerUserId, this.readDeadLetterSnapshotFromLocalStorage(ownerUserId)));
+        () => this.queueBackup.appendDeadLettersStrictly(
+          dedupeExactPersistedValues(queue),
+          ownerUserId,
+          dedupeExactPersistedValues(this.readDeadLetterSnapshotFromLocalStorage(ownerUserId)),
+        ));
       if (committed === null) return null;
       // Publish the local mirror only after the recovery record is durable.
       if (typeof localStorage !== 'undefined') {
@@ -940,19 +955,20 @@ export class ActionQueueOwnerStorageService {
   }
   private saveDeadLetterSnapshotForOwner(ownerUserId: string, queue: DeadLetterItem[]): boolean {
     if (!getAccessibleLocalStorage()) return false;
+    const dedupedQueue = dedupeExactPersistedValues(queue);
 
     try {
       writeOwnerScopedLocalStorageValue(
         LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY,
         ownerUserId,
-        queue,
+        dedupedQueue,
         (baseKey, scopedOwnerUserId) => this.getScopedStorageKey(baseKey, scopedOwnerUserId),
       );
-      this.backupDeadLetterSnapshotForOwner(ownerUserId, queue, 'save-snapshot');
+      this.backupDeadLetterSnapshotForOwner(ownerUserId, dedupedQueue, 'save-snapshot');
       return true;
     } catch (error) {
       this.logger.warn('保存 owner-scoped dead-letter 快照失败', { ownerUserId, error });
-      this.backupDeadLetterSnapshotForOwner(ownerUserId, queue, 'localStorage-snapshot-failed');
+      this.backupDeadLetterSnapshotForOwner(ownerUserId, dedupedQueue, 'localStorage-snapshot-failed');
       return false;
     }
   }
@@ -962,14 +978,15 @@ export class ActionQueueOwnerStorageService {
     queue: DeadLetterItem[],
     reason: string,
   ): void {
+    const dedupedQueue = dedupeExactPersistedValues(queue);
     const pending = this.trackBackup(ownerUserId,
-      () => this.queueBackup.backupDeadLetters(queue, ownerUserId));
+      () => this.queueBackup.backupDeadLetters(dedupedQueue, ownerUserId));
     void pending.then(success => {
       if (!success) {
         this.logger.warn('IndexedDB dead-letter 备份失败', {
           ownerUserId,
           reason,
-          count: queue.length,
+          count: dedupedQueue.length,
         });
       }
     }).catch((error: unknown) => {

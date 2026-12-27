@@ -380,4 +380,46 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     // One recovery acquisition plus the refused competing tab; enqueue never re-acquires.
     expect(mockSyncWriterLeaseService.requestLease.mock.calls.length - before).toBe(2);
   });
+
+  it('coalesces exact duplicate legacy copies without inflating the queue after recovery', async () => {
+    const h = createHarness();
+    await h.service.reloadFromStorageForCurrentOwner();
+    const item = focusConflictItem('user-1', 'exact-duplicate');
+    const other = focusConflictItem('user-1', 'other-duplicate');
+    item.action.id = crypto.randomUUID(); item.action.operationId = crypto.randomUUID();
+    other.action.id = crypto.randomUUID(); other.action.operationId = crypto.randomUUID();
+    const raw = [
+      item, structuredClone(item), structuredClone(item),
+      other, structuredClone(other),
+    ];
+    h.service.storage.deadLetterQueue.set([structuredClone(item), structuredClone(other)]);
+    h.service.storage.deadLetterSize.set(2);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`, JSON.stringify(raw));
+    await h.backup.backupDeadLetters([item], 'user-1');
+    const recordId = h.backup.getDeadLetterBackupRecordId('user-1');
+    await new Promise<void>((resolve, reject) => {
+      const request = indexedDB.open('nanoflow-queue-backup');
+      request.onerror = () => reject(request.error);
+      request.onsuccess = () => {
+        const db = request.result;
+        const transaction = db.transaction('queue-backup', 'readwrite');
+        transaction.objectStore('queue-backup').put({
+          id: recordId, ownerUserId: 'user-1', deadLetters: raw, savedAt: new Date().toISOString(),
+        });
+        transaction.oncomplete = () => { db.close(); resolve(); };
+        transaction.onerror = () => { db.close(); reject(transaction.error); };
+      };
+    });
+    h.focusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: focusRemoteEvidence(item).record });
+
+    const result = await h.recovery.recoverRemoteFocusConflict(item.action.id, item, 'keep-remote');
+
+    expect(result).toMatchObject({ status: 'resolved' });
+    expect(h.service.deadLetterQueue()).toEqual([other]);
+    expect(h.service.deadLetterSize()).toBe(1);
+    expect(await h.backup.restoreDeadLetters('user-1')).toEqual([other]);
+    expect(JSON.parse(localStorage.getItem(
+      `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`,
+    )!)).toEqual([other]);
+  });
 });

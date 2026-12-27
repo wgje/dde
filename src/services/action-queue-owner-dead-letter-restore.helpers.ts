@@ -4,23 +4,33 @@ import {
   getQueuedActionOperationIdentity,
   normalizeQueuedActionForOutbox,
 } from './action-queue-outbox-normalization.helpers';
+import { dedupeExactPersistedValues } from './action-queue-identity.helpers';
 
 export function normalizeStoredDeadLetters(
   queue: DeadLetterItem[],
   now = Date.now(),
-): { queue: DeadLetterItem[]; repairedCount: number; agedCount: number } {
+): { queue: DeadLetterItem[]; repairedCount: number; agedCount: number; dedupedCount: number } {
   let repairedCount = 0;
-  let agedCount = 0;
   const normalizedQueue = queue.map(item => {
     const failedTime = new Date(item.failedAt).getTime();
     if (!Number.isFinite(failedTime)) {
       repairedCount += 1;
       return { ...item, failedAt: new Date(now).toISOString() };
     }
-    if (now - failedTime >= LOCAL_QUEUE_CONFIG.DEAD_LETTER_TTL) agedCount += 1;
     return item;
   });
-  return { queue: normalizedQueue, repairedCount, agedCount };
+  const uniqueQueue = dedupeExactPersistedValues(normalizedQueue);
+  let agedCount = 0;
+  for (const item of uniqueQueue) {
+    const failedTime = new Date(item.failedAt).getTime();
+    if (Number.isFinite(failedTime) && now - failedTime >= LOCAL_QUEUE_CONFIG.DEAD_LETTER_TTL) agedCount += 1;
+  }
+  return {
+    queue: uniqueQueue,
+    repairedCount,
+    agedCount,
+    dedupedCount: normalizedQueue.length - uniqueQueue.length,
+  };
 }
 
 export function extractRestorableDeadLetters(
