@@ -351,4 +351,25 @@ describe('owner-scoped archived project deadletter retry across instances', () =
     expect(filterArchivedFocusActions(pending, await readFocusConflictArchiveBackupRecord(owner))).toEqual(pending);
   });
 
+  it('retries one exact duplicate dead letter and coalesces its stored copies', async () => {
+    const b = openTab();
+    const failed = failedSource();
+    const raw = [structuredClone(failed), structuredClone(failed)];
+    b.storage.deadLetterQueue.set(structuredClone(raw));
+    b.storage.deadLetterSize.set(raw.length);
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${owner}`, JSON.stringify(raw));
+    await b.backup.backupDeadLetters(raw, owner);
+
+    expect(await run(() => b.storage.retryDeadLetter(failed.action.id, failed))).toBe(true);
+
+    const pending = await b.backup.restoreQueue(owner) ?? [];
+    expect(pending).toHaveLength(1);
+    expect(pending[0]).toMatchObject({
+      id: failed.action.id,
+      operationId: failed.action.operationId,
+      payload: failed.action.payload,
+    });
+    expect(b.storage.deadLetterQueue()).toEqual([]);
+  });
+
 });

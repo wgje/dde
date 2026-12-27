@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 
-import { extractRestorableDeadLetters } from './action-queue-owner-dead-letter-restore.helpers';
+import {
+  extractRestorableDeadLetters,
+  normalizeStoredDeadLetters,
+} from './action-queue-owner-dead-letter-restore.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 
 describe('action queue owner dead-letter restore helpers', () => {
@@ -22,6 +25,26 @@ describe('action queue owner dead-letter restore helpers', () => {
     expect(restored).toHaveLength(1);
     expect(restored[0]?.action.id).toBe(validItem.action.id);
     expect(restored[0]?.action.syncState).toBe('dead_letter');
+  });
+
+  it('coalesces exact duplicate dead letters while preserving distinct persisted representations', () => {
+    const withUndefined = createDeadLetterItem('duplicate');
+    (withUndefined.action as QueuedAction & { retryQueueSupersessions?: unknown }).retryQueueSupersessions = undefined;
+    const omitted = JSON.parse(JSON.stringify(withUndefined)) as DeadLetterItem;
+    const distinct = { ...omitted, reason: 'second failure evidence' };
+
+    const normalized = normalizeStoredDeadLetters([
+      withUndefined,
+      structuredClone(withUndefined),
+      omitted,
+      distinct,
+    ]);
+
+    expect(normalized.dedupedCount).toBe(1);
+    expect(normalized.queue).toHaveLength(3);
+    expect(normalized.queue[0]).toEqual(withUndefined);
+    expect(normalized.queue[1]).toEqual(omitted);
+    expect(normalized.queue[2]?.reason).toBe('second failure evidence');
   });
 });
 

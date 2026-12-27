@@ -179,12 +179,12 @@ describe('strict append-only dead-letter recovery transaction', () => {
       if ('destroy' in injector && typeof injector.destroy === 'function') injector.destroy();
     }
   });
-  it('preserves duplicate existing failure evidence while appending an unrelated recovery', async () => {
+  it('coalesces exact duplicate existing failure evidence while appending an unrelated recovery', async () => {
     const { service, append } = fixture(); const owner = crypto.randomUUID(); const original = item(); const incoming = item();
     const raw = [original, structuredClone(original)];
     await overwrite({ id: service.getDeadLetterBackupRecordId(owner), ownerUserId: owner, deadLetters: raw, savedAt: 'raw-duplicate-evidence' });
-    expect(await append([incoming], owner)).toEqual([...raw, incoming]);
-    expect(await service.restoreDeadLetters(owner)).toEqual([...raw, incoming]);
+    expect(await append([incoming], owner)).toEqual([original, incoming]);
+    expect(await service.restoreDeadLetters(owner)).toEqual([original, incoming]);
   });
   it('fails closed when incoming evidence collides with duplicate existing recovery', async () => {
     const { service, append } = fixture(); const owner = crypto.randomUUID(); const original = item();
@@ -193,7 +193,7 @@ describe('strict append-only dead-letter recovery transaction', () => {
     expect(await append([structuredClone(original)], owner)).toBeNull();
     expect(await service.restoreDeadLetters(owner)).toEqual(raw);
   });
-  it('settles an unrelated terminal action when the durable dead-letter record already has duplicates', async () => {
+  it('coalesces exact duplicate durable dead letters while settling an unrelated terminal action', async () => {
     const owner = crypto.randomUUID(); const original = item(); const pending = item().action; const freeze = vi.fn();
     const raw = [original, structuredClone(original)];
     const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
@@ -210,9 +210,9 @@ describe('strict append-only dead-letter recovery transaction', () => {
       expect(freeze).not.toHaveBeenCalled();
       expect(await backup.restoreQueue(owner)).toEqual([]);
       const recovery = await backup.restoreDeadLetters(owner);
-      expect(recovery).toHaveLength(3);
-      expect(recovery?.slice(0, 2)).toEqual(raw);
-      expect(recovery?.[2]?.action.operationId).toBe(pending.operationId);
+      expect(recovery).toHaveLength(2);
+      expect(recovery?.[0]).toEqual(original);
+      expect(recovery?.[1]?.action.operationId).toBe(pending.operationId);
     } finally {
       localStorage.removeItem(`${LOCAL_QUEUE_CONFIG.QUEUE_STORAGE_KEY}.${owner}`);
       localStorage.removeItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${owner}`);

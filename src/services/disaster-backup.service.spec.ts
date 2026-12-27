@@ -946,6 +946,39 @@ describe('DisasterBackupService', () => {
     expect(serialized.localState?.deadLetters).toEqual(deadLetters);
   });
 
+  it('buildLocalBlob coalesces exact dead-letter duplicates while preserving distinct representations', async () => {
+    const actionQueue: QueuedAction[] = [{
+      id: '99999999-9999-4999-8999-999999999999',
+      operationId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      type: 'update',
+      entityType: 'task',
+      entityId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      payload: {
+        task: { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', title: 'Duplicate evidence' } as never,
+        projectId: 'project-1',
+      },
+      timestamp: 1,
+      retryCount: 0,
+      syncState: 'dead_letter',
+    }];
+    const base: DeadLetterItem = {
+      action: actionQueue[0],
+      failedAt: '2026-06-18T00:00:00.000Z',
+      reason: 'sync failure',
+    };
+    const distinct = { ...structuredClone(base), reason: 'second failure evidence' };
+    const raw = [base, structuredClone(base), distinct];
+    localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`, JSON.stringify(raw));
+
+    const { payload, blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const expected = [base, distinct];
+
+    expect(payload.localState?.deadLetters).toEqual(expected);
+    expect((JSON.parse(await blob.text()) as BackupData).localState?.deadLetters).toEqual(expected);
+  });
+
   it('preserves a scoped-parked ordinary RetryQueue replay across unrelated settlement and active snapshots', async () => {
     const owner = 'user-1';
     const parkedId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

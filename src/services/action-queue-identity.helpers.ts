@@ -348,6 +348,30 @@ export function hasExactActionIdentity(left: QueuedAction, right: QueuedAction):
 export function canonicalizePersistedValue(value: unknown): string {
   return canonicalizeValueWithBudget(value, 'persisted', CANONICAL_VALUE_BUDGET);
 }
+
+/**
+ * Coalesce exact persisted duplicates without collapsing distinct representations.
+ * Persisted canonicalization preserves undefined-vs-omitted and payload/evidence
+ * differences, so only canonical-equivalent copies are removed.
+ */
+export function dedupeExactPersistedValues<T>(items: readonly T[]): T[] {
+  const seen = new Set<string>();
+  const unique: T[] = [];
+  for (const item of items) {
+    let identity: string;
+    try {
+      identity = canonicalizePersistedValue(item);
+    } catch {
+      // Malformed evidence is retained verbatim for inspection and export.
+      unique.push(item);
+      continue;
+    }
+    if (seen.has(identity)) continue;
+    seen.add(identity);
+    unique.push(item);
+  }
+  return unique;
+}
 export function haveExactPersistedActions(left: QueuedAction[], right: QueuedAction[]): boolean { return canonicalizePersistedValue(left) === canonicalizePersistedValue(right); }
 export async function digestPersistedActions(actions: QueuedAction[]): Promise<string> {
   const subtle = globalThis.crypto?.subtle;
