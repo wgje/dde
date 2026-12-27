@@ -67,6 +67,7 @@ export const FULL_WIPE_INDEXED_DB_NAMES = [
   'nanoflow-queue-backup',
   'nanoflow-retry-queue',
   'nanoflow-conflicts',
+  'nanoflow-conflict-legacy-digests',
   'nanoflow-offline-snapshots',
   FOCUS_CONFIG.SYNC.IDB_NAME,
   DOCK_SNAPSHOT_DB_NAME,

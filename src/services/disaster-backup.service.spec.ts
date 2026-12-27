@@ -246,6 +246,7 @@ describe('DisasterBackupService', () => {
       'nanoflow-retry-queue',
       'nanoflow-queue-backup',
       'nanoflow-conflicts',
+      'nanoflow-conflict-legacy-digests',
       'nanoflow-store-cache',
       'nanoflow-offline-command-store',
     ]) {
