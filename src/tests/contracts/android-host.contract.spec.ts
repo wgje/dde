@@ -354,6 +354,7 @@ describe('android host contract', () => {
     const strings = readText('android/app/src/main/res/values/strings.xml');
     const repository = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetRepository.kt');
     const waitRefresh = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetFocusWaitRefresh.kt');
+    const actionListNotifier = readText('android/app/src/main/java/app/nanoflow/host/NanoflowWidgetActionListNotifier.kt');
 
     expect(layout).toContain('nano_widget_focus_actions_list');
     expect(layout).toContain('nano_widget_focus_wait_presets_list');
@@ -365,8 +366,9 @@ describe('android host contract', () => {
     expect(renderer).toContain('renderFocusWaitPresetList');
     expect(renderer).toContain('nanoflow_widget_focus_wait_menu_label');
     expect(strings).toContain('name="nanoflow_widget_focus_wait_menu_label"');
-    expect(receiver).toContain('R.id.nano_widget_focus_actions_list');
-    expect(receiver).toContain('R.id.nano_widget_focus_wait_presets_list');
+    expect(actionListNotifier).toContain('R.id.nano_widget_focus_actions_list');
+    expect(actionListNotifier).toContain('R.id.nano_widget_focus_wait_presets_list');
+    expect(receiver).toContain('NanoflowWidgetActionListNotifier.notify(');
     expect(receiver).toContain('NanoflowWidgetFocusMutationProcessCoordinator.submitFocusAction');
     expect(focusMutationCoordinator).toContain('repository.completeFrontFocusTask');
     expect(focusMutationCoordinator).toContain('repository.suspendFrontFocusTask');
