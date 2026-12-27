@@ -66,6 +66,28 @@ describe('DockCloudSyncService', () => {
     });
   });
 
+  describe('buildFocusSessionRecord', () => {
+    it('ends the preserved Focus session ID when the live context is already clear', () => {
+      const base = makeSnapshot();
+      const snapshot = makeSnapshot({
+        focusMode: false,
+        session: {
+          ...base.session,
+          focusSessionId: 'focus-session-exit',
+          focusSessionStartedAt: 1700000000000,
+        },
+      });
+      service.init(makeCallbacks({ getFocusSessionContext: vi.fn(() => null) }));
+
+      const record = service.buildFocusSessionRecord('user-1', snapshot);
+
+      expect(record.id).toBe('focus-session-exit');
+      expect(record.startedAt).toBe(new Date(1700000000000).toISOString());
+      expect(record.endedAt).toBe(snapshot.savedAt);
+      expect(record.snapshot.focusMode).toBe(false);
+    });
+  });
+
   registerDockCloudSyncLifecycleSpecs({
     getService: () => service,
     makeCallbacks,

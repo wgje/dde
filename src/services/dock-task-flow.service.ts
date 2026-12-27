@@ -284,7 +284,9 @@ export class DockTaskFlowService {
       ));
     }
     this.ctx.focusScrimOn.set(false);
-    this.ctx.focusSessionContext.set(null);
+    // Keep the ended session ID until the exit snapshot is persisted and enqueued;
+    // clearing it first makes buildFocusSessionRecord() mint a new UUID and leaves
+    // the original active cloud row open. The next enterFocusMode() replaces it.
     this.ctx.clearFirstMainSelectionWindow();
     this.ctx.suspendRecommendationLocked.set(false);
     this.ctx.suspendChainRootTaskId.set(null);
