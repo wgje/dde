@@ -9,6 +9,7 @@ import type { QueuedAction } from './action-queue.types';
 import { getDeadLetterRecoveryDigest } from './queue-backup-deadletter-write.helpers';
 import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import { TIMEOUT_CONFIG } from '../config/timeout.config';
+import { SYNC_CONFIG } from '../config/sync.config';
 import {
   makeCallbacks,
   makeSnapshot,
@@ -1358,6 +1359,21 @@ describe('DockCloudSyncService', () => {
       await vi.advanceTimersByTimeAsync(1_000);
 
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+    });
+
+    it('deduplicates restored terminal snapshots across timestamp and base changes while keeping Dock edits', async () => {
+      const restored = focusSnapshot('2026-12-25T11:21:43.000Z');
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, restored);
+      const refreshed = { ...restored, savedAt: '2026-12-25T11:21:44.000Z',
+        session: { ...restored.session, focusSessionBaseUpdatedAt: null } };
+      service.scheduleCloudPush(ownerUserId, refreshed);
+      await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY);
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      const edited = { ...refreshed, muteWaitTone: !refreshed.muteWaitTone };
+      service.scheduleCloudPush(ownerUserId, edited);
+      await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY);
+      expect(queuedFocusWrite().payload.record.snapshot).toEqual(edited);
     });
 
     it('does not send a frozen close if another tab has changed its journal since startup', async () => {

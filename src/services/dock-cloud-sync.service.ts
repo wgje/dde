@@ -81,6 +81,7 @@ interface PendingFocusEnqueue {
   result: Promise<boolean> | null;
   focusCloseJournal?: DockFocusCloseJournalEntry;
   submittedCloseJournal?: DockFocusCloseJournalEntry;
+  terminalFingerprint?: string;
 }
 
 @Injectable({
@@ -121,6 +122,7 @@ export class DockCloudSyncService implements OnDestroy {
   /** Only a durably enqueued snapshot may be used as an owner's deduplication baseline. */
   private readonly lastEnqueuedSnapshotFingerprints = new Map<string, string>();
   private readonly lastEnqueuedFocusOperationIds = new Map<string, string>();
+  private readonly terminalFocusBaselines = new Map<string, string>();
   private readonly pendingSnapshotEnqueues = new Map<string, PendingFocusEnqueue>();
   private readonly pendingFocusCloseJournals = new Map<string, DockFocusCloseJournalEntry[]>();
   private focusCloseRecoveryAttempts = 0;
@@ -165,6 +167,7 @@ export class DockCloudSyncService implements OnDestroy {
     }
 
     this.cloudPushScheduler.seedFocusModeBaseline(userId, snapshot);
+    this.setTerminalFocusBaseline(userId, this.terminalFocusFingerprint(snapshot));
     const operationId = this.snapshotPersistence.getRestoredQueueOperation(userId, snapshot);
     const sessionId = snapshot.session.focusSessionId;
     const base = snapshot.session.focusSessionBaseUpdatedAt;
@@ -685,6 +688,7 @@ export class DockCloudSyncService implements OnDestroy {
     this.lastEnqueuedSnapshotFingerprints.delete(userId);
     this.lastEnqueuedFocusOperationIds.delete(userId);
     this.pendingSnapshotEnqueues.delete(userId);
+    this.setTerminalFocusBaseline(userId, this.terminalFocusFingerprint(remote));
     cb.restoreSnapshot(remote);
     this.updateForegroundFocusPull(userId, remote);
     // C-4 fix: 恢复远端快照后取消待执行的云推送，防止旧数据覆盖刚拉取的新快照
@@ -1033,12 +1037,17 @@ export class DockCloudSyncService implements OnDestroy {
         return Promise.resolve(false);
       }
 
+      const terminalFingerprint = this.terminalFocusFingerprint(snapshot);
+      if (!journal && !pending && terminalFingerprint !== undefined
+        && this.terminalFocusBaselines.get(userId) === terminalFingerprint) return Promise.resolve(true);
+
       const operationId = journal?.operationId ?? crypto.randomUUID();
       const record = journal?.record ?? this.buildFocusSessionRecord(userId, snapshot);
       const attempt: PendingFocusEnqueue = {
         fingerprint,
         operationId,
         focusCloseJournal: journal,
+        terminalFingerprint,
         submit: this.prepareFocusRecordEnqueue(userId, record, operationId, journal, submitted => {
           attempt.submittedCloseJournal = submitted;
         }),
@@ -1072,6 +1081,7 @@ export class DockCloudSyncService implements OnDestroy {
           if (!this.isDestroyed) {
             this.lastEnqueuedSnapshotFingerprints.set(userId, attempt.fingerprint);
             this.lastEnqueuedFocusOperationIds.set(userId, attempt.operationId);
+            this.setTerminalFocusBaseline(userId, attempt.terminalFingerprint);
           }
         } else {
           attempt.result = null;
@@ -1470,6 +1480,19 @@ export class DockCloudSyncService implements OnDestroy {
       && record.snapshot.savedAt === entry.record.snapshot.savedAt;
   }
 
+  private setTerminalFocusBaseline(userId: string, fingerprint: string | undefined): void {
+    if (fingerprint === undefined) this.terminalFocusBaselines.delete(userId);
+    else this.terminalFocusBaselines.set(userId, fingerprint);
+  }
+
+  private terminalFocusFingerprint(snapshot: DockSnapshot): string | undefined {
+    if (!this.isTerminalFocusSnapshot(snapshot)) return undefined;
+    return this.computeSnapshotFingerprint({
+      ...snapshot,
+      session: { ...snapshot.session, focusSessionBaseUpdatedAt: undefined },
+    });
+  }
+
   /** Fingerprint all persisted snapshot state except root savedAt, with stable object-key ordering. */
   private computeSnapshotFingerprint(snapshot: DockSnapshot): string {
     return JSON.stringify({ ...snapshot, savedAt: undefined }, (_key: string, value: unknown) => {
@@ -1534,6 +1557,7 @@ export class DockCloudSyncService implements OnDestroy {
     this.foregroundFocusPullTimer.cancel();
     this.focusCloseRecoveryTimer.cancel();
     this.focusCloseRecoveryAttempts = 0;
+    this.terminalFocusBaselines.clear();
     this.pendingFocusCloseJournals.clear();
     this.basedFocusEnqueues.clear();
     this.cloudPushScheduler.cancel();
