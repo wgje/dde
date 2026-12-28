@@ -190,3 +190,19 @@ The migration gate moved from 98 to 90 unmatched sources and remains
 data/ACL equivalence or production proof. Do not re-run archived files on a new project.
 
 Evidence: [retired-index archive receipt](../../audits/2026-12-13-retired-index-archive-readback.json).
+
+## 2026-12-28 widget operational retention retires dead-device instances
+
+`cleanup_widget_operational_state` now also retires active `widget_instances` whose
+device was revoked (`widget_devices.revoked_at` set) or whose device registration
+expired (`widget_devices.expires_at <= now()`). Retirement uses the same bounded
+`p_batch_size` loop (`ORDER BY updated_at, id`, `FOR UPDATE SKIP LOCKED`) and sets
+`uninstalled_at = updated_at = v_now`; the returned JSON adds
+`widget_instances_retired`, which also counts toward the `cleanup_logs` write
+condition. The function signature, `SECURITY DEFINER`, empty `search_path`, ACL and
+the existing daily cron job are unchanged. Re-registering the same device + host
+instance resets `uninstalled_at` in the register RPC, so a legitimate rebind can
+restore the instance. This is operational retention only: device rows and push
+tokens are left untouched.
+
+Migration: `supabase/migrations/20261228010000_widget_operational_retention_instances.sql`.
