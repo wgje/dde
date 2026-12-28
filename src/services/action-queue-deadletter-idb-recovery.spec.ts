@@ -80,6 +80,22 @@ describe('real IDB dead-letter recovery UI/storage boundary',()=>{
     } finally { resume(); }
     await vi.waitFor(() => expect(localStorage.getItem(key)).toBe('[]'));
   });
+  it('preserves an unrelated mirror-only failure after a durable dismissal', async () => {
+    const removed = failure();
+    const retained = { ...removed, reason: 'failure preserved only in the mirror' };
+    await seed([removed]);
+    const key = 'nanoflow.dead-letter-queue.user-a';
+    localStorage.setItem(key, JSON.stringify([removed, retained]));
+    storage.deadLetterQueue.set([removed, retained]);
+    storage.dismissDeadLetter(removed.action.id, removed);
+
+    await vi.waitFor(async () => expect(await backup.restoreDeadLetters('user-a')).toEqual([]));
+    expect(JSON.parse(localStorage.getItem(key)!)).toEqual([retained]);
+    const ownerStorage = injector.get(ActionQueueOwnerStorageService);
+    const reopened = await ownerStorage.stageCurrentOwnerStorage(1, 'user-a', () => 1);
+    expect(reopened.state?.deadLetters).toEqual([retained]);
+  });
+
   it('stale durable append cannot resurrect an exactly dismissed recovery',async()=>{
     const original=failure();await seed([original]);
     expect(await backup.removeDeadLettersExactly([original],'user-a')).toEqual([]);

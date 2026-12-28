@@ -14,6 +14,7 @@ import { trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restor
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
 import { canonicalizePersistedValue, dedupeExactPersistedValues } from './action-queue-identity.helpers';
 import { mergeFocusConflictArchiveProjection } from './focus-conflict-archive-projection.helpers';
+import { removeObservedDeadLetters } from './action-queue-storage-dead-letter-transition.helpers';
 import {
   getAccessibleLocalStorage,
   LOCAL_QUEUE_CONFIG,
@@ -1002,8 +1003,13 @@ export class ActionQueueOwnerStorageService {
         () => this.queueBackup.removeDeadLettersExactly(observed, ownerUserId));
       if (committed === null) return null;
       try {
-        if (typeof localStorage !== 'undefined') writeOwnerScopedLocalStorageValue(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY,
-          ownerUserId, committed, (key, owner) => this.getScopedStorageKey(key, owner));
+        if (typeof localStorage !== 'undefined') {
+          // The shared mirror can contain newer or mirror-only failures. Apply only the proven removal.
+          const mirror = this.readDeadLetterSnapshotStrictForEvidence(ownerUserId);
+          writeOwnerScopedLocalStorageValue(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY,
+            ownerUserId, removeObservedDeadLetters(mirror, observed, ownerUserId),
+            (key, owner) => this.getScopedStorageKey(key, owner));
+        }
       } catch (error) {
         this.logger.warn('死信已持久移除，本地镜像更新失败', { ownerUserId, error });
       }

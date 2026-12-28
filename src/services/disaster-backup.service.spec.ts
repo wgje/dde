@@ -1474,6 +1474,7 @@ describe('DisasterBackupService', () => {
         timestamp: 1, retryCount: 0, syncState: 'dead_letter' },
       failedAt: '2026-12-18T00:00:00.000Z', reason: 'network failure',
     };
+    const mirrorOnly = { ...item, reason: 'another failure with the same operation ID' };
     const exportContext = createLocalBackupServiceContext(
       [], undefined, undefined, () => owner, [], undefined,
       [{ provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry }],
@@ -1492,16 +1493,21 @@ describe('DisasterBackupService', () => {
     try {
       expect(await source.backup.backupDeadLetters([item], owner)).toBe(true);
       source.storage.deadLetterQueue.set([item]);
-      localStorage.setItem(key, JSON.stringify([item]));
+      localStorage.setItem(key, JSON.stringify([item, mirrorOnly]));
       source.storage.dismissDeadLetter(item.action.id, item);
       expect(source.storage.deadLetterQueue()).toEqual([]);
       const payload = await exportContext.service.buildLocalPayload([createProject()], {
         autoBackupEnabled: false, autoBackupIntervalMs: 900000,
       });
-      expect(payload.localState?.deadLetters).toEqual([item]);
+      expect(payload.localState?.deadLetters).toEqual(expect.arrayContaining([item, mirrorOnly]));
+      resume();
+      await vi.waitFor(() => expect(JSON.parse(localStorage.getItem(key)!)).toEqual([mirrorOnly]));
+      const after = await exportContext.service.buildLocalPayload([createProject()], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      });
+      expect(after.localState?.deadLetters).toEqual([mirrorOnly]);
     } finally {
       resume();
-      await vi.waitFor(() => expect(localStorage.getItem(key)).toBe('[]'));
       spy.mockRestore();
       unregister();
       source.storage.reset();
