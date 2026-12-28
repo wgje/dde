@@ -31,6 +31,7 @@ import {
   focusCloseOperationId,
   isValidFocusCloseJournalEntry,
   mergeFocusCloseJournalEntries,
+  samePersistedFocusValue,
   validFocusCloseJournalEntries,
   type DockFocusCloseJournalEntry,
   type DockSnapshotWithLocalMetadata,
@@ -124,6 +125,20 @@ export class DockSnapshotPersistenceService {
     return this.getFocusCloseJournals(userId).some(entry => entry.operationId === operationId);
   }
 
+  async readFocusCloseJournal(userId: string, operationId: string): Promise<DockFocusCloseJournalEntry | null | undefined> {
+    try {
+      const stored = await get<DockSnapshotWithLocalMetadata>(this.localCacheKey(userId));
+      if (!stored || typeof stored !== 'object' || !stored.session) return undefined;
+      const raw = stored.localFocusCloseJournal;
+      if (raw === undefined) return null;
+      if (!Array.isArray(raw)) return undefined;
+      if (!raw.some(entry => focusCloseOperationId(entry) === operationId)) return null;
+      return validFocusCloseJournalEntries(raw, userId).find(entry => entry.operationId === operationId);
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Durably retain a terminal Focus close intent alongside the owner snapshot. */
   async recordFocusCloseJournal(
     userId: string,
@@ -205,7 +220,11 @@ export class DockSnapshotPersistenceService {
     }
   }
 
-  async clearFocusCloseJournal(userId: string, operationId: string): Promise<boolean> {
+  async clearFocusCloseJournal(
+    userId: string,
+    operationId: string,
+    expected?: DockFocusCloseJournalEntry,
+  ): Promise<boolean> {
     let writer: LocalBackupUiRestoreWriterHandle | null = null;
     try {
       writer = this.beginStandaloneWriter(userId);
@@ -222,7 +241,8 @@ export class DockSnapshotPersistenceService {
         const rewritten = localFocusCloseJournal.filter(entry => focusCloseOperationId(entry) !== operationId);
         const usable = validFocusCloseJournalEntries(localFocusCloseJournal, userId);
         if (rewritten.length !== localFocusCloseJournal.length
-          && !usable.some(entry => entry.operationId === operationId)) return current;
+          && !usable.some(entry => entry.operationId === operationId
+            && (!expected || samePersistedFocusValue(entry, expected)))) return current;
         next = usable.filter(entry => entry.operationId !== operationId);
         applied = true;
         return rewritten.length > 0

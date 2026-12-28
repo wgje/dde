@@ -21,6 +21,7 @@ import { ActionQueueService } from './action-queue.service';
 import type { FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { samePersistedFocusValue } from './dock-focus-close-journal.helpers';
+import { decodeFocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
 import { FocusDockLeaderService } from './focus-dock-leader.service';
 import { QueueBackupService } from './queue-backup.service';
 import {
@@ -50,7 +51,7 @@ const CLOUD_PULL_DEBOUNCE_MS = PARKING_CONFIG.CLOUD_PULL_DEBOUNCE_MS;
 const CLOUD_PULL_MIN_INTERVAL_MS = PARKING_CONFIG.CLOUD_PULL_MIN_INTERVAL_MS;
 const LOAD_FOCUS_SESSION_TIMEOUT_MESSAGE = 'loadFocusSession 超时';
 const FOCUS_CLOSE_RECOVERY_DELAY_MS = 1_000;
-const FOCUS_CLOSE_RECOVERY_RETRY_LIMIT = 5;
+const FOCUS_CLOSE_RECOVERY_MAX_DELAY_MS = 30_000;
 type LoadFocusSessionResult = Awaited<ReturnType<FocusConsoleSyncService['loadFocusSession']>>;
 type RoutineTaskListResult = Awaited<ReturnType<FocusConsoleSyncService['listRoutineTasks']>>;
 
@@ -78,6 +79,7 @@ interface PendingFocusEnqueue {
   submit: () => Promise<boolean>;
   result: Promise<boolean> | null;
   focusCloseJournal?: DockFocusCloseJournalEntry;
+  submittedCloseJournal?: DockFocusCloseJournalEntry;
 }
 
 @Injectable({
@@ -985,15 +987,9 @@ export class DockCloudSyncService implements OnDestroy {
     }
     this.rememberFocusCloseJournal(userId, journal);
     const queued = await this.enqueueFocusSessionSync(userId, snapshot, journal);
-    if (queued || !this.isCurrentUser(userId)) {
-      if (queued) await this.completeFocusCloseJournal(userId, journal);
-      return queued;
-    }
+    if (queued || !this.isCurrentUser(userId)) return queued;
     const retried = await this.enqueueFocusSessionSync(userId, snapshot, journal);
-    if (retried) {
-      await this.completeFocusCloseJournal(userId, journal);
-      return true;
-    }
+    if (retried) return true;
     if (this.isCurrentUser(userId)) this.scheduleFocusCloseRecovery(userId, FOCUS_CLOSE_RECOVERY_DELAY_MS);
     return false;
   }
@@ -1023,7 +1019,10 @@ export class DockCloudSyncService implements OnDestroy {
       if (!pending && fingerprint === this.lastEnqueuedSnapshotFingerprints.get(userId)) {
         if (!journal) return Promise.resolve(true);
         if (this.lastEnqueuedFocusOperationIds.get(userId) === journal.operationId) {
-          return this.completeFocusCloseJournal(userId, journal).then(() => true);
+          return this.completeFocusCloseJournal(userId, journal).then(cleared => {
+            if (!cleared) this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());
+            return true;
+          });
         }
         this.logger.warn('Focus close enqueue refused mismatched durable operation', {
           userId,
@@ -1039,7 +1038,9 @@ export class DockCloudSyncService implements OnDestroy {
         fingerprint,
         operationId,
         focusCloseJournal: journal,
-        submit: this.prepareFocusRecordEnqueue(userId, record, operationId, journal),
+        submit: this.prepareFocusRecordEnqueue(userId, record, operationId, journal, submitted => {
+          attempt.submittedCloseJournal = submitted;
+        }),
         result: null,
       };
       this.lastEnqueuedSnapshotFingerprints.delete(userId);
@@ -1059,7 +1060,10 @@ export class DockCloudSyncService implements OnDestroy {
       return false;
     }).then(async durable => {
       if (durable && attempt.focusCloseJournal) {
-        await this.completeFocusCloseJournal(userId, attempt.focusCloseJournal);
+        const expected = attempt.submittedCloseJournal ?? attempt.focusCloseJournal;
+        if (!await this.completeFocusCloseJournal(userId, expected)) {
+          this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());
+        }
       }
       if (this.pendingSnapshotEnqueues.get(userId) === attempt) {
         if (durable) {
@@ -1082,17 +1086,22 @@ export class DockCloudSyncService implements OnDestroy {
     record: FocusSessionRecord,
     operationId: string,
     focusCloseJournal?: DockFocusCloseJournalEntry,
+    onPreparedClose?: (entry: DockFocusCloseJournalEntry) => void,
   ): () => Promise<boolean> {
     const base = record.baseUpdatedAt;
     if (base === undefined) {
       return async () => {
         if (focusCloseJournal) {
-          const stored = this.readStoredFocusCloseJournal(userId, focusCloseJournal);
+          const stored = focusCloseJournal.record.baseOperationId === undefined
+            ? this.readStoredFocusCloseJournal(userId, focusCloseJournal) : undefined;
           const frozen = stored ?? focusCloseJournal;
-          if (!this.isUsableFocusCloseJournal(frozen, userId)
-            || !await this.ensurePreparedFocusCloseJournal(userId, frozen, frozen)) {
+          const verified = frozen.record.baseOperationId !== undefined
+            ? await this.snapshotPersistence.compareAndSwapFocusCloseJournal(userId, frozen, frozen)
+            : await this.ensurePreparedFocusCloseJournal(userId, frozen, frozen);
+          if (!this.isUsableFocusCloseJournal(frozen, userId) || !verified) {
             return false;
           }
+          onPreparedClose?.(frozen);
           return this.enqueueFocusWrite(userId, frozen.record, operationId);
         }
         return this.enqueueFocusWrite(userId, record, operationId);
@@ -1132,6 +1141,7 @@ export class DockCloudSyncService implements OnDestroy {
             },
           )) return false;
         }
+        if (focusCloseJournal) onPreparedClose?.({ ...focusCloseJournal, record: prepared });
         const enqueued = await this.enqueueFocusWrite(userId, prepared, operationId);
         if (enqueued && this.basedFocusEnqueues.get(userId) === state
           && (!previous || previous.sessionId !== record.id || previous.base !== base
@@ -1272,12 +1282,12 @@ export class DockCloudSyncService implements OnDestroy {
   private async completeFocusCloseJournal(
     userId: string,
     entry: DockFocusCloseJournalEntry,
-  ): Promise<void> {
-    if (entry.ownerUserId !== userId || !this.isCurrentUser(userId)) return;
+  ): Promise<boolean> {
+    if (entry.ownerUserId !== userId || !this.isCurrentUser(userId)) return false;
     let cleared = true;
     if (typeof this.snapshotPersistence.clearFocusCloseJournal === 'function') {
       try {
-        cleared = await this.snapshotPersistence.clearFocusCloseJournal(userId, entry.operationId);
+        cleared = await this.snapshotPersistence.clearFocusCloseJournal(userId, entry.operationId, entry);
       } catch (error) {
         this.logger.warn('Focus close journal retirement failed', {
           userId,
@@ -1288,9 +1298,16 @@ export class DockCloudSyncService implements OnDestroy {
         cleared = false;
       }
     }
-    if (cleared === false) return;
+    if (cleared === false) return false;
+    this.forgetFocusCloseJournal(userId, entry.operationId);
+    return true;
+  }
+
+  private forgetFocusCloseJournal(userId: string, operationId: string): void {
+    const attempt = this.pendingSnapshotEnqueues.get(userId);
+    if (attempt?.operationId === operationId && !attempt.result) this.pendingSnapshotEnqueues.delete(userId);
     const remaining = (this.pendingFocusCloseJournals.get(userId) ?? [])
-      .filter(candidate => candidate.operationId !== entry.operationId);
+      .filter(candidate => candidate.operationId !== operationId);
     if (remaining.length > 0) this.pendingFocusCloseJournals.set(userId, remaining);
     else this.pendingFocusCloseJournals.delete(userId);
   }
@@ -1300,8 +1317,7 @@ export class DockCloudSyncService implements OnDestroy {
       || !this.isCurrentUser(userId)
       || (this.pendingFocusCloseJournals.get(userId)?.length ?? 0) === 0) return;
     if (delayMs <= 0) this.focusCloseRecoveryAttempts = 0;
-    if (this.focusCloseRecoveryAttempts >= FOCUS_CLOSE_RECOVERY_RETRY_LIMIT) return;
-    this.focusCloseRecoveryAttempts += 1;
+    this.focusCloseRecoveryAttempts = Math.min(this.focusCloseRecoveryAttempts + 1, 6);
     this.focusCloseRecoveryTimer.schedule(() => {
       void this.recoverFocusCloseJournals(userId);
     }, delayMs);
@@ -1309,27 +1325,52 @@ export class DockCloudSyncService implements OnDestroy {
 
   private async recoverFocusCloseJournals(userId: string): Promise<void> {
     if (this.isDestroyed || !this.isCurrentUser(userId)) return;
+    const epoch = this.cloudPullEpoch;
+    const isCurrent = () => !this.isDestroyed && this.isCurrentUser(userId) && epoch === this.cloudPullEpoch;
     const entries = [...(this.pendingFocusCloseJournals.get(userId) ?? [])];
     if (entries.length === 0) return;
     const loadState = typeof this.actionQueue.getCurrentOwnerStorageLoadState === 'function'
       ? this.actionQueue.getCurrentOwnerStorageLoadState()
       : 'loaded';
     if (loadState !== 'loaded') {
-      const delay = FOCUS_CLOSE_RECOVERY_DELAY_MS * (2 ** Math.max(0, this.focusCloseRecoveryAttempts - 1));
-      this.scheduleFocusCloseRecovery(userId, delay);
+      this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());
       return;
     }
 
     let retryNeeded = false;
-    for (const entry of entries) {
-      if (!this.isCurrentUser(userId) || this.isDestroyed) return;
-      const status = await this.inspectDurableFocusClose(userId, entry);
-      if (!this.isCurrentUser(userId) || this.isDestroyed) return;
-      if (status === 'queued') {
-        await this.completeFocusCloseJournal(userId, entry);
+    for (const captured of entries) {
+      if (!isCurrent()) return;
+      const entry = await this.snapshotPersistence.readFocusCloseJournal(userId, captured.operationId);
+      if (!isCurrent()) return;
+      if (entry === null) {
+        this.forgetFocusCloseJournal(userId, captured.operationId);
         continue;
       }
-      if (status === 'blocked') {
+      if (entry === undefined) {
+        retryNeeded = true;
+        continue;
+      }
+      if (entry.sessionId !== captured.sessionId || !this.sameFocusCloseIntent(captured.record, entry.record)) continue;
+      const attempt = this.pendingSnapshotEnqueues.get(userId);
+      if (attempt?.operationId === entry.operationId && attempt.result) {
+        retryNeeded = true;
+        continue;
+      }
+      if (!samePersistedFocusValue(captured, entry)) {
+        if (attempt?.operationId === entry.operationId) {
+          this.pendingSnapshotEnqueues.delete(userId);
+        }
+        this.rememberFocusCloseJournal(userId, entry);
+      }
+      const status = await this.inspectDurableFocusClose(userId, entry);
+      if (!isCurrent()) return;
+      if (status === 'queued' || status === 'resolved') {
+        if (!await this.completeFocusCloseJournal(userId, entry)) retryNeeded = true;
+        continue;
+      }
+      if (status === 'blocked' || status === 'awaiting-resolution') {
+        if (status === 'awaiting-resolution') retryNeeded = true;
+        if (this.focusCloseRecoveryAttempts > 1) continue;
         this.logger.warn('Focus close recovery retained behind dead-letter evidence', {
           userId,
           sessionId: entry.sessionId,
@@ -1344,43 +1385,64 @@ export class DockCloudSyncService implements OnDestroy {
       const queued = await this.enqueueFocusSessionSync(userId, entry.record.snapshot, entry);
       if (!queued) retryNeeded = true;
     }
-    if (!retryNeeded || !this.isCurrentUser(userId)
+    if (!retryNeeded || !isCurrent()
       || (this.pendingFocusCloseJournals.get(userId)?.length ?? 0) === 0) return;
-    const delay = FOCUS_CLOSE_RECOVERY_DELAY_MS * (2 ** Math.max(0, this.focusCloseRecoveryAttempts - 1));
-    this.scheduleFocusCloseRecovery(userId, delay);
+    this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());
+  }
+
+  private focusCloseRecoveryDelay(): number {
+    return Math.min(FOCUS_CLOSE_RECOVERY_MAX_DELAY_MS,
+      FOCUS_CLOSE_RECOVERY_DELAY_MS * (2 ** Math.max(0, this.focusCloseRecoveryAttempts - 1)));
+  }
+
+  private sameFocusCloseIntent(original: FocusSessionRecord, current: FocusSessionRecord): boolean {
+    if (samePersistedFocusValue(original, current)) return true;
+    if (original.baseOperationId !== undefined || original.baseUpdatedAt === undefined
+      || current.baseUpdatedAt !== undefined || !current.baseOperationId) return false;
+    return samePersistedFocusValue(
+      { ...original, baseUpdatedAt: undefined, baseOperationId: current.baseOperationId }, current,
+    );
   }
 
   private async inspectDurableFocusClose(
     userId: string,
     entry: DockFocusCloseJournalEntry,
-  ): Promise<'queued' | 'blocked' | 'clear' | 'unknown'> {
+  ): Promise<'queued' | 'resolved' | 'blocked' | 'awaiting-resolution' | 'clear' | 'unknown'> {
     const witness = await this.queueBackup.readReloadWitness(userId, true);
     if (witness.status !== 'verified' || witness.focusConflictArchive === undefined) return 'unknown';
     const archive = witness.focusConflictArchive;
+    const sameClose = (action: QueuedAction) => {
+      const payload = action.payload as Partial<FocusSessionPayload> | undefined;
+      return action.type === 'update'
+        && payload?.sourceUserId === userId && this.isSameTerminalFocusAction(action, entry)
+        && samePersistedFocusValue(payload.record, entry.record);
+    };
+    const exactAction = (action: QueuedAction) => action.operationId === entry.operationId && sameClose(action);
+    const resolutions = [...(archive?.archives ?? []), ...(archive?.supersededAttempts ?? [])];
+    if (resolutions.some(item => exactAction(item.item.action) || item.sourceObservations?.some(observation => {
+        const source = decodeFocusConflictSourceObservation(observation);
+        return source !== null && exactAction(source.action);
+      }))) return 'resolved';
     const hasCloseEvidence = (action: QueuedAction) => action.operationId === entry.operationId
       || this.isSameTerminalFocusAction(action, entry);
-    const settled = [
-      ...(archive?.archives ?? []).map(entry => entry.item.action),
-      ...(archive?.supersededAttempts ?? []).map(entry => entry.item.action),
-      ...this.actionQueue.deadLetterQueue().map(item => item.action),
-      ...(witness.deadLetters.status === 'verified-present' ? witness.deadLetters.items.map(item => item.action) : []),
-    ];
-    if (settled.some(hasCloseEvidence)) return 'blocked';
+    if (resolutions.some(item => hasCloseEvidence(item.item.action))) return 'blocked';
+    const deadLetters = witness.deadLetters.status === 'verified-present' ? witness.deadLetters.items : [];
+    if (deadLetters.some(item => hasCloseEvidence(item.action))) {
+      return 'awaiting-resolution';
+    }
     const durable = witness.actionQueue.status === 'verified-present' ? witness.actionQueue.items : [];
     const actions = [...durable, ...this.actionQueue.getActionsForEntity('focus-session', entry.sessionId)];
     const matchingActions = actions.filter(action =>
       this.isSameTerminalFocusAction(action, entry));
     const aliases = actions.filter(action => action.operationId === entry.operationId);
+    if (matchingActions.length > 0 && matchingActions.every(sameClose)
+      && aliases.every(exactAction) && durable.some(sameClose)) return 'queued';
     if (aliases.length > 0) {
-      const exact = aliases.every(action => {
-        const payload = action.payload as Partial<FocusSessionPayload> | undefined;
-        return action.type === 'update'
-          && payload?.sourceUserId === userId
-          && samePersistedFocusValue(payload.record, entry.record);
-      }) && matchingActions.length === aliases.length;
+      const exact = aliases.every(exactAction) && matchingActions.length === aliases.length;
       if (!exact) return 'blocked';
       return durable.some(hasCloseEvidence) ? 'queued' : 'unknown';
     }
+    if (this.actionQueue.deadLetterQueue().some(item => hasCloseEvidence(item.action))) return 'awaiting-resolution';
     if (matchingActions.length > 0) return 'blocked';
     return 'clear';
   }

@@ -264,6 +264,8 @@ describe('DockSnapshotPersistenceService', () => {
 
       await expect(service.compareAndSwapFocusCloseJournal(owner, entry, prepared)).resolves.toBe(true);
       expect(service.getFocusCloseJournals(owner)[0].record.baseOperationId).toBe(predecessorOperationId);
+      await expect(service.clearFocusCloseJournal(owner, operationId, entry)).resolves.toBe(false);
+      await expect(service.readFocusCloseJournal(owner, operationId)).resolves.toEqual(prepared);
 
       const mismatched = {
         ...entry,
@@ -275,6 +277,13 @@ describe('DockSnapshotPersistenceService', () => {
       };
       await expect(service.compareAndSwapFocusCloseJournal(owner, mismatched, mismatchedPrepared)).resolves.toBe(false);
       expect(service.getFocusCloseJournals(owner)[0].record.baseOperationId).toBe(predecessorOperationId);
+    });
+
+    it('distinguishes missing storage from an existing snapshot whose journal was retired', async () => {
+      const { snapshot } = terminalState();
+      mockGet.mockResolvedValueOnce(undefined).mockResolvedValueOnce(snapshot);
+      await expect(service.readFocusCloseJournal(owner, operationId)).resolves.toBeUndefined();
+      await expect(service.readFocusCloseJournal(owner, operationId)).resolves.toBeNull();
     });
 
     it('keeps opaque journal evidence when updating the snapshot and retiring a known operation', async () => {

@@ -61,6 +61,7 @@ export const mockSnapshotPersistence = {
   getRestoredQueueOperation: vi.fn(),
   recordQueuedSnapshot: vi.fn().mockResolvedValue(undefined),
   getFocusCloseJournals: vi.fn<() => DockFocusCloseJournalEntry[]>(() => []),
+  readFocusCloseJournal: vi.fn<(owner: string, operationId: string) => Promise<DockFocusCloseJournalEntry | null | undefined>>(),
   hasFocusCloseJournal: vi.fn(() => false),
   recordFocusCloseJournal: vi.fn().mockResolvedValue(true),
   compareAndSwapFocusCloseJournal: vi.fn().mockResolvedValue(true),
@@ -194,6 +195,9 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
   mockSnapshotPersistence.getRestoredQueueOperation.mockReset();
   mockSnapshotPersistence.recordQueuedSnapshot.mockReset().mockResolvedValue(undefined);
   mockSnapshotPersistence.getFocusCloseJournals.mockReset().mockReturnValue([]);
+  mockSnapshotPersistence.readFocusCloseJournal.mockReset().mockImplementation(async (owner, operationId) =>
+    mockSnapshotPersistence.getFocusCloseJournals().find(entry => entry.ownerUserId === owner
+      && entry.operationId === operationId) ?? null);
   mockSnapshotPersistence.hasFocusCloseJournal.mockReset().mockReturnValue(false);
   mockSnapshotPersistence.recordFocusCloseJournal.mockReset().mockResolvedValue(true);
   mockSnapshotPersistence.compareAndSwapFocusCloseJournal.mockReset().mockResolvedValue(true);

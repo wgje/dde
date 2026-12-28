@@ -703,7 +703,10 @@ describe('DisasterBackupService', () => {
     };
     const journal = [{
       ownerUserId: owner, sessionId, operationId: crypto.randomUUID(),
-      record: { ...template.record, id: sessionId, endedAt, updatedAt: endedAt, snapshot: terminal },
+      record: {
+        ...template.record, id: sessionId, endedAt, updatedAt: endedAt, snapshot: terminal,
+        baseOperationId: crypto.randomUUID(),
+      },
     }];
     const activeId = crypto.randomUUID();
     const working = {
@@ -728,6 +731,9 @@ describe('DisasterBackupService', () => {
     expect(await getKeyvalValue(key)).toMatchObject({
       session: { focusSessionId: activeId }, localFocusCloseJournal: journal,
     });
+    const rebuilt = await getKeyvalValue<typeof working>(key);
+    expect(rebuilt?.localFocusCloseJournal[0].record.baseOperationId)
+      .toBe(journal[0].record.baseOperationId);
   });
 
   it('exports current-owner external source links and excludes foreign-owner links', async () => {
