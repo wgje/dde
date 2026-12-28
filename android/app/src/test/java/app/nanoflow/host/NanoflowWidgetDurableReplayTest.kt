@@ -1460,6 +1460,53 @@ class NanoflowWidgetDurableReplayTest {
   }
 
   @Test
+  fun `stale gate optimistic snapshot still sends the persisted remote operation`() = runBlocking {
+    withBoundStore("device-gate-stale", 58, 14_058) { context, store, _, appWidgetId ->
+      val event = NanoflowWidgetReplayEvent(
+        eventId = "gate-stale",
+        operationId = "gate-stale-operation",
+        kind = "gate-action",
+        appWidgetId = appWidgetId,
+        gateAction = NanoflowWidgetActionFactory.GATE_ACTION_READ,
+        entryId = "entry-stale",
+        appWidgetInstanceId = store.readInstanceId(appWidgetId),
+        ownerDeviceId = "device-gate-stale",
+        bindingGeneration = 58,
+        createdAtMs = 1L,
+        updatedAtMs = 1L,
+      )
+      val intent = Intent(context, NanoflowWidgetReceiver::class.java).apply {
+        action = NanoflowWidgetReceiver.ACTION_CLICK_ITEM
+        putExtra(NanoflowWidgetReceiver.EXTRA_APP_WIDGET_ID, appWidgetId)
+        putExtra(NanoflowWidgetReceiver.EXTRA_ITEM_TYPE, NanoflowWidgetActionFactory.ITEM_TYPE_GATE_ACTION)
+        putExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION, NanoflowWidgetActionFactory.GATE_ACTION_READ)
+        putExtra(NanoflowWidgetReceiver.EXTRA_GATE_ENTRY_ID, "entry-stale")
+      }
+      var optimisticCalls = 0
+      var remoteCalls = 0
+      NanoflowWidgetGateActionHandler.optimisticActionForTest = { _, _, _, _ ->
+        optimisticCalls += 1
+        WidgetOptimisticResult.RejectedStale
+      }
+      NanoflowWidgetGateActionHandler.remoteActionForTest = { received ->
+        remoteCalls += 1
+        assertEquals("gate-stale-operation", received.operationId)
+        WidgetGateDelivery.RETRY
+      }
+      try {
+        val delivery = NanoflowWidgetGateActionHandler.handle(context, appWidgetId, intent, event)
+
+        assertEquals(WidgetGateDelivery.RETRY, delivery)
+        assertEquals(1, optimisticCalls)
+        assertEquals(1, remoteCalls)
+      } finally {
+        NanoflowWidgetGateActionHandler.optimisticActionForTest = null
+        NanoflowWidgetGateActionHandler.remoteActionForTest = null
+      }
+    }
+  }
+
+  @Test
   fun `gate journal read failure retries instead of reporting success`() = runBlocking {
     val context: Context = RuntimeEnvironment.getApplication()
     NanoflowWidgetDurableReplayCoordinator.storeFactoryForTest = null

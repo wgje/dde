@@ -2,7 +2,19 @@
 
 本指南用于 NanoFlow 测试机，不代替发布门禁。工具就绪、模型任务完成、小组件业务通过是三个不同结论。
 
-## 2026-12-16 当前验收检查点（CURRENT）
+## 2026-12-28 当前验收检查点（CURRENT）
+
+- Gate 完成链根因修复：乐观缓存仍有 `pendingCount` 但没有下一条 preview 时，不再保留旧卡片；立即移走已操作条目并显示“待处理沉积”，旧“已读/完成”按钮随 `displayedGateEntryId=null` 消失。权威摘要刷新随后补入下一页，避免旧按钮重复提交同一 `entryId`。
+- 并发回归修复：乐观快照被另一轮刷新票据超越（`RejectedStale`）时，只跳过本地发布，不丢弃用户点击；仍使用持久化事件的原 `ownerDeviceId / bindingGeneration / operationId` 发送一次远端动作。真实绑定安全门继续拒绝 owner 或 generation 已变化的动作。远端 2xx ACK 现在必须同时匹配 `ok`、`entryId`、`action` 和 `operationId`，不匹配按可重试处理，不错误确认。
+- 代码门禁：Android `testDebugUnitTest` 594 项通过、0 失败、0 跳过；`lintDebug`、`git diff --check` 通过。独立 DeepSeek 1214 只读复核确认上述修复未引入静默丢弃、重复发送、错误确认或安全门绕过。
+- 最终测试 APK：SHA-256 `038DF4CB0371497FA35481129F47925610B46919C3ADEBE4A063AFD73C06FFDA`，Android Debug 签名 `bc6a31f3…` 与设备原包一致；`adb -P 5038 -s a472af56 install -r -d` 保数据安装成功，包 `app.nanoflow.twa`、版本 `0.1.2`，`lastUpdateTime=2026-12-28 12:37:02`。升级回调日志记录 `widget_package_reinflate_handoff_confirmed` 与 `widget_refresh_succeeded`，未清数据、未卸载。
+- 真机业务回放：测试账号写入 12 条隔离 QA 黑匣子条目（`c0dec001-…`），强制刷新读回 `pendingBlackBoxCount=11`，widget 只缓存 5 条 preview。第一轮连续完成 5 条后日志记录 `widget_black_box_action_optimistic_pending_placeholder` 且 `pendingCount=6`；第二轮再次执行至缓存耗尽，真机截图确认界面显示“待处理沉积”、无“已读/完成”按钮，日志为 `pendingCount=1`；权威刷新补回最后一条 `QA-closure-12`，完成最后一次后日志 `pendingCount=0`，界面进入“今日大门已清空”。
+- 数据闭环：回放结束读取 `black_box_entries` 为 `pending_uncompleted=0`、`qa_completed=12`、`qa_distinct_completed=12`；`widget_black_box_action_receipts` 为 `receipts=12`、`distinct_entries=12`、`distinct_operations=12`、`complete_receipts=12`。每个 QA 条目恰有一个远端完成回执，没有重复提交或遗留待处理项。
+- 实机证据保存在 `D:/Tools/artemis-local/20261228-widget-gate-closure/`：`pending-1-placeholder-no-actions.png` SHA-256 `29DB9352A743DA8B85E083619265AFE98EEEB793EAC81C5B97E5EBAB4A90CAC7`；`pending-1-refilled.png` SHA-256 `4A556170D7A3EAECAAD965E7C73509277167FE20C7EEE8E29CF36AA5C65840E5`；`gate-empty-final.png` SHA-256 `D9904658817BE5DD79A9BFC6E00BA245E8461BEE8E43AD12B0B890B47F0B510E`；`pending-11-ready.png` SHA-256 `E0964F2CB38CD2BAD8459F6D358BF57445CBDDC8C198B7D1BF7367E99F88CC7E`；同目录 `device-log-excerpt.txt` 保存脱敏事件日志。
+- Sentry 复核范围：`dde-tj/nanoflow`、`project:nanoflow widget`、近 7 天；命中 `NANOFLOW-2N`（Background ANR，2026-12-27T17:03:48Z，PackageReinflateWorker enqueue）。当前源码已由祖先 `71ec2296` 将 package-replaced enqueue 放入 `Dispatchers.IO`；本次测试包在升级回调中确认 handoff 且无新 ANR，但生产发布后的 Sentry release 复核仍待完成。
+- 边界：本轮真机是平板 `24018RPACC / Android 16` 的主空间测试。它证明该机 Android widget Gate 完成、占位、权威补页、空状态与回执幂等；手机尺寸组合、跨设备延迟及生产发布后的线上对比不在本次截图证据内。
+
+## 2026-12-16 历史验收检查点
 
 - 重启后重新实测：Cloudflare 身份查询、Supabase SQL 和 CodeGraph 直接调用成功；ARTEMIS 5/5 ready，主空间 helper v6/protocol2、截图/层级、scrcpy/FFmpeg 正常。Pro 只读观察 `26ee0c54-f1e1-413d-8938-f635bd78bc54` 已终态完成，7 passed / 0 failed / 0 inconclusive。trace 曾错误推断层级无文字，复核后更正为 60+ 带文字节点；当前仍是旧初始化卡片，未点击回跳，不能据此认定业务绑定通过。`stderr.log` 未生成，已检查 stdout 与 notes。
 - Android 安全阶段观测版已在主空间保数据覆盖安装成功，拉回包与候选 SHA256 同为 `1054285DFA656B2F55EA88FFE2F502506BCA4DC18852839BA2900BE73F40E42F`，路径 `D:/Tools/artemis-local/apk-backups/20261216-observability-readback/installed.apk`。BuildConfig 已核对 canonical Web origin 与目标 Supabase 项目。此更新不代表网页已发布或新绑定已通过。

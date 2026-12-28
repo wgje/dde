@@ -23,11 +23,21 @@ import kotlin.test.assertTrue
 class NanoflowWidgetGateReplayTest {
   @Test
   fun `valid receipt confirms only the captured action and identity`() {
-    val receipt = """{"ok":true,"entryId":"fixture","action":"read"}"""
+    val receipt = """{"ok":true,"operationId":"operation-fixture","entryId":"fixture","action":"read"}"""
     fun classify(status: Int, body: String = receipt, id: String = "fixture") =
-      classifyWidgetGateDelivery(status, body, id, BlackBoxEntryAction.READ)
+      classifyWidgetGateDelivery(status, body, id, BlackBoxEntryAction.READ, "operation-fixture")
     assertEquals(WidgetGateDelivery.CONFIRMED, classify(200))
     assertEquals(WidgetGateDelivery.RETRY, classify(200, id = "different"))
+    assertEquals(
+      WidgetGateDelivery.RETRY,
+      classifyWidgetGateDelivery(
+        200,
+        receipt.replace("operation-fixture", "operation-other"),
+        "fixture",
+        BlackBoxEntryAction.READ,
+        "operation-fixture",
+      ),
+    )
     assertEquals(WidgetGateDelivery.RETRY, classify(200, "{}"))
     assertEquals(WidgetGateDelivery.RETRY, classify(429))
     assertEquals(WidgetGateDelivery.RETRY, classify(503))
