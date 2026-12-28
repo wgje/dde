@@ -279,6 +279,22 @@ describe('DockSnapshotPersistenceService', () => {
       expect(service.getFocusCloseJournals(owner)[0].record.baseOperationId).toBe(predecessorOperationId);
     });
 
+    it.each(['queued', 'resolved'] as const)('retains the exact settlement across tabs (%s)', async disposition => {
+      const { snapshot, entry } = terminalState();
+      let durable: Record<string, unknown> = { ...snapshot, localFocusCloseJournal: [entry],
+        localPendingTerminalPush: { ownerUserId: owner, sessionId: entry.sessionId, savedAt: snapshot.savedAt } };
+      mockGet.mockImplementation(async () => structuredClone(durable));
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+      await expect(service.clearFocusCloseJournal(owner, operationId, entry, disposition)).resolves.toBe(true);
+      await expect(service.readFocusCloseJournal(owner, operationId)).resolves.toBeNull();
+      await expect(service.readFocusCloseSettlement(owner, operationId)).resolves.toEqual(entry);
+      await expect(service.readFocusCloseSettlement('another-owner', operationId)).resolves.toBeUndefined();
+      expect(durable).not.toHaveProperty('localPendingTerminalPush');
+      await expect(service.hasSettledTerminalSnapshot(owner, snapshot)).resolves.toBe(true);
+      await expect(service.hasSettledTerminalSnapshot(owner, { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z' })).resolves.toBe(false);
+      await expect(service.reserveTerminalPushJournal(owner, { ...entry, operationId: differentOperationId })).resolves.toBeUndefined();
+    });
+
     it('distinguishes missing storage from an existing snapshot whose journal was retired', async () => {
       const { snapshot } = terminalState();
       mockGet.mockResolvedValueOnce(undefined).mockResolvedValueOnce(snapshot);

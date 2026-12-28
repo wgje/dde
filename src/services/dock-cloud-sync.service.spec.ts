@@ -1212,7 +1212,7 @@ describe('DockCloudSyncService', () => {
         payload: expect.objectContaining({ record: expect.objectContaining({ baseOperationId: closeOperationId, snapshot: edited }) }),
       }));
       expect(mockSnapshotPersistence.clearFocusCloseJournal)
-        .toHaveBeenCalledWith(ownerUserId, closeOperationId, prepared);
+        .toHaveBeenCalledWith(ownerUserId, closeOperationId, prepared, 'queued');
     });
 
     it('recovers a frozen close after a prolonged queue storage outage without another edit', async () => {
@@ -1238,7 +1238,7 @@ describe('DockCloudSyncService', () => {
 
       expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
       expect(queuedFocusWrite()).toMatchObject({ operationId: journal.operationId, payload: { record: journal.record } });
-      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, journal.operationId, journal);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, journal.operationId, journal, 'queued');
     });
 
     it('uses the persisted predecessor binding when another tab updates the journal', async () => {
@@ -1255,7 +1255,7 @@ describe('DockCloudSyncService', () => {
 
       expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
       expect(queuedFocusWrite()).toMatchObject({ operationId: prepared.operationId, payload: { record: prepared.record } });
-      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, prepared.operationId, prepared);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, prepared.operationId, prepared, 'queued');
     });
 
     it.each([false, true])('retries journal retirement after verified conflict resolution (superseded: %s)', async superseded => {
@@ -1302,7 +1302,7 @@ describe('DockCloudSyncService', () => {
       await vi.advanceTimersByTimeAsync(60_000);
 
       expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledTimes(2);
-      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenLastCalledWith(ownerUserId, journal.operationId, journal);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenLastCalledWith(ownerUserId, journal.operationId, journal, 'resolved');
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
     });
 
@@ -1330,7 +1330,7 @@ describe('DockCloudSyncService', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
       if (match === 'exact' || match === 'stale-pending') {
-        expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledExactlyOnceWith(ownerUserId, journal.operationId, journal);
+        expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledExactlyOnceWith(ownerUserId, journal.operationId, journal, 'resolved');
       } else {
         expect(mockSnapshotPersistence.clearFocusCloseJournal).not.toHaveBeenCalled();
       }
@@ -1354,7 +1354,7 @@ describe('DockCloudSyncService', () => {
       await vi.advanceTimersByTimeAsync(0);
 
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
-      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledExactlyOnceWith(ownerUserId, journal.operationId, journal);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledExactlyOnceWith(ownerUserId, journal.operationId, journal, 'queued');
     });
 
     it.each(['queued', 'dead-letter'])('leaves a restored terminal operation to journal recovery (%s)', async disposition => {
@@ -1376,6 +1376,22 @@ describe('DockCloudSyncService', () => {
       await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY + 2_000);
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
       expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledTimes(disposition === 'queued' ? 1 : 0);
+    });
+
+    it.each(['settled', 'unverified'])('does not regenerate a journal retired in another tab (%s)', async outcome => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = journalEntry(snapshot, secondOperationId);
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockSnapshotPersistence.readFocusCloseJournal.mockResolvedValue(null);
+      if (outcome === 'settled') mockSnapshotPersistence.readFocusCloseSettlement.mockResolvedValue(journal);
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+      service.scheduleCloudPush(ownerUserId, snapshot);
+      await vi.advanceTimersByTimeAsync(180_000);
+
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      expect(mockSnapshotPersistence.hasSettledTerminalSnapshot).not.toHaveBeenCalled();
+      expect(mockSnapshotPersistence.clearPendingTerminalPush).toHaveBeenCalledTimes(outcome === 'settled' ? 1 : 0);
     });
 
     it.each(['same-owner', 'owner-changed'])('resumes the latest terminal edit after a delayed dismissal (%s)', async mode => {
@@ -1414,7 +1430,7 @@ describe('DockCloudSyncService', () => {
         });
       }
       await vi.advanceTimersByTimeAsync(180_000);
-      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, journal.operationId, journal);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, journal.operationId, journal, 'resolved');
       if (mode === 'owner-changed') {
         expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
       } else {

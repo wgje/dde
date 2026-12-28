@@ -802,7 +802,9 @@ describe('DockEngineService', () => {
     expect(service.exportSnapshot().session.focusSessionId).toBe(closedSessionId);
     expect(enqueue).toHaveBeenCalledExactlyOnceWith('user-1', original);
     expect(TestBed.inject(DockSnapshotPersistenceService).getFocusCloseJournals('user-1')).toEqual([]);
-    expect(await get(snapshotKey)).not.toHaveProperty('localFocusCloseJournal');
+    expect(await get(snapshotKey)).toMatchObject({ localFocusCloseJournal: [{
+      kind: 'focus-close-settlement', disposition: 'queued', original: { operationId: original.operationId },
+    }] });
   });
 
   it('marks a real post-close edit before returning and hands it off before starting Focus again', async () => {

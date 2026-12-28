@@ -92,6 +92,26 @@ export function samePersistedFocusValue(left: unknown, right: unknown): boolean 
   }
 }
 
+export type FocusCloseSettlement = 'queued' | 'resolved';
+
+export function readFocusCloseSettlementEntries(value: unknown, owner: string): DockFocusCloseJournalEntry[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap(item => {
+    if (item?.kind !== 'focus-close-settlement' || item.schemaVersion !== 1
+      || (item.disposition !== 'queued' && item.disposition !== 'resolved')) return [];
+    return isValidFocusCloseJournalEntry(item.original, owner) ? [item.original] : [];
+  });
+}
+
+export function terminalDockFingerprint(snapshot: DockSnapshot): string {
+  return JSON.stringify({ ...snapshot, savedAt: undefined,
+    session: { ...snapshot.session, focusSessionBaseUpdatedAt: undefined } }, (_key, value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
+  });
+}
+
 export function focusCloseOperationId(value: unknown): unknown {
   return value && typeof value === 'object' ? (value as { operationId?: unknown }).operationId : undefined;
 }

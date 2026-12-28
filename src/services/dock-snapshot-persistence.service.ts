@@ -33,6 +33,9 @@ import {
   isTerminalDockSnapshot,
   isValidFocusCloseJournalEntry,
   mergeFocusCloseJournalEntries,
+  readFocusCloseSettlementEntries,
+  terminalDockFingerprint,
+  type FocusCloseSettlement,
   samePersistedFocusValue,
   validFocusCloseJournalEntries,
   type DockFocusCloseJournalEntry,
@@ -183,6 +186,24 @@ export class DockSnapshotPersistenceService {
     }
   }
 
+  async readFocusCloseSettlement(userId: string, operationId: string): Promise<DockFocusCloseJournalEntry | undefined> {
+    const stored = await get<DockSnapshotWithLocalMetadata>(this.localCacheKey(userId));
+    return readFocusCloseSettlementEntries(stored?.localFocusCloseJournal, userId)
+      .find(entry => entry.operationId === operationId);
+  }
+
+  async hasSettledTerminalSnapshot(userId: string, snapshot: DockSnapshot): Promise<boolean> {
+    const stored = await get<DockSnapshotWithLocalMetadata>(this.localCacheKey(userId));
+    return this.hasMatchingTerminalSettlement(userId, snapshot, stored?.localFocusCloseJournal);
+  }
+
+  private hasMatchingTerminalSettlement(userId: string, snapshot: DockSnapshot, journal: unknown): boolean {
+    const fingerprint = terminalDockFingerprint(snapshot);
+    return readFocusCloseSettlementEntries(journal, userId).some(entry =>
+      entry.sessionId === snapshot.session.focusSessionId && entry.record.snapshot.savedAt === snapshot.savedAt
+      && terminalDockFingerprint(entry.record.snapshot) === fingerprint);
+  }
+
   /** Durably retain a terminal Focus close intent alongside the owner snapshot. */
   async recordFocusCloseJournal(
     userId: string,
@@ -227,7 +248,8 @@ export class DockSnapshotPersistenceService {
       await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
         if (!current) return current;
         const { localFocusCloseJournal, localPendingTerminalPush, localQueueReceipt, ...snapshot } = current;
-        if (!samePersistedFocusValue(snapshot, candidate.record.snapshot) || localQueueReceipt) return current;
+        if (!samePersistedFocusValue(snapshot, candidate.record.snapshot) || localQueueReceipt
+          || this.hasMatchingTerminalSettlement(userId, snapshot, localFocusCloseJournal)) return current;
         const usable = validFocusCloseJournalEntries(localFocusCloseJournal, userId);
         reserved = usable.find(entry => entry.sessionId === candidate.sessionId
           && samePersistedFocusValue(entry.record.snapshot, candidate.record.snapshot));
@@ -306,6 +328,7 @@ export class DockSnapshotPersistenceService {
     userId: string,
     operationId: string,
     expected?: DockFocusCloseJournalEntry,
+    disposition?: FocusCloseSettlement,
   ): Promise<boolean> {
     let writer: LocalBackupUiRestoreWriterHandle | null = null;
     try {
@@ -325,9 +348,12 @@ export class DockSnapshotPersistenceService {
         if (rewritten.length !== localFocusCloseJournal.length
           && !usable.some(entry => entry.operationId === operationId
             && (!expected || samePersistedFocusValue(entry, expected)))) return current;
+        if (disposition && expected && rewritten.length !== localFocusCloseJournal.length) {
+          rewritten.push({ kind: 'focus-close-settlement', schemaVersion: 1, disposition, original: expected });
+        }
         next = usable.filter(entry => entry.operationId !== operationId);
         applied = true;
-        const settlesMarker = rewritten.length !== localFocusCloseJournal.length && expected
+        const settlesMarker = usable.some(entry => entry.operationId === operationId) && expected
           && this.matchesTerminalPushMarker(userId, stored, localPendingTerminalPush)
           && samePersistedFocusValue(stored, expected.record.snapshot);
         return {

@@ -369,7 +369,9 @@ commit so a restart reuses the same operation and frozen payload. The journal
 records preparation even when the chosen revision stays the same. The periodic
 push defers an existing journal to recovery. Verified queue or resolution evidence
 suppresses a new push for the same terminal snapshot. Settling the journal also
-resumes the latest pending edit for the same owner and session if its retry budget expired. A recovered
+resumes the latest pending edit for the same owner and session if its retry budget expired.
+The same transaction retains an inspect-only settlement with the original operation,
+snapshot and outcome so a second tab can verify that the operation was retired. A recovered
 prepared close supplies the predecessor
 for subsequent edits from the same revision. The close journal keeps its original
 operation ID.
