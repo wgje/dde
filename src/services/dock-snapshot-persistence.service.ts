@@ -23,10 +23,18 @@ import {
   type LegacyFocusSessionState,
 } from '../models/parking-dock';
 import { LoggerService } from './logger.service';
-import { del, get, set, update } from 'idb-keyval';
+import { del, get, update } from 'idb-keyval';
 import { TimerHandle } from '../utils/timer-handle';
 import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import {
+  focusCloseOperationId,
+  isValidFocusCloseJournalEntry,
+  mergeFocusCloseJournalEntries,
+  validFocusCloseJournalEntries,
+  type DockFocusCloseJournalEntry,
+  type DockSnapshotWithLocalMetadata,
+} from './dock-focus-close-journal.helpers';
 import {
   beginLocalBackupUiRestoreWriter,
   type LocalBackupUiRestoreWriterHandle,
@@ -55,7 +63,9 @@ interface DockSnapshotQueueReceipt {
   operationId: string;
 }
 
-type DockSnapshotWithLocalReceipt = DockSnapshot & { localQueueReceipt?: DockSnapshotQueueReceipt };
+export type { DockFocusCloseJournalEntry } from './dock-focus-close-journal.helpers';
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 @Injectable({
   providedIn: 'root',
@@ -72,6 +82,7 @@ export class DockSnapshotPersistenceService {
   } | null = null;
   private pendingWriter: { ownerUserId: string; handle: LocalBackupUiRestoreWriterHandle } | null = null;
   private readonly restoredQueueReceipts = new WeakMap<DockSnapshot, DockSnapshotQueueReceipt>();
+  private readonly focusCloseJournalsByOwner = new Map<string, DockFocusCloseJournalEntry[]>();
 
   // ─── Local IDB Persistence ───────────────────
 
@@ -83,11 +94,15 @@ export class DockSnapshotPersistenceService {
     try {
       writer = this.beginStandaloneWriter(userId);
       const expected = canonicalizePersistedValue(snapshot);
-      await update<DockSnapshotWithLocalReceipt | undefined>(this.localCacheKey(userId), current => {
+      await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
         if (!current) return current;
-        const { localQueueReceipt, ...stored } = current;
+        const { localQueueReceipt, localFocusCloseJournal, ...stored } = current;
         if (localQueueReceipt || canonicalizePersistedValue(stored) !== expected) return current;
-        return { ...stored, localQueueReceipt: { ownerUserId: userId, sessionId, operationId } };
+        return {
+          ...stored,
+          ...(localFocusCloseJournal !== undefined ? { localFocusCloseJournal } : {}),
+          localQueueReceipt: { ownerUserId: userId, sessionId, operationId },
+        };
       });
     } catch (error) {
       this.logger.warn('Focus queue receipt could not be attached to the local snapshot', error);
@@ -99,6 +114,130 @@ export class DockSnapshotPersistenceService {
   getRestoredQueueOperation(userId: string, snapshot: DockSnapshot): string | undefined {
     const receipt = this.restoredQueueReceipts.get(snapshot);
     return receipt?.ownerUserId === userId ? receipt.operationId : undefined;
+  }
+
+  getFocusCloseJournals(userId: string): readonly DockFocusCloseJournalEntry[] {
+    return this.focusCloseJournalsByOwner.get(this.ownerScopeKey(userId)) ?? [];
+  }
+
+  hasFocusCloseJournal(userId: string, operationId: string): boolean {
+    return this.getFocusCloseJournals(userId).some(entry => entry.operationId === operationId);
+  }
+
+  /** Durably retain a terminal Focus close intent alongside the owner snapshot. */
+  async recordFocusCloseJournal(
+    userId: string,
+    entry: DockFocusCloseJournalEntry,
+  ): Promise<boolean> {
+    if (!isValidFocusCloseJournalEntry(entry, userId)) return false;
+    let writer: LocalBackupUiRestoreWriterHandle | null = null;
+    try {
+      writer = this.beginStandaloneWriter(userId);
+      let merged: DockFocusCloseJournalEntry[] = [];
+      let applied = false;
+      await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
+        if (!current) return current;
+        const { localFocusCloseJournal, ...stored } = current;
+        const raw = mergeFocusCloseJournalEntries(localFocusCloseJournal, entry, userId);
+        if (!raw) return current;
+        merged = validFocusCloseJournalEntries(raw, userId);
+        applied = true;
+        return { ...stored, localFocusCloseJournal: raw };
+      });
+      if (!applied) return false;
+      this.focusCloseJournalsByOwner.set(this.ownerScopeKey(userId), merged);
+      return true;
+    } catch (error) {
+      this.logger.warn('Focus close journal could not be attached to the local snapshot', error);
+      return false;
+    } finally {
+      writer?.release();
+    }
+  }
+
+  /** Freeze a prepared CAS payload only while the stored journal still matches its captured predecessor. */
+  async compareAndSwapFocusCloseJournal(
+    userId: string,
+    expected: DockFocusCloseJournalEntry,
+    prepared: DockFocusCloseJournalEntry,
+  ): Promise<boolean> {
+    if (!isValidFocusCloseJournalEntry(expected, userId)
+      || !isValidFocusCloseJournalEntry(prepared, userId)
+      || expected.ownerUserId !== prepared.ownerUserId
+      || expected.sessionId !== prepared.sessionId
+      || expected.operationId !== prepared.operationId) return false;
+    let writer: LocalBackupUiRestoreWriterHandle | null = null;
+    try {
+      writer = this.beginStandaloneWriter(userId);
+      const expectedEncoding = canonicalizePersistedValue(expected);
+      const preparedEncoding = canonicalizePersistedValue(prepared);
+      let next: DockFocusCloseJournalEntry[] = [];
+      let accepted = false;
+      await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
+        if (!current) return current;
+        const raw = current.localFocusCloseJournal;
+        if (!Array.isArray(raw)) return current;
+        const existing = validFocusCloseJournalEntries(raw, userId)
+          .find(entry => entry.operationId === expected.operationId);
+        if (!existing) return current;
+        const existingEncoding = canonicalizePersistedValue(existing);
+        if (existingEncoding !== expectedEncoding && existingEncoding !== preparedEncoding) {
+          return current;
+        }
+        const rewritten = raw.map(entry => focusCloseOperationId(entry) === expected.operationId ? prepared : entry);
+        next = validFocusCloseJournalEntries(rewritten, userId);
+        accepted = true;
+        return { ...current, localFocusCloseJournal: rewritten };
+      });
+      if (!accepted) return false;
+      this.focusCloseJournalsByOwner.set(this.ownerScopeKey(userId), next);
+      return true;
+    } catch (error) {
+      this.logger.warn('Focus close journal CAS failed', {
+        userId,
+        sessionId: expected.sessionId,
+        operationId: expected.operationId,
+        error,
+      });
+      return false;
+    } finally {
+      writer?.release();
+    }
+  }
+
+  async clearFocusCloseJournal(userId: string, operationId: string): Promise<boolean> {
+    let writer: LocalBackupUiRestoreWriterHandle | null = null;
+    try {
+      writer = this.beginStandaloneWriter(userId);
+      let next: DockFocusCloseJournalEntry[] = [];
+      let applied = false;
+      await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
+        if (!current) return current;
+        const { localFocusCloseJournal, ...stored } = current;
+        if (localFocusCloseJournal === undefined) {
+          applied = true;
+          return current;
+        }
+        if (!Array.isArray(localFocusCloseJournal)) return current;
+        const rewritten = localFocusCloseJournal.filter(entry => focusCloseOperationId(entry) !== operationId);
+        const usable = validFocusCloseJournalEntries(localFocusCloseJournal, userId);
+        if (rewritten.length !== localFocusCloseJournal.length
+          && !usable.some(entry => entry.operationId === operationId)) return current;
+        next = usable.filter(entry => entry.operationId !== operationId);
+        applied = true;
+        return rewritten.length > 0
+          ? { ...stored, localFocusCloseJournal: rewritten }
+          : stored;
+      });
+      if (!applied) return false;
+      this.focusCloseJournalsByOwner.set(this.ownerScopeKey(userId), next);
+      return true;
+    } catch (error) {
+      this.logger.warn('Focus close journal could not be cleared after enqueue', error);
+      return false;
+    } finally {
+      writer?.release();
+    }
   }
 
   scheduleLocalPersist(
@@ -132,7 +271,7 @@ export class DockSnapshotPersistenceService {
         const cloned = structuredClone(snapshotFn());
         const key = this.localCacheKey(userId);
         const write = this.persistChain.then(async () => {
-          await this.persistToIdb(key, cloned);
+          await this.persistToIdb(key, cloned, userId);
         }).catch(err => {
           this.logger.error('persistChain: IDB write failed, chain recovered', err);
         });
@@ -150,6 +289,7 @@ export class DockSnapshotPersistenceService {
   persistImmediateSnapshot(
     snapshotFn: () => DockSnapshot,
     userId: string | null,
+    focusCloseJournal?: DockFocusCloseJournalEntry,
   ): Promise<boolean> {
     const writer = this.beginStandaloneWriter(userId);
     try {
@@ -158,10 +298,14 @@ export class DockSnapshotPersistenceService {
       this.releasePendingWriter();
 
       const cloned = structuredClone(snapshotFn());
-      this.persistShadowToLocalStorage(cloned, userId);
+      if (!focusCloseJournal) this.persistShadowToLocalStorage(cloned, userId);
       const key = this.localCacheKey(userId);
       const write = this.persistChain
-        .then(() => this.persistToIdb(key, cloned))
+        .then(async () => {
+          const persisted = await this.persistToIdb(key, cloned, userId, focusCloseJournal);
+          if (persisted && focusCloseJournal) this.persistShadowToLocalStorage(cloned, userId);
+          return persisted;
+        })
         .catch(err => {
           this.logger.error('Immediate dock snapshot persist failed, chain recovered', err);
           return false;
@@ -183,12 +327,14 @@ export class DockSnapshotPersistenceService {
     const currentLegacyKey = this.legacyLocalStorageKey(userId);
     const anonymousLegacyKey = userId === null ? null : this.legacyLocalStorageKey(null);
 
+    let journal: unknown;
     const { candidates, currentLegacySnapshot } = await this.collectRestoreCandidates({
       currentIdbKey,
       anonymousIdbKey,
       currentLegacyKey,
       anonymousLegacyKey,
       ctx,
+      onJournal: value => { journal = value; },
     });
 
     const winner = candidates.reduce<PersistedSnapshotCandidate | null>(
@@ -196,11 +342,16 @@ export class DockSnapshotPersistenceService {
       null,
     );
 
+    const owner = this.ownerScopeKey(userId);
+    const rememberJournal = (value: unknown) => {
+      this.focusCloseJournalsByOwner.set(owner, this.normalizeFocusCloseJournals(value, owner, ctx));
+    };
+    rememberJournal(journal);
     if (!winner) return null;
 
     const writer = this.beginStandaloneWriter(userId);
     try {
-      const promoted = await this.promoteRestoreWinner(currentIdbKey, winner);
+      const promoted = await this.promoteRestoreWinner(currentIdbKey, winner, rememberJournal);
       if (!promoted) return winner.snapshot;
       this.reconcileLegacyRestoreShadow(
         winner,
@@ -223,12 +374,13 @@ export class DockSnapshotPersistenceService {
     currentLegacyKey: string;
     anonymousLegacyKey: string | null;
     ctx: SnapshotNormalizeContext;
+    onJournal: (value: unknown) => void;
   }): Promise<{
     candidates: PersistedSnapshotCandidate[];
     currentLegacySnapshot: DockSnapshot | null;
   }> {
     const [currentIdbSnapshot, anonymousIdbSnapshot] = await Promise.all([
-      this.readNormalizedIdbSnapshot(params.currentIdbKey, params.ctx),
+      this.readNormalizedIdbSnapshot(params.currentIdbKey, params.ctx, params.onJournal),
       params.anonymousIdbKey
         ? this.readNormalizedIdbSnapshot(params.anonymousIdbKey, params.ctx)
         : Promise.resolve(null),
@@ -266,10 +418,16 @@ export class DockSnapshotPersistenceService {
   private async promoteRestoreWinner(
     currentIdbKey: string,
     winner: PersistedSnapshotCandidate,
+    rememberJournal: (value: unknown) => void,
   ): Promise<boolean> {
     if (winner.source === 'idb-current') return true;
     try {
-      await set(currentIdbKey, winner.snapshot);
+      let journal: unknown;
+      await update<DockSnapshotWithLocalMetadata | undefined>(currentIdbKey, current => {
+        journal = current?.localFocusCloseJournal;
+        return journal === undefined ? winner.snapshot : { ...winner.snapshot, localFocusCloseJournal: journal };
+      });
+      rememberJournal(journal);
       return true;
     } catch (err) {
       this.logger.warn('IDB restore failed', {
@@ -384,7 +542,12 @@ export class DockSnapshotPersistenceService {
   }
 
   /** IDB 写入（含 1 次重试），失败不阻塞业务流 */
-  private async persistToIdb(key: string, value: DockSnapshot): Promise<boolean> {
+  private async persistToIdb(
+    key: string,
+    value: DockSnapshot,
+    userId: string | null,
+    focusCloseJournal?: DockFocusCloseJournalEntry,
+  ): Promise<boolean> {
     // 配额预检：移动端 Safari 等环境 IDB 配额有限，静默降级避免数据丢失
     if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
       try {
@@ -405,8 +568,36 @@ export class DockSnapshotPersistenceService {
     const maxRetries = 1;
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
       try {
-        await set(key, value);
-        return true;
+        const ownerUserId = userId ?? 'anonymous';
+        let journals: DockFocusCloseJournalEntry[] = [];
+        let applied = false;
+        await update<DockSnapshotWithLocalMetadata | undefined>(key, current => {
+          const stored: Partial<DockSnapshotWithLocalMetadata> = current ? { ...current } : {};
+          delete stored.localQueueReceipt;
+          delete stored.localFocusCloseJournal;
+          const receipt = current?.localQueueReceipt;
+          const preserveQueueReceipt = Boolean(receipt
+            && receipt.ownerUserId === ownerUserId
+            && receipt.sessionId === value.session.focusSessionId
+            && UUID_PATTERN.test(receipt.operationId)
+            && canonicalizePersistedValue(stored) === canonicalizePersistedValue(value));
+          let journal = current?.localFocusCloseJournal;
+          if (focusCloseJournal) {
+            journal = mergeFocusCloseJournalEntries(journal, focusCloseJournal, ownerUserId);
+            if (journal === null) return current;
+          }
+          journals = validFocusCloseJournalEntries(journal, ownerUserId);
+          applied = true;
+          return {
+            ...value,
+            ...(preserveQueueReceipt && receipt
+              ? { localQueueReceipt: receipt }
+              : {}),
+            ...(journal !== undefined ? { localFocusCloseJournal: journal } : {}),
+          };
+        });
+        if (applied) this.focusCloseJournalsByOwner.set(this.ownerScopeKey(ownerUserId), journals);
+        return applied;
       } catch (err) {
         if (attempt < maxRetries) continue;
         this.logger.warn('IDB persist failed after retry', {
@@ -538,16 +729,21 @@ export class DockSnapshotPersistenceService {
     };
   }
 
-  private async readNormalizedIdbSnapshot(key: string, ctx: SnapshotNormalizeContext): Promise<DockSnapshot | null> {
+  private async readNormalizedIdbSnapshot(
+    key: string,
+    ctx: SnapshotNormalizeContext,
+    onJournal?: (value: unknown) => void,
+  ): Promise<DockSnapshot | null> {
     try {
-      const raw = await get<DockSnapshotWithLocalReceipt>(key);
+      const raw = await get<DockSnapshotWithLocalMetadata>(key);
+      onJournal?.(raw?.localFocusCloseJournal);
       const snapshot = this.normalizeSnapshot(raw, ctx);
       const receipt = raw?.localQueueReceipt;
       if (snapshot && receipt && typeof receipt.ownerUserId === 'string'
         && key === this.localCacheKey(receipt.ownerUserId)
         && receipt.sessionId === snapshot.session.focusSessionId
         && typeof receipt.operationId === 'string'
-        && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(receipt.operationId)) {
+        && UUID_PATTERN.test(receipt.operationId)) {
         this.restoredQueueReceipts.set(snapshot, receipt);
       }
       return snapshot;
@@ -583,6 +779,33 @@ export class DockSnapshotPersistenceService {
     if (!current) return incoming;
     if (!incoming) return current;
     return this.isSnapshotNewer(incoming.snapshot, current.snapshot) ? incoming : current;
+  }
+
+  private ownerScopeKey(userId: string | null): string {
+    return userId || 'anonymous';
+  }
+
+  private normalizeFocusCloseJournals(
+    value: unknown,
+    ownerUserId: string,
+    ctx: SnapshotNormalizeContext,
+  ): DockFocusCloseJournalEntry[] {
+    const entries: DockFocusCloseJournalEntry[] = [];
+    for (const candidate of validFocusCloseJournalEntries(value, ownerUserId)) {
+      const rawRecord = candidate.record;
+      const snapshot = this.normalizeSnapshot(rawRecord.snapshot, ctx);
+      if (!snapshot || snapshot.focusMode || !snapshot.session.focusSessionId
+        || snapshot.session.focusSessionId !== candidate.sessionId
+        || snapshot.session.focusSessionEndedAt === undefined
+        || snapshot.savedAt !== rawRecord.updatedAt
+        || rawRecord.endedAt === null
+        || Date.parse(rawRecord.endedAt) !== snapshot.session.focusSessionEndedAt) {
+        continue;
+      }
+      // The normalized view validates the record. Recovery must use the frozen representation.
+      entries.push(candidate);
+    }
+    return entries;
   }
 
   /** 合并 normalizedSession 与 legacyFocusSessionState（v2-v5 兼容） */

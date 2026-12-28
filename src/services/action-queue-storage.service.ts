@@ -1132,18 +1132,22 @@ export class ActionQueueStorageService {
       if (result.status !== 'archived' && result.status !== 'already-archived') return result;
       if (!isCurrent()) return { status: 'owner-stale' };
       if (!result.sourceRemoved) return result;
+      const archiveRecord = await this.queueBackup.readFocusConflictArchiveRecordForOwner(ownerUserId);
+      if (!isCurrent()) return { status: 'owner-stale' };
+      if (!archiveRecord?.taskReplayIdentityConflicts?.some(entry => entry.archiveId === result.archive.archiveId)) {
+        return { status: 'storage-failed' };
+      }
       const source = getDeadLetterRecoveryMatchDigest(ownerUserId, result.archive.item);
-      const retain = (candidate: DeadLetterItem): boolean =>
-        getDeadLetterRecoveryMatchDigest(ownerUserId, candidate) !== source;
-      const retained = mergeFocusConflictArchiveProjection(
-        this.deadLetterQueue().filter(retain), result.deadLetters.filter(retain),
-      );
+      const filter = (items: DeadLetterItem[]) => filterArchivedFocusDeadLetters(items, archiveRecord)
+        .filter(candidate => getDeadLetterRecoveryMatchDigest(ownerUserId, candidate) !== source);
+      let retained = mergeFocusConflictArchiveProjection(filter(this.deadLetterQueue()), filter(result.deadLetters));
       if (typeof localStorage !== 'undefined') {
         const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`;
         const raw = localStorage.getItem(key);
         const mirror: unknown = raw === null ? [] : JSON.parse(raw);
         if (!Array.isArray(mirror)) return { status: 'storage-failed' };
-        localStorage.setItem(key, JSON.stringify(mergeFocusConflictArchiveProjection(retained, mirror.filter(retain))));
+        retained = mergeFocusConflictArchiveProjection(retained, filter(mirror));
+        localStorage.setItem(key, JSON.stringify(retained));
       }
       this.deadLetterQueue.set(retained);
       this.deadLetterSize.set(retained.length);

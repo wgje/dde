@@ -28,18 +28,26 @@ import { registerDockEngineRestAndAttentionSpecs } from './dock-engine-rest-and-
 import { DEFAULT_FOCUS_PREFERENCES } from '../models/focus';
 import { resetDockEngineIdbKeyvalMocks } from './dock-engine-idb-keyval.spec-helpers';
 
-vi.mock('idb-keyval', () => ({
-  clear: vi.fn().mockResolvedValue(undefined),
-  createStore: vi.fn(() => ({})),
-  del: vi.fn().mockResolvedValue(undefined),
-  get: vi.fn().mockResolvedValue(null),
-  keys: vi.fn().mockResolvedValue([]),
-  set: vi.fn().mockResolvedValue(undefined),
-  update: vi.fn().mockImplementation(async (_key: unknown, updater: (value: unknown) => unknown) => {
-    updater(undefined);
-  }),
-  values: vi.fn().mockResolvedValue([]),
-}));
+vi.mock('idb-keyval', () => {
+  const store = new Map<unknown, unknown>();
+  const updateValue = async (key: unknown, updater: (value: unknown) => unknown) => {
+    const next = updater(store.get(key));
+    store.set(key, next);
+  };
+  return {
+    clear: vi.fn().mockResolvedValue(undefined),
+    createStore: vi.fn(() => ({})),
+    del: vi.fn().mockResolvedValue(undefined),
+    get: vi.fn().mockImplementation(async (key: unknown) => store.get(key) ?? null),
+    keys: vi.fn().mockResolvedValue([]),
+    set: vi.fn().mockResolvedValue(undefined),
+    update: vi.fn().mockImplementation(updateValue),
+    values: vi.fn().mockResolvedValue([]),
+    __reset: () => store.clear(),
+    __get: (key: unknown) => store.get(key) ?? null,
+    __update: updateValue,
+  };
+});
 
 describe('DockEngineService', () => {
   let service: DockEngineService;
@@ -637,7 +645,7 @@ describe('DockEngineService', () => {
     seedTask('A');
     await service.dockTask('A', 'backup', { zoneSource: 'manual' });
     const initialScrimOn = service.focusScrimOn();
-    vi.mocked(idbKeyval.set)
+    vi.mocked(idbKeyval.update)
       .mockRejectedValueOnce(new Error('idb unavailable'))
       .mockRejectedValueOnce(new Error('idb unavailable'));
 
@@ -720,6 +728,49 @@ describe('DockEngineService', () => {
     expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenNthCalledWith(2, 'user-1', closeAction);
     expect(service.focusMode()).toBe(true);
     expect(service.focusSessionId()).not.toBe(original.focusSessionId);
+  });
+
+  it('keeps the terminal close journal when both ActionQueue attempts fail', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    const sessionId = service.focusSessionId();
+    mockActionQueue.enqueueDurablyForOwner.mockClear();
+    mockActionQueue.enqueueDurablyForOwner
+      .mockRejectedValueOnce(new Error('queue unavailable'))
+      .mockRejectedValueOnce(new Error('queue unavailable'));
+
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+
+    expect(service.focusMode()).toBe(false);
+    expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(2);
+    const calls = (mockActionQueue.enqueueDurablyForOwner as unknown as {
+      mock: { calls: Array<[string, { operationId: string; payload: { record: { id: string } } }]> };
+    }).mock.calls;
+    expect(calls[0][1].operationId).toBe(calls[1][1].operationId);
+    expect(calls[0][1].payload.record.id).toBe(sessionId);
+    const journals = TestBed.inject(DockSnapshotPersistenceService).getFocusCloseJournals('user-1');
+    expect(journals).toEqual([
+      expect.objectContaining({
+        sessionId,
+        operationId: calls[0][1].operationId,
+      }),
+    ]);
+  });
+
+  it('rolls back Focus exit when the durable close snapshot cannot be written', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    const persistence = TestBed.inject(DockSnapshotPersistenceService);
+    vi.spyOn(persistence, 'persistImmediateSnapshot').mockResolvedValueOnce(false);
+    mockActionQueue.enqueueDurablyForOwner.mockClear();
+
+    await expect(service.toggleFocusMode()).resolves.toBe(false);
+
+    expect(service.focusMode()).toBe(true);
+    expect(service.focusingEntry()?.taskId).toBe('A');
+    expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
   });
 
   it('exiting Focus keeps the ended session ID so cloud sync updates the original session', async () => {

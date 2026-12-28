@@ -893,6 +893,30 @@ describe('ActionQueueOwnerStorageService', () => {
     ]);
   });
 
+  it('publishes the peer mirror and fresh archive evidence when they change during startup merge', async () => {
+    const archived = createDeadLetter('archived-during-merge');
+    const durable = createDeadLetter('durable-only');
+    const peer = createDeadLetter('added-during-merge');
+    const key = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.user-a';
+    localStorage.setItem(key, JSON.stringify([archived]));
+    queueBackupService.restoreDeadLetters.mockResolvedValueOnce([durable]);
+    let peerCommitted = false;
+    queueBackupService.filterArchivedFocusConflictDeadLetters.mockImplementation(async (_owner, items: DeadLetterItem[]) => {
+      if (!peerCommitted && items.some(item => item.action.id === durable.action.id)) {
+        peerCommitted = true;
+        localStorage.setItem(key, JSON.stringify([peer]));
+        return items;
+      }
+      return peerCommitted ? items.filter(item => item.action.id !== archived.action.id) : items;
+    });
+    const runtime = createRuntime([]);
+
+    expect(await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime)).toBe('ready');
+    const ids = (items: DeadLetterItem[]) => items.map(item => item.action.id).sort();
+    expect(ids(vi.mocked(runtime.setDeadLetterQueue).mock.lastCall![0])).toEqual(ids([peer, durable]));
+    expect(ids(JSON.parse(localStorage.getItem(key)!))).toEqual(ids([peer, durable]));
+  });
+
   it('preserves a different operation added by another tab while filtering a stale removal', async () => {
     const removedAction = createQueuedAction('removed-in-this-tab');
     const otherTabAction = createQueuedAction('added-in-other-tab');

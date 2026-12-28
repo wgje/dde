@@ -333,6 +333,17 @@ Focus exit identity must use the original shared session ID. The exit snapshot r
 
 ## Focus snapshots: unknown version evidence
 
+The Focus exit candidate saves the terminal snapshot and its operation in the
+same owner-scoped IndexedDB record. A later working snapshot carries the pending
+close forward. Recovery reuses the stored operation ID, end time and revision
+evidence. A successful local enqueue hands responsibility to ActionQueue. Cloud
+confirmation still follows the ordinary receipt and conflict handling. The
+disaster backup test checks that a newer working snapshot and the older pending
+close survive export and restore together. Startup keeps the owner journal even
+when the legacy shadow wins snapshot selection. Unknown or conflicting journal
+records remain available in backup. Recovery checks the durable queue and
+archive before submitting the frozen close.
+
 Focus snapshot business time and database arrival/cursor time are distinct. Automatic pull uses explicit valid session_state.savedAt and consistent ended_at evidence; missing or contradictory evidence is not permission to replace local state. Do not manufacture savedAt from server updated_at.
 
 The RPC status reconciliation-pending represents insufficient/conflicting logical-version evidence, not applied, unauthorized or a confirmed newer remote business snapshot. FocusConsoleSyncService returns a retryable deferred failure with reason focus-snapshot-reconciliation-pending and the original operation ID. Keep the original payload and queue entry, audit the unknown decision, and retain export/replay capability. Never add a fresh timestamp or current server CAS to an old queued payload automatically.

@@ -69,6 +69,7 @@ import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.
 import { focusConflictItem, focusRemoteEvidence } from './queue-backup-focus-conflict-archive.spec-helpers';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 import { canonicalProjects, canonicalize } from './local-reload-checkpoint.helpers';
+import { restoreDockSnapshotRestoreSnapshot } from './data-safety-indexeddb-local-state-snapshot.helpers';
 import {
   TASK_CONFLICT_EVIDENCE_MARKER,
   TASK_CONFLICT_EVIDENCE_PENDING_CODE,
@@ -681,6 +682,52 @@ describe('DisasterBackupService', () => {
     expect(payload.localState?.dockSnapshot).toEqual(expect.objectContaining({
       localStorage: rawSnapshot,
     }));
+  });
+
+  it('roundtrips the pending Focus close journal with a newer working snapshot', async () => {
+    const owner = 'user-1';
+    const key = 'nanoflow.focus-session.v5.' + owner;
+    const template = focusConflictItem(owner, 'pending-close-export').action.payload as FocusSessionPayload;
+    const sessionId = crypto.randomUUID();
+    const endedAt = '2026-12-27T09:10:00.000Z';
+    const terminal = {
+      ...template.record.snapshot,
+      savedAt: endedAt,
+      focusMode: false,
+      session: {
+        ...template.record.snapshot.session,
+        focusSessionId: sessionId,
+        focusSessionStartedAt: Date.parse(template.record.startedAt),
+        focusSessionEndedAt: Date.parse(endedAt),
+      },
+    };
+    const journal = [{
+      ownerUserId: owner, sessionId, operationId: crypto.randomUUID(),
+      record: { ...template.record, id: sessionId, endedAt, updatedAt: endedAt, snapshot: terminal },
+    }];
+    const activeId = crypto.randomUUID();
+    const working = {
+      ...template.record.snapshot,
+      savedAt: '2026-12-27T09:15:00.000Z',
+      session: { ...template.record.snapshot.session, focusSessionId: activeId },
+      localFocusCloseJournal: journal,
+    };
+    await setKeyvalValue(key, working);
+
+    const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const exported = (JSON.parse(await blob.text()) as BackupData).localState?.dockSnapshot;
+    expect(exported?.indexedDb).toMatchObject({ localFocusCloseJournal: journal });
+    await clearKeyvalStore();
+    await restoreDockSnapshotRestoreSnapshot(owner, {
+      present: true,
+      localStorage: exported?.localStorage ?? null,
+      indexedDb: exported?.indexedDb as Record<string, unknown>,
+    });
+    expect(await getKeyvalValue(key)).toMatchObject({
+      session: { focusSessionId: activeId }, localFocusCloseJournal: journal,
+    });
   });
 
   it('exports current-owner external source links and excludes foreign-owner links', async () => {

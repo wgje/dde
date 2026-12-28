@@ -790,26 +790,30 @@ export class ActionQueueOwnerStorageService {
     try {
       const backupDeadLetters = await this.queueBackup.restoreDeadLetters(ownerUserId);
       if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) return 'stale';
-      if (!backupDeadLetters || backupDeadLetters.length === 0) return 'ready';
-      const mirror = this.readDeadLetterSnapshotStrictForEvidence(ownerUserId);
-      const current = runtime.deadLetterQueue();
+      if (!backupDeadLetters) return 'ready';
       const restored = extractRestorableDeadLetters(backupDeadLetters, ownerUserId,
         item => this.resolveDeadLetterOwnerUserId(item));
-      const visible = await this.filterArchivedFocusConflictDeadLetters(ownerUserId,
-        mergeFocusConflictArchiveProjection([...current, ...mirror], restored));
-      if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
-        return 'stale';
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const mirror = this.readDeadLetterSnapshotStrictForEvidence(ownerUserId);
+        const mirrorSignature = canonicalizePersistedValue(mirror);
+        const current = runtime.deadLetterQueue();
+        const currentSignature = canonicalizePersistedValue(current);
+        const visible = await this.filterArchivedFocusConflictDeadLetters(ownerUserId,
+          mergeFocusConflictArchiveProjection([...current, ...mirror], restored));
+        if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
+          return 'stale';
+        }
+        if (canonicalizePersistedValue(this.readDeadLetterSnapshotStrictForEvidence(ownerUserId)) !== mirrorSignature
+          || canonicalizePersistedValue(runtime.deadLetterQueue()) !== currentSignature) continue;
+        if (persistRestoredSnapshot && canonicalizePersistedValue(visible) !== mirrorSignature
+          && !this.saveDeadLetterSnapshotForOwner(ownerUserId, visible)) {
+          runtime.freezeQueueWrites('storage_failure');
+          runtime.triggerStorageFailureEscapeMode();
+        }
+        this.publishLoadedDeadLetters(visible, runtime, false);
+        return 'ready';
       }
-      const mirrorSignature = canonicalizePersistedValue(mirror);
-      // Leave a newer peer mirror intact if it changed during archive validation.
-      if (persistRestoredSnapshot && canonicalizePersistedValue(visible) !== mirrorSignature
-        && canonicalizePersistedValue(this.readDeadLetterSnapshotStrictForEvidence(ownerUserId)) === mirrorSignature
-        && !this.saveDeadLetterSnapshotForOwner(ownerUserId, visible)) {
-        runtime.freezeQueueWrites('storage_failure');
-        runtime.triggerStorageFailureEscapeMode();
-      }
-      this.publishLoadedDeadLetters(visible, runtime, false);
-      return 'ready';
+      return 'stale';
     } catch (error) {
       if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
         return 'stale';

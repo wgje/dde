@@ -5,6 +5,7 @@ import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helper
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { getQueuedActionOperationIdentity } from './action-queue-outbox-normalization.helpers';
 import { decodeFocusConflictSourceObservation, encodeFocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
+import { getDeadLetterRecoveryMatchDigest } from './queue-backup-deadletter-write.helpers';
 
 type Row = Record<string, unknown>;
 function row(value: unknown): Row | null {
@@ -77,9 +78,22 @@ export function filterArchivedFocusActions<T>(items: readonly T[], archive: Focu
 }
 
 export function filterArchivedFocusDeadLetters<T>(items: readonly T[], archive: FocusConflictArchiveRecord | null): T[] {
+  const removedTaskSources = new Set(archive?.taskReplayIdentityConflicts
+    ?.filter(entry => entry.decision === 'keep-retry-candidate-preserve-action')
+    .map(entry => getDeadLetterRecoveryMatchDigest(entry.ownerUserId, entry.item)));
   return items.filter(item => {
     const candidate = row(item);
-    return !candidate || filterArchivedFocusActions([candidate['action']], archive).length > 0;
+    if (!candidate) return true;
+    if (archive && removedTaskSources.size > 0 && row(candidate['action'])?.['entityType'] === 'task') {
+      try {
+        if (removedTaskSources.has(getDeadLetterRecoveryMatchDigest(archive.ownerUserId, item as DeadLetterItem))) {
+          return false;
+        }
+      } catch {
+        // Unreadable evidence stays available for inspection.
+      }
+    }
+    return filterArchivedFocusActions([candidate['action']], archive).length > 0;
   });
 }
 

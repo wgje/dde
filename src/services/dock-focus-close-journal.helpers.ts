@@ -1,0 +1,97 @@
+import type { DockSnapshot, FocusSessionRecord } from '../models/parking-dock';
+import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+
+export interface DockFocusCloseJournalEntry {
+  ownerUserId: string;
+  sessionId: string;
+  operationId: string;
+  record: FocusSessionRecord;
+}
+
+export type DockSnapshotWithLocalMetadata = DockSnapshot & {
+  localQueueReceipt?: {
+    ownerUserId: string;
+    sessionId: string;
+    operationId: string;
+  };
+  localFocusCloseJournal?: unknown;
+};
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidFocusCloseJournalEntry(
+  value: unknown,
+  ownerUserId: string,
+): value is DockFocusCloseJournalEntry {
+  if (!value || typeof value !== 'object') return false;
+  const entry = value as Partial<DockFocusCloseJournalEntry> & { schemaVersion?: unknown };
+  const record = entry.record as Partial<FocusSessionRecord> | undefined;
+  const snapshot = record?.snapshot as Partial<DockSnapshot> | undefined;
+  const session = snapshot?.session as DockSnapshot['session'] | undefined;
+  return (entry.schemaVersion === undefined || entry.schemaVersion === 1)
+    && entry.ownerUserId === ownerUserId
+    && typeof entry.sessionId === 'string'
+    && entry.sessionId.length > 0
+    && typeof entry.operationId === 'string'
+    && UUID_PATTERN.test(entry.operationId)
+    && record?.userId === ownerUserId
+    && record.id === entry.sessionId
+    && typeof record.startedAt === 'string'
+    && typeof record.endedAt === 'string'
+    && typeof record.updatedAt === 'string'
+    && snapshot?.focusMode === false
+    && session?.focusSessionId === entry.sessionId
+    && typeof session.focusSessionEndedAt === 'number'
+    && Number.isFinite(session.focusSessionEndedAt);
+}
+
+export function validFocusCloseJournalEntries(
+  value: unknown,
+  ownerUserId: string,
+): DockFocusCloseJournalEntry[] {
+  if (!Array.isArray(value)) return [];
+  const usable = new Map<string, DockFocusCloseJournalEntry>();
+  for (const entry of value) {
+    if (!isValidFocusCloseJournalEntry(entry, ownerUserId) || usable.has(entry.operationId)) continue;
+    const matches = value.filter(item => sharesFocusCloseIdentity(item, entry));
+    if (matches.every(item => isValidFocusCloseJournalEntry(item, ownerUserId)
+      && samePersistedFocusValue(item, entry))) {
+      usable.set(entry.operationId, entry);
+    }
+  }
+  return [...usable.values()];
+}
+
+export function mergeFocusCloseJournalEntries(
+  existing: unknown,
+  entry: DockFocusCloseJournalEntry,
+  ownerUserId: string,
+): unknown[] | null {
+  if (!isValidFocusCloseJournalEntry(entry, ownerUserId)) return null;
+  if (existing === undefined) return [entry];
+  if (!Array.isArray(existing)) return null;
+  const matches = existing.filter(item => sharesFocusCloseIdentity(item, entry));
+  if (matches.length === 0) return [...existing, entry];
+  return matches.every(item => isValidFocusCloseJournalEntry(item, ownerUserId)
+    && samePersistedFocusValue(item, entry)) ? existing : null;
+}
+
+export function samePersistedFocusValue(left: unknown, right: unknown): boolean {
+  try {
+    return canonicalizePersistedValue(left) === canonicalizePersistedValue(right);
+  } catch {
+    return false;
+  }
+}
+
+export function focusCloseOperationId(value: unknown): unknown {
+  return value && typeof value === 'object' ? (value as { operationId?: unknown }).operationId : undefined;
+}
+
+function sharesFocusCloseIdentity(value: unknown, entry: DockFocusCloseJournalEntry): boolean {
+  if (!value || typeof value !== 'object') return false;
+  const other = value as Partial<DockFocusCloseJournalEntry>;
+  return other.operationId === entry.operationId
+    || (other.sessionId === entry.sessionId
+      && other.record?.snapshot?.session?.focusSessionEndedAt === entry.record.snapshot.session.focusSessionEndedAt);
+}

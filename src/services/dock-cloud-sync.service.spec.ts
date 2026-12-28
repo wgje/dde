@@ -4,6 +4,7 @@ import { registerDockCloudSyncEnqueueSpecs } from './dock-cloud-sync-enqueue.spe
 import { registerDockCloudSyncLifecycleSpecs } from './dock-cloud-sync-lifecycle.spec-helpers';
 import { AUTH_CONFIG } from '../config/auth.config';
 import type { DockSnapshot, FocusSessionRecord } from '../models/parking-dock';
+import type { DockFocusCloseJournalEntry } from './dock-snapshot-persistence.service';
 import type { QueuedAction } from './action-queue.types';
 import { TIMEOUT_CONFIG } from '../config/timeout.config';
 import {
@@ -956,6 +957,28 @@ describe('DockCloudSyncService', () => {
       return (mockActionQueue as unknown as { pendingActions: () => QueuedAction[] }).pendingActions();
     }
 
+    function journalEntry(
+      snapshot: DockSnapshot,
+      operationId: string,
+      recordOverrides: Partial<FocusSessionRecord> = {},
+    ): DockFocusCloseJournalEntry {
+      return {
+        ownerUserId,
+        sessionId: sessionId,
+        operationId,
+        record: {
+          id: sessionId,
+          userId: ownerUserId,
+          startedAt: new Date(sessionStartedAt).toISOString(),
+          endedAt: new Date(snapshot.session.focusSessionEndedAt!).toISOString(),
+          snapshot,
+          updatedAt: snapshot.savedAt,
+          baseUpdatedAt: baseRevision,
+          ...recordOverrides,
+        },
+      };
+    }
+
     it('binds a post-restart successor to the receipt on the restored Focus snapshot', async () => {
       const predecessorSnapshot = focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true });
       const predecessor = persistedFocusAction({
@@ -1093,6 +1116,170 @@ describe('DockCloudSyncService', () => {
       } finally {
         restoreQueue();
       }
+    });
+
+    it('freezes the prepared predecessor binding in the journal before sending', async () => {
+      const predecessorSnapshot = focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true });
+      const predecessor = persistedFocusAction({
+        actionId: 'capture-mirror-predecessor',
+        operationId: firstOperationId,
+        snapshot: predecessorSnapshot,
+        baseUpdatedAt: baseRevision,
+      });
+      const restoreQueue = installPendingFocusQueue(() => [predecessor]);
+      try {
+        service.init(makeCallbacks());
+        mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(firstOperationId);
+        service.seedFocusModeBaseline(ownerUserId, predecessorSnapshot);
+        const closeSnapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+        const closeOperationId = '20000000-0000-4000-8000-000000000303';
+        const expected = journalEntry(closeSnapshot, closeOperationId);
+        mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([expected]);
+
+        await expect(service.enqueuePersistedFocusClose(ownerUserId, closeSnapshot, expected)).resolves.toBe(true);
+
+        expect(mockSnapshotPersistence.compareAndSwapFocusCloseJournal).toHaveBeenCalledWith(
+          ownerUserId,
+          expected,
+          expect.objectContaining({
+            operationId: closeOperationId,
+            record: expect.objectContaining({
+              baseUpdatedAt: undefined,
+              baseOperationId: firstOperationId,
+            }),
+          }),
+        );
+        const queued = queuedFocusWrite();
+        expect(queued.operationId).toBe(closeOperationId);
+        expect(queued.payload.record.baseUpdatedAt).toBeUndefined();
+        expect(queued.payload.record.baseOperationId).toBe(firstOperationId);
+        expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+      } finally {
+        restoreQueue();
+      }
+    });
+
+    it('does not send when freezing the prepared journal record fails', async () => {
+      const predecessorSnapshot = focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true });
+      const predecessor = persistedFocusAction({
+        actionId: 'capture-mirror-predecessor-gate',
+        operationId: firstOperationId,
+        snapshot: predecessorSnapshot,
+        baseUpdatedAt: baseRevision,
+      });
+      const restoreQueue = installPendingFocusQueue(() => [predecessor]);
+      try {
+        service.init(makeCallbacks());
+        mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(firstOperationId);
+        service.seedFocusModeBaseline(ownerUserId, predecessorSnapshot);
+        const closeSnapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+        const expected = journalEntry(closeSnapshot, secondOperationId);
+        mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([expected]);
+        mockSnapshotPersistence.compareAndSwapFocusCloseJournal.mockResolvedValue(false);
+
+        await expect(service.enqueuePersistedFocusClose(ownerUserId, closeSnapshot, expected)).resolves.toBe(false);
+
+        expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      } finally {
+        restoreQueue();
+      }
+    });
+
+    it('recovers a journaled terminal close after restart with the exact prepared record', async () => {
+      const closeSnapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const closeOperationId = '20000000-0000-4000-8000-000000000304';
+      const prepared = journalEntry(closeSnapshot, closeOperationId, {
+        baseUpdatedAt: undefined,
+        baseOperationId: firstOperationId,
+      });
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([prepared]);
+      service.init(makeCallbacks());
+
+      service.seedFocusModeBaseline(ownerUserId, closeSnapshot);
+      await vi.advanceTimersByTimeAsync(0);
+
+      await vi.waitFor(() => expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1));
+      const queued = queuedFocusWrite();
+      expect(queued.operationId).toBe(closeOperationId);
+      expect(queued.payload.record).toEqual(prepared.record);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal)
+        .toHaveBeenCalledWith(ownerUserId, closeOperationId);
+    });
+
+    it('does not synthesize a new close operation from an unjournaled terminal snapshot', async () => {
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([]);
+      service.init(makeCallbacks());
+
+      service.seedFocusModeBaseline(ownerUserId, focusSnapshot('2026-12-25T11:21:43.000Z'));
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+    });
+
+    it('does not send a frozen close if another tab has changed its journal since startup', async () => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = journalEntry(snapshot, secondOperationId, {
+        baseUpdatedAt: undefined,
+        baseOperationId: firstOperationId,
+      });
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockSnapshotPersistence.compareAndSwapFocusCloseJournal.mockResolvedValue(false);
+      service.init(makeCallbacks());
+
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).not.toHaveBeenCalled();
+    });
+
+    it('does not retire a journal when the queued operation ID is bound to a different close payload', async () => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = journalEntry(snapshot, secondOperationId, { baseUpdatedAt: baseRevision });
+      const divergent = persistedFocusAction({
+        actionId: 'divergent-close',
+        operationId: secondOperationId,
+        snapshot,
+        baseUpdatedAt: differentRevision,
+      });
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockActionQueue.getActionsForEntity.mockReturnValue([divergent]);
+      service.init(makeCallbacks());
+
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).not.toHaveBeenCalled();
+    });
+
+    it('does not replay when a durable action already carries the same terminal state under another operation', async () => {
+      const closeSnapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = journalEntry(
+        closeSnapshot,
+        '20000000-0000-4000-8000-000000000305',
+        { baseUpdatedAt: undefined, baseOperationId: firstOperationId },
+      );
+      const durable = persistedFocusAction({
+        actionId: 'capture-mirror-different-terminal-operation',
+        operationId: secondOperationId,
+        snapshot: closeSnapshot,
+        baseUpdatedAt: undefined,
+        baseOperationId: firstOperationId,
+      });
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockQueueBackup.readReloadWitness.mockResolvedValue({
+        status: 'verified',
+        actionQueue: { status: 'verified-present', items: [durable] },
+        deadLetters: { status: 'verified-absent' },
+      });
+      service.init(makeCallbacks());
+
+      service.seedFocusModeBaseline(ownerUserId, closeSnapshot);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).not.toHaveBeenCalled();
     });
   });
 
