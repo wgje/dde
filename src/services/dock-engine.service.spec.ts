@@ -828,6 +828,12 @@ describe('DockEngineService', () => {
     queue.mockRejectedValueOnce(new Error('local handoff unavailable'));
     await expect(service.toggleFocusMode()).resolves.toBe(false);
     await expect(get(key)).resolves.toMatchObject({ localPendingTerminalPush: { sessionId: closedSessionId } });
+    vi.spyOn(TestBed.inject(QueueBackupService), 'readReloadWitness').mockResolvedValue({
+      status: 'verified', actionQueue: { status: 'verified-absent' },
+      deadLetters: { status: 'verified-absent' }, focusConflictArchive: null,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(get(key)).resolves.not.toHaveProperty('localPendingTerminalPush');
     await expect(service.toggleFocusMode()).resolves.toBe(true);
     expect(queue).toHaveBeenCalledWith('user-1', expect.objectContaining({ entityId: closedSessionId,
       payload: expect.objectContaining({ record: expect.objectContaining({ snapshot: expect.objectContaining({ isDockExpanded: true }) }) }),

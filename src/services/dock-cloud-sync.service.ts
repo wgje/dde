@@ -1008,6 +1008,10 @@ export class DockCloudSyncService implements OnDestroy {
     try {
       const fingerprint = this.computeSnapshotFingerprint(snapshot);
       const journal = focusCloseJournal ?? this.findPendingFocusCloseJournal(userId, snapshot);
+      if (journal && !focusCloseJournal) {
+        this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());
+        return Promise.resolve(false);
+      }
       const pending = this.pendingSnapshotEnqueues.get(userId);
       if (pending?.fingerprint === fingerprint) {
         if (journal && pending.operationId !== journal.operationId) {
@@ -1080,6 +1084,10 @@ export class DockCloudSyncService implements OnDestroy {
     const journal = await this.snapshotPersistence.reserveTerminalPushJournal(userId, { ...candidate, terminalEditPhase: 'reserved' });
     if (!journal || !this.isCurrentUser(userId) || this.isDestroyed) return false;
     this.rememberFocusCloseJournal(userId, journal);
+    if (journal.operationId !== candidate.operationId) {
+      this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());
+      return false;
+    }
     const queued = await this.enqueueFocusSessionSync(userId, journal.record.snapshot, journal);
     if (!queued) this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());
     return queued;
@@ -1412,6 +1420,7 @@ export class DockCloudSyncService implements OnDestroy {
       const status = await this.inspectDurableFocusClose(userId, entry);
       if (!isCurrent()) return;
       if (status === 'queued' || status === 'resolved') {
+        this.setTerminalFocusBaseline(userId, this.terminalFocusFingerprint(entry.record.snapshot));
         if (!await this.completeFocusCloseJournal(userId, entry)) retryNeeded = true;
         continue;
       }

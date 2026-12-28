@@ -1357,6 +1357,27 @@ describe('DockCloudSyncService', () => {
       expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledExactlyOnceWith(ownerUserId, journal.operationId, journal);
     });
 
+    it.each(['queued', 'dead-letter'])('leaves a restored terminal operation to journal recovery (%s)', async disposition => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = { ...journalEntry(snapshot, secondOperationId), terminalEditPhase: 'prepared' as const };
+      const action = persistedFocusAction({ actionId: 'prior-terminal-action', operationId: journal.operationId, snapshot });
+      action.payload = { record: journal.record, sourceUserId: ownerUserId };
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockQueueBackup.readReloadWitness.mockResolvedValue({
+        status: 'verified', focusConflictArchive: null,
+        actionQueue: disposition === 'queued' ? { status: 'verified-present', items: [action] } : { status: 'verified-absent' },
+        deadLetters: disposition === 'dead-letter'
+          ? { status: 'verified-present', items: [{ action, failedAt: snapshot.savedAt, reason: 'remote-newer' }] }
+          : { status: 'verified-absent' },
+      });
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+      service.scheduleCloudPush(ownerUserId, snapshot);
+      await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY + 2_000);
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledTimes(disposition === 'queued' ? 1 : 0);
+    });
+
     it('does not synthesize a new close operation from an unjournaled terminal snapshot', async () => {
       mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([]);
       service.init(makeCallbacks());
