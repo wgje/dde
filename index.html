@@ -49,7 +49,6 @@
       try {
         var CANONICAL_ORIGIN = '';
         var ORIGIN_GATE_MODE = 'off';
-        var EXPECTED_NGSW_HASH = '';
         var CLEANUP_PREFIX = 'nanoflow.originGate.cleanup';
         var WRITE_GUARD_KEY = '__NANOFLOW_WRITE_GUARD__';
         var ORIGIN_GATE_FIRED_KEY = 'nanoflow.originGate.fired';
@@ -129,48 +128,8 @@
           });
         }
 
-        function handleNgswHashMismatch(expectedHash) {
-          if (!expectedHash || typeof expectedHash !== 'string') return false;
-          var hash = expectedHash.trim();
-          if (!hash) return false;
-
-          var key = 'nanoflow.ngswHash';
-          var previous = null;
-          try { previous = localStorage.getItem(key); } catch (_e) { previous = null; }
-
-          if (previous && previous !== hash) {
-            writeGateMarker('export-only');
-            cleanupStaleSwAndCaches('ngswHashMismatch', function() {
-              try { localStorage.setItem(key, hash); } catch (_e) { /* ignore */ }
-              window.location.reload();
-            });
-            return true;
-          }
-
-          try { localStorage.setItem(key, hash); } catch (_e) { /* ignore */ }
-          return false;
-        }
-
-        function scheduleNgswHashProbe() {
-          if (handleNgswHashMismatch(EXPECTED_NGSW_HASH)) return true;
-          if (typeof fetch !== 'function' || window.location.protocol === 'file:') return false;
-
-          fetch('/version.json', {
-            cache: 'no-store',
-            headers: { 'Cache-Control': 'no-store' }
-          })
-            .then(function(resp) { return resp && resp.ok ? resp.json() : null; })
-            .then(function(version) {
-              if (version && typeof version.ngswHash === 'string') {
-                handleNgswHashMismatch(version.ngswHash);
-              }
-            })
-            .catch(function() {});
-          return false;
-        }
-
         var forceSwReset = /(?:^|[?&])forceSwReset=1(?:&|$)/.test(window.location.search);
-        if (forceSwReset) {
+        if (forceSwReset && navigator.onLine) {
           writeGateMarker('export-only');
           cleanupStaleSwAndCaches('forceSwReset', function() {
             var cleanUrl = window.location.href.replace(/([?&])forceSwReset=1(&)?/, function(match, prefix, suffix) {
@@ -180,8 +139,6 @@
           });
           return;
         }
-
-        if (scheduleNgswHashProbe()) return;
 
         if (!CANONICAL_ORIGIN) {
           clearGateMarker();
@@ -198,11 +155,9 @@
 
         writeGateMarker(ORIGIN_GATE_MODE);
 
-        if (ORIGIN_GATE_MODE === 'redirect') {
-          cleanupStaleSwAndCaches('redirect', function() {
-            var target = CANONICAL_ORIGIN + window.location.pathname + window.location.search + window.location.hash;
-            window.location.replace(target);
-          });
+        if (ORIGIN_GATE_MODE === 'redirect' && navigator.onLine) {
+          var target = CANONICAL_ORIGIN + window.location.pathname + window.location.search + window.location.hash;
+          window.location.replace(target);
         }
       } catch (_e) {
         // gate 失败不能阻断首屏；后续 WriteGuard / GlobalErrorHandler 继续兜底。

@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 const root = process.cwd();
 const read = (relativePath: string): string =>
@@ -414,7 +415,7 @@ describe('Cloudflare migration artifact contracts', () => {
     }
   });
 
-  it('runs the canonical origin gate before resource hints and cleans stale SW caches once', () => {
+  it('runs the canonical origin gate before resource hints and leaves updates to the worker', () => {
     const indexHtml = read('index.html');
     const gateIndex = indexHtml.indexOf('id="canonical-origin-gate"');
 
@@ -422,11 +423,47 @@ describe('Cloudflare migration artifact contracts', () => {
     expect(gateIndex).toBeLessThan(indexHtml.indexOf('rel="preconnect"'));
     expect(gateIndex).toBeLessThan(indexHtml.indexOf('Anti-FOUC'));
     expect(indexHtml).toContain('nanoflow.originGate.cleanup');
-    expect(indexHtml).toContain('EXPECTED_NGSW_HASH');
-    expect(indexHtml).toContain('ngswHashMismatch');
-    expect(indexHtml).toContain('/version.json');
+    expect(indexHtml).not.toContain('ngswHashMismatch');
+    expect(indexHtml).not.toContain("cleanupStaleSwAndCaches('redirect'");
+    expect(indexHtml).toContain('if (forceSwReset && navigator.onLine)');
     expect(indexHtml).toContain('caches.keys');
     expect(indexHtml).toContain('__NANOFLOW_WRITE_GUARD__');
+  });
+
+  it.each([
+    ['https://nanoflow.pages.dev', true, false],
+    ['https://other.nanoflow.pages.dev', true, true],
+    ['https://other.nanoflow.pages.dev', false, false],
+  ] as const)('preserves the offline shell when opening %s (online: %s)', async (origin, online, redirects) => {
+    const html = read('index.html');
+    const script = html.match(/<script id="canonical-origin-gate">([\s\S]*?)<\/script>/)?.[1];
+    if (!script) throw new Error('Missing origin gate');
+    const location = {
+      origin, pathname: '/', search: '?source=app', hash: '#/projects/demo/text',
+      replace: vi.fn(), reload: vi.fn(),
+    };
+    const unregister = vi.fn();
+    const deleteCache = vi.fn();
+    const fetchVersion = vi.fn(async () => ({ ok: true, json: async () => ({ ngswHash: 'new-build' }) }));
+    const caches = { keys: async () => ['ngsw:old-shell'], delete: deleteCache };
+    vm.runInNewContext(script.replace("var CANONICAL_ORIGIN = '';", "var CANONICAL_ORIGIN = 'https://nanoflow.pages.dev';")
+      .replace("var ORIGIN_GATE_MODE = 'off';", "var ORIGIN_GATE_MODE = 'redirect';"), {
+      window: { location, caches }, caches, fetch: fetchVersion, setTimeout: vi.fn(),
+      navigator: { onLine: online, serviceWorker: { getRegistrations: async () => [{ unregister }] } },
+      localStorage: { getItem: () => 'old-build', setItem: vi.fn() },
+      sessionStorage: { getItem: () => null, setItem: vi.fn(), removeItem: vi.fn() },
+    });
+    await Promise.resolve();
+
+    expect(fetchVersion).not.toHaveBeenCalled();
+    expect(unregister).not.toHaveBeenCalled();
+    expect(deleteCache).not.toHaveBeenCalled();
+    expect(location.reload).not.toHaveBeenCalled();
+    if (redirects) {
+      expect(location.replace).toHaveBeenCalledExactlyOnceWith('https://nanoflow.pages.dev/?source=app#/projects/demo/text');
+    } else {
+      expect(location.replace).not.toHaveBeenCalled();
+    }
   });
 
   it('Cloudflare headers explicitly keep the root app shell fresh and suppress Link headers', () => {

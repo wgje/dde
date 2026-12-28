@@ -84,6 +84,13 @@ describe('GlobalErrorHandler', () => {
     expect(toastSpy.error).not.toHaveBeenCalled();
   });
 
+  it('leaves the current shell available after an offline lazy chunk failure', () => {
+    vi.spyOn(navigator, 'onLine', 'get').mockReturnValue(false);
+    service.handleError(new Error('Failed to fetch dynamically imported module'));
+    expect(sessionStorage.setItem).not.toHaveBeenCalled();
+    expect(routerSpy.navigate).not.toHaveBeenCalled();
+  });
+
   it('should handle chunk load error by reloading page', () => {
     // Mock window.location.reload
     const reloadSpy = vi.fn();

@@ -75,7 +75,10 @@ function createFixture(): { root: string; dist: string; manifest: string } {
     '  Cache-Control: no-store', '/launch.html', '  Cache-Control: no-store',
     '/ngsw.json', '  Cache-Control: no-store', '/version.json',
     '  Cache-Control: no-store', '/main*.js',
-    '  Cache-Control: public, max-age=31536000, immutable', '',
+    '  Cache-Control: no-store',
+    '/polyfills*.js', '  Cache-Control: no-store',
+    '/chunk*.js', '  Cache-Control: no-store',
+    '/styles*.css', '  Cache-Control: no-store', '',
   ].join('\n'));
   write(path.join(dist, 'index.html'), index);
   write(path.join(dist, 'launch.html'), launch);

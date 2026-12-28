@@ -43,7 +43,7 @@ function canonicalNgswHash(value: Record<string, unknown>): string {
   delete copy.timestamp;
   return digest('sha256', JSON.stringify(stableJson(copy)));
 }
-function headersText(mainPattern = '/main*.js', mainPolicy = 'public, max-age=31536000, immutable'): string {
+function headersText(mainPattern = '/main*.js', mainPolicy = 'no-store'): string {
   return [
     '/*',
     '  X-Content-Type-Options: nosniff',
@@ -53,6 +53,7 @@ function headersText(mainPattern = '/main*.js', mainPolicy = 'public, max-age=31
     ]),
     mainPattern,
     `  Cache-Control: ${mainPolicy}`,
+    ...['/polyfills*.js', '/chunk*.js', '/styles*.css'].flatMap(pattern => [pattern, '  Cache-Control: no-store']),
     '',
   ].join('\n');
 }
@@ -201,7 +202,7 @@ describe('generate-artifact-manifest', () => {
     expect(Object.keys(manifest.files)).toEqual([...Object.keys(manifest.files)].sort());
     expect(manifest.files['/main-APP1.js']).toMatchObject({
       sha256: digest('sha256', fs.readFileSync(path.join(fixture.dist, 'main-APP1.js'))),
-      cachePolicy: 'public, max-age=31536000, immutable',
+      cachePolicy: 'no-store',
     });
     expect(manifest.metrics.gojsFlowChunkBytes)
       .toBe(fs.statSync(path.join(fixture.dist, 'chunk-GOJS1.js')).size);
@@ -365,8 +366,8 @@ describe('generate-artifact-manifest', () => {
     expectFailure(fixture, 'artifact-evidence-version');
   });
   it.each([
-    ['missing no-store', headersText('/main*.js', 'public, max-age=31536000, immutable').replace('no-store, ', '')],
-    ['missing immutable', headersText('/main*.js', 'public, max-age=31536000')],
+    ['missing no-store', headersText().replace('no-store, ', '')],
+    ['immutable missing-bundle fallback', headersText('/main*.js', 'public, max-age=31536000, immutable')],
     ['missing Link removal', headersText().replace('  ! Link\n', '')],
     ['malformed directive', `${headersText()}  invalid\n`],
   ])('rejects strict header policy: %s', (_name, contents) => {
