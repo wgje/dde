@@ -503,7 +503,7 @@ describe('check-human-docs-coupled-changes', { timeout: 10_000 }, () => {
 describe('check-human-docs-coupled-changes Git evidence', { timeout: 10_000 }, () => {
   afterEach(() => {
     for (const root of tempRoots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
-  });
+  }, 10_000);
 
   const unavailable = (root: string): FakeGitResponse => ({ status: 2, stderr: `secret:${root}` });
   const empty: FakeGitResponse = { fields: [] };

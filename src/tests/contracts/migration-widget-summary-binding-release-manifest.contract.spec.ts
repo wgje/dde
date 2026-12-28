@@ -249,8 +249,8 @@ describe('widget summary binding finalize release manifest', () => {
       currentTargetSha: ledger.sourceGitSha,
       now,
     });
-    // 88 historical unapplied sources plus the nine reviewed Widget/Focus follow-ups.
-    expect(result.errors).toHaveLength(97);
+    // 88 historical unapplied sources plus the ten reviewed Widget/Focus follow-ups.
+    expect(result.errors).toHaveLength(98);
     expect(result.errors.every((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'))).toBe(true);
     expect(result.errors.some((error: string) => error.includes('20261216010000:widget_summary_binding_finalize'))).toBe(false);
   });

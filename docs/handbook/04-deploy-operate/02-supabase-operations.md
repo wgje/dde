@@ -656,3 +656,7 @@ RLS/FORCE与表权限。不要为了消除顾问提示给表新增访问权，�
 ### 任务 metadata 空值比较
 
 `20261217040000_task_metadata_null_equivalence.sql` 只修正停车和注意力 metadata 的 SQL NULL/JSONB null 比较。执行前要求 helper 正文哈希、postgres owner、私有权限和 search_path 全部匹配；任何漂移都会停止事务。该迁移不改业务行、不改写旧回执或删除冲突。仅选择这一文件应用，不运行全量 db push。回滚文件位于 `supabase/rollbacks/20261217040000_task_metadata_null_equivalence.sql`，同样要求精确后像。部署后分别核对函数哈希/权限、迁移账本和真实账号冲突处理；空差异列表不代表同步完成。
+
+### 小组件运营保留与失效设备实例（2026-12-28）
+
+每日 `nanoflow-widget-operational-retention` 调用的 `cleanup_widget_operational_state` 在原有通知事件与限流清理之外，会按同一 `p_batch_size` 分批把已撤销（`revoked_at` 非空）或注册已过期（`expires_at <= now()`）设备的活跃 `widget_instances` 标记为已卸载（`uninstalled_at = v_now`），返回值新增 `widget_instances_retired`。函数签名、权限与既有 cron 不变；同一 device + host instance 重新注册会重置 `uninstalled_at`，正常重绑可恢复实例。上线前在合成库验证活跃设备实例不被误退休、批大小与幂等；生产应用后读回函数定义与 `cleanup_logs` 的 `widget_operational_retention` 记录。
