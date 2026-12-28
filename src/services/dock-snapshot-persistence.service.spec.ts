@@ -795,6 +795,15 @@ describe('DockSnapshotPersistenceService', () => {
       expect(restored?.muteWaitTone).toBe(true);
       expect(service.requiresRestoredTerminalPush(owner, restored!)).toBe(true);
       expect(service.requiresRestoredTerminalPush('other-owner', restored!)).toBe(false);
+      const terminal = new Date(snapshot.session.focusSessionEndedAt!).toISOString();
+      const original = { ownerUserId: owner, sessionId: snapshot.session.focusSessionId!, operationId,
+        record: { id: snapshot.session.focusSessionId!, userId: owner, snapshot, updatedAt: snapshot.savedAt,
+          startedAt: new Date(started).toISOString(), endedAt: terminal } };
+      expect(await service.reserveTerminalPushJournal(owner, original)).toEqual(original);
+      const afterRestart = await service.restoreLocalSnapshot(owner, makeNormalizeContext());
+      expect(service.requiresRestoredTerminalPush(owner, afterRestart!)).toBe(true);
+      expect(await service.reserveTerminalPushJournal(owner, { ...original, operationId: crypto.randomUUID() })).toEqual(original);
+      expect(service.getFocusCloseJournals(owner)).toEqual([original]);
       await service.recordQueuedSnapshot(owner, snapshot, operationId);
       const settled = await service.restoreLocalSnapshot(owner, makeNormalizeContext());
       expect(durable).not.toHaveProperty('localPendingTerminalPush');

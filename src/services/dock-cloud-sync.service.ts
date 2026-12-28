@@ -1048,6 +1048,10 @@ export class DockCloudSyncService implements OnDestroy {
       if (!journal && terminalFingerprint !== undefined && this.pendingFocusCloseJournals.get(userId)
         ?.some(entry => entry.sessionId === snapshot.session.focusSessionId)) return Promise.resolve(false);
 
+      if (!journal && terminalFingerprint !== undefined && this.isCurrentUser(userId)) {
+        return this.enqueueJournaledTerminalSnapshot(userId, snapshot);
+      }
+
       const operationId = journal?.operationId ?? crypto.randomUUID();
       const record = journal?.record ?? this.buildFocusSessionRecord(userId, snapshot);
       const attempt: PendingFocusEnqueue = {
@@ -1068,6 +1072,17 @@ export class DockCloudSyncService implements OnDestroy {
       this.logger.error('focus session sync setup failed', { userId, error });
       return Promise.resolve(false);
     }
+  }
+
+  private async enqueueJournaledTerminalSnapshot(userId: string, snapshot: DockSnapshot): Promise<boolean> {
+    const candidate = this.preparePersistedFocusClose(userId, snapshot);
+    if (!candidate) return false;
+    const journal = await this.snapshotPersistence.reserveTerminalPushJournal(userId, candidate);
+    if (!journal || !this.isCurrentUser(userId) || this.isDestroyed) return false;
+    this.rememberFocusCloseJournal(userId, journal);
+    const queued = await this.enqueueFocusSessionSync(userId, journal.record.snapshot, journal);
+    if (!queued) this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());
+    return queued;
   }
 
   private submitFocusSnapshot(userId: string, attempt: PendingFocusEnqueue): Promise<boolean> {
@@ -1125,10 +1140,10 @@ export class DockCloudSyncService implements OnDestroy {
           const durable = state.tail.then(async () => {
             const enqueued = await this.enqueueFocusWrite(userId, frozen.record, operationId);
             const previous = state.committed;
+            if (enqueued) await this.snapshotPersistence.recordQueuedSnapshot(userId, frozen.record.snapshot, operationId);
             if (enqueued && this.basedFocusEnqueues.get(userId) === state && base !== undefined
               && (!previous || previous.sessionId !== record.id || previous.operationId === frozen.record.baseOperationId)) {
               state.committed = { sessionId: record.id, base, operationId, savedAt: Date.parse(record.updatedAt) };
-              await this.snapshotPersistence.recordQueuedSnapshot(userId, record.snapshot, operationId);
             }
             return enqueued;
           });

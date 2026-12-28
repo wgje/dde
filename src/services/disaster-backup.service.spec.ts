@@ -762,7 +762,9 @@ describe('DisasterBackupService', () => {
       session: { ...record.snapshot.session, focusSessionId: sessionId,
         focusSessionEndedAt: Date.parse(record.snapshot.savedAt) } };
     const pending = { ownerUserId: owner, sessionId, savedAt: snapshot.savedAt };
-    const marked = { ...snapshot, localPendingTerminalPush: pending };
+    const operationId = crypto.randomUUID();
+    const journal = [{ ownerUserId: owner, sessionId, operationId, record: { ...record, id: sessionId, snapshot } }];
+    const marked = { ...snapshot, localPendingTerminalPush: pending, localFocusCloseJournal: journal };
     const shadowKey = PARKING_CONFIG.DOCK_SNAPSHOT_STORAGE_KEY + '.' + owner;
     if (source === 'indexeddb') await setKeyvalValue(key, marked);
     else localStorage.setItem(shadowKey, JSON.stringify(marked));
@@ -770,7 +772,7 @@ describe('DisasterBackupService', () => {
       autoBackupEnabled: false, autoBackupIntervalMs: 900000,
     });
     const dock = (JSON.parse(await blob.text()) as BackupData).localState?.dockSnapshot;
-    const expected = { muteWaitTone: true, localPendingTerminalPush: pending };
+    const expected = { muteWaitTone: true, localPendingTerminalPush: pending, localFocusCloseJournal: journal };
     const exported = source === 'indexeddb' ? dock?.indexedDb : JSON.parse(dock?.localStorage ?? 'null');
     expect(exported).toMatchObject(expected);
     await clearKeyvalStore();

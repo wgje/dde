@@ -65,6 +65,7 @@ export const mockSnapshotPersistence = {
   readFocusCloseJournal: vi.fn<(owner: string, operationId: string) => Promise<DockFocusCloseJournalEntry | null | undefined>>(),
   hasFocusCloseJournal: vi.fn(() => false),
   recordFocusCloseJournal: vi.fn().mockResolvedValue(true),
+  reserveTerminalPushJournal: vi.fn(async (_owner: string, entry: DockFocusCloseJournalEntry) => entry),
   compareAndSwapFocusCloseJournal: vi.fn().mockResolvedValue(true),
   clearFocusCloseJournal: vi.fn().mockResolvedValue(true),
 };

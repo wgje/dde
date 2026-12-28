@@ -364,7 +364,9 @@ check. A terminal Dock edit saved before queue handoff carries an owner-scoped
 pending marker in the same IndexedDB snapshot. Startup schedules that edit before
 cloud pull can replace it. Immediate Dock edits set the marker with their local
 snapshot. Starting another Focus session waits for the previous terminal edit to
-reach the local queue. A recovered prepared close supplies the predecessor
+reach the local queue. Terminal edits reserve a journal operation before queue
+commit so a restart reuses the same operation and frozen payload. A recovered
+prepared close supplies the predecessor
 for subsequent edits from the same revision. The close journal keeps its original
 operation ID.
 Export filters exact dismissed dead letters

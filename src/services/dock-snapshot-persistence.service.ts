@@ -214,6 +214,44 @@ export class DockSnapshotPersistenceService {
     }
   }
 
+  /** Reserve or reuse one operation for the exact durable terminal snapshot. */
+  async reserveTerminalPushJournal(
+    userId: string, candidate: DockFocusCloseJournalEntry,
+  ): Promise<DockFocusCloseJournalEntry | undefined> {
+    if (!isValidFocusCloseJournalEntry(candidate, userId)) return undefined;
+    let writer: LocalBackupUiRestoreWriterHandle | null = null;
+    try {
+      writer = this.beginStandaloneWriter(userId);
+      let reserved: DockFocusCloseJournalEntry | undefined;
+      let journals: DockFocusCloseJournalEntry[] = [];
+      await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
+        if (!current) return current;
+        const { localFocusCloseJournal, localPendingTerminalPush, localQueueReceipt, ...snapshot } = current;
+        if (!samePersistedFocusValue(snapshot, candidate.record.snapshot) || localQueueReceipt) return current;
+        const usable = validFocusCloseJournalEntries(localFocusCloseJournal, userId);
+        reserved = usable.find(entry => entry.sessionId === candidate.sessionId
+          && samePersistedFocusValue(entry.record.snapshot, candidate.record.snapshot));
+        if (reserved) {
+          journals = usable;
+          return current;
+        }
+        if (usable.some(entry => entry.sessionId === candidate.sessionId)) return current;
+        const next = mergeFocusCloseJournalEntries(localFocusCloseJournal, candidate, userId);
+        if (!next) return current;
+        reserved = candidate;
+        journals = validFocusCloseJournalEntries(next, userId);
+        return { ...current, localFocusCloseJournal: next };
+      });
+      if (reserved) this.focusCloseJournalsByOwner.set(this.ownerScopeKey(userId), journals);
+      return reserved;
+    } catch (error) {
+      this.logger.warn('Terminal Dock journal reservation failed', error);
+      return undefined;
+    } finally {
+      writer?.release();
+    }
+  }
+
   /** Freeze a prepared CAS payload only while the stored journal still matches its captured predecessor. */
   async compareAndSwapFocusCloseJournal(
     userId: string,
@@ -276,7 +314,7 @@ export class DockSnapshotPersistenceService {
       let applied = false;
       await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
         if (!current) return current;
-        const { localFocusCloseJournal, ...stored } = current;
+        const { localFocusCloseJournal, localPendingTerminalPush, localQueueReceipt, ...stored } = current;
         if (localFocusCloseJournal === undefined) {
           applied = true;
           return current;
@@ -289,9 +327,15 @@ export class DockSnapshotPersistenceService {
             && (!expected || samePersistedFocusValue(entry, expected)))) return current;
         next = usable.filter(entry => entry.operationId !== operationId);
         applied = true;
-        return rewritten.length > 0
-          ? { ...stored, localFocusCloseJournal: rewritten }
-          : stored;
+        const settlesMarker = rewritten.length !== localFocusCloseJournal.length && expected
+          && this.matchesTerminalPushMarker(userId, stored, localPendingTerminalPush)
+          && samePersistedFocusValue(stored, expected.record.snapshot);
+        return {
+          ...stored,
+          ...(rewritten.length > 0 ? { localFocusCloseJournal: rewritten } : {}),
+          ...(localPendingTerminalPush && !settlesMarker ? { localPendingTerminalPush } : {}),
+          ...(localQueueReceipt ? { localQueueReceipt } : {}),
+        };
       });
       if (!applied) return false;
       this.focusCloseJournalsByOwner.set(this.ownerScopeKey(userId), next);
