@@ -1299,7 +1299,7 @@ describe('DockCloudSyncService', () => {
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
     });
 
-    it.each(['exact', 'other-operation', 'other-payload'])('reconciles a dismissed close after restart (%s)', async match => {
+    it.each(['exact', 'stale-pending', 'other-operation', 'other-payload'])('reconciles a dismissed close after restart (%s)', async match => {
       const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
       const journal = journalEntry(snapshot, secondOperationId);
       const action = persistedFocusAction({
@@ -1312,6 +1312,7 @@ describe('DockCloudSyncService', () => {
       const item = { action, failedAt: snapshot.savedAt, reason: 'retry-limit' };
       const digest = getDeadLetterRecoveryDigest(ownerUserId, item);
       mockActionQueue.deadLetterQueue.mockReturnValue([item]);
+      if (match === 'stale-pending') mockActionQueue.getActionsForEntity.mockReturnValue([action]);
       mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
       mockQueueBackup.readReloadWitness.mockResolvedValue({
         status: 'verified', actionQueue: { status: 'verified-absent' }, deadLetters: { status: 'verified-absent' },
@@ -1321,7 +1322,7 @@ describe('DockCloudSyncService', () => {
       service.seedFocusModeBaseline(ownerUserId, snapshot);
       await vi.advanceTimersByTimeAsync(0);
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
-      if (match === 'exact') {
+      if (match === 'exact' || match === 'stale-pending') {
         expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledExactlyOnceWith(ownerUserId, journal.operationId, journal);
       } else {
         expect(mockSnapshotPersistence.clearFocusCloseJournal).not.toHaveBeenCalled();

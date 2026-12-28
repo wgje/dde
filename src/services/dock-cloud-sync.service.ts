@@ -1432,6 +1432,12 @@ export class DockCloudSyncService implements OnDestroy {
       return 'awaiting-resolution';
     }
     const durable = witness.actionQueue.status === 'verified-present' ? witness.actionQueue.items : [];
+    const removal = classifyFocusCloseRemoval(witness.deadLetterRemovalEvidence ?? [], userId, entry.sessionId,
+      entry.operationId, entry.record.snapshot.session.focusSessionEndedAt, entry.record);
+    if (!durable.some(hasCloseEvidence)) {
+      if (removal === 'exact') return 'resolved';
+      if (removal === 'ambiguous') return 'blocked';
+    }
     const actions = [...durable, ...this.actionQueue.getActionsForEntity('focus-session', entry.sessionId)];
     const matchingActions = actions.filter(action =>
       this.isSameTerminalFocusAction(action, entry));
@@ -1444,10 +1450,6 @@ export class DockCloudSyncService implements OnDestroy {
       return durable.some(hasCloseEvidence) ? 'queued' : 'unknown';
     }
     if (matchingActions.length > 0) return 'blocked';
-    const removal = classifyFocusCloseRemoval(witness.deadLetterRemovalEvidence ?? [], userId, entry.sessionId,
-      entry.operationId, entry.record.snapshot.session.focusSessionEndedAt, entry.record);
-    if (removal === 'exact') return 'resolved';
-    if (removal === 'ambiguous') return 'blocked';
     if (this.actionQueue.deadLetterQueue().some(item => hasCloseEvidence(item.action))) return 'awaiting-resolution';
     return 'clear';
   }

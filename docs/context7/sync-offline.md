@@ -354,7 +354,9 @@ and frozen payload also retires the close journal without replay. A conflicting
 receipt retains the journal for inspection. Older dismissal receipts remain readable.
 The disaster backup pairs a matching receipt with the original journal entry in
 inspection-only form. Restoring the snapshot retains both records, and startup
-only reads executable journal entries. Export filters exact dismissed dead letters
+only reads executable journal entries. When the durable queue contains no matching
+action, stale pending actions in another tab do not override a verified dismissal.
+Export filters exact dismissed dead letters
 from the local mirror using the same durable receipts.
 
 Focus snapshot business time and database arrival/cursor time are distinct. Automatic pull uses explicit valid session_state.savedAt and consistent ended_at evidence; missing or contradictory evidence is not permission to replace local state. Do not manufacture savedAt from server updated_at.
