@@ -131,8 +131,10 @@ completion surface. It does not acknowledge/complete Gate entries or dismiss the
 The isolated `startup-hint/gate-callback-layer-before` and result fixture mount both real components.
 
 The standalone bootstrap entry uses the callback protocol phase to show
-「确认绑定账号」 for owner-context and 「完成小组件绑定」 for register.
-Both use the same native handoff action. The login revision stays stable across an
+「确认绑定账号」 with 「确认账号」 for owner-context and 「完成小组件绑定」
+with 「返回桌面」 for register. After Android commits registration, the widget
+renders the local preparation state before desktop return. The first cloud summary
+continues in the background. The login revision stays stable across an
 accepted same-login token refresh and a repeated sign-in event for the same token.
 Sign-out, a new login or an account change invalidates an in-flight result.
 An issued registration receipt establishes server settlement. The native callback,
