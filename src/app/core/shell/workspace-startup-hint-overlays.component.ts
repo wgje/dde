@@ -49,28 +49,30 @@ import type { WorkspaceShellTemplateSurface } from './workspace-shell-template-s
             }
           </div>
           <p class="mt-2 text-sm leading-6 text-stone-600 dark:text-stone-300">
-            点「返回小组件」继续。若系统询问是否打开 NanoFlow，请选择允许。
+            若系统询问是否打开 NanoFlow，请选择允许。
           </p>
-          <div class="mt-4 flex flex-col gap-2 sm:flex-row">
+          <div class="mt-4">
             <button
               type="button"
               (click)="template().startup.androidWidgetLazyLoad.continueManualCallback()"
-              class="flex-1 rounded-2xl bg-[color:var(--theme-accent)] px-4 py-3 text-sm font-medium text-white shadow-sm transition-opacity hover:opacity-90">
-              返回小组件
-            </button>
-            <button
-              type="button"
-              (click)="template().startup.androidWidgetLazyLoad.useIntentFallback()"
-              class="flex-1 rounded-2xl border border-stone-200 bg-stone-50 px-4 py-3 text-sm font-medium text-stone-700 transition-colors hover:bg-stone-100 dark:border-stone-700 dark:bg-stone-800 dark:text-stone-200 dark:hover:bg-stone-700">
-              兼容模式回跳
+              class="w-full rounded-2xl bg-[color:var(--theme-accent)] px-4 py-3 text-sm font-medium text-white shadow-sm transition-opacity hover:opacity-90">
+              @switch (callback.bootstrapPhase) {
+                @case ('owner-context') { 确认账号 }
+                @case ('register') { 返回桌面 }
+                @default { 返回小组件 }
+              }
             </button>
           </div>
-          <button
-            type="button"
-            (click)="template().startup.androidWidgetLazyLoad.dismissManualCallback()"
-            class="mt-3 text-xs text-stone-500 underline-offset-2 transition-colors hover:text-stone-700 hover:underline dark:text-stone-400 dark:hover:text-stone-200">
-            暂时留在当前页面
-          </button>
+          <div class="mt-1 flex flex-wrap items-center justify-between gap-x-3 text-xs text-stone-600 dark:text-stone-300">
+            <button type="button" class="min-h-11 underline-offset-2 hover:underline"
+              (click)="template().startup.androidWidgetLazyLoad.useIntentFallback()">
+              兼容模式回跳
+            </button>
+            <button type="button" class="min-h-11 underline-offset-2 hover:underline"
+              (click)="template().startup.androidWidgetLazyLoad.dismissManualCallback()">
+              暂时留在当前页面
+            </button>
+          </div>
         </div>
       </div>
     }
