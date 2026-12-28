@@ -60,13 +60,15 @@ one persisted fact. Raw representations remain preserved for inspection and
 export; different reasons, payloads, operation identities, or other concrete
 values still fail closed as ambiguity.
 
-After a Focus conflict archive is persisted, merging durable survivors back into
-the live queue and localStorage mirror uses that JSON-shaped comparison
-signature. The projection keeps one representation of each equivalent business
-fact, while IndexedDB retains both raw representations for export and audit.
-Archiving one conflict therefore cannot re-inflate the visible count with a
-second representation of an unrelated unarchived conflict; differing payload,
-reason, or operation identity remains distinct and fails closed on ambiguity.
+The live queue and localStorage mirror use the JSON-shaped comparison when
+merging survivors after Focus, project, or task replay conflict settlement.
+IndexedDB retains exact raw representations for export and audit. Startup
+reconciliation checks both the mirror and the durable rows against archive
+evidence before publishing the combined view. The Focus settlement also filters
+its earlier durable readback against the latest verified archive, including
+entries added by a peer tab. Differing payloads, failure reasons, and operation
+identities remain visible as separate evidence. Their shared identity never
+authorizes an ambiguous replay.
 
 ## Retry queue fallback proof and pressure readback
 

@@ -994,21 +994,19 @@ export class ActionQueueStorageService {
       }
       if (result.status !== 'committed') return false;
       try {
-        const combined = [...this.deadLetterQueue()];
-        const signatures = new Set(combined.map(canonicalizePersistedValue));
-        for (const item of result.deadLetters) {
-          const signature = canonicalizePersistedValue(item);
-          if (!signatures.has(signature)) { combined.push(item); signatures.add(signature); }
-        }
-        const retained = filterArchivedFocusDeadLetters(combined, result.record);
+        const retained = mergeFocusConflictArchiveProjection(
+          filterArchivedFocusDeadLetters(this.deadLetterQueue(), result.record),
+          filterArchivedFocusDeadLetters(result.deadLetters, result.record),
+        );
         if (typeof localStorage !== 'undefined') {
           const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${input.ownerUserId}`;
           const raw = localStorage.getItem(key);
           const mirror: unknown = raw === null ? [] : JSON.parse(raw);
           if (!Array.isArray(mirror)) return false;
-          const merged = [...mirror, ...retained];
-          const unique = [...new Map(merged.map(item => [canonicalizePersistedValue(item), item])).values()];
-          localStorage.setItem(key, JSON.stringify(filterArchivedFocusDeadLetters(unique, result.record)));
+          const visible = mergeFocusConflictArchiveProjection(
+            retained, filterArchivedFocusDeadLetters(mirror, result.record),
+          );
+          localStorage.setItem(key, JSON.stringify(visible));
         }
         this.deadLetterQueue.set(retained);
         this.deadLetterSize.set(retained.length);
@@ -1081,7 +1079,7 @@ export class ActionQueueStorageService {
       if (!isCurrent()) return { status: 'owner-stale' };
       const retained = mergeFocusConflictArchiveProjection(
         filterArchivedFocusDeadLetters(this.deadLetterQueue(), archiveRecord),
-        result.deadLetters,
+        filterArchivedFocusDeadLetters(result.deadLetters, archiveRecord),
       );
       if (typeof localStorage !== 'undefined') {
         const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`;
@@ -1134,26 +1132,18 @@ export class ActionQueueStorageService {
       if (result.status !== 'archived' && result.status !== 'already-archived') return result;
       if (!isCurrent()) return { status: 'owner-stale' };
       if (!result.sourceRemoved) return result;
-      const source = canonicalizePersistedValue(result.archive.item);
-      const retained = dedupeExactPersistedValues(this.deadLetterQueue().filter(candidate =>
-        canonicalizePersistedValue(candidate) !== source));
-      const signatures = new Set(retained.map(canonicalizePersistedValue));
-      for (const candidate of dedupeExactPersistedValues(result.deadLetters)) {
-        const signature = canonicalizePersistedValue(candidate);
-        if (!signatures.has(signature)) { retained.push(candidate); signatures.add(signature); }
-      }
+      const source = getDeadLetterRecoveryMatchDigest(ownerUserId, result.archive.item);
+      const retain = (candidate: DeadLetterItem): boolean =>
+        getDeadLetterRecoveryMatchDigest(ownerUserId, candidate) !== source;
+      const retained = mergeFocusConflictArchiveProjection(
+        this.deadLetterQueue().filter(retain), result.deadLetters.filter(retain),
+      );
       if (typeof localStorage !== 'undefined') {
         const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`;
         const raw = localStorage.getItem(key);
         const mirror: unknown = raw === null ? [] : JSON.parse(raw);
         if (!Array.isArray(mirror)) return { status: 'storage-failed' };
-        const mirrorRetained = dedupeExactPersistedValues(mirror.filter(candidate =>
-          canonicalizePersistedValue(candidate) !== source));
-        const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
-        for (const candidate of retained) {
-          if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);
-        }
-        localStorage.setItem(key, JSON.stringify(dedupeExactPersistedValues(mirrorRetained)));
+        localStorage.setItem(key, JSON.stringify(mergeFocusConflictArchiveProjection(retained, mirror.filter(retain))));
       }
       this.deadLetterQueue.set(retained);
       this.deadLetterSize.set(retained.length);

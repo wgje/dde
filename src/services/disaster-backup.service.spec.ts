@@ -1493,22 +1493,27 @@ describe('DisasterBackupService', () => {
     unrelated.action.id = '77777777-7777-4777-8777-777777777777';
     unrelated.action.operationId = '66666666-6666-4666-8666-666666666666';
     unrelated.action.timestamp = Date.parse('2026-12-01T10:20:00Z');
+    const wireUnrelated = JSON.parse(JSON.stringify(unrelated)) as DeadLetterItem;
     const conflictRecord = { projectId: project.id, ownerUserId: owner, localProject: structuredClone(project),
       localVersion: project.version ?? 1, reason: 'version_mismatch' as const, conflictedAt: '2026-12-01T10:10:00Z',
       remoteProject: undefined, pendingTaskDeleteIds: undefined, pendingTaskDeleteBaseUpdatedAtMap: undefined };
     const originalFingerprint = createProjectConflictRecordFingerprint(conflictRecord);
     try {
-      await source.backup.backupDeadLetters([failed, unrelated], owner);
-      source.storage.deadLetterQueue.set([failed, unrelated]);
+      await source.backup.backupDeadLetters([failed, unrelated, wireUnrelated], owner);
+      source.storage.deadLetterQueue.set([failed, wireUnrelated]);
       source.storage.deadLetterSize.set(2);
       expect(await source.storage.settleResolvedProjectDeadLetters({ ownerUserId: owner, projectId: project.id,
         actionId: '55555555-5555-4555-8555-555555555555', operationId: '44444444-4444-4444-8444-444444444444',
         payloadDigest: 'resolved-project-payload', conflictRecord,
         conflictFingerprint: originalFingerprint,
       }, () => true)).toBe(true);
-      const { blob } = await exportContext.service.buildLocalBlob([project], {
+      expect(source.storage.deadLetterQueue()).toEqual([wireUnrelated]);
+      expect(source.storage.deadLetterSize()).toBe(1);
+      const { payload, blob } = await exportContext.service.buildLocalBlob([project], {
         autoBackupEnabled: false, autoBackupIntervalMs: 900000,
       });
+      expect((payload.localState?.deadLetters ?? []).map(canonicalizePersistedValue).sort())
+        .toEqual([unrelated, wireUnrelated].map(canonicalizePersistedValue).sort());
       const backup = JSON.parse(await blob.text()) as BackupData;
       expect(backup.localState?.retryQueueCoverage).toMatchObject({
         schemaVersion: 2,

@@ -12,7 +12,8 @@ import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
 import { trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restore-writer-quiescence-tracker';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
-import { dedupeExactPersistedValues } from './action-queue-identity.helpers';
+import { canonicalizePersistedValue, dedupeExactPersistedValues } from './action-queue-identity.helpers';
+import { mergeFocusConflictArchiveProjection } from './focus-conflict-archive-projection.helpers';
 import {
   getAccessibleLocalStorage,
   LOCAL_QUEUE_CONFIG,
@@ -788,23 +789,26 @@ export class ActionQueueOwnerStorageService {
   ): Promise<OwnerStorageRestoreOutcome> {
     try {
       const backupDeadLetters = await this.queueBackup.restoreDeadLetters(ownerUserId);
+      if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) return 'stale';
       if (!backupDeadLetters || backupDeadLetters.length === 0) return 'ready';
-      let visibleDeadLetters = backupDeadLetters;
-      try {
-        visibleDeadLetters = (await this.filterArchivedFocusConflictDeadLetters(ownerUserId, backupDeadLetters))
-          ?? backupDeadLetters;
-      } catch (error) {
-        this.logger.warn('读取 Focus 冲突归档失败，合并原始死信备份', { error });
-      }
+      const mirror = this.readDeadLetterSnapshotStrictForEvidence(ownerUserId);
+      const current = runtime.deadLetterQueue();
+      const restored = extractRestorableDeadLetters(backupDeadLetters, ownerUserId,
+        item => this.resolveDeadLetterOwnerUserId(item));
+      const visible = await this.filterArchivedFocusConflictDeadLetters(ownerUserId,
+        mergeFocusConflictArchiveProjection([...current, ...mirror], restored));
       if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
         return 'stale';
       }
-      const restoredCount = this.restoreDeadLettersFromBackupItems(
-        ownerUserId, visibleDeadLetters, runtime, persistRestoredSnapshot,
-      );
-      if (restoredCount > 0) {
-        this.toast.info('死信队列恢复', `从备用存储恢复了 ${restoredCount} 个失败操作`);
+      const mirrorSignature = canonicalizePersistedValue(mirror);
+      // Leave a newer peer mirror intact if it changed during archive validation.
+      if (persistRestoredSnapshot && canonicalizePersistedValue(visible) !== mirrorSignature
+        && canonicalizePersistedValue(this.readDeadLetterSnapshotStrictForEvidence(ownerUserId)) === mirrorSignature
+        && !this.saveDeadLetterSnapshotForOwner(ownerUserId, visible)) {
+        runtime.freezeQueueWrites('storage_failure');
+        runtime.triggerStorageFailureEscapeMode();
       }
+      this.publishLoadedDeadLetters(visible, runtime, false);
       return 'ready';
     } catch (error) {
       if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
@@ -847,13 +851,17 @@ export class ActionQueueOwnerStorageService {
         }
         return 'ready';
       }
-      const restoredCount = this.restoreDeadLettersFromBackupItems(
-        ownerUserId, visibleDeadLetters, runtime, persistRestoredSnapshot,
-      );
-      if (restoredCount > 0) {
-        this.toast.info('死信队列恢复', `从备用存储恢复了 ${restoredCount} 个失败操作`);
+      const restored = extractRestorableDeadLetters(visibleDeadLetters, ownerUserId,
+        item => this.resolveDeadLetterOwnerUserId(item));
+      const visible = mergeFocusConflictArchiveProjection(runtime.deadLetterQueue(), restored);
+      if (restored.length === 0) return 'ready';
+      if (persistRestoredSnapshot && !this.saveDeadLetterSnapshotForOwner(ownerUserId, visible)) {
+        runtime.freezeQueueWrites('storage_failure');
+        runtime.triggerStorageFailureEscapeMode();
+      } else {
         runtime.clearQueueFreeze();
       }
+      this.publishLoadedDeadLetters(visible, runtime, false);
       return 'ready';
     } catch (error: unknown) {
       if (restoreGeneration !== getCurrentRestoreGeneration()

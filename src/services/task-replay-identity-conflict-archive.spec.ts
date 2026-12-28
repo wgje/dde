@@ -283,10 +283,12 @@ describe('Task replay identity conflict durable archive', () => {
     other.action.operationId = '00000000-0000-4000-8000-000000000899';
     const item = conflictItem([candidate()]);
     const raw = [item, structuredClone(item), structuredClone(item), other, structuredClone(other)];
+    const idbOther = structuredClone(other);
+    (idbOther.action.payload as TaskPayload).task.parkingMeta = undefined;
     service.deadLetterQueue.set(structuredClone(raw));
     service.deadLetterSize.set(raw.length);
     localStorage.setItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`, JSON.stringify(raw));
-    await backup.backupDeadLetters(raw, ownerId);
+    await backup.backupDeadLetters([...raw, idbOther], ownerId);
 
     const result = await service.archiveTaskReplayIdentityConflict(item.action.id, item, {
       decision: 'keep-retry-candidate-preserve-action',
@@ -297,7 +299,7 @@ describe('Task replay identity conflict durable archive', () => {
     expect(result.status).toBe('archived');
     expect(service.deadLetterQueue()).toEqual([other]);
     expect(service.deadLetterSize()).toBe(1);
-    expect(await backup.restoreDeadLetters(ownerId)).toEqual([other]);
+    expect(await backup.restoreDeadLetters(ownerId)).toEqual([other, idbOther]);
     expect(JSON.parse(localStorage.getItem(
       `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`,
     )!)).toEqual([other]);
