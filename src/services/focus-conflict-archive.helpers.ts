@@ -1021,9 +1021,6 @@ export async function readTaskReplayIdentityConflictArchivesInDatabase(
 export async function readFocusConflictArchivesInDatabase(db: IDBDatabase, options: StoreOptions): Promise<FocusConflictArchive[]> {
   return (await readSnapshot(db, options)).archiveRecord?.archives ?? [];
 }
-export async function filterArchivedFocusConflictsInDatabase(db: IDBDatabase, options: StoreOptions, items: DeadLetterItem[]): Promise<DeadLetterItem[]> {
-  return dedupeExactPersistedValues(withoutArchived(items, (await readSnapshot(db, options)).archiveRecord));
-}
 /**
  * Generic snapshots stay additive and capacity-exact; only archived Focus material is filtered.
  * A removal tombstone may not be bypassed by a stale snapshot.

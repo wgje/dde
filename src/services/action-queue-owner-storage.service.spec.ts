@@ -917,6 +917,24 @@ describe('ActionQueueOwnerStorageService', () => {
     expect(ids(JSON.parse(localStorage.getItem(key)!))).toEqual(ids([peer, durable]));
   });
 
+  it('keeps a peer removal out of the startup projection when durable evidence arrives after the mirror', async () => {
+    const removed = createDeadLetter('removed-in-peer');
+    const key = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.user-a';
+    localStorage.setItem(key, JSON.stringify([removed]));
+    queueBackupService.restoreDeadLetters.mockImplementationOnce(async () => {
+      localStorage.setItem(key, '[]');
+      return []; // The durable snapshot no longer contains the row.
+    });
+    queueBackupService.filterArchivedFocusConflictDeadLetters.mockImplementation(async (_owner, rows: DeadLetterItem[]) =>
+      localStorage.getItem(key) === '[]' ? rows.filter(item => item.action.id !== removed.action.id) : rows);
+    const runtime = createRuntime([]);
+    vi.mocked(runtime.deadLetterQueue).mockReturnValue([removed]);
+
+    expect(await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime)).toBe('ready');
+    expect(runtime.setDeadLetterQueue).toHaveBeenLastCalledWith([]);
+    expect(localStorage.getItem(key)).toBe('[]');
+  });
+
   it('preserves a different operation added by another tab while filtering a stale removal', async () => {
     const removedAction = createQueuedAction('removed-in-this-tab');
     const otherTabAction = createQueuedAction('added-in-other-tab');

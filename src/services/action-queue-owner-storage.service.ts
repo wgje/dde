@@ -719,12 +719,15 @@ export class ActionQueueOwnerStorageService {
   private async filterArchivedFocusConflictDeadLetters(
     ownerUserId: string,
     items: DeadLetterItem[],
+    requireEvidence = false,
   ): Promise<DeadLetterItem[]> {
     const filter = (this.queueBackup as QueueBackupService & {
       filterArchivedFocusConflictDeadLetters?: (owner: string, values: DeadLetterItem[]) => Promise<DeadLetterItem[] | null>;
     }).filterArchivedFocusConflictDeadLetters;
     if (typeof filter !== 'function') return items;
-    return (await filter.call(this.queueBackup, ownerUserId, items)) ?? items;
+    const visible = await filter.call(this.queueBackup, ownerUserId, items);
+    if (visible === null && requireEvidence) throw new Error('Dead-letter projection is unverified');
+    return visible ?? items;
   }
 
   private async loadAndPublishArchivedDeadLetters(
@@ -799,7 +802,7 @@ export class ActionQueueOwnerStorageService {
         const current = runtime.deadLetterQueue();
         const currentSignature = canonicalizePersistedValue(current);
         const visible = await this.filterArchivedFocusConflictDeadLetters(ownerUserId,
-          mergeFocusConflictArchiveProjection([...current, ...mirror], restored));
+          mergeFocusConflictArchiveProjection([...current, ...mirror], restored), true);
         if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
           return 'stale';
         }

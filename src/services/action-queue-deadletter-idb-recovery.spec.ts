@@ -58,6 +58,28 @@ describe('real IDB dead-letter recovery UI/storage boundary',()=>{
     expect(await backup.backupDeadLetters([original],'user-a')).toBe(true);
     expect(await backup.restoreDeadLetters('user-a')).toEqual([]);
   });
+  it.each(['dismiss', 'clear', 'retry'] as const)('keeps the shared mirror intact until %s commits its removal', async operation => {
+    const original = failure();
+    await seed([original]);
+    const key = 'nanoflow.dead-letter-queue.user-a';
+    const before = JSON.stringify([original]);
+    localStorage.setItem(key, before);
+    const remove = backup.removeDeadLettersExactly.bind(backup);
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    vi.spyOn(backup, 'removeDeadLettersExactly').mockImplementationOnce(async (...args) => {
+      await gate;
+      return remove(...args);
+    });
+
+    try {
+      if (operation === 'dismiss') storage.dismissDeadLetter(original.action.id, original);
+      else if (operation === 'clear') storage.clearDeadLetterQueue();
+      else await expect(storage.retryDeadLetter(original.action.id, original)).resolves.toBe(true);
+      expect(localStorage.getItem(key)).toBe(before);
+    } finally { resume(); }
+    await vi.waitFor(() => expect(localStorage.getItem(key)).toBe('[]'));
+  });
   it('stale durable append cannot resurrect an exactly dismissed recovery',async()=>{
     const original=failure();await seed([original]);
     expect(await backup.removeDeadLettersExactly([original],'user-a')).toEqual([]);

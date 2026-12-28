@@ -1,5 +1,5 @@
 import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
-import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
+import { filterArchivedFocusActions, filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import {
   normalizeQueuedActionId,
   normalizeQueuedActionOperationId,
@@ -17,7 +17,7 @@ import {
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { archiveFocusConflictInDatabase, archiveResolvedProjectConflictsInDatabase, archiveTaskReplayIdentityConflictInDatabase,
-  backupDeadLettersWithFocusArchives, filterArchivedFocusConflictsInDatabase, decodeFocusConflictArchiveRecord,
+  backupDeadLettersWithFocusArchives, decodeFocusConflictArchiveRecord,
   getFocusConflictArchiveRecordId, readFocusConflictArchivesInDatabase, readTaskReplayIdentityConflictArchivesInDatabase,
   type FocusConflictArchive, type FocusConflictArchiveRecord, type FocusConflictArchiveResult, type FocusConflictLocalReplacement,
   type FocusConflictRemoteEvidence, type ProjectConflictResolutionArchiveResult,
@@ -606,7 +606,15 @@ export class QueueBackupService {
     let db: IDBDatabase | undefined;
     try {
       db = await this.openQueueBackupDb();
-      return await filterArchivedFocusConflictsInDatabase(db, this.focusArchiveStoreOptions(ownerUserId), items);
+      const archiveId = getFocusConflictArchiveRecordId(ownerUserId);
+      const removalId = this.getDeadLetterRemovalRecordId(ownerUserId);
+      const [rawArchive, rawRemovals] = await this.readQueueBackupStoreValues(db, [archiveId, removalId]);
+      const removed = readDeadLetterRemovalDigests(rawRemovals, removalId, ownerUserId);
+      if (!removed) throw new Error('Invalid dead-letter removal evidence');
+      const visible = filterDeadLettersByRemovals(ownerUserId, items, removed);
+      if (!visible) throw new Error('Cannot compare dead-letter removal evidence');
+      const archive = await decodeFocusConflictArchiveRecord(rawArchive, ownerUserId);
+      return filterArchivedFocusDeadLetters(visible, archive);
     } catch (error) {
       this.logger.warn('过滤已归档 Focus 冲突异常', error);
       // Filter failure must retain the source dead-letter material.

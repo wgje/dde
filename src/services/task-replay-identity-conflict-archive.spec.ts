@@ -207,7 +207,8 @@ describe('Task replay identity conflict durable archive', () => {
       retryQueueSupersessions: [reservation],
     })]);
     expect(service.deadLetterQueue()).toEqual([]);
-    expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`)).toBe('[]');
+    await vi.waitFor(() =>
+      expect(localStorage.getItem(`${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerId}`)).toBe('[]'));
   });
 
   it('archives and removes the failed action when the live retry candidate is kept', async () => {

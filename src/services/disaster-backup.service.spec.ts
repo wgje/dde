@@ -1464,6 +1464,50 @@ describe('DisasterBackupService', () => {
     } finally { unregisterExportProvider(); source.storage.reset(); restored?.storage.reset(); }
   });
 
+  it('keeps an ordinary failed operation exportable until a dismissal is durable', async () => {
+    const owner = 'user-1';
+    const source = createArchiveRoundtripHarness(owner);
+    const item: DeadLetterItem = {
+      action: { id: crypto.randomUUID(), operationId: crypto.randomUUID(), type: 'delete',
+        entityType: 'task', entityId: 'task-during-dismissal',
+        payload: { taskId: 'task-during-dismissal', projectId: 'project-1', sourceUserId: owner },
+        timestamp: 1, retryCount: 0, syncState: 'dead_letter' },
+      failedAt: '2026-12-18T00:00:00.000Z', reason: 'network failure',
+    };
+    const exportContext = createLocalBackupServiceContext(
+      [], undefined, undefined, () => owner, [], undefined,
+      [{ provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry }],
+    );
+    const unregister = exportContext.injector.get(RetryQueueMemorySnapshotRegistry).register(
+      exportContext.injector, { id: 'pending-removal-ready' }, () => ({ status: 'ready', items: [] }),
+    );
+    const key = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.' + owner;
+    const remove = source.backup.removeDeadLettersExactly.bind(source.backup);
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const spy = vi.spyOn(source.backup, 'removeDeadLettersExactly').mockImplementationOnce(async (...args) => {
+      await gate;
+      return remove(...args);
+    });
+    try {
+      expect(await source.backup.backupDeadLetters([item], owner)).toBe(true);
+      source.storage.deadLetterQueue.set([item]);
+      localStorage.setItem(key, JSON.stringify([item]));
+      source.storage.dismissDeadLetter(item.action.id, item);
+      expect(source.storage.deadLetterQueue()).toEqual([]);
+      const payload = await exportContext.service.buildLocalPayload([createProject()], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      });
+      expect(payload.localState?.deadLetters).toEqual([item]);
+    } finally {
+      resume();
+      await vi.waitFor(() => expect(localStorage.getItem(key)).toBe('[]'));
+      spy.mockRestore();
+      unregister();
+      source.storage.reset();
+    }
+  });
+
   it('exports both durable Focus conflict representations without re-inflating the live queue', async () => {
     const owner = 'user-1';
     const source = createArchiveRoundtripHarness(owner);
