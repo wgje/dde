@@ -26,7 +26,9 @@ function proxyOptions() {
 
 async function interactAfterLargestContentfulPaint(page) {
   // Chromium stops recording LCP candidates at the first user input.
-  await page.waitForFunction(() => window.__nanoflowSentryObservedLcp === true, null, { timeout: 15_000 });
+  await page.waitForFunction(quietMs => window.__nanoflowWebVitalsReady === true
+    && Number.isFinite(window.__nanoflowLastLcpObservedAt)
+    && performance.now() - window.__nanoflowLastLcpObservedAt >= quietMs, 500, { timeout: 15_000 });
   await page.locator('body').click({ position: { x: 12, y: 12 } });
 }
 
@@ -47,11 +49,15 @@ async function main() {
     await page.addInitScript(() => {
       window.__nanoflowSentryProbeBootstrap = false;
       window.__nanoflowSentryProbeCaptured = false;
-      window.__nanoflowSentryObservedLcp = false;
+      window.__nanoflowWebVitalsReady = false;
+      window.__nanoflowLastLcpObservedAt = null;
+      window.addEventListener('nanoflow:web-vitals-ready', () => {
+        window.__nanoflowWebVitalsReady = true;
+      }, { once: true });
       const observer = new PerformanceObserver(list => {
-        if (!list.getEntries().some(entry => entry.startTime > 0)) return;
-        window.__nanoflowSentryObservedLcp = true;
-        observer.disconnect();
+        if (list.getEntries().some(entry => entry.startTime > 0)) {
+          window.__nanoflowLastLcpObservedAt = performance.now();
+        }
       });
       observer.observe({ type: 'largest-contentful-paint', buffered: true });
       window.addEventListener('nanoflow:bootstrap-complete', () => {
