@@ -6,6 +6,7 @@ import { DockCloudSyncService } from './dock-cloud-sync.service';
 import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
 import { TaskStore, SimpleSyncService, FocusConsoleSyncService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
+import { QueueBackupService } from './queue-backup.service';
 import { AuthService } from './auth.service';
 import { FocusPreferenceService } from './focus-preference.service';
 import { PreferenceService } from './preference.service';
@@ -81,6 +82,8 @@ describe('DockEngineService', () => {
     enqueue: vi.fn(() => crypto.randomUUID()),
     enqueueForOwner: vi.fn().mockResolvedValue('queued-owner-action'),
     enqueueDurablyForOwner: vi.fn().mockResolvedValue('queued-owner-action'),
+    deadLetterQueue: () => [],
+    getActionsForEntity: () => [],
   };
 
   const mockTaskOps = {
@@ -286,6 +289,10 @@ describe('DockEngineService', () => {
     mockLogger.warn.mockClear();
     mockLogger.error.mockClear();
 
+    service = createEngine();
+  });
+
+  function createEngine(): DockEngineService {
     TestBed.configureTestingModule({
       providers: [
         DockEngineService,
@@ -305,8 +312,8 @@ describe('DockEngineService', () => {
       ],
     });
 
-    service = TestBed.inject(DockEngineService);
-  });
+    return TestBed.inject(DockEngineService);
+  }
 
   afterEach(() => {
     TestBed.resetTestingModule();
@@ -756,6 +763,46 @@ describe('DockEngineService', () => {
         operationId: calls[0][1].operationId,
       }),
     ]);
+  });
+
+  it('recovers the exact failed Focus close after rebuilding the engine from its stored snapshot', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    const closedSessionId = service.focusSessionId();
+    const enqueue = mockActionQueue.enqueueDurablyForOwner;
+    enqueue.mockClear();
+    enqueue.mockRejectedValueOnce(new Error('queue write failed'))
+      .mockRejectedValueOnce(new Error('queue write failed again'));
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    expect(enqueue).toHaveBeenCalledTimes(2);
+    const original = structuredClone(enqueue.mock.calls[0][1]);
+    expect(enqueue.mock.calls[1][1]).toEqual(original);
+    const persistence = TestBed.inject(DockSnapshotPersistenceService);
+    const snapshotKey = persistence.localCacheKey('user-1');
+    const { get } = await import('idb-keyval');
+    await expect(get(snapshotKey)).resolves.toMatchObject({
+      focusMode: false,
+      session: { focusSessionId: closedSessionId },
+      localFocusCloseJournal: [{ operationId: original.operationId, record: original.payload.record }],
+    });
+
+    TestBed.resetTestingModule();
+    enqueue.mockClear();
+    service = createEngine();
+    vi.spyOn(TestBed.inject(QueueBackupService), 'readReloadWitness').mockResolvedValue({
+      status: 'verified',
+      actionQueue: { status: 'verified-absent' },
+      deadLetters: { status: 'verified-absent' },
+      focusConflictArchive: null,
+    });
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(service.focusMode()).toBe(false);
+    expect(service.exportSnapshot().session.focusSessionId).toBe(closedSessionId);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith('user-1', original);
+    expect(TestBed.inject(DockSnapshotPersistenceService).getFocusCloseJournals('user-1')).toEqual([]);
+    expect(await get(snapshotKey)).not.toHaveProperty('localFocusCloseJournal');
   });
 
   it('rolls back Focus exit when the durable close snapshot cannot be written', async () => {

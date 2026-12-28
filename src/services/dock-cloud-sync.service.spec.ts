@@ -6,6 +6,7 @@ import { AUTH_CONFIG } from '../config/auth.config';
 import type { DockSnapshot, FocusSessionRecord } from '../models/parking-dock';
 import type { DockFocusCloseJournalEntry } from './dock-snapshot-persistence.service';
 import type { QueuedAction } from './action-queue.types';
+import type { FocusConflictArchiveRecord } from './focus-conflict-archive.helpers';
 import { TIMEOUT_CONFIG } from '../config/timeout.config';
 import {
   makeCallbacks,
@@ -1203,7 +1204,119 @@ describe('DockCloudSyncService', () => {
       expect(queued.operationId).toBe(closeOperationId);
       expect(queued.payload.record).toEqual(prepared.record);
       expect(mockSnapshotPersistence.clearFocusCloseJournal)
-        .toHaveBeenCalledWith(ownerUserId, closeOperationId);
+        .toHaveBeenCalledWith(ownerUserId, closeOperationId, prepared);
+    });
+
+    it('recovers a frozen close after a prolonged queue storage outage without another edit', async () => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = journalEntry(snapshot, secondOperationId, {
+        baseUpdatedAt: undefined,
+        baseOperationId: firstOperationId,
+      });
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockQueueBackup.readReloadWitness.mockResolvedValue({ status: 'error', reason: 'read-error' });
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      mockQueueBackup.readReloadWitness.mockResolvedValue({
+        status: 'verified',
+        actionQueue: { status: 'verified-absent' },
+        deadLetters: { status: 'verified-absent' },
+        focusConflictArchive: null,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+      expect(queuedFocusWrite()).toMatchObject({ operationId: journal.operationId, payload: { record: journal.record } });
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, journal.operationId, journal);
+    });
+
+    it('uses the persisted predecessor binding when another tab updates the journal', async () => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const captured = journalEntry(snapshot, secondOperationId);
+      const prepared = journalEntry(snapshot, secondOperationId, {
+        baseUpdatedAt: undefined, baseOperationId: firstOperationId,
+      });
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([captured]);
+      mockSnapshotPersistence.readFocusCloseJournal.mockResolvedValue(prepared);
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+      expect(queuedFocusWrite()).toMatchObject({ operationId: prepared.operationId, payload: { record: prepared.record } });
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, prepared.operationId, prepared);
+    });
+
+    it.each([false, true])('retries journal retirement after verified conflict resolution (superseded: %s)', async superseded => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = journalEntry(snapshot, secondOperationId);
+      const action = persistedFocusAction({
+        actionId: 'focus-close-dead-letter', operationId: journal.operationId, snapshot, baseUpdatedAt: baseRevision,
+      });
+      action.payload = { record: journal.record, sourceUserId: ownerUserId };
+      const item = { action, failedAt: snapshot.savedAt, reason: 'remote-newer' };
+      const archive: FocusConflictArchiveRecord = {
+        id: 'focus-conflict-archive:' + ownerUserId, kind: 'focus-conflict-archive', schemaVersion: 1, ownerUserId,
+        archives: [{
+          archiveId: 'verified-archive', ownerUserId, decision: 'keep-remote-preserve-local',
+          identityKey: 'identity', actionDigest: 'action-digest', itemDigest: 'item-digest',
+          archivedAt: snapshot.savedAt, item,
+          remoteEvidence: { record: journal.record, readAt: snapshot.savedAt },
+        }],
+      };
+      if (superseded) {
+        archive.archives[0].item = { ...item, action: { ...action, operationId: firstOperationId } };
+        archive.supersededAttempts = [{
+          sourceActionId: action.id, sourceOperationId: journal.operationId,
+          preservedAt: snapshot.savedAt, item, itemDigest: 'verified-superseded-digest',
+        }];
+      }
+      const actionQueue = { status: 'verified-absent' } as const;
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockQueueBackup.readReloadWitness.mockResolvedValue({
+        status: 'verified', actionQueue, deadLetters: { status: 'verified-present', items: [item] },
+        focusConflictArchive: null,
+      });
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).not.toHaveBeenCalled();
+
+      mockQueueBackup.readReloadWitness.mockResolvedValue({
+        status: 'verified', actionQueue, deadLetters: { status: 'verified-absent' }, focusConflictArchive: archive,
+      });
+      mockSnapshotPersistence.clearFocusCloseJournal.mockResolvedValueOnce(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledTimes(2);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenLastCalledWith(ownerUserId, journal.operationId, journal);
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])('retires an equivalent durable close despite a stale in-memory failed row (alternate operation: %s)', async alternate => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = journalEntry(snapshot, secondOperationId);
+      const durable = persistedFocusAction({
+        actionId: 'durable-terminal-action', operationId: alternate ? firstOperationId : journal.operationId, snapshot,
+      });
+      durable.payload = { record: journal.record, sourceUserId: ownerUserId };
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockActionQueue.deadLetterQueue.mockReturnValue([{ action: durable }]);
+      mockQueueBackup.readReloadWitness.mockResolvedValue({
+        status: 'verified', actionQueue: { status: 'verified-present', items: [durable] },
+        deadLetters: { status: 'verified-absent' }, focusConflictArchive: null,
+      });
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledExactlyOnceWith(ownerUserId, journal.operationId, journal);
     });
 
     it('does not synthesize a new close operation from an unjournaled terminal snapshot', async () => {
