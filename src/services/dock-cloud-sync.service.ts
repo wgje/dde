@@ -167,8 +167,8 @@ export class DockCloudSyncService implements OnDestroy {
     }
 
     this.cloudPushScheduler.seedFocusModeBaseline(userId, snapshot);
-    this.setTerminalFocusBaseline(userId, this.terminalFocusFingerprint(snapshot));
     const operationId = this.snapshotPersistence.getRestoredQueueOperation(userId, snapshot);
+    this.setTerminalFocusBaseline(userId, operationId ? this.terminalFocusFingerprint(snapshot) : undefined);
     const sessionId = snapshot.session.focusSessionId;
     const base = snapshot.session.focusSessionBaseUpdatedAt;
     if (operationId && sessionId && base !== undefined) {

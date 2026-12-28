@@ -356,10 +356,11 @@ The disaster backup pairs a matching receipt with the original journal entry in
 inspection-only form. Restoring the snapshot retains both records, and startup
 only reads executable journal entries. When the durable queue contains no matching
 action, stale pending actions in another tab do not override a verified dismissal.
-The background scheduler compares restored and durably queued terminal Focus
-snapshots without the save timestamp or server revision metadata. A metadata-only
-change does not enqueue a new exit. Changed Dock data still uses the normal
-revision check. The explicit close journal keeps its original operation ID.
+The background scheduler compares terminal Focus snapshots without the save
+timestamp or server revision. It uses a confirmed cloud read or a durable queue
+handoff as the comparison baseline. Restored snapshots require their exact queue
+receipt before they qualify. Dock changes continue through the existing revision
+check. The explicit close journal keeps its original operation ID.
 Export filters exact dismissed dead letters
 from the local mirror using the same durable receipts.
 

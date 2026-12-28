@@ -1364,6 +1364,7 @@ describe('DockCloudSyncService', () => {
     it('deduplicates restored terminal snapshots across timestamp and base changes while keeping Dock edits', async () => {
       const restored = focusSnapshot('2026-12-25T11:21:43.000Z');
       service.init(makeCallbacks());
+      mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(firstOperationId);
       service.seedFocusModeBaseline(ownerUserId, restored);
       const refreshed = { ...restored, savedAt: '2026-12-25T11:21:44.000Z',
         session: { ...restored.session, focusSessionBaseUpdatedAt: null } };
@@ -1374,6 +1375,15 @@ describe('DockCloudSyncService', () => {
       service.scheduleCloudPush(ownerUserId, edited);
       await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY);
       expect(queuedFocusWrite().payload.record.snapshot).toEqual(edited);
+    });
+
+    it('keeps restored Dock changes eligible for sync when only the local snapshot was committed', async () => {
+      const restored = { ...focusSnapshot('2026-12-25T11:21:43.000Z'), muteWaitTone: true };
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, restored);
+      service.scheduleCloudPush(ownerUserId, { ...restored, savedAt: '2026-12-25T11:21:44.000Z' });
+      await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY);
+      expect(queuedFocusWrite().payload.record.snapshot.muteWaitTone).toBe(true);
     });
 
     it('does not send a frozen close if another tab has changed its journal since startup', async () => {
