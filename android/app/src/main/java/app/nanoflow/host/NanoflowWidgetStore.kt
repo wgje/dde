@@ -210,7 +210,7 @@ class NanoflowWidgetStore internal constructor(
     true
   }
 
-  suspend fun finalizeBootstrapPayload(payload: WidgetBootstrapPayload, acceptedPushToken: String?) {
+  internal suspend fun finalizeBootstrapPayload(payload: WidgetBootstrapPayload, acceptedPushToken: String?): NanoflowWidgetAuthoritativeRefreshTicket {
     val normalizedWidgetToken = payload.widgetToken.trim().also { require(it.isNotEmpty()) }
     val normalizedInstallationId = payload.installationId.trim().also { require(it.isNotEmpty()) }
     val normalizedDeviceId = payload.deviceId.trim().also { require(it.isNotEmpty()) }
@@ -222,7 +222,7 @@ class NanoflowWidgetStore internal constructor(
     val nonceKey = stringPreferencesKey(pendingBootstrapNonceKey(hostWidgetId))
     val instanceKey = instanceIdKey(hostWidgetId)
     val target = NanoflowWidgetBindingIdentity(normalizedDeviceId, payload.bindingGeneration)
-    bindingMutex.withLock {
+    return bindingMutex.withLock {
       val snapshot = context.widgetDataStore.data.first()
       check(snapshot[instanceKey] == hostInstanceId && snapshot[nonceKey] == payload.bootstrapNonce) {
         "Bootstrap instance or nonce was superseded"
@@ -285,6 +285,7 @@ class NanoflowWidgetStore internal constructor(
         writePendingBootstrapRefresh(prefs, hostWidgetId, target.bindingGeneration)
       }
       processFence.replaceBinding(target)
+      authoritativeRefreshAttempts.issue(target, pending.epoch, hostWidgetId)
     }
   }
   fun readRuntimeSupabaseUrl(): String? = secureTransitionFence.readIfTrusted {

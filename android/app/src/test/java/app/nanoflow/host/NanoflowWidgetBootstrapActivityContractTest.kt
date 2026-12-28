@@ -87,6 +87,15 @@ class NanoflowWidgetBootstrapActivityContractTest {
   }
 
   @Test
+  fun `accepted binding returns without observing network refresh work`() {
+    val outcome = functionBody("private fun handleBootstrapOutcome")
+    val completion = functionBody("private fun handleAcceptedBootstrap")
+    assertTrue(outcome.contains("if (outcome.accepted) {\n          handleAcceptedBootstrap()"))
+    assertTrue(completion.contains("if (!stopped && !isFinishing) returnToWidgetHostSurface()"))
+    assertFalse(source.contains("getWorkInfoByIdLiveData"))
+  }
+
+  @Test
   fun `accepted binding schedules its first refresh from durable consumption`() {
     val consumeIndex = coordinatorSource.indexOf("repository.consumeBootstrapUri(uri)")
     val acceptedIndex = coordinatorSource.indexOf("if (consumption.accepted)")

@@ -392,7 +392,7 @@ describe('minimal Android widget bootstrap entry', () => {
       expect(fake.replace).not.toHaveBeenCalled();
 
       const primary = Array.from(document.querySelectorAll('button'))
-        .find(button => button.textContent?.includes('返回小组件')) as HTMLButtonElement;
+        .find(button => button.textContent?.includes('确认账号')) as HTMLButtonElement;
       primary.click();
       expect(fake.assign).toHaveBeenCalledWith(expectedCallback.callbackIntentUrl);
       expect(fake.replace).not.toHaveBeenCalled();

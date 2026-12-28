@@ -1,10 +1,10 @@
 package app.nanoflow.host
 
+import android.appwidget.AppWidgetManager
 import android.content.Context
 import android.net.Uri
 import java.security.MessageDigest
 import java.util.ArrayDeque
-import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,7 +28,6 @@ internal sealed interface NanoflowWidgetBootstrapOutcome {
     val appWidgetId: Int?,
     val ownerSelected: Boolean = false,
     val ownerRecoveryRequired: Boolean = false,
-    val refreshWorkId: UUID? = null,
   ) : NanoflowWidgetBootstrapOutcome
 
   data class Failed(
@@ -45,14 +44,19 @@ internal data class NanoflowWidgetBootstrapConsumption(
   val bindingGeneration: Int?,
   val ownerSelected: Boolean = false,
   val ownerRecoveryRequired: Boolean = false,
-  val refreshWorkId: UUID? = null,
+  val renderTicket: NanoflowWidgetAuthoritativeRefreshTicket? = null,
 ) {
   companion object {
-    fun accepted(appWidgetId: Int, bindingGeneration: Int): NanoflowWidgetBootstrapConsumption =
+    fun accepted(
+      appWidgetId: Int,
+      bindingGeneration: Int,
+      renderTicket: NanoflowWidgetAuthoritativeRefreshTicket? = null,
+    ): NanoflowWidgetBootstrapConsumption =
       NanoflowWidgetBootstrapConsumption(
         accepted = true,
         appWidgetId = appWidgetId,
         bindingGeneration = bindingGeneration,
+        renderTicket = renderTicket,
       )
 
     fun rejected(): NanoflowWidgetBootstrapConsumption =
@@ -293,7 +297,6 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
           appWidgetId = consumption.appWidgetId,
           ownerSelected = consumption.ownerSelected,
           ownerRecoveryRequired = consumption.ownerRecoveryRequired,
-          refreshWorkId = consumption.refreshWorkId,
         )
         is Failed -> NanoflowWidgetBootstrapOutcome.Failed(
           generation = generation,
@@ -395,15 +398,46 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
         // The binding is committed before delivery, so schedule the first refresh here instead
         // of in the Activity; an Activity/process death must not drop it.
         if (consumption.accepted) {
-          val refreshWorkId = NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(
+          consumption.renderTicket?.let { renderCommittedBinding(appContext, repository, it) }
+          NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(
             appContext,
             consumption.appWidgetId,
             consumption.bindingGeneration,
           )
-          consumption.copy(refreshWorkId = refreshWorkId)
-        } else consumption
+        }
+        consumption
       },
     )
+  }
+
+  private suspend fun renderCommittedBinding(
+    context: Context,
+    repository: NanoflowWidgetRepository,
+    ticket: NanoflowWidgetAuthoritativeRefreshTicket,
+  ) {
+    try {
+      if (!NanoflowWidgetReceiver.hasInstalledWidgets(context, ticket.appWidgetId)) return
+      val manager = AppWidgetManager.getInstance(context)
+      NanoflowWidgetReceiver.renderAndApplyWidget(
+        context,
+        manager,
+        repository,
+        ticket.appWidgetId,
+        authoritativeTicket = ticket,
+        afterApply = {
+          NanoflowWidgetTelemetry.info("widget_bootstrap_local_render_applied", mapOf("appWidgetId" to ticket.appWidgetId))
+          NanoflowWidgetReceiver.notifyActionListsDataChanged(manager, ticket.appWidgetId)
+        },
+      )
+    } catch (error: CancellationException) {
+      throw error
+    } catch (error: Exception) {
+      NanoflowWidgetTelemetry.warn(
+        "widget_bootstrap_local_render_failed",
+        mapOf("appWidgetId" to ticket.appWidgetId),
+        error,
+      )
+    }
   }
 
   private fun bootstrapRequestFingerprint(uri: Uri?): String {

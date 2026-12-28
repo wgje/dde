@@ -117,11 +117,11 @@ describe('DemoWidgetBootstrapPreviewComponent', () => {
   it('从账号确认推进到注册回跳，并在最终确认后收起卡片', async () => {
     const fixture = await create('callback-pending');
     const host = fixture.nativeElement as HTMLElement;
-    button(fixture, '返回小组件').click();
+    button(fixture, '确认账号').click();
     fixture.detectChanges();
     expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')?.textContent)
       .toContain('完成小组件绑定');
-    button(fixture, '返回小组件').click();
+    button(fixture, '返回桌面').click();
     fixture.detectChanges();
     expect(host.querySelector('[data-testid="android-widget-callback-overlay"]')).toBeNull();
     expect(fixture.componentInstance.callbackCalls()).toBe(2);
@@ -137,7 +137,7 @@ describe('DemoWidgetBootstrapPreviewComponent', () => {
   });
 
   it.each([
-    ['返回小组件', '已触发返回小组件', true],
+    ['确认账号', '已触发返回小组件', true],
     ['兼容模式回跳', '已触发兼容模式回跳', true],
     ['暂时留在当前页面', '已暂时留在当前页面', false],
   ] as const)('点击“%s”只更新内存结果', async (label, expected, keepsOverlay) => {

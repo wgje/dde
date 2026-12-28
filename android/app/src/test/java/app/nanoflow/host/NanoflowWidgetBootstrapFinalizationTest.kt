@@ -60,6 +60,24 @@ class NanoflowWidgetBootstrapFinalizationTest {
   }
 
   @Test
+  fun `committed bootstrap can show preparation before the first summary`() = runBlocking {
+    val store = newStore()
+    store.persistInstanceId(HOST_ID, "instance-a")
+    val nonce = store.issueBootstrapNonce(HOST_ID, null)
+    val ticket = store.finalizeBootstrapPayload(payload("instance-a", nonce), acceptedPushToken = null)
+    val repository = NanoflowWidgetRepository(context, store)
+
+    val model = assertNotNull(repository.buildAuthoritativeRenderModel(HOST_ID, ticket))
+    assertEquals(context.getString(R.string.nanoflow_widget_sync_ready_title), model.title)
+    assertEquals(false, model.showSetup)
+    assertNull(store.readSummary(HOST_ID))
+    assertEquals(HOST_ID, NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().single().appWidgetId)
+
+    store.clearBindingState()
+    assertNull(repository.buildAuthoritativeRenderModel(HOST_ID, ticket))
+  }
+
+  @Test
   fun `pending refresh marker survives until its exact binding generation clears it`() = runBlocking {
     val store = newStore()
     store.persistInstanceId(HOST_ID, "instance-a")

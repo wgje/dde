@@ -588,7 +588,7 @@ class NanoflowWidgetRepository internal constructor(
       return NanoflowWidgetBootstrapConsumption.rejected()
     }
 
-    store.finalizeBootstrapPayload(payload, pendingBootstrap.requestedPushToken)
+    val renderTicket = store.finalizeBootstrapPayload(payload, pendingBootstrap.requestedPushToken)
     emitBootstrapCallbackAccepted(
       callbackPhase,
       hostWidgetId,
@@ -598,7 +598,7 @@ class NanoflowWidgetRepository internal constructor(
         "instanceId" to NanoflowWidgetTelemetry.redactId(localInstanceId),
       ),
     )
-    return NanoflowWidgetBootstrapConsumption.accepted(hostWidgetId, payload.bindingGeneration)
+    return NanoflowWidgetBootstrapConsumption.accepted(hostWidgetId, payload.bindingGeneration, renderTicket)
   }
 
   suspend fun rememberPushToken(pushToken: String): Boolean {
