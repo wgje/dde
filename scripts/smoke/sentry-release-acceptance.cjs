@@ -24,6 +24,12 @@ function proxyOptions() {
   return { server, ...(bypass ? { bypass } : {}) };
 }
 
+async function interactAfterLargestContentfulPaint(page) {
+  // Chromium stops recording LCP candidates at the first user input.
+  await page.waitForFunction(() => window.__nanoflowSentryObservedLcp === true, null, { timeout: 15_000 });
+  await page.locator('body').click({ position: { x: 12, y: 12 } });
+}
+
 async function main() {
   const origin = readArg('origin').replace(/\/$/, '');
   const nonce = readArg('nonce').trim().toLowerCase();
@@ -41,6 +47,13 @@ async function main() {
     await page.addInitScript(() => {
       window.__nanoflowSentryProbeBootstrap = false;
       window.__nanoflowSentryProbeCaptured = false;
+      window.__nanoflowSentryObservedLcp = false;
+      const observer = new PerformanceObserver(list => {
+        if (!list.getEntries().some(entry => entry.startTime > 0)) return;
+        window.__nanoflowSentryObservedLcp = true;
+        observer.disconnect();
+      });
+      observer.observe({ type: 'largest-contentful-paint', buffered: true });
       window.addEventListener('nanoflow:bootstrap-complete', () => {
         window.__nanoflowSentryProbeBootstrap = true;
       }, { once: true });
@@ -59,7 +72,7 @@ async function main() {
       if (sampleIndex === 0) {
         await page.waitForFunction(() => window.__nanoflowSentryProbeCaptured === true, null, { timeout: 60_000 });
       }
-      await page.locator('body').click({ position: { x: 12, y: 12 } });
+      await interactAfterLargestContentfulPaint(page);
       await page.evaluate(() => {
         const shift = document.createElement('div');
         shift.setAttribute('aria-hidden', 'true');
@@ -92,6 +105,8 @@ async function main() {
     await browser.close();
   }
 }
+
+module.exports = { interactAfterLargestContentfulPaint };
 
 if (require.main === module) {
   main().catch((error) => {

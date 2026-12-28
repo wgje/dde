@@ -10,6 +10,7 @@ const {
   columnsToRecords,
   verifySentryReleaseQuality,
 } = require('../../../scripts/verify-sentry-release-quality.cjs');
+const { interactAfterLargestContentfulPaint } = require('../../../scripts/smoke/sentry-release-acceptance.cjs');
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
 const SHA = '1234567890abcdef1234567890abcdef12345678';
@@ -465,6 +466,23 @@ describe('verifySentryReleaseQuality', () => {
     await expect(verifySentryReleaseQuality(fixture.overrides))
       .rejects.toThrow(/build receipt is missing/i);
   });
+  it('waits for an LCP candidate before the interaction that ends LCP observation', async () => {
+    let paint!: () => void;
+    const click = vi.fn();
+    const page = {
+      waitForFunction: vi.fn(() => new Promise<void>(resolve => { paint = resolve; })),
+      locator: vi.fn(() => ({ click })),
+    };
+    const interaction = interactAfterLargestContentfulPaint(page);
+    expect(click).not.toHaveBeenCalled();
+    paint();
+    await interaction;
+    expect(click).toHaveBeenCalledOnce();
+    page.waitForFunction.mockRejectedValueOnce(new Error('no LCP candidate'));
+    await expect(interactAfterLargestContentfulPaint(page)).rejects.toThrow('no LCP candidate');
+    expect(click).toHaveBeenCalledOnce();
+  });
+
   it('wires attribution, private upload, deployment probes, verification, and receipts in deployment order', () => {
     const workflow = fs.readFileSync(
       path.join(repoRoot, '.github/workflows/deploy-cloudflare-pages.yml'), 'utf8',
