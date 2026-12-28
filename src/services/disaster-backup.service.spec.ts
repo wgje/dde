@@ -69,6 +69,7 @@ import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.
 import { focusConflictItem, focusRemoteEvidence } from './queue-backup-focus-conflict-archive.spec-helpers';
 import type { BackupData } from '../../supabase/functions/_shared/backup-utils';
 import { canonicalProjects, canonicalize } from './local-reload-checkpoint.helpers';
+import { restoreDockSnapshotRestoreSnapshot } from './data-safety-indexeddb-local-state-snapshot.helpers';
 import {
   TASK_CONFLICT_EVIDENCE_MARKER,
   TASK_CONFLICT_EVIDENCE_PENDING_CODE,
@@ -681,6 +682,52 @@ describe('DisasterBackupService', () => {
     expect(payload.localState?.dockSnapshot).toEqual(expect.objectContaining({
       localStorage: rawSnapshot,
     }));
+  });
+
+  it('roundtrips the pending Focus close journal with a newer working snapshot', async () => {
+    const owner = 'user-1';
+    const key = 'nanoflow.focus-session.v5.' + owner;
+    const template = focusConflictItem(owner, 'pending-close-export').action.payload as FocusSessionPayload;
+    const sessionId = crypto.randomUUID();
+    const endedAt = '2026-12-27T09:10:00.000Z';
+    const terminal = {
+      ...template.record.snapshot,
+      savedAt: endedAt,
+      focusMode: false,
+      session: {
+        ...template.record.snapshot.session,
+        focusSessionId: sessionId,
+        focusSessionStartedAt: Date.parse(template.record.startedAt),
+        focusSessionEndedAt: Date.parse(endedAt),
+      },
+    };
+    const journal = [{
+      ownerUserId: owner, sessionId, operationId: crypto.randomUUID(),
+      record: { ...template.record, id: sessionId, endedAt, updatedAt: endedAt, snapshot: terminal },
+    }];
+    const activeId = crypto.randomUUID();
+    const working = {
+      ...template.record.snapshot,
+      savedAt: '2026-12-27T09:15:00.000Z',
+      session: { ...template.record.snapshot.session, focusSessionId: activeId },
+      localFocusCloseJournal: journal,
+    };
+    await setKeyvalValue(key, working);
+
+    const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const exported = (JSON.parse(await blob.text()) as BackupData).localState?.dockSnapshot;
+    expect(exported?.indexedDb).toMatchObject({ localFocusCloseJournal: journal });
+    await clearKeyvalStore();
+    await restoreDockSnapshotRestoreSnapshot(owner, {
+      present: true,
+      localStorage: exported?.localStorage ?? null,
+      indexedDb: exported?.indexedDb as Record<string, unknown>,
+    });
+    expect(await getKeyvalValue(key)).toMatchObject({
+      session: { focusSessionId: activeId }, localFocusCloseJournal: journal,
+    });
   });
 
   it('exports current-owner external source links and excludes foreign-owner links', async () => {
@@ -1417,6 +1464,56 @@ describe('DisasterBackupService', () => {
     } finally { unregisterExportProvider(); source.storage.reset(); restored?.storage.reset(); }
   });
 
+  it('keeps an ordinary failed operation exportable until a dismissal is durable', async () => {
+    const owner = 'user-1';
+    const source = createArchiveRoundtripHarness(owner);
+    const item: DeadLetterItem = {
+      action: { id: crypto.randomUUID(), operationId: crypto.randomUUID(), type: 'delete',
+        entityType: 'task', entityId: 'task-during-dismissal',
+        payload: { taskId: 'task-during-dismissal', projectId: 'project-1', sourceUserId: owner },
+        timestamp: 1, retryCount: 0, syncState: 'dead_letter' },
+      failedAt: '2026-12-18T00:00:00.000Z', reason: 'network failure',
+    };
+    const mirrorOnly = { ...item, reason: 'another failure with the same operation ID' };
+    const exportContext = createLocalBackupServiceContext(
+      [], undefined, undefined, () => owner, [], undefined,
+      [{ provide: RetryQueueMemorySnapshotRegistry, useClass: RetryQueueMemorySnapshotRegistry }],
+    );
+    const unregister = exportContext.injector.get(RetryQueueMemorySnapshotRegistry).register(
+      exportContext.injector, { id: 'pending-removal-ready' }, () => ({ status: 'ready', items: [] }),
+    );
+    const key = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.' + owner;
+    const remove = source.backup.removeDeadLettersExactly.bind(source.backup);
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const spy = vi.spyOn(source.backup, 'removeDeadLettersExactly').mockImplementationOnce(async (...args) => {
+      await gate;
+      return remove(...args);
+    });
+    try {
+      expect(await source.backup.backupDeadLetters([item], owner)).toBe(true);
+      source.storage.deadLetterQueue.set([item]);
+      localStorage.setItem(key, JSON.stringify([item, mirrorOnly]));
+      source.storage.dismissDeadLetter(item.action.id, item);
+      expect(source.storage.deadLetterQueue()).toEqual([]);
+      const payload = await exportContext.service.buildLocalPayload([createProject()], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      });
+      expect(payload.localState?.deadLetters).toEqual(expect.arrayContaining([item, mirrorOnly]));
+      resume();
+      await vi.waitFor(() => expect(JSON.parse(localStorage.getItem(key)!)).toEqual([mirrorOnly]));
+      const after = await exportContext.service.buildLocalPayload([createProject()], {
+        autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+      });
+      expect(after.localState?.deadLetters).toEqual([mirrorOnly]);
+    } finally {
+      resume();
+      spy.mockRestore();
+      unregister();
+      source.storage.reset();
+    }
+  });
+
   it('exports both durable Focus conflict representations without re-inflating the live queue', async () => {
     const owner = 'user-1';
     const source = createArchiveRoundtripHarness(owner);
@@ -1493,22 +1590,27 @@ describe('DisasterBackupService', () => {
     unrelated.action.id = '77777777-7777-4777-8777-777777777777';
     unrelated.action.operationId = '66666666-6666-4666-8666-666666666666';
     unrelated.action.timestamp = Date.parse('2026-12-01T10:20:00Z');
+    const wireUnrelated = JSON.parse(JSON.stringify(unrelated)) as DeadLetterItem;
     const conflictRecord = { projectId: project.id, ownerUserId: owner, localProject: structuredClone(project),
       localVersion: project.version ?? 1, reason: 'version_mismatch' as const, conflictedAt: '2026-12-01T10:10:00Z',
       remoteProject: undefined, pendingTaskDeleteIds: undefined, pendingTaskDeleteBaseUpdatedAtMap: undefined };
     const originalFingerprint = createProjectConflictRecordFingerprint(conflictRecord);
     try {
-      await source.backup.backupDeadLetters([failed, unrelated], owner);
-      source.storage.deadLetterQueue.set([failed, unrelated]);
+      await source.backup.backupDeadLetters([failed, unrelated, wireUnrelated], owner);
+      source.storage.deadLetterQueue.set([failed, wireUnrelated]);
       source.storage.deadLetterSize.set(2);
       expect(await source.storage.settleResolvedProjectDeadLetters({ ownerUserId: owner, projectId: project.id,
         actionId: '55555555-5555-4555-8555-555555555555', operationId: '44444444-4444-4444-8444-444444444444',
         payloadDigest: 'resolved-project-payload', conflictRecord,
         conflictFingerprint: originalFingerprint,
       }, () => true)).toBe(true);
-      const { blob } = await exportContext.service.buildLocalBlob([project], {
+      expect(source.storage.deadLetterQueue()).toEqual([wireUnrelated]);
+      expect(source.storage.deadLetterSize()).toBe(1);
+      const { payload, blob } = await exportContext.service.buildLocalBlob([project], {
         autoBackupEnabled: false, autoBackupIntervalMs: 900000,
       });
+      expect((payload.localState?.deadLetters ?? []).map(canonicalizePersistedValue).sort())
+        .toEqual([unrelated, wireUnrelated].map(canonicalizePersistedValue).sort());
       const backup = JSON.parse(await blob.text()) as BackupData;
       expect(backup.localState?.retryQueueCoverage).toMatchObject({
         schemaVersion: 2,

@@ -119,6 +119,48 @@ export function registerDockCloudSyncEnqueueSpecs(context: DockCloudSyncEnqueueS
       expect(calls[1][1]).toEqual(calls[0][1]);
     });
 
+    it('refuses to attach a terminal journal to a different in-flight operation', async () => {
+      const service = context.getService();
+      service.init(context.makeCallbacks());
+      let resolveWrite!: (value: string) => void;
+      const write = new Promise<string>(resolve => { resolveWrite = resolve; });
+      vi.mocked(context.mockActionQueue.enqueueDurablyForOwner).mockReturnValueOnce(write);
+      const base = context.makeSnapshot();
+      const endedAt = Date.now();
+      const snapshot = {
+        ...base,
+        focusMode: false,
+        session: {
+          ...base.session,
+          focusSessionId: 'session-identity-mismatch',
+          focusSessionStartedAt: endedAt - 60_000,
+          focusSessionEndedAt: endedAt,
+          focusSessionBaseUpdatedAt: null,
+        },
+      };
+      const first = service.enqueueFocusSessionSync('user-1', snapshot);
+      const journal = {
+        ownerUserId: 'user-1',
+        sessionId: 'session-identity-mismatch',
+        operationId: crypto.randomUUID(),
+        record: {
+          id: 'session-identity-mismatch',
+          userId: 'user-1',
+          startedAt: new Date(endedAt - 60_000).toISOString(),
+          endedAt: new Date(endedAt).toISOString(),
+          snapshot,
+          updatedAt: snapshot.savedAt,
+          baseUpdatedAt: null,
+        },
+      };
+
+      await expect(service.enqueuePersistedFocusClose('user-1', snapshot, journal)).resolves.toBe(false);
+      expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+
+      resolveWrite('durable-first-operation');
+      await expect(first).resolves.toBe(true);
+    });
+
     it('durable 入队失败后应允许相同 focus 快照再次入队', async () => {
       const service = context.getService();
       service.init(context.makeCallbacks());

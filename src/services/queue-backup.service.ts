@@ -1,5 +1,5 @@
 import type { ProjectConflictResolutionSettlementInput } from './project-conflict-resolution-settlement.helpers';
-import { filterArchivedFocusActions } from './focus-conflict-archive-queue.helpers';
+import { filterArchivedFocusActions, filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import {
   normalizeQueuedActionId,
   normalizeQueuedActionOperationId,
@@ -17,7 +17,7 @@ import {
 import { Injectable, inject } from '@angular/core';
 import { LoggerService } from './logger.service';
 import { archiveFocusConflictInDatabase, archiveResolvedProjectConflictsInDatabase, archiveTaskReplayIdentityConflictInDatabase,
-  backupDeadLettersWithFocusArchives, filterArchivedFocusConflictsInDatabase, decodeFocusConflictArchiveRecord,
+  backupDeadLettersWithFocusArchives, decodeFocusConflictArchiveRecord,
   getFocusConflictArchiveRecordId, readFocusConflictArchivesInDatabase, readTaskReplayIdentityConflictArchivesInDatabase,
   type FocusConflictArchive, type FocusConflictArchiveRecord, type FocusConflictArchiveResult, type FocusConflictLocalReplacement,
   type FocusConflictRemoteEvidence, type ProjectConflictResolutionArchiveResult,
@@ -312,6 +312,7 @@ export type QueueBackupReloadWitnessRead =
       status: 'verified';
       actionQueue: QueueBackupReloadWitnessEntry<QueuedAction>;
       deadLetters: QueueBackupReloadWitnessEntry<DeadLetterItem>;
+      focusConflictArchive?: FocusConflictArchiveRecord | null;
     }
   | {
       status: 'error';
@@ -605,7 +606,15 @@ export class QueueBackupService {
     let db: IDBDatabase | undefined;
     try {
       db = await this.openQueueBackupDb();
-      return await filterArchivedFocusConflictsInDatabase(db, this.focusArchiveStoreOptions(ownerUserId), items);
+      const archiveId = getFocusConflictArchiveRecordId(ownerUserId);
+      const removalId = this.getDeadLetterRemovalRecordId(ownerUserId);
+      const [rawArchive, rawRemovals] = await this.readQueueBackupStoreValues(db, [archiveId, removalId]);
+      const removed = readDeadLetterRemovalDigests(rawRemovals, removalId, ownerUserId);
+      if (!removed) throw new Error('Invalid dead-letter removal evidence');
+      const visible = filterDeadLettersByRemovals(ownerUserId, items, removed);
+      if (!visible) throw new Error('Cannot compare dead-letter removal evidence');
+      const archive = await decodeFocusConflictArchiveRecord(rawArchive, ownerUserId);
+      return filterArchivedFocusDeadLetters(visible, archive);
     } catch (error) {
       this.logger.warn('过滤已归档 Focus 冲突异常', error);
       // Filter failure must retain the source dead-letter material.
@@ -2336,7 +2345,10 @@ export class QueueBackupService {
    * A missing IndexedDB API, read failure, malformed record, legacy evidence or a record
    * carrying another owner never collapses to an empty array.
    */
-  async readReloadWitness(ownerUserId: string): Promise<QueueBackupReloadWitnessRead> {
+  async readReloadWitness(
+    ownerUserId: string,
+    includeFocusArchive = false,
+  ): Promise<QueueBackupReloadWitnessRead> {
     if (!ownerUserId || typeof indexedDB === 'undefined') {
       return { status: 'error', reason: 'indexeddb-unavailable' };
     }
@@ -2346,12 +2358,13 @@ export class QueueBackupService {
       const deadLetterRecordId = this.getDeadLetterBackupRecordId(ownerUserId);
       const removalRecordId = this.getDeadLetterRemovalRecordId(ownerUserId);
       db = await this.openQueueBackupDb();
-      const [queueValue, legacyValue, deadLetterValue, removalValue] =
+      const [queueValue, legacyValue, deadLetterValue, removalValue, archiveValue] =
         await this.readQueueBackupStoreValues(db, [
           queueRecordId,
           LEGACY_QUEUE_BACKUP_RECORD_ID,
           deadLetterRecordId,
           removalRecordId,
+          ...(includeFocusArchive ? [getFocusConflictArchiveRecordId(ownerUserId)] : []),
         ]);
       if (legacyValue !== undefined) return { status: 'legacy-ambiguous' };
       if (this.hasForeignOwnerRecord(queueValue, queueRecordId, ownerUserId)
@@ -2366,7 +2379,11 @@ export class QueueBackupService {
       if (actionQueue === null || deadLetters === null) {
         return { status: 'error', reason: 'corrupt-record' };
       }
-      return { status: 'verified', actionQueue, deadLetters };
+      const focusConflictArchive = includeFocusArchive
+        ? await decodeFocusConflictArchiveRecord(archiveValue, ownerUserId)
+        : undefined;
+      return { status: 'verified', actionQueue, deadLetters,
+        ...(includeFocusArchive ? { focusConflictArchive } : {}) };
     } catch (error) {
       this.logger.warn('IndexedDB strict reload witness read failed', error);
       return { status: 'error', reason: 'read-error' };

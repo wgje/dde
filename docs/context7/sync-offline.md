@@ -60,13 +60,15 @@ one persisted fact. Raw representations remain preserved for inspection and
 export; different reasons, payloads, operation identities, or other concrete
 values still fail closed as ambiguity.
 
-After a Focus conflict archive is persisted, merging durable survivors back into
-the live queue and localStorage mirror uses that JSON-shaped comparison
-signature. The projection keeps one representation of each equivalent business
-fact, while IndexedDB retains both raw representations for export and audit.
-Archiving one conflict therefore cannot re-inflate the visible count with a
-second representation of an unrelated unarchived conflict; differing payload,
-reason, or operation identity remains distinct and fails closed on ambiguity.
+The live queue and localStorage mirror use the JSON-shaped comparison when
+merging survivors after Focus, project, or task replay conflict settlement.
+IndexedDB retains exact raw representations for export and audit. Startup
+reconciliation checks both the mirror and the durable rows against archive
+evidence before publishing the combined view. The Focus settlement also filters
+its earlier durable readback against the latest verified archive, including
+entries added by a peer tab. Differing payloads, failure reasons, and operation
+identities remain visible as separate evidence. Their shared identity never
+authorizes an ambiguous replay.
 
 ## Retry queue fallback proof and pressure readback
 
@@ -331,6 +333,18 @@ Focus exit identity must use the original shared session ID. The exit snapshot r
 
 ## Focus snapshots: unknown version evidence
 
+The Focus exit candidate saves the terminal snapshot and its operation in the
+same owner-scoped IndexedDB record. A later working snapshot carries the pending
+close forward. Recovery reuses the stored operation ID, end time and revision
+evidence. A successful local enqueue hands responsibility to ActionQueue. Cloud
+confirmation still follows the ordinary receipt and conflict handling. The
+disaster backup test checks that a newer working snapshot and the older pending
+close survive export and restore together. Startup keeps the owner journal even
+when the legacy shadow wins snapshot selection. Unknown or conflicting journal
+records remain available in backup. Recovery reads the durable queue, dead
+letters and archive in one owner-scoped IndexedDB transaction. An unreadable
+archive defers the frozen close for a later retry.
+
 Focus snapshot business time and database arrival/cursor time are distinct. Automatic pull uses explicit valid session_state.savedAt and consistent ended_at evidence; missing or contradictory evidence is not permission to replace local state. Do not manufacture savedAt from server updated_at.
 
 The RPC status reconciliation-pending represents insufficient/conflicting logical-version evidence, not applied, unauthorized or a confirmed newer remote business snapshot. FocusConsoleSyncService returns a retryable deferred failure with reason focus-snapshot-reconciliation-pending and the original operation ID. Keep the original payload and queue entry, audit the unknown decision, and retain export/replay capability. Never add a fresh timestamp or current server CAS to an old queued payload automatically.
@@ -398,6 +412,10 @@ An explicit local or mixed conflict decision creates one new write intent from t
 `hasTerminalConflicts` crosses task batch, batch executor and flight coordination into ActionQueue. A parent action stops ordinary failure retries only after durable conflict capture; an unavailable store or incomplete mixed-batch handoff defers without consuming the failure budget. A later successor keeps its own command payload, deletion intent and operation identity. Central notification follows durable capture and the pending-conflict lifecycle; a failed save must never announce that evidence reached the conflict center.
 
 Project conflict settlement archives only historical failed intentions whose owner, project, original complete snapshot and deletion intent are proven superseded by the completed decision. The archive retains the original failure and resolution evidence, is distinct from remote acknowledgement, and participates in full queue backup/restore. Unproven records remain inspectable; digest, clone or storage errors must preserve a retryable handoff. Merge durable and mirror/runtime sources before selecting archive candidates, and use compare-and-write so a concurrent update is not overwritten.
+
+Startup reconciles dead letters against both the owner archive and exact removal receipts. This prevents another tab from restoring a failed row after a retry or dismissal. A different payload or failure record remains inspectable.
+
+Retry, dismissal, and clearing update the shared mirror after the owner-scoped removal commits. Publication removes the observed failure from the latest mirror and preserves other entries, including failures that exist only in the mirror. Backup export can still capture the original failure while the removal is pending.
 
 Manual project retry reads the resolution archive and pending queue in one owner-scoped write transaction, using an archive seal prepared outside that transaction. It distinguishes archived, unmatched and identity-conflict outcomes: only unmatched intent can be re-enqueued; a changed payload under the same action/operation identity remains inspectable and cannot be retried as that original operation. A safety export with this ambiguity retains both payloads and archive evidence with `metadata.restorePolicy: 'inspect-only'`; public restore rejects it before writes, and strict replay identity checks remain unchanged.
 

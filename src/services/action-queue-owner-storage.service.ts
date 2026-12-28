@@ -12,7 +12,9 @@ import { LoggerService } from './logger.service';
 import { ToastService } from './toast.service';
 import { trackLocalBackupUiRestoreWriterPromise } from './local-backup-ui-restore-writer-quiescence-tracker';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
-import { dedupeExactPersistedValues } from './action-queue-identity.helpers';
+import { canonicalizePersistedValue, dedupeExactPersistedValues } from './action-queue-identity.helpers';
+import { mergeFocusConflictArchiveProjection } from './focus-conflict-archive-projection.helpers';
+import { removeObservedDeadLetters } from './action-queue-storage-dead-letter-transition.helpers';
 import {
   getAccessibleLocalStorage,
   LOCAL_QUEUE_CONFIG,
@@ -718,12 +720,15 @@ export class ActionQueueOwnerStorageService {
   private async filterArchivedFocusConflictDeadLetters(
     ownerUserId: string,
     items: DeadLetterItem[],
+    requireEvidence = false,
   ): Promise<DeadLetterItem[]> {
     const filter = (this.queueBackup as QueueBackupService & {
       filterArchivedFocusConflictDeadLetters?: (owner: string, values: DeadLetterItem[]) => Promise<DeadLetterItem[] | null>;
     }).filterArchivedFocusConflictDeadLetters;
     if (typeof filter !== 'function') return items;
-    return (await filter.call(this.queueBackup, ownerUserId, items)) ?? items;
+    const visible = await filter.call(this.queueBackup, ownerUserId, items);
+    if (visible === null && requireEvidence) throw new Error('Dead-letter projection is unverified');
+    return visible ?? items;
   }
 
   private async loadAndPublishArchivedDeadLetters(
@@ -788,24 +793,31 @@ export class ActionQueueOwnerStorageService {
   ): Promise<OwnerStorageRestoreOutcome> {
     try {
       const backupDeadLetters = await this.queueBackup.restoreDeadLetters(ownerUserId);
-      if (!backupDeadLetters || backupDeadLetters.length === 0) return 'ready';
-      let visibleDeadLetters = backupDeadLetters;
-      try {
-        visibleDeadLetters = (await this.filterArchivedFocusConflictDeadLetters(ownerUserId, backupDeadLetters))
-          ?? backupDeadLetters;
-      } catch (error) {
-        this.logger.warn('读取 Focus 冲突归档失败，合并原始死信备份', { error });
+      if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) return 'stale';
+      if (!backupDeadLetters) return 'ready';
+      const restored = extractRestorableDeadLetters(backupDeadLetters, ownerUserId,
+        item => this.resolveDeadLetterOwnerUserId(item));
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        const mirror = this.readDeadLetterSnapshotStrictForEvidence(ownerUserId);
+        const mirrorSignature = canonicalizePersistedValue(mirror);
+        const current = runtime.deadLetterQueue();
+        const currentSignature = canonicalizePersistedValue(current);
+        const visible = await this.filterArchivedFocusConflictDeadLetters(ownerUserId,
+          mergeFocusConflictArchiveProjection([...current, ...mirror], restored), true);
+        if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
+          return 'stale';
+        }
+        if (canonicalizePersistedValue(this.readDeadLetterSnapshotStrictForEvidence(ownerUserId)) !== mirrorSignature
+          || canonicalizePersistedValue(runtime.deadLetterQueue()) !== currentSignature) continue;
+        if (persistRestoredSnapshot && canonicalizePersistedValue(visible) !== mirrorSignature
+          && !this.saveDeadLetterSnapshotForOwner(ownerUserId, visible)) {
+          runtime.freezeQueueWrites('storage_failure');
+          runtime.triggerStorageFailureEscapeMode();
+        }
+        this.publishLoadedDeadLetters(visible, runtime, false);
+        return 'ready';
       }
-      if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
-        return 'stale';
-      }
-      const restoredCount = this.restoreDeadLettersFromBackupItems(
-        ownerUserId, visibleDeadLetters, runtime, persistRestoredSnapshot,
-      );
-      if (restoredCount > 0) {
-        this.toast.info('死信队列恢复', `从备用存储恢复了 ${restoredCount} 个失败操作`);
-      }
-      return 'ready';
+      return 'stale';
     } catch (error) {
       if (!this.isDeadLetterRestoreCurrent(ownerUserId, restoreGeneration, getCurrentRestoreGeneration)) {
         return 'stale';
@@ -847,13 +859,17 @@ export class ActionQueueOwnerStorageService {
         }
         return 'ready';
       }
-      const restoredCount = this.restoreDeadLettersFromBackupItems(
-        ownerUserId, visibleDeadLetters, runtime, persistRestoredSnapshot,
-      );
-      if (restoredCount > 0) {
-        this.toast.info('死信队列恢复', `从备用存储恢复了 ${restoredCount} 个失败操作`);
+      const restored = extractRestorableDeadLetters(visibleDeadLetters, ownerUserId,
+        item => this.resolveDeadLetterOwnerUserId(item));
+      const visible = mergeFocusConflictArchiveProjection(runtime.deadLetterQueue(), restored);
+      if (restored.length === 0) return 'ready';
+      if (persistRestoredSnapshot && !this.saveDeadLetterSnapshotForOwner(ownerUserId, visible)) {
+        runtime.freezeQueueWrites('storage_failure');
+        runtime.triggerStorageFailureEscapeMode();
+      } else {
         runtime.clearQueueFreeze();
       }
+      this.publishLoadedDeadLetters(visible, runtime, false);
       return 'ready';
     } catch (error: unknown) {
       if (restoreGeneration !== getCurrentRestoreGeneration()
@@ -987,8 +1003,13 @@ export class ActionQueueOwnerStorageService {
         () => this.queueBackup.removeDeadLettersExactly(observed, ownerUserId));
       if (committed === null) return null;
       try {
-        if (typeof localStorage !== 'undefined') writeOwnerScopedLocalStorageValue(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY,
-          ownerUserId, committed, (key, owner) => this.getScopedStorageKey(key, owner));
+        if (typeof localStorage !== 'undefined') {
+          // The shared mirror can contain newer or mirror-only failures. Apply only the proven removal.
+          const mirror = this.readDeadLetterSnapshotStrictForEvidence(ownerUserId);
+          writeOwnerScopedLocalStorageValue(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY,
+            ownerUserId, removeObservedDeadLetters(mirror, observed, ownerUserId),
+            (key, owner) => this.getScopedStorageKey(key, owner));
+        }
       } catch (error) {
         this.logger.warn('死信已持久移除，本地镜像更新失败', { ownerUserId, error });
       }

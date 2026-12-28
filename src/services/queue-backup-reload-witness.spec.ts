@@ -133,6 +133,16 @@ describe('QueueBackup strict reload witness', () => {
     });
   });
 
+  it('distinguishes verified absence of a Focus archive from an unreadable archive', async () => {
+    const service = createQueueBackupService();
+    await expect(service.readReloadWitness(OWNER, true)).resolves.toMatchObject({
+      status: 'verified', focusConflictArchive: null,
+    });
+    await putQueueBackupRecord({ id: service.getFocusConflictArchiveRecordId(OWNER), schemaVersion: 999 });
+    await expect(service.readReloadWitness(OWNER, true)).resolves.toMatchObject({ status: 'error' });
+    await expect(service.readReloadWitness(OWNER)).resolves.toMatchObject({ status: 'verified' });
+  });
+
   it('keeps verified present records distinct from verified absence', async () => {
     const service = createQueueBackupService();
     await putQueueBackupRecord({
@@ -147,6 +157,27 @@ describe('QueueBackup strict reload witness', () => {
       actionQueue: { status: 'verified-present', items: [] },
       deadLetters: { status: 'verified-absent' },
     });
+  });
+
+  it('projects durable removals over stale display rows while preserving different failure evidence', async () => {
+    const service = createQueueBackupService();
+    const removed: DeadLetterItem = {
+      action: {
+        id: 'failed-operation', operationId: '00000000-0000-4000-8000-000000000019',
+        type: 'delete', entityType: 'task', entityId: 'task-1',
+        payload: { projectId: 'project-1', taskId: 'task-1', sourceUserId: OWNER },
+        timestamp: 1, retryCount: 0, syncState: 'dead_letter',
+      },
+      failedAt: '2026-12-18T00:00:00.000Z', reason: 'first failure',
+    };
+    const newer = { ...removed, reason: 'newer failure evidence' };
+    await putQueueBackupRecord({
+      id: service.getDeadLetterBackupRecordId(OWNER), ownerUserId: OWNER,
+      deadLetters: [removed, newer], savedAt: removed.failedAt,
+    });
+    await expect(service.removeDeadLettersExactly([removed], OWNER)).resolves.toEqual([newer]);
+
+    await expect(service.filterArchivedFocusConflictDeadLetters(OWNER, [removed, newer])).resolves.toEqual([newer]);
   });
 
   it('classifies corrupt owner records as error instead of verified absence', async () => {

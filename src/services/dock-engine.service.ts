@@ -846,10 +846,23 @@ export class DockEngineService {
     const savedAt = new Date().toISOString();
     this.snapshotSavedAt.set(savedAt);
     const snapshot = this.buildDockSnapshotForImmediatePersist(entries, savedAt, overrides);
-    const persisted = await this.snapshotPersistence.persistImmediateSnapshot(() => snapshot, userId);
-    // Capture the close before a new session can replace the ordinary debounced snapshot.
-    if (persisted && focusClose) await this.cloudSync.enqueuePersistedFocusClose(userId, snapshot);
-    return persisted;
+    const closeJournal = focusClose
+      ? this.cloudSync.preparePersistedFocusClose(userId, snapshot)
+      : null;
+    if (focusClose && userId !== AUTH_CONFIG.LOCAL_MODE_USER_ID && !closeJournal) return false;
+    const persisted = await this.snapshotPersistence.persistImmediateSnapshot(
+      () => snapshot,
+      userId,
+      closeJournal ?? undefined,
+    );
+    if (!persisted || !focusClose || userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) return persisted;
+    // Capture the exact terminal operation before a replacement session can replace the snapshot.
+    const queued = await this.cloudSync.enqueuePersistedFocusClose(
+      userId,
+      snapshot,
+      closeJournal ?? undefined,
+    );
+    return queued || closeJournal !== null;
   }
 
   private buildDockSnapshotForImmediatePersist(

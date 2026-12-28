@@ -1,11 +1,11 @@
 import { beforeEach, expect, it } from 'vitest';
-import { set as idbSet } from 'idb-keyval';
+import { update as idbUpdate } from 'idb-keyval';
 
 import type { DockSnapshot } from '../models/parking-dock';
 import type { DockEngineService } from './dock-engine.service';
 import type { DockEngineSpecContext } from './dock-engine.spec-context';
 
-const mockIdbSet = idbSet as unknown as {
+const mockIdbUpdate = idbUpdate as unknown as {
   mockResolvedValueOnce(value: unknown): unknown;
   mockRejectedValueOnce(value: unknown): unknown;
   mockImplementationOnce(implementation: (...args: unknown[]) => unknown): unknown;
@@ -59,10 +59,17 @@ export function registerDockEngineSnapshotPreferenceSpecs(context: DockEngineSpe
 
   it('dock preference signal changes should wait for durable local persistence', async () => {
     let resolvePersist!: () => void;
-    mockIdbSet.mockResolvedValueOnce(undefined);
-    mockIdbSet.mockImplementationOnce(() => new Promise<void>(resolve => {
-      resolvePersist = resolve;
-    }));
+    mockIdbUpdate.mockImplementationOnce(async (...args: unknown[]) => {
+      const updater = args[1] as (value: unknown) => unknown;
+      return updater(undefined);
+    });
+    mockIdbUpdate.mockImplementationOnce(async (...args: unknown[]) => {
+      const updater = args[1] as (value: unknown) => unknown;
+      await new Promise<void>(resolve => {
+        resolvePersist = resolve;
+      });
+      return updater(undefined);
+    });
 
     seedTask('A');
     await service.dockTask('A');
@@ -86,8 +93,8 @@ export function registerDockEngineSnapshotPreferenceSpecs(context: DockEngineSpe
   it('dock preference signal changes should stay unchanged when local persistence fails', async () => {
     seedTask('A');
     await service.dockTask('A');
-    mockIdbSet.mockRejectedValueOnce(new Error('idb unavailable'));
-    mockIdbSet.mockRejectedValueOnce(new Error('idb unavailable'));
+    mockIdbUpdate.mockRejectedValueOnce(new Error('idb unavailable'));
+    mockIdbUpdate.mockRejectedValueOnce(new Error('idb unavailable'));
 
     await expect(service.setDockExpanded(true)).resolves.toBe(false);
 
@@ -118,9 +125,13 @@ export function registerDockEngineSnapshotPreferenceSpecs(context: DockEngineSpe
 
   it('focus scrim changes should wait for durable local persistence', async () => {
     let resolvePersist!: () => void;
-    mockIdbSet.mockImplementationOnce(() => new Promise<void>(resolve => {
-      resolvePersist = resolve;
-    }));
+    mockIdbUpdate.mockImplementationOnce(async (...args: unknown[]) => {
+      const updater = args[1] as (value: unknown) => unknown;
+      await new Promise<void>(resolve => {
+        resolvePersist = resolve;
+      });
+      return updater(undefined);
+    });
 
     const result = service.toggleFocusScrim();
     const shadow = JSON.parse(
@@ -137,8 +148,8 @@ export function registerDockEngineSnapshotPreferenceSpecs(context: DockEngineSpe
   });
 
   it('focus scrim changes should stay unchanged when local persistence fails', async () => {
-    mockIdbSet.mockRejectedValueOnce(new Error('idb unavailable'));
-    mockIdbSet.mockRejectedValueOnce(new Error('idb unavailable'));
+    mockIdbUpdate.mockRejectedValueOnce(new Error('idb unavailable'));
+    mockIdbUpdate.mockRejectedValueOnce(new Error('idb unavailable'));
 
     await expect(service.toggleFocusScrim()).resolves.toBe(false);
 

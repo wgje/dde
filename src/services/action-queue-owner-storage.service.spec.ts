@@ -44,6 +44,7 @@ describe('ActionQueueOwnerStorageService', () => {
     vi.clearAllMocks();
     Object.values(queueBackupService).forEach(mock => mock.mockReset());
     queueBackupService.backupDeadLetters.mockResolvedValue(true);
+    queueBackupService.filterArchivedFocusConflictDeadLetters.mockImplementation(async (_owner, rows) => rows);
     queueBackupService.appendDeadLettersStrictly.mockImplementation(async items => items);
     queueBackupService.updateQueueStrictly.mockImplementation(async (
       ownerUserId: string,
@@ -841,7 +842,6 @@ describe('ActionQueueOwnerStorageService', () => {
     const storageKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-a`;
     localStorage.setItem(storageKey, JSON.stringify([local]));
     queueBackupService.restoreDeadLetters.mockResolvedValueOnce([durable]);
-    queueBackupService.filterArchivedFocusConflictDeadLetters.mockResolvedValueOnce([durable]);
     const runtime = createRuntime([]);
 
     const outcome = await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime);
@@ -856,6 +856,83 @@ describe('ActionQueueOwnerStorageService', () => {
       local.action.id, durable.action.id,
     ]));
     expect(queueBackupService.backupDeadLetters).toHaveBeenCalledOnce();
+  });
+
+  it('filters archived mirror rows while retaining divergent durable versions', async () => {
+    const archived = createDeadLetter('already-archived');
+    const local = createDeadLetter('same-operation');
+    const durable = { ...structuredClone(local), reason: 'different stored failure' };
+    const additional = createDeadLetter('durable-only');
+    const key = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.user-a';
+    localStorage.setItem(key, JSON.stringify([archived, local]));
+    queueBackupService.restoreDeadLetters.mockResolvedValueOnce([durable, additional]);
+    queueBackupService.filterArchivedFocusConflictDeadLetters.mockImplementation(async (_owner, rows: DeadLetterItem[]) =>
+      rows.filter(item => item.action.id !== archived.action.id));
+    const runtime = createRuntime([]);
+
+    expect(await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime)).toBe('ready');
+    expect(runtime.setDeadLetterQueue).toHaveBeenLastCalledWith(expect.arrayContaining([
+      expect.objectContaining({ reason: local.reason }),
+      expect.objectContaining({ reason: durable.reason }),
+      expect.objectContaining({ action: expect.objectContaining({ id: additional.action.id }) }),
+    ]));
+    const mirror = JSON.parse(localStorage.getItem(key) ?? '[]') as DeadLetterItem[];
+    expect(mirror.map(item => item.action.id)).toEqual([local.action.id, local.action.id, additional.action.id]);
+  });
+
+  it('restores both durable versions when the mirror is missing', async () => {
+    const first = createDeadLetter('same-operation');
+    const second = { ...structuredClone(first), reason: 'different stored failure' };
+    queueBackupService.restoreDeadLetters.mockResolvedValueOnce([first, second]);
+    const runtime = createRuntime([]);
+
+    expect(await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime)).toBe('ready');
+    expect(runtime.setDeadLetterQueue).toHaveBeenLastCalledWith([
+      expect.objectContaining({ reason: first.reason }),
+      expect.objectContaining({ reason: second.reason }),
+    ]);
+  });
+
+  it('publishes the peer mirror and fresh archive evidence when they change during startup merge', async () => {
+    const archived = createDeadLetter('archived-during-merge');
+    const durable = createDeadLetter('durable-only');
+    const peer = createDeadLetter('added-during-merge');
+    const key = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.user-a';
+    localStorage.setItem(key, JSON.stringify([archived]));
+    queueBackupService.restoreDeadLetters.mockResolvedValueOnce([durable]);
+    let peerCommitted = false;
+    queueBackupService.filterArchivedFocusConflictDeadLetters.mockImplementation(async (_owner, items: DeadLetterItem[]) => {
+      if (!peerCommitted && items.some(item => item.action.id === durable.action.id)) {
+        peerCommitted = true;
+        localStorage.setItem(key, JSON.stringify([peer]));
+        return items;
+      }
+      return peerCommitted ? items.filter(item => item.action.id !== archived.action.id) : items;
+    });
+    const runtime = createRuntime([]);
+
+    expect(await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime)).toBe('ready');
+    const ids = (items: DeadLetterItem[]) => items.map(item => item.action.id).sort();
+    expect(ids(vi.mocked(runtime.setDeadLetterQueue).mock.lastCall![0])).toEqual(ids([peer, durable]));
+    expect(ids(JSON.parse(localStorage.getItem(key)!))).toEqual(ids([peer, durable]));
+  });
+
+  it('keeps a peer removal out of the startup projection when durable evidence arrives after the mirror', async () => {
+    const removed = createDeadLetter('removed-in-peer');
+    const key = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.user-a';
+    localStorage.setItem(key, JSON.stringify([removed]));
+    queueBackupService.restoreDeadLetters.mockImplementationOnce(async () => {
+      localStorage.setItem(key, '[]');
+      return []; // The durable snapshot no longer contains the row.
+    });
+    queueBackupService.filterArchivedFocusConflictDeadLetters.mockImplementation(async (_owner, rows: DeadLetterItem[]) =>
+      localStorage.getItem(key) === '[]' ? rows.filter(item => item.action.id !== removed.action.id) : rows);
+    const runtime = createRuntime([]);
+    vi.mocked(runtime.deadLetterQueue).mockReturnValue([removed]);
+
+    expect(await service.loadCurrentDeadLettersFromStorage(1, 'user-a', () => 1, runtime)).toBe('ready');
+    expect(runtime.setDeadLetterQueue).toHaveBeenLastCalledWith([]);
+    expect(localStorage.getItem(key)).toBe('[]');
   });
 
   it('preserves a different operation added by another tab while filtering a stale removal', async () => {

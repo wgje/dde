@@ -14,7 +14,10 @@ import {
   DockCloudSyncService,
   type CloudSyncEngineCallbacks,
 } from './dock-cloud-sync.service';
-import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
+import {
+  DockSnapshotPersistenceService,
+  type DockFocusCloseJournalEntry,
+} from './dock-snapshot-persistence.service';
 import { DockDirectWidgetNotifyOutboxService } from './dock-direct-widget-notify-outbox.service';
 import { LoggerService } from './logger.service';
 import { SupabaseClientService } from './supabase-client.service';
@@ -57,6 +60,11 @@ export const mockSnapshotPersistence = {
   isSnapshotNewer: vi.fn(),
   getRestoredQueueOperation: vi.fn(),
   recordQueuedSnapshot: vi.fn().mockResolvedValue(undefined),
+  getFocusCloseJournals: vi.fn<() => DockFocusCloseJournalEntry[]>(() => []),
+  hasFocusCloseJournal: vi.fn(() => false),
+  recordFocusCloseJournal: vi.fn().mockResolvedValue(true),
+  compareAndSwapFocusCloseJournal: vi.fn().mockResolvedValue(true),
+  clearFocusCloseJournal: vi.fn().mockResolvedValue(true),
 };
 
 export const mockFunctionsInvoke = vi.fn().mockResolvedValue({ data: null, error: null });
@@ -174,6 +182,7 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
     status: 'verified',
     actionQueue: { status: 'verified-absent' },
     deadLetters: { status: 'verified-absent' },
+    focusConflictArchive: null,
   });
   mockSyncService.loadFocusSession.mockClear();
   mockSyncService.readFocusSessionById.mockReset().mockResolvedValue(null);
@@ -184,6 +193,11 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
   mockSnapshotPersistence.isSnapshotNewer.mockClear();
   mockSnapshotPersistence.getRestoredQueueOperation.mockReset();
   mockSnapshotPersistence.recordQueuedSnapshot.mockReset().mockResolvedValue(undefined);
+  mockSnapshotPersistence.getFocusCloseJournals.mockReset().mockReturnValue([]);
+  mockSnapshotPersistence.hasFocusCloseJournal.mockReset().mockReturnValue(false);
+  mockSnapshotPersistence.recordFocusCloseJournal.mockReset().mockResolvedValue(true);
+  mockSnapshotPersistence.compareAndSwapFocusCloseJournal.mockReset().mockResolvedValue(true);
+  mockSnapshotPersistence.clearFocusCloseJournal.mockReset().mockResolvedValue(true);
   mockLoggerCategory.info.mockClear();
   mockLoggerCategory.warn.mockClear();
   mockLoggerCategory.error.mockClear();

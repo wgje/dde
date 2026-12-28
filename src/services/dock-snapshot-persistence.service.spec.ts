@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { describe, beforeEach, afterEach, it, expect, vi } from 'vitest';
 import { LoggerService } from './logger.service';
 import type {
+  DockFocusCloseJournalEntry,
   DockSnapshotPersistenceService as DockSnapshotPersistenceServiceType,
 } from './dock-snapshot-persistence.service';
 import type { DockEntry, DockSnapshot } from '../models/parking-dock';
@@ -61,6 +62,8 @@ describe('DockSnapshotPersistenceService', () => {
     mockGet.mockReset();
     mockSet.mockReset();
     mockUpdate.mockReset();
+    mockUpdate.mockImplementation(async (_key: unknown, updater: (value: unknown) => unknown) =>
+      updater(undefined));
     localStorage.clear();
 
     TestBed.configureTestingModule({
@@ -106,17 +109,19 @@ describe('DockSnapshotPersistenceService', () => {
       });
       await expect(write).resolves.toBe(true);
       await Promise.resolve();
-      expect(mockSet).toHaveBeenCalledWith(
+      expect(mockUpdate).toHaveBeenCalledWith(
         service.localCacheKey('user-1'),
-        expect.objectContaining({
-          savedAt: '2025-01-15T12:34:56.000Z',
-          entries: [expect.objectContaining({ taskId: 'task-2', dockedOrder: 1 })],
-        }),
+        expect.any(Function),
       );
+      const next = (mockUpdate.mock.calls[0][1] as (value: unknown) => unknown)(undefined);
+      expect(next).toMatchObject({
+        savedAt: '2025-01-15T12:34:56.000Z',
+        entries: [expect.objectContaining({ taskId: 'task-2', dockedOrder: 1 })],
+      });
     });
 
     it('should report failure when IndexedDB persist fails even if the shadow snapshot is written', async () => {
-      mockSet.mockRejectedValue(new Error('idb unavailable'));
+      mockUpdate.mockRejectedValue(new Error('idb unavailable'));
       const snapshot = makeMinimalSnapshot({
         entries: [makeMinimalEntry({ taskId: 'task-idb-fail', dockedOrder: 1 })],
         savedAt: '2025-01-15T12:34:56.000Z',
@@ -136,7 +141,7 @@ describe('DockSnapshotPersistenceService', () => {
       await expect(write).resolves.toBe(false);
       await Promise.resolve();
       await Promise.resolve();
-      expect(mockSet).toHaveBeenCalledTimes(2);
+      expect(mockUpdate).toHaveBeenCalledTimes(2);
     });
 
     it('should release the restore writer when snapshot materialization throws', async () => {
@@ -152,6 +157,184 @@ describe('DockSnapshotPersistenceService', () => {
     });
   });
 
+  describe('Focus close journal IDB authority', () => {
+    const owner = 'journal-owner';
+    const operationId = '00000000-0000-4000-8000-000000000099';
+    const predecessorOperationId = '00000000-0000-4000-8000-000000000098';
+    const differentOperationId = '00000000-0000-4000-8000-000000000097';
+
+    function terminalState() {
+      const savedAt = '2025-01-15T12:00:00.000Z';
+      const endedAt = Date.parse(savedAt);
+      const startedAt = endedAt - 60_000;
+      const snapshot = makeMinimalSnapshot({
+        focusMode: false,
+        savedAt,
+        session: {
+          firstDragIntervened: false,
+          focusBlurOn: false,
+          focusScrimOn: false,
+          mainTaskId: null,
+          comboSelectIds: [],
+          backupIds: [],
+          focusSessionId: 'focus-journal-session',
+          focusSessionStartedAt: startedAt,
+          focusSessionEndedAt: endedAt,
+          focusSessionBaseUpdatedAt: predecessorOperationId,
+        },
+      }) as unknown as DockSnapshot;
+      const entry: DockFocusCloseJournalEntry = {
+        ownerUserId: owner,
+        sessionId: 'focus-journal-session',
+        operationId,
+        record: {
+          id: 'focus-journal-session',
+          userId: owner,
+          startedAt: new Date(startedAt).toISOString(),
+          endedAt: new Date(endedAt).toISOString(),
+          snapshot,
+          updatedAt: savedAt,
+          baseUpdatedAt: predecessorOperationId,
+        },
+      };
+      return { snapshot, entry };
+    }
+
+    it('preserves the on-disk journal when another writer replaces the snapshot', async () => {
+      const { snapshot, entry } = terminalState();
+      let durable: Record<string, unknown> = {
+        ...snapshot,
+        localFocusCloseJournal: [entry],
+      };
+      mockGet.mockImplementation(async key => key === service.localCacheKey(owner) ? durable : null);
+      mockUpdate.mockImplementation(async (key, updater) => {
+        if (key === service.localCacheKey(owner)) durable = updater(durable) as Record<string, unknown>;
+      });
+      const replacement = makeMinimalSnapshot({
+        focusMode: true,
+        savedAt: '2025-01-15T12:01:00.000Z',
+        session: {
+          ...snapshot.session,
+          focusSessionId: 'replacement-session',
+          focusSessionStartedAt: Date.parse('2025-01-15T12:01:00.000Z'),
+          focusSessionEndedAt: undefined,
+          focusSessionBaseUpdatedAt: null,
+        },
+      }) as unknown as DockSnapshot;
+
+      await expect(service.persistImmediateSnapshot(() => replacement, owner)).resolves.toBe(true);
+
+      const restored = await service.restoreLocalSnapshot(owner, makeNormalizeContext());
+      expect(restored?.session.focusSessionId).toBe('replacement-session');
+      expect(service.getFocusCloseJournals(owner)).toEqual([
+        expect.objectContaining({
+          ownerUserId: owner,
+          sessionId: entry.sessionId,
+          operationId: entry.operationId,
+          record: expect.objectContaining({
+            id: entry.sessionId,
+            userId: owner,
+            baseUpdatedAt: predecessorOperationId,
+          }),
+        }),
+      ]);
+      expect(JSON.parse(localStorage.getItem(service.legacyLocalStorageKey(owner)) ?? '{}'))
+        .not.toHaveProperty('localFocusCloseJournal');
+    });
+
+    it('freezes a prepared CAS record and rejects a mismatched predecessor', async () => {
+      const { snapshot, entry } = terminalState();
+      let durable: Record<string, unknown> = {
+        ...snapshot,
+        localFocusCloseJournal: [entry],
+      };
+      mockGet.mockImplementation(async key => key === service.localCacheKey(owner) ? durable : null);
+      mockUpdate.mockImplementation(async (key, updater) => {
+        if (key === service.localCacheKey(owner)) durable = updater(durable) as Record<string, unknown>;
+      });
+      await service.restoreLocalSnapshot(owner, makeNormalizeContext());
+      const prepared: DockFocusCloseJournalEntry = {
+        ...entry,
+        record: {
+          ...entry.record,
+          baseUpdatedAt: undefined,
+          baseOperationId: predecessorOperationId,
+        },
+      };
+
+      await expect(service.compareAndSwapFocusCloseJournal(owner, entry, prepared)).resolves.toBe(true);
+      expect(service.getFocusCloseJournals(owner)[0].record.baseOperationId).toBe(predecessorOperationId);
+
+      const mismatched = {
+        ...entry,
+        record: { ...entry.record, startedAt: '2025-01-15T11:58:00.000Z' },
+      };
+      const mismatchedPrepared = {
+        ...prepared,
+        record: { ...prepared.record, baseOperationId: differentOperationId },
+      };
+      await expect(service.compareAndSwapFocusCloseJournal(owner, mismatched, mismatchedPrepared)).resolves.toBe(false);
+      expect(service.getFocusCloseJournals(owner)[0].record.baseOperationId).toBe(predecessorOperationId);
+    });
+
+    it('keeps opaque journal evidence when updating the snapshot and retiring a known operation', async () => {
+      const { snapshot, entry } = terminalState();
+      const opaque = { schemaVersion: 2, operationId: differentOperationId, payload: ['raw'] };
+      let durable: Record<string, unknown> = { ...snapshot, localFocusCloseJournal: [opaque, entry] };
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+
+      await expect(service.persistImmediateSnapshot(() => snapshot, owner)).resolves.toBe(true);
+      expect(durable.localFocusCloseJournal).toEqual([opaque, entry]);
+      await expect(service.clearFocusCloseJournal(owner, operationId)).resolves.toBe(true);
+      expect(durable.localFocusCloseJournal).toEqual([opaque]);
+    });
+
+    it('restores the IndexedDB journal when a newer legacy shadow wins snapshot selection', async () => {
+      const { snapshot, entry } = terminalState();
+      let durable: Record<string, unknown> = { ...snapshot, localFocusCloseJournal: [entry] };
+      mockGet.mockImplementation(async key => key === service.localCacheKey(owner) ? durable : null);
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+      const newer = { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z' };
+      localStorage.setItem(service.legacyLocalStorageKey(owner), JSON.stringify(newer));
+
+      expect(await service.restoreLocalSnapshot(owner, makeNormalizeContext())).toMatchObject({
+        savedAt: newer.savedAt,
+      });
+      expect(service.getFocusCloseJournals(owner).map(value => value.operationId)).toEqual([operationId]);
+      expect(durable.localFocusCloseJournal).toEqual([entry]);
+    });
+
+    it('refuses a conflicting close without replacing the durable snapshot or either stored version', async () => {
+      const { snapshot, entry } = terminalState();
+      const divergent = { ...entry, record: { ...entry.record, startedAt: '2025-01-15T11:58:00.000Z' } };
+      const original = { ...snapshot, localFocusCloseJournal: [entry, divergent] };
+      let durable: Record<string, unknown> = original;
+      mockGet.mockImplementation(async key => key === service.localCacheKey(owner) ? durable : null);
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+
+      await expect(service.persistImmediateSnapshot(() => snapshot, owner, entry)).resolves.toBe(false);
+      expect(durable).toEqual(original);
+      expect(localStorage.getItem(service.legacyLocalStorageKey(owner))).toBeNull();
+      await service.restoreLocalSnapshot(owner, makeNormalizeContext());
+      expect(service.getFocusCloseJournals(owner)).toEqual([]);
+      await expect(service.clearFocusCloseJournal(owner, operationId)).resolves.toBe(false);
+      expect(durable).toEqual(original);
+    });
+
+    it('drops journal metadata from another owner during restore', async () => {
+      const { snapshot, entry } = terminalState();
+      const foreignEntry = { ...entry, ownerUserId: 'foreign-owner' };
+      mockGet.mockImplementation(async key => key === service.localCacheKey(owner)
+        ? { ...snapshot, localFocusCloseJournal: [foreignEntry] }
+        : null);
+
+      const restored = await service.restoreLocalSnapshot(owner, makeNormalizeContext());
+
+      expect(restored).not.toBeNull();
+      expect(service.getFocusCloseJournals(owner)).toEqual([]);
+    });
+  });
+
   describe('writer quiescence', () => {
     it('should wait for pending dock writes and block new writes after freeze', async () => {
       const snapshot = makeMinimalSnapshot({
@@ -160,9 +343,10 @@ describe('DockSnapshotPersistenceService', () => {
       }) as unknown as DockSnapshot;
       const quiescence = new LocalBackupUiRestoreWriterQuiescenceService({ pollIntervalMs: 1 });
       let releasePersist!: () => void;
-      mockSet.mockImplementation(() => new Promise(resolve => {
-        releasePersist = () => resolve(undefined);
-      }));
+      mockUpdate.mockImplementation((_key: unknown, updater: (value: unknown) => unknown) =>
+        new Promise(resolve => {
+          releasePersist = () => resolve(updater(undefined));
+        }));
       const localStorageBefore = localStorage.getItem(service.legacyLocalStorageKey('restore-owner'));
 
       service.scheduleLocalPersist(() => snapshot, 'restore-owner', () => 0);
@@ -221,7 +405,7 @@ describe('DockSnapshotPersistenceService', () => {
       await expect(service.restoreLocalSnapshot('restore-owner', makeNormalizeContext()))
         .rejects.toThrow(/paused writers for owner restore-owner/i);
 
-      expect(mockSet).not.toHaveBeenCalled();
+      expect(mockUpdate).not.toHaveBeenCalled();
       expect(localStorage.getItem(key)).toBe(rawSnapshot);
       await handle.abortBeforeMutation();
     });
@@ -235,8 +419,8 @@ describe('DockSnapshotPersistenceService', () => {
         JSON.stringify(snapshot),
       );
       let releasePromotion!: () => void;
-      mockSet.mockImplementation(() => new Promise(resolve => {
-        releasePromotion = () => resolve(undefined);
+      mockUpdate.mockImplementation((_key, apply) => new Promise(resolve => {
+        releasePromotion = () => resolve(apply(undefined));
       }));
       const restoring = service.restoreLocalSnapshot('restore-owner', makeNormalizeContext());
       await vi.waitFor(() => expect(releasePromotion).toBeTypeOf('function'));
@@ -648,7 +832,7 @@ describe('DockSnapshotPersistenceService', () => {
       const key = service.legacyLocalStorageKey('user-1');
       const rawSnapshot = JSON.stringify(snapshot);
       localStorage.setItem(key, rawSnapshot);
-      mockSet.mockRejectedValue(new Error('idb unavailable'));
+      mockUpdate.mockRejectedValue(new Error('idb unavailable'));
 
       const restored = await service.restoreLocalSnapshot('user-1', ctx);
 
@@ -673,10 +857,8 @@ describe('DockSnapshotPersistenceService', () => {
       const restored = await service.restoreLocalSnapshot('local-user', ctx);
 
       expect(restored?.focusMode).toBe(true);
-      expect(mockSet).toHaveBeenCalledWith(
-        service.localCacheKey('local-user'),
-        expect.objectContaining({ focusMode: true }),
-      );
+      expect(mockUpdate).toHaveBeenCalledWith(service.localCacheKey('local-user'), expect.any(Function));
+      await expect(mockUpdate.mock.results[0]?.value).resolves.toMatchObject({ focusMode: true });
       expect(mockDel).toHaveBeenCalledWith(service.localCacheKey(null));
       expect(localStorage.getItem(service.legacyLocalStorageKey('local-user'))).not.toBeNull();
       expect(localStorage.getItem(service.legacyLocalStorageKey(null))).toBeNull();
@@ -706,10 +888,8 @@ describe('DockSnapshotPersistenceService', () => {
       const restored = await service.restoreLocalSnapshot('local-user', ctx);
 
       expect(restored?.focusMode).toBe(true);
-      expect(mockSet).toHaveBeenCalledWith(
-        service.localCacheKey('local-user'),
-        expect.objectContaining({ focusMode: true }),
-      );
+      expect(mockUpdate).toHaveBeenCalledWith(service.localCacheKey('local-user'), expect.any(Function));
+      await expect(mockUpdate.mock.results[0]?.value).resolves.toMatchObject({ focusMode: true });
       expect(mockDel).toHaveBeenCalledWith(service.localCacheKey(null));
     });
 
@@ -737,7 +917,7 @@ describe('DockSnapshotPersistenceService', () => {
       const restored = await service.restoreLocalSnapshot('local-user', ctx);
 
       expect(restored?.focusMode).toBe(true);
-      expect(mockSet).not.toHaveBeenCalled();
+      expect(mockUpdate).not.toHaveBeenCalled();
       expect(mockDel).toHaveBeenCalledWith(service.localCacheKey(null));
     });
 
@@ -756,10 +936,8 @@ describe('DockSnapshotPersistenceService', () => {
       const restored = await service.restoreLocalSnapshot('local-user', ctx);
 
       expect(restored?.focusMode).toBe(true);
-      expect(mockSet).toHaveBeenCalledWith(
-        service.localCacheKey('local-user'),
-        expect.objectContaining({ focusMode: true }),
-      );
+      expect(mockUpdate).toHaveBeenCalledWith(service.localCacheKey('local-user'), expect.any(Function));
+      await expect(mockUpdate.mock.results[0]?.value).resolves.toMatchObject({ focusMode: true });
       expect(mockDel).toHaveBeenCalledWith(service.localCacheKey(null));
       expect(localStorage.getItem(service.legacyLocalStorageKey('local-user'))).not.toBeNull();
       expect(localStorage.getItem(service.legacyLocalStorageKey(null))).toBeNull();

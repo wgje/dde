@@ -168,7 +168,7 @@ export class ActionQueueStorageService {
 
   private queueRestoreGeneration = 0;
   private deadLetterRestoreGeneration = 0;
-  private deadLetterRemovalState = { pending: 0, acknowledged: new Set<string>() };
+  private deadLetterRemovalState = { pending: 0, acknowledged: new Set<string>(), recovered: false };
   private storageLifecycleGeneration = 0;
   private readonly retryingDeadLetterIdentities = new Set<string>();
   private readonly restoreBarrier = new ActionQueueRestoreBarrierController();
@@ -615,9 +615,6 @@ export class ActionQueueStorageService {
     this.deadLetterQueue.set(preserved);
     this.deadLetterSize.set(preserved.length);
     this.removeDeadLettersExactlyInBackground(observed, ownerUserId, fence, 'clear-dead-letter-queue');
-    this.saveDeadLetterMutationSafely('clear-dead-letter-queue', {
-      preservedConflictRecoveries: preserved.length,
-    });
     this.syncSentryContextSafely('clear-dead-letter-queue', {
       preservedConflictRecoveries: preserved.length,
     });
@@ -756,7 +753,6 @@ export class ActionQueueStorageService {
     this.deadLetterQueue.update(queue => removeObservedDeadLetters(queue, [item], ownerUserId));
     this.deadLetterSize.set(this.deadLetterQueue().length);
     this.removeDeadLettersExactlyInBackground([item], ownerUserId, fence, 'retry-dead-letter');
-    this.saveDeadLetterAfterRetry(itemId, ownerUserId);
     this.syncSentryContextAfterDeadLetterRetry(itemId, ownerUserId);
     this.triggerDeadLetterRetryProcessing(itemId, ownerUserId);
     return true;
@@ -811,13 +807,6 @@ export class ActionQueueStorageService {
     if (!isCurrent()) return;
     this.deadLetterQueue.update(items => items.filter(keep));
     this.deadLetterSize.set(this.deadLetterQueue().length);
-  }
-
-  private saveDeadLetterAfterRetry(itemId: string, ownerUserId: string): void {
-    this.saveDeadLetterMutationSafely('retry-dead-letter', {
-      actionId: itemId,
-      ownerUserId,
-    });
   }
 
   private saveDeadLetterMutationSafely(operation: string, metadata: Record<string, unknown> = {}): void {
@@ -891,7 +880,6 @@ export class ActionQueueStorageService {
     this.deadLetterQueue.update(queue => removeObservedDeadLetters(queue, observed, ownerUserId));
     this.deadLetterSize.set(this.deadLetterQueue().length);
     this.removeDeadLettersExactlyInBackground(observed, ownerUserId, fence, 'dismiss-dead-letter');
-    this.saveDeadLetterMutationSafely('dismiss-dead-letter', { actionId: itemId });
     this.syncSentryContextSafely('dismiss-dead-letter', { actionId: itemId });
   }
 
@@ -908,7 +896,12 @@ export class ActionQueueStorageService {
     const isCurrent = (): boolean => this.storageLifecycleGeneration === lifecycleGeneration
       && this.isCurrentOwnerStorageFence(ownerUserId, fence);
     state.pending += 1;
-    const finish = () => { if (--state.pending === 0) state.acknowledged.clear(); };
+    const finish = () => {
+      if (--state.pending !== 0) return;
+      state.acknowledged.clear();
+      if (state.recovered && isCurrent()) this.saveDeadLetterMutationSafely('recover-unconfirmed-removal');
+      state.recovered = false;
+    };
     try {
       void this.ownerStorage.removeDeadLettersExactlyForOwner(ownerUserId, observed).then(committed => {
         if (!isCurrent()) return;
@@ -935,7 +928,6 @@ export class ActionQueueStorageService {
         }
       }).finally(finish);
     } catch (error) {
-      finish();
       if (isCurrent()) {
         this.recoverUnconfirmedDeadLetterView(observed, ownerUserId);
         this.warnSafely('死信精确移除触发失败，保留恢复证据等待重新加载', {
@@ -944,6 +936,7 @@ export class ActionQueueStorageService {
           error,
         });
       }
+      finish();
     }
   }
 
@@ -951,7 +944,7 @@ export class ActionQueueStorageService {
     this.deadLetterQueue.update(current => recoverUnconfirmedDeadLetters(
       current, observed, ownerUserId, this.deadLetterRemovalState.acknowledged));
     this.deadLetterSize.set(this.deadLetterQueue().length);
-    this.saveDeadLetterMutationSafely('recover-unconfirmed-removal');
+    this.deadLetterRemovalState.recovered = true;
   }
 
   private isCurrentOwnerStorageFence(ownerUserId: string, fence: (() => boolean) | null): boolean {
@@ -994,21 +987,19 @@ export class ActionQueueStorageService {
       }
       if (result.status !== 'committed') return false;
       try {
-        const combined = [...this.deadLetterQueue()];
-        const signatures = new Set(combined.map(canonicalizePersistedValue));
-        for (const item of result.deadLetters) {
-          const signature = canonicalizePersistedValue(item);
-          if (!signatures.has(signature)) { combined.push(item); signatures.add(signature); }
-        }
-        const retained = filterArchivedFocusDeadLetters(combined, result.record);
+        const retained = mergeFocusConflictArchiveProjection(
+          filterArchivedFocusDeadLetters(this.deadLetterQueue(), result.record),
+          filterArchivedFocusDeadLetters(result.deadLetters, result.record),
+        );
         if (typeof localStorage !== 'undefined') {
           const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${input.ownerUserId}`;
           const raw = localStorage.getItem(key);
           const mirror: unknown = raw === null ? [] : JSON.parse(raw);
           if (!Array.isArray(mirror)) return false;
-          const merged = [...mirror, ...retained];
-          const unique = [...new Map(merged.map(item => [canonicalizePersistedValue(item), item])).values()];
-          localStorage.setItem(key, JSON.stringify(filterArchivedFocusDeadLetters(unique, result.record)));
+          const visible = mergeFocusConflictArchiveProjection(
+            retained, filterArchivedFocusDeadLetters(mirror, result.record),
+          );
+          localStorage.setItem(key, JSON.stringify(visible));
         }
         this.deadLetterQueue.set(retained);
         this.deadLetterSize.set(retained.length);
@@ -1081,7 +1072,7 @@ export class ActionQueueStorageService {
       if (!isCurrent()) return { status: 'owner-stale' };
       const retained = mergeFocusConflictArchiveProjection(
         filterArchivedFocusDeadLetters(this.deadLetterQueue(), archiveRecord),
-        result.deadLetters,
+        filterArchivedFocusDeadLetters(result.deadLetters, archiveRecord),
       );
       if (typeof localStorage !== 'undefined') {
         const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`;
@@ -1134,26 +1125,22 @@ export class ActionQueueStorageService {
       if (result.status !== 'archived' && result.status !== 'already-archived') return result;
       if (!isCurrent()) return { status: 'owner-stale' };
       if (!result.sourceRemoved) return result;
-      const source = canonicalizePersistedValue(result.archive.item);
-      const retained = dedupeExactPersistedValues(this.deadLetterQueue().filter(candidate =>
-        canonicalizePersistedValue(candidate) !== source));
-      const signatures = new Set(retained.map(canonicalizePersistedValue));
-      for (const candidate of dedupeExactPersistedValues(result.deadLetters)) {
-        const signature = canonicalizePersistedValue(candidate);
-        if (!signatures.has(signature)) { retained.push(candidate); signatures.add(signature); }
+      const archiveRecord = await this.queueBackup.readFocusConflictArchiveRecordForOwner(ownerUserId);
+      if (!isCurrent()) return { status: 'owner-stale' };
+      if (!archiveRecord?.taskReplayIdentityConflicts?.some(entry => entry.archiveId === result.archive.archiveId)) {
+        return { status: 'storage-failed' };
       }
+      const source = getDeadLetterRecoveryMatchDigest(ownerUserId, result.archive.item);
+      const filter = (items: DeadLetterItem[]) => filterArchivedFocusDeadLetters(items, archiveRecord)
+        .filter(candidate => getDeadLetterRecoveryMatchDigest(ownerUserId, candidate) !== source);
+      let retained = mergeFocusConflictArchiveProjection(filter(this.deadLetterQueue()), filter(result.deadLetters));
       if (typeof localStorage !== 'undefined') {
         const key = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.${ownerUserId}`;
         const raw = localStorage.getItem(key);
         const mirror: unknown = raw === null ? [] : JSON.parse(raw);
         if (!Array.isArray(mirror)) return { status: 'storage-failed' };
-        const mirrorRetained = dedupeExactPersistedValues(mirror.filter(candidate =>
-          canonicalizePersistedValue(candidate) !== source));
-        const mirrorSignatures = new Set(mirrorRetained.map(canonicalizePersistedValue));
-        for (const candidate of retained) {
-          if (!mirrorSignatures.has(canonicalizePersistedValue(candidate))) mirrorRetained.push(candidate);
-        }
-        localStorage.setItem(key, JSON.stringify(dedupeExactPersistedValues(mirrorRetained)));
+        retained = mergeFocusConflictArchiveProjection(retained, filter(mirror));
+        localStorage.setItem(key, JSON.stringify(retained));
       }
       this.deadLetterQueue.set(retained);
       this.deadLetterSize.set(retained.length);
@@ -1429,6 +1416,8 @@ export class ActionQueueStorageService {
   /** 保存死信队列到 localStorage */
   saveDeadLetterToStorage(): boolean {
     if (!this.canPersistCurrentOwner()) return false;
+    // Optimistic removals are visible in this tab before their durable receipt.
+    if (this.deadLetterRemovalState.pending > 0) return false;
     const save = () => {
       if (this.restoreBarrier.deferDeadLetterSave()) {
         this.logger.debug('Dead-letter 恢复尚未完成，跳过 transient full-snapshot 写入');
@@ -1468,7 +1457,9 @@ export class ActionQueueStorageService {
     if (!this.canPersistCurrentOwner()) return;
     const runtime = this.ownerStorageRuntime();
     if (release.flushQueue) this.ownerStorage.saveCurrentQueueToStorage(runtime);
-    if (release.flushDeadLetters) this.ownerStorage.saveCurrentDeadLettersToStorage(runtime);
+    if (release.flushDeadLetters && this.deadLetterRemovalState.pending === 0) {
+      this.ownerStorage.saveCurrentDeadLettersToStorage(runtime);
+    }
     if (release.resumeProcessing) this.scheduler.requestQueueProcessing('owner-restore-ready', this.schedulerRuntime());
   }
 
@@ -1621,7 +1612,7 @@ export class ActionQueueStorageService {
     this.queueRestoreGeneration += 1;
     this.deadLetterRestoreGeneration += 1;
     this.storageLifecycleGeneration += 1;
-    this.deadLetterRemovalState = { pending: 0, acknowledged: new Set<string>() };
+    this.deadLetterRemovalState = { pending: 0, acknowledged: new Set<string>(), recovered: false };
     this.retryingDeadLetterIdentities.clear();
     this.recoveryProcessingBarriers.clear();
     this.restoreBarrier.reset();

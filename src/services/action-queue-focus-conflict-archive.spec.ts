@@ -184,6 +184,28 @@ describe('Focus archive service boundary', () => {
     expect(JSON.parse(localStorage.getItem(mirrorKey) ?? 'null')).toHaveLength(1);
     expect(await backup.restoreDeadLetters('user-1')).toHaveLength(2);
   });
+  it('does not revive a survivor archived by another tab during readback', async () => {
+    const first = await seed();
+    const second = focusConflictItem('user-1', 'concurrent-archive');
+    await backup.backupDeadLetters([first, second], 'user-1');
+    service.deadLetterQueue.set([first, second]);
+    const archive = backup.archiveFocusConflict.bind(backup);
+    vi.spyOn(backup, 'archiveFocusConflict').mockImplementationOnce(async (...args) => {
+      const result = await archive(...args);
+      const other = await archive('user-1', second, focusRemoteEvidence(second));
+      expect(other.status).toBe('archived');
+      return result;
+    });
+
+    expect((await service.archiveRemoteFocusConflict(first.action.id, focusRemoteEvidence(first))).status)
+      .toBe('archived');
+    expect(service.deadLetterQueue()).toEqual([]);
+    expect(service.deadLetterSize()).toBe(0);
+    expect(await backup.restoreFocusConflictArchives('user-1')).toHaveLength(2);
+    const mirrorKey = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.user-1';
+    expect(JSON.parse(localStorage.getItem(mirrorKey) ?? 'null')).toEqual([]);
+  });
+
   it('retains concurrent same-identity unknown evidence when archive projection cannot prove it', async () => {
     const item = await seed();
     const mirrorKey = `${LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY}.user-1`;
