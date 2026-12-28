@@ -375,7 +375,7 @@ export class DockEngineService {
       reconcileExternallyCompletedTasks: (taskIds) => this.reconcileExternallyCompletedTasks(taskIds),
       buildNormalizeContext: () => this.snapshotManager.buildNormalizeContext(),
       getNonCriticalHoldDelay: () => this.lifecycle.getNonCriticalHoldDelay(),
-      scheduleLocalPersist: (snapshot, userId) => this.scheduleLocalPersist(snapshot, userId),
+      scheduleLocalPersist: (snapshot, userId, trackTerminalPush) => this.scheduleLocalPersist(snapshot, userId, trackTerminalPush),
       setSnapshotSavedAt: (savedAt) => this.snapshotSavedAt.set(savedAt),
     });
     this.lifecycle.startTickTimer();
@@ -823,12 +823,13 @@ export class DockEngineService {
     this.entries.update(prev => this.zoneService.rebalanceAutoZonesEntries(prev));
   }
 
-  private scheduleLocalPersist(_snapshot: DockSnapshot | null, userId: string | null): void {
-    this.snapshotPersistence.scheduleLocalPersist(
-      () => this.exportSnapshot(),
-      userId,
-      () => this.lifecycle.getNonCriticalHoldDelay(),
-    );
+  private scheduleLocalPersist(snapshot: DockSnapshot | null, userId: string | null, trackTerminalPush = false): void {
+    const holdDelay = () => this.lifecycle.getNonCriticalHoldDelay();
+    if (trackTerminalPush && snapshot?.focusMode === false && snapshot.session.focusSessionEndedAt !== undefined) {
+      this.snapshotPersistence.scheduleLocalPersist(() => snapshot, userId, holdDelay, true);
+      return;
+    }
+    this.snapshotPersistence.scheduleLocalPersist(() => this.exportSnapshot(), userId, holdDelay);
   }
 
   private persistLocalSnapshotImmediately(snapshot: DockSnapshot, userId: string): Promise<boolean> {

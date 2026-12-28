@@ -1205,6 +1205,12 @@ describe('DockCloudSyncService', () => {
       const queued = queuedFocusWrite();
       expect(queued.operationId).toBe(closeOperationId);
       expect(queued.payload.record).toEqual(prepared.record);
+      const edited = { ...closeSnapshot, muteWaitTone: !closeSnapshot.muteWaitTone,
+        savedAt: '2026-12-25T11:21:44.000Z' };
+      await expect(service.enqueueFocusSessionSync(ownerUserId, edited)).resolves.toBe(true);
+      expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenLastCalledWith(ownerUserId, expect.objectContaining({
+        payload: expect.objectContaining({ record: expect.objectContaining({ baseOperationId: closeOperationId, snapshot: edited }) }),
+      }));
       expect(mockSnapshotPersistence.clearFocusCloseJournal)
         .toHaveBeenCalledWith(ownerUserId, closeOperationId, prepared);
     });

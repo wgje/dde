@@ -779,6 +779,29 @@ describe('DockSnapshotPersistenceService', () => {
       expect(restored).not.toHaveProperty('localQueueReceipt');
     });
 
+    it('restores terminal edits saved before enqueue and retires the marker after exact handoff', async () => {
+      const owner = 'owner-focus';
+      const fixture = makeMinimalSnapshot({ focusMode: false, savedAt: '2026-12-28T00:00:00.000Z' }) as unknown as DockSnapshot;
+      const started = Date.parse(fixture.savedAt) - 60_000;
+      const snapshot = { ...fixture, muteWaitTone: true, session: { ...fixture.session,
+        focusSessionId: 'terminal-session', focusSessionStartedAt: started, focusSessionEndedAt: started + 30_000 } };
+      let durable: unknown;
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(structuredClone(durable)); });
+      mockGet.mockImplementation(async key => key === service.localCacheKey(owner) ? durable : undefined);
+      service.scheduleLocalPersist(() => snapshot, owner, () => 0, true);
+      await vi.waitFor(() => expect(durable).toHaveProperty('localPendingTerminalPush'));
+
+      const restored = await service.restoreLocalSnapshot(owner, makeNormalizeContext());
+      expect(restored?.muteWaitTone).toBe(true);
+      expect(service.requiresRestoredTerminalPush(owner, restored!)).toBe(true);
+      expect(service.requiresRestoredTerminalPush('other-owner', restored!)).toBe(false);
+      await service.recordQueuedSnapshot(owner, snapshot, operationId);
+      const settled = await service.restoreLocalSnapshot(owner, makeNormalizeContext());
+      expect(durable).not.toHaveProperty('localPendingTerminalPush');
+      expect(service.getRestoredQueueOperation(owner, settled!)).toBe(operationId);
+      expect(service.requiresRestoredTerminalPush(owner, settled!)).toBe(false);
+    });
+
     it('does not attach a queue operation to an independently edited snapshot', async () => {
       const owner = 'owner-focus';
       const input = makeMinimalSnapshot() as unknown as DockSnapshot;

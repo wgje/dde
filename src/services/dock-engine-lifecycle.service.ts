@@ -81,7 +81,7 @@ export interface DockEngineLifecycleContext {
   reconcileExternallyCompletedTasks: (taskIds: string[]) => void;
   buildNormalizeContext: () => SnapshotNormalizeContext;
   getNonCriticalHoldDelay: () => number;
-  scheduleLocalPersist: (snapshot: DockSnapshot | null, userId: string | null) => void;
+  scheduleLocalPersist: (snapshot: DockSnapshot | null, userId: string | null, trackTerminalPush?: boolean) => void;
   setSnapshotSavedAt: (savedAt: string) => void;
 }
 
@@ -235,7 +235,7 @@ export class DockEngineLifecycleService {
 
       this.ctx.setSnapshotSavedAt(new Date().toISOString());
       const snapshot = this.ctx.exportSnapshot();
-      this.ctx.scheduleLocalPersist(snapshot, confirmedOwnerUserId);
+      this.ctx.scheduleLocalPersist(snapshot, confirmedOwnerUserId, true);
       this.cloudSync.scheduleCloudPush(confirmedOwnerUserId, snapshot);
     });
 
@@ -695,6 +695,9 @@ export class DockEngineLifecycleService {
     if (normalized) {
       this.cloudSync.seedFocusModeBaseline(userId, normalized);
       this.restoreHydratedSnapshot(normalized);
+      if (userId && this.snapshotPersistence.requiresRestoredTerminalPush(userId, normalized)) {
+        this.cloudSync.scheduleCloudPush(userId, normalized);
+      }
       return;
     }
     if (this.shouldPreserveInMemoryStateOnEmptyRestore(emptyRestoreBaselineFingerprint)

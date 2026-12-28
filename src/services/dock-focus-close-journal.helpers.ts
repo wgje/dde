@@ -15,9 +15,15 @@ export type DockSnapshotWithLocalMetadata = DockSnapshot & {
     operationId: string;
   };
   localFocusCloseJournal?: unknown;
+  localPendingTerminalPush?: { ownerUserId: string; sessionId: string; savedAt: string };
 };
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isTerminalDockSnapshot(snapshot: DockSnapshot): boolean {
+  return !snapshot.focusMode && typeof snapshot.session.focusSessionId === 'string'
+    && snapshot.session.focusSessionId.length > 0 && Number.isFinite(snapshot.session.focusSessionEndedAt);
+}
 
 export function isValidFocusCloseJournalEntry(
   value: unknown,

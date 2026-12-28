@@ -20,7 +20,7 @@ import { FocusConsoleSyncService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
 import type { FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
-import { samePersistedFocusValue } from './dock-focus-close-journal.helpers';
+import { isTerminalDockSnapshot, samePersistedFocusValue } from './dock-focus-close-journal.helpers';
 import { decodeFocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
 import { FocusDockLeaderService } from './focus-dock-leader.service';
 import { QueueBackupService } from './queue-backup.service';
@@ -1039,7 +1039,12 @@ export class DockCloudSyncService implements OnDestroy {
 
       const terminalFingerprint = this.terminalFocusFingerprint(snapshot);
       if (!journal && !pending && terminalFingerprint !== undefined
-        && this.terminalFocusBaselines.get(userId) === terminalFingerprint) return Promise.resolve(true);
+        && this.terminalFocusBaselines.get(userId) === terminalFingerprint) {
+        return this.snapshotPersistence.clearPendingTerminalPush(userId, snapshot).then(() => true);
+      }
+
+      if (!journal && terminalFingerprint !== undefined && this.pendingFocusCloseJournals.get(userId)
+        ?.some(entry => entry.sessionId === snapshot.session.focusSessionId)) return Promise.resolve(false);
 
       const operationId = journal?.operationId ?? crypto.randomUUID();
       const record = journal?.record ?? this.buildFocusSessionRecord(userId, snapshot);
@@ -1099,8 +1104,9 @@ export class DockCloudSyncService implements OnDestroy {
     focusCloseJournal?: DockFocusCloseJournalEntry,
     onPreparedClose?: (entry: DockFocusCloseJournalEntry) => void,
   ): () => Promise<boolean> {
-    const base = record.baseUpdatedAt;
-    if (base === undefined) {
+    const base = record.baseUpdatedAt === undefined
+      ? record.snapshot.session.focusSessionBaseUpdatedAt : record.baseUpdatedAt;
+    if (base === undefined || record.baseOperationId !== undefined) {
       return async () => {
         if (focusCloseJournal) {
           const stored = focusCloseJournal.record.baseOperationId === undefined
@@ -1113,9 +1119,26 @@ export class DockCloudSyncService implements OnDestroy {
             return false;
           }
           onPreparedClose?.(frozen);
-          return this.enqueueFocusWrite(userId, frozen.record, operationId);
+          const state = this.basedFocusEnqueues.get(userId) ?? { tail: Promise.resolve(true) };
+          const durable = state.tail.then(async () => {
+            const enqueued = await this.enqueueFocusWrite(userId, frozen.record, operationId);
+            const previous = state.committed;
+            if (enqueued && this.basedFocusEnqueues.get(userId) === state && base !== undefined
+              && (!previous || previous.sessionId !== record.id || previous.operationId === frozen.record.baseOperationId)) {
+              state.committed = { sessionId: record.id, base, operationId, savedAt: Date.parse(record.updatedAt) };
+              await this.snapshotPersistence.recordQueuedSnapshot(userId, record.snapshot, operationId);
+            }
+            return enqueued;
+          });
+          state.tail = durable;
+          this.basedFocusEnqueues.set(userId, state);
+          return durable;
         }
-        return this.enqueueFocusWrite(userId, record, operationId);
+        const enqueued = await this.enqueueFocusWrite(userId, record, operationId);
+        if (enqueued && isTerminalDockSnapshot(record.snapshot)) {
+          await this.snapshotPersistence.recordQueuedSnapshot(userId, record.snapshot, operationId);
+        }
+        return enqueued;
       };
     }
 
@@ -1180,13 +1203,7 @@ export class DockCloudSyncService implements OnDestroy {
   }
 
   private isTerminalFocusSnapshot(snapshot: DockSnapshot): boolean {
-    const sessionId = snapshot.session.focusSessionId;
-    const endedAt = snapshot.session.focusSessionEndedAt;
-    return !snapshot.focusMode
-      && typeof sessionId === 'string'
-      && sessionId.length > 0
-      && typeof endedAt === 'number'
-      && Number.isFinite(endedAt);
+    return isTerminalDockSnapshot(snapshot);
   }
 
   private findPendingFocusCloseJournal(

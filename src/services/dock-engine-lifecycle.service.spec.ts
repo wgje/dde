@@ -39,6 +39,7 @@ const mockCloudSync = {
 
 const mockSnapshotPersistence = {
   restoreLocalSnapshot: vi.fn(),
+  requiresRestoredTerminalPush: vi.fn(),
   cancelPendingPersist: vi.fn(),
 };
 
@@ -285,6 +286,18 @@ describe('DockEngineLifecycleService', () => {
 
     expect(mockCloudSync.seedFocusModeBaseline).toHaveBeenCalledWith('user-b', restoredSnapshot);
     expect(context.restoreSnapshot).toHaveBeenCalledWith(restoredSnapshot);
+  });
+
+  it('schedules the restored terminal Dock edit before startup cloud pull can replace it', async () => {
+    const context = createContext('user-b');
+    const snapshot = context.exportSnapshot();
+    mockSnapshotPersistence.restoreLocalSnapshot.mockResolvedValueOnce(snapshot);
+    mockSnapshotPersistence.requiresRestoredTerminalPush.mockReturnValueOnce(true);
+    service.init(context);
+
+    await service.restoreLocalSnapshot('user-b');
+
+    expect(mockCloudSync.scheduleCloudPush).toHaveBeenCalledExactlyOnceWith('user-b', snapshot);
   });
 
   it('refreshes Focus once on foreground reconnect for the confirmed snapshot owner', () => {

@@ -60,6 +60,7 @@ export const mockSnapshotPersistence = {
   isSnapshotNewer: vi.fn(),
   getRestoredQueueOperation: vi.fn(),
   recordQueuedSnapshot: vi.fn().mockResolvedValue(undefined),
+  clearPendingTerminalPush: vi.fn().mockResolvedValue(undefined),
   getFocusCloseJournals: vi.fn<() => DockFocusCloseJournalEntry[]>(() => []),
   readFocusCloseJournal: vi.fn<(owner: string, operationId: string) => Promise<DockFocusCloseJournalEntry | null | undefined>>(),
   hasFocusCloseJournal: vi.fn(() => false),
@@ -194,6 +195,7 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
   mockSnapshotPersistence.isSnapshotNewer.mockClear();
   mockSnapshotPersistence.getRestoredQueueOperation.mockReset();
   mockSnapshotPersistence.recordQueuedSnapshot.mockReset().mockResolvedValue(undefined);
+  mockSnapshotPersistence.clearPendingTerminalPush.mockReset().mockResolvedValue(undefined);
   mockSnapshotPersistence.getFocusCloseJournals.mockReset().mockReturnValue([]);
   mockSnapshotPersistence.readFocusCloseJournal.mockReset().mockImplementation(async (owner, operationId) =>
     mockSnapshotPersistence.getFocusCloseJournals().find(entry => entry.ownerUserId === owner

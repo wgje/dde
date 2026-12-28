@@ -360,7 +360,11 @@ The background scheduler compares terminal Focus snapshots without the save
 timestamp or server revision. It uses a confirmed cloud read or a durable queue
 handoff as the comparison baseline. Restored snapshots require their exact queue
 receipt before they qualify. Dock changes continue through the existing revision
-check. The explicit close journal keeps its original operation ID.
+check. A terminal Dock edit saved before queue handoff carries an owner-scoped
+pending marker in the same IndexedDB snapshot. Startup schedules that edit before
+cloud pull can replace it. A recovered prepared close supplies the predecessor
+for subsequent edits from the same revision. The close journal keeps its original
+operation ID.
 Export filters exact dismissed dead letters
 from the local mirror using the same durable receipts.
 

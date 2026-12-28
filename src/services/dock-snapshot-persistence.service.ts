@@ -5,6 +5,7 @@
  */
 import { Injectable, inject } from '@angular/core';
 import { PARKING_CONFIG } from '../config/parking.config';
+import { AUTH_CONFIG } from '../config/auth.config';
 import { ErrorCodes } from '../utils/result';
 
 import {
@@ -29,6 +30,7 @@ import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import {
   focusCloseOperationId,
+  isTerminalDockSnapshot,
   isValidFocusCloseJournalEntry,
   mergeFocusCloseJournalEntries,
   samePersistedFocusValue,
@@ -82,6 +84,7 @@ export class DockSnapshotPersistenceService {
     userId: string | null;
   } | null = null;
   private pendingWriter: { ownerUserId: string; handle: LocalBackupUiRestoreWriterHandle } | null = null;
+  private readonly restoredDirtyTerminalOwners = new WeakMap<DockSnapshot, string>();
   private readonly restoredQueueReceipts = new WeakMap<DockSnapshot, DockSnapshotQueueReceipt>();
   private readonly focusCloseJournalsByOwner = new Map<string, DockFocusCloseJournalEntry[]>();
 
@@ -97,8 +100,8 @@ export class DockSnapshotPersistenceService {
       const expected = canonicalizePersistedValue(snapshot);
       await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
         if (!current) return current;
-        const { localQueueReceipt, localFocusCloseJournal, ...stored } = current;
-        if (localQueueReceipt || canonicalizePersistedValue(stored) !== expected) return current;
+        const { localQueueReceipt, localFocusCloseJournal, localPendingTerminalPush, ...stored } = current;
+        if ((localQueueReceipt && !localPendingTerminalPush) || canonicalizePersistedValue(stored) !== expected) return current;
         return {
           ...stored,
           ...(localFocusCloseJournal !== undefined ? { localFocusCloseJournal } : {}),
@@ -112,9 +115,34 @@ export class DockSnapshotPersistenceService {
     }
   }
 
+  async clearPendingTerminalPush(userId: string, snapshot: DockSnapshot): Promise<void> {
+    let writer: LocalBackupUiRestoreWriterHandle | null = null;
+    try {
+      writer = this.beginStandaloneWriter(userId);
+      await update<DockSnapshotWithLocalMetadata | undefined>(this.localCacheKey(userId), current => {
+        if (!current?.localPendingTerminalPush || current.localPendingTerminalPush.ownerUserId !== userId) return current;
+        const { localPendingTerminalPush, localFocusCloseJournal, localQueueReceipt, ...stored } = current;
+        if (!samePersistedFocusValue(snapshot, stored)) return current;
+        return {
+          ...stored,
+          ...(localFocusCloseJournal !== undefined ? { localFocusCloseJournal } : {}),
+          ...(localQueueReceipt !== undefined ? { localQueueReceipt } : {}),
+        };
+      });
+    } catch (error) {
+      this.logger.warn('Terminal Dock push marker could not be cleared', error);
+    } finally {
+      writer?.release();
+    }
+  }
+
   getRestoredQueueOperation(userId: string, snapshot: DockSnapshot): string | undefined {
     const receipt = this.restoredQueueReceipts.get(snapshot);
     return receipt?.ownerUserId === userId ? receipt.operationId : undefined;
+  }
+
+  requiresRestoredTerminalPush(userId: string, snapshot: DockSnapshot): boolean {
+    return this.restoredDirtyTerminalOwners.get(snapshot) === userId;
   }
 
   getFocusCloseJournals(userId: string): readonly DockFocusCloseJournalEntry[] {
@@ -264,6 +292,7 @@ export class DockSnapshotPersistenceService {
     snapshotFn: () => DockSnapshot,
     userId: string | null,
     getNonCriticalHoldDelay: () => number,
+    trackTerminalPush = false,
   ): void {
     this.beginPendingWriter(userId);
     this.pendingLocalPersist = { snapshotFn, userId };
@@ -291,7 +320,7 @@ export class DockSnapshotPersistenceService {
         const cloned = structuredClone(snapshotFn());
         const key = this.localCacheKey(userId);
         const write = this.persistChain.then(async () => {
-          await this.persistToIdb(key, cloned, userId);
+          await this.persistToIdb(key, cloned, userId, undefined, trackTerminalPush);
         }).catch(err => {
           this.logger.error('persistChain: IDB write failed, chain recovered', err);
         });
@@ -567,6 +596,7 @@ export class DockSnapshotPersistenceService {
     value: DockSnapshot,
     userId: string | null,
     focusCloseJournal?: DockFocusCloseJournalEntry,
+    trackTerminalPush = false,
   ): Promise<boolean> {
     // 配额预检：移动端 Safari 等环境 IDB 配额有限，静默降级避免数据丢失
     if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
@@ -595,12 +625,18 @@ export class DockSnapshotPersistenceService {
           const stored: Partial<DockSnapshotWithLocalMetadata> = current ? { ...current } : {};
           delete stored.localQueueReceipt;
           delete stored.localFocusCloseJournal;
+          delete stored.localPendingTerminalPush;
           const receipt = current?.localQueueReceipt;
           const preserveQueueReceipt = Boolean(receipt
             && receipt.ownerUserId === ownerUserId
             && receipt.sessionId === value.session.focusSessionId
             && UUID_PATTERN.test(receipt.operationId)
             && canonicalizePersistedValue(stored) === canonicalizePersistedValue(value));
+          const pending = current?.localPendingTerminalPush;
+          const sessionId = value.session.focusSessionId;
+          const markPending = userId && userId !== AUTH_CONFIG.LOCAL_MODE_USER_ID && !focusCloseJournal && !preserveQueueReceipt
+            && isTerminalDockSnapshot(value) && sessionId
+            && (trackTerminalPush || (pending?.ownerUserId === userId && pending.sessionId === sessionId));
           let journal = current?.localFocusCloseJournal;
           if (focusCloseJournal) {
             journal = mergeFocusCloseJournalEntries(journal, focusCloseJournal, ownerUserId);
@@ -614,6 +650,7 @@ export class DockSnapshotPersistenceService {
               ? { localQueueReceipt: receipt }
               : {}),
             ...(journal !== undefined ? { localFocusCloseJournal: journal } : {}),
+            ...(markPending ? { localPendingTerminalPush: { ownerUserId, sessionId, savedAt: value.savedAt } } : {}),
           };
         });
         if (applied) this.focusCloseJournalsByOwner.set(this.ownerScopeKey(ownerUserId), journals);
@@ -758,6 +795,12 @@ export class DockSnapshotPersistenceService {
       const raw = await get<DockSnapshotWithLocalMetadata>(key);
       onJournal?.(raw?.localFocusCloseJournal);
       const snapshot = this.normalizeSnapshot(raw, ctx);
+      const pending = raw?.localPendingTerminalPush;
+      if (snapshot && pending && typeof pending.ownerUserId === 'string'
+        && key === this.localCacheKey(pending.ownerUserId) && isTerminalDockSnapshot(snapshot)
+        && pending.sessionId === snapshot.session.focusSessionId && pending.savedAt === snapshot.savedAt) {
+        this.restoredDirtyTerminalOwners.set(snapshot, pending.ownerUserId);
+      }
       const receipt = raw?.localQueueReceipt;
       if (snapshot && receipt && typeof receipt.ownerUserId === 'string'
         && key === this.localCacheKey(receipt.ownerUserId)

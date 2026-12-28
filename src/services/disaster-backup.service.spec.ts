@@ -752,6 +752,28 @@ describe('DisasterBackupService', () => {
     expect(replayable).toEqual(dismissed ? [] : journal);
   });
 
+  it('preserves a saved terminal Dock edit and its pending handoff across backup and restore', async () => {
+    const owner = 'user-1';
+    const key = 'nanoflow.focus-session.v5.' + owner;
+    const { record } = focusConflictItem(owner, 'pending-terminal-edit').action.payload as FocusSessionPayload;
+    const sessionId = crypto.randomUUID();
+    const snapshot = { ...record.snapshot, focusMode: false, muteWaitTone: true, focusSessionState: null,
+      session: { ...record.snapshot.session, focusSessionId: sessionId,
+        focusSessionEndedAt: Date.parse(record.snapshot.savedAt) } };
+    const pending = { ownerUserId: owner, sessionId, savedAt: snapshot.savedAt };
+    await setKeyvalValue(key, { ...snapshot, localPendingTerminalPush: pending });
+    const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const dock = (JSON.parse(await blob.text()) as BackupData).localState?.dockSnapshot;
+    expect(dock?.indexedDb).toMatchObject({ muteWaitTone: true, localPendingTerminalPush: pending });
+    await clearKeyvalStore();
+    await restoreDockSnapshotRestoreSnapshot(owner, {
+      present: true, localStorage: dock?.localStorage ?? null, indexedDb: dock?.indexedDb as Record<string, unknown>,
+    });
+    expect(await getKeyvalValue(key)).toMatchObject({ muteWaitTone: true, localPendingTerminalPush: pending });
+  });
+
   it('exports current-owner external source links and excludes foreign-owner links', async () => {
     const currentOwnerLink: ExternalSourceLink = {
       id: '33333333-3333-4333-8333-333333333333',
