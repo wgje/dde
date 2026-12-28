@@ -415,6 +415,8 @@ Project conflict settlement archives only historical failed intentions whose own
 
 Startup reconciles dead letters against both the owner archive and exact removal receipts. This prevents another tab from restoring a failed row after a retry or dismissal. A different payload or failure record remains inspectable.
 
+Retry, dismissal, and clearing update the shared mirror after the owner-scoped removal commits. Publication removes the observed failure from the latest mirror and preserves other entries, including failures that exist only in the mirror. Backup export can still capture the original failure while the removal is pending.
+
 Manual project retry reads the resolution archive and pending queue in one owner-scoped write transaction, using an archive seal prepared outside that transaction. It distinguishes archived, unmatched and identity-conflict outcomes: only unmatched intent can be re-enqueued; a changed payload under the same action/operation identity remains inspectable and cannot be retried as that original operation. A safety export with this ambiguity retains both payloads and archive evidence with `metadata.restorePolicy: 'inspect-only'`; public restore rejects it before writes, and strict replay identity checks remain unchanged.
 
 The dashboard distinguishes entity count from historical operation count, labels task counts explicitly, and uses a fresh remote project for current diagnosis while preserving old operation evidence and its provenance. Preview fixtures exercise actual components in memory and do not write production data.
