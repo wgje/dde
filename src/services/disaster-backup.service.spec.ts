@@ -42,6 +42,7 @@ import { AttachmentUploadOutboxService } from './attachment-upload-outbox.servic
 import type { ExternalSourceLink } from '../app/core/external-sources/external-source.model';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../utils/browser-network-suspension';
 import { AUTH_CONFIG } from '../config/auth.config';
+import { PARKING_CONFIG } from '../config/parking.config';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { registerDisasterBackupLocalStateSpecs } from './disaster-backup-local-state.spec-helpers';
 import { registerDisasterBackupReconciliationIdbSpecs } from './disaster-backup-reconciliation-idb.spec-helpers';
@@ -750,6 +751,49 @@ describe('DisasterBackupService', () => {
     const rebuilt = await getKeyvalValue<typeof working>(key);
     const replayable = validFocusCloseJournalEntries(rebuilt?.localFocusCloseJournal, owner);
     expect(replayable).toEqual(dismissed ? [] : journal);
+  });
+
+  it.each(['indexeddb', 'shadow'])('preserves the pending terminal Dock edit from %s across backup and restore', async source => {
+    const owner = 'user-1';
+    const key = 'nanoflow.focus-session.v5.' + owner;
+    const { record } = focusConflictItem(owner, 'pending-terminal-edit').action.payload as FocusSessionPayload;
+    const sessionId = crypto.randomUUID();
+    const snapshot = { ...record.snapshot, focusMode: false, muteWaitTone: true, focusSessionState: null,
+      session: { ...record.snapshot.session, focusSessionId: sessionId,
+        focusSessionEndedAt: Date.parse(record.snapshot.savedAt) } };
+    const cloudBaseline = { kind: 'focus-terminal-cloud-baseline', schemaVersion: 1,
+      ownerUserId: owner, sessionId, savedAt: snapshot.savedAt, fingerprint: 'confirmed-cloud-content' };
+    const pending = { ownerUserId: owner, sessionId, savedAt: snapshot.savedAt,
+      ...(source === 'shadow' ? { confirmedCloudBaseline: cloudBaseline } : {}) };
+    const operationId = crypto.randomUUID();
+    const journal = [{ ownerUserId: owner, sessionId, operationId, record: { ...record, id: sessionId, snapshot } }];
+    const settlement = { kind: 'focus-close-settlement', schemaVersion: 1, disposition: 'resolved', original: { ...journal[0], operationId: crypto.randomUUID() } };
+    const laterSettlement = {
+      ...settlement,
+      original: { ...settlement.original, operationId: crypto.randomUUID(), record: {
+        ...settlement.original.record,
+        snapshot: { ...snapshot, muteWaitTone: false },
+      } },
+    };
+    const journalWithSettlement = [settlement, laterSettlement, cloudBaseline, ...journal];
+    const marked = { ...snapshot, localPendingTerminalPush: pending, localFocusCloseJournal: journalWithSettlement };
+    const shadowKey = PARKING_CONFIG.DOCK_SNAPSHOT_STORAGE_KEY + '.' + owner;
+    if (source === 'indexeddb') await setKeyvalValue(key, marked);
+    else localStorage.setItem(shadowKey, JSON.stringify(marked));
+    const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const dock = (JSON.parse(await blob.text()) as BackupData).localState?.dockSnapshot;
+    const expected = { muteWaitTone: true, localPendingTerminalPush: pending, localFocusCloseJournal: journalWithSettlement };
+    const exported = source === 'indexeddb' ? dock?.indexedDb : JSON.parse(dock?.localStorage ?? 'null');
+    expect(exported).toMatchObject(expected);
+    await clearKeyvalStore();
+    localStorage.removeItem(shadowKey);
+    await restoreDockSnapshotRestoreSnapshot(owner, {
+      present: true, localStorage: dock?.localStorage ?? null, indexedDb: (dock?.indexedDb ?? null) as Record<string, unknown> | null,
+    });
+    const restored = source === 'indexeddb' ? await getKeyvalValue(key) : JSON.parse(localStorage.getItem(shadowKey) ?? 'null');
+    expect(restored).toMatchObject(expected);
   });
 
   it('exports current-owner external source links and excludes foreign-owner links', async () => {

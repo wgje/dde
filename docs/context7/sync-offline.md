@@ -356,6 +356,35 @@ The disaster backup pairs a matching receipt with the original journal entry in
 inspection-only form. Restoring the snapshot retains both records, and startup
 only reads executable journal entries. When the durable queue contains no matching
 action, stale pending actions in another tab do not override a verified dismissal.
+The background scheduler compares terminal Focus snapshots without the save
+timestamp or server revision. It uses a confirmed cloud read or a durable queue
+handoff as the comparison baseline. Restored snapshots require their exact queue
+receipt before they qualify. Dock changes continue through the existing revision
+check. A terminal Dock edit saved before queue handoff carries an owner-scoped
+pending marker in the same IndexedDB snapshot. Startup schedules that edit before
+cloud pull can replace it. Immediate Dock edits set the marker with their local
+snapshot. Starting another Focus session waits for the previous terminal edit to
+reach the local queue. Terminal edits reserve a journal operation before queue
+commit so a restart reuses the same operation and frozen payload. The journal
+records preparation even when the chosen revision stays the same. The periodic
+push defers an existing journal to recovery. Verified queue or resolution evidence
+suppresses a new push for the same terminal snapshot. Settling the journal also
+resumes the latest pending edit for the same owner and session if its retry budget expired.
+The same transaction retains an inspect-only settlement with the original operation,
+snapshot and outcome so a second tab can verify that the operation was retired.
+Restart deduplication compares only the latest durable settlement for that owner and session.
+Refreshing the save timestamp or server revision alone does not create an operation.
+A later user edit can restore a value from an earlier settlement and still reach the queue.
+Clearing a pending marker verifies the exact stored snapshot and its latest evidence in one
+IndexedDB transaction. A live journal for the same session keeps the marker pending.
+The first local save after applying a newer cloud snapshot also retains the accepted cloud
+baseline so restarting between local save and queue handoff preserves a subsequent reversion.
+A pending terminal edit carries this baseline in its localStorage fallback until IndexedDB
+commits. Recovery validates the fallback's owner and session and promotes the baseline with
+the edit. Backup and restore preserve both forms. Cloud baselines are inspect-only.
+A recovered prepared close supplies the predecessor
+for subsequent edits from the same revision. The close journal keeps its original
+operation ID.
 Export filters exact dismissed dead letters
 from the local mirror using the same durable receipts.
 

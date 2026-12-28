@@ -139,6 +139,7 @@ export function registerDockCloudSyncEnqueueSpecs(context: DockCloudSyncEnqueueS
         },
       };
       const first = service.enqueueFocusSessionSync('user-1', snapshot);
+      await vi.waitFor(() => expect(context.mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1));
       const journal = {
         ownerUserId: 'user-1',
         sessionId: 'session-identity-mismatch',

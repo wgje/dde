@@ -30,6 +30,7 @@ const CLOUD_PUSH_RETRY_LIMIT = 5;
 interface DockCloudPushAttempt {
   persisted: boolean;
   retries: number;
+  running?: boolean;
 }
 
 export class DockCloudPushSchedulerController {
@@ -37,6 +38,7 @@ export class DockCloudPushSchedulerController {
   private readonly lastScheduledFocusMode = new Map<string, boolean>();
   private pushGeneration = 0;
   private awaitingEnqueue = false;
+  private terminalPush: { userId: string; sessionId: string; resume: () => void } | undefined;
 
   get hasUncommittedPush(): boolean { return this.awaitingEnqueue; }
 
@@ -62,15 +64,22 @@ export class DockCloudPushSchedulerController {
     const delayMs = shouldFastTrackWidgetSync ? 0 : debounceMs;
     const generation = ++this.pushGeneration;
     this.awaitingEnqueue = true;
+    this.terminalPush = undefined;
 
     this.scheduleCloudPushRunner(userId, frozenSnapshot, callbacks, delayMs, generation);
 
     return { nextFocusMode, shouldFastTrackWidgetSync };
   }
 
+  resumeAfterJournalSettlement(userId: string, sessionId: string): void {
+    const push = this.terminalPush;
+    if (push?.userId === userId && push.sessionId === sessionId) push.resume();
+  }
+
   cancelPendingPush(): void {
     this.pushGeneration += 1;
     this.awaitingEnqueue = false;
+    this.terminalPush = undefined;
     this.cloudPushTimer.cancel();
   }
 
@@ -101,6 +110,15 @@ export class DockCloudPushSchedulerController {
       generation,
       attempt,
     );
+    const sessionId = frozenSnapshot.session.focusSessionId;
+    if (!frozenSnapshot.focusMode && sessionId && Number.isFinite(frozenSnapshot.session.focusSessionEndedAt)) {
+      this.terminalPush = { userId, sessionId, resume: () => {
+        if (generation !== this.pushGeneration || !this.options.isCurrentUser(userId)) return;
+        if (attempt.retries < CLOUD_PUSH_RETRY_LIMIT) return;
+        attempt.retries = 0;
+        if (!this.cloudPushTimer.active && !attempt.running) this.cloudPushTimer.schedule(runPush, 0);
+      } };
+    }
     this.cloudPushTimer.schedule(runPush, delayMs);
   }
 
@@ -158,9 +176,14 @@ export class DockCloudPushSchedulerController {
       this.cloudPushTimer.schedule(rerun, retryDelay);
     };
 
+    attempt.running = true;
     void this.persistThenEnqueue(userId, frozenSnapshot, callbacks, generation, attempt)
-      .then(enqueued => { if (!enqueued) scheduleRetry(); })
+      .then(enqueued => {
+        attempt.running = false;
+        if (!enqueued) scheduleRetry();
+      })
       .catch(error => {
+        attempt.running = false;
         this.options.logger.error('scheduleCloudPush: focus session enqueue failed', {
           userId,
           error,
@@ -192,7 +215,10 @@ export class DockCloudPushSchedulerController {
     }
 
     const enqueued = await this.options.enqueueFocusSessionSync(userId, frozenSnapshot);
-    if (enqueued && generation === this.pushGeneration) this.awaitingEnqueue = false;
+    if (enqueued && generation === this.pushGeneration) {
+      this.awaitingEnqueue = false;
+      this.terminalPush = undefined;
+    }
     return enqueued;
   }
 }

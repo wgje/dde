@@ -802,7 +802,45 @@ describe('DockEngineService', () => {
     expect(service.exportSnapshot().session.focusSessionId).toBe(closedSessionId);
     expect(enqueue).toHaveBeenCalledExactlyOnceWith('user-1', original);
     expect(TestBed.inject(DockSnapshotPersistenceService).getFocusCloseJournals('user-1')).toEqual([]);
-    expect(await get(snapshotKey)).not.toHaveProperty('localFocusCloseJournal');
+    expect(await get(snapshotKey)).toMatchObject({ localFocusCloseJournal: [{
+      kind: 'focus-close-settlement', disposition: 'queued', original: { operationId: original.operationId },
+    }] });
+  });
+
+  it('marks a real post-close edit before returning and hands it off before starting Focus again', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    const closedSessionId = service.exportSnapshot().session.focusSessionId;
+    expect(closedSessionId).toBeTruthy();
+    const queue = mockActionQueue.enqueueDurablyForOwner;
+    queue.mockClear();
+    await expect(service.setDockExpanded(true)).resolves.toBe(true);
+    const persistence = TestBed.inject(DockSnapshotPersistenceService);
+    const { get } = await import('idb-keyval');
+    const key = persistence.localCacheKey('user-1');
+    await expect(get(key)).resolves.toMatchObject({ isDockExpanded: true,
+      localPendingTerminalPush: { sessionId: closedSessionId } });
+
+    TestBed.resetTestingModule();
+    service = createEngine();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(service.exportSnapshot().session.focusSessionId).toBe(closedSessionId);
+    queue.mockRejectedValueOnce(new Error('local handoff unavailable'));
+    await expect(service.toggleFocusMode()).resolves.toBe(false);
+    await expect(get(key)).resolves.toMatchObject({ localPendingTerminalPush: { sessionId: closedSessionId } });
+    vi.spyOn(TestBed.inject(QueueBackupService), 'readReloadWitness').mockResolvedValue({
+      status: 'verified', actionQueue: { status: 'verified-absent' },
+      deadLetters: { status: 'verified-absent' }, focusConflictArchive: null,
+    });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(get(key)).resolves.not.toHaveProperty('localPendingTerminalPush');
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    expect(queue).toHaveBeenCalledWith('user-1', expect.objectContaining({ entityId: closedSessionId,
+      payload: expect.objectContaining({ record: expect.objectContaining({ snapshot: expect.objectContaining({ isDockExpanded: true }) }) }),
+    }));
+    expect(service.focusSessionId()).not.toBe(closedSessionId);
   });
 
   it('rolls back Focus exit when the durable close snapshot cannot be written', async () => {

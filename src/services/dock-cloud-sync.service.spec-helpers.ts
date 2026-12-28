@@ -20,6 +20,7 @@ import {
 } from './dock-snapshot-persistence.service';
 import { DockDirectWidgetNotifyOutboxService } from './dock-direct-widget-notify-outbox.service';
 import { LoggerService } from './logger.service';
+import { terminalDockFingerprint } from './dock-focus-close-journal.helpers';
 import { SupabaseClientService } from './supabase-client.service';
 
 export const mockLoggerCategory = {
@@ -55,15 +56,22 @@ export const mockQueueBackup = {
   readFocusConflictArchiveRecordForOwner: vi.fn().mockResolvedValue(null),
 };
 
+const matchesConfirmedBaseline = async (_owner: string, snapshot: DockSnapshot, baseline?: DockSnapshot) =>
+  baseline !== undefined && terminalDockFingerprint(baseline) === terminalDockFingerprint(snapshot);
+
 export const mockSnapshotPersistence = {
   normalizeSnapshot: vi.fn(),
   isSnapshotNewer: vi.fn(),
   getRestoredQueueOperation: vi.fn(),
   recordQueuedSnapshot: vi.fn().mockResolvedValue(undefined),
+  rememberConfirmedTerminalSnapshot: vi.fn(),
   getFocusCloseJournals: vi.fn<() => DockFocusCloseJournalEntry[]>(() => []),
+  readFocusCloseSettlement: vi.fn<() => Promise<DockFocusCloseJournalEntry | undefined>>(),
+  settleCoveredTerminalPush: vi.fn(matchesConfirmedBaseline),
   readFocusCloseJournal: vi.fn<(owner: string, operationId: string) => Promise<DockFocusCloseJournalEntry | null | undefined>>(),
   hasFocusCloseJournal: vi.fn(() => false),
   recordFocusCloseJournal: vi.fn().mockResolvedValue(true),
+  reserveTerminalPushJournal: vi.fn(async (_owner: string, entry: DockFocusCloseJournalEntry) => entry),
   compareAndSwapFocusCloseJournal: vi.fn().mockResolvedValue(true),
   clearFocusCloseJournal: vi.fn().mockResolvedValue(true),
 };
@@ -195,6 +203,8 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
   mockSnapshotPersistence.getRestoredQueueOperation.mockReset();
   mockSnapshotPersistence.recordQueuedSnapshot.mockReset().mockResolvedValue(undefined);
   mockSnapshotPersistence.getFocusCloseJournals.mockReset().mockReturnValue([]);
+  mockSnapshotPersistence.readFocusCloseSettlement.mockReset().mockResolvedValue(undefined);
+  mockSnapshotPersistence.settleCoveredTerminalPush.mockReset().mockImplementation(matchesConfirmedBaseline);
   mockSnapshotPersistence.readFocusCloseJournal.mockReset().mockImplementation(async (owner, operationId) =>
     mockSnapshotPersistence.getFocusCloseJournals().find(entry => entry.ownerUserId === owner
       && entry.operationId === operationId) ?? null);

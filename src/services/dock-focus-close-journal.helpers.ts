@@ -6,6 +6,7 @@ export interface DockFocusCloseJournalEntry {
   sessionId: string;
   operationId: string;
   record: FocusSessionRecord;
+  terminalEditPhase?: 'reserved' | 'prepared';
 }
 
 export type DockSnapshotWithLocalMetadata = DockSnapshot & {
@@ -15,9 +16,20 @@ export type DockSnapshotWithLocalMetadata = DockSnapshot & {
     operationId: string;
   };
   localFocusCloseJournal?: unknown;
+  localPendingTerminalPush?: {
+    ownerUserId: string;
+    sessionId: string;
+    savedAt: string;
+    confirmedCloudBaseline?: ConfirmedTerminalSnapshot;
+  };
 };
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isTerminalDockSnapshot(snapshot: DockSnapshot): boolean {
+  return !snapshot.focusMode && typeof snapshot.session.focusSessionId === 'string'
+    && snapshot.session.focusSessionId.length > 0 && Number.isFinite(snapshot.session.focusSessionEndedAt);
+}
 
 export function isValidFocusCloseJournalEntry(
   value: unknown,
@@ -29,6 +41,7 @@ export function isValidFocusCloseJournalEntry(
   const snapshot = record?.snapshot as Partial<DockSnapshot> | undefined;
   const session = snapshot?.session as DockSnapshot['session'] | undefined;
   return (entry.schemaVersion === undefined || entry.schemaVersion === 1)
+    && (entry.terminalEditPhase === undefined || entry.terminalEditPhase === 'reserved' || entry.terminalEditPhase === 'prepared')
     && entry.ownerUserId === ownerUserId
     && typeof entry.sessionId === 'string'
     && entry.sessionId.length > 0
@@ -82,6 +95,56 @@ export function samePersistedFocusValue(left: unknown, right: unknown): boolean 
   } catch {
     return false;
   }
+}
+
+export type FocusCloseSettlement = 'queued' | 'resolved';
+
+export function readFocusCloseSettlementEntries(value: unknown, owner: string): DockFocusCloseJournalEntry[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap(item => {
+    if (item?.kind !== 'focus-close-settlement' || item.schemaVersion !== 1
+      || (item.disposition !== 'queued' && item.disposition !== 'resolved')) return [];
+    return isValidFocusCloseJournalEntry(item.original, owner) ? [item.original] : [];
+  });
+}
+
+export interface ConfirmedTerminalSnapshot {
+  kind: 'focus-terminal-cloud-baseline';
+  schemaVersion: 1;
+  ownerUserId: string;
+  sessionId: string;
+  savedAt: string;
+  fingerprint: string;
+}
+
+export function latestTerminalSnapshotEvidence(
+  journal: unknown, ownerUserId: string, sessionId: string,
+): Pick<ConfirmedTerminalSnapshot, 'savedAt' | 'fingerprint'> | undefined {
+  if (!Array.isArray(journal)) return undefined;
+  for (let index = journal.length - 1; index >= 0; index--) {
+    const item = journal[index];
+    if (item?.schemaVersion !== 1) continue;
+    if (item.kind === 'focus-terminal-cloud-baseline' && item.ownerUserId === ownerUserId
+      && item.sessionId === sessionId && typeof item.savedAt === 'string' && Number.isFinite(Date.parse(item.savedAt))
+      && typeof item.fingerprint === 'string' && item.fingerprint.length > 0) {
+      return { savedAt: item.savedAt, fingerprint: item.fingerprint };
+    }
+    if (item.kind === 'focus-close-settlement' && (item.disposition === 'queued' || item.disposition === 'resolved')
+      && isValidFocusCloseJournalEntry(item.original, ownerUserId) && item.original.sessionId === sessionId) {
+      const snapshot = item.original.record.snapshot;
+      return { savedAt: snapshot.savedAt, fingerprint: terminalDockFingerprint(snapshot) };
+    }
+  }
+  return undefined;
+}
+
+export function terminalDockFingerprint(snapshot: DockSnapshot): string {
+  return JSON.stringify({ ...snapshot, savedAt: undefined,
+    session: { ...snapshot.session, focusSessionBaseUpdatedAt: undefined } }, (_key, value: unknown) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+    const record = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
+  });
 }
 
 export function focusCloseOperationId(value: unknown): unknown {

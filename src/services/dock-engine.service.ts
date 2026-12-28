@@ -375,7 +375,7 @@ export class DockEngineService {
       reconcileExternallyCompletedTasks: (taskIds) => this.reconcileExternallyCompletedTasks(taskIds),
       buildNormalizeContext: () => this.snapshotManager.buildNormalizeContext(),
       getNonCriticalHoldDelay: () => this.lifecycle.getNonCriticalHoldDelay(),
-      scheduleLocalPersist: (snapshot, userId) => this.scheduleLocalPersist(snapshot, userId),
+      scheduleLocalPersist: (snapshot, userId, trackTerminalPush) => this.scheduleLocalPersist(snapshot, userId, trackTerminalPush),
       setSnapshotSavedAt: (savedAt) => this.snapshotSavedAt.set(savedAt),
     });
     this.lifecycle.startTickTimer();
@@ -707,7 +707,24 @@ export class DockEngineService {
 
   toggleFocusMode(): Promise<boolean> {
     this.clearFocusChromeRestore();
-    return this.taskFlow.toggleFocusMode();
+    const owner = this.currentSnapshotUserId;
+    const snapshot = this.exportSnapshot();
+    if (!owner || owner === AUTH_CONFIG.LOCAL_MODE_USER_ID || snapshot.focusMode
+      || snapshot.session.focusSessionEndedAt === undefined) return this.taskFlow.toggleFocusMode();
+    return this.startFocusAfterTerminalHandoff(owner, snapshot);
+  }
+
+  private async startFocusAfterTerminalHandoff(owner: string, snapshot: DockSnapshot): Promise<boolean> {
+    try {
+      const pending = await this.snapshotPersistence.readPendingTerminalPush(owner);
+      if (pending && !await this.cloudSync.enqueueFocusSessionSync(owner, pending)) return false;
+      if (owner !== this.currentSnapshotUserId || this.focusMode()
+        || snapshot.session.focusSessionId !== this.exportSnapshot().session.focusSessionId) return false;
+      return this.taskFlow.toggleFocusMode();
+    } catch (error) {
+      this.logger.warn('Could not hand off pending Dock edits before entering Focus', error);
+      return false;
+    }
   }
 
   toggleFocusScrim(): Promise<boolean> {
@@ -823,16 +840,17 @@ export class DockEngineService {
     this.entries.update(prev => this.zoneService.rebalanceAutoZonesEntries(prev));
   }
 
-  private scheduleLocalPersist(_snapshot: DockSnapshot | null, userId: string | null): void {
-    this.snapshotPersistence.scheduleLocalPersist(
-      () => this.exportSnapshot(),
-      userId,
-      () => this.lifecycle.getNonCriticalHoldDelay(),
-    );
+  private scheduleLocalPersist(snapshot: DockSnapshot | null, userId: string | null, trackTerminalPush = false): void {
+    const holdDelay = () => this.lifecycle.getNonCriticalHoldDelay();
+    if (trackTerminalPush && snapshot?.focusMode === false && snapshot.session.focusSessionEndedAt !== undefined) {
+      this.snapshotPersistence.scheduleLocalPersist(() => snapshot, userId, holdDelay, true);
+      return;
+    }
+    this.snapshotPersistence.scheduleLocalPersist(() => this.exportSnapshot(), userId, holdDelay);
   }
 
   private persistLocalSnapshotImmediately(snapshot: DockSnapshot, userId: string): Promise<boolean> {
-    return this.snapshotPersistence.persistImmediateSnapshot(() => snapshot, userId);
+    return this.snapshotPersistence.persistImmediateSnapshot(() => snapshot, userId, undefined, true);
   }
 
   private async persistDockSnapshotNow(
@@ -854,6 +872,7 @@ export class DockEngineService {
       () => snapshot,
       userId,
       closeJournal ?? undefined,
+      !focusClose && snapshot.focusMode === false && snapshot.session.focusSessionEndedAt !== undefined,
     );
     if (!persisted || !focusClose || userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) return persisted;
     // Capture the exact terminal operation before a replacement session can replace the snapshot.
