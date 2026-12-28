@@ -157,6 +157,10 @@ Cloud data access should use typed mappers and centralized error conversion thro
 - Keep sync, persistence, UI rendering, and feature workflow responsibilities separate.
 - Reuse existing config constants instead of duplicating timing, quota, or threshold values.
 
+## Focus control across tabs
+
+The Focus leader lease protects shared Dock operations. An inactive follower can use the ordinary Focus entry to request control. The entry opens a confirmation action, and only that action attempts the existing lease transfer. The user can retry entering Focus after the transfer. An active follower uses the takeover control in the Focus header.
+
 ## Preview isolation and Focus/Flow lifecycle boundaries (2026-11-28)
 
 Development previews mount real Flow, Focus, Gate and capture leaves with component-scoped memory providers. Preview-only Focus triggers can suppress the global workspace event, and an embedded Gate can opt out of body-scroll locking while preserving the parent overflow value. These seams do not alter the ordinary workspace event path.

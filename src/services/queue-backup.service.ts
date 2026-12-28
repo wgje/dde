@@ -313,6 +313,7 @@ export type QueueBackupReloadWitnessRead =
       actionQueue: QueueBackupReloadWitnessEntry<QueuedAction>;
       deadLetters: QueueBackupReloadWitnessEntry<DeadLetterItem>;
       focusConflictArchive?: FocusConflictArchiveRecord | null;
+      deadLetterRemovalEvidence?: string[];
     }
   | {
       status: 'error';
@@ -2089,13 +2090,10 @@ export class QueueBackupService {
 
   private readReloadWitnessDeadLetters(
     value: unknown,
-    removalValue: unknown,
+    removed: ReadonlySet<string>,
     recordId: string,
-    removalRecordId: string,
     ownerUserId: string,
   ): QueueBackupReloadWitnessEntry<DeadLetterItem> | null {
-    const removed = readDeadLetterRemovalDigests(removalValue, removalRecordId, ownerUserId);
-    if (removed === null) return null;
     if (value === undefined) return { status: 'verified-absent' };
     const record = value as Partial<DeadLetterBackupRecord>;
     if (record.id !== recordId
@@ -2373,9 +2371,9 @@ export class QueueBackupService {
         return { status: 'foreign-owner' };
       }
       const actionQueue = this.readReloadWitnessQueue(queueValue, queueRecordId, ownerUserId);
-      const deadLetters = this.readReloadWitnessDeadLetters(
-        deadLetterValue, removalValue, deadLetterRecordId, removalRecordId, ownerUserId,
-      );
+      const removed = readDeadLetterRemovalDigests(removalValue, removalRecordId, ownerUserId);
+      if (removed === null) return { status: 'error', reason: 'corrupt-record' };
+      const deadLetters = this.readReloadWitnessDeadLetters(deadLetterValue, removed, deadLetterRecordId, ownerUserId);
       if (actionQueue === null || deadLetters === null) {
         return { status: 'error', reason: 'corrupt-record' };
       }
@@ -2383,7 +2381,10 @@ export class QueueBackupService {
         ? await decodeFocusConflictArchiveRecord(archiveValue, ownerUserId)
         : undefined;
       return { status: 'verified', actionQueue, deadLetters,
-        ...(includeFocusArchive ? { focusConflictArchive } : {}) };
+        ...(includeFocusArchive ? {
+          focusConflictArchive,
+          deadLetterRemovalEvidence: [...removed],
+        } : {}) };
     } catch (error) {
       this.logger.warn('IndexedDB strict reload witness read failed', error);
       return { status: 'error', reason: 'read-error' };

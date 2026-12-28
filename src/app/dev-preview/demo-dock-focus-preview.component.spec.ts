@@ -15,7 +15,7 @@ describe('mobile Focus real component preview', () => {
     for (const name of ['taskId', 'isMobile', 'editable', 'compact', 'manageable', 'previewMode']) anchor.inputs[name] = [name, 1, null];
     const drawer = (DockMobileDrawerComponent as unknown as { ɵcmp: { inputs: Record<string, unknown>; outputs: Record<string, string> } }).ɵcmp;
     drawer.inputs = { ...drawer.inputs }; drawer.outputs = { ...drawer.outputs };
-    for (const name of ['entries', 'projects', 'showTrigger', 'activeView', 'focusActive', 'interactive', 'readOnly']) drawer.inputs[name] = [name, 1, null];
+    for (const name of ['entries', 'projects', 'showTrigger', 'activeView', 'focusActive', 'interactive', 'readOnly', 'allowReadOnlyFocusRequest']) drawer.inputs[name] = [name, 1, null];
     for (const name of ['taskConfirmed', 'focusRequested', 'createRequested', 'dismissed']) drawer.outputs[name] = name;
   };
 
@@ -52,6 +52,21 @@ describe('mobile Focus real component preview', () => {
     const healthy = await render('mobile-focus');
     expect(healthy.nativeElement.querySelector('[data-testid="focus-sync-recovery"]')).toBeNull();
     healthy.destroy();
+  });
+
+  it('offers explicit control from the inactive read-only drawer', async () => {
+    const fixture = await render('mobile-focus-entry-follower');
+    const entry: HTMLButtonElement = fixture.nativeElement.querySelector('[data-testid="dock-v3-mobile-focus-entry"]');
+    expect(entry.disabled).toBe(false);
+    expect(fixture.nativeElement.querySelector('[data-testid="toast-stack"]')).toBeNull();
+    entry.click(); fixture.detectChanges();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="toast-stack"]').textContent).toContain('申请接管');
+    fixture.destroy();
+    TestBed.resetTestingModule();
+    const result = await render('mobile-focus-entry-follower-result');
+    expect(result.nativeElement.querySelector('[data-testid="toast-stack"]').textContent).toContain('申请接管');
+    result.destroy();
   });
 
   it('renders the real main card and real drawer on first mount', async () => {

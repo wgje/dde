@@ -2,6 +2,7 @@ import { ChangeDetectionStrategy, Component, Injectable, Input, OnChanges, ViewC
 import { ActionQueueService } from '../../services/action-queue.service';
 import { WorkspaceModalCoordinatorService } from '../../services/workspace-modal-coordinator.service';
 import { DockFocusSyncRecoveryComponent } from '../features/parking/components/dock-focus-sync-recovery.component';
+import { DemoFeedbackPreviewComponent } from './demo-feedback-preview.component';
 import { DemoDashboardPreviewComponent } from './demo-dashboard-preview.component';
 import { DockConsoleStackComponent } from '../features/parking/components/dock-console-stack.component';
 import { DockMobileDrawerComponent } from '../features/parking/components/dock-mobile-drawer.component';
@@ -18,7 +19,7 @@ class DemoFocusSyncMemory {
 @Component({
   selector: 'app-demo-dock-focus-preview',
   standalone: true,
-  imports: [DockConsoleStackComponent, DockMobileDrawerComponent, DockFocusSyncRecoveryComponent, DemoDashboardPreviewComponent],
+  imports: [DockConsoleStackComponent, DockMobileDrawerComponent, DockFocusSyncRecoveryComponent, DemoDashboardPreviewComponent, DemoFeedbackPreviewComponent],
   providers: [
     ...DEMO_DESKTOP_DOCK_PROVIDERS,
     DemoFocusSyncMemory,
@@ -37,18 +38,23 @@ class DemoFocusSyncMemory {
           <div class="focus-sync-queue"><app-demo-dashboard-preview state="failures-focus-dark" /></div>
         }
       }
-      <div class="focus-main" [hidden]="state === 'mobile-focus-preview' && !returnedToMain" [attr.inert]="state === 'mobile-focus-open' ? '' : null">
+      <div class="focus-main" [hidden]="entryFollower || (state === 'mobile-focus-preview' && !returnedToMain)" [attr.inert]="state === 'mobile-focus-open' ? '' : null">
         <app-dock-console-stack [overrideEntries]="memory.consoleEntries()" [canMutate]="true" [spaciousMobile]="true" [quietPresentation]="true" />
       </div>
       <app-dock-mobile-drawer
         [entries]="memory.orderedDockEntries()"
         [projects]="[]"
-        [focusActive]="true"
+        [focusActive]="!entryFollower"
         [interactive]="true"
-        [readOnly]="false"
+        [readOnly]="entryFollower"
+        [allowReadOnlyFocusRequest]="entryFollower"
+        (focusRequested)="controlPrompt.set(true)"
         [activeView]="'text'"
         (taskConfirmed)="memory.switchToTask($event)"
         (dismissed)="closeDrawer()" />
+      @if (entryFollower && controlPrompt()) {
+        <app-demo-feedback-preview state="focus-control-request" />
+      }
     </section>
   `,
   styles: [`
@@ -86,11 +92,14 @@ export class DemoDockFocusPreviewComponent implements OnChanges {
   readonly memory = inject(DemoDesktopDockMemory);
   readonly syncMemory = inject(DemoFocusSyncMemory);
   returnedToMain = false;
+  readonly controlPrompt = signal(false);
+  get entryFollower(): boolean { return this.state.startsWith('mobile-focus-entry-follower'); }
 
   constructor() { this.memory.reset('mobile-focus'); }
 
   ngOnChanges(): void {
     this.returnedToMain = false;
+    this.controlPrompt.set(this.state === 'mobile-focus-entry-follower-result');
     this.syncMemory.queueOpen.set(false);
     this.memory.reset('mobile-focus');
     queueMicrotask(() => this.applyState());

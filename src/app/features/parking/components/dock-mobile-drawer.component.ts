@@ -38,6 +38,9 @@ export class DockMobileDrawerComponent implements OnDestroy {
   readonly showTrigger = input(true);
   readonly interactive = input(true);
   readonly readOnly = input(false);
+  readonly allowReadOnlyFocusRequest = input(false);
+  readonly canRequestFocus = computed(() => this.interactive()
+    && (!this.readOnly() || (this.allowReadOnlyFocusRequest() && !this.focusActive())));
   readonly activeView = input<"text" | "flow">("text");
   readonly taskConfirmed = output<string>();
   readonly focusRequested = output<void>();
@@ -298,7 +301,7 @@ export class DockMobileDrawerComponent implements OnDestroy {
   }
 
   requestFocus(): void {
-    if (this.readOnly() || !this.interactive()) return;
+    if (!this.canRequestFocus()) return;
     this.close();
     this.focusRequested.emit();
   }

@@ -24,6 +24,7 @@ import { samePersistedFocusValue } from './dock-focus-close-journal.helpers';
 import { decodeFocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
 import { FocusDockLeaderService } from './focus-dock-leader.service';
 import { QueueBackupService } from './queue-backup.service';
+import { classifyFocusCloseRemoval } from './queue-backup-deadletter-write.helpers';
 import {
   DockSnapshotPersistenceService,
   type DockFocusCloseJournalEntry,
@@ -1431,6 +1432,12 @@ export class DockCloudSyncService implements OnDestroy {
       return 'awaiting-resolution';
     }
     const durable = witness.actionQueue.status === 'verified-present' ? witness.actionQueue.items : [];
+    const removal = classifyFocusCloseRemoval(witness.deadLetterRemovalEvidence ?? [], userId, entry.sessionId,
+      entry.operationId, entry.record.snapshot.session.focusSessionEndedAt, entry.record);
+    if (!durable.some(hasCloseEvidence)) {
+      if (removal === 'exact') return 'resolved';
+      if (removal === 'ambiguous') return 'blocked';
+    }
     const actions = [...durable, ...this.actionQueue.getActionsForEntity('focus-session', entry.sessionId)];
     const matchingActions = actions.filter(action =>
       this.isSameTerminalFocusAction(action, entry));
@@ -1442,8 +1449,8 @@ export class DockCloudSyncService implements OnDestroy {
       if (!exact) return 'blocked';
       return durable.some(hasCloseEvidence) ? 'queued' : 'unknown';
     }
-    if (this.actionQueue.deadLetterQueue().some(item => hasCloseEvidence(item.action))) return 'awaiting-resolution';
     if (matchingActions.length > 0) return 'blocked';
+    if (this.actionQueue.deadLetterQueue().some(item => hasCloseEvidence(item.action))) return 'awaiting-resolution';
     return 'clear';
   }
 

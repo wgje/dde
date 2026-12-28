@@ -20,6 +20,7 @@ import {
   LocalBackupUiRestoreWriterPausedError,
 } from './local-backup-ui-restore-writer-quiescence.service';
 import { QueueBackupService } from './queue-backup.service';
+import { validFocusCloseJournalEntries } from './dock-focus-close-journal.helpers';
 import { ToastService } from './toast.service';
 import { createMockDestroyRef } from '../test-setup.mocks';
 import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
@@ -684,7 +685,7 @@ describe('DisasterBackupService', () => {
     }));
   });
 
-  it('roundtrips the pending Focus close journal with a newer working snapshot', async () => {
+  it.each([false, true])('roundtrips the pending Focus close journal (dismissed: %s)', async dismissed => {
     const owner = 'user-1';
     const key = 'nanoflow.focus-session.v5.' + owner;
     const template = focusConflictItem(owner, 'pending-close-export').action.payload as FocusSessionPayload;
@@ -716,12 +717,27 @@ describe('DisasterBackupService', () => {
       localFocusCloseJournal: journal,
     };
     await setKeyvalValue(key, working);
+    if (dismissed) {
+      const source = Injector.create({ providers: [QueueBackupService,
+        { provide: LoggerService, useValue: { category: () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) } },
+      ] }).get(QueueBackupService);
+      const item: DeadLetterItem = { ...focusConflictItem(owner, 'dismissed-close-export'), reason: 'retry-limit',
+        action: { ...focusConflictItem(owner, 'dismissed-close-export').action,
+          entityId: sessionId, operationId: journal[0].operationId, payload: { record: journal[0].record, sourceUserId: owner } },
+      };
+      expect(await source.backupDeadLetters([item], owner)).toBe(true);
+      expect(await source.removeDeadLettersExactly([item], owner)).toEqual([]);
+      localStorage.setItem(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.' + owner, JSON.stringify([item]));
+    }
 
     const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
       autoBackupEnabled: false, autoBackupIntervalMs: 900000,
     });
-    const exported = (JSON.parse(await blob.text()) as BackupData).localState?.dockSnapshot;
-    expect(exported?.indexedDb).toMatchObject({ localFocusCloseJournal: journal });
+    const localState = (JSON.parse(await blob.text()) as BackupData).localState;
+    const exported = localState?.dockSnapshot;
+    const expected = dismissed ? [{ kind: 'focus-close-removal-evidence', original: journal[0] }] : journal;
+    expect(exported?.indexedDb).toMatchObject({ localFocusCloseJournal: expected });
+    if (dismissed) expect(localState?.deadLetters).toEqual([]);
     await clearKeyvalStore();
     await restoreDockSnapshotRestoreSnapshot(owner, {
       present: true,
@@ -729,11 +745,11 @@ describe('DisasterBackupService', () => {
       indexedDb: exported?.indexedDb as Record<string, unknown>,
     });
     expect(await getKeyvalValue(key)).toMatchObject({
-      session: { focusSessionId: activeId }, localFocusCloseJournal: journal,
+      session: { focusSessionId: activeId }, localFocusCloseJournal: expected,
     });
     const rebuilt = await getKeyvalValue<typeof working>(key);
-    expect(rebuilt?.localFocusCloseJournal[0].record.baseOperationId)
-      .toBe(journal[0].record.baseOperationId);
+    const replayable = validFocusCloseJournalEntries(rebuilt?.localFocusCloseJournal, owner);
+    expect(replayable).toEqual(dismissed ? [] : journal);
   });
 
   it('exports current-owner external source links and excludes foreign-owner links', async () => {
