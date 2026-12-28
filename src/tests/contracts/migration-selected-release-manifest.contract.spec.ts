@@ -297,6 +297,7 @@ describe('selected Widget hold release manifest', () => {
       '20261225180000:widget_focus_dependency_retry',
       '20261225190000:black_box_owner_revision_delta',
       '20261226094500:widget_bootstrap_receipt_retention_schedule',
+      '20261228010000:widget_operational_retention_instances',
     ];
     expect(unappliedIdentities).toEqual(expect.arrayContaining(followUpIdentities));
     expect(unappliedIdentities.filter((identity: string) => !followUpIdentities.includes(identity))).toHaveLength(88);
