@@ -42,6 +42,7 @@ import { AttachmentUploadOutboxService } from './attachment-upload-outbox.servic
 import type { ExternalSourceLink } from '../app/core/external-sources/external-source.model';
 import { resetBrowserNetworkSuspensionTrackingForTests } from '../utils/browser-network-suspension';
 import { AUTH_CONFIG } from '../config/auth.config';
+import { PARKING_CONFIG } from '../config/parking.config';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { registerDisasterBackupLocalStateSpecs } from './disaster-backup-local-state.spec-helpers';
 import { registerDisasterBackupReconciliationIdbSpecs } from './disaster-backup-reconciliation-idb.spec-helpers';
@@ -752,7 +753,7 @@ describe('DisasterBackupService', () => {
     expect(replayable).toEqual(dismissed ? [] : journal);
   });
 
-  it('preserves a saved terminal Dock edit and its pending handoff across backup and restore', async () => {
+  it.each(['indexeddb', 'shadow'])('preserves the pending terminal Dock edit from %s across backup and restore', async source => {
     const owner = 'user-1';
     const key = 'nanoflow.focus-session.v5.' + owner;
     const { record } = focusConflictItem(owner, 'pending-terminal-edit').action.payload as FocusSessionPayload;
@@ -761,17 +762,24 @@ describe('DisasterBackupService', () => {
       session: { ...record.snapshot.session, focusSessionId: sessionId,
         focusSessionEndedAt: Date.parse(record.snapshot.savedAt) } };
     const pending = { ownerUserId: owner, sessionId, savedAt: snapshot.savedAt };
-    await setKeyvalValue(key, { ...snapshot, localPendingTerminalPush: pending });
+    const marked = { ...snapshot, localPendingTerminalPush: pending };
+    const shadowKey = PARKING_CONFIG.DOCK_SNAPSHOT_STORAGE_KEY + '.' + owner;
+    if (source === 'indexeddb') await setKeyvalValue(key, marked);
+    else localStorage.setItem(shadowKey, JSON.stringify(marked));
     const { blob } = await createLocalBackupService().buildLocalBlob([createProject()], {
       autoBackupEnabled: false, autoBackupIntervalMs: 900000,
     });
     const dock = (JSON.parse(await blob.text()) as BackupData).localState?.dockSnapshot;
-    expect(dock?.indexedDb).toMatchObject({ muteWaitTone: true, localPendingTerminalPush: pending });
+    const expected = { muteWaitTone: true, localPendingTerminalPush: pending };
+    const exported = source === 'indexeddb' ? dock?.indexedDb : JSON.parse(dock?.localStorage ?? 'null');
+    expect(exported).toMatchObject(expected);
     await clearKeyvalStore();
+    localStorage.removeItem(shadowKey);
     await restoreDockSnapshotRestoreSnapshot(owner, {
-      present: true, localStorage: dock?.localStorage ?? null, indexedDb: dock?.indexedDb as Record<string, unknown>,
+      present: true, localStorage: dock?.localStorage ?? null, indexedDb: (dock?.indexedDb ?? null) as Record<string, unknown> | null,
     });
-    expect(await getKeyvalValue(key)).toMatchObject({ muteWaitTone: true, localPendingTerminalPush: pending });
+    const restored = source === 'indexeddb' ? await getKeyvalValue(key) : JSON.parse(localStorage.getItem(shadowKey) ?? 'null');
+    expect(restored).toMatchObject(expected);
   });
 
   it('exports current-owner external source links and excludes foreign-owner links', async () => {

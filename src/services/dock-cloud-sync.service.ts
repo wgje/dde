@@ -1022,7 +1022,9 @@ export class DockCloudSyncService implements OnDestroy {
         return this.submitFocusSnapshot(userId, pending);
       }
       if (!pending && fingerprint === this.lastEnqueuedSnapshotFingerprints.get(userId)) {
-        if (!journal) return Promise.resolve(true);
+        if (!journal) return isTerminalDockSnapshot(snapshot)
+          ? this.snapshotPersistence.clearPendingTerminalPush(userId, snapshot).then(() => true)
+          : Promise.resolve(true);
         if (this.lastEnqueuedFocusOperationIds.get(userId) === journal.operationId) {
           return this.completeFocusCloseJournal(userId, journal).then(cleared => {
             if (!cleared) this.scheduleFocusCloseRecovery(userId, this.focusCloseRecoveryDelay());

@@ -82,6 +82,7 @@ export class DockSnapshotPersistenceService {
   private pendingLocalPersist: {
     snapshotFn: () => DockSnapshot;
     userId: string | null;
+    trackTerminalPush: boolean;
   } | null = null;
   private pendingWriter: { ownerUserId: string; handle: LocalBackupUiRestoreWriterHandle } | null = null;
   private readonly restoredDirtyTerminalOwners = new WeakMap<DockSnapshot, string>();
@@ -139,6 +140,21 @@ export class DockSnapshotPersistenceService {
   getRestoredQueueOperation(userId: string, snapshot: DockSnapshot): string | undefined {
     const receipt = this.restoredQueueReceipts.get(snapshot);
     return receipt?.ownerUserId === userId ? receipt.operationId : undefined;
+  }
+
+  async readPendingTerminalPush(userId: string): Promise<DockSnapshot | undefined> {
+    await this.persistChain;
+    const current = await get<DockSnapshotWithLocalMetadata>(this.localCacheKey(userId));
+    if (!current) return undefined;
+    const { localPendingTerminalPush, localFocusCloseJournal, localQueueReceipt, ...snapshot } = current;
+    return this.matchesTerminalPushMarker(userId, snapshot, localPendingTerminalPush) ? snapshot : undefined;
+  }
+
+  private matchesTerminalPushMarker(
+    userId: string, snapshot: DockSnapshot, marker: DockSnapshotWithLocalMetadata['localPendingTerminalPush'],
+  ): boolean {
+    return marker?.ownerUserId === userId && isTerminalDockSnapshot(snapshot)
+      && marker.sessionId === snapshot.session.focusSessionId && marker.savedAt === snapshot.savedAt;
   }
 
   requiresRestoredTerminalPush(userId: string, snapshot: DockSnapshot): boolean {
@@ -295,7 +311,7 @@ export class DockSnapshotPersistenceService {
     trackTerminalPush = false,
   ): void {
     this.beginPendingWriter(userId);
-    this.pendingLocalPersist = { snapshotFn, userId };
+    this.pendingLocalPersist = { snapshotFn, userId, trackTerminalPush };
     // M-3 fix: 持久化最大延迟上限，防止动画持续 hold 导致无限延迟
     const deadline = Date.now() + 10_000;
     const runPersist = () => {
@@ -339,6 +355,7 @@ export class DockSnapshotPersistenceService {
     snapshotFn: () => DockSnapshot,
     userId: string | null,
     focusCloseJournal?: DockFocusCloseJournalEntry,
+    trackTerminalPush = false,
   ): Promise<boolean> {
     const writer = this.beginStandaloneWriter(userId);
     try {
@@ -347,11 +364,11 @@ export class DockSnapshotPersistenceService {
       this.releasePendingWriter();
 
       const cloned = structuredClone(snapshotFn());
-      if (!focusCloseJournal) this.persistShadowToLocalStorage(cloned, userId);
+      if (!focusCloseJournal) this.persistShadowToLocalStorage(cloned, userId, trackTerminalPush);
       const key = this.localCacheKey(userId);
       const write = this.persistChain
         .then(async () => {
-          const persisted = await this.persistToIdb(key, cloned, userId, focusCloseJournal);
+          const persisted = await this.persistToIdb(key, cloned, userId, focusCloseJournal, trackTerminalPush);
           if (persisted && focusCloseJournal) this.persistShadowToLocalStorage(cloned, userId);
           return persisted;
         })
@@ -386,17 +403,24 @@ export class DockSnapshotPersistenceService {
       onJournal: value => { journal = value; },
     });
 
-    const winner = candidates.reduce<PersistedSnapshotCandidate | null>(
+    const newest = candidates.reduce<PersistedSnapshotCandidate | null>(
       (best, candidate) => this.pickNewerPersistedSnapshot(best, candidate),
       null,
     );
 
     const owner = this.ownerScopeKey(userId);
+    const marked = candidates.find(candidate => candidate.source === 'idb-current'
+      && this.requiresRestoredTerminalPush(owner, candidate.snapshot));
+    const wouldReplacePendingSession = marked && newest && newest !== marked
+      && (!isTerminalDockSnapshot(newest.snapshot)
+        || newest.snapshot.session.focusSessionId !== marked.snapshot.session.focusSessionId);
+    const winner = wouldReplacePendingSession ? marked : newest;
     const rememberJournal = (value: unknown) => {
       this.focusCloseJournalsByOwner.set(owner, this.normalizeFocusCloseJournals(value, owner, ctx));
     };
     rememberJournal(journal);
     if (!winner) return null;
+    if (wouldReplacePendingSession) return winner.snapshot;
 
     const writer = this.beginStandaloneWriter(userId);
     try {
@@ -474,7 +498,25 @@ export class DockSnapshotPersistenceService {
       let journal: unknown;
       await update<DockSnapshotWithLocalMetadata | undefined>(currentIdbKey, current => {
         journal = current?.localFocusCloseJournal;
-        return journal === undefined ? winner.snapshot : { ...winner.snapshot, localFocusCloseJournal: journal };
+        const pending = current?.localPendingTerminalPush;
+        const owner = pending?.ownerUserId;
+        if (owner && this.localCacheKey(owner) === currentIdbKey && this.matchesTerminalPushMarker(owner, current!, pending)) {
+          if (!isTerminalDockSnapshot(winner.snapshot) || winner.snapshot.session.focusSessionId !== pending.sessionId) {
+            throw new Error('Pending terminal Dock snapshot must be handed off before replacement');
+          }
+          this.restoredDirtyTerminalOwners.set(winner.snapshot, owner);
+          return { ...winner.snapshot, localFocusCloseJournal: journal,
+            localPendingTerminalPush: { ...pending, savedAt: winner.snapshot.savedAt } };
+        }
+        const shadowOwner = this.restoredDirtyTerminalOwners.get(winner.snapshot);
+        const shadowSessionId = winner.snapshot.session.focusSessionId;
+        return {
+          ...winner.snapshot,
+          ...(journal !== undefined ? { localFocusCloseJournal: journal } : {}),
+          ...(shadowOwner && shadowSessionId ? { localPendingTerminalPush: {
+            ownerUserId: shadowOwner, sessionId: shadowSessionId, savedAt: winner.snapshot.savedAt,
+          } } : {}),
+        };
       });
       rememberJournal(journal);
       return true;
@@ -522,9 +564,9 @@ export class DockSnapshotPersistenceService {
     const writer = this.takePendingWriter();
     try {
       if (this.pendingLocalPersist) {
-        const { snapshotFn, userId } = this.pendingLocalPersist;
+        const { snapshotFn, userId, trackTerminalPush } = this.pendingLocalPersist;
         this.pendingLocalPersist = null;
-        this.persistShadowToLocalStorage(snapshotFn(), userId);
+        this.persistShadowToLocalStorage(snapshotFn(), userId, trackTerminalPush);
       }
     } finally {
       this.localPersistTimer.cancel();
@@ -576,10 +618,15 @@ export class DockSnapshotPersistenceService {
     this.takePendingWriter()?.release();
   }
 
-  private persistShadowToLocalStorage(snapshot: DockSnapshot, userId: string | null): boolean {
+  private persistShadowToLocalStorage(snapshot: DockSnapshot, userId: string | null, trackTerminalPush = false): boolean {
     if (typeof localStorage === 'undefined') return false;
     try {
-      localStorage.setItem(this.legacyLocalStorageKey(userId), JSON.stringify(snapshot));
+      const sessionId = snapshot.session.focusSessionId;
+      const marker = trackTerminalPush && userId && userId !== AUTH_CONFIG.LOCAL_MODE_USER_ID
+        && sessionId && isTerminalDockSnapshot(snapshot)
+        ? { ownerUserId: userId, sessionId, savedAt: snapshot.savedAt } : undefined;
+      localStorage.setItem(this.legacyLocalStorageKey(userId),
+        JSON.stringify(marker ? { ...snapshot, localPendingTerminalPush: marker } : snapshot));
       return true;
     } catch (err) {
       this.logger.warn('Legacy localStorage shadow persist failed', {
@@ -634,6 +681,8 @@ export class DockSnapshotPersistenceService {
             && canonicalizePersistedValue(stored) === canonicalizePersistedValue(value));
           const pending = current?.localPendingTerminalPush;
           const sessionId = value.session.focusSessionId;
+          if (current && userId && this.matchesTerminalPushMarker(userId, current, pending)
+            && (!isTerminalDockSnapshot(value) || sessionId !== pending!.sessionId)) return current;
           const markPending = userId && userId !== AUTH_CONFIG.LOCAL_MODE_USER_ID && !focusCloseJournal && !preserveQueueReceipt
             && isTerminalDockSnapshot(value) && sessionId
             && (trackTerminalPush || (pending?.ownerUserId === userId && pending.sessionId === sessionId));
@@ -797,8 +846,7 @@ export class DockSnapshotPersistenceService {
       const snapshot = this.normalizeSnapshot(raw, ctx);
       const pending = raw?.localPendingTerminalPush;
       if (snapshot && pending && typeof pending.ownerUserId === 'string'
-        && key === this.localCacheKey(pending.ownerUserId) && isTerminalDockSnapshot(snapshot)
-        && pending.sessionId === snapshot.session.focusSessionId && pending.savedAt === snapshot.savedAt) {
+        && key === this.localCacheKey(pending.ownerUserId) && this.matchesTerminalPushMarker(pending.ownerUserId, snapshot, pending)) {
         this.restoredDirtyTerminalOwners.set(snapshot, pending.ownerUserId);
       }
       const receipt = raw?.localQueueReceipt;
@@ -824,8 +872,15 @@ export class DockSnapshotPersistenceService {
     try {
       const legacyRaw = localStorage.getItem(key);
       if (!legacyRaw) return null;
-      const parsed = JSON.parse(legacyRaw) as unknown;
-      return this.normalizeSnapshot(parsed, ctx);
+      const parsed = JSON.parse(legacyRaw) as DockSnapshotWithLocalMetadata | null;
+      const snapshot = this.normalizeSnapshot(parsed, ctx);
+      const marker = parsed?.localPendingTerminalPush;
+      if (snapshot && marker && typeof marker.ownerUserId === 'string'
+        && key === this.legacyLocalStorageKey(marker.ownerUserId)
+        && this.matchesTerminalPushMarker(marker.ownerUserId, snapshot, marker)) {
+        this.restoredDirtyTerminalOwners.set(snapshot, marker.ownerUserId);
+      }
+      return snapshot;
     } catch (err) {
       this.logger.warn('Legacy localStorage restore failed', {
         code: ErrorCodes.DOCK_IDB_RESTORE_FAILED,

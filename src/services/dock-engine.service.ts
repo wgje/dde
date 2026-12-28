@@ -707,7 +707,24 @@ export class DockEngineService {
 
   toggleFocusMode(): Promise<boolean> {
     this.clearFocusChromeRestore();
-    return this.taskFlow.toggleFocusMode();
+    const owner = this.currentSnapshotUserId;
+    const snapshot = this.exportSnapshot();
+    if (!owner || owner === AUTH_CONFIG.LOCAL_MODE_USER_ID || snapshot.focusMode
+      || snapshot.session.focusSessionEndedAt === undefined) return this.taskFlow.toggleFocusMode();
+    return this.startFocusAfterTerminalHandoff(owner, snapshot);
+  }
+
+  private async startFocusAfterTerminalHandoff(owner: string, snapshot: DockSnapshot): Promise<boolean> {
+    try {
+      const pending = await this.snapshotPersistence.readPendingTerminalPush(owner);
+      if (pending && !await this.cloudSync.enqueueFocusSessionSync(owner, pending)) return false;
+      if (owner !== this.currentSnapshotUserId || this.focusMode()
+        || snapshot.session.focusSessionId !== this.exportSnapshot().session.focusSessionId) return false;
+      return this.taskFlow.toggleFocusMode();
+    } catch (error) {
+      this.logger.warn('Could not hand off pending Dock edits before entering Focus', error);
+      return false;
+    }
   }
 
   toggleFocusScrim(): Promise<boolean> {
@@ -855,6 +872,7 @@ export class DockEngineService {
       () => snapshot,
       userId,
       closeJournal ?? undefined,
+      !focusClose && snapshot.focusMode === false && snapshot.session.focusSessionEndedAt !== undefined,
     );
     if (!persisted || !focusClose || userId === AUTH_CONFIG.LOCAL_MODE_USER_ID) return persisted;
     // Capture the exact terminal operation before a replacement session can replace the snapshot.

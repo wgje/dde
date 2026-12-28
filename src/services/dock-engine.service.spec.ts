@@ -805,6 +805,36 @@ describe('DockEngineService', () => {
     expect(await get(snapshotKey)).not.toHaveProperty('localFocusCloseJournal');
   });
 
+  it('marks a real post-close edit before returning and hands it off before starting Focus again', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    const closedSessionId = service.exportSnapshot().session.focusSessionId;
+    expect(closedSessionId).toBeTruthy();
+    const queue = mockActionQueue.enqueueDurablyForOwner;
+    queue.mockClear();
+    await expect(service.setDockExpanded(true)).resolves.toBe(true);
+    const persistence = TestBed.inject(DockSnapshotPersistenceService);
+    const { get } = await import('idb-keyval');
+    const key = persistence.localCacheKey('user-1');
+    await expect(get(key)).resolves.toMatchObject({ isDockExpanded: true,
+      localPendingTerminalPush: { sessionId: closedSessionId } });
+
+    TestBed.resetTestingModule();
+    service = createEngine();
+    await vi.advanceTimersByTimeAsync(10);
+    expect(service.exportSnapshot().session.focusSessionId).toBe(closedSessionId);
+    queue.mockRejectedValueOnce(new Error('local handoff unavailable'));
+    await expect(service.toggleFocusMode()).resolves.toBe(false);
+    await expect(get(key)).resolves.toMatchObject({ localPendingTerminalPush: { sessionId: closedSessionId } });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    expect(queue).toHaveBeenCalledWith('user-1', expect.objectContaining({ entityId: closedSessionId,
+      payload: expect.objectContaining({ record: expect.objectContaining({ snapshot: expect.objectContaining({ isDockExpanded: true }) }) }),
+    }));
+    expect(service.focusSessionId()).not.toBe(closedSessionId);
+  });
+
   it('rolls back Focus exit when the durable close snapshot cannot be written', async () => {
     seedTask('A');
     await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
