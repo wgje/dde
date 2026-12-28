@@ -127,7 +127,8 @@ export function latestTerminalSnapshotEvidence(
     if (item.kind === 'focus-terminal-cloud-baseline' && item.ownerUserId === ownerUserId
       && item.sessionId === sessionId && typeof item.savedAt === 'string' && Number.isFinite(Date.parse(item.savedAt))
       && typeof item.fingerprint === 'string' && item.fingerprint.length > 0) {
-      return { savedAt: item.savedAt, fingerprint: item.fingerprint };
+      const fingerprint = normalizeStoredTerminalFingerprint(item.fingerprint, sessionId);
+      if (fingerprint !== undefined) return { savedAt: item.savedAt, fingerprint };
     }
     if (item.kind === 'focus-close-settlement' && (item.disposition === 'queued' || item.disposition === 'resolved')
       && isValidFocusCloseJournalEntry(item.original, ownerUserId) && item.original.sessionId === sessionId) {
@@ -138,9 +139,24 @@ export function latestTerminalSnapshotEvidence(
   return undefined;
 }
 
+function normalizeStoredTerminalFingerprint(fingerprint: string, sessionId: string): string | undefined {
+  try {
+    const snapshot = JSON.parse(fingerprint) as DockSnapshot | null;
+    if (!snapshot?.session || snapshot.session.focusSessionId !== sessionId || !isTerminalDockSnapshot(snapshot)) return undefined;
+    return terminalDockFingerprint(snapshot);
+  } catch {
+    return undefined;
+  }
+}
+
 export function terminalDockFingerprint(snapshot: DockSnapshot): string {
-  return JSON.stringify({ ...snapshot, savedAt: undefined,
-    session: { ...snapshot.session, focusSessionBaseUpdatedAt: undefined } }, (_key, value: unknown) => {
+  const session = snapshot.session;
+  return JSON.stringify({ ...snapshot, savedAt: undefined, session: {
+    ...session,
+    focusSessionBaseUpdatedAt: undefined,
+    firstDragIntervened: session.firstDragIntervened ?? session.hasFirstBatchSelected,
+    hasFirstBatchSelected: undefined,
+  } }, (_key, value: unknown) => {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
     const record = value as Record<string, unknown>;
     return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
