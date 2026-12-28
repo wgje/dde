@@ -1378,6 +1378,51 @@ describe('DockCloudSyncService', () => {
       expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledTimes(disposition === 'queued' ? 1 : 0);
     });
 
+    it.each(['same-owner', 'owner-changed'])('resumes the latest terminal edit after a delayed dismissal (%s)', async mode => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const journal = journalEntry(snapshot, secondOperationId);
+      const action = persistedFocusAction({ actionId: 'old-close', operationId: journal.operationId, snapshot });
+      action.payload = { record: journal.record, sourceUserId: ownerUserId };
+      const item = { action, failedAt: snapshot.savedAt, reason: 'retry-limit' };
+      const actionQueue = { status: 'verified-absent' } as const;
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
+      mockQueueBackup.readReloadWitness.mockResolvedValue({
+        status: 'verified', actionQueue, focusConflictArchive: null,
+        deadLetters: { status: 'verified-present', items: [item] },
+      });
+      let owner = ownerUserId;
+      service.init(makeCallbacks({ getCurrentSnapshotUserId: () => owner }));
+      service.seedFocusModeBaseline(ownerUserId, snapshot);
+      service.scheduleCloudPush(ownerUserId, { ...snapshot, muteWaitTone: true });
+      await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY + 10_000);
+      const latest = { ...snapshot, muteWaitTone: true, isDockExpanded: !snapshot.isDockExpanded,
+        savedAt: '2026-12-25T11:22:05.000Z' };
+      service.scheduleCloudPush(ownerUserId, latest);
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).not.toHaveBeenCalled();
+
+      mockQueueBackup.readReloadWitness.mockResolvedValue({
+        status: 'verified', actionQueue, focusConflictArchive: null,
+        deadLetters: { status: 'verified-absent' }, deadLetterRemovalEvidence: [getDeadLetterRecoveryDigest(ownerUserId, item)],
+      });
+      if (mode === 'owner-changed') {
+        mockSnapshotPersistence.clearFocusCloseJournal.mockImplementationOnce(async () => {
+          owner = 'user-2';
+          service.cancelTimers();
+          return true;
+        });
+      }
+      await vi.advanceTimersByTimeAsync(180_000);
+      expect(mockSnapshotPersistence.clearFocusCloseJournal).toHaveBeenCalledWith(ownerUserId, journal.operationId, journal);
+      if (mode === 'owner-changed') {
+        expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+      } else {
+        expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledTimes(1);
+        expect(queuedFocusWrite().payload.record.snapshot).toEqual(latest);
+      }
+    });
+
     it('does not synthesize a new close operation from an unjournaled terminal snapshot', async () => {
       mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([]);
       service.init(makeCallbacks());

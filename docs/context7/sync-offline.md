@@ -368,7 +368,8 @@ reach the local queue. Terminal edits reserve a journal operation before queue
 commit so a restart reuses the same operation and frozen payload. The journal
 records preparation even when the chosen revision stays the same. The periodic
 push defers an existing journal to recovery. Verified queue or resolution evidence
-suppresses a new push for the same terminal snapshot. A recovered
+suppresses a new push for the same terminal snapshot. Settling the journal also
+resumes the latest pending edit for the same owner and session if its retry budget expired. A recovered
 prepared close supplies the predecessor
 for subsequent edits from the same revision. The close journal keeps its original
 operation ID.

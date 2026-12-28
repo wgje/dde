@@ -1354,17 +1354,20 @@ export class DockCloudSyncService implements OnDestroy {
       }
     }
     if (cleared === false) return false;
-    this.forgetFocusCloseJournal(userId, entry.operationId);
+    this.forgetFocusCloseJournal(userId, entry);
     return true;
   }
 
-  private forgetFocusCloseJournal(userId: string, operationId: string): void {
+  private forgetFocusCloseJournal(userId: string, { operationId, sessionId }: DockFocusCloseJournalEntry): void {
     const attempt = this.pendingSnapshotEnqueues.get(userId);
     if (attempt?.operationId === operationId && !attempt.result) this.pendingSnapshotEnqueues.delete(userId);
     const remaining = (this.pendingFocusCloseJournals.get(userId) ?? [])
       .filter(candidate => candidate.operationId !== operationId);
     if (remaining.length > 0) this.pendingFocusCloseJournals.set(userId, remaining);
     else this.pendingFocusCloseJournals.delete(userId);
+    if (!remaining.some(candidate => candidate.sessionId === sessionId)) {
+      this.cloudPushScheduler.resumeAfterJournalSettlement(userId, sessionId);
+    }
   }
 
   private scheduleFocusCloseRecovery(userId: string, delayMs = 0): void {
@@ -1398,7 +1401,7 @@ export class DockCloudSyncService implements OnDestroy {
       const entry = await this.snapshotPersistence.readFocusCloseJournal(userId, captured.operationId);
       if (!isCurrent()) return;
       if (entry === null) {
-        this.forgetFocusCloseJournal(userId, captured.operationId);
+        this.forgetFocusCloseJournal(userId, captured);
         continue;
       }
       if (entry === undefined) {
