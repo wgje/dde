@@ -78,7 +78,7 @@ function assertManifest(directory: string): void {
   for (const name of ['/', '/index.html', '/launch.html', '/ngsw.json', '/version.json']) {
     if (name !== '/') expect(manifest.files[name].cachePolicy).toContain('no-store');
   }
-  expect(manifest.files['/main-APP1.js'].cachePolicy).toBe('public, max-age=31536000, immutable');
+  expect(manifest.files['/main-APP1.js'].cachePolicy).toBe('no-store');
 }
 
 afterEach(() => {

@@ -4,7 +4,7 @@
 #
 # 验收点：
 # - freshness 路径 no-store + 无 CF-Cache-Status: HIT/Age>0
-# - hashed bundles immutable
+# - bundle paths (including missing assets) are no-store
 # - 不含 Link: ... rel=modulepreload（首版关闭 Early Hints）
 # - manifest.webmanifest / version.json / ngsw.json 可读
 # - 缺失静态资源不被错误 _redirects 包装成 200 HTML；
@@ -202,12 +202,18 @@ else
   pass "missing chunk negative test: $neg_chunk_path → $neg_code $neg_ctype (acceptable, not HTML 200)"
 fi
 
-# 主入口 chunk immutable 验证
+# Pages applies the bundle headers even when the response falls back to HTML.
+for missing_bundle in /main-deadbeefcafe1234.js /polyfills-deadbeefcafe1234.js "$neg_chunk_path" /styles-deadbeefcafe1234.css; do
+  assert_header_match "$missing_bundle" "^Cache-Control:.*no-store" "does not cache a missing bundle response"
+  assert_header_absent "$missing_bundle" "^Cache-Control:.*immutable" "has no immutable fallback policy"
+done
+
 main_chunk="$(curl -sS --max-time 15 "$ORIGIN/" | grep -oE 'main-[A-Z0-9]+\.js' | head -n1 || true)"
 if [[ -n "$main_chunk" ]]; then
-  assert_header_match "/$main_chunk" "Cache-Control: *.*immutable" "$main_chunk has immutable"
+  assert_header_match "/$main_chunk" "^Cache-Control:.*no-store" "uses the bundle cache policy"
+  assert_header_match "/$main_chunk" "^Content-Type:.*javascript" "serves JavaScript"
 else
-  echo "  (skip immutable assertion: 未在 / 解析到 main-*.js)"
+  fail 'main-*.js is missing from the root document'
 fi
 
 echo ""

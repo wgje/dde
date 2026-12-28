@@ -26,6 +26,10 @@ The generation contract's `overlaySchemaDigest` must equal the authoritative `sc
 
 ## Startup and client state boundaries
 
+Cloudflare Pages may serve the application shell for a missing bundle URL. Main, polyfills, chunk and stylesheet responses use HTTP no-store, including this fallback. Angular Service Worker handles offline assets in versioned Cache Storage. Release checks exercise missing bundle paths explicitly.
+
+Normal manifest updates use the service worker lifecycle. The early origin gate keeps existing workers and offline caches on version changes and redirects. Offline lazy chunk failures keep the active workspace available.
+
 The launch path remains offline-first: local IndexedDB state and pending queues are available before cloud refresh. Flow remains deferred on mobile and must not hold a live GoJS diagram under `visibility:hidden`. Parking/Dock state is owner-scoped and must not populate authenticated users with development demo data. Changes to shell, Flow, Parking, or service state require a matching Context7 documentation update and focused tests.
 
 ## Release evidence

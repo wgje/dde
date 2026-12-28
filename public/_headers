@@ -66,18 +66,19 @@
 /recovery-assets/*.js
   Cache-Control: public, max-age=31536000, immutable
 
-# 入口 hashed bundles：immutable（hash 命名）
+# Pages 会用 HTML 回退缺失的 bundle。禁止把该响应写入 HTTP 缓存。
+# Angular Service Worker 继续使用版本化 Cache Storage。
 /main*.js
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: no-store
 
 /polyfills*.js
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: no-store
 
 /chunk*.js
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: no-store
 
 /styles*.css
-  Cache-Control: public, max-age=31536000, immutable
+  Cache-Control: no-store
 
 # Source maps：构建脚本会删除，但兜底设置 no-store 防止意外公开
 /*.map

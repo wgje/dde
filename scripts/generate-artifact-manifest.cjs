@@ -242,13 +242,15 @@ function headersForPath(rules, requestPath) {
   return headers;
 }
 function validateHeaders(rules, mainPath) {
-  for (const requestPath of ['/', '/index.html', '/launch.html', '/ngsw.json', '/version.json']) {
+  for (const requestPath of [
+    '/', '/index.html', '/launch.html', '/ngsw.json', '/version.json', mainPath,
+    '/main-missing.js', '/polyfills-missing.js', '/chunk-missing.js', '/styles-missing.css',
+  ]) {
     const policy = headersForPath(rules, requestPath)['cache-control'] ?? '';
     if (!/(?:^|,)\s*no-store\s*(?:,|$)/i.test(policy)) fail('artifact-evidence-headers');
   }
   const mainHeaders = headersForPath(rules, mainPath);
-  if (!/(?:^|,)\s*immutable\s*(?:,|$)/i.test(mainHeaders['cache-control'] ?? '')
-    || mainHeaders.link !== '!') fail('artifact-evidence-headers');
+  if (mainHeaders.link !== '!') fail('artifact-evidence-headers');
 }
 function requireVersion(record) {
   const version = parseJson(record, 'artifact-evidence-version');

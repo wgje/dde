@@ -418,6 +418,8 @@ export class GlobalErrorHandler implements ErrorHandler {
    * 尝试强制清除缓存后刷新页面，防止 SW 继续返回旧 chunk
    */
   private handleChunkLoadError(errorMessage: string): void {
+    if (this.isDeviceOffline) return;
+
     if (this.chunkReloadInProgress) {
       return;
     }
