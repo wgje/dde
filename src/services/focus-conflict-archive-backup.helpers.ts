@@ -14,6 +14,7 @@ import { canonicalizePersistedValue } from './action-queue-identity.helpers';
 import { normalizeDeadLetterBackupRecord } from './data-safety-indexeddb-action-queue-local-state';
 import { extractRestorableDeadLetters, mergeRestoredDeadLetters } from './action-queue-owner-dead-letter-restore.helpers';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
+import { readDeadLetterRemovalDigests } from './queue-backup-deadletter-write.helpers';
 
 const DB_NAME = 'nanoflow-queue-backup';
 const STORE_NAME = 'queue-backup';
@@ -117,11 +118,16 @@ export async function readFocusConflictArchiveBackupRecord(owner: string): Promi
 /** Capture the archive and its source queue in one transaction, retaining original export IDs/bytes. */
 export async function readFocusArchiveDeadLetterExportSnapshot(owner: string): Promise<{
   focusConflictArchives: FocusConflictArchiveRecord | null; deadLetters: unknown[]; actionQueue: unknown;
+  removalEvidence: string[];
 }> {
   const db = await openArchiveDb(false);
   try {
-    const [rawDeadLetters, rawArchive, rawQueue] = db
-      ? await readValues(db, [`dead-letter-backup:${owner}`, getFocusConflictArchiveRecordId(owner), `queue-backup:${owner}`]) : [null, null, null];
+    const removalId = 'dead-letter-removal:' + owner;
+    const [rawDeadLetters, rawArchive, rawQueue, rawRemovals] = db ? await readValues(db, [
+      'dead-letter-backup:' + owner, getFocusConflictArchiveRecordId(owner), 'queue-backup:' + owner, removalId,
+    ]) : [null, null, null, null];
+    const removed = readDeadLetterRemovalDigests(rawRemovals ?? undefined, removalId, owner);
+    if (removed === null) throw new Error('Invalid dead-letter removal evidence');
     const archive = await decodeFocusConflictArchiveRecord(rawArchive, owner);
     let durable: unknown[] = [];
     if (rawDeadLetters !== null) {
@@ -140,7 +146,7 @@ export async function readFocusArchiveDeadLetterExportSnapshot(owner: string): P
       const source = payload && typeof payload === 'object' ? (payload as { sourceUserId?: unknown }).sourceUserId : undefined;
       if (source !== undefined && source !== owner) throw new Error('Dead-letter export has a foreign owner payload');
       const signature = canonicalizePersistedValue(item);
-      if (signatures.has(signature)) return false;
+      if (removed.has(canonicalizePersistedValue({ owner, item })) || signatures.has(signature)) return false;
       signatures.add(signature); return true;
     });
     const queueRecord = rawQueue as QueueBackupRecord | null;
@@ -159,7 +165,7 @@ export async function readFocusArchiveDeadLetterExportSnapshot(owner: string): P
       : filterArchivedFocusQueueSource(Array.isArray(queueMirror) || queueMirror === null ? queueItems
         : { ...(queueMirror as Record<string, unknown>),
           ...(Array.isArray((queueMirror as Record<string, unknown>)['actions']) ? { actions: queueItems } : { queue: queueItems }) }, archive);
-    return { focusConflictArchives: archive, deadLetters, actionQueue };
+    return { focusConflictArchives: archive, deadLetters, actionQueue, removalEvidence: [...removed] };
   } finally { db?.close(); }
 }
 

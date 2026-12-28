@@ -1443,12 +1443,13 @@ export class DockCloudSyncService implements OnDestroy {
       if (!exact) return 'blocked';
       return durable.some(hasCloseEvidence) ? 'queued' : 'unknown';
     }
-    if (this.actionQueue.deadLetterQueue().some(item => hasCloseEvidence(item.action))) return 'awaiting-resolution';
     if (matchingActions.length > 0) return 'blocked';
     const removal = classifyFocusCloseRemoval(witness.deadLetterRemovalEvidence ?? [], userId, entry.sessionId,
       entry.operationId, entry.record.snapshot.session.focusSessionEndedAt, entry.record);
     if (removal === 'exact') return 'resolved';
-    return removal === 'ambiguous' ? 'blocked' : 'clear';
+    if (removal === 'ambiguous') return 'blocked';
+    if (this.actionQueue.deadLetterQueue().some(item => hasCloseEvidence(item.action))) return 'awaiting-resolution';
+    return 'clear';
   }
 
   private isSameTerminalFocusAction(

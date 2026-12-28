@@ -1309,7 +1309,9 @@ describe('DockCloudSyncService', () => {
       });
       action.payload = { record: match === 'other-payload'
         ? { ...journal.record, updatedAt: '2026-12-25T11:21:44.000Z' } : journal.record, sourceUserId: ownerUserId };
-      const digest = getDeadLetterRecoveryDigest(ownerUserId, { action, failedAt: snapshot.savedAt, reason: 'retry-limit' });
+      const item = { action, failedAt: snapshot.savedAt, reason: 'retry-limit' };
+      const digest = getDeadLetterRecoveryDigest(ownerUserId, item);
+      mockActionQueue.deadLetterQueue.mockReturnValue([item]);
       mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([journal]);
       mockQueueBackup.readReloadWitness.mockResolvedValue({
         status: 'verified', actionQueue: { status: 'verified-absent' }, deadLetters: { status: 'verified-absent' },

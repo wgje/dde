@@ -1,4 +1,6 @@
 import { readFocusArchiveDeadLetterExportSnapshot } from './focus-conflict-archive-backup.helpers';
+import { isValidFocusCloseJournalEntry } from './dock-focus-close-journal.helpers';
+import { classifyFocusCloseRemoval } from './queue-backup-deadletter-write.helpers';
 import { FOCUS_CONFIG } from '../config/focus.config';
 import { offlineSnapshotWriteOrder } from './offline-snapshot-write-order.controller';
 import { PARKING_CONFIG } from '../config/parking.config';
@@ -305,7 +307,7 @@ export class DisasterBackupLocalStateReader {
       Promise.resolve(this.readLegacyRetryReviewDevice()),
       this.readLegacyActionReview(ownerUserId),
       ownerUserId ? readFocusArchiveDeadLetterExportSnapshot(ownerUserId)
-        : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null }),
+        : Promise.resolve({ deadLetters: [], focusConflictArchives: null, actionQueue: null, removalEvidence: [] }),
       this.deps.conflictStorage.getAllConflicts({ includeResolved: true, includeLegacyDigestEvidence: true }),
       this.deps.externalSourceCache.loadPendingLinks(),
       this.readAttachmentUploadOutbox(ownerUserId, strictAttachmentExport),
@@ -322,10 +324,10 @@ export class DisasterBackupLocalStateReader {
         : Promise.resolve<BackupLocalState['localMutationRecovery']>(undefined),
     ]);
 
-    const { deadLetters, focusConflictArchives, actionQueue } = deadLetterState;
+    const { deadLetters, focusConflictArchives, actionQueue, removalEvidence } = deadLetterState;
     return {
       indexedSnapshot,
-      dockSnapshot,
+      dockSnapshot: this.attachFocusCloseRemovalEvidence(dockSnapshot, ownerUserId, removalEvidence),
       launchSnapshot,
       parkedTaskCache,
       retryQueue: retryQueueRead.items,
@@ -586,6 +588,23 @@ export class DisasterBackupLocalStateReader {
     }
 
     return safeGetLocalStorage(`${OFFLINE_SNAPSHOT_STORAGE_KEY}.${ownerUserId}`);
+  }
+
+  private attachFocusCloseRemovalEvidence(
+    snapshot: BackupLocalState['dockSnapshot'], owner: string | null, receipts: readonly string[],
+  ): BackupLocalState['dockSnapshot'] {
+    if (!owner || !snapshot?.indexedDb || receipts.length === 0) return snapshot;
+    const indexedDb = snapshot.indexedDb as Record<string, unknown>;
+    const journal = indexedDb['localFocusCloseJournal'];
+    if (!Array.isArray(journal)) return snapshot;
+    return { ...snapshot, indexedDb: { ...indexedDb, localFocusCloseJournal: journal.map(entry => {
+      if (!isValidFocusCloseJournalEntry(entry, owner)) return entry;
+      const matching = receipts.filter(receipt => classifyFocusCloseRemoval([receipt], owner, entry.sessionId,
+        entry.operationId, entry.record.snapshot.session.focusSessionEndedAt, entry.record) !== 'none');
+      if (matching.length === 0) return entry;
+      // Preserve the original for inspection. A restore must not treat this evidence as an executable close.
+      return { kind: 'focus-close-removal-evidence', schemaVersion: 1, original: entry, receipts: matching };
+    }) } };
   }
 
   private async readDockSnapshot(
