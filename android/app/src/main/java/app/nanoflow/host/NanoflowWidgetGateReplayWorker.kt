@@ -47,13 +47,15 @@ internal fun classifyWidgetGateDelivery(
   body: String,
   entryId: String,
   action: BlackBoxEntryAction,
+  operationId: String,
 ): WidgetGateDelivery = when (status) {
   in 200..299 -> {
     val confirmed = runCatching {
       val result = Json.parseToJsonElement(body).jsonObject
       result["ok"]?.jsonPrimitive?.booleanOrNull == true &&
         result["entryId"]?.jsonPrimitive?.contentOrNull == entryId &&
-        result["action"]?.jsonPrimitive?.contentOrNull == action.wireValue
+        result["action"]?.jsonPrimitive?.contentOrNull == action.wireValue &&
+        result["operationId"]?.jsonPrimitive?.contentOrNull == operationId
     }.getOrDefault(false)
     if (confirmed) WidgetGateDelivery.CONFIRMED else WidgetGateDelivery.RETRY
   }

@@ -73,6 +73,7 @@ object NanoflowWidgetGateActionHandler {
 
   /** Test seam: receiver/worker must not use it in production; null means the real transport. */
   internal var remoteActionForTest: (suspend (NanoflowWidgetReplayEvent) -> WidgetGateDelivery)? = null
+  internal var optimisticActionForTest: (suspend (Int, String, BlackBoxEntryAction, NanoflowWidgetReplayEvent) -> WidgetOptimisticResult<WidgetBlackBoxOptimisticSnapshot>)? = null
 
   internal suspend fun handle(context: Context, appWidgetId: Int, intent: Intent, event: NanoflowWidgetReplayEvent): WidgetGateDelivery {
     val appContext = context.applicationContext
@@ -155,7 +156,8 @@ object NanoflowWidgetGateActionHandler {
     }
 
     val optimisticResult = runCatching {
-      repository.applyOptimisticBlackBoxAction(appWidgetId, entryId, entryAction, event)
+      optimisticActionForTest?.invoke(appWidgetId, entryId, entryAction, event)
+        ?: repository.applyOptimisticBlackBoxAction(appWidgetId, entryId, entryAction, event)
     }.onFailure { error ->
       NanoflowWidgetTelemetry.warn(
         "widget_click_gate_action_optimistic_failed",
@@ -170,8 +172,7 @@ object NanoflowWidgetGateActionHandler {
 
     val optimisticSnapshot = when (optimisticResult) {
       is WidgetOptimisticResult.Committed -> optimisticResult.snapshot
-      WidgetOptimisticResult.CurrentNoSnapshot -> null
-      WidgetOptimisticResult.RejectedStale -> return WidgetGateDelivery.REJECTED
+      WidgetOptimisticResult.CurrentNoSnapshot, WidgetOptimisticResult.RejectedStale -> null
     }
 
     if (optimisticSnapshot != null) {

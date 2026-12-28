@@ -142,6 +142,70 @@ class NanoflowWidgetOwnerRecoveryTest {
     }
   }
 
+  @Test fun `completed gate entry with uncached remaining items is removed optimistically`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      val clicked = WidgetGatePreview(
+        entryId = "entry-clicked",
+        projectId = "project-1",
+        projectTitle = "NanoFlow",
+        content = "最后一条已缓存的大门任务",
+        isRead = false,
+        createdAt = "2026-12-28T01:00:00Z",
+        updatedAt = "2026-12-28T01:00:00Z",
+        valid = true,
+      )
+      val identity = seedActiveBindingWithSummary(
+        7,
+        WidgetSummaryResponse(
+          trustState = "verified",
+          sourceState = "cloud-confirmed",
+          entryUrl = "./#/projects",
+          blackBox = WidgetBlackBoxSummary(
+            pendingCount = 4,
+            unreadCount = 0,
+            previews = listOf(clicked),
+            gatePreview = clicked,
+          ),
+        ),
+      )
+      val repository = NanoflowWidgetRepository(context, store)
+
+      val result = repository.applyOptimisticBlackBoxAction(
+        appWidgetId = 7,
+        entryId = clicked.entryId!!,
+        action = BlackBoxEntryAction.COMPLETE,
+        event = NanoflowWidgetReplayEvent(
+          eventId = "gate-complete-entry-clicked",
+          operationId = "gate-complete-operation",
+          kind = "gate-action",
+          appWidgetId = 7,
+          gateAction = BlackBoxEntryAction.COMPLETE.wireValue,
+          entryId = clicked.entryId,
+          ownerDeviceId = identity.deviceId,
+          bindingGeneration = 3,
+          createdAtMs = 1L,
+          updatedAtMs = 1L,
+        ),
+      )
+
+      assertIs<WidgetOptimisticResult.Committed<WidgetBlackBoxOptimisticSnapshot>>(result)
+      val patched = assertNotNull(store.readSummary(7))
+      assertEquals(3, patched.blackBox.pendingCount)
+      assertTrue(patched.blackBox.previews.isEmpty())
+      assertNull(patched.blackBox.gatePreview.entryId)
+      assertNull(store.readGateSelectedEntryId(7))
+      assertTrue(resolveRenderableGateEntriesForBlackBox(patched.blackBox, privacyMode = false).isEmpty())
+      val model = repository.buildRenderModel(7)
+      assertTrue(model.isGateMode)
+      assertEquals(3, model.blackBoxCount)
+      assertNull(model.displayedGateEntryId)
+      assertFalse(model.displayedGateEntryIsActionable)
+    } finally {
+      resetWidgetState()
+    }
+  }
+
   @Test fun `pending replacement token refreshes through summary without forcing bootstrap`(): Unit = runBlocking {
     resetWidgetState()
     try {

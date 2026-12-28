@@ -141,13 +141,17 @@ class NanoflowWidgetRefreshWorkerContractTest {
   }
 
   @Test
-  fun `rejected optimistic save is terminal while current no snapshot keeps fallback`() {
+  fun `stale gate optimistic snapshot keeps durable remote dispatch`() {
     val gate = blockAfter(gateHandler, "suspend fun handle")
-    val gateReject = gate.indexOf("WidgetOptimisticResult.RejectedStale -> return")
-    assertTrue(gateReject >= 0)
-    assertTrue(gateReject < gate.indexOf("submitRemoteAction"))
-    assertTrue(gate.contains("WidgetOptimisticResult.CurrentNoSnapshot -> null"))
+    assertFalse(gate.contains("WidgetOptimisticResult.RejectedStale -> return"))
+    val gateStale = gate.indexOf("WidgetOptimisticResult.RejectedStale -> null")
+    assertTrue(gateStale >= 0)
+    assertTrue(gateStale < gate.indexOf("submitRemoteAction"))
+    assertTrue(gate.contains("WidgetOptimisticResult.CurrentNoSnapshot, WidgetOptimisticResult.RejectedStale -> null"))
+  }
 
+  @Test
+  fun `focus rejected optimistic save remains no publication`() {
     listOf("executeComplete", "executeWait", "executeSelectTask").forEach { method ->
       val focus = blockAfter(focusCoordinator, "private suspend fun $method")
       val reject = focus.indexOf("WidgetOptimisticResult.RejectedStale")

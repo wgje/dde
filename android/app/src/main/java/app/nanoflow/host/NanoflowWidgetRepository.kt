@@ -725,20 +725,18 @@ class NanoflowWidgetRepository internal constructor(
         previousSelectedEntryId = previousSelectedEntryId,
       ) ?: return@mapCommitted source.currentNoSnapshot()
       val patchedBlackBox = optimisticPatch.blackBox
-      // 完成动作没有下一条可执行条目时保留旧卡片等权威刷新；已读动作则必须本地移走当前条目，
-      // 让 repeated read 重新进入 30 分钟冷却时也有即时反馈。
-      if (action != BlackBoxEntryAction.READ && !hasActionableOptimisticGateEntry(patchedBlackBox, privacyMode)) {
-        return@mapCommitted source.currentNoSnapshot {
-          NanoflowWidgetTelemetry.info(
-            "widget_black_box_action_optimistic_skipped_unrenderable_gate",
-            mapOf(
-              "appWidgetId" to appWidgetId,
-              "entryId" to NanoflowWidgetTelemetry.redactId(entryId),
-              "action" to action.wireValue,
-              "pendingCount" to patchedBlackBox.pendingCount,
-            ),
-          )
-        }
+      // 缓存没有下一条可展示条目时仍须立即移走已操作卡片，避免旧按钮继续提交同一条记录。
+      // 此时 renderer 会显示真实的待处理数量占位；随后权威刷新再补入下一页条目。
+      if (!hasActionableOptimisticGateEntry(patchedBlackBox, privacyMode)) {
+        NanoflowWidgetTelemetry.info(
+          "widget_black_box_action_optimistic_pending_placeholder",
+          mapOf(
+            "appWidgetId" to appWidgetId,
+            "entryId" to NanoflowWidgetTelemetry.redactId(entryId),
+            "action" to action.wireValue,
+            "pendingCount" to patchedBlackBox.pendingCount,
+          ),
+        )
       }
       val patched = cached.copy(
         blackBox = patchedBlackBox,
@@ -1194,7 +1192,7 @@ class NanoflowWidgetRepository internal constructor(
       return WidgetGateDelivery.RETRY
     }
 
-    val delivery = classifyWidgetGateDelivery(response.statusCode, response.body, entryId, action)
+    val delivery = classifyWidgetGateDelivery(response.statusCode, response.body, entryId, action, operationId)
     if (delivery != WidgetGateDelivery.CONFIRMED) {
       NanoflowWidgetTelemetry.warn(
         "widget_black_box_action_failure",
