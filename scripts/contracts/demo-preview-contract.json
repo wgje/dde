@@ -364,7 +364,7 @@
       "test": "src/app/dev-preview/demo-dock-focus-preview.component.spec.ts",
       "scenario": {
         "widget": "dock",
-        "state": "mobile-focus-open"
+        "state": "mobile-focus-entry-follower"
       }
     },
     "app-mobile-black-box-drawer": {

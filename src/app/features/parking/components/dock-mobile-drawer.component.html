@@ -27,7 +27,7 @@
         type="button"
         class="trigger-focus"
         aria-label="进入 Focus"
-        [disabled]="readOnly() || !interactive()"
+        [disabled]="!canRequestFocus()"
         (click)="requestFocus()"
         data-testid="dock-v3-mobile-focus-entry"
       >
@@ -313,7 +313,7 @@
           type="button"
           class="primary"
           [class.is-exit]="focusActive()"
-          [disabled]="readOnly() || !interactive()"
+          [disabled]="!canRequestFocus()"
           (click)="requestFocus()"
           data-testid="dock-v3-mobile-focus-entry"
         >

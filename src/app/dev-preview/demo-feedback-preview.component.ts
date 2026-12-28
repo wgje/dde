@@ -145,6 +145,10 @@ export class DemoFeedbackMemory {
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
     if (state === 'sync-compact') this.seedTaskHandoff();
+    if (state === 'focus-control-request') this.messages.set([{
+      id: crypto.randomUUID(), type: 'info', title: '其他标签页正在控制专注', duration: 0,
+      createdAt: Date.now(), action: { label: '申请接管', onClick: () => this.result.set('可在此标签页进入 Focus') },
+    }]);
     if (state.startsWith('toast')) this.messages.set([{
       id: crypto.randomUUID(), type: state === 'toast-info' ? 'info' : 'success',
       title: '任务已保存', message: '可以继续编辑。', duration: 0,

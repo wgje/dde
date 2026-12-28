@@ -263,6 +263,7 @@ describe('ParkingDockComponent v4', () => {
   };
 
   const mockToast = {
+    info: vi.fn<(title: string, message: string | undefined, options?: { action: { label: string; onClick: () => void } }) => void>(),
     error: vi.fn(),
     warning: vi.fn(),
   };
@@ -322,7 +323,7 @@ describe('ParkingDockComponent v4', () => {
     const drawerDef = (DockMobileDrawerComponent as unknown as { ɵcmp: { inputs: Record<string, unknown>; outputs: Record<string, string> } }).ɵcmp;
     drawerDef.inputs = { ...drawerDef.inputs };
     drawerDef.outputs = { ...drawerDef.outputs };
-    for (const name of ['entries', 'projects', 'focusActive', 'showTrigger', 'interactive', 'readOnly', 'activeView']) drawerDef.inputs[name] = [name, 1, null];
+    for (const name of ['entries', 'projects', 'focusActive', 'showTrigger', 'interactive', 'readOnly', 'allowReadOnlyFocusRequest', 'activeView']) drawerDef.inputs[name] = [name, 1, null];
     for (const name of ['taskConfirmed', 'focusRequested', 'createRequested', 'dismissed']) drawerDef.outputs[name] = name;
     await TestBed.configureTestingModule({
       imports: [ParkingDockComponent, DockPlannerQuickEditComponent, DockMobileDrawerComponent],
@@ -872,6 +873,20 @@ describe('ParkingDockComponent v4', () => {
     window.removeEventListener('dock-focus-session-toggle', listener);
   });
 
+  it('lets an inactive follower request control through the ordinary Focus entry', () => {
+    mockFocusLeader.isReadOnlyFollower.set(true);
+    fixture.detectChanges();
+    const entry = fixture.nativeElement.querySelector('[data-testid="dock-v3-focus-entry"]') as HTMLButtonElement;
+
+    expect(entry.disabled).toBe(false);
+    entry.click();
+    expect(mockFocusLeader.tryTakeover).not.toHaveBeenCalled();
+    expect(mockEngine.toggleFocusMode).not.toHaveBeenCalled();
+    const options = mockToast.info.mock.lastCall?.[2];
+    expect(options?.action.label).toBe('申请接管');
+    options?.action.onClick();
+    expect(mockFocusLeader.tryTakeover).toHaveBeenCalledTimes(1);
+  });
   it('active read-only follower sees the explanation and takeover action', () => {
     focusMode.set(true);
     mockFocusLeader.isReadOnlyFollower.set(true);

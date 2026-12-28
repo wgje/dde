@@ -376,6 +376,7 @@
         [focusActive]="focusSessionMounted()"
         [interactive]="!focusSessionMounted() || focusSessionInteractive()"
         [readOnly]="!canMutateDock()"
+        [allowReadOnlyFocusRequest]="!gateActive() && !focusSessionMounted()"
         [activeView]="activeView()"
         [showTrigger]="true"
         (taskConfirmed)="confirmMobileDockPreview($event)"
@@ -525,7 +526,7 @@
               <button
                 type="button"
                 (click)="requestFocusSessionToggle()"
-                [disabled]="!canMutateDock() || gateActive()"
+                [disabled]="gateActive()"
                 class="dock-focus-entry"
                 [attr.aria-label]="dockExpanded() ? '进入 Focus' : '展开停泊坞并进入 Focus'"
                 data-testid="dock-v3-focus-entry">

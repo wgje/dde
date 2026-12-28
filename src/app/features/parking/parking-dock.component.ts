@@ -576,7 +576,16 @@ export class ParkingDockComponent implements OnDestroy {
 
   onFocusSessionToggle(): void {
     if (this.gateActive()) return;
-    if (this.focusLeader.isReadOnlyFollower()) return;
+    if (this.focusLeader.isReadOnlyFollower()) {
+      if (!this.focusSessionMounted()) {
+        this.toast.info('其他标签页正在控制专注', undefined, {
+          action: { label: '申请接管', onClick: () => {
+            if (!this.gateActive() && this.focusLeader.isReadOnlyFollower()) this.takeOverFocusControl();
+          } },
+        });
+      }
+      return;
+    }
     const transition = this.engine.focusTransition();
     if (transition?.phase === 'entering' || transition?.phase === 'exiting') return;
 
