@@ -10,6 +10,7 @@ const {
   columnsToRecords,
   verifySentryReleaseQuality,
 } = require('../../../scripts/verify-sentry-release-quality.cjs');
+const { interactAfterLargestContentfulPaint } = require('../../../scripts/smoke/sentry-release-acceptance.cjs');
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
 const SHA = '1234567890abcdef1234567890abcdef12345678';
@@ -465,6 +466,45 @@ describe('verifySentryReleaseQuality', () => {
     await expect(verifySentryReleaseQuality(fixture.overrides))
       .rejects.toThrow(/build receipt is missing/i);
   });
+  it('waits for Web Vitals registration and a quiet LCP window before ending observation', async () => {
+    const probeWindow = window as Window & {
+      __nanoflowLastLcpObservedAt?: number;
+      __nanoflowWebVitalsReady?: boolean;
+    };
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(1_000);
+    let ready!: () => boolean;
+    let releaseWait!: () => void;
+    const click = vi.fn();
+    const page = {
+      waitForFunction: vi.fn((test: (quietMs: number) => boolean, quietMs: number) => {
+        ready = () => test(quietMs);
+        return new Promise<void>(resolve => { releaseWait = resolve; });
+      }),
+      locator: vi.fn(() => ({ click })),
+    };
+    try {
+      const interaction = interactAfterLargestContentfulPaint(page);
+      probeWindow.__nanoflowLastLcpObservedAt = 100;
+      expect(ready()).toBe(false);
+      probeWindow.__nanoflowWebVitalsReady = true;
+      probeWindow.__nanoflowLastLcpObservedAt = 800;
+      expect(ready()).toBe(false);
+      expect(click).not.toHaveBeenCalled();
+      clock.mockReturnValue(1_300);
+      expect(ready()).toBe(true);
+      releaseWait();
+      await interaction;
+      expect(click).toHaveBeenCalledOnce();
+      page.waitForFunction.mockRejectedValueOnce(new Error('no LCP candidate'));
+      await expect(interactAfterLargestContentfulPaint(page)).rejects.toThrow('no LCP candidate');
+      expect(click).toHaveBeenCalledOnce();
+    } finally {
+      clock.mockRestore();
+      delete probeWindow.__nanoflowWebVitalsReady;
+      delete probeWindow.__nanoflowLastLcpObservedAt;
+    }
+  });
+
   it('wires attribution, private upload, deployment probes, verification, and receipts in deployment order', () => {
     const workflow = fs.readFileSync(
       path.join(repoRoot, '.github/workflows/deploy-cloudflare-pages.yml'), 'utf8',
@@ -511,6 +551,8 @@ describe('verifySentryReleaseQuality', () => {
     expect(mainSource.indexOf('const INITIAL_SENTRY_RELEASE_PROBE'))
       .toBeLessThan(mainSource.indexOf('bootstrapApplication(AppComponent'));
     expect(mainSource).toContain('startupReporter.runReleaseAcceptanceProbeFromLocation(INITIAL_SENTRY_RELEASE_PROBE)');
+    expect(mainSource.indexOf("new Event('nanoflow:web-vitals-ready')"))
+      .toBeGreaterThan(mainSource.indexOf('webVitals.init();'));
     expect(workflow).toContain('scripts/smoke/sentry-release-acceptance.cjs');
     expect(probeBlock).toContain('--samples 20');
     expect(probeBlock).toContain('id: sentry_probe');

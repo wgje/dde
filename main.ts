@@ -740,6 +740,7 @@ async function startApplication() {
         .then((module) => {
           const webVitals = appRef.injector.get(module.WebVitalsService);
           webVitals.init();
+          if (navigator.webdriver) window.dispatchEvent(new Event('nanoflow:web-vitals-ready'));
         })
         .catch((error) => {
           logError('Web Vitals 延迟初始化失败', error);
