@@ -341,8 +341,9 @@ confirmation still follows the ordinary receipt and conflict handling. The
 disaster backup test checks that a newer working snapshot and the older pending
 close survive export and restore together. Startup keeps the owner journal even
 when the legacy shadow wins snapshot selection. Unknown or conflicting journal
-records remain available in backup. Recovery checks the durable queue and
-archive before submitting the frozen close.
+records remain available in backup. Recovery reads the durable queue, dead
+letters and archive in one owner-scoped IndexedDB transaction. An unreadable
+archive defers the frozen close for a later retry.
 
 Focus snapshot business time and database arrival/cursor time are distinct. Automatic pull uses explicit valid session_state.savedAt and consistent ended_at evidence; missing or contradictory evidence is not permission to replace local state. Do not manufacture savedAt from server updated_at.
 

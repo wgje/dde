@@ -1272,6 +1272,7 @@ describe('DockCloudSyncService', () => {
         status: 'verified',
         actionQueue: { status: 'verified-present', items: [durable] },
         deadLetters: { status: 'verified-absent' },
+        focusConflictArchive: null,
       });
       service.init(makeCallbacks());
 

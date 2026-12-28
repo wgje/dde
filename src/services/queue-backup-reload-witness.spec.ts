@@ -133,6 +133,16 @@ describe('QueueBackup strict reload witness', () => {
     });
   });
 
+  it('distinguishes verified absence of a Focus archive from an unreadable archive', async () => {
+    const service = createQueueBackupService();
+    await expect(service.readReloadWitness(OWNER, true)).resolves.toMatchObject({
+      status: 'verified', focusConflictArchive: null,
+    });
+    await putQueueBackupRecord({ id: service.getFocusConflictArchiveRecordId(OWNER), schemaVersion: 999 });
+    await expect(service.readReloadWitness(OWNER, true)).resolves.toMatchObject({ status: 'error' });
+    await expect(service.readReloadWitness(OWNER)).resolves.toMatchObject({ status: 'verified' });
+  });
+
   it('keeps verified present records distinct from verified absence', async () => {
     const service = createQueueBackupService();
     await putQueueBackupRecord({

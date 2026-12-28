@@ -182,6 +182,7 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
     status: 'verified',
     actionQueue: { status: 'verified-absent' },
     deadLetters: { status: 'verified-absent' },
+    focusConflictArchive: null,
   });
   mockSyncService.loadFocusSession.mockClear();
   mockSyncService.readFocusSessionById.mockReset().mockResolvedValue(null);

@@ -1354,11 +1354,9 @@ export class DockCloudSyncService implements OnDestroy {
     userId: string,
     entry: DockFocusCloseJournalEntry,
   ): Promise<'queued' | 'blocked' | 'clear' | 'unknown'> {
-    const [witness, archive] = await Promise.all([
-      this.queueBackup.readReloadWitness(userId),
-      this.queueBackup.readFocusConflictArchiveRecordForOwner(userId),
-    ]);
-    if (witness.status !== 'verified') return 'unknown';
+    const witness = await this.queueBackup.readReloadWitness(userId, true);
+    if (witness.status !== 'verified' || witness.focusConflictArchive === undefined) return 'unknown';
+    const archive = witness.focusConflictArchive;
     const hasCloseEvidence = (action: QueuedAction) => action.operationId === entry.operationId
       || this.isSameTerminalFocusAction(action, entry);
     const settled = [
