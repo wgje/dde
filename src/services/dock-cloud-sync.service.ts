@@ -24,6 +24,7 @@ import { samePersistedFocusValue } from './dock-focus-close-journal.helpers';
 import { decodeFocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
 import { FocusDockLeaderService } from './focus-dock-leader.service';
 import { QueueBackupService } from './queue-backup.service';
+import { classifyFocusCloseRemoval } from './queue-backup-deadletter-write.helpers';
 import {
   DockSnapshotPersistenceService,
   type DockFocusCloseJournalEntry,
@@ -1444,7 +1445,10 @@ export class DockCloudSyncService implements OnDestroy {
     }
     if (this.actionQueue.deadLetterQueue().some(item => hasCloseEvidence(item.action))) return 'awaiting-resolution';
     if (matchingActions.length > 0) return 'blocked';
-    return 'clear';
+    const removal = classifyFocusCloseRemoval(witness.deadLetterRemovalEvidence ?? [], userId, entry.sessionId,
+      entry.operationId, entry.record.snapshot.session.focusSessionEndedAt, entry.record);
+    if (removal === 'exact') return 'resolved';
+    return removal === 'ambiguous' ? 'blocked' : 'clear';
   }
 
   private isSameTerminalFocusAction(

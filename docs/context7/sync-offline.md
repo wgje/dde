@@ -349,7 +349,9 @@ Each retry uses the stored operation and checks durable queue and archive
 evidence again. A verified user resolution that preserves the exact close in
 the archive allows journal retirement without replay. The retirement compares
 the observed journal with the current stored entry so a stale tab cannot remove
-a different version.
+a different version. A dismissal receipt for the same owner, session, operation
+and frozen payload also retires the close journal without replay. A conflicting
+receipt retains the journal for inspection. Older dismissal receipts remain readable.
 
 Focus snapshot business time and database arrival/cursor time are distinct. Automatic pull uses explicit valid session_state.savedAt and consistent ended_at evidence; missing or contradictory evidence is not permission to replace local state. Do not manufacture savedAt from server updated_at.
 

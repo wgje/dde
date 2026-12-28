@@ -9,6 +9,8 @@ import { ChangeTrackerService } from './change-tracker.service';
 import { LoggerService } from './logger.service';
 import { actionFingerprints, deadLetterFingerprints, verifyReloadCheckpoint } from './local-reload-checkpoint.helpers';
 import { QueueBackupService } from './queue-backup.service';
+import { makeSnapshot } from './dock-cloud-sync.service.spec-helpers';
+import { classifyFocusCloseRemoval, getDeadLetterRecoveryDigest } from './queue-backup-deadletter-write.helpers';
 import { SentryAlertService } from './sentry-alert.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
 import { SessionRuntimeResetRegistry } from './session-runtime-reset.service';
@@ -141,6 +143,36 @@ describe('QueueBackup strict reload witness', () => {
     await putQueueBackupRecord({ id: service.getFocusConflictArchiveRecordId(OWNER), schemaVersion: 999 });
     await expect(service.readReloadWitness(OWNER, true)).resolves.toMatchObject({ status: 'error' });
     await expect(service.readReloadWitness(OWNER)).resolves.toMatchObject({ status: 'verified' });
+  });
+
+  it('reads retained exact dismissal evidence after the failed row is removed', async () => {
+    const service = createQueueBackupService();
+    const expired = '2026-12-18T00:00:00.000Z';
+    const record = {
+      id: 'focus-session', userId: OWNER,
+      startedAt: expired, endedAt: expired, updatedAt: expired,
+      snapshot: makeSnapshot({ session: { ...makeSnapshot().session, focusSessionEndedAt: 42 } }),
+      note: 'includes ",{}[] and \\ as literal text',
+    };
+    const action: QueuedAction = {
+      id: 'close-action', operationId: 'close-operation', type: 'update', entityType: 'focus-session',
+      entityId: record.id, payload: { record, sourceUserId: OWNER }, timestamp: 1, retryCount: 1,
+    };
+    const item: DeadLetterItem = { action, failedAt: expired, reason: 'retry-limit' };
+    await putQueueBackupRecord({
+      id: service.getDeadLetterBackupRecordId(OWNER), ownerUserId: OWNER, deadLetters: [item], savedAt: expired,
+    });
+    expect(await service.removeDeadLettersExactly([item], OWNER)).toEqual([]);
+    const witness = await createQueueBackupService().readReloadWitness(OWNER, true);
+    expect(witness).toMatchObject({
+      status: 'verified', deadLetters: { status: 'verified-present', items: [] },
+      deadLetterRemovalEvidence: [getDeadLetterRecoveryDigest(OWNER, item)],
+    });
+    if (witness.status !== 'verified') throw new Error('Missing removal witness');
+    expect(classifyFocusCloseRemoval(witness.deadLetterRemovalEvidence ?? [], OWNER, record.id,
+      'close-operation', 42, record)).toBe('exact');
+    expect(classifyFocusCloseRemoval(witness.deadLetterRemovalEvidence ?? [], OTHER_OWNER, record.id,
+      'close-operation', 42, record)).toBe('none');
   });
 
   it('keeps verified present records distinct from verified absence', async () => {

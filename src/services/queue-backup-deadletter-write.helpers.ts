@@ -65,6 +65,78 @@ export function readDeadLetterRemovalDigests(
   return new Set(record.removed);
 }
 
+// Removal digests are the original tagged canonical bytes. Read only the
+// necessary object fields so old receipts remain usable without a migration.
+function canonicalField(value: string | undefined, key: string): string | undefined {
+  if (!value?.startsWith('object:{')) return undefined;
+  const expected = JSON.stringify(key);
+  let offset = 'object:{'.length;
+  while (value[offset] === '"') {
+    const keyEnd = skipCanonicalString(value, offset);
+    if (keyEnd < 0 || value[keyEnd] !== ':') return undefined;
+    const start = keyEnd + 1;
+    const end = skipCanonicalFieldValue(value, start);
+    if (end < 0) return undefined;
+    if (value.slice(offset, keyEnd) === expected) return value.slice(start, end);
+    if (value[end] !== ',') return undefined;
+    offset = end + 1;
+  }
+  return undefined;
+}
+
+function skipCanonicalString(value: string, start: number): number {
+  for (let i = start + 1; i < value.length; i++) {
+    if (value[i] === '"') return i + 1;
+    if (value.charCodeAt(i) === 92) i++;
+  }
+  return -1;
+}
+
+function skipCanonicalFieldValue(value: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < value.length; i++) {
+    const char = value[i];
+    if (char === '"') {
+      const end = skipCanonicalString(value, i);
+      if (end < 0) return -1;
+      i = end - 1;
+    } else if (char === '{' || char === '[') depth++;
+    else if (char === '}' || char === ']') {
+      if (depth === 0) return i;
+      depth--;
+    } else if (char === ',' && depth === 0) return i;
+  }
+  return -1;
+}
+
+export function classifyFocusCloseRemoval(
+  evidence: readonly string[], owner: string, sessionId: string, operationId: string,
+  endedAt: number | undefined, record: unknown,
+): 'exact' | 'ambiguous' | 'none' {
+  const encodedOwner = canonicalizePersistedValue(owner);
+  const encodedSession = canonicalizePersistedValue(sessionId);
+  const encodedOperation = canonicalizePersistedValue(operationId);
+  const encodedEnd = canonicalizePersistedValue(endedAt);
+  const encodedRecord = canonicalizePersistedValue(record);
+  let result: 'exact' | 'ambiguous' | 'none' = 'none';
+  for (const receipt of evidence) {
+    if (canonicalField(receipt, 'owner') !== encodedOwner) continue;
+    const action = canonicalField(canonicalField(receipt, 'item'), 'action');
+    const sameOperation = canonicalField(action, 'operationId') === encodedOperation;
+    const payload = canonicalField(action, 'payload');
+    const removedRecord = canonicalField(payload, 'record');
+    const session = canonicalField(canonicalField(removedRecord, 'snapshot'), 'session');
+    const sameClose = canonicalField(action, 'entityType') === 'string:"focus-session"'
+      && canonicalField(action, 'entityId') === encodedSession
+      && canonicalField(session, 'focusSessionEndedAt') === encodedEnd;
+    if (!sameOperation && !sameClose) continue;
+    if (!sameOperation || !sameClose || canonicalField(action, 'type') !== 'string:"update"'
+      || canonicalField(payload, 'sourceUserId') !== encodedOwner || removedRecord !== encodedRecord) return 'ambiguous';
+    result = 'exact';
+  }
+  return result;
+}
+
 function withoutRemoved(
   owner: string,
   items: readonly DeadLetterItem[],
