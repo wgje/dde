@@ -379,7 +379,9 @@ Clearing a pending marker verifies the exact stored snapshot and its latest evid
 IndexedDB transaction. A live journal for the same session keeps the marker pending.
 The first local save after applying a newer cloud snapshot also retains the accepted cloud
 baseline so restarting between local save and queue handoff preserves a subsequent reversion.
-Backup and restore preserve the order of these records. Cloud baselines are inspect-only.
+A pending terminal edit carries this baseline in its localStorage fallback until IndexedDB
+commits. Recovery validates the fallback's owner and session and promotes the baseline with
+the edit. Backup and restore preserve both forms. Cloud baselines are inspect-only.
 A recovered prepared close supplies the predecessor
 for subsequent edits from the same revision. The close journal keeps its original
 operation ID.

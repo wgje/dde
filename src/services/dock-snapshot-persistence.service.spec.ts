@@ -349,6 +349,31 @@ describe('DockSnapshotPersistenceService', () => {
       await expect(service.reserveTerminalPushJournal(owner, edit)).resolves.toEqual(edit);
     });
 
+    it('restores a reversion from the shadow when IndexedDB never committed the cloud baseline', async () => {
+      const fixture = terminalState();
+      const snapshot = service.normalizeSnapshot(fixture.snapshot, makeNormalizeContext())!;
+      const entry = { ...fixture.entry, record: { ...fixture.entry.record, snapshot } };
+      const cloud = { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z', muteWaitTone: !snapshot.muteWaitTone };
+      const revert = { ...snapshot, savedAt: '2025-01-15T12:02:00.000Z' };
+      let durable: Record<string, unknown> = { ...snapshot, localFocusCloseJournal: [entry] };
+      mockGet.mockImplementation(async () => structuredClone(durable));
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+      await expect(service.clearFocusCloseJournal(owner, operationId, entry, 'queued')).resolves.toBe(true);
+      service.rememberConfirmedTerminalSnapshot(owner, cloud);
+      mockUpdate.mockRejectedValueOnce(new Error('pre-commit crash')).mockRejectedValueOnce(new Error('pre-commit crash'));
+      await expect(service.persistImmediateSnapshot(() => revert, owner, undefined, true)).resolves.toBe(false);
+      expect(durable.savedAt).toEqual(snapshot.savedAt);
+
+      const restarted = TestBed.runInInjectionContext(() => new serviceClass());
+      const restored = (await restarted.restoreLocalSnapshot(owner, makeNormalizeContext()))!;
+      expect(restored.savedAt).toBe(revert.savedAt);
+      expect(restarted.requiresRestoredTerminalPush(owner, restored)).toBe(true);
+      await expect(restarted.settleCoveredTerminalPush(owner, restored)).resolves.toBe(false);
+      const edit = { ...entry, operationId: differentOperationId,
+        record: { ...entry.record, snapshot: restored, updatedAt: restored.savedAt } };
+      await expect(restarted.reserveTerminalPushJournal(owner, edit)).resolves.toEqual(edit);
+    });
+
     it('distinguishes missing storage from an existing snapshot whose journal was retired', async () => {
       const { snapshot } = terminalState();
       mockGet.mockResolvedValueOnce(undefined).mockResolvedValueOnce(snapshot);

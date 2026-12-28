@@ -850,7 +850,7 @@ export class DockEngineService {
   }
 
   private persistLocalSnapshotImmediately(snapshot: DockSnapshot, userId: string): Promise<boolean> {
-    return this.snapshotPersistence.persistImmediateSnapshot(() => snapshot, userId);
+    return this.snapshotPersistence.persistImmediateSnapshot(() => snapshot, userId, undefined, true);
   }
 
   private async persistDockSnapshotNow(

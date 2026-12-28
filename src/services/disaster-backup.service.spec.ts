@@ -761,7 +761,10 @@ describe('DisasterBackupService', () => {
     const snapshot = { ...record.snapshot, focusMode: false, muteWaitTone: true, focusSessionState: null,
       session: { ...record.snapshot.session, focusSessionId: sessionId,
         focusSessionEndedAt: Date.parse(record.snapshot.savedAt) } };
-    const pending = { ownerUserId: owner, sessionId, savedAt: snapshot.savedAt };
+    const cloudBaseline = { kind: 'focus-terminal-cloud-baseline', schemaVersion: 1,
+      ownerUserId: owner, sessionId, savedAt: snapshot.savedAt, fingerprint: 'confirmed-cloud-content' };
+    const pending = { ownerUserId: owner, sessionId, savedAt: snapshot.savedAt,
+      ...(source === 'shadow' ? { confirmedCloudBaseline: cloudBaseline } : {}) };
     const operationId = crypto.randomUUID();
     const journal = [{ ownerUserId: owner, sessionId, operationId, record: { ...record, id: sessionId, snapshot } }];
     const settlement = { kind: 'focus-close-settlement', schemaVersion: 1, disposition: 'resolved', original: { ...journal[0], operationId: crypto.randomUUID() } };
@@ -772,8 +775,6 @@ describe('DisasterBackupService', () => {
         snapshot: { ...snapshot, muteWaitTone: false },
       } },
     };
-    const cloudBaseline = { kind: 'focus-terminal-cloud-baseline', schemaVersion: 1,
-      ownerUserId: owner, sessionId, savedAt: snapshot.savedAt, fingerprint: 'confirmed-cloud-content' };
     const journalWithSettlement = [settlement, laterSettlement, cloudBaseline, ...journal];
     const marked = { ...snapshot, localPendingTerminalPush: pending, localFocusCloseJournal: journalWithSettlement };
     const shadowKey = PARKING_CONFIG.DOCK_SNAPSHOT_STORAGE_KEY + '.' + owner;

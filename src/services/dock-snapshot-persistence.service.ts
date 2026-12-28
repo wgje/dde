@@ -91,6 +91,7 @@ export class DockSnapshotPersistenceService {
   } | null = null;
   private pendingWriter: { ownerUserId: string; handle: LocalBackupUiRestoreWriterHandle } | null = null;
   private readonly restoredDirtyTerminalOwners = new WeakMap<DockSnapshot, string>();
+  private readonly restoredShadowBaselines = new WeakMap<DockSnapshot, ConfirmedTerminalSnapshot>();
   private readonly restoredQueueReceipts = new WeakMap<DockSnapshot, DockSnapshotQueueReceipt>();
   private readonly focusCloseJournalsByOwner = new Map<string, DockFocusCloseJournalEntry[]>();
   private readonly pendingCloudTerminalBaselines = new Map<string, ConfirmedTerminalSnapshot>();
@@ -593,7 +594,9 @@ export class DockSnapshotPersistenceService {
     try {
       let journal: unknown;
       await update<DockSnapshotWithLocalMetadata | undefined>(currentIdbKey, current => {
-        journal = current?.localFocusCloseJournal;
+        journal = this.appendConfirmedTerminalSnapshot(
+          current?.localFocusCloseJournal, this.restoredShadowBaselines.get(winner.snapshot),
+        );
         const pending = current?.localPendingTerminalPush;
         const owner = pending?.ownerUserId;
         if (owner && this.localCacheKey(owner) === currentIdbKey && this.matchesTerminalPushMarker(owner, current!, pending)) {
@@ -718,9 +721,15 @@ export class DockSnapshotPersistenceService {
     if (typeof localStorage === 'undefined') return false;
     try {
       const sessionId = snapshot.session.focusSessionId;
+      const baseline = userId ? this.pendingCloudTerminalBaselines.get(userId) : undefined;
       const marker = trackTerminalPush && userId && userId !== AUTH_CONFIG.LOCAL_MODE_USER_ID
         && sessionId && isTerminalDockSnapshot(snapshot)
-        ? { ownerUserId: userId, sessionId, savedAt: snapshot.savedAt } : undefined;
+        ? {
+          ownerUserId: userId,
+          sessionId,
+          savedAt: snapshot.savedAt,
+          ...(baseline?.sessionId === sessionId ? { confirmedCloudBaseline: baseline } : {}),
+        } : undefined;
       localStorage.setItem(this.legacyLocalStorageKey(userId),
         JSON.stringify(marker ? { ...snapshot, localPendingTerminalPush: marker } : snapshot));
       return true;
@@ -731,6 +740,14 @@ export class DockSnapshotPersistenceService {
       });
       return false;
     }
+  }
+
+  private appendConfirmedTerminalSnapshot(journal: unknown, baseline?: ConfirmedTerminalSnapshot): unknown {
+    if (!baseline || (journal !== undefined && !Array.isArray(journal))) return journal;
+    const previous = latestTerminalSnapshotEvidence(journal, baseline.ownerUserId, baseline.sessionId);
+    if (previous && (previous.fingerprint === baseline.fingerprint
+      || Date.parse(baseline.savedAt) <= Date.parse(previous.savedAt))) return journal;
+    return [...(journal ?? []), baseline];
   }
 
   /** IDB 写入（含 1 次重试），失败不阻塞业务流 */
@@ -788,13 +805,7 @@ export class DockSnapshotPersistenceService {
             journal = mergeFocusCloseJournalEntries(journal, focusCloseJournal, ownerUserId);
             if (journal === null) return current;
           }
-          if (cloudBaseline && (journal === undefined || Array.isArray(journal))) {
-            const previous = latestTerminalSnapshotEvidence(journal, ownerUserId, cloudBaseline.sessionId);
-            if (!previous || (previous.fingerprint !== cloudBaseline.fingerprint
-              && Date.parse(cloudBaseline.savedAt) > Date.parse(previous.savedAt))) {
-              journal = [...(journal ?? []), cloudBaseline];
-            }
-          }
+          journal = this.appendConfirmedTerminalSnapshot(journal, cloudBaseline);
           journals = validFocusCloseJournalEntries(journal, ownerUserId);
           applied = true;
           return {
@@ -988,6 +999,14 @@ export class DockSnapshotPersistenceService {
         && key === this.legacyLocalStorageKey(marker.ownerUserId)
         && this.matchesTerminalPushMarker(marker.ownerUserId, snapshot, marker)) {
         this.restoredDirtyTerminalOwners.set(snapshot, marker.ownerUserId);
+        const baseline = marker.confirmedCloudBaseline;
+        if (baseline?.kind === 'focus-terminal-cloud-baseline' && baseline.schemaVersion === 1
+          && baseline.ownerUserId === marker.ownerUserId && baseline.sessionId === marker.sessionId
+          && typeof baseline.fingerprint === 'string' && baseline.fingerprint.length > 0
+          && typeof baseline.savedAt === 'string' && Number.isFinite(Date.parse(baseline.savedAt))
+          && Date.parse(baseline.savedAt) <= Date.parse(marker.savedAt)) {
+          this.restoredShadowBaselines.set(snapshot, baseline);
+        }
       }
       return snapshot;
     } catch (err) {
