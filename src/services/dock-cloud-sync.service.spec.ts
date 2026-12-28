@@ -1367,6 +1367,17 @@ describe('DockCloudSyncService', () => {
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
     });
 
+    it('replays a prepared terminal edit against its frozen base after restart', async () => {
+      const snapshot = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const prepared = { ...journalEntry(snapshot, secondOperationId), terminalEditPhase: 'prepared' as const };
+      mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(firstOperationId);
+      mockSnapshotPersistence.getFocusCloseJournals.mockReturnValue([prepared]);
+      service.init(makeCallbacks());
+      service.seedFocusModeBaseline(ownerUserId, { ...snapshot, focusMode: true });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(queuedFocusWrite()).toMatchObject({ operationId: secondOperationId, payload: { record: prepared.record } });
+    });
+
     it('deduplicates restored terminal snapshots across timestamp and base changes while keeping Dock edits', async () => {
       const restored = focusSnapshot('2026-12-25T11:21:43.000Z');
       service.init(makeCallbacks());

@@ -6,6 +6,7 @@ export interface DockFocusCloseJournalEntry {
   sessionId: string;
   operationId: string;
   record: FocusSessionRecord;
+  terminalEditPhase?: 'reserved' | 'prepared';
 }
 
 export type DockSnapshotWithLocalMetadata = DockSnapshot & {
@@ -35,6 +36,7 @@ export function isValidFocusCloseJournalEntry(
   const snapshot = record?.snapshot as Partial<DockSnapshot> | undefined;
   const session = snapshot?.session as DockSnapshot['session'] | undefined;
   return (entry.schemaVersion === undefined || entry.schemaVersion === 1)
+    && (entry.terminalEditPhase === undefined || entry.terminalEditPhase === 'reserved' || entry.terminalEditPhase === 'prepared')
     && entry.ownerUserId === ownerUserId
     && typeof entry.sessionId === 'string'
     && entry.sessionId.length > 0

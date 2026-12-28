@@ -365,7 +365,8 @@ pending marker in the same IndexedDB snapshot. Startup schedules that edit befor
 cloud pull can replace it. Immediate Dock edits set the marker with their local
 snapshot. Starting another Focus session waits for the previous terminal edit to
 reach the local queue. Terminal edits reserve a journal operation before queue
-commit so a restart reuses the same operation and frozen payload. A recovered
+commit so a restart reuses the same operation and frozen payload. The journal
+records preparation even when the chosen revision stays the same. A recovered
 prepared close supplies the predecessor
 for subsequent edits from the same revision. The close journal keeps its original
 operation ID.
