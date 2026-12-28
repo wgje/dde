@@ -292,7 +292,7 @@ describe('DockSnapshotPersistenceService', () => {
       expect(durable).not.toHaveProperty('localPendingTerminalPush');
       await expect(service.settleCoveredTerminalPush(owner, snapshot)).resolves.toBe(true);
       const metadataOnly = { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z',
-        session: { ...snapshot.session, focusSessionBaseUpdatedAt: differentOperationId } };
+        session: { ...snapshot.session, focusSessionBaseUpdatedAt: differentOperationId, hasFirstBatchSelected: false } };
       await expect(service.persistImmediateSnapshot(() => metadataOnly, owner, undefined, true)).resolves.toBe(true);
       expect(durable).toHaveProperty('localPendingTerminalPush');
       await expect(service.settleCoveredTerminalPush(owner, metadataOnly)).resolves.toBe(true);
@@ -305,9 +305,24 @@ describe('DockSnapshotPersistenceService', () => {
       ]);
     });
 
+    it('reads a previously stored cloud fingerprint containing the legacy selection field', async () => {
+      const { snapshot, entry } = terminalState();
+      const cloud = { ...snapshot, session: { ...snapshot.session, hasFirstBatchSelected: false } };
+      const baseline = { kind: 'focus-terminal-cloud-baseline', schemaVersion: 1,
+        ownerUserId: owner, sessionId: entry.sessionId, savedAt: cloud.savedAt,
+        fingerprint: JSON.stringify({ ...cloud, savedAt: undefined }) };
+      let durable = { ...snapshot, localFocusCloseJournal: [baseline],
+        localPendingTerminalPush: { ownerUserId: owner, sessionId: entry.sessionId, savedAt: snapshot.savedAt } };
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+
+      await expect(service.settleCoveredTerminalPush(owner, snapshot)).resolves.toBe(true);
+      expect(durable).not.toHaveProperty('localPendingTerminalPush');
+      expect(durable.localFocusCloseJournal).toEqual([baseline]);
+    });
+
     it('replays a genuine A → B → A edit using only the latest settlement for that session', async () => {
       const { snapshot, entry } = terminalState();
-      const editB = { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z', muteWaitTone: !snapshot.muteWaitTone };
+      const editB = { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z', session: { ...snapshot.session, firstDragIntervened: true, hasFirstBatchSelected: true } };
       const editA = { ...snapshot, savedAt: '2025-01-15T12:02:00.000Z' };
       const secondEntry = { ...entry, operationId: differentOperationId,
         record: { ...entry.record, snapshot: editB, updatedAt: editB.savedAt } };

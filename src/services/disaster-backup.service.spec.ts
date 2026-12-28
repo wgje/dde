@@ -20,7 +20,7 @@ import {
   LocalBackupUiRestoreWriterPausedError,
 } from './local-backup-ui-restore-writer-quiescence.service';
 import { QueueBackupService } from './queue-backup.service';
-import { validFocusCloseJournalEntries } from './dock-focus-close-journal.helpers';
+import { latestTerminalSnapshotEvidence, terminalDockFingerprint, validFocusCloseJournalEntries } from './dock-focus-close-journal.helpers';
 import { ToastService } from './toast.service';
 import { createMockDestroyRef } from '../test-setup.mocks';
 import type { RetryQueueItem } from '../app/core/services/sync/retry-queue.types';
@@ -762,7 +762,9 @@ describe('DisasterBackupService', () => {
       session: { ...record.snapshot.session, focusSessionId: sessionId,
         focusSessionEndedAt: Date.parse(record.snapshot.savedAt) } };
     const cloudBaseline = { kind: 'focus-terminal-cloud-baseline', schemaVersion: 1,
-      ownerUserId: owner, sessionId, savedAt: snapshot.savedAt, fingerprint: 'confirmed-cloud-content' };
+      ownerUserId: owner, sessionId, savedAt: snapshot.savedAt,
+      fingerprint: JSON.stringify({ ...snapshot, savedAt: undefined,
+        session: { ...snapshot.session, hasFirstBatchSelected: snapshot.session.firstDragIntervened } }) };
     const pending = { ownerUserId: owner, sessionId, savedAt: snapshot.savedAt,
       ...(source === 'shadow' ? { confirmedCloudBaseline: cloudBaseline } : {}) };
     const operationId = crypto.randomUUID();
@@ -794,6 +796,8 @@ describe('DisasterBackupService', () => {
     });
     const restored = source === 'indexeddb' ? await getKeyvalValue(key) : JSON.parse(localStorage.getItem(shadowKey) ?? 'null');
     expect(restored).toMatchObject(expected);
+    expect(latestTerminalSnapshotEvidence(restored?.localFocusCloseJournal, owner, sessionId))
+      .toEqual({ savedAt: snapshot.savedAt, fingerprint: terminalDockFingerprint(snapshot) });
   });
 
   it('exports current-owner external source links and excludes foreign-owner links', async () => {

@@ -374,6 +374,8 @@ The same transaction retains an inspect-only settlement with the original operat
 snapshot and outcome so a second tab can verify that the operation was retired.
 Restart deduplication compares only the latest durable settlement for that owner and session.
 Refreshing the save timestamp or server revision alone does not create an operation.
+Terminal comparison uses the same first-selection field precedence as snapshot hydration.
+Older cloud baseline fingerprints are normalized when read.
 A later user edit can restore a value from an earlier settlement and still reach the queue.
 Clearing a pending marker verifies the exact stored snapshot and its latest evidence in one
 IndexedDB transaction. A live journal for the same session keeps the marker pending.
