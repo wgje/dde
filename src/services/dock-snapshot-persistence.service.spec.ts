@@ -290,9 +290,63 @@ describe('DockSnapshotPersistenceService', () => {
       await expect(service.readFocusCloseSettlement(owner, operationId)).resolves.toEqual(entry);
       await expect(service.readFocusCloseSettlement('another-owner', operationId)).resolves.toBeUndefined();
       expect(durable).not.toHaveProperty('localPendingTerminalPush');
-      await expect(service.hasSettledTerminalSnapshot(owner, snapshot)).resolves.toBe(true);
-      await expect(service.hasSettledTerminalSnapshot(owner, { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z' })).resolves.toBe(false);
-      await expect(service.reserveTerminalPushJournal(owner, { ...entry, operationId: differentOperationId })).resolves.toBeUndefined();
+      await expect(service.settleCoveredTerminalPush(owner, snapshot)).resolves.toBe(true);
+      const metadataOnly = { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z',
+        session: { ...snapshot.session, focusSessionBaseUpdatedAt: differentOperationId } };
+      await expect(service.persistImmediateSnapshot(() => metadataOnly, owner, undefined, true)).resolves.toBe(true);
+      expect(durable).toHaveProperty('localPendingTerminalPush');
+      await expect(service.settleCoveredTerminalPush(owner, metadataOnly)).resolves.toBe(true);
+      expect(durable).not.toHaveProperty('localPendingTerminalPush');
+      await expect(service.settleCoveredTerminalPush('another-owner', metadataOnly)).resolves.toBe(false);
+      await expect(service.reserveTerminalPushJournal(owner, { ...entry, operationId: differentOperationId,
+        record: { ...entry.record, snapshot: metadataOnly } })).resolves.toBeUndefined();
+      expect(durable.localFocusCloseJournal).toEqual([
+        { kind: 'focus-close-settlement', schemaVersion: 1, disposition, original: entry },
+      ]);
+    });
+
+    it('replays a genuine A → B → A edit using only the latest settlement for that session', async () => {
+      const { snapshot, entry } = terminalState();
+      const editB = { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z', muteWaitTone: !snapshot.muteWaitTone };
+      const editA = { ...snapshot, savedAt: '2025-01-15T12:02:00.000Z' };
+      const secondEntry = { ...entry, operationId: differentOperationId,
+        record: { ...entry.record, snapshot: editB, updatedAt: editB.savedAt } };
+      const thirdEntry = { ...entry, operationId: crypto.randomUUID(),
+        record: { ...entry.record, snapshot: editA, updatedAt: editA.savedAt } };
+      let durable: Record<string, unknown> = { ...snapshot, localFocusCloseJournal: [entry] };
+      mockGet.mockImplementation(async () => structuredClone(durable));
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+      await expect(service.clearFocusCloseJournal(owner, operationId, entry, 'queued')).resolves.toBe(true);
+      await expect(service.persistImmediateSnapshot(() => editB, owner, undefined, true)).resolves.toBe(true);
+      await expect(service.settleCoveredTerminalPush(owner, editB)).resolves.toBe(false);
+      await expect(service.reserveTerminalPushJournal(owner, secondEntry)).resolves.toEqual(secondEntry);
+      await expect(service.persistImmediateSnapshot(() => editA, owner, undefined, true)).resolves.toBe(true);
+      await expect(service.settleCoveredTerminalPush(owner, editA, snapshot)).resolves.toBe(false);
+      expect(durable).toHaveProperty('localPendingTerminalPush');
+      await expect(service.clearFocusCloseJournal(owner, differentOperationId, secondEntry, 'queued')).resolves.toBe(true);
+      await expect(service.settleCoveredTerminalPush(owner, editA, snapshot)).resolves.toBe(false);
+      expect(durable).toHaveProperty('localPendingTerminalPush');
+      await expect(service.reserveTerminalPushJournal(owner, thirdEntry)).resolves.toEqual(thirdEntry);
+      await expect(service.readFocusCloseSettlement(owner, operationId)).resolves.toEqual(entry);
+      await expect(service.readFocusCloseSettlement(owner, differentOperationId)).resolves.toEqual(secondEntry);
+    });
+
+    it('keeps a genuine reversion after a confirmed cloud edit and a restart before enqueue', async () => {
+      const { snapshot, entry } = terminalState();
+      const cloud = { ...snapshot, savedAt: '2025-01-15T12:01:00.000Z', muteWaitTone: !snapshot.muteWaitTone };
+      const revert = { ...snapshot, savedAt: '2025-01-15T12:02:00.000Z' };
+      const edit = { ...entry, operationId: differentOperationId,
+        record: { ...entry.record, snapshot: revert, updatedAt: revert.savedAt } };
+      let durable: Record<string, unknown> = { ...snapshot, localFocusCloseJournal: [entry] };
+      mockGet.mockImplementation(async () => structuredClone(durable));
+      mockUpdate.mockImplementation(async (_key, apply) => { durable = apply(durable); });
+      await expect(service.clearFocusCloseJournal(owner, operationId, entry, 'queued')).resolves.toBe(true);
+      service.rememberConfirmedTerminalSnapshot(owner, cloud);
+      // The user edits before the scheduled cloud snapshot is written, then restarts after the edit's IDB commit.
+      await expect(service.persistImmediateSnapshot(() => revert, owner, undefined, true)).resolves.toBe(true);
+      await expect(service.settleCoveredTerminalPush(owner, revert)).resolves.toBe(false);
+      expect(durable).toHaveProperty('localPendingTerminalPush');
+      await expect(service.reserveTerminalPushJournal(owner, edit)).resolves.toEqual(edit);
     });
 
     it('distinguishes missing storage from an existing snapshot whose journal was retired', async () => {

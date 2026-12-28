@@ -1390,8 +1390,7 @@ describe('DockCloudSyncService', () => {
       await vi.advanceTimersByTimeAsync(180_000);
 
       expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
-      expect(mockSnapshotPersistence.hasSettledTerminalSnapshot).not.toHaveBeenCalled();
-      expect(mockSnapshotPersistence.clearPendingTerminalPush).toHaveBeenCalledTimes(outcome === 'settled' ? 1 : 0);
+      expect(mockSnapshotPersistence.settleCoveredTerminalPush).toHaveBeenCalledTimes(outcome === 'settled' ? 1 : 0);
     });
 
     it.each(['same-owner', 'owner-changed'])('resumes the latest terminal edit after a delayed dismissal (%s)', async mode => {
@@ -1474,6 +1473,25 @@ describe('DockCloudSyncService', () => {
       service.scheduleCloudPush(ownerUserId, edited);
       await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY);
       expect(queuedFocusWrite().payload.record.snapshot).toEqual(edited);
+    });
+
+    it('checks the shared settlement before honoring an older tab baseline', async () => {
+      const old = focusSnapshot('2026-12-25T11:21:43.000Z');
+      const editB = { ...old, savedAt: '2026-12-25T11:21:44.000Z', muteWaitTone: !old.muteWaitTone };
+      const revert = { ...old, savedAt: '2026-12-25T11:21:45.000Z' };
+      service.init(makeCallbacks());
+      mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(firstOperationId);
+      service.seedFocusModeBaseline(ownerUserId, old);
+      mockSnapshotPersistence.settleCoveredTerminalPush.mockImplementation(async (_owner, snapshot, fallback) => {
+        expect(fallback).toEqual(old);
+        return snapshot.muteWaitTone === editB.muteWaitTone;
+      });
+
+      service.scheduleCloudPush(ownerUserId, revert);
+      await vi.advanceTimersByTimeAsync(SYNC_CONFIG.DEBOUNCE_DELAY);
+
+      expect(mockSnapshotPersistence.settleCoveredTerminalPush).toHaveBeenCalled();
+      expect(queuedFocusWrite().payload.record.snapshot).toEqual(revert);
     });
 
     it('keeps restored Dock changes eligible for sync when only the local snapshot was committed', async () => {

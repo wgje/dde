@@ -103,6 +103,36 @@ export function readFocusCloseSettlementEntries(value: unknown, owner: string): 
   });
 }
 
+export interface ConfirmedTerminalSnapshot {
+  kind: 'focus-terminal-cloud-baseline';
+  schemaVersion: 1;
+  ownerUserId: string;
+  sessionId: string;
+  savedAt: string;
+  fingerprint: string;
+}
+
+export function latestTerminalSnapshotEvidence(
+  journal: unknown, ownerUserId: string, sessionId: string,
+): Pick<ConfirmedTerminalSnapshot, 'savedAt' | 'fingerprint'> | undefined {
+  if (!Array.isArray(journal)) return undefined;
+  for (let index = journal.length - 1; index >= 0; index--) {
+    const item = journal[index];
+    if (item?.schemaVersion !== 1) continue;
+    if (item.kind === 'focus-terminal-cloud-baseline' && item.ownerUserId === ownerUserId
+      && item.sessionId === sessionId && typeof item.savedAt === 'string' && Number.isFinite(Date.parse(item.savedAt))
+      && typeof item.fingerprint === 'string' && item.fingerprint.length > 0) {
+      return { savedAt: item.savedAt, fingerprint: item.fingerprint };
+    }
+    if (item.kind === 'focus-close-settlement' && (item.disposition === 'queued' || item.disposition === 'resolved')
+      && isValidFocusCloseJournalEntry(item.original, ownerUserId) && item.original.sessionId === sessionId) {
+      const snapshot = item.original.record.snapshot;
+      return { savedAt: snapshot.savedAt, fingerprint: terminalDockFingerprint(snapshot) };
+    }
+  }
+  return undefined;
+}
+
 export function terminalDockFingerprint(snapshot: DockSnapshot): string {
   return JSON.stringify({ ...snapshot, savedAt: undefined,
     session: { ...snapshot.session, focusSessionBaseUpdatedAt: undefined } }, (_key, value: unknown) => {

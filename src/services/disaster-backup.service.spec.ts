@@ -765,7 +765,16 @@ describe('DisasterBackupService', () => {
     const operationId = crypto.randomUUID();
     const journal = [{ ownerUserId: owner, sessionId, operationId, record: { ...record, id: sessionId, snapshot } }];
     const settlement = { kind: 'focus-close-settlement', schemaVersion: 1, disposition: 'resolved', original: { ...journal[0], operationId: crypto.randomUUID() } };
-    const journalWithSettlement = [...journal, settlement];
+    const laterSettlement = {
+      ...settlement,
+      original: { ...settlement.original, operationId: crypto.randomUUID(), record: {
+        ...settlement.original.record,
+        snapshot: { ...snapshot, muteWaitTone: false },
+      } },
+    };
+    const cloudBaseline = { kind: 'focus-terminal-cloud-baseline', schemaVersion: 1,
+      ownerUserId: owner, sessionId, savedAt: snapshot.savedAt, fingerprint: 'confirmed-cloud-content' };
+    const journalWithSettlement = [settlement, laterSettlement, cloudBaseline, ...journal];
     const marked = { ...snapshot, localPendingTerminalPush: pending, localFocusCloseJournal: journalWithSettlement };
     const shadowKey = PARKING_CONFIG.DOCK_SNAPSHOT_STORAGE_KEY + '.' + owner;
     if (source === 'indexeddb') await setKeyvalValue(key, marked);

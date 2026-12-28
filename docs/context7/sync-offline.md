@@ -371,8 +371,16 @@ push defers an existing journal to recovery. Verified queue or resolution eviden
 suppresses a new push for the same terminal snapshot. Settling the journal also
 resumes the latest pending edit for the same owner and session if its retry budget expired.
 The same transaction retains an inspect-only settlement with the original operation,
-snapshot and outcome so a second tab can verify that the operation was retired. A recovered
-prepared close supplies the predecessor
+snapshot and outcome so a second tab can verify that the operation was retired.
+Restart deduplication compares only the latest durable settlement for that owner and session.
+Refreshing the save timestamp or server revision alone does not create an operation.
+A later user edit can restore a value from an earlier settlement and still reach the queue.
+Clearing a pending marker verifies the exact stored snapshot and its latest evidence in one
+IndexedDB transaction. A live journal for the same session keeps the marker pending.
+The first local save after applying a newer cloud snapshot also retains the accepted cloud
+baseline so restarting between local save and queue handoff preserves a subsequent reversion.
+Backup and restore preserve the order of these records. Cloud baselines are inspect-only.
+A recovered prepared close supplies the predecessor
 for subsequent edits from the same revision. The close journal keeps its original
 operation ID.
 Export filters exact dismissed dead letters
