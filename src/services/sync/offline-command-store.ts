@@ -1,3 +1,8 @@
+import {
+  compareOfflineSyncCommandOrder,
+  type OfflineSyncCommandEnvelope,
+} from './offline-sync-command-envelope';
+
 export const OFFLINE_COMMAND_STORE_SCHEMA_VERSION = 1 as const;
 export const OFFLINE_COMMAND_STORE_DB_NAME = 'nanoflow-offline-command-store';
 export const OFFLINE_COMMAND_STORE_DB_VERSION = 2;
@@ -161,6 +166,8 @@ export interface OfflineCommandReplayUpdate {
   readonly lastSyncTimeEffect?: string;
   /** Reject the update when the stored command no longer has this status. */
   readonly expectedStatus?: OfflineCommandStoreCommandStatus;
+  /** Recheck a task's lifecycle hold in the same transaction as the sent claim. */
+  readonly requireLifecycleEligibility?: boolean;
   /** Optional quarantine evidence committed atomically with status and audit. */
   readonly quarantineEvidence?: OfflineCommandReplayQuarantineEvidence;
 }
@@ -458,6 +465,48 @@ function assertQuarantineReadback(
   return readback;
 }
 
+type OfflineTaskReplayCommand = Pick<OfflineSyncCommandEnvelope, 'operationId' | 'logicalClock' | 'deviceId'>;
+
+interface OfflineTaskReplayProjectionValue {
+  readonly taskReplayHolds?: unknown;
+  readonly taskHistoryUnverified?: unknown;
+  readonly taskHistory?: {
+    readonly checkpoint?: { readonly frontier?: unknown };
+  };
+}
+
+export function isOfflineTaskReplayHeld(
+  projection: OfflineProjectionRecord<unknown> | null | undefined,
+  commandOrOperationId: string | OfflineTaskReplayCommand,
+): boolean {
+  const value = projection?.value as OfflineTaskReplayProjectionValue | null | undefined;
+  const operationId = typeof commandOrOperationId === 'string'
+    ? commandOrOperationId : commandOrOperationId.operationId;
+  if (value?.taskHistoryUnverified === true) return true;
+  const holds = value?.taskReplayHolds;
+  if (holds !== undefined && (!Array.isArray(holds)
+    || holds.some(item => typeof item !== 'string') || holds.includes(operationId))) return true;
+
+  const frontier = value?.taskHistory?.checkpoint?.frontier;
+  if (frontier === undefined) return false;
+  if (typeof commandOrOperationId === 'string') return true;
+  if (!isReplayClock(frontier)) return true;
+  return compareOfflineSyncCommandOrder(commandOrOperationId, frontier) <= 0;
+}
+
+function isReplayClock(value: unknown): value is OfflineTaskReplayCommand {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Record<string, unknown>;
+  const clock = candidate['logicalClock'];
+  if (!clock || typeof clock !== 'object') return false;
+  const physicalMs = (clock as Record<string, unknown>)['physicalMs'];
+  const logical = (clock as Record<string, unknown>)['logical'];
+  return typeof candidate['deviceId'] === 'string' && candidate['deviceId'].length > 0
+    && typeof candidate['operationId'] === 'string' && candidate['operationId'].length > 0
+    && typeof physicalMs === 'number' && Number.isSafeInteger(physicalMs)
+    && typeof logical === 'number' && Number.isSafeInteger(logical);
+}
+
 function matchesExpectedStatus(
   record: OfflineCommandRecord<unknown>,
   update: OfflineCommandReplayUpdate,
@@ -689,6 +738,7 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
     const quarantine = toReplayQuarantineRecord(update, this.idFactory);
     const names: string[] = [OFFLINE_COMMAND_STORE_NAMES.commands, OFFLINE_COMMAND_STORE_NAMES.audits];
     if (quarantine) names.push(OFFLINE_COMMAND_STORE_NAMES.quarantine);
+    if (update.requireLifecycleEligibility) names.push(OFFLINE_COMMAND_STORE_NAMES.projections);
     const transaction = db.transaction(names, 'readwrite');
     const completion = transactionToPromise(transaction);
     const commandStore = transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.commands);
@@ -698,6 +748,17 @@ export class IndexedDbOfflineCommandStore implements OfflineCommandStore {
       if (!current || current.ownerUserId !== update.ownerUserId || !matchesExpectedStatus(current, update)) {
         await completion;
         return null;
+      }
+      if (update.requireLifecycleEligibility && current.entityType === 'task') {
+        const key = createOfflineProjectionKey(current.ownerUserId, current.entityType, current.entityId);
+        const projection = await requestToPromise<OfflineProjectionRecord | undefined>(
+          transaction.objectStore(OFFLINE_COMMAND_STORE_NAMES.projections).get(key),
+        );
+        assertStoredProjectionOwner(projection, current.ownerUserId);
+        if (isOfflineTaskReplayHeld(projection, current.command as OfflineTaskReplayCommand)) {
+          await completion;
+          return null;
+        }
       }
       const updated = applyReplayUpdate(current, update, this.now());
       commandStore.put(updated);
@@ -1093,6 +1154,12 @@ export class LocalStorageOfflineCommandStore implements OfflineCommandStore {
       if (index < 0) return null;
       const current = envelope.commands[index] as OfflineCommandRecord<TCommand>;
       if (current.ownerUserId !== update.ownerUserId || !matchesExpectedStatus(current, update)) return null;
+      if (update.requireLifecycleEligibility && current.entityType === 'task') {
+        const key = createOfflineProjectionKey(current.ownerUserId, current.entityType, current.entityId);
+        const projection = envelope.projections.find(item => item.key === key);
+        assertStoredProjectionOwner(projection, current.ownerUserId);
+        if (isOfflineTaskReplayHeld(projection, current.command as OfflineTaskReplayCommand)) return null;
+      }
       const updated = applyReplayUpdate(current, update, this.now());
       const quarantine = toReplayQuarantineRecord(update, this.idFactory);
       const commands = envelope.commands.slice();

@@ -1,5 +1,5 @@
-import { compareOfflineSyncCommandOrder } from './offline-sync-command-envelope';
-import type { OfflineSyncFieldVersion } from './offline-sync-reconcile-policy';
+import { compareOfflineSyncCommandOrder, type JsonObject } from './offline-sync-command-envelope';
+import type { OfflineSyncFieldVersion, OfflineSyncProjectionState } from './offline-sync-reconcile-policy';
 import type { OfflineCommandStore } from './offline-command-store';
 
 export interface OfflineSyncRemoteProjectionRow {
@@ -28,6 +28,9 @@ export interface ApplyOfflineSyncProjectionPullResult {
 }
 
 interface CanonicalProjectionValue {
+  readonly taskReplayHolds?: unknown;
+  readonly taskHistoryUnverified?: unknown;
+  readonly taskHistory?: OfflineSyncProjectionState['taskHistory'];
   readonly fields: Record<string, unknown>;
   readonly fieldVersions: Record<string, OfflineSyncFieldVersion>;
   readonly tombstone?: OfflineSyncFieldVersion;
@@ -111,7 +114,7 @@ export async function applyOfflineSyncProjectionPull(
             ownerUserId: input.ownerUserId,
             entityType: rowToMerge.entityType,
             entityId: rowToMerge.entityId,
-            value: merged.value,
+            value: preserveLocalLifecycleHolds(current?.value, merged.value),
             version: current ? current.version + 1 : rowToMerge.version ?? 1,
             updatedAt: latestTimestamp(current?.updatedAt, rowToMerge.updatedAt),
             tombstone: merged.value.tombstone !== undefined,
@@ -131,6 +134,47 @@ export async function applyOfflineSyncProjectionPull(
   return { applied, skipped };
 }
 
+function preserveLocalLifecycleHolds(
+  current: CanonicalProjectionValue | undefined,
+  merged: CanonicalProjectionValue,
+): CanonicalProjectionValue {
+  const checkpoint = createTaskCheckpoint(merged);
+  const replayHolds = current?.taskReplayHolds === undefined
+    ? {} : { taskReplayHolds: current.taskReplayHolds };
+  if (checkpoint) {
+    // A complete versioned projection is a forward-only checkpoint. Older
+    // command operations remain held by their HLC and stay inspectable.
+    return { ...merged, taskHistory: checkpoint, ...replayHolds };
+  }
+  return {
+    ...merged,
+    ...replayHolds,
+    ...(current?.taskHistory === undefined ? {} : { taskHistory: current.taskHistory }),
+    ...(current?.taskHistoryUnverified === true || current?.taskHistory !== undefined
+      || merged.tombstone !== undefined || merged.restoreVersion !== undefined
+      ? { taskHistoryUnverified: true } : {}),
+  };
+}
+
+function createTaskCheckpoint(
+  merged: CanonicalProjectionValue,
+): OfflineSyncProjectionState['taskHistory'] | undefined {
+  const versions = Object.values(merged.fieldVersions);
+  if (Object.keys(merged.fields).some(field => merged.fieldVersions[field] === undefined)) return undefined;
+  if (merged.tombstone) versions.push(merged.tombstone);
+  if (merged.restoreVersion) versions.push(merged.restoreVersion);
+  if (versions.length === 0) return undefined;
+  const frontier = versions.reduce((latest, version) =>
+    compareVersions(version, latest) > 0 ? version : latest);
+  return {
+    operationIds: [],
+    checkpoint: {
+      fields: merged.fields as JsonObject,
+      fieldVersions: merged.fieldVersions,
+      frontier,
+    },
+  };
+}
 function normalizeRemoteProjectionRow(
   row: OfflineSyncRemoteProjectionRow,
   ownerUserId: string,

@@ -1,5 +1,7 @@
 import {
   OFFLINE_COMMAND_STORE_SCHEMA_VERSION,
+  createOfflineProjectionKey,
+  isOfflineTaskReplayHeld,
   type OfflineAuditRecord,
   type OfflineCommandRecord,
   type OfflineCommandReplayQuarantineEvidence,
@@ -81,7 +83,14 @@ export class OfflineSyncCommandReplayProcessor {
 
     while (this.isCurrent()) {
       const record = frontier.takeReady();
-      if (!record || !await this.replayOne(record, frontier, result, replayOptions)) break;
+      if (!record) break;
+      if (record.status === 'pending' && record.entityType === 'task') {
+        const key = createOfflineProjectionKey(record.ownerUserId, record.entityType, record.entityId);
+        const projection = await this.options.store.getProjection(record.ownerUserId, key);
+        if (!this.isCurrent()) break;
+        if (isOfflineTaskReplayHeld(projection, record.command)) continue;
+      }
+      if (!await this.replayOne(record, frontier, result, replayOptions)) break;
     }
     return result;
   }
@@ -400,6 +409,7 @@ export class OfflineSyncCommandReplayProcessor {
         operationId: record.operationId,
         status: 'sent',
         expectedStatus: record.status,
+        requireLifecycleEligibility: record.entityType === 'task',
         updatedAt: this.now(),
       });
       return this.matchesRecordIdentity(record, claimed, 'sent');
