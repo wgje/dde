@@ -687,6 +687,9 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   'c8e91ca59d46c71aa2830caf5acaab31863475fe53ca0610210051cde1b32a12',
   // 20261211030000: pinned connection argument replacement plus helper/domain ACL guards in the offline domain trigger.
   'ee4a7f8d278a18a24472b1a9071d922a6a935b1853d667404f72112a4e77a355',
+  // 20261229010000: exact body/config patches for delete audit context and ordered task restore dispatch.
+  '291b083f82ef8ab72b43fd9c3235f05ad8bf09b6228234d0e2cd97688eac139e',
+  '907580140596912536eac5398d58f009e3bf22a737fa3234ba22865c23f16879',
   // 20261212093854: exact preimage-gated JSONB-null patch of task-structure legacy bodies.
   '646c3bbaad544aa23054ba01fcdc5f9033642e085bcb026913a2eb213c5498de',
   // 20261225170000: exact preimage-gated Focus payload forwarding in the offline trigger.

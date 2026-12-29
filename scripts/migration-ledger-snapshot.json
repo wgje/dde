@@ -1,7 +1,7 @@
 {
   "format": "SUPABASE_SCHEMA_MIGRATIONS_V1",
   "source": "mcp__supabase.execute_sql",
-  "capturedAtUtc": "2026-12-16T10:41:44.972018+00:00",
+  "capturedAtUtc": "2026-12-29T03:27:28.841Z",
   "projectRef": "fkhihclpghmmtbbywvoj",
   "sourceGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
   "query": "Read-only MCP schema_migrations count and statement fingerprints after the 20261212093854 task-structure parking NULL migration.",
@@ -1021,18 +1021,78 @@
     {
       "version": "20261216104035",
       "name": "widget_summary_binding_finalize"
+    },
+    {
+      "version": "20261217043912",
+      "name": "task_metadata_null_equivalence_20261217040000"
+    },
+    {
+      "version": "20261217132257",
+      "name": "widget_focus_action_receipt_atomicity"
+    },
+    {
+      "version": "20261218063350",
+      "name": "20261217010000_widget_focus_action_receipt_atomicity"
+    },
+    {
+      "version": "20261218063352",
+      "name": "20261217150000_widget_focus_action_transaction_boundary"
+    },
+    {
+      "version": "20261218063354",
+      "name": "20261218120000_widget_focus_action_task_actionability"
+    },
+    {
+      "version": "20261220024859",
+      "name": "widget_focus_action_wait_expected_minutes"
+    },
+    {
+      "version": "20261220131257",
+      "name": "widget_focus_session_lifecycle_selection"
+    },
+    {
+      "version": "20261222192232",
+      "name": "widget_action_canonical_ack"
+    },
+    {
+      "version": "20261222234440",
+      "name": "widget_focus_action_session_identity_fence"
+    },
+    {
+      "version": "20261225061104",
+      "name": "widget_focus_open_session_index"
+    },
+    {
+      "version": "20261225084200",
+      "name": "widget_focus_receipt_scope_proof"
+    },
+    {
+      "version": "20261226031616",
+      "name": "widget_focus_session_base_revision"
+    },
+    {
+      "version": "20261226035127",
+      "name": "widget_focus_offline_revision_and_retry"
+    },
+    {
+      "version": "20261227151457",
+      "name": "widget_summary_push_token_atomic_finalize"
+    },
+    {
+      "version": "20261228013420",
+      "name": "widget_operational_retention_instances"
     }
   ],
-  "rowCount": 254,
-  "canonicalRowsSha256": "4816675C1B5A535658B5B4771F71E9C339C827981E605DC8061C2398C2163742",
+  "rowCount": 269,
+  "canonicalRowsSha256": "28E59A1767CCEC5654D125D1EC299B2AB0EB0C53E1683632FD61706DB07C19DA",
   "expectedGitSha": "78e9166894746619ed4548502533dd470af6bb8d",
   "maxAgeSeconds": 86400,
   "sourceEvidence": {
     "tool": "mcp__supabase.execute_sql",
-    "queryId": "direct-mcp-ledger-readback-widget-summary-binding-applied-20261216",
-    "query": "Read-only mcp__supabase.execute_sql ledger count, ordered rows, full ledger content MD5, and finalize-row statement digests after root apply.",
-    "resultRowCount": 254,
-    "captureMethod": "Direct read-only MCP readback observed 254 production ledger rows after root applied widget_summary_binding_finalize. The 253-row prefix ledgerContentMd5 matched the pre-apply snapshot exactly; the server-assigned row 20261216104035 matched name, one joined-LF source digest 40b7..., and unchanged widget identity digests. Canonical rows digest was recomputed locally.",
+    "queryId": "direct-mcp-ledger-readback-offline-lifecycle-20261229",
+    "query": "select clock_timestamp() as captured_at, count(*)::int as row_count,\n   jsonb_agg(jsonb_build_object('version', version, 'name', name) order by version, name) as rows\n   from supabase_migrations.schema_migrations",
+    "resultRowCount": 269,
+    "captureMethod": "Official Supabase MCP read-only schema_migrations readback observed 269 production rows. Existing 254 rows and their statement fingerprints were retained; 15 missing version/name rows were appended. Canonical rows digest was recomputed locally.",
     "ledgerContentMd5": "f9759cbd09f29a95d18ea007f22d8ce8",
     "prefixLedgerContentMd5": "e6faeb4e757d2b54bf3c0fe52a7220d8",
     "readbackReceipt": "docs/audits/2026-12-16-widget-summary-binding-finalize-production-receipt.json",
@@ -1664,7 +1724,74 @@
         "canonicalRowsSha256": "BB58C7F64E2B2BD12DF7234FF5D987EF7960C66C8F55BA06D51EEE11A46D2788",
         "ledgerContentMd5": "e6faeb4e757d2b54bf3c0fe52a7220d8"
       }
-    ]
+    ],
+    "capturedServerClockUtc": "2026-12-29T03:27:28.841Z",
+    "priorRowCount": 254,
+    "addedRows": [
+      {
+        "version": "20261217043912",
+        "name": "task_metadata_null_equivalence_20261217040000"
+      },
+      {
+        "version": "20261217132257",
+        "name": "widget_focus_action_receipt_atomicity"
+      },
+      {
+        "version": "20261218063350",
+        "name": "20261217010000_widget_focus_action_receipt_atomicity"
+      },
+      {
+        "version": "20261218063352",
+        "name": "20261217150000_widget_focus_action_transaction_boundary"
+      },
+      {
+        "version": "20261218063354",
+        "name": "20261218120000_widget_focus_action_task_actionability"
+      },
+      {
+        "version": "20261220024859",
+        "name": "widget_focus_action_wait_expected_minutes"
+      },
+      {
+        "version": "20261220131257",
+        "name": "widget_focus_session_lifecycle_selection"
+      },
+      {
+        "version": "20261222192232",
+        "name": "widget_action_canonical_ack"
+      },
+      {
+        "version": "20261222234440",
+        "name": "widget_focus_action_session_identity_fence"
+      },
+      {
+        "version": "20261225061104",
+        "name": "widget_focus_open_session_index"
+      },
+      {
+        "version": "20261225084200",
+        "name": "widget_focus_receipt_scope_proof"
+      },
+      {
+        "version": "20261226031616",
+        "name": "widget_focus_session_base_revision"
+      },
+      {
+        "version": "20261226035127",
+        "name": "widget_focus_offline_revision_and_retry"
+      },
+      {
+        "version": "20261227151457",
+        "name": "widget_summary_push_token_atomic_finalize"
+      },
+      {
+        "version": "20261228013420",
+        "name": "widget_operational_retention_instances"
+      }
+    ],
+    "currentUnappliedLocalMigrations": 98,
+    "unexplainedProductionRows": 0,
+    "staleSnapshot": false
   },
   "statementDigests": [
     {
@@ -5652,6 +5779,160 @@
         "40b7a77e81713de5b1d58f1a781182af50f8a3eaa8cbe6f1081de817b7fdf607"
       ],
       "statements_pg_array_sha256": "6f3515e967235a0dc32aff2add927b685262f6c31f91b280433e891a775340a9"
+    },
+    {
+      "version": "20261217043912",
+      "name": "task_metadata_null_equivalence_20261217040000",
+      "statement_md5": "20d81e63cfebcba3e69c1e6b5a69557b",
+      "statement_count": 1,
+      "joined_lf_sha256": "11240f66f41bb09bac8b54e0a38aafd643158d880258de226991a1510dd7ac4f",
+      "statement_sha256s": [
+        "11240f66f41bb09bac8b54e0a38aafd643158d880258de226991a1510dd7ac4f"
+      ]
+    },
+    {
+      "version": "20261217132257",
+      "name": "widget_focus_action_receipt_atomicity",
+      "statement_md5": "a1f6365e83e9b50184e906db4cfa0fed",
+      "statement_count": 1,
+      "joined_lf_sha256": "54deb39740714d0dd0ca71a9b6b9e5ec30ff20d811d3af05340eb3e13792452d",
+      "statement_sha256s": [
+        "54deb39740714d0dd0ca71a9b6b9e5ec30ff20d811d3af05340eb3e13792452d"
+      ]
+    },
+    {
+      "version": "20261218063350",
+      "name": "20261217010000_widget_focus_action_receipt_atomicity",
+      "statement_md5": "a1f6365e83e9b50184e906db4cfa0fed",
+      "statement_count": 1,
+      "joined_lf_sha256": "54deb39740714d0dd0ca71a9b6b9e5ec30ff20d811d3af05340eb3e13792452d",
+      "statement_sha256s": [
+        "54deb39740714d0dd0ca71a9b6b9e5ec30ff20d811d3af05340eb3e13792452d"
+      ]
+    },
+    {
+      "version": "20261218063352",
+      "name": "20261217150000_widget_focus_action_transaction_boundary",
+      "statement_md5": "2f87ff103a609b11f11868a5bfd798f6",
+      "statement_count": 1,
+      "joined_lf_sha256": "1f69c6ec0f8bfc9126241d4921e5e2ff96dc1c8f07bf58e377686c79342904d3",
+      "statement_sha256s": [
+        "1f69c6ec0f8bfc9126241d4921e5e2ff96dc1c8f07bf58e377686c79342904d3"
+      ]
+    },
+    {
+      "version": "20261218063354",
+      "name": "20261218120000_widget_focus_action_task_actionability",
+      "statement_md5": "4213ef92be132d01890217cdb0f46289",
+      "statement_count": 1,
+      "joined_lf_sha256": "e2fae0619f9ff7f68cd851b9548bca28f0b7e1e12d93b7e97dc5257020761115",
+      "statement_sha256s": [
+        "e2fae0619f9ff7f68cd851b9548bca28f0b7e1e12d93b7e97dc5257020761115"
+      ]
+    },
+    {
+      "version": "20261220024859",
+      "name": "widget_focus_action_wait_expected_minutes",
+      "statement_md5": "b7b3df9d3b2de5f14572f396a3a98234",
+      "statement_count": 1,
+      "joined_lf_sha256": "49c81cb72f4127454431da971f2ced646ef07bc27e699b3dc9dbe5360c3a6f10",
+      "statement_sha256s": [
+        "49c81cb72f4127454431da971f2ced646ef07bc27e699b3dc9dbe5360c3a6f10"
+      ]
+    },
+    {
+      "version": "20261220131257",
+      "name": "widget_focus_session_lifecycle_selection",
+      "statement_md5": "c5693442b495da6e58d2b9cc9c6ed760",
+      "statement_count": 1,
+      "joined_lf_sha256": "bc9b3e076e939c28e2d326fbb7598301ecb2fc43536ab04b9e5377dc5018abcd",
+      "statement_sha256s": [
+        "bc9b3e076e939c28e2d326fbb7598301ecb2fc43536ab04b9e5377dc5018abcd"
+      ]
+    },
+    {
+      "version": "20261222192232",
+      "name": "widget_action_canonical_ack",
+      "statement_md5": "8d4048fa2707c56acf913e4ede3baad5",
+      "statement_count": 1,
+      "joined_lf_sha256": "e6e8a5235440f93519ae6a7541d6ae58a630bac84520edc7d22ccf761766ec76",
+      "statement_sha256s": [
+        "e6e8a5235440f93519ae6a7541d6ae58a630bac84520edc7d22ccf761766ec76"
+      ]
+    },
+    {
+      "version": "20261222234440",
+      "name": "widget_focus_action_session_identity_fence",
+      "statement_md5": "9eeaaa16ad8b4f92ed6c9203417c835a",
+      "statement_count": 1,
+      "joined_lf_sha256": "a36a5f73c68d8755727097d86d6543dea48ec124e0f43c4184b1c81a159337d6",
+      "statement_sha256s": [
+        "a36a5f73c68d8755727097d86d6543dea48ec124e0f43c4184b1c81a159337d6"
+      ]
+    },
+    {
+      "version": "20261225061104",
+      "name": "widget_focus_open_session_index",
+      "statement_md5": "d1e5cedb6b4a084023c8b6a700952082",
+      "statement_count": 1,
+      "joined_lf_sha256": "5c403ebb94f50f8bd538673707cad8520e483d3659c044f2d4e2687606054d45",
+      "statement_sha256s": [
+        "5c403ebb94f50f8bd538673707cad8520e483d3659c044f2d4e2687606054d45"
+      ]
+    },
+    {
+      "version": "20261225084200",
+      "name": "widget_focus_receipt_scope_proof",
+      "statement_md5": "d29fb5804a859793a72a943304efa29d",
+      "statement_count": 1,
+      "joined_lf_sha256": "82d050fdebf9890e7cf8c0e74c8ff9fa0d49c53e94a52bbaf0d75bceb828b257",
+      "statement_sha256s": [
+        "82d050fdebf9890e7cf8c0e74c8ff9fa0d49c53e94a52bbaf0d75bceb828b257"
+      ]
+    },
+    {
+      "version": "20261226031616",
+      "name": "widget_focus_session_base_revision",
+      "statement_count": 1,
+      "statement_md5": "53fad62ca0fed11b0fcce353095a72dc",
+      "joined_lf_sha256": "c67757b92828117e60e4e32bdba99982500fdecda87a3ef6310b8565eb3871d5",
+      "statement_sha256s": [
+        "c67757b92828117e60e4e32bdba99982500fdecda87a3ef6310b8565eb3871d5"
+      ],
+      "statements_pg_array_sha256": "b1cbc8fdf57ed9ce3326aaf35abe6ebfb5713cff0463dbd52ed657e75d847c8a"
+    },
+    {
+      "version": "20261226035127",
+      "name": "widget_focus_offline_revision_and_retry",
+      "statement_count": 1,
+      "statement_md5": "619a591701ff76b58117500fe9e9e7f3",
+      "joined_lf_sha256": "f603727bd77df77148206abdc714165d804561588523dcfafbe8615bdddce1cf",
+      "statement_sha256s": [
+        "f603727bd77df77148206abdc714165d804561588523dcfafbe8615bdddce1cf"
+      ],
+      "statements_pg_array_sha256": "fea6478a159478323f00699a1e404b45936b7ac67a3cf12fd535a4bdf440b973"
+    },
+    {
+      "version": "20261227151457",
+      "name": "widget_summary_push_token_atomic_finalize",
+      "statement_count": 1,
+      "statement_md5": "8c34c71af2304633c57c2eb399613a53",
+      "joined_lf_sha256": "514ead11a6ca3970c8f6444dcc97b2f72d762aba396f41f1ce0d509f3f2dd4b3",
+      "statement_sha256s": [
+        "514ead11a6ca3970c8f6444dcc97b2f72d762aba396f41f1ce0d509f3f2dd4b3"
+      ],
+      "statements_pg_array_sha256": "1f442305d3d2963aafe29bd951a1fa5ce913b39236db293158e8ca12367d2d85"
+    },
+    {
+      "version": "20261228013420",
+      "name": "widget_operational_retention_instances",
+      "statement_count": 1,
+      "statement_md5": "f9b88332584a13f5763f36445a3d9627",
+      "joined_lf_sha256": "e5799df7fb872a49978a18796c58acacfc7efa566b3e57a807d2f6d6faba1188",
+      "statement_sha256s": [
+        "e5799df7fb872a49978a18796c58acacfc7efa566b3e57a807d2f6d6faba1188"
+      ],
+      "statements_pg_array_sha256": "0891e1e3354e177cceb4638b16e98adc986189f307df680cefb8045abcd63f5f"
     }
   ]
 }

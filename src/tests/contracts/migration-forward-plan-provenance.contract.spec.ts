@@ -269,7 +269,9 @@ describe('2026-12-01 migration forward-plan provenance', () => {
       candidate.version === '20261217132257');
     expect(entry).toBeDefined();
     const identity = { version: entry.version, name: entry.name };
-    const rows = [...currentSnapshot.rows, identity];
+    const rows = currentSnapshot.rows.some((row: { version: string; name: string }) => row.version === identity.version && row.name === identity.name)
+      ? currentSnapshot.rows
+      : [...currentSnapshot.rows, identity];
     const archiveRoot = mkdtempSync(path.join(tmpdir(), 'nanoflow-ledger-archive-'));
     const fixturePath = path.join(archiveRoot, 'ledger.json');
     const aliasesPath = path.join(archiveRoot, 'aliases.json');
@@ -280,7 +282,7 @@ describe('2026-12-01 migration forward-plan provenance', () => {
         rowCount: rows.length,
         canonicalRowsSha256: guard.canonicalRowsSha256(rows),
         sourceEvidence: { ...currentSnapshot.sourceEvidence, resultRowCount: rows.length },
-        statementDigests: [...currentSnapshot.statementDigests, {
+        statementDigests: [ ...currentSnapshot.statementDigests.filter((digest: { version: string; name: string }) => digest.version !== identity.version || digest.name !== identity.name), {
           ...identity, statement_count: 1, joined_lf_sha256: statementSha256,
         }],
       }));

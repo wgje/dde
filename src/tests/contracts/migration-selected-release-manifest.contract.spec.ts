@@ -182,22 +182,23 @@ describe('selected Widget hold release manifest', () => {
     });
   });
 
-  it('preserves the historical hold baseline and binds the refreshed 254-row post-apply ledger', () => {
+  it('preserves the historical hold baseline and binds the refreshed production ledger', () => {
     expect(manifest.baseLedger.path).toBe('scripts/migration-ledger-snapshot.json');
     expect(manifest.baseLedger.rowCount).toBe(248);
     expect(manifest.baseLedger.maxVersion).toBe('20261212093854');
     expect(manifest.baseLedger.canonicalRowsSha256).toBe('75DE40B0974439A1C305F5D925B67D4A8D23EF78AA97F2B45A1FFA2D4BABFC19');
     expect(manifest.targetProjectRef).toBe(aliases.expectedProjectRef);
     expect(manifest.targetProjectRef).toBe(ledger.projectRef);
-    expect(ledger.rowCount).toBe(254);
-    expect(ledger.rows).toHaveLength(254);
-    expect(ledger.statementDigests).toHaveLength(254);
+    expect(ledger.rowCount).toBe(269);
+    expect(ledger.rows).toHaveLength(269);
+    expect(ledger.statementDigests).toHaveLength(269);
     expect(ledger.sourceGitSha).toBe('78e9166894746619ed4548502533dd470af6bb8d');
     expect(ledger.expectedGitSha).toBe(ledger.sourceGitSha);
     expect(aliases.expectedGitSha).toBe(ledger.expectedGitSha);
-    expect(ledger.canonicalRowsSha256).toBe('4816675C1B5A535658B5B4771F71E9C339C827981E605DC8061C2398C2163742');
-    expect(ledger.rows.at(-1)).toEqual({ version: '20261216104035', name: 'widget_summary_binding_finalize' });
-    expect(ledger.capturedAtUtc).toBe('2026-12-16T10:41:44.972018+00:00');
+    expect(ledger.canonicalRowsSha256).toBe('28E59A1767CCEC5654D125D1EC299B2AB0EB0C53E1683632FD61706DB07C19DA');
+    expect(ledger.rows[253]).toEqual({ version: '20261216104035', name: 'widget_summary_binding_finalize' });
+    expect(ledger.rows.at(-1)).toEqual({ version: '20261228013420', name: 'widget_operational_retention_instances' });
+    expect(ledger.capturedAtUtc).toBe('2026-12-29T03:27:28.841Z');
     expect(ledger.sourceEvidence).toMatchObject({
       previousSnapshot: {
         sourceGitSha: '78e9166894746619ed4548502533dd470af6bb8d',
@@ -288,7 +289,6 @@ describe('selected Widget hold release manifest', () => {
     expect(result.errors).toEqual(unapplied);
     const unappliedIdentities = unapplied.map((error: string) => error.split(':').slice(1, 3).join(':'));
     const followUpIdentities = [
-      '20261220131257:widget_focus_session_lifecycle_selection',
       '20261225130000:black_box_updated_at_write_invariant',
       '20261225140000:widget_push_token_cleanup_fence',
       '20261225150000:widget_focus_notify_semantic_change',
@@ -304,6 +304,7 @@ describe('selected Widget hold release manifest', () => {
       '20261228050000:widget_focus_notify_expected_minutes',
       '20261228055000:widget_notify_delivery_receipt',
       '20261228060000:widget_notify_durable_outbox',
+      '20261229010000:sync_task_projection_ordered_shadow_history',
     ];
     expect(unappliedIdentities).toEqual(expect.arrayContaining(followUpIdentities));
     expect(unappliedIdentities.filter((identity: string) => !followUpIdentities.includes(identity))).toHaveLength(88);
@@ -311,7 +312,7 @@ describe('selected Widget hold release manifest', () => {
       expect(unapplied.some((error: string) => error.includes(`${migration.version}:${migration.name}`))).toBe(false);
     }
     expect(unapplied.some((error: string) => error.includes('20261216010000:widget_summary_binding_finalize'))).toBe(false);
-    expect(result.report.ledgerSnapshot.rowCount).toBe(254);
+    expect(result.report.ledgerSnapshot.rowCount).toBe(269);
   });
 
   it('carries pre/post assertions, Edge order and rollback boundaries', () => {

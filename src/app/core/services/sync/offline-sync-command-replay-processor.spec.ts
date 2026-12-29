@@ -3,6 +3,7 @@ import { IDBFactory } from 'fake-indexeddb';
 import { createOfflineSyncCommand, type OfflineSyncCommandEnvelope } from '../../../../services/sync/offline-sync-command-envelope';
 import { IndexedDbOfflineCommandStore, type OfflineCommandRecord } from '../../../../services/sync/offline-command-store';
 import { OfflineSyncCommandCoordinator } from '../../../../services/sync/offline-sync-command-coordinator';
+import { applyOfflineSyncProjectionPull } from '../../../../services/sync/offline-sync-projection-pull';
 import { createOfflineSyncCommandRpcDispatchers, createOfflineSyncCommandEnvelopeDispatchers, reconcileOfflineSyncCommandReceipt, type OfflineSyncCommandRpcReplayClient } from './offline-sync-command-replay-adapter';
 import { OfflineSyncCommandReplayProcessor } from './offline-sync-command-replay-processor';
 import type { RetryOperationHandler } from './retry-queue.types';
@@ -38,6 +39,52 @@ function dependencyCommand(
   });
 }
 describe('offline-sync-command-replay-processor', () => {
+  it('holds a buffered edit after a late delete changes its lifecycle eligibility before send', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-late-delete' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const edit = command('late-edit', 'task.update');
+    const capture = (operationId: string, kind: 'task.create' | 'task.delete' | 'task.update' | 'task.restore', clock: number) =>
+      coordinator.commitEnvelope(createOfflineSyncCommand({
+        ...edit, operationId, command: kind, nowMs: clock, logicalClock: { physicalMs: clock, logical: 0 },
+        normalizedResultPatch: kind === 'task.create' ? { content: 'before' }
+          : kind === 'task.update' ? { content: 'offline' } : {},
+      }));
+    await capture('initial', 'task.create', 100);
+    await store.updateReplayResult({ ownerUserId: edit.ownerUserId, operationId: 'initial', status: 'acked' });
+    await capture(edit.operationId, 'task.update', 250);
+    await capture('restore', 'task.restore', 300);
+    await store.updateReplayResult({ ownerUserId: edit.ownerUserId, operationId: 'restore', status: 'acked' });
+    const update = store.updateReplayResult.bind(store);
+    vi.spyOn(store, 'updateReplayResult').mockImplementation(async request => {
+      if (request.operationId === edit.operationId && request.status === 'sent') await capture('delete', 'task.delete', 200);
+      return await update(request);
+    });
+    const send = vi.fn().mockResolvedValue({ success: true });
+    const processor = new OfflineSyncCommandReplayProcessor({
+      store, ownerUserId: edit.ownerUserId, handler: handler(), replayOptions: { commands: { 'task.update': send } },
+    });
+
+    await processor.drain();
+    expect(send).not.toHaveBeenCalled();
+    expect(await store.getCommand(edit.ownerUserId, edit.operationId)).toMatchObject({ status: 'pending' });
+    expect(await store.listConflictEvidence(edit.ownerUserId)).toContainEqual(expect.objectContaining({
+      losingOperationId: edit.operationId, winningOperationId: 'delete',
+    }));
+
+    const unrelated = command('independent-after-hold', 'task.update');
+    await coordinator.commitEnvelope(unrelated);
+    await applyOfflineSyncProjectionPull({
+      ownerUserId: edit.ownerUserId, store,
+      rows: [{ ownerUserId: edit.ownerUserId, entityType: 'task', entityId: edit.entityId,
+        fields: { title: 'remotely edited' },
+        fieldVersions: { title: { physicalMs: 400, logical: 0, deviceId: 'device-remote', operationId: 'remote-title' } },
+        updatedAt: '2026-12-29T00:00:00.000Z' }],
+    });
+    await processor.drain();
+    expect(send.mock.calls.map(([envelope]) => envelope.operationId)).toEqual([unrelated.operationId]);
+    expect(await store.getCommand(edit.ownerUserId, edit.operationId)).toMatchObject({ status: 'pending' });
+  });
+
   it('quarantines remotely accepted commands whose domain apply did not succeed', async () => {
     const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'replay-processor-domain-reject-test' });
     const coordinator = new OfflineSyncCommandCoordinator({ store });

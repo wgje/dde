@@ -26,6 +26,19 @@ export interface OfflineSyncProjectionState {
   readonly fields: JsonObject;
   readonly fieldVersions: Readonly<Record<string, OfflineSyncFieldVersion>>;
   readonly tombstone?: OfflineSyncTombstone;
+  /** An edit in a witnessed deletion interval must not dispatch as a new cloud write. */
+  readonly taskReplayHolds?: readonly string[];
+  readonly taskHistoryUnverified?: boolean;
+  /** Operation suffix anchored by a locally witnessed task creation. */
+  readonly taskHistory?: {
+    readonly creationId?: string;
+    readonly checkpoint?: {
+      readonly fields: JsonObject;
+      readonly fieldVersions: Readonly<Record<string, OfflineSyncFieldVersion>>;
+      readonly frontier: OfflineSyncFieldVersion;
+    };
+    readonly operationIds: readonly string[];
+  };
   /** Lifecycle order stays available even when restore changes no fields. */
   readonly restoreVersion?: OfflineSyncFieldVersion;
 }
@@ -51,6 +64,7 @@ export interface OfflineSyncReconcileResult {
   readonly appliedFields: readonly string[];
   readonly applied: boolean;
   readonly evidence: readonly OfflineSyncConflictEvidence[];
+  readonly historyIncomplete?: boolean;
 }
 
 function commandVersion(command: OfflineSyncCommandEnvelope): OfflineSyncFieldVersion {
@@ -204,6 +218,7 @@ interface FieldPatchResult {
   readonly fieldVersions: Record<string, OfflineSyncFieldVersion>;
   readonly appliedFields: readonly string[];
   readonly evidence: readonly OfflineSyncConflictEvidence[];
+  readonly historyIncomplete?: boolean;
 }
 
 function applyFieldPatch(
@@ -250,6 +265,21 @@ function applyFieldPatch(
   return { fields, fieldVersions, appliedFields, evidence };
 }
 
+/** Replay a complete command suffix against its checkpoint in business order. */
+export function replayOfflineSyncProjection(
+  checkpoint: OfflineSyncProjectionState,
+  commands: readonly OfflineSyncCommandEnvelope[],
+): Pick<OfflineSyncReconcileResult, 'state' | 'evidence'> {
+  let state = checkpoint;
+  const evidence: OfflineSyncConflictEvidence[] = [];
+  for (const command of [...commands].sort(compareOfflineSyncCommandOrder)) {
+    const result = reconcileOfflineSyncCommand(state, command);
+    state = result.state;
+    for (const item of result.evidence) evidence.push(item);
+  }
+  return { state, evidence };
+}
+
 export function reconcileOfflineSyncCommand(
   current: OfflineSyncProjectionState,
   command: OfflineSyncCommandEnvelope,
@@ -287,6 +317,8 @@ export function reconcileOfflineSyncCommand(
     : [];
   return {
     state: {
+      ...(current.taskReplayHolds === undefined ? {} : { taskReplayHolds: current.taskReplayHolds }),
+      ...(current.taskHistoryUnverified === undefined ? {} : { taskHistoryUnverified: current.taskHistoryUnverified }),
       fields: patch.fields,
       fieldVersions: patch.fieldVersions,
       ...(restoring ? { restoreVersion: incomingVersion } : current.restoreVersion

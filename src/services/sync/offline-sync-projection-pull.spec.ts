@@ -454,4 +454,40 @@ describe('offline-sync-projection-pull', () => {
       reason: expect.stringContaining('invalid-updated-at'),
     })]);
   });
-});
+  it('holds an incomplete lifecycle pull and clears it with a complete checkpoint', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'projection-lifecycle-checkpoint-release' });
+    const key = 'owner-1:projection:task:task-1';
+    await store.putProjection({
+      key, ownerUserId: 'owner-1', entityType: 'task', entityId: 'task-1',
+      value: {
+        fields: { content: 'legacy local content' }, fieldVersions: {},
+        taskHistory: { creationId: 'creation', operationIds: ['creation'] },
+      },
+      version: 1, updatedAt: '2026-11-14T00:00:02.000Z', tombstone: false,
+    });
+
+    await applyOfflineSyncProjectionPull({ ownerUserId: 'owner-1', store, rows: [{
+      ownerUserId: 'owner-1', entityType: 'task', entityId: 'task-1',
+      fields: { content: 'legacy local content' }, fieldVersions: {},
+      tombstone: version(200, 'remote-delete', 'remote-device'),
+      updatedAt: '2026-11-14T00:00:03.000Z',
+    }] });
+    const held = await store.getProjection<Record<string, unknown>>('owner-1', key);
+    expect(held?.value).toMatchObject({
+      taskHistoryUnverified: true,
+      taskHistory: { creationId: 'creation' },
+    });
+
+    await applyOfflineSyncProjectionPull({ ownerUserId: 'owner-1', store, rows: [{
+      ownerUserId: 'owner-1', entityType: 'task', entityId: 'task-1',
+      fields: { content: 'remote content' }, fieldVersions: { content: version(250, 'remote-edit', 'remote-device') },
+      tombstone: version(200, 'remote-delete', 'remote-device'),
+      updatedAt: '2026-11-14T00:00:04.000Z',
+    }] });
+    const released = await store.getProjection<Record<string, unknown>>('owner-1', key);
+    expect(released?.value).toMatchObject({
+      taskHistory: { operationIds: [], checkpoint: { frontier: { operationId: 'remote-edit' } } },
+      fields: { content: 'remote content' },
+    });
+    expect(released?.value).not.toHaveProperty('taskHistoryUnverified');
+  });});

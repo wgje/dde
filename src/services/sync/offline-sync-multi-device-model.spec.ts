@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { compareOfflineSyncCommandOrder, createOfflineSyncCommand, type OfflineSyncCommandEnvelope } from './offline-sync-command-envelope';
-import { createEmptyOfflineSyncProjectionState, reconcileOfflineSyncCommand } from './offline-sync-reconcile-policy';
+import { createOfflineSyncCommand, type OfflineSyncCommandEnvelope } from './offline-sync-command-envelope';
+import { createEmptyOfflineSyncProjectionState, replayOfflineSyncProjection } from './offline-sync-reconcile-policy';
 
 function command(
   operationId: string,
@@ -27,10 +27,7 @@ function permutations<T>(items: readonly T[]): T[][] {
 }
 
 function apply(commands: readonly OfflineSyncCommandEnvelope[]) {
-  return [...commands].sort(compareOfflineSyncCommandOrder).reduce(
-    (state, current) => reconcileOfflineSyncCommand(state, current).state,
-    createEmptyOfflineSyncProjectionState({ content: 'base' }),
-  );
+  return replayOfflineSyncProjection(createEmptyOfflineSyncProjectionState({ content: 'base' }), commands).state;
 }
 
 describe('offline-sync-multi-device-model', () => {
@@ -44,6 +41,21 @@ describe('offline-sync-multi-device-model', () => {
     const states = permutations(commands).map(apply);
     states.slice(1).forEach(state => expect(state).toEqual(states[0]));
     expect(states[0]?.fields).toEqual({ content: 'b', title: 'title', tags: 'old' });
+  });
+
+  it('restores the pre-delete content after all delivery orders, including edits made while deleted', () => {
+    const history = [
+      command('op-before', 'device-a', 100, { content: 'before deletion' }),
+      command('op-delete', 'device-a', 200, {}, 'task.delete'),
+      command('op-concurrent', 'device-b', 250, { content: 'offline edit' }),
+      command('op-restore', 'device-a', 300, {}, 'task.restore'),
+    ];
+    const deliveries = permutations(history).map(order => ({
+      operations: order.map(item => item.operationId),
+      state: apply(order),
+    }));
+    const divergent = deliveries.filter(({ state }) => state.tombstone || state.fields.content !== 'before deletion');
+    expect(divergent.map(({ operations, state }) => ({ operations, fields: state.fields }))).toEqual([]);
   });
 
   it('converges delete/edit/restore sequences with tombstone semantics', () => {
