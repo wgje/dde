@@ -14,6 +14,7 @@ const reviewed = {
   blackBoxOwnerRevisionDelta: ['20261225190000_black_box_owner_revision_delta.sql', '8b131e091ead17040a7c33ad15bef5be8b1f52f6978bfa947ca7c1f62db27288'],
   bootstrapReceiptRetention: ['20261226094500_widget_bootstrap_receipt_retention_schedule.sql', 'e24ffc5368513a2c1352c9a8e1b2e51b7e6d08f9809234467221acd083cf8e9d'],
   pushTokenAtomicFinalize: ['20261227010000_widget_summary_push_token_atomic_finalize.sql', '7ba25c32ad9ba7e60873099b1973924dee186858899665692c0b47d1371e461c'],
+  orderedLifecycle: ['20261229010000_sync_task_projection_ordered_shadow_history.sql', 'e5c993d0c9460cb083245f3536d2f1cd5abbd5b498dd391b285c25c78494089a'],
 } as const;
 function block(key: keyof typeof reviewed, trimTrailingNewline = false): string {
   const [name, hash] = reviewed[key];
@@ -35,6 +36,7 @@ export function stripReviewedMainAppendices(init: string): string {
     block('blackBoxOwnerRevisionDelta', true),
     block('bootstrapReceiptRetention', true),
     block('pushTokenAtomicFinalize', true),
+    block('orderedLifecycle', true),
   ];
   let withoutPostRelease = init;
   for (const reviewedBlock of [...postReleaseBlocks].reverse()) {

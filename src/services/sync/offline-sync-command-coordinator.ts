@@ -1,4 +1,5 @@
 import {
+  compareOfflineSyncCommandOrder,
   createOfflineSyncCommand,
   type CreateOfflineSyncCommandInput,
   type OfflineSyncCommandEnvelope,
@@ -8,6 +9,7 @@ import {
 import {
   createEmptyOfflineSyncProjectionState,
   reconcileOfflineSyncCommand,
+  replayOfflineSyncProjection,
   type OfflineSyncProjectionState,
   type OfflineSyncFieldVersion,
   type OfflineSyncReconcileResult,
@@ -84,10 +86,13 @@ export class OfflineSyncCommandCoordinator {
       const current = existing
         ? normalizeStoredProjection(existing.value)
         : createEmptyOfflineSyncProjectionState(initialProjection);
-      const reconcile = reconcileOfflineSyncCommand(current, command);
+      const arrival = reconcileOfflineSyncCommand(current, command);
+      const reconcile = await this.reconcileTaskHistory(current, command, arrival, existing === null);
       const persistedProjectionVersion = (existing?.version ?? projectionVersion ?? 0)
         + (reconcile.applied ? 1 : 0);
-      const settledCommand: OfflineSyncCommandEnvelope = reconcile.applied
+      // Correcting the local projection is separate from changing remote replay eligibility.
+      const retainedLocalHold = reconcile.state.taskReplayHolds?.includes(command.operationId) === true;
+      const settledCommand: OfflineSyncCommandEnvelope = arrival.applied || retainedLocalHold || reconcile.historyIncomplete
         ? command
         : { ...command, status: 'rejected' };
 
@@ -118,6 +123,99 @@ export class OfflineSyncCommandCoordinator {
     }
     throw new Error('Offline projection changed during local command commit');
   }
+
+  private async reconcileTaskHistory(
+    current: OfflineSyncProjectionState,
+    incoming: OfflineSyncCommandEnvelope,
+    arrival: OfflineSyncReconcileResult,
+    firstProjection: boolean,
+  ): Promise<OfflineSyncReconcileResult> {
+    const history = current.taskHistory;
+    if (!history) {
+      const selfContainedCreate = firstProjection && incoming.command === 'task.create'
+        && Object.keys(current.fields).every(field => Object.hasOwn(incoming.normalizedResultPatch, field));
+      if (!selfContainedCreate) return arrival;
+      return { ...arrival, state: { ...arrival.state,
+        taskHistory: { creationId: incoming.operationId, operationIds: [incoming.operationId] },
+      } };
+    }
+    const checkpoint = history.checkpoint;
+    if (!Array.isArray(history.operationIds) || (!checkpoint && history.operationIds[0] !== history.creationId)
+      || history.operationIds.some(id => typeof id !== 'string' || id.length === 0)
+      || new Set(history.operationIds).size !== history.operationIds.length) {
+      return { ...arrival, state: { ...arrival.state, taskHistory: history, taskHistoryUnverified: true }, historyIncomplete: true };
+    }
+    if (checkpoint && compareOfflineSyncCommandOrder(incoming, checkpoint.frontier) <= 0) {
+      // The pull supplies field values, but it cannot adjudicate an older lifecycle interval.
+      return { ...arrival, applied: false, appliedFields: [], historyIncomplete: true, state: { ...current,
+        taskReplayHolds: [...new Set([...(current.taskReplayHolds ?? []), incoming.operationId])].sort(),
+      } };
+    }
+    if (history.operationIds.includes(incoming.operationId)) return arrival;
+    const nextHistory = { ...history, operationIds: [...history.operationIds, incoming.operationId] };
+    if (!current.tombstone && !current.restoreVersion && !isLifecycleCommand(incoming)) {
+      return { ...arrival, state: { ...arrival.state, taskHistory: nextHistory } };
+    }
+
+    const commands = await this.readTaskHistory(incoming, history);
+    if (!commands) {
+      return { ...arrival, state: { ...arrival.state, taskHistory: nextHistory, taskHistoryUnverified: true }, historyIncomplete: true };
+    }
+    const anchor = checkpoint?.frontier ?? commands[0];
+    const suffix = checkpoint ? commands : commands.slice(1);
+    if (compareOfflineSyncCommandOrder(incoming, anchor) <= 0
+      || suffix.some(command => compareOfflineSyncCommandOrder(command, anchor) <= 0)) {
+      // Keep the witnessed history and current projection so a later complete
+      // remote checkpoint can verify it without an older command leaking in.
+      return { ...arrival, applied: false, appliedFields: [],
+        state: { ...current, taskHistory: history, taskHistoryUnverified: true }, historyIncomplete: true };
+    }
+    const rebuilt = replayOfflineSyncProjection(checkpoint ?? createEmptyOfflineSyncProjectionState(), [...commands, incoming]);
+    const appliedFields = Object.keys(rebuilt.state.fieldVersions).filter(field =>
+      current.fieldVersions[field]?.operationId !== rebuilt.state.fieldVersions[field].operationId);
+    const removedFields = Object.keys(current.fieldVersions).filter(field =>
+      !Object.hasOwn(rebuilt.state.fieldVersions, field));
+    const rebuiltHolds = rebuilt.evidence.filter(item => item.reason === 'edit-blocked-by-tombstone')
+      .map(item => item.losingOperationId);
+    const indexedOperations = new Set(nextHistory.operationIds);
+    const olderHolds = current.taskReplayHolds?.filter(id => !indexedOperations.has(id)) ?? [];
+    const taskReplayHolds = [...new Set([...olderHolds, ...rebuiltHolds])].sort();
+    const changed = appliedFields.length > 0 || removedFields.length > 0
+      || current.tombstone?.operationId !== rebuilt.state.tombstone?.operationId
+      || current.restoreVersion?.operationId !== rebuilt.state.restoreVersion?.operationId;
+    return {
+      state: { ...rebuilt.state, taskHistory: nextHistory, taskReplayHolds },
+      applied: changed,
+      appliedFields: [...appliedFields, ...removedFields],
+      evidence: [...arrival.evidence, ...rebuilt.evidence.filter(item =>
+        item.winningOperationId === incoming.operationId || item.losingOperationId === incoming.operationId)],
+    };
+  }
+
+  private async readTaskHistory(
+    incoming: OfflineSyncCommandEnvelope,
+    history: NonNullable<OfflineSyncProjectionState['taskHistory']>,
+  ): Promise<OfflineSyncCommandEnvelope[] | undefined> {
+    const commands: OfflineSyncCommandEnvelope[] = [];
+    for (const id of history.operationIds) {
+      const record = await this.store.getCommand<OfflineSyncCommandEnvelope>(incoming.ownerUserId, id);
+      const command = record?.command;
+      if (!command || command.operationId !== id || command.ownerUserId !== incoming.ownerUserId
+        || command.entityId !== incoming.entityId || command.entityType !== incoming.entityType) {
+        return undefined;
+      }
+      commands.push(command);
+    }
+    if (!history.checkpoint && (commands[0]?.operationId !== history.creationId || commands[0]?.command !== 'task.create')) {
+      return undefined;
+    }
+    return commands;
+  }
+}
+
+function isLifecycleCommand(command: OfflineSyncCommandEnvelope): boolean {
+  return command.command === 'task.delete' || command.command === 'task.permanently_delete'
+    || command.command === 'task.restore';
 }
 function normalizeStoredProjection(state: OfflineSyncProjectionState): OfflineSyncProjectionState {
   // Previous clients wrote the RPC's flat clocks into the same projection key.
@@ -157,7 +255,9 @@ function buildOfflineCommandStoreWrite(
   expectedProjection: OfflineProjectionRecord<OfflineSyncProjectionState> | null,
 ): OfflineCommandStoreWrite<OfflineSyncCommandEnvelope, OfflineSyncProjectionState> {
   const status = command.status;
-  const conflictDecision = reconcile.evidence.map(item => item.reason).join(',') || undefined;
+  const decisionReasons: string[] = reconcile.evidence.map(item => item.reason);
+  if (reconcile.historyIncomplete) decisionReasons.push('task-history-incomplete');
+  const conflictDecision = decisionReasons.join(',') || undefined;
   const conflictEvidence = reconcile.evidence.map(evidence => toConflictEvidenceRecord(
     command.ownerUserId,
     evidence,

@@ -87,6 +87,179 @@ function writeRemoteTitleProjection(store: OfflineCommandStore, key: string): Pr
 }
 
 describe('offline-sync-command-coordinator', () => {
+  it.each([
+    ['delete', 'concurrent', 'restore'],
+    ['delete', 'restore', 'concurrent'],
+    ['concurrent', 'delete', 'restore'],
+    ['concurrent', 'restore', 'delete'],
+    ['restore', 'delete', 'concurrent'],
+    ['restore', 'concurrent', 'delete'],
+  ] as const)('restores pre-delete content for receipt order %s → %s → %s', async (...order) => {
+    const indexedDb = new IDBFactory();
+    const dbName = 'coordinator-lifecycle-delivery-order';
+    const store = new IndexedDbOfflineCommandStore({ indexedDb, dbName });
+    const first = new OfflineSyncCommandCoordinator({ store });
+    const original = createOfflineSyncCommand(createCommandInput({
+      operationId: 'original', command: 'task.create', normalizedResultPatch: { content: 'before deletion' },
+      logicalClock: { physicalMs: 100, logical: 0 },
+    }));
+    const removed = createOfflineSyncCommand(createCommandInput({
+      operationId: 'delete', command: 'task.delete', normalizedResultPatch: {},
+      logicalClock: { physicalMs: 200, logical: 0 },
+    }));
+    const edit = createOfflineSyncCommand(createCommandInput({
+      operationId: 'concurrent', deviceId: 'device-offline', normalizedResultPatch: { content: 'offline edit' },
+      logicalClock: { physicalMs: 250, logical: 0 },
+    }));
+    const restore = createOfflineSyncCommand(createCommandInput({
+      operationId: 'restore', command: 'task.restore', normalizedResultPatch: {},
+      logicalClock: { physicalMs: 300, logical: 0 },
+    }));
+    const tail = { delete: removed, concurrent: edit, restore };
+    await first.commitEnvelope(original);
+    await first.commitEnvelope(tail[order[0]]);
+
+    const reopenedStore = new IndexedDbOfflineCommandStore({ indexedDb, dbName });
+    const reopened = new OfflineSyncCommandCoordinator({ store: reopenedStore });
+    await reopened.commitEnvelope(tail[order[1]]);
+    await reopened.commitEnvelope(tail[order[2]]);
+    const exported = await reopenedStore.exportOwner('owner-1');
+    const restoredStore = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName });
+    await restoredStore.restoreOwner(exported);
+    expect(await restoredStore.exportOwner('owner-1')).toEqual(exported);
+
+    expect(exported.commands.map(record => record.operationId).sort())
+      .toEqual(['concurrent', 'delete', 'original', 'restore']);
+    expect(exported.projections[0]?.value).toMatchObject({ fields: { content: 'before deletion' } });
+    expect(exported.projections[0]?.tombstone).toBe(false);
+    expect(exported.conflictEvidence).toContainEqual(expect.objectContaining({
+      losingOperationId: 'concurrent', winningOperationId: 'delete',
+      evidence: expect.objectContaining({
+        losingCommand: expect.objectContaining({ operationId: edit.operationId, normalizedResultPatch: edit.normalizedResultPatch }),
+        winningCommand: expect.objectContaining({ operationId: removed.operationId, normalizedResultPatch: removed.normalizedResultPatch }),
+      }),
+    }));
+  });
+  it('persists a new restore and explains why an incomplete local suffix was not replayed', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'incomplete-task-history' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    const initial = createOfflineSyncCommand(createCommandInput({
+      command: 'task.create', operationId: 'original', normalizedResultPatch: { content: 'known content' },
+    }));
+    await coordinator.commitEnvelope(initial);
+    const [projection] = await store.listProjections<TestProjectionValue & {
+      taskHistory: { creationId: string; operationIds: string[] };
+    }>('owner-1');
+    await store.putProjection({
+      ...projection,
+      value: { ...projection.value, taskHistory: { creationId: 'original', operationIds: ['original', 'missing'] } },
+    });
+
+    const result = await coordinator.commit({ command: createCommandInput({
+      command: 'task.restore', operationId: 'restore', normalizedResultPatch: {},
+      logicalClock: { physicalMs: 2_000, logical: 0 },
+    }) });
+    expect(result.reconcile.historyIncomplete).toBe(true);
+    expect(result.reconcile.state.fields.content).toBe('known content');
+    expect((await store.getCommand('owner-1', 'restore'))?.command).toEqual(result.command);
+    expect(await store.getAudit('owner-1', 'restore')).toMatchObject({ conflictDecision: 'task-history-incomplete' });
+    expect((await store.getProjection<typeof projection.value>('owner-1', projection.key))?.value.taskHistory.operationIds)
+      .toEqual(['original', 'missing', 'restore']);
+    await expect(store.updateReplayResult({
+      ownerUserId: 'owner-1', operationId: 'restore', status: 'sent',
+      expectedStatus: 'pending', requireLifecycleEligibility: true,
+    })).resolves.toBeNull();
+    expect(await store.getCommand('owner-1', 'restore')).toMatchObject({ status: 'pending' });
+  });
+
+  it('keeps a delayed lifecycle command auditable when it predates the local creation anchor', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'invalidated-task-history' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    await coordinator.commit({ command: createCommandInput({
+      command: 'task.create', operationId: 'creation', logicalClock: { physicalMs: 200, logical: 0 },
+    }) });
+    const delayed = await coordinator.commit({ command: createCommandInput({
+      command: 'task.delete', operationId: 'delayed-delete', normalizedResultPatch: {},
+      logicalClock: { physicalMs: 100, logical: 0 },
+    }) });
+    expect(delayed.reconcile.historyIncomplete).toBe(true);
+    expect(await store.getAudit('owner-1', 'delayed-delete')).toMatchObject({ conflictDecision: 'older-field-write,task-history-incomplete' });
+    await expect(store.updateReplayResult({ ownerUserId: 'owner-1', operationId: 'delayed-delete',
+      status: 'sent', expectedStatus: 'pending', requireLifecycleEligibility: true })).resolves.toBeNull();
+    expect(await store.getCommand('owner-1', 'delayed-delete')).toMatchObject({ status: 'pending' });
+  });
+
+  it('accepts forward edits from a verified remote field checkpoint while holding older deletes', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'remote-checkpoint-invalidation' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    await coordinator.commit({ command: createCommandInput({
+      command: 'task.create', operationId: 'creation', logicalClock: { physicalMs: 100, logical: 0 },
+    }) });
+    await pullAndApplyOfflineSyncProjections({ ownerUserId: 'owner-1', store,
+      transport: { fetchProjections: async () => [{
+        entity_type: 'task', entity_id: 'task-1', fields: { title: 'remote' },
+        field_versions: { title: { physicalMs: 200, logical: 0, deviceId: 'remote', operationId: 'remote-title' } },
+        updated_at: '2026-11-14T00:00:03.000Z',
+      }] },
+    });
+    const edit = await coordinator.commit({ command: createCommandInput({
+      command: 'task.update', operationId: 'local-edit', logicalClock: { physicalMs: 300, logical: 0 },
+      normalizedResultPatch: { content: 'local edit' },
+    }) });
+    expect(edit.reconcile.state.fields).toEqual({ title: 'remote', content: 'local edit' });
+    await expect(store.updateReplayResult({ ownerUserId: 'owner-1', operationId: 'local-edit',
+      status: 'sent', expectedStatus: 'pending', requireLifecycleEligibility: true })).resolves.toMatchObject({ status: 'sent' });
+
+    const olderDelete = await coordinator.commit({ command: createCommandInput({
+      command: 'task.delete', operationId: 'older-delete', logicalClock: { physicalMs: 150, logical: 0 },
+      normalizedResultPatch: {},
+    }) });
+    expect(olderDelete.reconcile.historyIncomplete).toBe(true);
+    expect(olderDelete.reconcile.state.tombstone).toBeUndefined();
+    expect(await store.getCommand('owner-1', 'older-delete')).toMatchObject({ status: 'pending' });
+    await expect(store.updateReplayResult({ ownerUserId: 'owner-1', operationId: 'older-delete',
+      status: 'sent', expectedStatus: 'pending', requireLifecycleEligibility: true })).resolves.toBeNull();
+  });
+
+  it('releases a remote lifecycle checkpoint without losing older local operations', async () => {
+    const store = new IndexedDbOfflineCommandStore({ indexedDb: new IDBFactory(), dbName: 'remote-lifecycle-checkpoint' });
+    const coordinator = new OfflineSyncCommandCoordinator({ store });
+    await coordinator.commit({ command: createCommandInput({
+      command: 'task.create', operationId: 'creation', logicalClock: { physicalMs: 100, logical: 0 },
+    }) });
+    await pullAndApplyOfflineSyncProjections({ ownerUserId: 'owner-1', store,
+      transport: { fetchProjections: async () => [{
+        entity_type: 'task', entity_id: 'task-1', fields: { content: 'offline' },
+        field_versions: { content: { physicalMs: 100, logical: 0, deviceId: 'device-1', operationId: 'creation' } },
+        tombstone: { physicalMs: 200, logical: 0, deviceId: 'remote-device', operationId: 'remote-delete' },
+        updated_at: '2026-11-14T00:00:02.000Z',
+      }] },
+    });
+    const [projection] = await store.listProjections<{
+      fields: Record<string, unknown>;
+      taskHistory?: { checkpoint?: { frontier?: { operationId?: string } } };
+      taskHistoryUnverified?: boolean;
+    }>('owner-1');
+    expect(projection?.value.taskHistory?.checkpoint?.frontier?.operationId).toBe('remote-delete');
+    expect(projection?.value.taskHistoryUnverified).toBeUndefined();
+
+    const older = await coordinator.commit({ command: createCommandInput({
+      command: 'task.restore', operationId: 'older-restore', logicalClock: { physicalMs: 150, logical: 0 },
+      normalizedResultPatch: {},
+    }) });
+    expect(older.command.status).toBe('pending');
+    expect(older.reconcile.state.taskReplayHolds).toContain('older-restore');
+    await expect(store.updateReplayResult({ ownerUserId: 'owner-1', operationId: 'older-restore',
+      status: 'sent', expectedStatus: 'pending', requireLifecycleEligibility: true })).resolves.toBeNull();
+
+    const newer = await coordinator.commit({ command: createCommandInput({
+      command: 'task.restore', operationId: 'newer-restore', logicalClock: { physicalMs: 300, logical: 0 },
+      normalizedResultPatch: {},
+    }) });
+    expect(newer.reconcile.state.tombstone).toBeUndefined();
+    await expect(store.updateReplayResult({ ownerUserId: 'owner-1', operationId: 'newer-restore',
+      status: 'sent', expectedStatus: 'pending', requireLifecycleEligibility: true })).resolves.toMatchObject({ status: 'sent' });
+  });
   it('commits projection, command and audit atomically without network I/O', async () => {
     const store = new IndexedDbOfflineCommandStore({
       indexedDb: new IDBFactory(),
@@ -206,9 +379,11 @@ describe('offline-sync-command-coordinator', () => {
     const older = await coordinator.commit({ command: createCommandInput({
       logicalClock: { physicalMs: 1_000, logical: 0 },
     }) });
-    expect(older.command.status).toBe('rejected');
+    expect(older.command.status).toBe('pending');
     expect(older.reconcile.state.fields.content).toBe('remote');
-    expect(older.reconcile.evidence).toMatchObject([{ winningOperationId: 'remote-edit' }]);
+    expect(older.reconcile.state.taskReplayHolds).toContain('operation-1');
+    await expect(store.updateReplayResult({ ownerUserId: 'owner-1', operationId: 'operation-1',
+      status: 'sent', expectedStatus: 'pending', requireLifecycleEligibility: true })).resolves.toBeNull();
     const newer = await coordinator.commit({ command: createCommandInput({
       logicalClock: { physicalMs: 3_000, logical: 0 }, operationId: 'newer-edit',
     }) });

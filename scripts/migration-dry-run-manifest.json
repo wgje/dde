@@ -378,6 +378,13 @@
       "reason": "Owns BEGIN/COMMIT to make Widget summary binding authorization, expiry revalidation and the two device/instance touches atomic under the established device-to-instance lock order.",
       "rollbackStrategy": "Rehearse the exact revoke, rotate, rebind, uninstall, lock-wait expiry and concurrent serialization cases on a task-owned synthetic Supabase clone. Capture device, instance, function and ACL preimages before apply. A pre-commit error rolls back; after commit use a reviewed forward correction that preserves device/instance history and receipts.",
       "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261229010000_sync_task_projection_ordered_shadow_history.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds ordered task shadow replay, repair of delete audit attribution and receipt-bound text restore for a verified contiguous domain history.",
+      "rollbackStrategy": "Rehearse the migration and arrival-order fixtures on a task-owned synthetic database. Capture the owner-scoped command and projection preimages before any release. A failure before commit rolls back. After commit, restore the previous private writer definitions and remove the newly installed triggers with a reviewed forward correction. Retain the command, audit, domain row and projection evidence for each corrected restore.",
+      "requiresDataSafetyExport": true
     }
   ]
 }

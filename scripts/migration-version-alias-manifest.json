@@ -1478,6 +1478,26 @@
       "statementSha256": "82d050fdebf9890e7cf8c0e74c8ff9fa0d49c53e94a52bbaf0d75bceb828b257",
       "reason": "Exact production statement from the guarded release forward SQL for Widget Focus Action v22. Historical ledger provenance only.",
       "archivePath": "supabase/migrations/archive/remote-ledger-widget-focus-20261225/20261225084200_widget_focus_receipt_scope_proof.sql"
+    },
+    {
+      "version": "20261226031616",
+      "name": "widget_focus_session_base_revision",
+      "reason": "Observed in the official 2026-12-29 production ledger with no exact local source row. Retain as production-only identity pending source/alias reconciliation."
+    },
+    {
+      "version": "20261226035127",
+      "name": "widget_focus_offline_revision_and_retry",
+      "reason": "Observed in the official 2026-12-29 production ledger with no exact local source row. Retain as production-only identity pending source/alias reconciliation."
+    },
+    {
+      "version": "20261227151457",
+      "name": "widget_summary_push_token_atomic_finalize",
+      "reason": "Observed in the official 2026-12-29 production ledger with no exact local source row. Retain as production-only identity pending source/alias reconciliation."
+    },
+    {
+      "version": "20261228013420",
+      "name": "widget_operational_retention_instances",
+      "reason": "Observed in the official 2026-12-29 production ledger with no exact local source row. Retain as production-only identity pending source/alias reconciliation."
     }
   ],
   "december10LedgerProvenance": {

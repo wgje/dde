@@ -68,7 +68,7 @@ describe('widget summary binding finalize release manifest', () => {
     expect(gitObjectSha256(manifest.reviewHeadGitSha, artifact.path)).toBe(artifact.sha256.toLowerCase());
   });
 
-  it('freezes pre-apply plan hashes while binding the refreshed 254-row post-apply ledger', () => {
+  it('freezes pre-apply plan hashes while binding the refreshed production ledger', () => {
     expect(manifest.baseLedger.path).toBe('scripts/migration-ledger-snapshot.json');
     expect(manifest.baseLedger.snapshotFileSha256).toBe('4C8F18BFA5ACDBB5C672D09292ED28DD38C7433A29F08A643B9862700788B71A');
     expect(manifest.baseLedger.rowCount).toBe(253);
@@ -76,11 +76,11 @@ describe('widget summary binding finalize release manifest', () => {
     expect(manifest.baseLedger.canonicalRowsSha256).toBe('BB58C7F64E2B2BD12DF7234FF5D987EF7960C66C8F55BA06D51EEE11A46D2788');
     expect(manifest.baseLedger.ledgerContentMd5).toBe('e6faeb4e757d2b54bf3c0fe52a7220d8');
     expect(manifest.baseLedger.capturedAtUtc).toBe('2026-12-16T10:12:12.571219+00:00');
-    expect(ledger.rowCount).toBe(254);
-    expect(ledger.rows).toHaveLength(254);
-    expect(ledger.statementDigests).toHaveLength(254);
-    expect(ledger.canonicalRowsSha256).toBe('4816675C1B5A535658B5B4771F71E9C339C827981E605DC8061C2398C2163742');
-    expect(ledger.capturedAtUtc).toBe('2026-12-16T10:41:44.972018+00:00');
+    expect(ledger.rowCount).toBe(269);
+    expect(ledger.rows).toHaveLength(269);
+    expect(ledger.statementDigests).toHaveLength(269);
+    expect(ledger.canonicalRowsSha256).toBe('28E59A1767CCEC5654D125D1EC299B2AB0EB0C53E1683632FD61706DB07C19DA');
+    expect(ledger.capturedAtUtc).toBe('2026-12-29T03:27:28.841Z');
     expect(ledger.sourceEvidence).toMatchObject({
       previousSnapshot: {
         sourceGitSha: manifest.reviewHeadGitSha,
@@ -99,9 +99,10 @@ describe('widget summary binding finalize release manifest', () => {
         generatedAtUtc: '2026-12-16T10:46:12.233Z',
       },
     });
-    expect(ledger.rows.at(-2)).toEqual({ version: '20261213105529', name: 'widget_bootstrap_tickets' });
-    expect(ledger.rows.at(-1)).toEqual({ version: '20261216104035', name: 'widget_summary_binding_finalize' });
-    expect(ledger.statementDigests?.at(-1)).toMatchObject({
+    expect(ledger.rows[252]).toEqual({ version: '20261213105529', name: 'widget_bootstrap_tickets' });
+    expect(ledger.rows[253]).toEqual({ version: '20261216104035', name: 'widget_summary_binding_finalize' });
+    expect(ledger.rows.at(-1)).toEqual({ version: '20261228013420', name: 'widget_operational_retention_instances' });
+    expect(ledger.statementDigests?.[253]).toMatchObject({
       version: '20261216104035',
       name: 'widget_summary_binding_finalize',
       statement_md5: '8c30eda00e2bb0e5f6f349b1d5de568a',
@@ -249,7 +250,7 @@ describe('widget summary binding finalize release manifest', () => {
       currentTargetSha: ledger.sourceGitSha,
       now,
     });
-    // 88 historical unapplied sources plus the ten reviewed Widget/Focus follow-ups.
+    // 88 historical unapplied sources plus the ten currently unapplied reviewed follow-ups.
     expect(result.errors).toHaveLength(98);
     expect(result.errors.every((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'))).toBe(true);
     expect(result.errors.some((error: string) => error.includes('20261216010000:widget_summary_binding_finalize'))).toBe(false);

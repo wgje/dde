@@ -20,7 +20,9 @@ CREATE FUNCTION pg_temp.projection_command(
   p_command TEXT,
   p_physical_ms BIGINT,
   p_patch JSONB,
-  p_field_versions JSONB DEFAULT '{}'::jsonb
+  p_field_versions JSONB DEFAULT '{}'::jsonb,
+  p_entity_type TEXT DEFAULT 'project',
+  p_device TEXT DEFAULT 'sql-synthetic-device'
 )
 RETURNS VOID LANGUAGE sql AS $command$
   INSERT INTO public.sync_command_log (
@@ -28,17 +30,17 @@ RETURNS VOID LANGUAGE sql AS $command$
     logical_clock_physical_ms, logical_clock_logical, dependency_operation_ids, intent,
     normalized_result_patch, field_versions, envelope, status
   ) VALUES (
-    p_operation, p_owner, 'sql-synthetic-installation', 'sql-synthetic-device',
-    'project', p_entity, p_command, p_physical_ms, 0, '[]'::jsonb, '{}'::jsonb,
+    p_operation, p_owner, 'sql-synthetic-installation', p_device,
+    p_entity_type, p_entity, p_command, p_physical_ms, 0, '[]'::jsonb, '{}'::jsonb,
     p_patch, p_field_versions,
     jsonb_build_object(
       'schemaVersion', 1,
       'operationId', p_operation,
       'ownerUserId', p_owner,
       'installationId', 'sql-synthetic-installation',
-      'deviceId', 'sql-synthetic-device',
+      'deviceId', p_device,
       'logicalClock', jsonb_build_object('physicalMs', p_physical_ms, 'logical', 0),
-      'entityType', 'project',
+      'entityType', p_entity_type,
       'entityId', p_entity,
       'command', p_command,
       'intent', '{}'::jsonb,
@@ -231,6 +233,83 @@ BEGIN
   );
 END;
 $regression$;
+
+-- All six receipt orders for an edit made between delete and restore.
+DO $arrival_orders$
+DECLARE
+  v_owner UUID := 'ca000000-0000-4000-8000-000000000001';
+  v_entity UUID;
+  v_order INTEGER[];
+  v_index INTEGER := 0;
+  v_step INTEGER;
+  v_command TEXT;
+  v_patch JSONB;
+  v_projection public.sync_command_projection%ROWTYPE;
+BEGIN
+  FOREACH v_order SLICE 1 IN ARRAY ARRAY[
+    ARRAY[200,250,300], ARRAY[200,300,250], ARRAY[250,200,300],
+    ARRAY[250,300,200], ARRAY[300,200,250], ARRAY[300,250,200]
+  ] LOOP
+    v_index := v_index + 1;
+    v_entity := ('cb000000-0000-4000-8000-' || lpad(v_index::text, 12, '0'))::uuid;
+    FOREACH v_step IN ARRAY ARRAY[100] || v_order LOOP
+      v_command := CASE v_step
+        WHEN 100 THEN 'task.create'
+        WHEN 200 THEN 'task.delete'
+        WHEN 250 THEN 'task.update'
+        WHEN 300 THEN 'task.restore'
+      END;
+      v_patch := CASE v_step
+        WHEN 100 THEN jsonb_build_object('content', 'before deletion')
+        WHEN 250 THEN jsonb_build_object('content', 'offline edit')
+        ELSE '{}'::jsonb
+      END;
+      PERFORM pg_temp.projection_command(v_owner,
+        ('cc000000-0000-4000-8000-' || lpad((v_index * 1000 + v_step)::text, 12, '0'))::uuid,
+        v_entity, v_command, v_step, v_patch, '{}'::jsonb, 'task',
+        CASE WHEN v_step = 250 THEN 'device-b' ELSE 'device-a' END);
+    END LOOP;
+    SELECT * INTO v_projection FROM public.sync_command_projection
+      WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_entity;
+    PERFORM pg_temp.projection_tombstone_assert(
+      v_projection.tombstone IS NULL
+        AND v_projection.fields->>'content' = 'before deletion'
+        AND v_projection.field_versions->'content'->>'physicalMs' = '100'
+        AND v_projection.restore_version->>'physicalMs' = '300',
+      format('task lifecycle preserves pre-delete content, arrival order %s', v_order)
+    );
+  END LOOP;
+END;
+$arrival_orders$;
+
+-- Projection-only reconstruction must preserve facts without command-log provenance.
+DO $external_projection_facts$
+DECLARE
+  v_owner UUID := 'ca000000-0000-4000-8000-000000000002';
+  v_entity UUID := 'cb000000-0000-4000-8000-000000000099';
+  v_projection public.sync_command_projection%ROWTYPE;
+BEGIN
+  PERFORM pg_temp.projection_command(v_owner,
+    'cc000000-0000-4000-8000-000000000091', v_entity, 'task.create', 100,
+    '{"title":"Original"}', '{}'::jsonb, 'task');
+  -- The dedicated restore path records a version that has no command-log row.
+  UPDATE public.sync_command_projection
+  SET fields = fields || '{"content":"legacy content"}',
+      restore_version = '{"physicalMs":300,"logical":0,"deviceId":"task-structure-restore","operationId":"cc000000-0000-4000-8000-000000000099"}'
+  WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_entity;
+  PERFORM pg_temp.projection_command(v_owner,
+    'cc000000-0000-4000-8000-000000000092', v_entity, 'task.delete', 200,
+    '{}'::jsonb, '{}'::jsonb, 'task');
+  SELECT * INTO v_projection FROM public.sync_command_projection
+    WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_entity;
+  PERFORM pg_temp.projection_tombstone_assert(
+    v_projection.tombstone IS NULL
+      AND v_projection.fields->>'content' = 'legacy content'
+      AND v_projection.restore_version->>'operationId' = 'cc000000-0000-4000-8000-000000000099',
+    'projection-only replay retains an unlogged field and dedicated restore version'
+  );
+END;
+$external_projection_facts$;
 
 -- Both owners have the same entity ID. Only the signed-in owner's restore can cross the read boundary.
 INSERT INTO public.sync_command_projection(user_id, entity_type, entity_id, restore_version) VALUES

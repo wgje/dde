@@ -255,5 +255,219 @@ BEGIN
 END;
 $lifecycle$;
 
+-- An edit from a confirmed deleted interval can arrive after the restore.
+DO $after_restore$
+DECLARE
+  v_owner CONSTANT UUID := 'ac000000-0000-4000-8000-000000000001';
+  v_project CONSTANT UUID := 'ac000000-0000-4000-8000-000000000002';
+  v_task CONSTANT UUID := 'ac000000-0000-4000-8000-000000000003';
+  v_delete CONSTANT UUID := 'ac000000-0000-4000-8000-000000000004';
+  v_restore CONSTANT UUID := 'ac000000-0000-4000-8000-000000000005';
+  v_edit CONSTANT UUID := 'ac000000-0000-4000-8000-000000000006';
+  v_fresh_edit CONSTANT UUID := 'ac000000-0000-4000-8000-000000000007';
+  v_second_delete CONSTANT UUID := 'ac000000-0000-4000-8000-000000000008';
+  v_second_restore CONSTANT UUID := 'ac000000-0000-4000-8000-000000000009';
+  v_base TIMESTAMPTZ;
+  v_payload JSONB;
+  v_receipt JSONB;
+BEGIN
+  INSERT INTO auth.users(id) VALUES (v_owner);
+  PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
+  PERFORM set_config('request.jwt.claims', jsonb_build_object('sub',v_owner,'role','authenticated')::text, true);
+  INSERT INTO public.projects(id, owner_id, title) VALUES (v_project, v_owner, 'ordered lifecycle');
+  INSERT INTO public.tasks(id, project_id, title, content, updated_at)
+    VALUES (v_task, v_project, 'task', 'before deletion', '2026-01-01T00:00:00Z');
+
+  SELECT updated_at INTO v_base FROM public.tasks WHERE id = v_task;
+  v_payload := pg_temp.command_envelope(v_owner, v_task, v_delete, 'task.delete', 200, 'task')
+    || jsonb_build_object('entityType', 'task', 'projectId', v_project, 'baseUpdatedAt', v_base,
+       'normalizedResultPatch', jsonb_build_object('id', v_task, 'project_id', v_project));
+  PERFORM public.sync_apply_offline_command(v_payload);
+  PERFORM pg_temp.assert_domain_admission((SELECT deleted_at IS NOT NULL FROM public.tasks WHERE id = v_task),
+    'the delete has an applied domain result');
+  PERFORM pg_temp.assert_domain_admission(EXISTS (
+    SELECT 1 FROM public.task_change_audit a
+    JOIN public.sync_operation_log o ON o.operation_id = v_delete AND o.user_id = v_owner
+    WHERE a.task_id = v_task AND a.project_id = v_project AND a.owner_id = v_owner
+      AND a.operation_id = v_delete AND a.payload_digest = o.payload_digest
+      AND a.old_deleted_at IS NULL AND a.new_deleted_at IS NOT NULL
+  ), 'the soft-delete audit identifies the deleting operation and its legacy RPC receipt');
+  SELECT updated_at INTO v_base FROM public.tasks WHERE id = v_task;
+  v_payload := pg_temp.command_envelope(v_owner, v_task, v_restore, 'task.restore', 300, 'task')
+    || jsonb_build_object('entityType', 'task', 'projectId', v_project, 'baseUpdatedAt', v_base,
+       'normalizedResultPatch', jsonb_build_object('id', v_task, 'project_id', v_project,
+          'title', 'task', 'write_intent', 'task_soft_delete', 'deleted_at', NULL,
+          'updated_at', v_base + interval '1 second'));
+  PERFORM public.sync_apply_offline_command(v_payload);
+  v_receipt := public.sync_get_offline_command_status(jsonb_build_object('operationId', v_restore));
+  PERFORM pg_temp.assert_domain_admission((SELECT deleted_at IS NULL AND content = 'before deletion'
+    FROM public.tasks WHERE id = v_task), format('restore preserves pre-delete content: %s',
+      v_receipt - 'commandIdentity'));
+
+  SELECT updated_at INTO v_base FROM public.tasks WHERE id = v_task;
+  v_payload := pg_temp.command_envelope(v_owner, v_task, v_second_delete, 'task.delete', 400, 'task')
+    || jsonb_build_object('entityType', 'task', 'projectId', v_project, 'baseUpdatedAt', v_base,
+       'normalizedResultPatch', jsonb_build_object('id', v_task, 'project_id', v_project));
+  PERFORM public.sync_apply_offline_command(v_payload);
+  SELECT updated_at INTO v_base FROM public.tasks WHERE id = v_task;
+  v_payload := pg_temp.command_envelope(v_owner, v_task, v_second_restore, 'task.restore', 500, 'task')
+    || jsonb_build_object('entityType', 'task', 'projectId', v_project, 'baseUpdatedAt', v_base,
+       'normalizedResultPatch', jsonb_build_object('id', v_task, 'project_id', v_project, 'title', 'task',
+          'write_intent', 'task_soft_delete', 'deleted_at', NULL, 'updated_at', v_base + interval '1 second'));
+  PERFORM public.sync_apply_offline_command(v_payload);
+  PERFORM pg_temp.assert_domain_admission((SELECT restore_version->>'operationId' = v_second_restore::text
+    FROM public.sync_command_projection WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_task),
+    'a second applied interval exists before the first interval edit arrives');
+
+  SELECT updated_at INTO v_base FROM public.tasks WHERE id = v_task;
+  v_payload := pg_temp.command_envelope(v_owner, v_task, v_edit, 'task.update', 250, 'task')
+    || jsonb_build_object('entityType', 'task', 'projectId', v_project, 'baseUpdatedAt', v_base,
+       'normalizedResultPatch', jsonb_build_object('id', v_task, 'project_id', v_project,
+          'title', 'task', 'content', 'offline edit', 'write_intent', 'task_text_update',
+          'updated_at', v_base + interval '1 second'));
+  PERFORM public.sync_apply_offline_command(v_payload);
+  v_receipt := public.sync_get_offline_command_status(jsonb_build_object('operationId', v_edit));
+  PERFORM pg_temp.assert_domain_admission((SELECT content = 'before deletion' FROM public.tasks WHERE id = v_task),
+    'a late edit from the deleted interval leaves the recovered content in place');
+  PERFORM pg_temp.assert_domain_admission(v_receipt->'appliedToDomainTables' = 'false'::jsonb
+    AND v_receipt->'domainApplyResult'->>'reason' = 'edit-blocked-by-tombstone'
+    AND v_receipt->'domainApplyResult'->'winningVersion'->>'operationId' = v_delete::text,
+    'a late edit gets the original delete evidence from the first deletion interval');
+  PERFORM public.sync_apply_offline_command(v_payload);
+  PERFORM pg_temp.assert_domain_admission(
+    public.sync_get_offline_command_status(jsonb_build_object('operationId', v_edit)) = v_receipt,
+    'retry returns the same rejected receipt');
+
+  v_payload := v_payload || jsonb_build_object('operationId', v_fresh_edit,
+    'logicalClock', jsonb_build_object('physicalMs', 350, 'logical', 0),
+    'normalizedResultPatch', (v_payload->'normalizedResultPatch') || '{"content":"after restore"}');
+  PERFORM public.sync_apply_offline_command(v_payload);
+  PERFORM pg_temp.assert_domain_admission((SELECT content = 'after restore' FROM public.tasks WHERE id = v_task),
+    'an edit between the two deletion intervals continues through the normal domain write');
+END;
+$after_restore$;
+
+-- A later edit can already be domain-applied when the earlier delete arrives.
+DO $edit_before_delete$
+DECLARE
+  v_owner CONSTANT UUID := 'ad000000-0000-4000-8000-000000000001';
+  v_project CONSTANT UUID := 'ad000000-0000-4000-8000-000000000002';
+  v_task CONSTANT UUID := 'ad000000-0000-4000-8000-000000000003';
+  v_delete CONSTANT UUID := 'ad000000-0000-4000-8000-000000000004';
+  v_restore CONSTANT UUID := 'ad000000-0000-4000-8000-000000000005';
+  v_edit CONSTANT UUID := 'ad000000-0000-4000-8000-000000000006';
+  v_base TIMESTAMPTZ;
+  v_payload JSONB;
+  v_receipt JSONB;
+BEGIN
+  INSERT INTO auth.users(id) VALUES (v_owner);
+  PERFORM set_config('request.jwt.claim.sub', v_owner::text, true);
+  PERFORM set_config('request.jwt.claims', jsonb_build_object('sub',v_owner,'role','authenticated')::text, true);
+  INSERT INTO public.projects(id, owner_id, title) VALUES (v_project, v_owner, 'ordered lifecycle');
+  INSERT INTO public.tasks(id, project_id, title, content, updated_at)
+    VALUES (v_task, v_project, 'task', 'before deletion', '2026-01-01T00:00:00Z');
+
+  SELECT updated_at INTO v_base FROM public.tasks WHERE id = v_task;
+  v_payload := pg_temp.command_envelope(v_owner, v_task, v_edit, 'task.update', 250, 'task')
+    || jsonb_build_object('entityType', 'task', 'projectId', v_project, 'baseUpdatedAt', v_base,
+       'normalizedResultPatch', jsonb_build_object('id', v_task, 'project_id', v_project,
+          'title', 'task', 'content', 'offline edit already applied', 'write_intent', 'task_text_update',
+          'updated_at', v_base + interval '1 second'));
+  PERFORM public.sync_apply_offline_command(v_payload);
+  PERFORM pg_temp.assert_domain_admission((SELECT content = 'offline edit already applied' FROM public.tasks WHERE id = v_task),
+    'the edit has already applied at arrival');
+
+  SELECT updated_at INTO v_base FROM public.tasks WHERE id = v_task;
+  v_payload := pg_temp.command_envelope(v_owner, v_task, v_delete, 'task.delete', 200, 'task')
+    || jsonb_build_object('entityType', 'task', 'projectId', v_project, 'baseUpdatedAt', v_base,
+       'normalizedResultPatch', jsonb_build_object('id', v_task, 'project_id', v_project));
+  PERFORM public.sync_apply_offline_command(v_payload);
+  PERFORM pg_temp.assert_domain_admission((SELECT deleted_at IS NOT NULL FROM public.tasks WHERE id = v_task),
+    'the delete has an applied domain result');
+  PERFORM pg_temp.assert_domain_admission(EXISTS (
+    SELECT 1 FROM public.task_change_audit a
+    JOIN public.sync_operation_log o ON o.operation_id = v_delete AND o.user_id = v_owner
+    WHERE a.task_id = v_task AND a.project_id = v_project AND a.owner_id = v_owner
+      AND a.operation_id = v_delete AND a.payload_digest = o.payload_digest
+      AND a.old_deleted_at IS NULL AND a.new_deleted_at IS NOT NULL
+  ), 'the soft-delete audit identifies the deleting operation and its legacy RPC receipt');
+  SELECT updated_at INTO v_base FROM public.tasks WHERE id = v_task;
+  v_payload := pg_temp.command_envelope(v_owner, v_task, v_restore, 'task.restore', 300, 'task')
+    || jsonb_build_object('entityType', 'task', 'projectId', v_project, 'baseUpdatedAt', v_base,
+       'normalizedResultPatch', jsonb_build_object('id', v_task, 'project_id', v_project,
+          'title', 'restored title', 'write_intent', 'task_soft_delete', 'deleted_at', NULL,
+          'updated_at', v_base + interval '1 second'));
+  BEGIN
+    -- A command in the deletion interval without its domain receipt is a
+    -- history gap, not permission to apply the ordinary restore path.
+    DELETE FROM public.sync_command_domain_apply_log
+    WHERE operation_id = v_edit AND user_id = v_owner;
+    PERFORM public.sync_apply_offline_command(v_payload);
+    v_receipt := public.sync_get_offline_command_status(jsonb_build_object('operationId', v_restore));
+    PERFORM pg_temp.assert_domain_admission(v_receipt->>'status' = 'reconciliation-pending'
+      AND v_receipt->'domainApplyResult'->>'evidence' = 'interval-receipt-unverified'
+      AND v_receipt->'appliedToDomainTables' = 'false'::jsonb,
+      'a missing interval receipt keeps the restore unapplied');
+    PERFORM pg_temp.assert_domain_admission((SELECT deleted_at IS NOT NULL AND content = 'offline edit already applied'
+      FROM public.tasks WHERE id = v_task), 'a missing receipt never causes a partial restore');
+    RAISE SQLSTATE 'T0002';
+  EXCEPTION WHEN SQLSTATE 'T0002' THEN
+    NULL;
+  END;
+  BEGIN
+    -- An extra legacy write breaks the proven chain and must survive intact.
+    UPDATE public.tasks SET content = 'newer edit with no command receipt' WHERE id = v_task;
+    PERFORM public.sync_apply_offline_command(v_payload);
+    v_receipt := public.sync_get_offline_command_status(jsonb_build_object('operationId', v_restore));
+    PERFORM pg_temp.assert_domain_admission(v_receipt->>'status' = 'reconciliation-pending'
+      AND v_receipt->'domainApplyResult'->>'reason' = 'task-restore-history-unverified'
+      AND v_receipt->'appliedToDomainTables' = 'false'::jsonb,
+      'unproven history cannot claim the restore applied');
+    PERFORM pg_temp.assert_domain_admission((SELECT deleted_at IS NOT NULL
+      AND content = 'newer edit with no command receipt' FROM public.tasks WHERE id = v_task),
+      'the restore must preserve all domain data when history is unproven');
+    RAISE SQLSTATE 'T0001';
+  EXCEPTION WHEN SQLSTATE 'T0001' THEN
+    -- Roll back the competing write and receipt and test the verified chain below.
+    NULL;
+  END;
+  PERFORM public.sync_apply_offline_command(v_payload);
+  v_receipt := public.sync_get_offline_command_status(jsonb_build_object('operationId', v_restore));
+  PERFORM pg_temp.assert_domain_admission((SELECT deleted_at IS NULL AND content = 'before deletion'
+      AND title = 'restored title' FROM public.tasks WHERE id = v_task),
+    format('restore restores content and applies its explicit title last: %s', v_receipt - 'commandIdentity'));
+  PERFORM pg_temp.assert_domain_admission(v_receipt->>'status' = 'applied'
+    AND v_receipt->'domainApplyResult'->'orderedRestore'->>'supersededEdit' = v_edit::text,
+    'the restore receipt explains the superseded edit');
+  PERFORM pg_temp.assert_domain_admission(EXISTS (
+    SELECT 1 FROM public.task_change_audit a
+    JOIN public.sync_operation_log o ON o.operation_id = v_restore AND o.user_id = v_owner
+      AND o.payload_digest = a.payload_digest
+    WHERE a.id = (v_receipt->'domainApplyResult'->>'audit_id')::bigint
+      AND a.operation_id = v_restore AND a.task_id = v_task AND a.project_id = v_project
+      AND a.old_content = 'offline edit already applied' AND a.new_content = 'before deletion'
+      AND a.old_title = 'task' AND a.new_title = 'restored title'
+      AND a.old_deleted_at IS NULL AND a.new_deleted_at IS NULL
+  ) AND (v_receipt->'domainApplyResult') = (
+    SELECT result_payload FROM public.sync_operation_log WHERE operation_id = v_restore AND user_id = v_owner
+  ) AND (v_receipt->'domainApplyResult'->>'changed_fields')::jsonb ?& ARRAY['content', 'deleted_at', 'title'],
+    'the final receipt binds the correction audit and every changed field');
+  PERFORM pg_temp.assert_domain_admission((SELECT fields->>'content' = 'before deletion'
+      AND fields->>'title' = 'restored title'
+      AND field_versions->'content'->>'operationId' = v_restore::text
+      AND field_versions->'title'->>'operationId' = v_restore::text
+      AND tombstone IS NULL AND restore_version->>'operationId' = v_restore::text
+    FROM public.sync_command_projection WHERE user_id = v_owner AND entity_type = 'task' AND entity_id = v_task),
+    'domain and projection agree on content and explicit title');
+  PERFORM pg_temp.assert_domain_admission((SELECT normalized_result_patch->>'content' = 'offline edit already applied'
+    FROM public.sync_command_log WHERE operation_id = v_edit AND user_id = v_owner)
+    AND public.sync_get_offline_command_status(jsonb_build_object('operationId', v_edit))->>'status' = 'applied',
+    'the original edit payload and historical applied receipt survive the restore');
+  PERFORM public.sync_apply_offline_command(v_payload);
+  PERFORM pg_temp.assert_domain_admission(public.sync_get_offline_command_status(
+    jsonb_build_object('operationId', v_restore)) = v_receipt, 'retry returns the same ordered restore receipt');
+END;
+$edit_before_delete$;
+
 SELECT 'SYNC_COMMAND_DOMAIN_TOMBSTONE_ADMISSION_SQL_PASS' AS result;
 ROLLBACK;
