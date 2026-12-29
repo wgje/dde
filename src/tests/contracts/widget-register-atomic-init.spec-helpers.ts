@@ -20,7 +20,7 @@ const reviewed = {
   focusNotifyExpectedMinutes: ['20261228050000_widget_focus_notify_expected_minutes.sql', 'ac50a665c3d204a30de16ba5e47b98054ef11a0090e5c3d986843dcd14c94e9b'],
   widgetNotifyDeliveryReceipt: ['20261228055000_widget_notify_delivery_receipt.sql', '5dc37e0932a64828151ea645a6a51fcc290147a1c58afe9057c3731136a9a5bf'],
   widgetNotifyDurableOutbox: ['20261228060000_widget_notify_durable_outbox.sql', '67d5d4f9069558da6c5c93e39f927443570991b7bbb53ab0b83ee2a4fd34a160'],
-  orderedLifecycle: ['20261229010000_sync_task_projection_ordered_shadow_history.sql', 'e5c993d0c9460cb083245f3536d2f1cd5abbd5b498dd391b285c25c78494089a'],
+  orderedLifecycle: ['20261229010000_sync_task_projection_ordered_shadow_history.sql', '030f8ffc06943d8cb5359b9ac653097264c3fb6eec3691adfd62224efb0b983b'],
 } as const;
 function block(key: keyof typeof reviewed, trimTrailingNewline = false): string {
   const [name, hash] = reviewed[key];
