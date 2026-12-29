@@ -197,50 +197,6 @@ FOR EACH ROW WHEN (NEW.entity_type = 'task' AND NEW.tombstone_rejection IS NULL
     'task.tags.update', 'task.parking_meta.update', 'task.attention_items.update', 'task.todo.update'))
 EXECUTE FUNCTION public.sync_guard_task_edit_in_restored_interval();
 
--- The delete writer owns its audit identity. Keep the caller's GUC frame,
--- including the RPC digest already bound by the stable replay resolver.
-DO $delete_audit_binding$
-DECLARE
-  writer REGPROCEDURE := 'public.sync_delete_tasks__unguarded_20260628(jsonb)'::regprocedure;
-  body TEXT;
-  definition TEXT;
-  write_boundary CONSTANT TEXT := '  IF v_delete_mode = ''soft'' THEN';
-  scoped_keys CONSTANT TEXT[] := ARRAY['app.operation_id', 'app.client_git_sha',
-    'app.client_origin', 'app.deployment_epoch', 'app.origin_unverified'];
-  setting TEXT;
-BEGIN
-  SELECT replace(prosrc, chr(13) || chr(10), chr(10)) INTO STRICT body FROM pg_proc
-  WHERE oid = writer AND proowner = 'postgres'::regrole AND prosecdef
-    AND NOT has_function_privilege('authenticated', oid, 'EXECUTE')
-    AND NOT has_function_privilege('anon', oid, 'EXECUTE');
-  IF md5(body) = '0ba4564a3cf1c11f63d59ca7e8b4d4ef' THEN
-    IF NOT EXISTS (
-      SELECT 1 FROM pg_proc WHERE oid = writer AND proconfig @> ARRAY[
-        'app.operation_id=', 'app.client_git_sha=', 'app.client_origin=',
-        'app.deployment_epoch=', 'app.origin_unverified=']::text[]
-    ) THEN
-      RAISE EXCEPTION 'task delete audit binding postimage lost its caller-scoped GUCs';
-    END IF;
-    RETURN;
-  END IF;
-  IF md5(body) NOT IN ('a4709f70276ceab3d954e656a552bc12', '821a094ca0c9f85e04fd93174d31cecf')
-    OR length(body) - length(replace(body, write_boundary, '')) <> length(write_boundary) THEN
-    RAISE EXCEPTION 'task delete audit binding requires the reviewed private writer';
-  END IF;  definition := replace(pg_get_functiondef(writer), chr(13) || chr(10), chr(10));
-  EXECUTE replace(definition, write_boundary, $audit_context$  PERFORM set_config('app.operation_id', v_op_id::text, true);
-  PERFORM set_config('app.client_git_sha', COALESCE(v_client_git, ''), true);
-  PERFORM set_config('app.client_origin', COALESCE(v_client_origin, ''), true);
-  PERFORM set_config('app.deployment_epoch', v_client_epoch::text, true);
-  PERFORM set_config('app.origin_unverified', 'true', true);
-
-  IF v_delete_mode = 'soft' THEN$audit_context$);
-  FOREACH setting IN ARRAY scoped_keys LOOP
-    EXECUTE format('ALTER FUNCTION %s SET %s TO %L', writer,
-      array_to_string(ARRAY(SELECT quote_ident(part) FROM unnest(string_to_array(setting, '.')) part), '.'), '');
-  END LOOP;
-END;
-$delete_audit_binding$;
-
 -- Resolve the common contiguous text-edit case at the domain transaction boundary.
 -- No projection or audit row alone authorizes a change to the task.
 CREATE OR REPLACE FUNCTION public.sync_apply_task_restore_with_history(
@@ -493,6 +449,12 @@ DO $install_ordered_restore$
 DECLARE
   writer CONSTANT REGPROCEDURE := 'public.sync_apply_command_domain_tables()'::regprocedure;
   body TEXT;
+  definition TEXT;
+  delete_call CONSTANT TEXT := $call$        domain_result:=public.sync_delete_tasks(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'base_updated_at_map',jsonb_build_object(NEW.entity_id::text,NULLIF(NEW.base_updated_at,'')),'project_id',COALESCE(NEW.normalized_result_patch->>'project_id',NEW.normalized_result_patch->>'projectId',NEW.normalized_result_patch->'task'->>'project_id',NEW.normalized_result_patch->'task'->>'projectId',NEW.envelope->>'projectId',NEW.envelope->>'project_id'),'task_ids',jsonb_build_array(NEW.entity_id),'delete_mode',CASE WHEN NEW.command='task.permanently_delete' THEN 'purge' ELSE 'soft' END,'client_origin','offline-command-domain-apply'));$call$;
+  ordered_delete_call CONSTANT TEXT := $call$        -- ordered-domain-delete-audit
+        PERFORM set_config('app.operation_id', NEW.operation_id::text, true);
+        PERFORM set_config('app.client_origin', 'offline-command-domain-apply', true);
+        domain_result:=public.sync_delete_tasks(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'base_updated_at_map',jsonb_build_object(NEW.entity_id::text,NULLIF(NEW.base_updated_at,'')),'project_id',COALESCE(NEW.normalized_result_patch->>'project_id',NEW.normalized_result_patch->>'projectId',NEW.normalized_result_patch->'task'->>'project_id',NEW.normalized_result_patch->'task'->>'projectId',NEW.envelope->>'projectId',NEW.envelope->>'project_id'),'task_ids',jsonb_build_array(NEW.entity_id),'delete_mode',CASE WHEN NEW.command='task.permanently_delete' THEN 'purge' ELSE 'soft' END,'client_origin','offline-command-domain-apply'));$call$;
   direct_call CONSTANT TEXT := $call$        domain_result:=public.sync_upsert_task(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'task',COALESCE(NEW.normalized_result_patch->'task',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));$call$;
   ordered_call CONSTANT TEXT := $call$        IF NEW.command = 'task.restore' THEN
           domain_result := public.sync_apply_task_restore_with_history(NEW, jsonb_build_object(
@@ -500,24 +462,29 @@ DECLARE
             'task', COALESCE(NEW.normalized_result_patch->'task', NEW.normalized_result_patch),
             'client_origin', 'offline-command-domain-apply'));
         ELSE
-$call$ || direct_call || chr(10) || '        END IF;';
+        domain_result:=public.sync_upsert_task(jsonb_build_object('operation_id',NEW.operation_id,'protocol_version',1,'base_updated_at',NEW.base_updated_at,'task',COALESCE(NEW.normalized_result_patch->'task',NEW.normalized_result_patch),'client_origin','offline-command-domain-apply'));
+        END IF;$call$;
 BEGIN
   SELECT replace(prosrc, chr(13) || chr(10), chr(10)) INTO STRICT body FROM pg_proc
   WHERE oid = writer AND proowner = 'postgres'::regrole AND prosecdef
     AND proconfig = ARRAY['search_path=public, extensions, pg_temp']::text[]
     AND NOT has_function_privilege('authenticated', oid, 'EXECUTE')
     AND NOT has_function_privilege('anon', oid, 'EXECUTE');
-  IF md5(body) = '2a78ce86004a0793f6a4723b4e154ccd' THEN
-    IF position('sync_apply_task_restore_with_history' IN body) = 0 THEN
-      RAISE EXCEPTION 'ordered restore postimage lost its history dispatcher';
-    END IF;
+  IF position('ordered-domain-delete-audit' IN body) > 0
+    AND position('sync_apply_task_restore_with_history' IN body) > 0 THEN
     RETURN;
   END IF;
-  IF md5(body) NOT IN ('dc342513df28fb5deab86e517a9d389d', 'd35c14e7dbc1befe97ffdc5d5dac8f8d')
-    OR length(body) - length(replace(body, direct_call, '')) <> length(direct_call) THEN
-    RAISE EXCEPTION 'ordered restore requires the reviewed private domain writer';
+  IF position('ordered-domain-delete-audit' IN body) > 0
+    OR position('sync_apply_task_restore_with_history' IN body) > 0 THEN
+    RAISE EXCEPTION 'ordered domain dispatch postimage is only partially installed';
   END IF;
-  EXECUTE replace(replace(pg_get_functiondef(writer), chr(13) || chr(10), chr(10)), direct_call, ordered_call);
+  IF md5(body) NOT IN ('dc342513df28fb5deab86e517a9d389d', 'd35c14e7dbc1befe97ffdc5d5dac8f8d')
+    OR length(body) - length(replace(body, delete_call, '')) <> length(delete_call)
+    OR length(body) - length(replace(body, direct_call, '')) <> length(direct_call) THEN
+    RAISE EXCEPTION 'ordered domain dispatch requires the reviewed private domain writer';
+  END IF;
+  definition := replace(pg_get_functiondef(writer), chr(13) || chr(10), chr(10));
+  EXECUTE replace(replace(definition, delete_call, ordered_delete_call), direct_call, ordered_call);
 END;
 $install_ordered_restore$;
 

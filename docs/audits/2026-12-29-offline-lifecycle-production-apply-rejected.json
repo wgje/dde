@@ -1,0 +1,9 @@
+{
+  "format": "NANOFLOW_OFFLINE_LIFECYCLE_APPLY_V1",
+  "source": "mcp__supabase.apply_migration",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "migration": "20261229010000_sync_task_projection_ordered_shadow_history",
+  "migrationSourceSha256": "e5c993d0c9460cb083245f3536d2f1cd5abbd5b498dd391b285c25c78494089a",
+  "appliedAtUtc": "2026-12-29T04:52:13.884Z",
+  "toolResult": "{\"error\":{\"name\":\"HttpException\",\"message\":\"Failed to apply database migration: ERROR:  42501: permission denied to set parameter \\\"app.operation_id\\\"\\nCONTEXT:  SQL statement \\\"ALTER FUNCTION sync_delete_tasks__unguarded_20260628(jsonb) SET app.operation_id TO ''\\\"\\nPL/pgSQL function inline_code_block line 37 at EXECUTE\\n\"}}"
+}
