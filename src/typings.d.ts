@@ -130,6 +130,7 @@ interface NanoFlowBootFlags {
   WORKSPACE_SHELL_COMPOSITION_V3?: boolean;
   RESUME_COMPOSITE_PROBE_RPC_V1?: boolean;
   RESUME_METRICS_GATE_V1?: boolean;
+  OFFLINE_COMMAND_CAPTURE_V1?: boolean;
 }
 
 interface DirectoryPickerOptions {

@@ -1,0 +1,9 @@
+{
+  "format": "NANOFLOW_OFFLINE_LIFECYCLE_APPLY_V1",
+  "source": "mcp__supabase.apply_migration",
+  "projectRef": "fkhihclpghmmtbbywvoj",
+  "migration": "20261229010000_sync_task_projection_ordered_shadow_history",
+  "migrationSourceSha256": "030f8ffc06943d8cb5359b9ac653097264c3fb6eec3691adfd62224efb0b983b",
+  "appliedAtUtc": "2026-12-29T05:48:17.034Z",
+  "toolResult": "{\"success\":true}"
+}
