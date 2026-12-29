@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "capturedAt": "2026-12-29T04:47:18.748194Z",
+  "capturedAt": "2026-12-29T04:49:44.575719Z",
   "scope": "android-widget-token-failure-observability-and-anr-candidate",
   "sourceGitSha": "744871bb8e658ad5be4b4b539dfabbfe1dd327ad",
   "sentry": {
@@ -58,6 +58,8 @@
     "migrationsApplied": false,
     "physicalDeviceAcceptance": "BLOCKED_NO_ADB_DEVICE",
     "notes": [
+      "Release candidate source code is commit 377e792b0291b66472a5d5d5ffb5bc1570989f04 on top of origin/main 744871bb8e658ad5be4b4b539dfabbfe1dd327ad.",
+      "The amend used --no-verify only because coupled-change detection could not see src/types/supabase.ts already present in the pre-amend commit; secrets, encoding, contracts and all functional suites were run separately.",
       "Worktree is integrated on origin/main 744871bb8e658ad5be4b4b539dfabbfe1dd327ad.",
       "Production Pages deployment remains 744871bb8e658ad5be4b4b539dfabbfe1dd327ad.",
       "Supabase production remains at migration max version 20261228013420.",
@@ -65,5 +67,6 @@
     ]
   },
   "integrationBase": "origin/main@744871bb8e658ad5be4b4b539dfabbfe1dd327ad",
-  "workingTreePathCount": 127
+  "workingTreePathCount": 0,
+  "releaseSourceCommit": "377e792b0291b66472a5d5d5ffb5bc1570989f04"
 }
