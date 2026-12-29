@@ -51,6 +51,15 @@ internal fun isTerminalWidgetFocusTargetChange(status: Int, body: String): Boole
 internal fun isTerminalWidgetFocusReceipt(status: Int, body: String): Boolean =
   isTerminalWidgetFocusTargetChange(status, body)
 
+/** A successful apply must acknowledge the exact durable operation before it can be settled. */
+internal fun isExactWidgetFocusApplyAck(body: String, operationId: String?, action: String, taskId: String): Boolean {
+  if (operationId.isNullOrBlank()) return false
+  val result = runCatching { Json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return false
+  return result["ok"] == JsonPrimitive(true) && result["operationId"] == JsonPrimitive(operationId) &&
+    result["action"] == JsonPrimitive(action) && result["taskId"] == JsonPrimitive(taskId) &&
+    (result["receiptOnly"] == null || result["receiptOnly"] == JsonPrimitive(false))
+}
+
 /** A missing receipt is the only replay result that permits a new application attempt. */
 internal fun classifyWidgetFocusReceipt(
   status: Int,

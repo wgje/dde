@@ -220,6 +220,7 @@ object NanoflowWidgetGateActionHandler {
         event.ownerDeviceId,
         event.operationId,
         event.bindingGeneration,
+        event,
       )
     }.getOrElse { error ->
       if (error is CancellationException) throw error

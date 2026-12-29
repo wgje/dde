@@ -1398,6 +1398,34 @@
   },
   "productionOnly": [
     {
+      "version": "20261226031616",
+      "name": "widget_focus_session_base_revision",
+      "reason": "Preserves the original server statement for the conditional Focus base revision. The active source has the same program and a different terminal line ending.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-20261228/20261226031616_widget_focus_session_base_revision.sql",
+      "statementSha256": "c67757b92828117e60e4e32bdba99982500fdecda87a3ef6310b8565eb3871d5"
+    },
+    {
+      "version": "20261226035127",
+      "name": "widget_focus_offline_revision_and_retry",
+      "reason": "Preserves the single staged offline Focus revision and retry migration as executed. The canonical files describe separate stages and have distinct bytes.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-20261228/20261226035127_widget_focus_offline_revision_and_retry.sql",
+      "statementSha256": "f603727bd77df77148206abdc714165d804561588523dcfafbe8615bdddce1cf"
+    },
+    {
+      "version": "20261227151457",
+      "name": "widget_summary_push_token_atomic_finalize",
+      "reason": "Preserves the submitted summary push-token finalizer bytes. The local file includes a terminal newline.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-20261228/20261227151457_widget_summary_push_token_atomic_finalize.sql",
+      "statementSha256": "514ead11a6ca3970c8f6444dcc97b2f72d762aba396f41f1ce0d509f3f2dd4b3"
+    },
+    {
+      "version": "20261228013420",
+      "name": "widget_operational_retention_instances",
+      "reason": "Preserves the submitted widget operational retention bytes. The local file includes a terminal newline.",
+      "archivePath": "supabase/migrations/archive/remote-ledger-widget-20261228/20261228013420_widget_operational_retention_instances.sql",
+      "statementSha256": "e5799df7fb872a49978a18796c58acacfc7efa566b3e57a807d2f6d6faba1188"
+    },
+    {
       "version": "20261217043912",
       "name": "task_metadata_null_equivalence_20261217040000",
       "reason": "Historical production SQL retained with its original comment and terminal byte. The checked-in source remains a distinct release artifact.",

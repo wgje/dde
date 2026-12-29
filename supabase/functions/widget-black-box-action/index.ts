@@ -39,6 +39,8 @@ interface RequestBody {
   action?: string;
   operationId?: string;
   originBindingGeneration?: number;
+  instanceId?: string;
+  activationId?: string;
 }
 
 type ActionKind = 'read' | 'complete';
@@ -397,6 +399,12 @@ async function handleRequest(req: Request): Promise<Response> {
   if (operationId !== null && !isUuid(operationId)) {
     return errorResponse(responseHeaders, 400, 'INVALID_OPERATION_ID', 'operationId must be a UUID');
   }
+  const instanceId = body.instanceId;
+  const activationId = body.activationId;
+  if ((instanceId !== undefined && (!isUuid(instanceId) || operationId === null))
+    || (activationId !== undefined && (!isUuid(activationId) || instanceId === undefined))) {
+    return errorResponse(responseHeaders, 400, 'INVALID_WIDGET_INSTALLATION', 'Invalid widget installation scope');
+  }
   const requestedOriginBindingGeneration = body.originBindingGeneration;
   if (operationId !== null && (
     typeof requestedOriginBindingGeneration !== 'number'
@@ -438,14 +446,19 @@ async function handleRequest(req: Request): Promise<Response> {
   const originBindingGeneration = operationId === null
     ? device.binding_generation
     : requestedOriginBindingGeneration!;
-  const rpcResult = await client.rpc<WidgetBlackBoxActionRpcResult>('apply_widget_black_box_action', {
+  const actionArgs = {
     p_user_id: device.user_id,
     p_device_id: device.id,
     p_entry_id: entryId,
     p_action: action,
     p_origin_binding_generation: originBindingGeneration,
     p_operation_id: operationId,
-  });
+  };
+  const rpcResult = instanceId === undefined
+    ? await client.rpc<WidgetBlackBoxActionRpcResult>('apply_widget_black_box_action', actionArgs)
+    : await client.rpc<WidgetBlackBoxActionRpcResult>('apply_widget_black_box_action_for_instance', {
+      ...actionArgs, p_instance_id: instanceId, p_activation_id: activationId ?? null,
+    });
 
   if (rpcResult.error) {
     console.error('[widget-black-box-action] action RPC failed', rpcResult.error);

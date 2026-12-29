@@ -92,7 +92,20 @@ internal object NanoflowWidgetUninstallDrain {
         continue
       }
       val storedInstanceId = store.readInstanceId(claimed.appWidgetId)
-      if (isInstalled(claimed.appWidgetId) && storedInstanceId == claimed.instanceId) {
+      val hostInstalled = isInstalled(claimed.appWidgetId)
+      if (hostInstalled && storedInstanceId == claimed.instanceId) {
+        val currentActivationId = runCatching {
+          store.readCurrentCommittedActivationId(
+            claimed.appWidgetId, claimed.instanceId, claimed.deviceId, claimed.bindingGeneration,
+          )
+        }.getOrNull()
+        if (currentActivationId != null && currentActivationId != claimed.activationId) {
+          outbox.markTerminal(claimed.operationId, "WIDGET_ACTIVATION_MISMATCH", 409)
+          sawReview = true
+          continue
+        }
+      }
+      if (hostInstalled && storedInstanceId == claimed.instanceId) {
         // The exact incarnation is live again (registration in flight); never settle it.
         outbox.markFailed(claimed.operationId, "host-still-installed")
         sawRetry = true

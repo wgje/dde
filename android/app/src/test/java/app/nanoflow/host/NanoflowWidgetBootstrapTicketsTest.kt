@@ -151,6 +151,27 @@ class NanoflowWidgetBootstrapTicketsTest {
     assertEquals(2, calls)
   }
 
+  @Test fun `native attempt expiring during ticket issuance never reaches the browser`() = runBlocking {
+    var clock = at
+    var calls = 0
+    val attempt = scope().copy(bootstrapActionExpiresAtMs = at + 1_000L)
+    val issuer = NanoflowWidgetBootstrapTickets({ clock }) { body ->
+      calls++
+      clock = at + 1_000L
+      response(body)
+    }
+
+    val expiredInFlight = assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+      issuer.attach(attempt) { true }
+    }
+    assertEquals(TICKET_REASON_STALE, expiredInFlight.reason)
+    val expiredBeforeRetry = assertFailsWith<NanoflowWidgetBootstrapTicketUnavailable> {
+      issuer.attach(attempt) { true }
+    }
+    assertEquals(TICKET_REASON_STALE, expiredBeforeRetry.reason)
+    assertEquals(1, calls)
+  }
+
   @Test fun `each scope response substitution is rejected`() = runBlocking {
     for (key in listOf("ticketId", "phase", "deviceId", "installationId", "hostInstanceId", "bootstrapNonce", "instanceId", "originOwnerUserId")) {
       val issuer = NanoflowWidgetBootstrapTickets({ at }) { body -> response(body) { it[key] = JsonPrimitive("wrong") } }

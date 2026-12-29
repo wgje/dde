@@ -41,8 +41,10 @@ class NanoflowWidgetRefreshSchedulingCleanupTest {
       workManager.enqueueUniqueWork(
         name,
         androidx.work.ExistingWorkPolicy.KEEP,
-        OneTimeWorkRequestBuilder<NanoflowWidgetRefreshWorker>().build(),
-      )
+        OneTimeWorkRequestBuilder<NanoflowWidgetRefreshWorker>()
+          .setInitialDelay(1, TimeUnit.HOURS)
+          .build(),
+      ).result.get(5, TimeUnit.SECONDS)
     }
 
     NanoflowWidgetRefreshSchedulingCleanup
@@ -52,8 +54,8 @@ class NanoflowWidgetRefreshSchedulingCleanupTest {
     val cancelled = workManager.getWorkInfosForUniqueWork(legacyGate).get(5, TimeUnit.SECONDS)
     val cancelledBurst = workManager.getWorkInfosForUniqueWork(legacyBurst).get(5, TimeUnit.SECONDS)
     val preserved = workManager.getWorkInfosForUniqueWork(newGate).get(5, TimeUnit.SECONDS)
-    assertTrue(cancelled.all { it.state == WorkInfo.State.CANCELLED })
-    assertTrue(cancelledBurst.all { it.state == WorkInfo.State.CANCELLED })
+    assertEquals(WorkInfo.State.CANCELLED, cancelled.single().state)
+    assertEquals(WorkInfo.State.CANCELLED, cancelledBurst.single().state)
     assertEquals(1, preserved.size)
     assertTrue(preserved.single().state != WorkInfo.State.CANCELLED)
   }

@@ -40,7 +40,7 @@ class NanoflowFirebaseMessagingServiceContractTest {
     assertTrue(refreshWorker.contains("fun enqueueWidgetDirtyRefresh("))
     assertTrue(refreshWorker.contains("NanoflowWidgetRefreshWorker.enqueueFocusHintRefresh("))
     assertTrue(refreshWorker.contains("reason = \"widget-dirty-push-focus\""))
-    assertTrue(refreshWorker.contains("NanoflowWidgetRefreshWorker.enqueue(context, reason = \"widget-dirty-push\")"))
+    assertTrue(refreshWorker.contains("NanoflowWidgetPushSignalWorker.enqueue(context, reason = \"widget-dirty-push\")"))
   }
 
   @Test

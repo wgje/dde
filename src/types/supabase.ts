@@ -2194,8 +2194,32 @@ export type Database = {
           },
         ]
       }
+      widget_instance_activation_receipts: {
+        Row: {
+          activation_id: string
+          instance_id: string
+        }
+        Insert: {
+          activation_id: string
+          instance_id: string
+        }
+        Update: {
+          activation_id?: string
+          instance_id?: string
+        }
+        Relationships: [
+          {
+            foreignKeyName: "widget_instance_activation_receipts_instance_id_fkey"
+            columns: ["instance_id"]
+            isOneToOne: false
+            referencedRelation: "widget_instances"
+            referencedColumns: ["id"]
+          },
+        ]
+      }
       widget_instances: {
         Row: {
+          activation_id: string | null
           binding_generation: number
           config_scope: string
           created_at: string
@@ -2212,6 +2236,7 @@ export type Database = {
           user_id: string
         }
         Insert: {
+          activation_id?: string | null
           binding_generation?: number
           config_scope?: string
           created_at?: string
@@ -2228,6 +2253,7 @@ export type Database = {
           user_id: string
         }
         Update: {
+          activation_id?: string | null
           binding_generation?: number
           config_scope?: string
           created_at?: string
@@ -2407,6 +2433,7 @@ export type Database = {
       }
       widget_notify_events: {
         Row: {
+          accepted_device_bindings: string[] | null
           created_at: string
           event_type: string
           last_status: string
@@ -2418,6 +2445,7 @@ export type Database = {
           webhook_id: string
         }
         Insert: {
+          accepted_device_bindings?: string[] | null
           created_at?: string
           event_type: string
           last_status?: string
@@ -2429,6 +2457,7 @@ export type Database = {
           webhook_id: string
         }
         Update: {
+          accepted_device_bindings?: string[] | null
           created_at?: string
           event_type?: string
           last_status?: string
@@ -2862,6 +2891,56 @@ export type Database = {
           p_task_patch_wait_minutes: number
           p_user_id: string
           p_wait_minutes: number
+        }
+        Returns: Json
+      }
+      apply_widget_black_box_action_for_instance: {
+        Args: {
+          p_action: string
+          p_activation_id: string
+          p_device_id: string
+          p_entry_id: string
+          p_instance_id: string
+          p_operation_id: string
+          p_origin_binding_generation: number
+          p_user_id: string
+        }
+        Returns: Json
+      }
+      apply_widget_focus_action_for_instance: {
+        Args: {
+          p_action: string
+          p_action_now: string
+          p_action_result: Json
+          p_activation_id: string
+          p_binding_generation: number
+          p_device_id: string
+          p_expected_updated_at: string
+          p_focus_session_id: string
+          p_instance_id: string
+          p_next_session_state: Json
+          p_operation_id: string
+          p_task_id: string
+          p_task_patch_id: string
+          p_task_patch_kind: string
+          p_task_patch_wait_minutes: number
+          p_user_id: string
+          p_wait_minutes: number
+        }
+        Returns: Json
+      }
+      apply_widget_uninstall_instance_v2: {
+        Args: {
+          p_activation_id: string
+          p_binding_generation: number
+          p_device_id: string
+          p_host_instance_id: string
+          p_installation_id: string
+          p_instance_id: string
+          p_platform: string
+          p_secret_hash: string
+          p_token_hash: string
+          p_user_id: string
         }
         Returns: Json
       }

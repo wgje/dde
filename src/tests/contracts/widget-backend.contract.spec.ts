@@ -681,7 +681,7 @@ describe('Widget backend foundation contract', () => {
     expect(notifyFn).toContain("directTable === 'black_box_entries'");
     expect(notifyFn).toContain("table: 'focus_sessions' as const");
     expect(notifyFn).toContain('const throttleRow = throttleBypass ? null : await loadNotifyThrottle(client, userId);');
-    expect(notifyFn).toContain("await finishNotifyEvent(client, webhookId, 'provider-unavailable', userId, summaryCursor);");
+    expect(notifyFn).toContain("await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'provider-unavailable', userId, summaryCursor);");
     expect(notifyFn).toContain('if (usesStandardWebhookHeaders) {');
     expect(notifyFn).toContain('limits.notifyIpPerMinute === 0');
     expect(notifyFn).toContain("normalizeWidgetWebhookSecret(Deno.env.get('WIDGET_NOTIFY_WEBHOOK_SECRET')");

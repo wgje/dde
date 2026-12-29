@@ -36,6 +36,7 @@ private data class WidgetUninstallRequest(
   val platform: String,
   val bindingGeneration: Int,
   val instanceId: String,
+  val activationId: String? = null,
   val hostInstanceId: String,
   val sizeBucket: String,
   val operationId: String,
@@ -44,6 +45,11 @@ private data class WidgetUninstallRequest(
 internal const val MAX_WIDGET_UNINSTALL_RESPONSE_BYTES = 16 * 1024
 private const val WIDGET_UNINSTALL_PATH = "functions/v1/widget-uninstall"
 private val uninstallResponseJson = Json { ignoreUnknownKeys = true }
+private val uninstallRequestJson = Json {
+  ignoreUnknownKeys = true
+  encodeDefaults = true
+  explicitNulls = false
+}
 
 /** Stored uninstall origin must be present and equal the build-time pinned project. */
 internal fun normalizeUninstallOrigin(raw: String?): String? =
@@ -103,11 +109,6 @@ internal class NanoflowWidgetUninstallHttpTransport(
   private val boundary: NanoflowWidgetUninstallHttpBoundary = NanoflowWidgetUninstallHttpBoundary(),
   private val expectedNetwork: NanoflowWidgetUninstallNetworkSnapshot? = null,
 ) : NanoflowWidgetUninstallRemote {
-  private val json = Json {
-    ignoreUnknownKeys = true
-    encodeDefaults = true
-  }
-
   override suspend fun execute(
     intent: NanoflowWidgetUninstallIntent,
     credential: NanoflowWidgetUninstallCredential,
@@ -125,21 +126,7 @@ internal class NanoflowWidgetUninstallHttpTransport(
     }
     val origin = normalizeUninstallOrigin(intent.apiOrigin)
       ?: return@withContext NanoflowWidgetUninstallRemoteResult.Terminal("UNTRUSTED_API_ORIGIN")
-    val body = json.encodeToString(
-      WidgetUninstallRequest.serializer(),
-      WidgetUninstallRequest(
-        action = "uninstall-instance",
-        deviceId = intent.deviceId,
-        installationId = intent.installationId,
-        deviceSecret = credential.deviceSecret,
-        platform = BuildConfig.NANOFLOW_WIDGET_PLATFORM,
-        bindingGeneration = intent.bindingGeneration,
-        instanceId = intent.instanceId,
-        hostInstanceId = intent.hostInstanceId,
-        sizeBucket = intent.sizeBucket,
-        operationId = intent.operationId,
-      ),
-    )
+    val body = buildWidgetUninstallRequestBody(intent, credential)
     val state = NanoflowWidgetUninstallHttpState()
     try {
       boundary.await(state) {
@@ -266,3 +253,23 @@ internal class NanoflowWidgetUninstallHttpTransport(
     }
   }
 }
+
+internal fun buildWidgetUninstallRequestBody(
+  intent: NanoflowWidgetUninstallIntent,
+  credential: NanoflowWidgetUninstallCredential,
+): String = uninstallRequestJson.encodeToString(
+  WidgetUninstallRequest.serializer(),
+  WidgetUninstallRequest(
+    action = "uninstall-instance",
+    deviceId = intent.deviceId,
+    installationId = intent.installationId,
+    deviceSecret = credential.deviceSecret,
+    platform = BuildConfig.NANOFLOW_WIDGET_PLATFORM,
+    bindingGeneration = intent.bindingGeneration,
+    instanceId = intent.instanceId,
+    activationId = intent.activationId?.takeIf { it.isNotBlank() },
+    hostInstanceId = intent.hostInstanceId,
+    sizeBucket = intent.sizeBucket,
+    operationId = intent.operationId,
+  ),
+)

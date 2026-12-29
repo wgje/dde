@@ -14,6 +14,8 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 
 internal const val MAX_WIDGET_FOCUS_REPLAY_ATTEMPTS = 8
 
@@ -96,7 +98,7 @@ class NanoflowWidgetFocusReplayWorker(
     internal const val UNIQUE_WORK_PREFIX = "nanoflow-focus-v2-"
 
     /** Renew only current-owner Focus work after process death or a missed enqueue. */
-    internal var storeFactoryForTest: ((Context) -> NanoflowWidgetStore)? = null
+    internal var storeFactoryForTest: (suspend (Context) -> NanoflowWidgetStore)? = null
     internal var continuationEnqueuerForTest: (suspend (Context, String, Int) -> Unit)? = null
     internal var batchRunnerForTest: (suspend (Context, String, Int) -> NanoflowWidgetFocusReplayBatchResult)? = null
 
@@ -120,22 +122,35 @@ class NanoflowWidgetFocusReplayWorker(
         ?: NanoflowWidgetStore(context.applicationContext)
       val binding = store.readBinding() ?: return
       store.retireInactiveReplayEvents(binding.deviceId, binding.bindingGeneration)
-      val operationIds = store.pendingFocusReplay(binding).map { it.operationId }.distinct()
+      val pending = store.currentFocusReplayEvents(binding)
+      for (event in pending) {
+        if (event.hasNetworkReplayTarget()) continue
+        val claimed = store.takeoverDurableReplayEvents(binding.deviceId, binding.bindingGeneration, event.eventId)
+          .singleOrNull()
+          ?.let { store.claimDurableReplayEvent(it) } ?: continue
+        store.updateDurableReplayEvent(claimed.eventId, "needs-review", "focus replay target or action is missing or local-only")
+      }
+      val operationIds = pending.filter { it.hasNetworkReplayTarget() }.map { it.operationId }.distinct()
       if (operationIds.isEmpty()) return
       schedulePending(context, binding.deviceId, binding.bindingGeneration, operationIds, manualWake)
     }
 
     private suspend fun NanoflowWidgetStore.pendingFocusReplay(
       binding: StoredWidgetBinding,
+    ): List<NanoflowWidgetReplayEvent> = currentFocusReplayEvents(binding).filter { it.hasNetworkReplayTarget() }
+
+    private suspend fun NanoflowWidgetStore.currentFocusReplayEvents(
+      binding: StoredWidgetBinding,
     ): List<NanoflowWidgetReplayEvent> =
       readDurableReplayEvents().filter { event ->
         event.kind == "focus-action" &&
           event.status in ACTIVE_FOCUS_REPLAY_STATES &&
           event.ownerDeviceId == binding.deviceId &&
-          event.bindingGeneration == binding.bindingGeneration &&
-          event.appWidgetInstanceId?.isNotBlank() == true &&
-          isNetworkReplayableFocusAction(event.focusAction, event.taskId, event.targetIndex)
+          event.bindingGeneration == binding.bindingGeneration
       }
+
+    private fun NanoflowWidgetReplayEvent.hasNetworkReplayTarget(): Boolean =
+      !appWidgetInstanceId.isNullOrBlank() && isNetworkReplayableFocusAction(focusAction, taskId, targetIndex)
 
     internal fun schedule(context: Context, ownerDeviceId: String, bindingGeneration: Int): Operation =
       enqueue(context, ownerDeviceId, bindingGeneration, ExistingWorkPolicy.KEEP)
@@ -155,18 +170,39 @@ class NanoflowWidgetFocusReplayWorker(
       bindingGeneration: Int,
       operationIds: List<String>,
       manualWake: Boolean = false,
-    ) {
-      // Each operation needs its own delayed wake while the preceding operation can still be settling.
-      for (operationId in operationIds) {
+      enqueuePrimary: suspend () -> Unit = {
+        enqueue(context, ownerDeviceId, bindingGeneration, ExistingWorkPolicy.KEEP, manualWake).await()
+      },
+      enqueueRecovery: suspend (String) -> Unit = { operationId ->
+        scheduleRecoveryWake(context, ownerDeviceId, bindingGeneration, operationId).await()
+      },
+    ): Unit = coroutineScope {
+      // Arm the fast path even when a delayed wake is slow to persist. Still confirm both
+      // paths because KEEP can coalesce the primary with a worker that already read the journal.
+      val primaryFailure = async {
         try {
-          scheduleRecoveryWake(context, ownerDeviceId, bindingGeneration, operationId).await()
+          enqueuePrimary()
+          null
         } catch (error: CancellationException) {
           throw error
         } catch (error: Exception) {
+          error
+        }
+      }
+      var firstRecoveryFailure: Exception? = null
+      // Each operation needs its own delayed wake while the preceding operation can still be settling.
+      for (operationId in operationIds) {
+        try {
+          enqueueRecovery(operationId)
+        } catch (error: CancellationException) {
+          throw error
+        } catch (error: Exception) {
+          if (firstRecoveryFailure == null) firstRecoveryFailure = error
           NanoflowWidgetTelemetry.warn("widget_focus_recovery_wake_enqueue_failed", error = error)
         }
       }
-      enqueue(context, ownerDeviceId, bindingGeneration, ExistingWorkPolicy.KEEP, manualWake).await()
+      primaryFailure.await()?.let { throw it }
+      firstRecoveryFailure?.let { throw it }
     }
 
     /** Appends one continuation to the current chain; KEEP would lose this wake while a worker is ending. */

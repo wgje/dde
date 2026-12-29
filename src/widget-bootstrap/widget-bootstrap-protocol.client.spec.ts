@@ -142,6 +142,53 @@ it.each([false, true])('requires the initiating login throughout ticket redempti
   }
 });
 
+it('carries a versioned activation through the direct register fallback', async () => {
+  const client = createClient('return');
+  const protocol = createProtocol(client, createCaptureLogger(), true, () => 1);
+  client.functions.invoke.mockResolvedValueOnce({
+    error: null,
+    data: {
+      deviceId: DEVICE_ID, instance: { id: INSTANCE_ID }, bindingGeneration: 1,
+      expiresAt: '2099-01-01T00:00:00Z', widgetToken: TOKEN_SENTINEL, activationId: NONCE,
+    },
+  });
+  const result = await protocol.completeAndroidBootstrap({
+    ...legacyOwnerContextRequest, originOwnerUserId: OWNER_ID,
+    bootstrapPhase: 'register', uninstallFence: true,
+  });
+  expect(client.functions.invoke).toHaveBeenCalledWith('widget-register',
+    expect.objectContaining({ body: expect.objectContaining({ activationId: NONCE }) }));
+  expect(result.ok).toBe(true);
+  if (result.ok) expect(new URL(result.value.callbackUrl).searchParams.get('widgetActivationId')).toBe(NONCE);
+});
+
+it.each([NONCE, undefined, TICKET_ID])('requires the activation echo before native callback (%s)', async activationId => {
+  const client = createClient('return');
+  const capture = createCaptureLogger();
+  const protocol = createProtocol(client, capture, true, () => 1);
+  client.functions.invoke.mockResolvedValueOnce({
+    error: null,
+    data: {
+      ok: true, protocolVersion: 3, phase: 'register', ticketId: TICKET_ID,
+      ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+      hostInstanceId: '342', bootstrapNonce: NONCE, instance: { id: INSTANCE_ID },
+      bindingGeneration: 1, expiresAt: '2099-01-01T00:00:00Z',
+      widgetToken: TOKEN_SENTINEL, activationId,
+    },
+  });
+  const result = await protocol.completeAndroidBootstrap({
+    ...ticketOwnerContextRequest, bootstrapPhase: 'register', uninstallFence: true,
+  });
+  expect(client.functions.invoke).toHaveBeenCalledWith('widget-bootstrap-ticket',
+    expect.objectContaining({ body: expect.objectContaining({ uninstallFence: true }) }));
+  if (activationId === NONCE) {
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(new URL(result.value.callbackUrl).searchParams.get('widgetActivationId')).toBe(NONCE);
+  } else {
+    expect(result.ok).toBe(false);
+  }
+});
+
 it.each(['session-unavailable', 'different-owner', 'session-timeout'] as const)(
   'does not publish a successful receipt during %s', async scenario => {
     vi.useFakeTimers();

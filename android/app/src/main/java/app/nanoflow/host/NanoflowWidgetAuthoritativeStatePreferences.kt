@@ -17,6 +17,7 @@ internal class NanoflowWidgetAuthoritativeStatePreferences(
   private fun ownerDeviceKey(id: Int) = stringPreferencesKey("summary.$id.ownerDeviceId")
   private fun ownerGenerationKey(id: Int) = intPreferencesKey("summary.$id.ownerGeneration")
   private fun ownerEpochKey(id: Int) = longPreferencesKey("summary.$id.ownerEpoch")
+  private val backoffKindKey = stringPreferencesKey("rateLimit.kind")
   private val backoffUntilKey = longPreferencesKey("rateLimit.backoffUntilMs")
   private val backoffDeviceKey = stringPreferencesKey("rateLimit.ownerDeviceId")
   private val backoffGenerationKey = intPreferencesKey("rateLimit.ownerGeneration")
@@ -107,7 +108,13 @@ internal class NanoflowWidgetAuthoritativeStatePreferences(
     if (!backoffMatches(prefs, owner, epoch)) clearBackoff(prefs)
   }
 
-  fun persistBackoff(prefs: MutablePreferences, ticket: NanoflowWidgetAuthoritativeRefreshTicket, seconds: Int) {
+  fun persistBackoff(
+    prefs: MutablePreferences,
+    ticket: NanoflowWidgetAuthoritativeRefreshTicket,
+    seconds: Int,
+    kind: WidgetSummaryBackoff,
+  ) {
+    prefs[backoffKindKey] = kind.name
     prefs[backoffUntilKey] = System.currentTimeMillis() + seconds * 1000L
     prefs[backoffEpochKey] = ticket.bindingEpoch
     if (ticket.owner == null) {
@@ -119,8 +126,16 @@ internal class NanoflowWidgetAuthoritativeStatePreferences(
     }
   }
 
-  fun backoffUntil(prefs: Preferences, owner: NanoflowWidgetBindingIdentity?, epoch: Long): Long? =
-    prefs[backoffUntilKey]?.takeIf { backoffMatches(prefs, owner, epoch) }
+  fun activeBackoff(prefs: Preferences, owner: NanoflowWidgetBindingIdentity?, epoch: Long): WidgetSummaryBackoff? {
+    val until = prefs[backoffUntilKey] ?: return null
+    if (until <= System.currentTimeMillis() || !backoffMatches(prefs, owner, epoch)) return null
+    // Older builds stored only a deadline. Treat it as retryable until it expires.
+    return if (prefs[backoffKindKey] == WidgetSummaryBackoff.REFRESH_DISABLED.name) {
+      WidgetSummaryBackoff.REFRESH_DISABLED
+    } else {
+      WidgetSummaryBackoff.RATE_LIMITED
+    }
+  }
 
   fun clearExpiredBackoff(prefs: MutablePreferences, nowMs: Long = System.currentTimeMillis()) {
     val until = prefs[backoffUntilKey] ?: return
@@ -130,6 +145,7 @@ internal class NanoflowWidgetAuthoritativeStatePreferences(
 
   fun clearBackoff(prefs: MutablePreferences) {
     prefs.remove(backoffUntilKey)
+    prefs.remove(backoffKindKey)
     prefs.remove(backoffDeviceKey)
     prefs.remove(backoffGenerationKey)
     prefs.remove(backoffEpochKey)

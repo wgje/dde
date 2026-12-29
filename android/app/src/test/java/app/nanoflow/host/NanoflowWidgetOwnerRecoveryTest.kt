@@ -56,7 +56,7 @@ class NanoflowWidgetOwnerRecoveryTest {
 
   private suspend fun seedActiveBindingWithSummary(
     appWidgetId: Int,
-    summary: WidgetSummaryResponse = WidgetSummaryResponse(
+    summary: WidgetSummaryResponse? = WidgetSummaryResponse(
       trustState = "trusted",
       sourceState = "cloud-confirmed",
       entryUrl = "./#/projects",
@@ -101,13 +101,10 @@ class NanoflowWidgetOwnerRecoveryTest {
       ),
       acceptedPushToken = null,
     )
-    val start = store.beginAuthoritativeRefresh(appWidgetId)
-    assertNotNull(store.commitAuthoritativeRefresh(
-      start.ticket,
-      NanoflowWidgetAuthoritativeRefreshCommit(
-        summary = summary,
-      ),
-    ))
+    if (summary != null) {
+      val start = store.beginAuthoritativeRefresh(appWidgetId)
+      assertNotNull(store.commitAuthoritativeRefresh(start.ticket, NanoflowWidgetAuthoritativeRefreshCommit(summary)))
+    }
     return deviceIdentity
   }
 
@@ -182,6 +179,7 @@ class NanoflowWidgetOwnerRecoveryTest {
           appWidgetId = 7,
           gateAction = BlackBoxEntryAction.COMPLETE.wireValue,
           entryId = clicked.entryId,
+          appWidgetInstanceId = store.readInstanceId(7),
           ownerDeviceId = identity.deviceId,
           bindingGeneration = 3,
           createdAtMs = 1L,
@@ -241,6 +239,7 @@ class NanoflowWidgetOwnerRecoveryTest {
         trustState = "verified",
         sourceState = "cloud-confirmed",
         entryUrl = "./#/projects",
+        summaryVersion = "synthetic-version",
         pushTokenStatus = "registered",
         pushTokenRetryable = false,
         pushTokenAcceptedAt = "2026-12-27T10:00:00Z",
@@ -280,6 +279,7 @@ class NanoflowWidgetOwnerRecoveryTest {
         trustState = "provisional",
         sourceState = "cloud-confirmed",
         entryUrl = "./#/projects",
+        summaryVersion = "synthetic-version",
         pushTokenStatus = "retryable-failure",
         pushTokenRetryable = true,
       )
@@ -331,10 +331,89 @@ class NanoflowWidgetOwnerRecoveryTest {
     }
   }
 
-  @Test fun `a non-2xx terminal push rejection does not schedule a retry loop`(): Unit = runBlocking {
+  @Test fun `failed summaries retain the cache and retry without a pending push token`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      seedActiveBindingWithSummary(7, WidgetSummaryResponse(
+        trustState = "trusted",
+        sourceState = "cloud-confirmed",
+        summaryVersion = "cached-version",
+      ))
+      val responses = ArrayDeque(listOf(
+        NanoflowWidgetRepository.HttpResponse(503, """{"sourceState":"cloud-confirmed","trustState":"trusted","code":"WIDGET_TEMPORARILY_UNAVAILABLE"}"""),
+        NanoflowWidgetRepository.HttpResponse(200, "invalid JSON"),
+        NanoflowWidgetRepository.HttpResponse(200, "{}"),
+        NanoflowWidgetRepository.HttpResponse(200, """{"sourceState":"cloud-confirmed","trustState":"verified"}"""),
+        NanoflowWidgetRepository.HttpResponse(200, """{"sourceState":"cloud-confirmed","trustState":"untrusted","summaryVersion":"older-version","degradedReasons":["summary-version-regressed"]}"""),
+        NanoflowWidgetRepository.HttpResponse(200, """{"sourceState":"cloud-confirmed","trustState":"trusted","summaryVersion":"fresh-version"}"""),
+      ))
+      val repository = NanoflowWidgetRepository(context, store, summaryTransport = { _, _, _ -> responses.removeFirst() })
+
+      assertNull(store.readPendingPushToken())
+      repeat(5) {
+        val ticket = assertNotNull(repository.refreshWidget(7))
+        assertTrue(ticket.retryRequired)
+        assertEquals(NanoflowWidgetTargetSettlementQuality.DEGRADED, ticket.completionQuality)
+        assertEquals("cached-version", store.readSummary(7)?.summaryVersion)
+      }
+      val recovered = assertNotNull(repository.refreshWidget(7))
+      assertFalse(recovered.retryRequired)
+      assertEquals(NanoflowWidgetTargetSettlementQuality.AUTHORITATIVE, recovered.completionQuality)
+      assertEquals("fresh-version", store.readSummary(7)?.summaryVersion)
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `limited refresh stays retryable on cached and new instances without bypassing shared backoff`(): Unit = runBlocking {
     resetWidgetState()
     try {
       seedActiveBindingWithSummary(7)
+      seedActiveBindingWithSummary(8, summary = null)
+      var requests = 0
+      val repository = NanoflowWidgetRepository(context, store, summaryTransport = { _, _, _ ->
+        requests++
+        NanoflowWidgetRepository.HttpResponse(429, """{"code":"RATE_LIMITED","retryAfterSeconds":60}""")
+      })
+
+      assertTrue(assertNotNull(repository.refreshWidget(7)).retryRequired)
+      assertTrue(assertNotNull(repository.refreshWidget(7)).retryRequired)
+      assertNull(store.readSummary(8))
+      assertTrue(assertNotNull(repository.refreshWidget(8)).retryRequired)
+      assertEquals(1, requests)
+    } finally {
+      resetWidgetState()
+    }
+  }
+
+  @Test fun `a non-2xx terminal push rejection does not schedule a retry loop`(): Unit = runBlocking {
+    resetWidgetState()
+    try {
+      val waitingTask = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+      val commandCenter = WidgetCommandCenterSummary(
+        mainTaskId = waitingTask,
+        focusedTaskId = waitingTask,
+        backupCount = 2,
+        slots = listOf(WidgetCommandCenterSlot(
+          taskId = waitingTask,
+          title = "Waiting task",
+          waitMinutes = 15,
+          waitEndAt = "2030-01-01T00:15:00Z",
+          waitExpired = true,
+          focusStatus = "suspended_waiting",
+          isMain = true,
+          valid = true,
+        )),
+      )
+      seedActiveBindingWithSummary(7, WidgetSummaryResponse(
+        trustState = "trusted",
+        sourceState = "cloud-confirmed",
+        entryUrl = "./#/projects",
+        summaryVersion = "cached-wait-version",
+        focus = WidgetFocusSummary(active = true, valid = true, taskId = waitingTask),
+        commandCenter = commandCenter,
+      ))
+      assertEquals(commandCenter, assertNotNull(store.readSummary(7)).commandCenter)
       assertTrue(NanoflowWidgetRepository(context, store).rememberPushToken("synthetic-replacement-push-token"))
       val syncingRepository = NanoflowWidgetRepository(
         context = context,
@@ -359,6 +438,9 @@ class NanoflowWidgetOwnerRecoveryTest {
       val ticket = assertNotNull(syncingRepository.refreshWidget(7))
 
       assertFalse(ticket.retryRequired)
+      val retained = assertNotNull(store.readSummary(7))
+      assertEquals("WIDGET_REFRESH_DISABLED", retained.code)
+      assertEquals(commandCenter, retained.commandCenter)
       assertEquals("synthetic-replacement-push-token", store.readPendingPushToken())
       assertFalse(syncingRepository.shouldBootstrap(7))
     } finally {
@@ -375,6 +457,7 @@ class NanoflowWidgetOwnerRecoveryTest {
         trustState = "provisional",
         sourceState = "cloud-confirmed",
         entryUrl = "./#/projects",
+        summaryVersion = "synthetic-version",
         pushTokenStatus = "rejected",
         pushTokenRetryable = false,
       )

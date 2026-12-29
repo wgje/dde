@@ -88,6 +88,62 @@ class NanoflowWidgetUninstallLifecycleTest {
   }
 
   @Test
+  fun `activation fence persists at capture and supersedes an old queue intent on the same host`(): Unit = runBlocking {
+    val host = 332
+    val instance = UUID.randomUUID().toString()
+    val oldActivation = assertNotNull(seedBoundWidget(host, instance, fenced = true))
+    captureWithoutWorkerWake(host)
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    val oldIntent = outbox.read().single()
+    assertEquals(oldActivation, oldIntent.activationId)
+
+    val newActivation = assertNotNull(seedBoundWidget(host, instance, fenced = true))
+    assertTrue(newActivation != oldActivation)
+    val outcome = NanoflowWidgetUninstallDrain.run(
+      context = context, store = store, outbox = outbox,
+      remote = NanoflowWidgetUninstallRemote { _, _ -> error("stale activation must settle locally") },
+      isInstalled = { true },
+    )
+
+    assertEquals(NanoflowWidgetUninstallDrainOutcome.NeedsReview, outcome)
+    val evidence = outbox.readTerminalEvidence().single()
+    assertEquals("WIDGET_ACTIVATION_MISMATCH", evidence.code)
+    assertEquals(409, evidence.statusCode)
+    assertEquals(oldActivation, evidence.activationId)
+    assertEquals(instance, store.readInstanceId(host))
+    assertEquals(newActivation, store.readCommittedActivationId(
+      host, instance, assertNotNull(store.readBinding()), store.ensureDeviceIdentity(),
+    ))
+  }
+
+  @Test
+  fun `legacy null activation queue intent is terminal once the same host has a fenced activation`(): Unit = runBlocking {
+    val host = 333
+    val instance = UUID.randomUUID().toString()
+    assertNull(seedBoundWidget(host, instance, fenced = false))
+    captureWithoutWorkerWake(host)
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    assertNull(outbox.read().single().activationId)
+
+    val activation = assertNotNull(seedBoundWidget(host, instance, fenced = true))
+    val outcome = NanoflowWidgetUninstallDrain.run(
+      context = context, store = store, outbox = outbox,
+      remote = NanoflowWidgetUninstallRemote { _, _ -> error("legacy stale intent must settle locally") },
+      isInstalled = { true },
+    )
+
+    assertEquals(NanoflowWidgetUninstallDrainOutcome.NeedsReview, outcome)
+    val evidence = outbox.readTerminalEvidence().single()
+    assertEquals("WIDGET_ACTIVATION_MISMATCH", evidence.code)
+    assertEquals(409, evidence.statusCode)
+    assertNull(evidence.activationId)
+    assertEquals(instance, store.readInstanceId(host))
+    assertEquals(activation, store.readCommittedActivationId(
+      host, instance, assertNotNull(store.readBinding()), store.ensureDeviceIdentity(),
+    ))
+  }
+
+  @Test
   fun `a last-widget delete and disable callback append exactly once`(): Unit = runBlocking {
     val host = 327
     val instanceId = UUID.randomUUID().toString()
@@ -611,11 +667,30 @@ class NanoflowWidgetUninstallLifecycleTest {
     assertEquals(instanceId, store.readInstanceId(host))
   }
 
-  private suspend fun seedBoundWidget(host: Int, instanceId: String, generation: Int = 1) {
+  private suspend fun seedBoundWidget(
+    host: Int,
+    instanceId: String,
+    generation: Int = 1,
+    fenced: Boolean = false,
+  ): String? {
     val identity = store.ensureDeviceIdentity()
     store.persistInstanceId(host, instanceId)
     store.persistSizeBucket(host, "4x2")
-    val nonce = store.issueBootstrapNonce(host, null)
+    val owner = if (fenced) "00000000-0000-4000-8000-${host.toString().padStart(12, '0')}" else null
+    val nonce = if (fenced) {
+      val scope = NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, host.toString())
+      val prepared = store.ownerBinding.prepare(host, identity, null) as NanoflowWidgetOwnerPreparation.Ready
+      val contextNonce = assertNotNull(prepared.state.pending).nonce
+      assertTrue(store.ownerBinding.select(
+        WidgetOwnerContextPayload(
+          identity.installationId, identity.deviceId, host.toString(), contextNonce, assertNotNull(owner), instanceId,
+        ),
+        scope,
+      ))
+      assertNotNull(store.readPendingBootstrap(host)).nonce
+    } else {
+      store.issueBootstrapNonce(host, null)
+    }
     store.finalizeBootstrapPayload(
       WidgetBootstrapPayload(
         widgetToken = "widget-token-$host",
@@ -627,9 +702,13 @@ class NanoflowWidgetUninstallLifecycleTest {
         bootstrapNonce = nonce,
         instanceId = instanceId,
         hostInstanceId = host.toString(),
+        bootstrapPhase = NanoflowBootstrapContract.PHASE_REGISTER.takeIf { fenced },
+        ownerUserId = owner,
+        widgetActivationId = nonce.takeIf { fenced },
       ),
       acceptedPushToken = null,
     )
+    return nonce.takeIf { fenced }
   }
 
   private suspend fun captureWithoutWorkerWake(host: Int) {

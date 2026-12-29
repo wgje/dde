@@ -91,6 +91,7 @@ internal data class NanoflowWidgetAuthoritativeRefreshTicket(
 ) {
   var completionQuality = NanoflowWidgetTargetSettlementQuality.DEGRADED // fallback/cache only
   var retryRequired = false
+  var pendingBootstrapMarker: String? = null
   fun isCurrent(): Boolean = registry.isCurrent(this)
   fun commitIfCurrent(block: () -> Unit): Boolean = registry.commitIfCurrent(this, block)
 }
@@ -109,11 +110,14 @@ internal class NanoflowWidgetAuthoritativeRenderPreparation {
   }
 }
 
+internal enum class WidgetSummaryBackoff { RATE_LIMITED, REFRESH_DISABLED }
+
 internal data class NanoflowWidgetAuthoritativeRefreshCommit(
   val summary: WidgetSummaryResponse,
   val clearWidgetContext: Boolean = false,
   val clearBinding: Boolean = false,
   val backoffSeconds: Int? = null,
+  val backoffKind: WidgetSummaryBackoff = WidgetSummaryBackoff.RATE_LIMITED,
   val clearBackoff: Boolean = false,
   val clearRegisteredPushToken: Boolean = false,
   val clearFocusHint: PendingFocusActiveHint? = null,
@@ -392,10 +396,6 @@ class NanoflowWidgetRepository internal constructor(
     "INSTANCE_NOT_ACTIVE",
     "INSTANCE_BINDING_MISMATCH",
   )
-  private val transientContextPreservingCodes = setOf(
-    "RATE_LIMITED",
-    "WIDGET_REFRESH_DISABLED",
-  )
   private val widgetContextResetCodes = setOf(
     "INSTANCE_CONTEXT_INVALID",
     "INSTANCE_NOT_ACTIVE",
@@ -670,6 +670,8 @@ class NanoflowWidgetRepository internal constructor(
 
   internal suspend fun beginOwnerRecoveryRebind(appWidgetId: Int): NanoflowWidgetOwnerIdentityState =
     store.beginOwnerRecoveryRebind(appWidgetId)
+  internal suspend fun wakeGateReplay(appWidgetId: Int? = null) =
+    NanoflowWidgetGateReplayWorker.reschedulePending(context, store, appWidgetId)
 
   internal suspend fun refreshWidget(
     appWidgetId: Int,
@@ -677,9 +679,7 @@ class NanoflowWidgetRepository internal constructor(
   ): NanoflowWidgetAuthoritativeRefreshTicket? {
     var committed: NanoflowWidgetAuthoritativeRefreshTicket? = null
     refreshSummary(appWidgetId, dueWait = dueWait) { committed = it }
-    // A superseded request carries no publication right. Issuing a new ticket here
-    // would invalidate the request that is already loading the current scope.
-    return committed
+    return committed // A superseded request has no publication ticket.
   }
 
   internal suspend fun readRefreshTelemetryState(appWidgetId: Int): NanoflowWidgetRefreshTelemetryState {
@@ -706,7 +706,7 @@ class NanoflowWidgetRepository internal constructor(
     action: BlackBoxEntryAction,
     event: NanoflowWidgetReplayEvent,
   ): WidgetOptimisticResult<WidgetBlackBoxOptimisticSnapshot> =
-    store.readOptimisticSummary(appWidgetId, event.ownerDeviceId, event.bindingGeneration).mapCommitted { source ->
+    store.readOptimisticSummary(appWidgetId, event.ownerDeviceId, event.bindingGeneration, event).mapCommitted { source ->
       val cached = source.summary
       val privacyMode = store.isPrivacyModeEnabled()
       val gateEntries = resolveRenderableGateEntries(cached, privacyMode)
@@ -916,8 +916,9 @@ class NanoflowWidgetRepository internal constructor(
     remove(pendingFocusMutationIssuedAtKey(appWidgetId))
   }
 
-  internal suspend fun isFocusActionScopeCurrent(appWidgetId: Int, sessionId: String?): Boolean =
-    store.isFocusActionScopeCurrent(appWidgetId, sessionId)
+  internal suspend fun isFocusActionScopeCurrent(
+    appWidgetId: Int, sessionId: String?, event: NanoflowWidgetReplayEvent? = null,
+  ): Boolean = (event == null || store.isReplayInstallationCurrent(event)) && store.isFocusActionScopeCurrent(appWidgetId, sessionId)
 
   private suspend fun postFocusAction(bearerToken: String, body: String): HttpResponse {
     val url = "${resolveWidgetSupabaseUrl()}/functions/v1/widget-focus-action"
@@ -949,9 +950,9 @@ class NanoflowWidgetRepository internal constructor(
     return classifyWidgetFocusReceipt(response.statusCode, response.body, event, action)
   }
 
-  suspend fun promoteFocusSecondaryTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null, focusSessionId: String? = null): Boolean {
+  suspend fun promoteFocusSecondaryTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null, focusSessionId: String? = null, event: NanoflowWidgetReplayEvent? = null): Boolean {
     if (store.ownerRecoveryRequired(appWidgetId)) return false
-    if (focusSessionId == null || !store.isFocusActionScopeCurrent(appWidgetId, focusSessionId)) return false
+    if (focusSessionId == null || !isFocusActionScopeCurrent(appWidgetId, focusSessionId, event)) return false
     val cached = store.readSummary(appWidgetId)
     val target = cached?.let { summary ->
       resolveVisibleCommandCenterTasks(summary).firstOrNull { visibleTask -> visibleTask.taskId == taskId }
@@ -988,6 +989,7 @@ class NanoflowWidgetRepository internal constructor(
         operationId = operationId,
         originBindingGeneration = originBindingGeneration,
         focusSessionId = focusSessionId,
+        instanceId = event?.appWidgetInstanceId?.takeIf(String::isNotBlank), activationId = event?.appWidgetActivationId?.takeIf(String::isNotBlank),
       ),
     )
 
@@ -1008,14 +1010,15 @@ class NanoflowWidgetRepository internal constructor(
       return false
     }
 
-    if (response.statusCode !in 200..299) {
+    val applied = response.statusCode in 200..299
+    if (!applied || !isExactWidgetFocusApplyAck(response.body, operationId, "promote-secondary", taskId)) {
       if (isTerminalWidgetFocusTargetChange(response.statusCode, response.body)) throw WidgetFocusTargetChanged()
       NanoflowWidgetTelemetry.warn(
         "widget_focus_promote_failure",
         mapOf(
           "appWidgetId" to appWidgetId,
           "taskId" to NanoflowWidgetTelemetry.redactId(taskId),
-          "reason" to "remote-rejected",
+          "reason" to if (applied) "invalid-ack" else "remote-rejected",
           "statusCode" to response.statusCode,
         ),
       )
@@ -1032,7 +1035,7 @@ class NanoflowWidgetRepository internal constructor(
     return true
   }
 
-  suspend fun completeFrontFocusTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null, focusSessionId: String? = null): Boolean {
+  suspend fun completeFrontFocusTask(appWidgetId: Int, taskId: String, operationId: String? = null, originBindingGeneration: Int? = null, focusSessionId: String? = null, event: NanoflowWidgetReplayEvent? = null): Boolean {
     return invokeFocusAction(
       appWidgetId = appWidgetId,
       action = "complete-front",
@@ -1041,11 +1044,11 @@ class NanoflowWidgetRepository internal constructor(
       telemetryName = "widget_focus_complete",
       operationId = operationId,
       originBindingGeneration = originBindingGeneration,
-      focusSessionId = focusSessionId,
+      focusSessionId = focusSessionId, event = event,
     )
   }
 
-  suspend fun suspendFrontFocusTask(appWidgetId: Int, taskId: String, waitMinutes: Int, operationId: String? = null, originBindingGeneration: Int? = null, focusSessionId: String? = null): Boolean {
+  suspend fun suspendFrontFocusTask(appWidgetId: Int, taskId: String, waitMinutes: Int, operationId: String? = null, originBindingGeneration: Int? = null, focusSessionId: String? = null, event: NanoflowWidgetReplayEvent? = null): Boolean {
     return invokeFocusAction(
       appWidgetId = appWidgetId,
       action = "wait-front",
@@ -1054,7 +1057,7 @@ class NanoflowWidgetRepository internal constructor(
       telemetryName = "widget_focus_wait",
       operationId = operationId,
       originBindingGeneration = originBindingGeneration,
-      focusSessionId = focusSessionId,
+      focusSessionId = focusSessionId, event = event,
     )
   }
 
@@ -1066,10 +1069,10 @@ class NanoflowWidgetRepository internal constructor(
     telemetryName: String,
     operationId: String? = null,
     originBindingGeneration: Int? = null,
-    focusSessionId: String? = null,
+    focusSessionId: String? = null, event: NanoflowWidgetReplayEvent? = null,
   ): Boolean {
     if (store.ownerRecoveryRequired(appWidgetId)) return false
-    if (focusSessionId == null || !store.isFocusActionScopeCurrent(appWidgetId, focusSessionId)) return false
+    if (focusSessionId == null || !isFocusActionScopeCurrent(appWidgetId, focusSessionId, event)) return false
     val binding = store.readBinding()
     if (binding == null) {
       NanoflowWidgetTelemetry.warn(
@@ -1091,6 +1094,7 @@ class NanoflowWidgetRepository internal constructor(
         operationId = operationId,
         originBindingGeneration = originBindingGeneration,
         focusSessionId = focusSessionId,
+        instanceId = event?.appWidgetInstanceId?.takeIf(String::isNotBlank), activationId = event?.appWidgetActivationId?.takeIf(String::isNotBlank),
       ),
     )
 
@@ -1111,14 +1115,15 @@ class NanoflowWidgetRepository internal constructor(
       return false
     }
 
-    if (response.statusCode !in 200..299) {
+    val applied = response.statusCode in 200..299
+    if (!applied || !isExactWidgetFocusApplyAck(response.body, operationId, action, taskId)) {
       if (isTerminalWidgetFocusTargetChange(response.statusCode, response.body)) throw WidgetFocusTargetChanged()
       NanoflowWidgetTelemetry.warn(
         "${telemetryName}_failure",
         mapOf(
           "appWidgetId" to appWidgetId,
           "taskId" to NanoflowWidgetTelemetry.redactId(taskId),
-          "reason" to "remote-rejected",
+          "reason" to if (applied) "invalid-ack" else "remote-rejected",
           "statusCode" to response.statusCode,
         ),
       )
@@ -1139,7 +1144,9 @@ class NanoflowWidgetRepository internal constructor(
   internal suspend fun markBlackBoxEntry(
     appWidgetId: Int, entryId: String, action: BlackBoxEntryAction,
     ownerDeviceId: String, operationId: String, originBindingGeneration: Int,
+    event: NanoflowWidgetReplayEvent? = null,
   ): WidgetGateDelivery {
+    if (event != null && !store.isReplayInstallationCurrent(event)) return WidgetGateDelivery.REJECTED
     if (store.ownerRecoveryRequired(appWidgetId)) return WidgetGateDelivery.REJECTED
     val binding = store.readBinding()
     if (binding == null) {
@@ -1168,6 +1175,8 @@ class NanoflowWidgetRepository internal constructor(
         action = action.wireValue,
         operationId = operationId,
         originBindingGeneration = originBindingGeneration,
+        instanceId = event?.appWidgetInstanceId,
+        activationId = event?.appWidgetActivationId,
       ),
     )
 
@@ -1272,25 +1281,28 @@ class NanoflowWidgetRepository internal constructor(
 
     dueWait?.let { NanoflowWidgetFocusWaitRefresh.renderDue(context, this, store, attempt, it) }
 
-    // DRILL-04: 限流退避——若仍在退避期内，直接返回缓存
-    if (store.isRateLimitBackoffActive()) {
-      val cachedSummary = store.readSummary(appWidgetId)
-      if (cachedSummary != null) {
-        publishAuthoritativeRefreshIfCurrent(attempt.ticket) {
-          onCommitted?.invoke(attempt.ticket)
-          NanoflowWidgetTelemetry.warn(
-            "widget_summary_fetch_failure",
-            mapOf(
-              "appWidgetId" to appWidgetId,
-              "code" to cachedSummary.code,
-              "reason" to "rate-limit-backoff-active",
-              "sourceState" to cachedSummary.sourceState,
-              "trustState" to cachedSummary.trustState,
-            ),
-          )
-        }
-        return cachedSummary
+    val activeBackoff = store.activeSummaryBackoff()
+    if (activeBackoff != null) {
+      val paused = activeBackoff == WidgetSummaryBackoff.REFRESH_DISABLED
+      attempt.ticket.retryRequired = !paused
+      val fallback = attempt.summary ?: WidgetSummaryResponse(
+        trustState = "provisional",
+        code = if (paused) "WIDGET_REFRESH_DISABLED" else "RATE_LIMITED",
+      )
+      publishAuthoritativeRefreshIfCurrent(attempt.ticket) {
+        onCommitted?.invoke(attempt.ticket)
+        NanoflowWidgetTelemetry.warn(
+          "widget_summary_fetch_failure",
+          mapOf(
+            "appWidgetId" to appWidgetId,
+            "code" to fallback.code,
+            "reason" to if (paused) "refresh-disabled-backoff-active" else "rate-limit-backoff-active",
+            "sourceState" to fallback.sourceState,
+            "trustState" to fallback.trustState,
+          ),
+        )
       }
+      return fallback
     }
 
     val instanceId = requireNotNull(attempt.instanceId)
@@ -1349,7 +1361,7 @@ class NanoflowWidgetRepository internal constructor(
 
     var parseFailure: Throwable? = null
     val summary = try {
-      json.decodeFromString(WidgetSummaryResponse.serializer(), response.body)
+      decodeWidgetSummaryResponse(json, response.statusCode, response.body)
     } catch (error: Throwable) {
       error.rethrowWidgetRefreshCancellation()
       parseFailure = error
@@ -1360,14 +1372,23 @@ class NanoflowWidgetRepository internal constructor(
         degradedReasons = listOf("summary-parse-failed"),
       )
     }
+    val refreshDisabled = response.statusCode == 503 && summary.code == "WIDGET_REFRESH_DISABLED"
+    val rateLimited = response.statusCode == 429
+    val retrySummary = !refreshDisabled && (
+      parseFailure != null || rateLimited || response.statusCode in 500..599 || response.statusCode == 408
+    )
+    if (retrySummary) attempt.ticket.retryRequired = true
     val pushTokenRegistrationConfirmed = pendingPushToken != null
       && response.statusCode in 200..299
       && parseFailure == null
       && summary.pushTokenStatus == "registered"
     val pushTokenRegistrationRejected = pendingPushToken != null
+      && !retrySummary
       && parseFailure == null
       && summary.pushTokenStatus == "rejected"
-    val normalizedSummary = if (
+    val normalizedSummary = if (retrySummary) {
+      buildRetryableSummaryFallback(response.statusCode, parseFailure != null, summary, cachedSummary)
+    } else if (
       focusSessionId != null && response.statusCode in 200..299 && parseFailure == null &&
       summary.code == null && !summary.matchesWidgetFocusRequest(focusSessionId)
     ) {
@@ -1405,6 +1426,7 @@ class NanoflowWidgetRepository internal constructor(
     if (pendingPushToken != null
       && !pushTokenRegistrationConfirmed
       && !pushTokenRegistrationRejected
+      && !refreshDisabled
       && !shouldResetBinding
     ) {
       // Pending token status is part of the summary protocol, independent of the
@@ -1414,12 +1436,14 @@ class NanoflowWidgetRepository internal constructor(
     val retryAfter = reconciledSummary.retryAfterSeconds
     val backoffSeconds = when {
       reconciledSummary.code == "RATE_LIMITED" && retryAfter != null && retryAfter > 0 -> retryAfter
-      reconciledSummary.code == "WIDGET_REFRESH_DISABLED" -> 30 * 60
+      refreshDisabled -> 30 * 60
       else -> null
     }
     val shouldClearBackoff = backoffSeconds == null && reconciledSummary.code !in transientContextPreservingCodes
     val shouldRepairPushToken = reconciledSummary.degradedReasons.contains(pushTokenRepairDegradedReason)
-    attempt.ticket.completionQuality = NanoflowWidgetTargetedRefresh.targetSettlementQuality(reconciledSummary)
+    if (response.statusCode in 200..299 && !retrySummary) {
+      attempt.ticket.completionQuality = NanoflowWidgetTargetedRefresh.targetSettlementQuality(reconciledSummary)
+    }
     val committedTicket = store.commitAuthoritativeRefresh(
       attempt.ticket,
       NanoflowWidgetAuthoritativeRefreshCommit(
@@ -1427,6 +1451,7 @@ class NanoflowWidgetRepository internal constructor(
         clearWidgetContext = shouldResetWidgetContext,
         clearBinding = shouldResetBinding,
         backoffSeconds = backoffSeconds,
+        backoffKind = if (refreshDisabled) WidgetSummaryBackoff.REFRESH_DISABLED else WidgetSummaryBackoff.RATE_LIMITED,
         clearBackoff = shouldClearBackoff,
         clearRegisteredPushToken = shouldRepairPushToken,
         clearFocusHint = hintProjection.clearHint,
@@ -2029,14 +2054,14 @@ class NanoflowWidgetRepository internal constructor(
     return sizeBucket
   }
 
-  suspend fun shiftGatePage(event: NanoflowWidgetReplayEvent): Int? {
-    if (store.ownerRecoveryRequired(event.appWidgetId)) return null
-    val summary = store.readSummary(event.appWidgetId) ?: return null
+  internal suspend fun shiftGatePage(event: NanoflowWidgetReplayEvent): NanoflowWidgetGateNavigationCommit? {
+    val summary = if (store.ownerRecoveryRequired(event.appWidgetId)) null else store.readSummary(event.appWidgetId)
+    if (summary == null) return store.commitDurableGateNavigation(event, null)
     val entryIds = if (summary.focus.active == true) emptyList() else {
       resolveRenderableGateEntries(summary, store.isPrivacyModeEnabled())
         .mapNotNull { it.entryId?.takeIf(String::isNotBlank) }
     }
-    return store.commitDurableGateNavigation(event, entryIds)?.pageIndex
+    return store.commitDurableGateNavigation(event, entryIds)
   }
 
   internal fun buildSetupSupportingLine(code: String?): String {
@@ -2280,29 +2305,6 @@ class NanoflowWidgetRepository internal constructor(
     }
 
     return candidate
-  }
-
-  private fun preserveCachedContextForTransientSummary(
-    summary: WidgetSummaryResponse,
-    cachedSummary: WidgetSummaryResponse?,
-  ): WidgetSummaryResponse {
-    if (
-      cachedSummary == null ||
-      summary.code !in transientContextPreservingCodes ||
-      (summary.focus.focusSessionId != null && summary.focus.focusSessionId != cachedSummary.focus.focusSessionId)
-    ) {
-      return summary
-    }
-
-    return summary.copy(
-      summaryVersion = cachedSummary.summaryVersion,
-      cloudUpdatedAt = cachedSummary.cloudUpdatedAt,
-      consistencyState = cachedSummary.consistencyState ?: summary.consistencyState,
-      entryUrl = cachedSummary.entryUrl.ifBlank { summary.entryUrl },
-      focus = cachedSummary.focus,
-      dock = cachedSummary.dock,
-      blackBox = cachedSummary.blackBox,
-    )
   }
 
   private suspend fun effectiveSummaryWithFocusHint(
@@ -2618,9 +2620,9 @@ class NanoflowWidgetRepository internal constructor(
         title = item.title,
         projectTitle = item.projectTitle,
         estimatedMinutes = item.estimatedMinutes,
-        waitMinutes = null,
-        waitEndAt = null,
-        waitExpired = false,
+        waitMinutes = item.waitMinutes,
+        waitEndAt = item.waitEndAt,
+        waitExpired = item.waitExpired,
         isMain = item.isMaster == true,
         valid = item.valid,
       )

@@ -199,11 +199,46 @@ class NanoflowWidgetBootstrapFinalizationTest {
     assertEquals(identity.deviceId, reloaded.readBinding()?.deviceId)
     val snapshot = context.widgetDataStore.data.first()
     assertEquals(completed, NanoflowWidgetOwnerIdentity.decode(assertNotNull(snapshot[ownerIdentityKey(HOST_ID)]), scope))
+    assertNull(completed.lastCommitted?.activationId)
     assertEquals(newInstance, reloaded.readInstanceId(HOST_ID))
     assertNull(snapshot[awaitingRegistrationInstanceKey(HOST_ID)])
     assertNull(snapshot[pendingBootstrapOwnerCommitKey])
     assertNull(reloaded.readPendingBootstrap(HOST_ID))
     assertEquals(7, NanoflowWidgetPendingBootstrapRefreshStore(context).readAll().single().bindingGeneration)
+  }
+
+  @Test
+  fun `fenced register finalization persists activation id on the active instance`() = runBlocking {
+    val store = newStore()
+    val identity = store.ensureDeviceIdentity()
+    val instance = store.ensureInstanceId(HOST_ID)
+    val scope = NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, HOST_ID.toString())
+    val prepared = store.ownerBinding.prepare(HOST_ID, identity, null) as NanoflowWidgetOwnerPreparation.Ready
+    val owner = UUID.randomUUID().toString()
+    val contextNonce = assertNotNull(prepared.state.pending).nonce
+    assertTrue(store.ownerBinding.select(
+      WidgetOwnerContextPayload(identity.installationId, identity.deviceId, HOST_ID.toString(), contextNonce, owner, instance),
+      scope,
+    ))
+    val nonce = assertNotNull(store.readPendingBootstrap(HOST_ID)).nonce
+
+    store.finalizeBootstrapPayload(
+      payload(instance, nonce).copy(
+        installationId = identity.installationId, deviceId = identity.deviceId,
+        ownerUserId = owner, bootstrapPhase = NanoflowBootstrapContract.PHASE_REGISTER,
+        widgetActivationId = nonce,
+      ),
+      acceptedPushToken = null,
+    )
+
+    val committed = assertNotNull(NanoflowWidgetOwnerIdentity.decode(
+      assertNotNull(context.widgetDataStore.data.first()[ownerIdentityKey(HOST_ID)]), scope,
+    ))
+    assertEquals(nonce, committed.lastCommitted?.activationId)
+    assertEquals(nonce, store.readCommittedActivationId(
+      HOST_ID, instance, assertNotNull(store.readBinding()), identity,
+    ))
+    assertNull(store.readPendingBootstrap(HOST_ID))
   }
 
   @Test

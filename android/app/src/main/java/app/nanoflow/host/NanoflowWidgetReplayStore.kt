@@ -11,6 +11,8 @@ import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import java.util.UUID
 
+internal val widgetInstallationIdKey = stringPreferencesKey("binding.installationId")
+
 private val durableReplayEventsKey = stringPreferencesKey("replay.durableEvents")
 private val durableReplayArchiveKey = stringPreferencesKey("replay.durableArchive")
 
@@ -31,9 +33,30 @@ internal class NanoflowWidgetReplayCapacityExceededException : IllegalStateExcep
 )
 
 internal data class NanoflowWidgetGateNavigationCommit(
-  val pageIndex: Int,
+  val pageIndex: Int?,
   val selectedEntryId: String?,
 )
+
+internal data class WidgetReplayIdentity(val instanceId: String, val activationId: String? = null) {
+  fun matches(event: NanoflowWidgetReplayEvent): Boolean =
+    instanceId == event.appWidgetInstanceId && activationId == event.appWidgetActivationId
+}
+
+private fun Preferences.widgetReplayIdentity(appWidgetId: Int, deviceId: String): WidgetReplayIdentity? {
+  val instanceId = this[instanceIdKey(appWidgetId)]?.takeIf { it.isNotBlank() } ?: return null
+  val rawOwner = this[ownerIdentityKey(appWidgetId)] ?: return WidgetReplayIdentity(instanceId)
+  val installationId = this[widgetInstallationIdKey] ?: return null
+  val scope = NanoflowWidgetOwnerScope(installationId, deviceId, appWidgetId.toString())
+  val owner = NanoflowWidgetOwnerIdentity.decode(rawOwner, scope) ?: return null
+  if (owner.activeInstanceId != instanceId) return null
+  return WidgetReplayIdentity(instanceId, owner.lastCommitted?.activationId)
+}
+
+internal suspend fun NanoflowWidgetStore.readWidgetReplayIdentity(appWidgetId: Int, deviceId: String) =
+  context.widgetDataStore.data.first().widgetReplayIdentity(appWidgetId, deviceId)
+
+internal suspend fun NanoflowWidgetStore.isReplayInstallationCurrent(event: NanoflowWidgetReplayEvent): Boolean =
+  readWidgetReplayIdentity(event.appWidgetId, event.ownerDeviceId)?.matches(event) == true
 
 internal class NanoflowWidgetReplayStore(
   private val context: Context,
@@ -111,12 +134,14 @@ internal class NanoflowWidgetReplayStore(
     readLocked(context.widgetDataStore.data.first())
   }
 
-  internal fun hasUnsettledFocusAction(snapshot: Preferences, scope: WidgetFocusPickerScope): Boolean =
-    try {
+  internal fun hasUnsettledFocusAction(snapshot: Preferences, scope: WidgetFocusPickerScope): Boolean {
+    val identity = snapshot.widgetReplayIdentity(scope.appWidgetId, scope.binding.deviceId) ?: return true
+    return try {
       readLocked(snapshot).any { event ->
         event.kind == "focus-action" && isReplayable(event.status) &&
           event.appWidgetId == scope.appWidgetId && event.ownerDeviceId == scope.binding.deviceId &&
           event.bindingGeneration == scope.binding.bindingGeneration &&
+          event.appWidgetActivationId == identity.activationId &&
           (event.appWidgetInstanceId == null || event.appWidgetInstanceId == scope.instanceId)
       }
     } catch (_: IllegalStateException) {
@@ -124,6 +149,7 @@ internal class NanoflowWidgetReplayStore(
       NanoflowWidgetTelemetry.warn("widget_focus_selection_replay_unreadable")
       true
     }
+  }
 
   suspend fun persist(event: NanoflowWidgetReplayEvent) = mutex.withLock {
     ensureLegacyArchiveMigratedLocked()
@@ -230,7 +256,7 @@ internal class NanoflowWidgetReplayStore(
 
   suspend fun applyGateNavigation(
     event: NanoflowWidgetReplayEvent,
-    entryIds: List<String>,
+    entryIds: List<String>?,
     runtimeId: String,
   ): NanoflowWidgetGateNavigationCommit? = mutex.withLock {
     var committed: NanoflowWidgetGateNavigationCommit? = null
@@ -241,6 +267,20 @@ internal class NanoflowWidgetReplayStore(
       val existing = current[index]
       if (!sameIdentity(existing, event) || existing.kind != "gate-navigation" ||
         existing.status != "processing" || existing.processingRuntimeId != runtimeId) return@edit
+
+      val identity = prefs.widgetReplayIdentity(event.appWidgetId, event.ownerDeviceId)
+      if (identity?.matches(event) != true) {
+        val stale = existing.copy(
+          status = "rejected",
+          processingRuntimeId = null,
+          updatedAtMs = System.currentTimeMillis(),
+          lastError = "gate navigation installation changed before commit",
+        )
+        write(prefs, retainEvents(current.mapIndexed { position, value -> if (position == index) stale else value }))
+        committed = NanoflowWidgetGateNavigationCommit(null, null)
+        return@edit
+      }
+      if (entryIds == null) return@edit
 
       val pageIndexKey = gatePageIndexKey(event.appWidgetId)
       val selectedEntryKey = gateSelectedEntryIdKey(event.appWidgetId)
@@ -270,7 +310,8 @@ internal class NanoflowWidgetReplayStore(
       left.delta == right.delta && left.gateAction == right.gateAction && left.entryId == right.entryId &&
       left.focusAction == right.focusAction && left.taskId == right.taskId && left.waitMinutes == right.waitMinutes && left.targetIndex == right.targetIndex &&
       left.ownerDeviceId == right.ownerDeviceId && left.bindingGeneration == right.bindingGeneration &&
-      left.appWidgetInstanceId == right.appWidgetInstanceId && left.focusSessionId == right.focusSessionId
+      left.appWidgetInstanceId == right.appWidgetInstanceId && left.focusSessionId == right.focusSessionId &&
+      left.appWidgetActivationId == right.appWidgetActivationId
 
   private fun isReplayable(status: String): Boolean = status == "pending" || status == "processing" || status == "failed"
 
@@ -420,7 +461,7 @@ internal suspend fun NanoflowWidgetStore.claimDurableReplayEvent(
 
 internal suspend fun NanoflowWidgetStore.commitDurableGateNavigation(
   event: NanoflowWidgetReplayEvent,
-  entryIds: List<String>,
+  entryIds: List<String>?,
 ): NanoflowWidgetGateNavigationCommit? = withReplayOwner(event.ownerDeviceId, event.bindingGeneration) {
   NanoflowWidgetReplayStore(context).applyGateNavigation(event, entryIds, NanoflowWidgetReplayRuntime.id)
 }

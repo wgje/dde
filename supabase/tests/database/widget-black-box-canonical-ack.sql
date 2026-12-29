@@ -88,4 +88,47 @@ BEGIN
 END;
 $malformed$;
 RESET ROLE;
+
+INSERT INTO public.widget_instances (id, device_id, user_id, platform, host_instance_id, size_bucket, binding_generation, activation_id)
+VALUES ('90cf0000-0000-4000-8000-000000000011','90cf0000-0000-4000-8000-000000000002',
+  '90cf0000-0000-4000-8000-000000000001','android-widget','synthetic-gate-host','small',1,
+  '90cf0000-0000-4000-8000-000000000021');
+INSERT INTO public.black_box_entries(id,user_id,content)
+VALUES ('90cf0000-0000-4000-8000-000000000012','90cf0000-0000-4000-8000-000000000001','Synthetic Gate fence entry');
+
+SET LOCAL ROLE service_role;
+DO $installation$
+DECLARE
+  owner_id CONSTANT UUID := '90cf0000-0000-4000-8000-000000000001';
+  device_id CONSTANT UUID := '90cf0000-0000-4000-8000-000000000002';
+  instance_id CONSTANT UUID := '90cf0000-0000-4000-8000-000000000011';
+  entry_id CONSTANT UUID := '90cf0000-0000-4000-8000-000000000012';
+  operation_id CONSTANT UUID := '90cf0000-0000-4000-8000-000000000013';
+  current_id CONSTANT UUID := '90cf0000-0000-4000-8000-000000000021';
+  old_id CONSTANT UUID := '90cf0000-0000-4000-8000-000000000020';
+  result JSONB;
+BEGIN
+  result := public.apply_widget_black_box_action_for_instance(owner_id, device_id, entry_id, 'complete',
+    1, operation_id, instance_id, old_id);
+  IF result->>'code' IS DISTINCT FROM 'WIDGET_ACTIVATION_MISMATCH' THEN
+    RAISE EXCEPTION 'A stale installation reached Gate mutation';
+  END IF;
+  result := public.apply_widget_black_box_action_for_instance(owner_id, device_id, entry_id, 'complete',
+    1, operation_id, instance_id, NULL);
+  IF result->>'code' IS DISTINCT FROM 'WIDGET_ACTIVATION_MISMATCH' THEN
+    RAISE EXCEPTION 'Missing activation bypassed the instance check';
+  END IF;
+  IF (SELECT is_completed FROM public.black_box_entries WHERE id = entry_id) IS DISTINCT FROM FALSE THEN
+    RAISE EXCEPTION 'Stale request changed the Gate entry';
+  END IF;
+  result := public.apply_widget_black_box_action_for_instance(owner_id, device_id, entry_id, 'complete',
+    1, operation_id, instance_id, current_id);
+  IF result->>'ok' IS DISTINCT FROM 'true' OR result IS DISTINCT FROM
+    public.apply_widget_black_box_action_for_instance(owner_id, device_id, entry_id, 'complete',
+      1, operation_id, instance_id, current_id) THEN
+    RAISE EXCEPTION 'Current installation did not preserve its canonical action result';
+  END IF;
+END;
+$installation$;
+RESET ROLE;
 ROLLBACK;

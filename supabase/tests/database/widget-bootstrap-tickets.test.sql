@@ -525,7 +525,8 @@ BEGIN
     'register', v_device_id, v_owner, v_installation_id,
     v_secret_hash, v_token_hash, 1
   );
-  v_instance := pg_temp.r160_instance(v_instance_id, '66', 'small', 1);
+  v_instance := pg_temp.r160_instance(v_instance_id, '66', 'small', 1)
+    || jsonb_build_object('activation_id', v_nonce);
 
   v_inspect := pg_temp.r160_inspect(v_ticket, v_owner);
   IF v_inspect->>'consumed' IS DISTINCT FROM 'false' THEN
@@ -538,8 +539,15 @@ BEGIN
     RAISE EXCEPTION 'read-only register inspect wrote a receipt';
   END IF;
 
+  v_conflict := pg_temp.r160_apply(v_ticket, v_owner, v_patch, NULL,
+    v_instance || jsonb_build_object('activation_id', v_context_nonce));
+  IF v_conflict->>'code' IS DISTINCT FROM 'WIDGET_BOOTSTRAP_PATCH_MISMATCH' THEN
+    RAISE EXCEPTION 'Register ticket accepted an unrelated installation identifier: %', v_conflict;
+  END IF;
+
   v_result := pg_temp.r160_apply(v_ticket, v_owner, v_patch, NULL, v_instance);
-  IF v_result->>'ok' IS DISTINCT FROM 'true'
+  IF v_result->>'activationId' IS DISTINCT FROM v_nonce::TEXT
+    OR v_result->>'ok' IS DISTINCT FROM 'true'
     OR v_result->>'protocolVersion' IS DISTINCT FROM '3'
     OR v_result->>'phase' IS DISTINCT FROM 'register'
     OR v_result->>'ticketId' IS DISTINCT FROM v_ticket_id::TEXT
@@ -651,6 +659,20 @@ BEGIN
     OR v_conflict->>'status' IS DISTINCT FROM '409'
   THEN
     RAISE EXCEPTION 'cross-owner register ticket was not rejected: %', v_conflict;
+  END IF;
+
+  -- Change only the installation identity. The old receipt still has matching
+  -- device generation, token and expiry, so the instance fence must reject it.
+  v_retry := public.apply_widget_register_binding(v_owner, v_patch,
+    pg_temp.r160_observed(v_device_id), v_instance || jsonb_build_object('activation_id', v_context_nonce));
+  IF v_retry->>'activation_id' IS DISTINCT FROM v_context_nonce::TEXT THEN
+    RAISE EXCEPTION 'Fixture failed to supersede the installation: %', v_retry;
+  END IF;
+  v_inspect := pg_temp.r160_inspect(v_ticket, v_owner);
+  v_conflict := pg_temp.r160_apply(v_ticket, v_owner, v_patch, pg_temp.r160_observed(v_device_id), v_instance);
+  IF v_inspect->>'code' IS DISTINCT FROM 'WIDGET_BOOTSTRAP_RECEIPT_STALE'
+    OR v_conflict->>'code' IS DISTINCT FROM 'WIDGET_BOOTSTRAP_RECEIPT_STALE' THEN
+    RAISE EXCEPTION 'Superseded register receipt was accepted: % %', v_inspect, v_conflict;
   END IF;
 END;
 $r160_register_new_device$;

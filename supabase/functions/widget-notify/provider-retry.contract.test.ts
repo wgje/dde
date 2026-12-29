@@ -45,12 +45,15 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
   const originalEnv = Object.keys(env).map((name) => [name, Deno.env.get(name)] as const);
   const originalServe = Deno.serve;
   const originalFetch = globalThis.fetch;
-  const receipts = new Map<string, { webhook_id: string; last_status: string; updated_at: string }>();
+  const receipts = new Map<string, { webhook_id: string; last_status: string; updated_at: string; accepted_device_bindings?: string[] }>();
   let oauthUnavailable = true;
+  let projectOwner = ownerId;
+  let blockFirstFanout: (() => Promise<Response>) | undefined;
   let fcmUnavailable = false;
   let fcmInvalidToken = false;
   let cleanupFails = false;
   let secondDeviceEnabled = false;
+  let firstBindingGeneration = 3;
   let failSecondDeviceOnce = false;
   let returnFcm401ForInitialToken = false;
   let oauthRequests = 0;
@@ -66,11 +69,11 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
     '/rest/v1/app_config': (_request, url) => Response.json({
       value: url.searchParams.get('key') === 'eq.widget_capabilities' ? { pushAllowed: true } : {},
     }),
-    '/rest/v1/projects': () => Response.json([{ owner_id: ownerId }]),
+    '/rest/v1/projects': () => Response.json([{ owner_id: projectOwner }]),
     '/rest/v1/rpc/list_widget_notify_devices': () => Response.json([
       {
         id: deviceId,
-        binding_generation: 3,
+        binding_generation: firstBindingGeneration,
         installation_id: 'fixture-installation',
         expires_at: '2099-01-01T00:00:00Z',
         push_token: 'fixture-device-token',
@@ -98,7 +101,7 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
         }
         const now = new Date().toISOString();
         receipts.set(data.webhook_id, { webhook_id: data.webhook_id, last_status: data.last_status, updated_at: now });
-        return new Response(null, { status: 201 });
+        return Response.json(receipts.get(data.webhook_id), { status: 201 });
       }
       const id = url.searchParams.get('webhook_id')?.slice(3) ?? '';
       const existing = receipts.get(id) ?? null;
@@ -108,7 +111,7 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
           && url.searchParams.get('updated_at') === `eq.${existing.updated_at}`) {
           const updated = { ...existing, ...patch, webhook_id: id };
           receipts.set(id, updated);
-          return url.searchParams.has('select') ? Response.json({ webhook_id: id }) : new Response(null, { status: 204 });
+          return Response.json(updated);
         }
         if (existing && url.searchParams.get('last_status') === null) {
           receipts.set(id, { ...existing, ...patch, webhook_id: id });
@@ -130,6 +133,10 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
         if (!throttleRow) return new Response(null, { status: 204 });
         const expectedEvent = url.searchParams.get('last_event_id')?.slice(3);
         const expectedUpdatedAt = url.searchParams.get('updated_at')?.slice(3);
+        const expectedClaim = url.searchParams.get('last_notified_at')?.slice(3);
+        if (expectedClaim && throttleRow.last_notified_at !== expectedClaim) {
+          return new Response(null, { status: 204 });
+        }
         if (expectedEvent && throttleRow.last_event_id !== expectedEvent) {
           return url.searchParams.has('select') ? Response.json([]) : new Response(null, { status: 204 });
         }
@@ -142,6 +149,8 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
           : new Response(null, { status: 204 });
       }
       if (request.method === 'DELETE') {
+        const expectedClaim = url.searchParams.get('last_notified_at')?.slice(3);
+        if (expectedClaim && throttleRow?.last_notified_at !== expectedClaim) return new Response(null, { status: 204 });
         throttleRow = null;
         return new Response(null, { status: 204 });
       }
@@ -149,7 +158,12 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
     },
   };
 
+  const originalTimeout = AbortSignal.timeout;
+  let providerDeadline: AbortController | undefined;
   try {
+    AbortSignal.timeout = (ms) => providerDeadline && ms > 15_000 && ms <= 20_000
+      ? providerDeadline.signal
+      : originalTimeout(ms);
     for (const [name, value] of Object.entries(env)) Deno.env.set(name, value);
     globalThis.fetch = async (input, init) => {
       const request = new Request(input, init);
@@ -163,6 +177,18 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
         });
       }
       if (url.href === 'https://fcm.googleapis.com/v1/projects/widget-fixture/messages:send') {
+        if (providerDeadline) {
+          if (!init || !('signal' in init) || init.signal !== providerDeadline.signal) {
+            throw new Error('Missing provider deadline');
+          }
+          providerDeadline.abort(new DOMException('Synthetic provider timeout', 'TimeoutError'));
+          request.signal.throwIfAborted();
+        }
+        if (blockFirstFanout) {
+          const block = blockFirstFanout;
+          blockFirstFanout = undefined;
+          return await block();
+        }
         fcmAttempts.push(1);
         const authorization = request.headers.get('authorization') ?? '';
         fcmBearerTokens.push(authorization);
@@ -280,7 +306,8 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
     secondDeviceEnabled = true;
     failSecondDeviceOnce = true;
     const beforePartial = notificationCount();
-    const partial = await handler(await signedRequest('partial-fanout', focusPayload));
+    const durableFocus = { ...focusPayload, durable_dispatch: true };
+    const partial = await handler(await signedRequest('partial-fanout', durableFocus));
     const partialBody = await partial.json();
     if (partial.status !== 503 || partialBody.retryable !== true
       || partialBody.successCount !== 1 || partialBody.failureCount !== 1
@@ -288,12 +315,102 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
       || notificationCount() !== beforePartial + 1) {
       throw new Error('Partial retryable fanout was not preserved for retry');
     }
-    const partialRetry = await handler(await signedRequest('partial-fanout', focusPayload));
+    const attemptsAfterPartial = fcmAttemptCount();
+    const partialRetry = await handler(await signedRequest('partial-fanout', durableFocus));
     const partialRetryBody = await partialRetry.json();
     if (partialRetry.status !== 202 || partialRetryBody.status !== 'accepted'
-      || notificationCount() !== beforePartial + 3) {
+      || partialRetryBody.successCount !== 2 || partialRetryBody.failureCount !== 0
+      || fcmAttemptCount() !== attemptsAfterPartial + 1 || notificationCount() !== beforePartial + 2) {
       throw new Error('Partial fanout retry did not converge both devices');
     }
+
+    failSecondDeviceOnce = true;
+    const beforeRebind = await handler(await signedRequest('partial-rebind', durableFocus));
+    if (beforeRebind.status !== 503 || receipts.get('partial-rebind')?.accepted_device_bindings?.[0] !== deviceId + ':3') {
+      throw new Error('Expected provider acceptance for the original device binding');
+    }
+    firstBindingGeneration = 4;
+    const attemptsBeforeRebind = fcmAttemptCount();
+    const afterRebind = await handler(await signedRequest('partial-rebind', durableFocus));
+    if (afterRebind.status !== 202 || fcmAttemptCount() !== attemptsBeforeRebind + 2
+      || !receipts.get('partial-rebind')?.accepted_device_bindings?.includes(deviceId + ':4')) {
+      throw new Error('A prior binding suppressed delivery after rebinding');
+    }
+    firstBindingGeneration = 3;
+
+    throttleRow = null;
+    failSecondDeviceOnce = true;
+    const durableTask = { ...payload, expected_owner_id: ownerId, durable_dispatch: true };
+    const taskPartial = await handler(await signedRequest('partial-task', durableTask));
+    if (taskPartial.status !== 503) throw new Error('Expected the task push to partially succeed');
+    throttleRow = {
+      user_id: ownerId, last_event_id: 'newer-notification',
+      last_notified_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+    };
+    const attemptsBeforeTaskRetry = fcmAttemptCount();
+    const taskRetry = await handler(await signedRequest('partial-task', durableTask));
+    if (taskRetry.status !== 202 || receipts.get('partial-task')?.last_status !== 'accepted-fanout'
+      || fcmAttemptCount() !== attemptsBeforeTaskRetry + 1 || throttleRow?.last_event_id !== 'newer-notification') {
+      throw new Error('The notification window suppressed a partially delivered task push');
+    }
+    throttleRow = null;
+
+    // Simulate a provider request that exceeds the budget after a valid OAuth token was cached.
+    providerDeadline = new AbortController();
+    const stalled = await handler(await signedRequest('stalled-fanout', focusPayload));
+    if (!providerDeadline.signal.aborted || stalled.status !== 503
+      || receipts.get('stalled-fanout')?.last_status !== 'provider-unavailable') {
+      throw new Error('The provider deadline did not release the event for retry');
+    }
+    providerDeadline = undefined;
+    const recovered = await handler(await signedRequest('stalled-fanout', focusPayload));
+    if (recovered.status !== 202 || receipts.get('stalled-fanout')?.last_status !== 'accepted-fanout') {
+      throw new Error('The same event did not recover after the provider deadline');
+    }
+
+    const beforeTransfer = fcmAttemptCount();
+    projectOwner = '00000000-0000-4000-8000-000000000009';
+    const transferred = await handler(await signedRequest('old-task-owner', { ...payload, expected_owner_id: ownerId }));
+    if (transferred.status !== 202 || receipts.get('old-task-owner')?.last_status !== 'skipped-no-user'
+      || fcmAttemptCount() !== beforeTransfer) {
+      throw new Error('A retained task event was allowed to notify a new owner');
+    }
+    projectOwner = ownerId;
+
+    secondDeviceEnabled = false;
+    const olderEntered = Promise.withResolvers<void>();
+    const finishOlder = Promise.withResolvers<Response>();
+    blockFirstFanout = () => {
+      olderEntered.resolve();
+      return finishOlder.promise;
+    };
+    throttleRow = null;
+    const older = Promise.resolve(handler(await signedRequest('overlapping-attempt', payload)));
+    const ageThrottleClaim = (timestamp: string) => {
+      if (throttleRow) throttleRow.last_notified_at = timestamp;
+    };
+    try {
+      await Promise.race([olderEntered.promise, older.then(() => { throw new Error('Older attempt did not start fanout'); })]);
+      const claimed = receipts.get('overlapping-attempt');
+      if (!claimed) throw new Error('Expected the older attempt receipt');
+      claimed.updated_at = new Date(Date.now() - 70_000).toISOString();
+      ageThrottleClaim(claimed.updated_at);
+      const newer = await handler(await signedRequest('overlapping-attempt', payload));
+      if (newer.status !== 202 || receipts.get('overlapping-attempt')?.last_status !== 'accepted-fanout') {
+        throw new Error('The active replacement attempt did not settle');
+      }
+    } finally {
+      finishOlder.resolve(Response.json({ error: { status: 'UNAVAILABLE' } }, { status: 503 }));
+      await older;
+    }
+    if ((await older).status !== 409 || receipts.get('overlapping-attempt')?.last_status !== 'accepted-fanout') {
+      throw new Error('A delayed attempt overwrote the replacement success');
+    }
+    const afterOverlap = await handler(await signedRequest('throttle-after-overlap', payload));
+    if ((await afterOverlap.json()).reason !== 'deduped-within-window') {
+      throw new Error('A delayed attempt released the replacement throttle');
+    }
+    secondDeviceEnabled = true;
 
     returnFcm401ForInitialToken = true;
     const beforeRefreshOAuth = oauthRequests;
@@ -306,6 +423,7 @@ Deno.test('widget-notify keeps transient OAuth failure retryable for the same we
       throw new Error('FCM 401 did not refresh OAuth once and replay only failed devices');
     }
   } finally {
+    AbortSignal.timeout = originalTimeout;
     Deno.serve = originalServe;
     globalThis.fetch = originalFetch;
     for (const [name, value] of originalEnv) {

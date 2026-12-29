@@ -298,6 +298,12 @@ describe('selected Widget hold release manifest', () => {
       '20261225190000:black_box_owner_revision_delta',
       '20261226094500:widget_bootstrap_receipt_retention_schedule',
       '20261228010000:widget_operational_retention_instances',
+      '20261228020000:widget_uninstall_activation_fence',
+      '20261228030000:widget_gate_action_installation_fence',
+      '20261228040000:widget_focus_action_installation_fence',
+      '20261228050000:widget_focus_notify_expected_minutes',
+      '20261228055000:widget_notify_delivery_receipt',
+      '20261228060000:widget_notify_durable_outbox',
     ];
     expect(unappliedIdentities).toEqual(expect.arrayContaining(followUpIdentities));
     expect(unappliedIdentities.filter((identity: string) => !followUpIdentities.includes(identity))).toHaveLength(88);

@@ -249,8 +249,21 @@ describe('widget summary binding finalize release manifest', () => {
       currentTargetSha: ledger.sourceGitSha,
       now,
     });
-    // 88 historical unapplied sources plus the ten reviewed Widget/Focus follow-ups.
-    expect(result.errors).toHaveLength(98);
+    const followUpIdentities = [
+      '20261228020000:widget_uninstall_activation_fence',
+      '20261228030000:widget_gate_action_installation_fence',
+      '20261228040000:widget_focus_action_installation_fence',
+      '20261228050000:widget_focus_notify_expected_minutes',
+      '20261228055000:widget_notify_delivery_receipt',
+      '20261228060000:widget_notify_durable_outbox',
+    ];
+    const followUpErrors = result.errors.filter((error: string) =>
+      followUpIdentities.includes(error.split(':').slice(1, 3).join(':')));
+    expect(followUpErrors).toHaveLength(followUpIdentities.length);
+    for (const identity of followUpIdentities) {
+      expect(followUpErrors.some((error: string) => error.includes(identity))).toBe(true);
+    }
+    expect(result.errors.filter((error: string) => !followUpErrors.includes(error))).toHaveLength(98);
     expect(result.errors.every((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'))).toBe(true);
     expect(result.errors.some((error: string) => error.includes('20261216010000:widget_summary_binding_finalize'))).toBe(false);
   });

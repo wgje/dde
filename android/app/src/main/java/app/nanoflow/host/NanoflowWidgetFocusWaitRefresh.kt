@@ -25,10 +25,13 @@ internal object NanoflowWidgetFocusWaitRefresh {
   ) {
     val summary = attempt.summary ?: return
     val ticket = attempt.ticket
-    if (deadline.atMs > System.currentTimeMillis() || summary.focus.focusSessionId != deadline.sessionId ||
+    val nowMs = System.currentTimeMillis()
+    if (deadline.atMs > nowMs || summary.focus.focusSessionId != deadline.sessionId ||
       !hasDeadline(summary, deadline.atMs) || !ticket.isCurrent()
     ) return
 
+    // Advance the local clock even when the network request that follows cannot refresh the summary.
+    scheduleNext(context, ticket.appWidgetId, deadline.sessionId, summary, nowMs)
     val manager = AppWidgetManager.getInstance(context)
     try {
       val applied = NanoflowWidgetReceiver.renderAndApplyWidget(
@@ -56,6 +59,10 @@ internal object NanoflowWidgetFocusWaitRefresh {
   fun schedule(context: Context, appWidgetId: Int, summary: WidgetSummaryResponse, nowMs: Long = System.currentTimeMillis()) {
     if (summary.sourceState != "cloud-confirmed" || summary.code != null) return
     val sessionId = summary.focus.focusSessionId?.takeIf(::isCanonicalWidgetFocusSession) ?: return
+    scheduleNext(context, appWidgetId, sessionId, summary, nowMs)
+  }
+
+  private fun scheduleNext(context: Context, appWidgetId: Int, sessionId: String, summary: WidgetSummaryResponse, nowMs: Long) {
     val deadlineMs = deadlines(summary).filter { it > nowMs }.minOrNull() ?: return
     val request = OneTimeWorkRequestBuilder<NanoflowWidgetRefreshWorker>()
       .setInitialDelay(deadlineMs - nowMs, TimeUnit.MILLISECONDS)
@@ -75,11 +82,17 @@ internal object NanoflowWidgetFocusWaitRefresh {
 
   fun workName(sessionId: String, deadlineMs: Long): String = "nanoflow-widget-focus-wait-$sessionId-$deadlineMs"
 
+  private val retainedCacheCodes = setOf(
+    null, "WIDGET_SUMMARY_FOCUS_SESSION_MISMATCH", "RATE_LIMITED", "WIDGET_TEMPORARILY_UNAVAILABLE",
+    "WIDGET_SUMMARY_INVALID", "WIDGET_REFRESH_DISABLED",
+  )
+
   fun hasDeadline(summary: WidgetSummaryResponse, deadlineMs: Long): Boolean {
-    val retainsCloudState = summary.sourceState == "cloud-confirmed" && summary.code == null
-    val canRetryFromCache = summary.sourceState == "cache-only" &&
-      (summary.code == null || summary.code == "WIDGET_SUMMARY_FOCUS_SESSION_MISMATCH")
-    return (retainsCloudState || canRetryFromCache) && deadlines(summary).any { it == deadlineMs }
+    val retainsCloudState = summary.sourceState == "cloud-confirmed" &&
+      (summary.code == null || summary.code == "WIDGET_REFRESH_DISABLED")
+    val retainsCacheState = summary.sourceState == "cache-only" && summary.code in retainedCacheCodes
+    val canRender = summary.trustState != "auth-required" && summary.trustState != "untrusted"
+    return canRender && (retainsCloudState || retainsCacheState) && deadlines(summary).any { it == deadlineMs }
   }
 
   private fun deadlines(summary: WidgetSummaryResponse): Sequence<Long> {

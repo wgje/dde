@@ -17,6 +17,8 @@ const HANDLER_PATH = 'supabase/functions/widget-uninstall/index.ts';
 const COMMON_PATH = 'supabase/functions/_shared/widget-common.ts';
 const CONFIG_PATH = 'supabase/config.toml';
 const SETTLEMENT_RPC = 'apply_widget_uninstall_instance';
+const VERSIONED_SETTLEMENT_RPC = 'apply_widget_uninstall_instance_v2';
+const ACTIVATION_ID = 'f1290000-0000-4000-8000-000000000401';
 
 type Handler = (request: Request) => Promise<Response>;
 type Row = Record<string, unknown>;
@@ -98,7 +100,7 @@ function createFake(options: FakeOptions = {}) {
         error: null,
       };
     }
-    if (name === SETTLEMENT_RPC) {
+    if (name === SETTLEMENT_RPC || name === VERSIONED_SETTLEMENT_RPC) {
       if (options.settlementError) return { data: null, error: options.settlementError };
       const status = statuses.length > 1 ? statuses.shift() : statuses[0];
       return { data: { status }, error: null };
@@ -206,7 +208,7 @@ function request(body: Row = {}, authorization: string | null = `Bearer ${TOKEN}
 }
 
 function settlementCalls(fake: ReturnType<typeof createFake>): RpcCall[] {
-  return fake.rpcCalls.filter(call => call.name === SETTLEMENT_RPC);
+  return fake.rpcCalls.filter(call => call.name === SETTLEMENT_RPC || call.name === VERSIONED_SETTLEMENT_RPC);
 }
 
 describe('widget-uninstall deployment contract', () => {
@@ -214,7 +216,8 @@ describe('widget-uninstall deployment contract', () => {
     const config = readSource(CONFIG_PATH);
     expect(config).toMatch(/\[functions\.widget-uninstall\][\s\S]*?verify_jwt = false/);
     const handler = readSource(HANDLER_PATH);
-    expect(handler).toContain("client.rpc(SETTLEMENT_RPC");
+    expect(handler).toContain("client.rpc(");
+    expect(handler).toContain("'apply_widget_uninstall_instance_v2'");
     expect(handler).toContain("'apply_widget_uninstall_instance'");
     expect(handler).not.toContain("from('widget_instances')");
     expect(handler).not.toContain('widget-register');
@@ -249,6 +252,22 @@ describe('widget-uninstall HTTP boundary', () => {
       p_host_instance_id: HOST_ID,
     });
     expect(calls[0].args).not.toHaveProperty('p_size_bucket');
+    expect(fake.writes).toHaveLength(0);
+  });
+
+  it('settles only the captured activation and returns a terminal conflict for a stale installation', async () => {
+    const fake = createFake({ settlementStatuses: ['activation_mismatch'] });
+    const handler = loadHandler(fake);
+    const invalid = await handler(request({ activationId: 'invalid' }));
+    expect(invalid.status).toBe(400);
+    expect(settlementCalls(fake)).toHaveLength(0);
+
+    const response = await handler(request({ activationId: ACTIVATION_ID }));
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, code: 'WIDGET_ACTIVATION_MISMATCH' });
+    expect(settlementCalls(fake)).toEqual([
+      { name: VERSIONED_SETTLEMENT_RPC, args: expect.objectContaining({ p_activation_id: ACTIVATION_ID, p_instance_id: INSTANCE_ID }) },
+    ]);
     expect(fake.writes).toHaveLength(0);
   });
 

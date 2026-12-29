@@ -82,6 +82,19 @@ describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
       bootstrapTicket: 'v1.ponmlkjihgfedcba.abcdefghijklmnopqrstuv' })).toBe(false);
   });
 
+  it('does not reuse a pending callback for a different installation-fence mode', async () => {
+    const { controller, completeAndroidBootstrap } = createController();
+    const request: AndroidWidgetBootstrapRequest = {
+      ...BOOTSTRAP_REQUEST, deviceSecret: null, bootstrapPhase: 'register', uninstallFence: true,
+    };
+    completeAndroidBootstrap.mockResolvedValue({ ok: true, value: createCallbackResult() });
+    await controller.complete(request);
+    expect(controller.isAwaitingCallback({ ...request })).toBe(true);
+    const withoutFence = { ...request };
+    delete withoutFence.uninstallFence;
+    expect(controller.isAwaitingCallback(withoutFence)).toBe(false);
+  });
+
   it('navigates after successful completion and keeps the request for a possible reload', async () => {
 
     const callback = createCallbackResult();

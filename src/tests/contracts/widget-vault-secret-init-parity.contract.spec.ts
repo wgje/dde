@@ -70,19 +70,19 @@ function identifier(token: Token | undefined, expected: string): boolean {
   if (token.text.startsWith('"')) return token.text.slice(1, -1).replaceAll('""', '"') === expected;
   return !token.quoted && token.text.toLowerCase() === expected;
 }
-function targetAt(all: Token[], cursor: number, targetName = functionName): boolean {
+function targetAt(all: Token[], cursor: number, targetName = functionName, schema = 'public'): boolean {
   const name = all[cursor + 1]?.text.toLowerCase() === 'if' && all[cursor + 2]?.text.toLowerCase() === 'exists' ? cursor + 3 : cursor + 1;
-  return all[cursor]?.text.toLowerCase() === 'function' && identifier(all[name], 'public')
+  return all[cursor]?.text.toLowerCase() === 'function' && identifier(all[name], schema)
     && all[name + 1]?.text === '.' && identifier(all[name + 2], targetName) && all[name + 3]?.text === '(';
 }
-function definitions(sql: string, targetName = functionName): Definition[] {
+function definitions(sql: string, targetName = functionName, schema = 'public'): Definition[] {
   const all = tokens(sql);
   const result: Definition[] = [];
   for (let index = 0; index < all.length; index += 1) {
     if (all[index].text.toLowerCase() !== 'create') continue;
     let cursor = index + 1;
     if (all[cursor]?.text.toLowerCase() === 'or' && all[cursor + 1]?.text.toLowerCase() === 'replace') cursor += 2;
-    if (!targetAt(all, cursor, targetName)) continue;
+    if (!targetAt(all, cursor, targetName, schema)) continue;
     const asIndex = all.findIndex((token, tokenIndex) => tokenIndex >= cursor + 5 && token.text.toLowerCase() === 'as');
     const body = asIndex < 0 ? undefined : all[asIndex + 1];
     if (!body?.delimiter) throw new Error(`Missing dollar body for public.${targetName}`);
@@ -217,6 +217,8 @@ const cleanupInvokerSources = [
   ['20261130162000_schedule_cleanup_attachments.sql', '74851434e8e8228cf6f7b7e9d3541b3ffad8996b085cd39bc16023d333f78f8a'],
   ['20261201030000_cleanup_dispatch_correlation.sql', 'd9aa85c5e54b7a4a498079ac25aca96efa71a85d17c855b473f24bffcbe68a66'],
 ] as const;
+const widgetNotifyOutboxSource = '20261228060000_widget_notify_durable_outbox.sql';
+const widgetNotifyOutboxSha = '67d5d4f9069558da6c5c93e39f927443570991b7bbb53ab0b83ee2a4fd34a160';
 function cleanupInvokerHeader(header: string): string {
   // pg_get_functiondef exports the same setting as quoted TO syntax.
   return normalized(header).replace(/set search_path = pg_catalog , public , vault , net as$/,
@@ -235,6 +237,16 @@ function assertReviewedCleanupInvokers(sql: string): number {
     expect(vaultCallNames(actual.body), sourceName).toEqual(cleanupSecretNames);
   }
   return installed.reduce((count, definition) => count + vaultCallNames(definition.body).length, 0);
+}
+function assertReviewedWidgetNotifyDispatcher(sql: string): number {
+  const source = readBytes('supabase/migrations/' + widgetNotifyOutboxSource);
+  expect(sha256(source), widgetNotifyOutboxSource).toBe(widgetNotifyOutboxSha);
+  const reviewed = one(definitions(source.toString('utf8'), 'dispatch_widget_notify', 'nanoflow_internal'), widgetNotifyOutboxSource);
+  const installed = one(definitions(sql, 'dispatch_widget_notify', 'nanoflow_internal'), 'init widget notify dispatcher');
+  expect(installed).toEqual(reviewed);
+  const names = vaultCallNames(installed.body);
+  expect(names).toEqual(['widget_notify_base_url', 'widget_notify_webhook_secret']);
+  return names.length;
 }
 function assertAppendixSources(appendix: string): void {
   const sourceMarkers = Array.from(appendix.matchAll(/^-- SOURCE: ([^\r\n]+)$/gm), match => match[1]);
@@ -268,7 +280,7 @@ function assertAppendixSources(appendix: string): void {
   expect(installedDomainApply[1].body).toContain('v_write_intent');
   expect(installedDomainApply[1].body).not.toContain('connection.delete');
   expect(targetDdl(appendix)).toEqual([]);
-  expect(executableCalls(appendix)).toBe(assertReviewedCleanupInvokers(appendix));
+  expect(executableCalls(appendix)).toBe(assertReviewedCleanupInvokers(appendix) + assertReviewedWidgetNotifyDispatcher(appendix));
 }
 function hasVaultPlaintextReference(all: Token[]): boolean {
   return all.some((_token, index) => identifier(all[index], 'vault') && all[index + 1]?.text === '.'
@@ -304,8 +316,8 @@ function assertSourceBoundInit(input: Buffer): void {
   assertAppendixSources(input.subarray(start).toString('utf8'));
   expect(targetDdl(sql), 'no earlier/later Vault helper alteration is allowed').toEqual(['create']);
   expectAcl(sql);
-  const cleanupCalls = assertReviewedCleanupInvokers(sql);
-  expect(executableCalls(sql)).toBe(8 + cleanupCalls);
+  const reviewedCalls = assertReviewedCleanupInvokers(sql) + assertReviewedWidgetNotifyDispatcher(sql);
+  expect(executableCalls(sql)).toBe(8 + reviewedCalls);
   assertNoVaultPlaintextExposure(sql);
 }
 function synthetic(body = 'SELECT decrypted_secret FROM vault.decrypted_secrets;', orReplace = true): string {
@@ -362,7 +374,7 @@ describe('widget Vault helper fresh-init parity', () => {
     expect(init.indexOf(reviewedAppendixMarker, start + 1)).toBe(-1);
     assertAppendixSources(init.slice(start));
   });
-  it('keeps the eight frozen Widget calls plus exactly two named reads in each reviewed cleanup-invoker version', () => {
+  it('keeps the eight frozen Widget calls plus the reviewed cleanup and widget-notify outbox reads', () => {
     const init = read(initPath);
     const actual = one(definitions(init), `${initPath} helper`);
     const replay = one(definitions(read(replayPath)), `${replayPath} helper`);
@@ -371,10 +383,10 @@ describe('widget Vault helper fresh-init parity', () => {
     const appendixStart = init.indexOf('\n-- FINAL CONVERGENCE: reviewed Nov 30 installed maintenance, retention and graph schema.\n');
     expect(appendixStart).toBeGreaterThanOrEqual(0);
     const appendix = init.slice(appendixStart);
-    const cleanupCalls = assertReviewedCleanupInvokers(appendix);
+    const reviewedCalls = assertReviewedCleanupInvokers(appendix) + assertReviewedWidgetNotifyDispatcher(appendix);
     expect(executableCalls(init.slice(0, appendixStart))).toBe(8);
-    expect(executableCalls(appendix)).toBe(cleanupCalls);
-    expect(executableCalls(init)).toBe(8 + cleanupCalls);
+    expect(executableCalls(appendix)).toBe(reviewedCalls);
+    expect(executableCalls(init)).toBe(8 + reviewedCalls);
     expect(normalized(actual.header)).toBe(normalized(replay.header));
     expect(normalized(actual.body)).toBe(normalized(replay.body));
   });

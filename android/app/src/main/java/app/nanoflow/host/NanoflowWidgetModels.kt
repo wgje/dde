@@ -162,6 +162,8 @@ data class WidgetFocusPromoteRequestPayload(
   val operationId: String? = null,
   val originBindingGeneration: Int? = null,
   val focusSessionId: String? = null,
+  val instanceId: String? = null,
+  val activationId: String? = null,
   val receiptAction: String? = null,
 )
 
@@ -171,6 +173,8 @@ data class WidgetBlackBoxActionRequestPayload(
   val action: String,
   val operationId: String? = null,
   val originBindingGeneration: Int? = null,
+  val instanceId: String? = null,
+  val activationId: String? = null,
 )
 
 data class WidgetDeviceIdentity(
@@ -295,6 +299,7 @@ data class NanoflowWidgetReplayEvent(
   val createdAtMs: Long,
   val updatedAtMs: Long,
   val lastError: String? = null,
+  val appWidgetActivationId: String? = null,
 )
 
 /**

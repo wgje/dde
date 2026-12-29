@@ -326,6 +326,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       && left.bootstrapTicketId === right.bootstrapTicketId
       && left.originOwnerUserId === right.originOwnerUserId
       && left.bootstrapPhase === right.bootstrapPhase
+      && left.uninstallFence === right.uninstallFence
       && left.bootstrapActionExpiresAtMs === right.bootstrapActionExpiresAtMs;
   }
 

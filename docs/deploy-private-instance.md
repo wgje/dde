@@ -20,12 +20,16 @@
 
 ### 3. 执行数据库初始化脚本
 
-1. 左侧菜单 → SQL Editor → New query
-2. 打开本仓库 [`scripts/init-supabase.sql`](../scripts/init-supabase.sql)，复制全部内容
-3. 粘贴到 SQL Editor，点击 Run
-4. 看到 ✅ Success 即可
+1. 安装 PostgreSQL 客户端 `psql`。在 Supabase 项目的 Connect 面板获取直接连接或 Session pooler 的主机、端口和用户名。
+2. 从仓库根目录运行以下命令。替换主机、端口和用户名，数据库密码按终端提示输入。
 
-> 脚本会自动创建所有表、RLS 策略、RPC 函数和存储策略，无需手动干预。
+   ```bash
+   psql -X -W -h YOUR_DB_HOST -p YOUR_DB_PORT -U YOUR_DB_USER -d postgres -f scripts/init-supabase-checked.sql
+   ```
+
+3. 执行完成后返回码应为 0。校验入口会按顺序加载基础表、RLS、RPC、存储策略和 Focus 小组件回执升级。`\ir` 是 `psql` 的文件包含指令，需要保留仓库目录结构。
+
+已有 NanoFlow 数据库使用对应的前向迁移。手工执行过基础初始化的实例应先核对已应用的版本，再补齐所需迁移。
 
 ### 4. 获取 API 密钥
 
@@ -139,7 +143,7 @@ SELECT cron.schedule('nanoflow-cleanup-expired-scan-records', '0 5 * * 0', $$SEL
 **原因**：数据库初始化脚本未执行或 RLS 配置不正确。
 
 **解决**：
-1. 确认已执行 `scripts/init-supabase.sql`
+1. 确认带校验的 `scripts/init-supabase-checked.sql` 已成功执行，或已有实例已应用其所需的前向迁移
 2. 在 Supabase → SQL Editor 执行以下检查：
    ```sql
    SELECT tablename FROM pg_tables WHERE schemaname = 'public';
@@ -167,7 +171,7 @@ SELECT cron.schedule('nanoflow-cleanup-expired-scan-records', '0 5 * * 0', $$SEL
 **解决**：
 1. 确认 `attachments` 存储桶存在（Supabase → Storage）
 2. 确认存储桶为私有（非 Public）
-3. `init-supabase.sql` 已包含所有 Storage 策略，确保该脚本已执行成功
+3. 确认带校验的初始化入口已成功加载 Storage 策略
 
 ### 构建失败
 

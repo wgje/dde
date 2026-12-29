@@ -705,6 +705,7 @@ describe('DisasterBackupService', () => {
     };
     const journal = [{
       ownerUserId: owner, sessionId, operationId: crypto.randomUUID(),
+      predecessorOperationId: crypto.randomUUID(),
       record: {
         ...template.record, id: sessionId, endedAt, updatedAt: endedAt, snapshot: terminal,
         baseOperationId: crypto.randomUUID(),

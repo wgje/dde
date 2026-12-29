@@ -41,7 +41,7 @@ const ISSUE_KEYS = new Set([
   'hostInstanceId', 'bootstrapNonce', 'instanceId', 'sizeBucket', 'clientVersion',
   'pendingPushToken', 'originOwnerUserId',
 ]);
-const REDEEM_KEYS = new Set(['action', 'ticketId', 'ticket']);
+const REDEEM_KEYS = new Set(['action', 'ticketId', 'ticket', 'uninstallFence']);
 const HEX64 = /^[0-9a-f]{64}$/;
 const RPC_CODE = /^[A-Z][A-Z0-9_]{2,95}$/;
 const TICKET_TIMING_MAX_MS = 600_000;
@@ -142,6 +142,7 @@ interface IssueRequest {
 interface RedeemRequest {
   ticketId: string;
   ticket: string;
+  uninstallFence: boolean;
 }
 
 interface RpcFailure {
@@ -156,6 +157,7 @@ interface RegisterReceipt {
   bindingGeneration: number;
   expiresAt: string;
   tokenHash: string;
+  activationId?: string;
 }
 
 class RequestError extends Error {
@@ -261,9 +263,13 @@ function parseRedeemRequest(body: Record<string, unknown>): RedeemRequest {
     || body.ticket.length > BOOTSTRAP_TICKET_LIMITS.maxLength) {
     throw new RequestError(400, 'INVALID_TICKET', 'Invalid widget bootstrap ticket');
   }
+  if (body.uninstallFence !== undefined && body.uninstallFence !== true) {
+    throw new RequestError(400, 'INVALID_ACTIVATION_ID', 'Invalid widget uninstall fence capability');
+  }
   return {
     ticketId: requiredUuid(body.ticketId),
     ticket: body.ticket,
+    uninstallFence: body.uninstallFence === true,
   };
 }
 
@@ -516,6 +522,7 @@ function assertRegisterReceipt(
     || value.hostInstanceId !== ticket.hostInstanceId
     || value.bootstrapNonce !== ticket.bootstrapNonce
     || value.instanceId !== ticket.instanceId
+    || (value.activationId !== undefined && value.activationId !== ticket.bootstrapNonce)
     || !Number.isInteger(value.bindingGeneration) || (value.bindingGeneration as number) < 1
     || (value.bindingGeneration as number) > 2_147_483_647
     || typeof value.expiresAt !== 'string' || !Number.isFinite(Date.parse(value.expiresAt))
@@ -527,6 +534,7 @@ function assertRegisterReceipt(
     bindingGeneration: value.bindingGeneration as number,
     expiresAt: value.expiresAt,
     tokenHash: value.tokenHash,
+    ...(value.activationId === ticket.bootstrapNonce ? { activationId: ticket.bootstrapNonce } : {}),
   };
 }
 
@@ -563,6 +571,7 @@ async function buildRegisterSuccess(
     hostInstanceId: ticket.hostInstanceId,
     bootstrapNonce: ticket.bootstrapNonce,
     instance: { id: receipt.instanceId },
+    ...(receipt.activationId === undefined ? {} : { activationId: receipt.activationId }),
     bindingGeneration: receipt.bindingGeneration,
     expiresAt: receipt.expiresAt,
     widgetToken,
@@ -726,6 +735,9 @@ async function handleRedeem(
     throw new RequestError(400, 'TICKET_ID_MISMATCH', 'Widget bootstrap ticket identity does not match');
   }
   trace.phase = ticket.phase;
+  if (request.uninstallFence && ticket.phase !== 'register') {
+    throw new RequestError(400, 'INVALID_ACTIVATION_ID', 'Widget activation requires a register ticket');
+  }
   trace.stage = 'owner-check';
   if (ticket.phase === 'register') {
     if (ticket.originOwnerUserId !== auth.userId) {
@@ -784,6 +796,9 @@ async function handleRedeem(
   if (inspect.data.consumed) {
     trace.stage = 'register-replay';
     const receipt = assertRegisterReceipt(inspect.data.result, ticket, auth.userId);
+    if (request.uninstallFence && receipt.activationId !== ticket.bootstrapNonce) {
+      throw new RequestError(409, 'WIDGET_ACTIVATION_MISMATCH', 'Start a fresh widget registration');
+    }
     return jsonResponse(
       await buildRegisterSuccess(receipt, ticket, auth.userId, publicCapabilities),
       headers,
@@ -810,7 +825,10 @@ async function handleRedeem(
     p_user_id: auth.userId,
     p_device_patch: prepared.devicePatch,
     p_observed_device: prepared.observedDevice,
-    p_instance: prepared.instancePatch,
+    p_instance: {
+      ...prepared.instancePatch,
+      ...(request.uninstallFence ? { activation_id: ticket.bootstrapNonce } : {}),
+    },
   });
   if (apply.error) {
     throw new RequestError(500, 'TICKET_REDEEM_FAILED', 'Failed to redeem widget bootstrap ticket');
@@ -818,6 +836,9 @@ async function handleRedeem(
   const applyFailure = readRpcFailure(apply.data);
   if (applyFailure) return rpcFailureResponse(applyFailure, headers);
   const receipt = assertRegisterReceipt(apply.data, ticket, auth.userId);
+  if (request.uninstallFence && receipt.activationId !== ticket.bootstrapNonce) {
+    throw new RequestError(409, 'WIDGET_ACTIVATION_MISMATCH', 'Start a fresh widget registration');
+  }
   return jsonResponse(
     await buildRegisterSuccess(receipt, ticket, auth.userId, publicCapabilities),
     headers,

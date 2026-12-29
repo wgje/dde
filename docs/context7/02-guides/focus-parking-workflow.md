@@ -41,3 +41,7 @@ npm run docs:context7:validate
 npm run test:run:services
 npm run test:run:components
 ```
+
+## Focus close recovery
+
+The terminal Focus close journal is persisted with the predecessor operation when the preceding local snapshot carries a matching queue receipt for the same owner, session and base revision. If the process stops before the durable action is enqueued, restart recovery uses the preserved operation and base relationship before retrying.

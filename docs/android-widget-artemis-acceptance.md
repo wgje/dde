@@ -2,7 +2,69 @@
 
 本指南用于 NanoFlow 测试机，不代替发布门禁。工具就绪、模型任务完成、小组件业务通过是三个不同结论。
 
-## 2026-12-28 当前验收检查点（CURRENT）
+## 2026-12-29 当前验收检查点（CURRENT）
+
+### 小组件推送队列调度回放
+
+- 隔离容器运行 PostgreSQL 17.11、`pg_cron` 1.6.4 与 `pg_net` 0.20.4。应用回执列和队列迁移后，Focus 会话插入触发真实 HTTP 请求。20:40:21Z，本地接收端验签后返回 503。20:43:00Z，`postgres` 的调度任务发出第二次请求。两次请求使用相同事件 ID 和逐字节相同的载荷，第二次通过验签并返回 202。
+- 测试写入模拟 Edge 的 `accepted-fanout` 回执后，20:45:00Z 的调度将事件结算为 `delivered`。最终投递次数为 2，HTTP 状态为 202，载荷已按规则清除。任务容器已停止并保留，退出码为 0，重启策略为 `no`。
+- 回放使用合成 Vault 查询值、本地 HTTP 接收端及回执。容器全量初始化在定时维护函数的所有者检查处中止，因此从已加载的 Widget 前置定义单独应用本链迁移。生产只读核对显示队列、回执列和调度尚未部署。当前候选的端到端 Edge、FCM 和设备收取环节仍待验收。
+- 回退演练使用同一个隔离容器。调度仍启用、调度表达式偏离预期时，脚本均拒绝执行。暂停后恢复原 webhook，移除队列处理函数和调度，保留 2 条队列记录（含 1 条待处理记录）及既有送达回执。重新应用激活迁移后，队列摘要一致，只有 1 条启用中的调度。[回退脚本](../scripts/release-manifests/20261228-widget-notify-durable-outbox.rollback.sql)
+- 无调度回退复验覆盖两种情况：`cron.job` 存在但没有小组件任务，以及 `cron.job` 不存在。两种情况下均恢复原 webhook，并保留 2 条队列记录和收紧后的调用权限。恢复调度并重新应用激活迁移后，队列摘要一致，且只有 1 条启用的调度。
+
+### 当前候选测试包
+
+- Sentry `NANOFLOW-2N` 的旧构建 ANR 已在候选包中修复：包替换广播通过 `goAsync + Dispatchers.IO` 才构造 WorkManager request，避免主线程在 `UUID.randomUUID → SecureRandom` 上阻塞；候选 dex 已核对包含完整协调器。Sentry `NANOFLOW-F` 的 `FIS_AUTH_ERROR` 现在保留稳定分类和原始 cause，并对同一失败签名持久化去重 6 小时；Android 本地日志仍逐次记录，token 成功后才清除去重状态。
+- 完整 Android 单测通过：66 套、633 项、0 失败、0 错误、0 跳过；Android lint 通过，0 error、106 个既有 warning。候选 APK v2 签名有效，package `app.nanoflow.twa`、version `0.1.2 (3)`，FCM 资源齐全，dex 包含包替换调度、token 失败去重和认证错误分类。SHA-256 为 `B812B7C1B80168A60863D5E977C13C547FCBF9C40FB674401814B3C9E0C51B28`。[当前候选 APK](/D:/Tools/artemis-local/widget-token-capture-dedupe-main-b812b7c1b80168a60863d5e977c13c54/candidate.apk)
+- 本轮在最新 `origin/main` `744871bb` 上完成集成；合并后完整 contracts 159 个文件、1573 项通过，小组件相关 Web/Edge 回归 114 个文件、1949 项通过、3 项跳过，Deno widget 合同 22 项/38 步通过，类型检查和 ESLint 通过（0 error、601 个既有 warning）。
+- 共享启动、绑定、shell、停泊和同步测试通过：396 个文件，2648 项通过。覆盖 Web 回跳控制器、小组件协议、启动恢复、停泊状态与云端同步。开发预览覆盖检查通过 415 个场景。
+- TypeScript schema 契约已同步安装激活列、激活回执表、FCM 接受设备绑定列，以及 Gate/Focus/解绑三个新 RPC。
+- 完整契约套件通过：159 个文件、1573 项通过。初始化字节基线、Android 首刷调度顺序和 schema 类型契约均已按当前候选更新；coupled-changes、编码、密钥扫描和 schema 覆盖门禁通过。
+- 较大范围的 Web 小组件回归通过：56 个测试文件，577 项通过、3 项跳过；415 个开发预览场景的覆盖检查通过。绑定票据重发复核确认，服务端按票据 ID 和完整载荷摘要判重。相同 nonce 使用新票据重新注册时，会复用设备、实例和当前绑定代次，不重复创建资源或激活记录；旧票据 ID 不能冒充新票据。
+
+- 如果原生绑定请求在出票过程中到期，Android 会拒绝该响应。回归测试覆盖服务端响应恰好在到期时返回，以及随后尝试用同一原生请求再次出票。这两种情况均不会打开浏览器。Android 630 项测试和 lint 通过。调试包已验签并核对 FCM 资源。SHA-256 为 C68B8BAF2DE7D0A29420CD0EBDC410703ABD746ECED2EB0E581E4F1C0897E91D。[测试 APK](/D:/Tools/artemis-local/widget-ticket-native-expiry-2bee819ff56643fb896e9c9fdf390457/candidate.apk)
+
+- Web 注册回跳覆盖了浏览器提交回跳后重载页面的情况。回归使用同一张票据重新读取注册回执，核对绑定代次、安装标识和回跳地址，同时检查网页会话存储中没有小组件 token。安装校验模式变化时，Web 会重新校验当前请求。88 项 Web 测试、类型检查和相关文件 lint 通过。
+
+- 原生确认绑定后先提交首份摘要刷新，再独立调度 Launcher 的本地渲染。渲染仍校验当前绑定，避免迟到的本地界面覆盖新摘要。Android 629 项测试和 lint 通过，APK 已验签且包含 FCM 资源。SHA-256 为 D0F9015F7B188C6FD27FB633AD07B28E2C470A76FE858D0A90F06E7E45F114C3。[当前测试 APK](/D:/Tools/artemis-local/widget-bootstrap-handoff-157e49b40dfa40de9c61e03800ab3714/candidate.apk)
+
+- 当前签名包的干净首装、桌面新建、两次绑定回跳和首份摘要均待真机执行。独立复核确认，12 月 28 日的 Gate 实测使用保数据升级并沿用了已有实例。平板连接恢复后，按验收矩阵记录新实例与当前账号的映射、两阶段回执及首份摘要。
+
+- FCM 触发的服务器摘要刷新由 WorkManager 等待联网。同一范围的离线推送共用一项待执行刷新，网络条件满足后可以启动。全局和 Focus 会话两条路径均覆盖了断网排队、连续推送合并、恢复执行和退避期间收到新推送。65 套 Android 测试共 629 项通过，lint 通过。APK 已验签并核对 FCM 资源。SHA-256 为 F1BE7033F124FB00B3C037E89B755BAE350C7FFA1C23445D0F3E56DB75F30D35。[当前测试 APK](/D:/Tools/artemis-local/widget-push-network-ready-69bfb8e526db4e22afa1c622b156dcee/candidate.apk)
+
+- 新推送可在联网恢复后唤醒仍处于退避期的全局刷新和 Focus 会话刷新。WorkManager 回归分别复现两种队列进入退避，再验证同一范围的新推送启动新一轮刷新。工作器启动与收尾阶段的可恢复异常会请求重试，取消信号继续向上传递。65 套 Android 测试共 629 项通过，lint 通过。APK 已验签并核对 FCM 资源，SHA-256 为 `F1E347D2FA728ECB32CA98D07620BF342BC20907612AC1E5C2E8718A2E38F1F6`。[当前测试 APK](/D:/Tools/artemis-local/widget-push-reconnect-0f9f72cd2df34a079b703e1dec1fd751/candidate.apk)
+
+- FCM 刷新事件在 WorkManager 确认写入后才进入去重记录。回归测试覆盖写入等待、异步失败后再次接收同一事件，以及写入成功后去重。本地 626 项 Android 测试和 lint 通过。APK 已验签并核对 FCM 资源，SHA-256 为 `1CC27CC42A60D1BCC645265459B95FBE25291D26F92FF8D11FE3736449971857`。[推送修复测试 APK](/D:/Tools/artemis-local/widget-fcm-enqueue-35c2f30d5c91462c8cd4ff92be1640ad/candidate.apk)
+
+- 相继到期的 Focus 等待现在由本地缓存接续登记。首次到期时注入网络超时，Robolectric 仍验证了本地重新渲染和下一次 WorkManager 登记。429、临时服务故障和刷新暂停时，有效缓存仍可处理到期。旧版摘要提供的停泊等待时长和到期时间已接入任务卡片。当前 APK 包含这些修复以及下述补传和缓存修复，625 项 Android 测试和 lint 通过，已验签并确认包含 FCM 资源。SHA-256 为 `FD1486270F0642D2FC1BFBC75E16E45B357A78279F0A931D8F2EFFCF038CC7C7`。[当前测试 APK](/D:/Tools/artemis-local/widget-wait-deadlines-7ba6c5ecc02140d9872fa841c6ce4224/candidate.apk)
+
+- 2026-12-29 调试包修复了两条 Focus 链路。主补传任务和延迟唤醒分别登记，任一路登记失败仍尝试另一路。摘要刷新暂停时保留上一份缓存的主任务、候选任务数和等待状态。仓储层回归先复现缓存被空状态覆盖，修复后读回原有状态。Android 625 项测试和 lint 通过。APK 已验签，包含 FCM 资源，SHA-256 为 `C1A1BDF58DFAB65F433D2A43586DDED601E5FAC62451838D5299AFC775DF9A6F`。ARTEMIS 与 ADB 当前未发现设备，待安装并复验 Focus 等待、切换和离线补传。[测试 APK](/D:/Tools/artemis-local/widget-focus-cache-06068a42620a4d3faf777e4ddbce2ee8/candidate.apk)
+
+- 同一个桌面组件重新绑定时，首份摘要请求按组件、绑定代次和本机绑定版本分配给独立的 WorkManager 队列。新绑定的摘要读取可以在旧刷新仍等待响应时开始。过期工作无法结算新绑定的刷新标记，回调后的补刷也会恢复仍缺首份摘要的同账号组件。
+- 手动刷新及解锁、周期刷新会分别尝试恢复 Focus 与 Gate 的离线操作。某一路重新调度失败时，另一路和摘要读取继续执行，本轮仍请求重试。已注入 Focus 调度失败并复现旧行为，修复后验证 Gate 调度及摘要读取均可继续。两路恢复并行，各限时 2 秒。挂起注入验证超时后仍可读取摘要，Gate 工作只登记一次，失败路径保留重试。77 项相关回归测试通过。
+- Focus 和 Gate 的补传调度各有 2 秒超时。摘要读取成功且补传重试已写入 WorkManager 时，后续只重试补传调度。新的唤醒会替换同一范围内的旧调度任务，避免继承旧任务的等待时间。补传重试登记失败时，原刷新任务继续重试。
+- Android 调试包 `app.nanoflow.twa` 0.1.2（versionCode 3）已重新构建、验签并确认包含 FCM 资源。APK SHA-256 为 `01CF8BA25EEEDA671D3679683A7227E203F54E0F905AC8D1C31B22E2498C987F`。
+- Android 单元测试 623 项通过，失败和跳过均为 0。Android lint 和 Web 绑定测试 61 项通过。ARTEMIS 和两个 ADB 端口均未检测到平板，当前测试包的安装、绑定和实际 FCM 送达等待实机核验。
+
+### 新库初始化与 Focus 回执
+
+- 2026-12-29T03:50:42Z 对链接目标做只读账本读回：项目 `fkhihclpghmmtbbywvoj`、269 行、最新版本 `20261228013420`。CLI 查询成功，但这不能替代仓库要求的 `mcp__supabase.execute_sql` 快照证据；当前会话没有该 MCP，因此默认快照仍保持 stale，未用 CLI 结果伪造门禁。
+- 受检初始化首次全量回放为 47/48。唯一失败为 `task-metadata-null-equivalence.sql`：初始化文件仍使用旧 `sync_task_changed_fields`，把远程 JSONB `null` 与载荷 JSON `null` 误报为字段变化。修正为迁移定义的同一后像后，在同一重置沙箱重新初始化，48/48 通过，0 失败、0 超时、0 中止。初始化 SHA-256 为 `f474070610f554005f0d607586e40f33e77cad7be68ba7e61c3cf9e239bf72f6`，schema fingerprint 为 `a118e5c84e450ddb87ed1506eac0e33e`。[行为测试报告](/C:/Users/MI/AppData/Local/Temp/widget-db-behavior-0bbbcd15594e4554a22ec74c21b5a389/run-database-behavior-tests-20261229T031217Z-db0dff3f.json)，报告 SHA-256 为 `A1DADE601748C829EA2D43E159F993816516253C5DCF8668ACDFBAD38F9F0916`。沙箱容器 `f713d780-c62f-4a06-a3e9-8324c3f2b412` 已停止并保留数据。`quality:guard:supabase-schema-coverage` 通过，相关初始化/RPC/小组件契约 265 项通过。
+- 安装识别迁移会在修改结构前检查已有 RPC 的函数体、所有者、执行权限和运行配置。隔离 PostgreSQL 将票据检查 RPC 的搜索路径改为非预期值后，迁移按预期报错，安装标识列和回执表仍不存在。恢复原配置后，按受检初始化入口的顺序加载，7 套注册、回跳、解绑、Focus 回执、Gate 和推送投影 SQL 通过。隔离库已停止并保留。
+- 推送预计时长和持久队列都纳入默认 SQL 行为测试清单。持久队列在另一个新建沙箱中通过测试，沙箱已停止并保留。Web 本轮复验 1,176 项通过、3 项跳过，类型检查通过。使用合成端点和仓库测试证书指纹的本地构建通过产物校验，共 377 个文件。
+
+- 单独执行基础 SQL 后，首次 Focus 操作可提交，但重绑后的回执缺少 Edge 校验所需的 `operationId`。改用仓库的 `scripts/init-supabase-checked.sql` 在全新隔离 PostgreSQL 实例初始化后，8 项小组件 SQL 套件全部通过，覆盖注册、回执和补传。包含 PostgreSQL 实际读写的摘要 HTTP 测试 17 项全部通过。
+
+- Focus 回执联测使用隔离 PostgreSQL 实际生成的重绑后回执。Deno 测试通过 `NANOFLOW_WIDGET_FOCUS_RECEIPT_SQL_FIXTURE` 将该回执传给 Edge 处理程序。普通重放和只读查询均返回 HTTP 200，操作 ID、任务及结果保持一致，两次调用均为 `p_apply: false`。SQL 事务已回滚，Deno 套件 30 个步骤全部通过。
+- 当前 Web 候选已整合主分支 `c7fd1605` 的 Focus 同步修复。已验证前序操作提示变化不会覆盖已确认的更新队列记录。518 项 Web 同步和持久化测试、类型检查及 415 个开发预览场景的覆盖门禁通过。使用合成端点生成了本地静态构建。当前生产 Pages 对应该主分支提交，候选工作树仍包含本轮未发布改动。
+
+### 生产 Edge 源码核对
+
+- Supabase 返回七个小组件函数的 39 个文件条目。与当前候选按文件内容计算 SHA-256，28 个条目一致，11 个条目存在源码差异。`widget-summary` v34 的入口和共享依赖共六个文件一致。
+- 待更新的六个线上入口为 `widget-register` v14、`widget-uninstall` v2、`widget-bootstrap-ticket` v7、`widget-focus-action` v22、`widget-black-box-action` v13 和 `widget-notify` v26。
+- 生产目录已包含摘要绑定 finalizer v2。实例安装标识列、Gate 和 Focus 的安装校验 RPC，以及推送队列仍待部署。新版本的部署顺序已写入 Edge 运维手册。
+
+### Gate 真机回放
 
 - Gate 完成链根因修复：乐观缓存仍有 `pendingCount` 但没有下一条 preview 时，不再保留旧卡片；立即移走已操作条目并显示“待处理沉积”，旧“已读/完成”按钮随 `displayedGateEntryId=null` 消失。权威摘要刷新随后补入下一页，避免旧按钮重复提交同一 `entryId`。
 - 并发回归修复：乐观快照被另一轮刷新票据超越（`RejectedStale`）时，只跳过本地发布，不丢弃用户点击；仍使用持久化事件的原 `ownerDeviceId / bindingGeneration / operationId` 发送一次远端动作。真实绑定安全门继续拒绝 owner 或 generation 已变化的动作。远端 2xx ACK 现在必须同时匹配 `ok`、`entryId`、`action` 和 `operationId`，不匹配按可重试处理，不错误确认。
@@ -118,9 +180,11 @@ adb -s <serial> shell dumpsys appwidget
 | 链条 | 操作 | 必须验证 |
 |---|---|---|
 | 创建/首次绑定 | 新建一个本轮实例，完成两阶段绑定 | instance/device/owner/nonce 一致；首次刷新可达；无长期 secret URL |
+| 回跳恢复 | 提交注册回跳后分别刷新原标签页、关闭会话、等待票据过期 | 原会话回放同一票据并保持绑定代次。会话丢失或过期时，从桌面重新发起并核对新票据、回跳与首份摘要 |
 | 无推送环境 | 无有效推送 token 的测试环境绑定 | 注册 patch 省略 push_token，绑定成功；不依赖推送才能打开 |
 | 打开与返回 | 点击摘要进入应用，再系统返回 | 正确任务或安全工作区；不误开别的账号/空间；无重复绑定 |
 | 完成/等待/选择 | 对本轮合成任务执行一次操作 | 即时反馈与后台确认一致；重复投递幂等；其他实例不串状态 |
+| FCM 实收 | 保持小组件在桌面，从 PWA 改变本轮合成 Focus 任务 | 关联服务端事件、原生推送日志和摘要版本，记录首次可见变化的时间。分别验证会话刷新和全局刷新 |
 | 离线与恢复 | 专门场景下临时断网，操作后恢复原网络 | 未确认操作保留可查/可重试，恢复后不重复完成；失败不冒充已同步 |
 | 过期与撤销 | 在隔离服务环境令凭据过期或撤销 | 旧 receipt 不返回可用凭据；新未消费票据能重新绑定；旧证据仍保留 |
 | 换号 A→B→A | 仅用两个获准测试账号，按顺序切换 | 不泄漏旧摘要；旧 UUID/owner 历史可恢复；旧请求不得提交到新 owner |

@@ -1,6 +1,7 @@
 package app.nanoflow.host
 
 import com.google.firebase.installations.FirebaseInstallationsException
+import java.io.IOException
 import kotlinx.coroutines.runBlocking
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -38,6 +39,16 @@ class NanoflowWidgetPushTokenAcquisitionTest {
       )
       assertTrue(failure.retryable)
     }
+  }
+
+  @Test
+  fun `FIS auth failures keep a stable code and original cause`() {
+    val error = IOException("java.util.concurrent.ExecutionException: java.io.IOException: FIS_AUTH_ERROR")
+    val failure = classifyNanoflowWidgetPushTokenFailure(error)
+    assertEquals("firebase-auth-error", failure.code)
+    assertEquals("auth-error", failure.firebaseStatus)
+    assertTrue(failure.retryable)
+    assertEquals(error, failure.cause)
   }
 
   @Test

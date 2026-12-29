@@ -11,6 +11,9 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
@@ -18,11 +21,26 @@ import org.robolectric.annotation.Config
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
 class NanoflowWidgetUninstallTransportExecutionTest {
+  @Test
+  fun `uninstall request sends activation id only when captured`() {
+    val activation = "00000000-0000-4000-8000-000000000338"
+    val activated = Json.parseToJsonElement(
+      buildWidgetUninstallRequestBody(intent(activation), credential()),
+    ).jsonObject
+    assertEquals(activation, activated["activationId"]?.jsonPrimitive?.content)
+
+    val legacy = Json.parseToJsonElement(
+      buildWidgetUninstallRequestBody(intent(), credential()),
+    ).jsonObject
+    assertNull(legacy["activationId"])
+  }
+
   @Test
   fun `validated-network preflight returns retryable without submitting HTTP`() = runBlocking {
     val executor = Executors.newSingleThreadExecutor()
@@ -211,10 +229,11 @@ class NanoflowWidgetUninstallTransportExecutionTest {
     }
   }
 
-  private fun intent() = NanoflowWidgetUninstallIntent(
+  private fun intent(activationId: String? = null) = NanoflowWidgetUninstallIntent(
     operationId = "e434f02d-0000-0000-0000-000000000338",
     appWidgetId = 338,
     instanceId = "instance-338",
+    activationId = activationId,
     hostInstanceId = "338",
     sizeBucket = "4x2",
     deviceId = "device",

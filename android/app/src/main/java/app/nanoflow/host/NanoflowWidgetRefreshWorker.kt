@@ -7,6 +7,7 @@ import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ListenableWorker
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.Operation
 import androidx.work.PeriodicWorkRequestBuilder
@@ -16,6 +17,7 @@ import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -25,7 +27,7 @@ import java.util.UUID
 internal fun widgetDirtyFocusSessionId(values: Map<String, String>): String? =
   NanoflowWidgetFocusHintPayload.parse(values)?.sessionId?.takeIf(::isCanonicalWidgetFocusSession)
 
-internal fun enqueueWidgetDirtyRefresh(context: Context, focusSessionId: String?) {
+internal fun enqueueWidgetDirtyRefresh(context: Context, focusSessionId: String?): Operation? =
   if (focusSessionId != null) {
     NanoflowWidgetRefreshWorker.enqueueFocusHintRefresh(
       context = context,
@@ -33,23 +35,66 @@ internal fun enqueueWidgetDirtyRefresh(context: Context, focusSessionId: String?
       focusSessionId = focusSessionId,
     )
   } else {
-    NanoflowWidgetRefreshWorker.enqueue(context, reason = "widget-dirty-push")
+    NanoflowWidgetPushSignalWorker.enqueue(context, reason = "widget-dirty-push")
   }
+
+internal fun recoverDeletedWidgetPushes(context: Context) {
+  if (!NanoflowWidgetReceiver.hasInstalledWidgets(context)) return
+
+  // FCM cannot identify the lost messages. Reconcile every installed widget from the server.
+  nanoflowWidgetAttemptSafely({ NanoflowWidgetTwaSessionRefresh.markDirty(context) })
+  nanoflowWidgetAttemptSafely({
+    NanoflowWidgetPushSignalWorker.enqueue(context, reason = "widget-push-messages-deleted")
+  })
 }
 
 internal class NanoflowWidgetAuthoritativeRefreshAttemptRegistry :
   NanoflowWidgetAuthoritativeRefreshAttemptRegistryCore()
+
+internal object NanoflowWidgetRefreshExecution {
+  private val sharedRefreshMutex = Mutex()
+
+  suspend fun retryOnUnexpectedFailure(
+    reportFailure: (Exception) -> Unit,
+    refresh: suspend () -> ListenableWorker.Result,
+  ): ListenableWorker.Result = try {
+    refresh()
+  } catch (cancelled: CancellationException) {
+    throw cancelled
+  } catch (error: Exception) {
+    runCatching { reportFailure(error) }
+    ListenableWorker.Result.retry()
+  }
+
+  suspend fun <T> run(input: Data, reason: String, refresh: suspend () -> T): T {
+    // WorkManager serializes each bootstrap binding's chain. Refresh tickets fence publication.
+    val bindingScopedBootstrap = reason == "bootstrap-callback-target" &&
+      input.getInt(NanoflowWidgetTargetedRefresh.TARGET_APP_WIDGET_ID_KEY, AppWidgetManager.INVALID_APPWIDGET_ID) > 0 &&
+      input.getInt(NanoflowWidgetTargetedRefresh.PENDING_REFRESH_GENERATION_KEY, 0) > 0 &&
+      input.getLong(NanoflowWidgetTargetedRefresh.PENDING_REFRESH_EPOCH_KEY, -1L) >= 0L
+    return if (bindingScopedBootstrap) refresh() else sharedRefreshMutex.withLock { refresh() }
+  }
+}
 
 class NanoflowWidgetRefreshWorker(
   appContext: Context,
   workerParams: WorkerParameters,
 ) : CoroutineWorker(appContext, workerParams) {
   override suspend fun doWork(): Result {
-    workExecutionMutex.lock()
-    try {
+    val reason = inputData.getString("reason") ?: "unknown"
+    // Setup and finalization also run outside the stage-level retry handler. An uncaught
+    // failure here would fail dependent refresh work that already covers newer dirty pushes.
+    return NanoflowWidgetRefreshExecution.retryOnUnexpectedFailure(reportFailure = { error ->
+      NanoflowWidgetTelemetry.warn("widget_refresh_failed", mapOf("reason" to reason, "stage" to "worker"), error)
+      NanoflowSentry.captureUnexpected(error, "widget_refresh_worker_failed")
+    }) {
+      NanoflowWidgetRefreshExecution.run(inputData, reason) { runRefresh(reason) }
+    }
+  }
+
+  private suspend fun runRefresh(reason: String): Result {
     val repository = NanoflowWidgetRepository(applicationContext)
     val appWidgetManager = AppWidgetManager.getInstance(applicationContext)
-    val reason = inputData.getString("reason") ?: "unknown"
     val globalRefresh = !inputData.keyValueMap.containsKey(NanoflowWidgetTargetedRefresh.TARGET_APP_WIDGET_ID_KEY) &&
       !inputData.keyValueMap.containsKey(NanoflowWidgetTargetedRefresh.FOCUS_REFRESH_SESSION_KEY)
     val recordGlobalCompletion = NanoflowWidgetRefreshCoalescer.shouldRecordGlobalCompletion(reason, globalRefresh)
@@ -65,14 +110,15 @@ class NanoflowWidgetRefreshWorker(
       NanoflowWidgetTelemetry.info("widget_twa_session_refresh_skipped_global", mapOf("reason" to reason))
       return Result.success()
     }
-    if (globalRefresh) NanoflowWidgetRefreshCoalescer.takePending(applicationContext)
+    val consumesGlobalPending = globalRefresh && !NanoflowWidgetPushSignalWorker.isGlobalPush(reason)
+    if (consumesGlobalPending) NanoflowWidgetRefreshCoalescer.takePending(applicationContext)
     NanoflowWidgetUninstallRecovery.resumeIfNeeded(applicationContext)
     NanoflowWidgetTelemetry.info("widget_refresh_started", mapOf("reason" to reason))
     if (runAttemptCount > 0 && clearCompletedPendingBootstrapRefresh(applicationContext, inputData)) {
       NanoflowWidgetTelemetry.info("widget_bootstrap_refresh_reused_settlement", mapOf("reason" to reason))
       return Result.success()
     }
-    NanoflowWidgetTargetedRefresh.recoverPendingBootstrapRefreshesIfPeriodic(applicationContext, reason)
+    NanoflowWidgetTargetedRefresh.recoverPendingBootstrapRefreshesForWorker(applicationContext, reason)
 
     val bootstrapSweep = NanoflowWidgetBootstrapSweepState()
     val actionListNotifications = NanoflowWidgetActionListNotificationQueue(
@@ -84,7 +130,10 @@ class NanoflowWidgetRefreshWorker(
       var persistedNewPushToken = false
       val orchestrator = NanoflowWidgetRefreshOrchestrator(
         refresh = {
-          NanoflowWidgetTargetedRefresh.refreshFlow(inputData, applicationContext, appWidgetManager, repository, reason, bootstrapSweep)
+          NanoflowWidgetTargetedRefresh.refreshFlow(
+            inputData, applicationContext, appWidgetManager, repository, reason, bootstrapSweep,
+            enqueueReplayRetry = { id -> NanoflowWidgetReplayWakeWorker.enqueue(applicationContext, id) },
+          )
         },
         render = { ticket ->
           val applied = NanoflowWidgetReceiver.renderAndApplyWidget(
@@ -105,7 +154,9 @@ class NanoflowWidgetRefreshWorker(
         },
         ensureToken = { persistedNewPushToken = ensureFcmTokenPersisted(applicationContext) },
         reportFailure = { stage, error ->
-          NanoflowSentry.captureUnexpected(error, "widget_refresh_${stage}_failed")
+          if (stage != "token" || error !is NanoflowWidgetPushTokenRetryableException) {
+            NanoflowSentry.captureUnexpected(error, "widget_refresh_${stage}_failed")
+          }
           NanoflowWidgetTelemetry.warn(
             "widget_refresh_failed",
             mapOf("reason" to reason, "stage" to stage),
@@ -120,7 +171,7 @@ class NanoflowWidgetRefreshWorker(
           if (recordGlobalCompletion) NanoflowWidgetRefreshCoalescer.markCompleted(applicationContext)
           clearCompletedPendingBootstrapRefresh(applicationContext, inputData)
           if (persistedNewPushToken) enqueuePushTokenRepair(applicationContext)
-          if (globalRefresh) {
+          if (consumesGlobalPending) {
             NanoflowWidgetRefreshCoalescer.takePending(applicationContext)?.let {
               enqueueCoalescedFollowUp(applicationContext, it)
             }
@@ -130,9 +181,6 @@ class NanoflowWidgetRefreshWorker(
     } finally {
       actionListNotifications.close()
     }
-    } finally {
-      workExecutionMutex.unlock()
-    }
   }
 
   private suspend fun ensureFcmTokenPersisted(context: Context): Boolean {
@@ -140,6 +188,7 @@ class NanoflowWidgetRefreshWorker(
       // 未配置 google-services.json 的构建：跳过，避免 FirebaseApp 未初始化时抛异常。
       return false
     }
+    val captureGate = NanoflowWidgetFailureCaptureGate(context.getSharedPreferences(PUSH_TOKEN_CAPTURE_PREFERENCES, Context.MODE_PRIVATE))
     return ensureNanoflowWidgetPushTokenForWorker(
       gate = pushTokenAttemptGate,
       tokenProvider = {
@@ -151,6 +200,7 @@ class NanoflowWidgetRefreshWorker(
       },
       rememberToken = { token ->
         val persisted = NanoflowWidgetRepository(context).rememberPushToken(token)
+        captureGate.reset(PUSH_TOKEN_CAPTURE_PREFIX)
         if (persisted) {
           NanoflowWidgetTelemetry.info(
             "widget_push_token_ensured",
@@ -168,6 +218,12 @@ class NanoflowWidgetRefreshWorker(
             "retryable" to failure.retryable,
           ),
         )
+        if (captureGate.tryAcquire("$PUSH_TOKEN_CAPTURE_PREFIX${failure.code}")) {
+          NanoflowSentry.captureUnexpected(
+            NanoflowWidgetPushTokenFailureException(failure),
+            "widget_push_token_${failure.code}",
+          )
+        }
       },
     )
   }
@@ -180,10 +236,11 @@ class NanoflowWidgetRefreshWorker(
     private const val GATE_READ_REAPPEAR_COOLDOWN_MS = 30 * 60 * 1000L
     private const val FCM_TOKEN_ENSURE_TIMEOUT_MS = 2_000L
     private const val FCM_TOKEN_FAILURE_COOLDOWN_MS = 60_000L
+    private const val PUSH_TOKEN_CAPTURE_PREFERENCES = "widget.push-token.capture.v1"
+    private const val PUSH_TOKEN_CAPTURE_PREFIX = "push-token:"
     private val pushTokenAttemptGate = NanoflowWidgetPushTokenAttemptGate(
       SystemClock::elapsedRealtime, FCM_TOKEN_FAILURE_COOLDOWN_MS,
     )
-    private val workExecutionMutex = Mutex()
 
     fun enqueue(context: Context, reason: String): UUID {
       return enqueueTracked(context, reason).requestId
@@ -274,16 +331,8 @@ class NanoflowWidgetRefreshWorker(
       )
     }
 
-    fun enqueueFocusHintRefresh(context: Context, reason: String, focusSessionId: String) {
-      val sessionId = focusSessionId.takeIf(::isCanonicalWidgetFocusSession) ?: return
-      enqueueFocusSessionRefresh(
-        context = context,
-        reason = reason,
-        sessionId = sessionId,
-        appWidgetId = AppWidgetManager.INVALID_APPWIDGET_ID,
-        policy = ExistingWorkPolicy.KEEP,
-      )
-    }
+    fun enqueueFocusHintRefresh(context: Context, reason: String, focusSessionId: String): Operation? =
+      NanoflowWidgetPushSignalWorker.enqueue(context, reason, focusSessionId)
 
     private fun enqueueFocusSessionRefresh(
       context: Context,

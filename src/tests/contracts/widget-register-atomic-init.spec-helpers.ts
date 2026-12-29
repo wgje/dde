@@ -14,6 +14,12 @@ const reviewed = {
   blackBoxOwnerRevisionDelta: ['20261225190000_black_box_owner_revision_delta.sql', '8b131e091ead17040a7c33ad15bef5be8b1f52f6978bfa947ca7c1f62db27288'],
   bootstrapReceiptRetention: ['20261226094500_widget_bootstrap_receipt_retention_schedule.sql', 'e24ffc5368513a2c1352c9a8e1b2e51b7e6d08f9809234467221acd083cf8e9d'],
   pushTokenAtomicFinalize: ['20261227010000_widget_summary_push_token_atomic_finalize.sql', '7ba25c32ad9ba7e60873099b1973924dee186858899665692c0b47d1371e461c'],
+  uninstallActivationFence: ['20261228020000_widget_uninstall_activation_fence.sql', 'e2b35f47468ab65addb792a095afd95275d0f446be6522550073585b696ed4b5'],
+  gateActionInstallationFence: ['20261228030000_widget_gate_action_installation_fence.sql', 'b93bf2ebad013f24afd79bedd5e395313d6458ec8a4339b3519f7287d7196144'],
+  focusActionInstallationFence: ['20261228040000_widget_focus_action_installation_fence.sql', 'b40e478654601d8ce184349bd447e43fb4ed6e0f4c7b2ad7c3df231dc312690c'],
+  focusNotifyExpectedMinutes: ['20261228050000_widget_focus_notify_expected_minutes.sql', 'ac50a665c3d204a30de16ba5e47b98054ef11a0090e5c3d986843dcd14c94e9b'],
+  widgetNotifyDeliveryReceipt: ['20261228055000_widget_notify_delivery_receipt.sql', '5dc37e0932a64828151ea645a6a51fcc290147a1c58afe9057c3731136a9a5bf'],
+  widgetNotifyDurableOutbox: ['20261228060000_widget_notify_durable_outbox.sql', '67d5d4f9069558da6c5c93e39f927443570991b7bbb53ab0b83ee2a4fd34a160'],
 } as const;
 function block(key: keyof typeof reviewed, trimTrailingNewline = false): string {
   const [name, hash] = reviewed[key];
@@ -35,6 +41,12 @@ export function stripReviewedMainAppendices(init: string): string {
     block('blackBoxOwnerRevisionDelta', true),
     block('bootstrapReceiptRetention', true),
     block('pushTokenAtomicFinalize', true),
+    block('uninstallActivationFence', true),
+    block('gateActionInstallationFence', true),
+    block('focusActionInstallationFence', true),
+    block('focusNotifyExpectedMinutes', true),
+    block('widgetNotifyDeliveryReceipt', true),
+    block('widgetNotifyDurableOutbox', true),
   ];
   let withoutPostRelease = init;
   for (const reviewedBlock of [...postReleaseBlocks].reverse()) {

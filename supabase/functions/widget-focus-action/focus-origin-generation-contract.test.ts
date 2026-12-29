@@ -581,6 +581,36 @@ Deno.test("widget-focus-action origin generation contract", async (t) => {
       });
     }
 
+    const postgresReceiptFixture = Deno.env.get("NANOFLOW_WIDGET_FOCUS_RECEIPT_SQL_FIXTURE");
+    if (postgresReceiptFixture) {
+      await t.step("serves the exact PostgreSQL receipt after widget re-registration", async () => {
+        resetScenario();
+        const { receiptFocusSessionId, ...receipt } = JSON.parse(postgresReceiptFixture);
+        strictEqual(receiptFocusSessionId, "d117f0c0-0000-4000-8000-000000000301");
+        strictEqual(receipt.operationId, "d117f0c0-0000-4000-8000-000000000504");
+        strictEqual(receipt.taskId, "d117f0c0-0000-4000-8000-000000000201");
+        receiptProbe = { ...receipt, receiptFocusSessionId };
+
+        for (const inspect of [false, true]) {
+          const response = await handleRequest(focusRequest({
+            action: inspect ? "inspect-receipt" : "complete-front",
+            ...(inspect ? { receiptAction: "complete-front", receiptOnly: true } : {}),
+            operationId: receipt.operationId,
+            taskId: receipt.taskId,
+            focusSessionId: receiptFocusSessionId,
+            originBindingGeneration: 12,
+          }));
+          const body = await response.json();
+          strictEqual(response.status, 200, JSON.stringify(body));
+          deepStrictEqual(body, inspect ? { ...receipt, receiptOnly: true } : receipt);
+        }
+        strictEqual(focusSessionReads, 0);
+        strictEqual(receiptReads, 0);
+        deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false, false]);
+        deepStrictEqual(rpcCalls.map(call => call.args.p_focus_session_id), [receiptFocusSessionId, receiptFocusSessionId]);
+      });
+    }
+
     await t.step("explicit terminal rejection retains its status and requires no proof", async () => {
       resetScenario();
       receiptProbe = { ok: false, status: 409, code: "TASK_SOURCE_PROVENANCE_UNRESOLVED" };

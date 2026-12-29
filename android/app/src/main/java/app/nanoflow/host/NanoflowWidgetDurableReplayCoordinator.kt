@@ -52,7 +52,14 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     val store = storeFactoryForTest?.invoke(appContext) ?: NanoflowWidgetStore(appContext)
     val binding = store.readBinding()
     val gateAction = intent.getStringExtra(NanoflowWidgetActionFactory.EXTRA_GATE_ACTION)
-    val entryId = resolveEntryId(appContext, store, appWidgetId, intent)
+    val entryId = intent.getStringExtra(NanoflowWidgetReceiver.EXTRA_GATE_ENTRY_ID)?.takeIf { it.isNotBlank() }
+    val identity = binding?.let { store.readWidgetReplayIdentity(appWidgetId, it.deviceId) }
+    if (widgetGateAction(gateAction) == null || entryId == null || identity == null ||
+      binding.bindingGeneration < 1
+    ) {
+      NanoflowWidgetTelemetry.warn("widget_gate_capture_incomplete", mapOf("appWidgetId" to appWidgetId))
+      return
+    }
     val now = System.currentTimeMillis()
     val event = NanoflowWidgetReplayEvent(
       eventId = UUID.randomUUID().toString(),
@@ -61,9 +68,10 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       appWidgetId = appWidgetId,
       gateAction = gateAction,
       entryId = entryId,
-      appWidgetInstanceId = store.readInstanceId(appWidgetId),
-      ownerDeviceId = binding?.deviceId ?: "unbound",
-      bindingGeneration = binding?.bindingGeneration ?: 0,
+      appWidgetInstanceId = identity.instanceId,
+      appWidgetActivationId = identity.activationId,
+      ownerDeviceId = binding.deviceId,
+      bindingGeneration = binding.bindingGeneration,
       createdAtMs = now,
       updatedAtMs = now,
     )
@@ -73,11 +81,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     runCatching {
       presentGateOptimisticOnly(appContext, appWidgetId, event)
     }.onFailure(::reportFailure)
-    if (event.appWidgetInstanceId != null && entryId != null && binding != null &&
-      widgetGateAction(gateAction) != null
-    ) {
-      scheduleGateReplay(appContext, event.eventId, requiresNetwork = true)
-    }
+    scheduleGateReplay(appContext, event.eventId, requiresNetwork = true)
   }
 
   fun submitFocusAction(
@@ -165,6 +169,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     try {
       val store = storeFactoryForTest?.invoke(appContext) ?: NanoflowWidgetStore(appContext)
       val binding = store.readBinding()
+      val identity = binding?.let { store.readWidgetReplayIdentity(appWidgetId, it.deviceId) }
       val now = System.currentTimeMillis()
       val event = NanoflowWidgetReplayEvent(
         eventId = UUID.randomUUID().toString(),
@@ -176,7 +181,8 @@ internal object NanoflowWidgetDurableReplayCoordinator {
         taskId = taskId,
         waitMinutes = waitMinutes,
         targetIndex = targetIndex,
-        appWidgetInstanceId = store.readInstanceId(appWidgetId),
+        appWidgetInstanceId = identity?.instanceId,
+        appWidgetActivationId = identity?.activationId,
         ownerDeviceId = binding?.deviceId ?: "unbound",
         bindingGeneration = binding?.bindingGeneration ?: 0,
         createdAtMs = now,
@@ -222,6 +228,11 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       val appContext = context.applicationContext
       val store = storeFactoryForTest?.invoke(appContext) ?: NanoflowWidgetStore(appContext)
       val binding = store.readBinding()
+      val owner = binding?.deviceId ?: "unbound"
+      val identity = store.readWidgetReplayIdentity(appWidgetId, owner) ?: run {
+        finishOnce()
+        return
+      }
       val now = System.currentTimeMillis()
       val event = NanoflowWidgetReplayEvent(
         eventId = UUID.randomUUID().toString(),
@@ -229,8 +240,9 @@ internal object NanoflowWidgetDurableReplayCoordinator {
         kind = "gate-navigation",
         appWidgetId = appWidgetId,
         delta = delta,
-        appWidgetInstanceId = store.readInstanceId(appWidgetId),
-        ownerDeviceId = binding?.deviceId ?: "unbound",
+        appWidgetInstanceId = identity.instanceId,
+        appWidgetActivationId = identity.activationId,
+        ownerDeviceId = owner,
         bindingGeneration = binding?.bindingGeneration ?: 0,
         createdAtMs = now,
         updatedAtMs = now,
@@ -321,7 +333,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       return
     }
     settleGateDelivery(store, claimed) {
-      if (claimed.appWidgetInstanceId?.let { it != store.readInstanceId(claimed.appWidgetId) } == true) {
+      if (!store.isReplayInstallationCurrent(claimed)) {
         WidgetGateDelivery.REJECTED
       } else {
         NanoflowWidgetGateActionHandler.handle(context, claimed.appWidgetId, intent, claimed)
@@ -375,13 +387,13 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       val installed = AppWidgetManager.getInstance(appContext).getAppWidgetIds(
         ComponentName(appContext, NanoflowWidgetReceiver::class.java),
       )
-      if (action == null || entryId.isNullOrBlank() || claimed.appWidgetInstanceId == null ||
-        claimed.appWidgetId !in installed || claimed.appWidgetInstanceId != store.readInstanceId(claimed.appWidgetId)
+      if (action == null || entryId.isNullOrBlank() || claimed.appWidgetId !in installed ||
+        !store.isReplayInstallationCurrent(claimed)
       ) {
         WidgetGateDelivery.REJECTED
       } else {
         NanoflowWidgetRepository(appContext).markBlackBoxEntry(
-          claimed.appWidgetId, entryId, action, claimed.ownerDeviceId, claimed.operationId, claimed.bindingGeneration,
+          claimed.appWidgetId, entryId, action, claimed.ownerDeviceId, claimed.operationId, claimed.bindingGeneration, claimed,
         )
       }
     }
@@ -546,8 +558,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
         store.updateDurableReplayEvent(claimed.eventId, "rejected", "focus action identity is incomplete")
         return false
       }
-      val currentInstanceId = store.readInstanceId(claimed.appWidgetId)
-      if (!isFocusReplayIncarnationCurrent(claimed.appWidgetInstanceId, currentInstanceId)) {
+      if (!store.isReplayInstallationCurrent(claimed)) {
         store.updateDurableReplayEvent(claimed.eventId, "rejected", "focus widget incarnation changed before replay")
         return false
       }
@@ -673,8 +684,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
         runCatching(finish)
         return
       }
-      val currentInstanceId = store.readInstanceId(claimed.appWidgetId)
-      if (!isFocusReplayIncarnationCurrent(claimed.appWidgetInstanceId, currentInstanceId)) {
+      if (!store.isReplayInstallationCurrent(claimed)) {
         store.updateDurableReplayEvent(claimed.eventId, "rejected", "focus widget incarnation changed before replay")
         runCatching(finish)
         return
@@ -756,18 +766,6 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       finish = finish,
     ) { finish() }
   }
-
-  private suspend fun resolveEntryId(
-    context: Context,
-    store: NanoflowWidgetStore,
-    appWidgetId: Int,
-    intent: Intent,
-  ): String? = intent.getStringExtra(NanoflowWidgetReceiver.EXTRA_GATE_ENTRY_ID)?.takeIf { it.isNotBlank() }
-    ?: runCatching {
-      val summary = store.readSummary(appWidgetId) ?: return@runCatching null
-      NanoflowWidgetRepository(context).resolveDisplayedGateEntries(appWidgetId, summary).firstOrNull()?.entryId
-    }.getOrNull()?.takeIf { it.isNotBlank() }
-    ?: store.readGateSelectedEntryId(appWidgetId)?.takeIf { it.isNotBlank() }
 
   private suspend fun scheduleContinuationIfNeeded(
     context: Context,
@@ -911,6 +909,3 @@ internal fun isValidFocusReplayAction(
   "promote-secondary" -> !taskId.isNullOrBlank() && targetIndex != null && targetIndex >= 0
   else -> false
 }
-
-internal fun isFocusReplayIncarnationCurrent(claimedInstanceId: String?, currentInstanceId: String?): Boolean =
-  !claimedInstanceId.isNullOrBlank() && claimedInstanceId == currentInstanceId

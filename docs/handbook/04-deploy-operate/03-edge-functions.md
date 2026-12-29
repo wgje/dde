@@ -322,6 +322,14 @@ Edge 日志按阶段聚合，同一时间窗可能包含多台设备。实例归
 2. Focus 变化或 Black Box 事件发生后，观察 `/functions/v1/widget-notify`。
 3. 只有拥有 secret 的人，才应该验证标准 webhook 或直接改 FCM 凭据。
 
+生产 webhook 仍使用旧版 Focus 投影时，先应用 `20261225150000`，再应用 `20261228050000`。队列激活时会校验预计时长投影的定义。
+
+持久化通知按三步发布。先应用 [回执列迁移](../../../supabase/migrations/20261228055000_widget_notify_delivery_receipt.sql)，确认旧 webhook 与调度保持原状。再部署对应版本的 Edge，确认旧 webhook 仍可送达，并在受控环境验证持久化回执、临时限流和部分送达重试。最后应用 [outbox 激活迁移](../../../supabase/migrations/20261228060000_widget_notify_durable_outbox.sql)，读回触发器、每分钟调度和首批结算。
+
+自托管实例缺少 pg_cron、未建立队列调度或调度已暂停时，新事件使用单次签名投递。已有队列记录会保留，待调度恢复后按原规则结算。
+
+临时限流按 HTTP 响应时间和 Retry-After 计算。调度恢复时，等待期已结束的事件可立即重试。同一事件最多投递六次。经响应和回执确认的限流可把期限延长至首次入队后最多 24 小时。到期或耗尽尝试的事件在队列中保留失败状态和原始最小化载荷，供七天内排查。回退时先导出队列。如果存在调度任务，记录其 ID，暂停任务并确认当前执行已退出。用 [回退 SQL](../../../scripts/release-manifests/20261228-widget-notify-durable-outbox.rollback.sql) 恢复签名 webhook。脚本会核对当前函数和任务定义，移除已暂停的调度与队列处理入口，保留待处理事件和回执。确认原 webhook 已恢复后，再回退 Edge。重新启用时先部署兼容的 Edge，再应用队列激活迁移。保留的待处理记录按原重试时间继续处理，终态记录保留供核查。回退保留收紧后的 webhook 调用权限。
+
 健康信号：
 
 - `status: accepted` 且 `deliveryMode: fcm-v1`。
@@ -593,6 +601,18 @@ widget 共用 `logWidgetEvent()`，日志前缀是：
 备份共享类型同时接受可选的 `retryQueueMemoryEvidence` 和 `retryQueueCoverage`。前者只保留当前账号可证明归属的内存原始证据，后者记录磁盘与内存读取的覆盖情况；未知或读取失败不能解释为队列为空。
 
 这两个字段不改变 Edge 的执行行为，不需要新增数据库列或环境变量。恢复与重放仍只读取经过校验的 `retryQueue`，不得把内存证据合并进可执行队列。完整恢复材料缺少必要证据时会受阻，应先下载原始证据包核对，不能靠清空浏览器数据或重新提交请求绕过。旧备份没有这两个字段时，不能宣称其覆盖了内存中的待处理操作。
+
+## Android 小组件重加与旧卸载请求
+
+先依序应用实例安装标识、Gate 动作和 Focus 动作的迁移 `20261228020000`、`20261228030000`、`20261228040000`。读回 `widget_instances.activation_id`，确认 `apply_widget_uninstall_instance_v2`、`apply_widget_black_box_action_for_instance` 和 `apply_widget_focus_action_for_instance` 已进入 PostgREST schema cache，并核对函数执行权限。
+
+按同一候选版本更新 `widget-bootstrap-ticket`、`widget-register`、`widget-uninstall`、`widget-black-box-action` 和 `widget-focus-action`。预先记录各入口的部署版本、入口文件和共享依赖 SHA-256。部署后从线上读回并复核这些文件，再发布配套网页与 Android 宿主。`widget-summary` 源码和依赖一致时可沿用线上版本，仍需验证首份摘要。推送按本章 `widget-notify` 的顺序接入。
+
+新版重新注册后，旧卸载请求可能返回 HTTP 409 和 `WIDGET_ACTIVATION_MISMATCH`。保留原操作供核对，确认当前实例仍为活动状态并能刷新摘要。尚未完成新版注册的实例仍使用旧协议。
+
+新版宿主的 Gate 已读和完成请求会携带实例与安装标识。发布宿主前，先应用 Gate 动作迁移并部署 `widget-black-box-action`。若收到 `WIDGET_ACTIVATION_MISMATCH`，核对在请求期间是否发生重绑或重加。
+
+新版宿主的 Focus 完成、等待和切换请求也会携带安装标识。应用 Focus 动作迁移后更新 `widget-focus-action`。核对旧安装发出的写请求会返回 `WIDGET_ACTIVATION_MISMATCH`，并确认已结算的历史回执仍可查询。
 
 ## 下一步
 

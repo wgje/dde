@@ -31,6 +31,7 @@ internal data class NanoflowWidgetOwnerAttempt(
   val stage: NanoflowWidgetOwnerStage,
   val ownerUserId: String? = null,
   val instanceId: String? = null,
+  val activationId: String? = null,
 )
 
 @Serializable
@@ -133,18 +134,22 @@ internal object NanoflowWidgetOwnerIdentity {
     ownerUserId: String,
     instanceId: String,
     nowMs: Long,
+    activationId: String? = null,
   ): NanoflowWidgetOwnerTransition {
     if (!valid(state) || state.scope != scope) return reject(state, "scope-mismatch")
     val pending = state.pending ?: return reject(state, "no-pending-registration")
     if (pending.stage != NanoflowWidgetOwnerStage.REGISTER_PENDING || pending.nonce != nonce
       || pending.ownerUserId != ownerUserId || pending.instanceId != instanceId) return reject(state, "callback-mismatch")
     if (!live(pending, nowMs)) return reject(state, "attempt-expired")
+    if (activationId != null && (!uuid.matches(activationId) || activationId != nonce)) {
+      return reject(state, "activation-id-mismatch")
+    }
     return accept(state.copy(
       instances = state.instances.map { if (it.ownerUserId == ownerUserId) it.copy(confirmed = true) else it },
       activeOwnerUserId = ownerUserId,
       activeInstanceId = instanceId,
       pending = null,
-      lastCommitted = pending,
+      lastCommitted = pending.copy(activationId = activationId),
     ), "binding-committed")
   }
 
@@ -158,6 +163,7 @@ internal object NanoflowWidgetOwnerIdentity {
   private fun validAttempt(attempt: NanoflowWidgetOwnerAttempt): Boolean =
     uuid.matches(attempt.nonce) && attempt.issuedAtMs >= 0 && attempt.expiresAtMs > attempt.issuedAtMs
       && attempt.expiresAtMs - attempt.issuedAtMs <= ATTEMPT_TTL_MS
+      && (attempt.activationId == null || uuid.matches(attempt.activationId))
       && when (attempt.stage) {
         NanoflowWidgetOwnerStage.OWNER_CONTEXT_PENDING -> attempt.ownerUserId == null && attempt.instanceId == null
         NanoflowWidgetOwnerStage.REGISTER_PENDING -> attempt.ownerUserId?.let(uuid::matches) == true
@@ -179,6 +185,9 @@ internal object NanoflowWidgetOwnerIdentity {
         it.ownerUserId == attempt.ownerUserId && it.instanceId == attempt.instanceId
       }) return false
     }
+    if (state.pending?.activationId != null || state.lastSuperseded?.activationId != null) return false
+    val committed = state.lastCommitted
+    if (committed?.activationId != null && committed.activationId != committed.nonce) return false
     return state.lastCommitted == null || (state.lastCommitted.stage == NanoflowWidgetOwnerStage.REGISTER_PENDING
       && state.lastCommitted.ownerUserId == state.activeOwnerUserId
       && state.lastCommitted.instanceId == state.activeInstanceId)

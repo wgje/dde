@@ -26,7 +26,7 @@ class NanoflowWidgetStore internal constructor(
     explicitNulls = false
   }
   internal val authoritativeState = NanoflowWidgetAuthoritativeStatePreferences(json, summaryCacheFormatVersion)
-  private val installationIdKey = stringPreferencesKey("binding.installationId")
+  private val installationIdKey = widgetInstallationIdKey
   private val legacyDeviceIdKey = stringPreferencesKey("binding.deviceId")
   private val legacyDeviceSecretKey = stringPreferencesKey("binding.deviceSecret")
   private val legacyWidgetTokenKey = stringPreferencesKey("binding.widgetToken")
@@ -119,7 +119,9 @@ class NanoflowWidgetStore internal constructor(
       }
       val selection = readWidgetFocusSelection(snapshot, appWidgetId, mirror.epoch)
       NanoflowWidgetAuthoritativeRefreshStart(
-        authoritativeRefreshAttempts.issue(mirror.target, mirror.epoch, appWidgetId),
+        authoritativeRefreshAttempts.issue(mirror.target, mirror.epoch, appWidgetId).also {
+          it.pendingBootstrapMarker = snapshot[pendingBootstrapRefreshKey(appWidgetId)]
+        },
         binding,
         authoritativeState.readAuthoritativeSummary(snapshot, appWidgetId, mirror.target, mirror.epoch)
           ?.forWidgetFocusSelection(selection),
@@ -156,7 +158,9 @@ class NanoflowWidgetStore internal constructor(
           authoritativeState.save(prefs, renderTicket, commit.summary)
           prefs.localMutation()
           when {
-            commit.backoffSeconds != null -> authoritativeState.persistBackoff(prefs, renderTicket, commit.backoffSeconds)
+            commit.backoffSeconds != null -> authoritativeState.persistBackoff(
+              prefs, renderTicket, commit.backoffSeconds, commit.backoffKind,
+            )
             commit.clearBackoff -> authoritativeState.clearExpiredBackoff(prefs)
           }
         }
@@ -378,6 +382,14 @@ class NanoflowWidgetStore internal constructor(
     val binding = recoverBindingMirrorLocked(context.widgetDataStore.data.first())
       ?: return@withLock NanoflowWidgetFocusHintDecision.IGNORED
     val snapshot = context.widgetDataStore.data.first()
+    val selectedSession = readBindingMirror(snapshot)?.let { mirror ->
+      readWidgetFocusSelection(snapshot, appWidgetId, mirror.epoch)?.sessionId
+    }
+    // focusActionRefreshOrder omits explicit selections for another session. Fencing one here
+    // would drop its in-flight refresh without a replacement, so unrelated hints are ignored.
+    if (selectedSession != null && selectedSession != hint.sessionId) {
+      return@withLock NanoflowWidgetFocusHintDecision.IGNORED
+    }
     val current = NanoflowWidgetFocusHintPreferences.read(snapshot, appWidgetId)
     val resolution = NanoflowWidgetFocusHintStateMachine.resolve(
       current,
@@ -743,14 +755,15 @@ class NanoflowWidgetStore internal constructor(
   }
 
   /** 检查当前是否仍在限流退避期内 */
-  suspend fun isRateLimitBackoffActive(): Boolean {
+  suspend fun isRateLimitBackoffActive(): Boolean = activeSummaryBackoff() != null
+
+  internal suspend fun activeSummaryBackoff(): WidgetSummaryBackoff? {
     return bindingMutex.withLock {
       val binding = recoverBindingMirrorLocked(context.widgetDataStore.data.first())
       val snapshot = context.widgetDataStore.data.first()
-      val mirror = readBindingMirror(snapshot) ?: return@withLock false
+      val mirror = readBindingMirror(snapshot) ?: return@withLock null
       val owner = binding?.let { NanoflowWidgetBindingIdentity(it.deviceId, it.bindingGeneration) }
-      val until = authoritativeState.backoffUntil(snapshot, owner, mirror.epoch) ?: return@withLock false
-      System.currentTimeMillis() < until
+      authoritativeState.activeBackoff(snapshot, owner, mirror.epoch)
     }
   }
 

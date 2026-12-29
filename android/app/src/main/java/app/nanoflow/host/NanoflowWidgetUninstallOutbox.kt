@@ -27,6 +27,7 @@ internal data class NanoflowWidgetUninstallIntent(
   val operationId: String,
   val appWidgetId: Int,
   val instanceId: String,
+  val activationId: String? = null,
   val hostInstanceId: String,
   val sizeBucket: String,
   val deviceId: String,
@@ -47,6 +48,7 @@ internal data class NanoflowWidgetUninstallTerminalEvidence(
   val operationId: String,
   val appWidgetId: Int,
   val instanceId: String,
+  val activationId: String? = null,
   val hostInstanceId: String,
   val deviceId: String,
   val installationId: String,
@@ -241,6 +243,7 @@ internal class NanoflowWidgetUninstallOutbox(private val context: Context) {
   ): Boolean =
     left.status in WIDGET_UNINSTALL_OPEN_STATUSES &&
       left.appWidgetId == right.appWidgetId && left.instanceId == right.instanceId &&
+      left.activationId == right.activationId &&
       left.bindingGeneration == right.bindingGeneration
 
   private fun NanoflowWidgetUninstallIntent.toTerminalEvidence(
@@ -250,6 +253,7 @@ internal class NanoflowWidgetUninstallOutbox(private val context: Context) {
     operationId = operationId,
     appWidgetId = appWidgetId,
     instanceId = instanceId,
+    activationId = activationId,
     hostInstanceId = hostInstanceId,
     deviceId = deviceId,
     installationId = installationId,
