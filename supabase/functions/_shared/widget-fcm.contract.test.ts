@@ -98,3 +98,26 @@ Deno.test('invalid FCM service-account key material is a permanent OAuth configu
     resetFcmAccessTokenCacheForTests();
   }
 });
+
+Deno.test('an expired fanout budget skips HTTP for a device waiting in the queue', async () => {
+  const originalFetch = globalThis.fetch;
+  let requestCount = 0;
+  globalThis.fetch = () => {
+    requestCount++;
+    return Promise.resolve(Response.json({ name: 'unexpected-provider-call' }));
+  };
+  try {
+    const result = await sendFcmDataPush({
+      account: { projectId: 'fixture', clientEmail: 'fixture@example.test', privateKey: '' },
+      accessToken: 'fixture-access',
+      deviceToken: 'fixture-device',
+      data: { type: 'widget_dirty' },
+      signal: AbortSignal.abort(new DOMException('Synthetic provider timeout', 'TimeoutError')),
+    });
+    if (requestCount !== 0 || result.ok || result.failure !== 'provider-unavailable') {
+      throw new Error('An expired deadline must leave the unsent device eligible for retry');
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

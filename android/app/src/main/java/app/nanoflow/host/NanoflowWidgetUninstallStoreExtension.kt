@@ -21,6 +21,33 @@ internal suspend fun NanoflowWidgetStore.knownWidgetIds(): Set<Int> =
       ?.takeIf { name.startsWith("instance.") && name.endsWith(".id") }
   }.toSet()
 
+internal suspend fun NanoflowWidgetStore.readCommittedActivationId(
+  appWidgetId: Int,
+  expectedInstanceId: String,
+  binding: StoredWidgetBinding,
+  identity: WidgetDeviceIdentity,
+): String? {
+  if (binding.deviceId != identity.deviceId) return null
+  val scope = NanoflowWidgetOwnerScope(identity.installationId, identity.deviceId, appWidgetId.toString())
+  val state = context.widgetDataStore.data.first()[ownerIdentityKey(appWidgetId)]
+    ?.let { NanoflowWidgetOwnerIdentity.decode(it, scope) } ?: return null
+  return state.lastCommitted
+    ?.takeIf { it.instanceId == expectedInstanceId && state.activeInstanceId == expectedInstanceId }
+    ?.activationId
+}
+
+internal suspend fun NanoflowWidgetStore.readCurrentCommittedActivationId(
+  appWidgetId: Int,
+  expectedInstanceId: String,
+  expectedDeviceId: String,
+  expectedBindingGeneration: Int,
+): String? {
+  val binding = readBinding() ?: return null
+  if (binding.deviceId != expectedDeviceId || binding.bindingGeneration != expectedBindingGeneration) return null
+  val identity = runCatching { ensureDeviceIdentity() }.getOrNull() ?: return null
+  return readCommittedActivationId(appWidgetId, expectedInstanceId, binding, identity)
+}
+
 /** Captures the exact active binding before local retirement clears the instance. */
 internal suspend fun NanoflowWidgetStore.prepareUninstallForDeletion(
   appWidgetId: Int,
@@ -41,12 +68,14 @@ internal suspend fun NanoflowWidgetStore.prepareUninstallForDeletion(
   if (identity.deviceId != binding.deviceId) return NanoflowWidgetUninstallPreparation.Blocked
   if (vault.readInstallationId() != identity.installationId) return NanoflowWidgetUninstallPreparation.Blocked
   val now = System.currentTimeMillis()
+  val activationId = readCommittedActivationId(appWidgetId, instanceId, binding, identity)
   return NanoflowWidgetUninstallPreparation.Ready(
     NanoflowWidgetUninstallCapture(
       intent = NanoflowWidgetUninstallIntent(
         operationId = UUID.randomUUID().toString(),
         appWidgetId = appWidgetId,
         instanceId = instanceId,
+        activationId = activationId,
         hostInstanceId = appWidgetId.toString(),
         sizeBucket = sizeBucket,
         deviceId = binding.deviceId,

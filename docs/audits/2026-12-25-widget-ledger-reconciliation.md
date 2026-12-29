@@ -2934,3 +2934,16 @@ export of non-JSON records remains open. Tablet 410 still displayed the
 - FCM is still blocked, not proven by these timers. For the isolated test package `app.nanoflow.widgetbindfresh`, the server binding had `supportsPush=false` and no push token. For the production package `app.nanoflow.twa`, Firebase initialization reached `firebaseinstallations.googleapis.com` but returned HTTP 400 `API_KEY_INVALID`; the worker recorded `widget_push_token_repair_skipped / token-fetch-deferred`, and recent `widget_notify_events` rows all settled as `skipped-no-devices`. No valid production `google-services.json` was found in the repository, local build outputs, or inspected cached APKs. Ego Lite opened the Firebase console for `nanoflow-prod` but stopped at the Google sign-in page because the browser profile has no authenticated session. Do not fabricate a key or treat manual/periodic refresh as push delivery.
 - Verification for the four focused suites: 279 tests passed (leader 12, cloud sync 126, engine 113, entry intent 28). `npm run typecheck` and `git diff --check` exited 0 after the final heartbeat source change; `npm run build:dev` also exited 0 for the corrected public-client candidate. A full `npm test` attempt was blocked before those suites by the pre-existing secret scanner on the synthetic PEM literal in `supabase/functions/widget-notify/notify-window.contract.test.ts:50`.
 - Sentry MCP scope `dde-tj/nanoflow` was queried for `widget` over 24 hours; no matching issues were returned. This is an observation gap, not proof that the release is error-free. Production release, valid Firebase client configuration, clean-device replay, phone/resize coverage, and a verified FCM delivery remain open.
+### 2026-12-28 widget ledger readback
+
+- Supabase returned 269 rows at 21:14:34 UTC. The six ordered digest pages matched `list_migrations` and the server aggregate `ddc7454a7d18d85ac74f714661e84b06`. The canonical identity SHA-256 is `28E59A1767CCEC5654D125D1EC299B2AB0EB0C53E1683632FD61706DB07C19DA`.
+- The four previously unexplained server records are registered with SHA-256 checks and original statement bytes under `supabase/migrations/archive/remote-ledger-widget-20261228/`. The combined offline Focus revision and retry statement has its own server identity. The canonical migration files and the frozen 254-row snapshot retain their existing roles.
+- With the fresh snapshot and the archive registry, the guard reports zero unexplained production rows and 103 unmatched local versions. Production still lacks the Focus notification projection, provider acceptance column and durable outbox. The live webhook matches the preimage for `20261225150000`. Production writes for this readback were zero.
+
+### 小组件通知迁移的生产前置定义回放
+
+- 生产只读查询确认 Focus 通知投影、回执列和推送队列尚待部署。生产 webhook 由 `postgres` 拥有，函数定义 SHA-256 为 `5cafd8c0995137cfd20d7c05947dfb5aca833edafb124e5029fd7620b3f9376d`。
+- 在自有隔离数据库中恢复该哈希对应的 webhook 和缺少三个组件的前置状态。缺少回执列时尝试激活队列，迁移按预期拒绝。依序运行 `20261225150000`、`20261228050000`、`20261228055000` 后，投影和回执列就绪，队列和调度尚未启用。应用 `20261228060000` 后，队列就绪，活动调度恰好一条。
+- 预估时长变化和推送队列 SQL 回归通过，覆盖限流、补传时机和单次直投。任务容器已停止，运行数据留存。
+- 对生产组合迁移 `20261226035127` 的归档后置定义做了只读复核。七个函数、Focus 更新触发器和三条策略与归档哈希和定义一致。该组合记录覆盖两个本地阶段的发布历史，通用迁移门禁仍按原有映射判定。
+- 以上回放使用合成数据库。生产写入为 0。正式部署还需按运维手册在回执列迁移与队列激活之间部署匹配的 Edge，并进行真机推送验收。

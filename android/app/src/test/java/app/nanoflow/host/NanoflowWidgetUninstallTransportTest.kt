@@ -64,6 +64,10 @@ class NanoflowWidgetUninstallTransportTest {
       classifyUninstallResponse(409, """{"ok":false,"code":"INSTANCE_UNINSTALL_CONFLICT"}"""),
     )
     assertEquals(
+      NanoflowWidgetUninstallRemoteResult.Terminal("WIDGET_ACTIVATION_MISMATCH", 409),
+      classifyUninstallResponse(409, """{"ok":false,"code":"WIDGET_ACTIVATION_MISMATCH"}"""),
+    )
+    assertEquals(
       NanoflowWidgetUninstallRemoteResult.Terminal("INSTANCE_NOT_FOUND", 404),
       classifyUninstallResponse(404, """{"ok":false,"code":"INSTANCE_NOT_FOUND"}"""),
     )

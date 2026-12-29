@@ -49,6 +49,7 @@ interface WidgetRegisterRequest {
   pushToken?: string | null;
   expectedBindingGeneration?: number | null;
   operationId?: string;
+  activationId?: string;
   capabilities?: Json;
   instance?: WidgetInstancePayload | null;
 }
@@ -383,6 +384,13 @@ Deno.serve(async (req: Request) => {
   if (body.instance && !instance) {
     return jsonResponse({ error: 'instance payload is invalid', code: 'INVALID_INSTANCE' }, responseHeaders, 400);
   }
+  const activationId = body.activationId;
+  if (activationId !== undefined && (
+    !isUuidLike(activationId) || activationId !== activationId.toLowerCase() || activationId[14] !== '4'
+    || action !== 'register' || platform !== 'android-widget' || !instance
+  )) {
+    return jsonResponse({ error: 'Widget activation is invalid', code: 'INVALID_ACTIVATION_ID' }, responseHeaders, 400);
+  }
   if (action === 'rotate' && !existing) {
     return jsonResponse({ error: 'Widget device is not registered', code: 'WIDGET_ROTATE_DEVICE_NOT_FOUND' }, responseHeaders, 409);
   }
@@ -468,6 +476,7 @@ Deno.serve(async (req: Request) => {
       .eq('user_id', auth.userId)
       .eq('platform', platform)
       .is('uninstalled_at', null)
+      .is('activation_id', null)
       .select('id')
       .maybeSingle();
 
@@ -648,6 +657,7 @@ Deno.serve(async (req: Request) => {
         config_scope: instance.configScope ?? 'global-summary',
         privacy_mode: instance.privacyMode ?? 'minimal',
         binding_generation: bindingGeneration,
+        ...(activationId === undefined ? {} : { activation_id: activationId }),
       }
     : null;
   const bindingResult = action === 'rotate'
@@ -758,6 +768,7 @@ Deno.serve(async (req: Request) => {
     || !Number.isInteger(canonicalBindingGeneration) || canonicalBindingGeneration < 1
     || (action !== 'rotate' && canonicalBindingGeneration !== bindingGeneration)
     || !validInstanceResult
+    || (activationId !== undefined && bindingRecord.activation_id !== activationId)
   ) {
     logWidgetEvent('widget_register_failure', {
       userId: auth.userId, deviceId: canonicalDeviceId, platform, action,
@@ -854,6 +865,7 @@ Deno.serve(async (req: Request) => {
     summaryPath: '/functions/v1/widget-summary',
     capabilities: publicCapabilities,
     instance: instanceRow ? { id: instanceRow.id } : null,
+    ...(activationId === undefined ? {} : { activationId }),
     ...(action === 'rotate' ? { operationId, replayed: rotateReplayed } : {}),
   }, responseHeaders, 200);
 });

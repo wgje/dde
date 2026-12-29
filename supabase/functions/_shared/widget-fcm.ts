@@ -116,7 +116,7 @@ export function isRetryableFcmOAuthStatus(statusCode: number | null): boolean {
   return statusCode === null || statusCode === 408 || statusCode === 429 || statusCode >= 500;
 }
 
-async function fetchFreshAccessToken(account: FcmServiceAccount): Promise<AccessTokenCache> {
+async function fetchFreshAccessToken(account: FcmServiceAccount, signal?: AbortSignal): Promise<AccessTokenCache> {
   const nowSec = Math.floor(Date.now() / 1000);
   const header = { alg: 'RS256', typ: 'JWT' };
   const claim = {
@@ -144,10 +144,12 @@ async function fetchFreshAccessToken(account: FcmServiceAccount): Promise<Access
 
   let response: Response;
   try {
+    signal?.throwIfAborted();
     response = await fetch(GOOGLE_OAUTH_TOKEN_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body,
+      signal,
     });
   } catch {
     throw new FcmOAuthTokenError('FCM OAuth token request failed', true, null);
@@ -179,12 +181,12 @@ async function fetchFreshAccessToken(account: FcmServiceAccount): Promise<Access
   };
 }
 
-export async function getFcmAccessToken(account: FcmServiceAccount): Promise<string> {
+export async function getFcmAccessToken(account: FcmServiceAccount, signal?: AbortSignal): Promise<string> {
   const now = Date.now();
   if (accessTokenCache && accessTokenCache.expiresAtMs > now) {
     return accessTokenCache.token;
   }
-  accessTokenCache = await fetchFreshAccessToken(account);
+  accessTokenCache = await fetchFreshAccessToken(account, signal);
   return accessTokenCache.token;
 }
 
@@ -223,6 +225,7 @@ export interface FcmDataPushInput {
   accessToken: string;
   deviceToken: string;
   data: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 /**
@@ -244,6 +247,7 @@ export async function sendFcmDataPush(input: FcmDataPushInput): Promise<FcmPushR
 
   let response: Response;
   try {
+    input.signal?.throwIfAborted();
     response = await fetch(url, {
       method: 'POST',
       headers: {
@@ -251,6 +255,7 @@ export async function sendFcmDataPush(input: FcmDataPushInput): Promise<FcmPushR
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(body),
+      signal: input.signal,
     });
   } catch (_err) {
     return { ok: false, failure: 'provider-unavailable' };

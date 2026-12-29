@@ -64,11 +64,15 @@ class NanoflowWidgetGateReplayTest {
     val pending = event("new-action").copy(status = "failed")
     val wrongGeneration = pending.copy(bindingGeneration = 3)
     val wrongInstance = pending.copy(appWidgetInstanceId = "old-instance")
-    assertSame(summary, projectPendingWidgetGateActions(summary, listOf(wrongGeneration, wrongInstance), 10, "instance", binding))
-    val projected = projectPendingWidgetGateActions(summary, listOf(pending, pending), 10, "instance", binding)
+    assertSame(summary, projectPendingWidgetGateActions(summary, listOf(wrongGeneration, wrongInstance), 10, WidgetReplayIdentity("instance"), binding))
+    val projected = projectPendingWidgetGateActions(summary, listOf(pending, pending), 10, WidgetReplayIdentity("instance"), binding)
     assertEquals(listOf(second), projected.blackBox.previews)
     assertEquals(1, projected.blackBox.pendingCount)
-    assertSame(summary, projectPendingWidgetGateActions(summary, listOf(pending.copy(status = "rejected")), 10, "instance", binding))
+    val installed = WidgetReplayIdentity("instance", "current-activation")
+    assertSame(summary, projectPendingWidgetGateActions(summary, listOf(pending, pending.copy(appWidgetActivationId = "old-activation")), 10, installed, binding))
+    val current = pending.copy(appWidgetActivationId = "current-activation")
+    assertEquals(1, projectPendingWidgetGateActions(summary, listOf(current), 10, installed, binding).blackBox.pendingCount)
+    assertSame(summary, projectPendingWidgetGateActions(summary, listOf(pending.copy(status = "rejected")), 10, WidgetReplayIdentity("instance"), binding))
   }
 
   @Test

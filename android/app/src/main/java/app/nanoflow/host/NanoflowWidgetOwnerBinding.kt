@@ -283,6 +283,7 @@ internal class NanoflowWidgetOwnerBinding(
       ownerUserId = owner,
       instanceId = instance,
       nowMs = nowMs,
+      activationId = payload.widgetActivationId,
     )
     return transition.state.takeIf { transition.accepted }
   }

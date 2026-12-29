@@ -769,6 +769,22 @@ describe('widget-bootstrap-ticket Edge contract', () => {
     expectRedeemTiming(logs, 'register', 'owner-check', 409);
   });
 
+  it('binds uninstall fencing to the verified register ticket and the persisted receipt', async () => {
+    const fake = createFake({
+      apply: { data: { ...validRegisterResult(await expectedTokenHash()), activationId: NONCE_ID }, error: null },
+    });
+    const handler = loadHandler(fake);
+    const issued = await handler(request(registerIssueBody()));
+    const issuedBody = await issued.json() as Row;
+    const response = await handler(request({
+      action: 'redeem', ticketId: REGISTER_TICKET_ID, ticket: issuedBody['ticket'], uninstallFence: true,
+    }, OWNER_TOKEN_A));
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ activationId: NONCE_ID, instance: { id: REGISTER_INSTANCE_ID } });
+    const apply = fake.calls.find(call => call.name === 'apply_widget_bootstrap_ticket_binding');
+    expect(apply?.args?.['p_instance']).toMatchObject({ activation_id: NONCE_ID });
+  });
+
   it('applies a register binding with a prebuilt deterministic token and no raw secret', async () => {
     const tokenHash = await expectedTokenHash();
     const fake = createFake({

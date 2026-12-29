@@ -74,6 +74,7 @@ export interface WidgetRegisterResult {
   expiresAt: string;
   widgetToken: string;
   instanceId: string | null;
+  activationId?: string;
 }
 
 export interface WidgetOwnerContextResult {

@@ -310,7 +310,7 @@ internal class NanoflowWidgetBootstrapTickets(
 
   private suspend fun attachWithinDeadline(scope: WidgetBridgeContext, isCurrent: suspend () -> Boolean): WidgetBridgeContext =
     withHostGate(scope) {
-      if (!isCurrent()) throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_STALE)
+      requireCurrentAttempt(scope, isCurrent)
       val key = scope.key()
       val cached = synchronized(cacheLock) {
         cache[key]?.takeIf { it.scope == scope && it.expiresAt > now() + RENEWAL_MARGIN_MS }
@@ -329,7 +329,7 @@ internal class NanoflowWidgetBootstrapTickets(
       } catch (_: Exception) {
         throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_RESPONSE_SHAPE)
       }
-      if (!isCurrent()) throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_STALE)
+      requireCurrentAttempt(scope, isCurrent)
       synchronized(cacheLock) {
         val at = now()
         cache.entries.removeAll { it.value.expiresAt <= at }
@@ -338,6 +338,12 @@ internal class NanoflowWidgetBootstrapTickets(
       }
       scope.copy(bootstrapTicket = ticket.opaque, bootstrapTicketId = ticket.id)
     }
+
+  private suspend fun requireCurrentAttempt(scope: WidgetBridgeContext, isCurrent: suspend () -> Boolean) {
+    if (!isCurrent() || scope.bootstrapActionExpiresAtMs?.let { now() >= it } == true) {
+      throw NanoflowWidgetBootstrapTicketUnavailable(TICKET_REASON_STALE)
+    }
+  }
 
   private suspend fun <T> withHostGate(scope: WidgetBridgeContext, block: suspend () -> T): T {
     val key = scope.key()

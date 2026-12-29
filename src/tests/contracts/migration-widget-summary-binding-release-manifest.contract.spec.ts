@@ -250,8 +250,31 @@ describe('widget summary binding finalize release manifest', () => {
       currentTargetSha: ledger.sourceGitSha,
       now,
     });
-    // 88 historical unapplied sources plus the ten currently unapplied reviewed follow-ups.
-    expect(result.errors).toHaveLength(98);
+    const followUpIdentities = [
+      '20261225130000:black_box_updated_at_write_invariant',
+      '20261225140000:widget_push_token_cleanup_fence',
+      '20261225150000:widget_focus_notify_semantic_change',
+      '20261225160000:widget_focus_session_base_revision',
+      '20261225170000:widget_focus_offline_command_revision',
+      '20261225180000:widget_focus_dependency_retry',
+      '20261225190000:black_box_owner_revision_delta',
+      '20261226094500:widget_bootstrap_receipt_retention_schedule',
+      '20261228010000:widget_operational_retention_instances',
+      '20261228020000:widget_uninstall_activation_fence',
+      '20261228030000:widget_gate_action_installation_fence',
+      '20261228040000:widget_focus_action_installation_fence',
+      '20261228050000:widget_focus_notify_expected_minutes',
+      '20261228055000:widget_notify_delivery_receipt',
+      '20261228060000:widget_notify_durable_outbox',
+      '20261229010000:sync_task_projection_ordered_shadow_history',
+    ];
+    const followUpErrors = result.errors.filter((error: string) =>
+      followUpIdentities.includes(error.split(':').slice(1, 3).join(':')));
+    expect(followUpErrors).toHaveLength(followUpIdentities.length);
+    for (const identity of followUpIdentities) {
+      expect(followUpErrors.some((error: string) => error.includes(identity))).toBe(true);
+    }
+    expect(result.errors.filter((error: string) => !followUpErrors.includes(error))).toHaveLength(88);
     expect(result.errors.every((error: string) => error.startsWith('migration-ledger-unapplied-local-version:'))).toBe(true);
     expect(result.errors.some((error: string) => error.includes('20261216010000:widget_summary_binding_finalize'))).toBe(false);
   });

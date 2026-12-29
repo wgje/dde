@@ -49,9 +49,7 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
         mapOf("hasInstalledWidgets" to hasInstalledWidgets, "tokenLength" to token.length),
       )
     })
-    if (!hasInstalledWidgets) {
-      return
-    }
+    if (!hasInstalledWidgets) return
     nanoflowWidgetAttemptSafely({
       NanoflowWidgetStore(applicationContext).rememberPushTokenSynchronously(token)
     }, { error ->
@@ -72,6 +70,8 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
     })
   }
 
+  override fun onDeletedMessages() = recoverDeletedWidgetPushes(applicationContext)
+
   override fun onMessageReceived(message: RemoteMessage) {
     super.onMessageReceived(message)
     val dirtyType = message.data["type"]
@@ -87,7 +87,8 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
       return
     }
     val webhookId = message.data["webhookId"].orEmpty()
-    if (!NanoflowWidgetPushDirtyEventDedupe(applicationContext).shouldProcess(webhookId)) return
+    val dedupe = NanoflowWidgetPushDirtyEventDedupe(applicationContext)
+    if (!dedupe.shouldProcess(webhookId)) return
     val focusSessionId = widgetDirtyFocusSessionId(message.data)
 
     nanoflowWidgetAttemptSafely({
@@ -115,13 +116,8 @@ class NanoflowFirebaseMessagingService : FirebaseMessagingService() {
       )
     })
     nanoflowWidgetAttemptSafely({
-      enqueueWidgetDirtyRefresh(applicationContext, focusSessionId)
-    }, { error ->
-      NanoflowWidgetTelemetry.warn(
-        "widget_push_refresh_enqueue_failed",
-        mapOf("errorType" to error.javaClass.simpleName),
-        error,
-      )
-    })
+      val operation = enqueueWidgetDirtyRefresh(applicationContext, focusSessionId)
+      if (operation != null) dedupe.recordOnEnqueueSuccess(webhookId, operation.result)
+    }, ::reportWidgetDirtyRefreshEnqueueFailure)
   }
 }

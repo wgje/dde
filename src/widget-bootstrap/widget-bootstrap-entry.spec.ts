@@ -356,6 +356,67 @@ describe('minimal Android widget bootstrap entry', () => {
     }
   });
 
+  it('restores the same register receipt after a dispatched Android callback and page reload', async () => {
+    document.body.innerHTML = '<app-root></app-root>';
+    const fake = createFakeWindow(bootstrapHref({ widgetBootstrapPhase: 'register', widgetUninstallFence: '1' }));
+    const widgetToken = 'synthetic-register-widget-token';
+    const invoke = vi.fn().mockResolvedValue({
+      data: {
+        ok: true, protocolVersion: 3, phase: 'register', ticketId: TICKET_ID,
+        ownerUserId: OWNER_ID, deviceId: DEVICE_ID, installationId: INSTALLATION_ID,
+        hostInstanceId: '342', bootstrapNonce: NONCE, activationId: NONCE,
+        instance: { id: INSTANCE_ID }, bindingGeneration: 2,
+        expiresAt: '2035-01-01T00:00:00.000Z', widgetToken,
+      },
+      error: null,
+    });
+    const supabase = {
+      isConfigured: true,
+      clientAsync: async () => ({
+        auth: {
+          getSession: async () => ({ data: { session: { user: { id: OWNER_ID }, access_token: 'synthetic-access-token' } }, error: null }),
+          onAuthStateChange: () => ({ data: { subscription: { unsubscribe: vi.fn() } } }),
+        },
+        functions: { invoke },
+      }),
+    };
+    const options = {
+      windowRef: fake.windowRef,
+      documentRef: document,
+      providers: [{ provide: SupabaseClientService, useValue: supabase }],
+    };
+
+    const first = await startWidgetBootstrapEntry(options);
+    let originalCallback: AndroidWidgetBootstrapCallbackResult | null = null;
+    try {
+      await vi.waitFor(() => expect(first.runtime?.pendingCallback()).toMatchObject({
+        bootstrapPhase: 'register', ownerUserId: OWNER_ID, instanceId: INSTANCE_ID, activationId: NONCE,
+      }));
+      originalCallback = first.runtime?.pendingCallback() ?? null;
+      first.runtime?.controller.continueManualCallback();
+      expect(fake.assign).toHaveBeenCalledExactlyOnceWith(originalCallback?.callbackIntentUrl);
+      expect(fake.readHref()).toBe('https://nanoflow.test/#/widget-bootstrap');
+      const persisted = fake.storage.getItem(ANDROID_WIDGET_BOOTSTRAP_STORAGE_KEY);
+      expect(persisted).toContain(TICKET_ID);
+      expect(persisted).not.toContain(widgetToken);
+      expect(invoke).toHaveBeenCalledTimes(1);
+    } finally {
+      first.destroy();
+    }
+
+    const reopened = await startWidgetBootstrapEntry(options);
+    try {
+      await vi.waitFor(() => expect(reopened.runtime?.pendingCallback()).toEqual(originalCallback));
+      expect(invoke.mock.calls.map(([name, request]) => [name, request.body])).toEqual([
+        ['widget-bootstrap-ticket', { action: 'redeem', ticketId: TICKET_ID, ticket: TICKET, uninstallFence: true }],
+        ['widget-bootstrap-ticket', { action: 'redeem', ticketId: TICKET_ID, ticket: TICKET, uninstallFence: true }],
+      ]);
+      expect(fake.assign).toHaveBeenCalledTimes(1);
+    } finally {
+      reopened.destroy();
+    }
+  });
+
   it('completes with an explicit callback card, never auto-navigates, and cleans up on dismiss', async () => {
     document.body.innerHTML = '<div id="initial-loader"></div><app-root></app-root>';
     const fake = createFakeWindow(bootstrapHref());

@@ -63,6 +63,7 @@ data class WidgetBootstrapPayload(
   val hostInstanceId: String,
   val bootstrapPhase: String? = null,
   val ownerUserId: String? = null,
+  val widgetActivationId: String? = null,
 )
 
 /** Authenticated owner reported by the web before the register phase. Never a credential. */
@@ -103,6 +104,8 @@ object NanoflowBootstrapContract {
   const val PARAM_BOOTSTRAP_TICKET = "widgetBootstrapTicket"
   const val PARAM_BOOTSTRAP_TICKET_ID = "widgetBootstrapTicketId"
   const val PARAM_BOOTSTRAP_ACTION_EXPIRES_AT = "widgetBootstrapActionExpiresAtMs"
+  const val PARAM_WIDGET_UNINSTALL_FENCE = "widgetUninstallFence"
+  const val PARAM_WIDGET_ACTIVATION_ID = "widgetActivationId"
   const val PARAM_SIZE_BUCKET = "widgetSizeBucket"
   const val PARAM_PENDING_PUSH_TOKEN = "widgetPendingPushToken"
   const val PARAM_WIDGET_TOKEN = "widgetToken"
@@ -152,6 +155,9 @@ object NanoflowBootstrapContract {
       // Push token travels inside the short-lived ticket, not browser history.
       if (!bridgeContext.bootstrapPhase.isNullOrBlank()) {
         params[PARAM_BOOTSTRAP_PHASE] = bridgeContext.bootstrapPhase
+      }
+      if (bridgeContext.bootstrapPhase == PHASE_REGISTER) {
+        params[PARAM_WIDGET_UNINSTALL_FENCE] = "1"
       }
       if (!bridgeContext.originOwnerUserId.isNullOrBlank()) {
         params[PARAM_ORIGIN_OWNER_USER_ID] = bridgeContext.originOwnerUserId
@@ -273,6 +279,12 @@ object NanoflowBootstrapContract {
     if (phase != null && phase != PHASE_REGISTER) return null
     val ownerUserId = params.getQueryParameter(PARAM_OWNER_USER_ID)
     if (phase == PHASE_REGISTER && ownerUserId?.let(canonicalUuid::matches) != true) return null
+    val widgetActivationId = params.getQueryParameter(PARAM_WIDGET_ACTIVATION_ID)
+    if (widgetActivationId != null && (
+        phase != PHASE_REGISTER || !canonicalUuid.matches(widgetActivationId) ||
+          widgetActivationId != bootstrapNonce
+        )
+    ) return null
 
     return WidgetBootstrapPayload(
       widgetToken = widgetToken,
@@ -286,6 +298,7 @@ object NanoflowBootstrapContract {
       hostInstanceId = hostInstanceId,
       bootstrapPhase = phase,
       ownerUserId = ownerUserId,
+      widgetActivationId = widgetActivationId,
     )
   }
 

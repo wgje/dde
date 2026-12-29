@@ -92,6 +92,8 @@ class NanoflowWidgetBootstrapExclusionsTest {
     val snapshot = store.snapshot()
     assertEquals(setOf(330, 331), snapshot.entries.map { it.appWidgetId }.toSet())
     assertEquals(1, snapshot.entries.count { it.appWidgetId == 330 })
+    val next = assertIs<NanoflowWidgetBootstrapClaimResult.Claimed>(store().claim(UUID.randomUUID()))
+    assertEquals(snapshot.entries, next.claim.snapshot.entries)
   }
 
   @Test
@@ -106,7 +108,7 @@ class NanoflowWidgetBootstrapExclusionsTest {
     store.settle(claim.claim)
     assertTrue(store.snapshot().fallbackPending, "a newer fallback generation must survive")
 
-    val next = assertIs<NanoflowWidgetBootstrapClaimResult.Claimed>(store.claim(owner))
+    val next = assertIs<NanoflowWidgetBootstrapClaimResult.Claimed>(store().claim(UUID.randomUUID()))
     store.settle(next.claim)
     assertEquals(false, store.snapshot().fallbackPending)
   }

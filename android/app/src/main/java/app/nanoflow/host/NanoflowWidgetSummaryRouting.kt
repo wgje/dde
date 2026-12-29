@@ -231,6 +231,68 @@ internal fun buildSummaryRequestBody(
   )
 }
 
+internal val transientContextPreservingCodes = setOf(
+  "RATE_LIMITED",
+  "WIDGET_REFRESH_DISABLED",
+)
+
+internal fun preserveCachedContextForTransientSummary(
+  summary: WidgetSummaryResponse,
+  cachedSummary: WidgetSummaryResponse?,
+): WidgetSummaryResponse {
+  if (
+    cachedSummary == null ||
+    summary.code !in transientContextPreservingCodes ||
+    (summary.focus.focusSessionId != null && summary.focus.focusSessionId != cachedSummary.focus.focusSessionId)
+  ) {
+    return summary
+  }
+
+  return summary.copy(
+    summaryVersion = cachedSummary.summaryVersion,
+    cloudUpdatedAt = cachedSummary.cloudUpdatedAt,
+    consistencyState = cachedSummary.consistencyState ?: summary.consistencyState,
+    entryUrl = cachedSummary.entryUrl.ifBlank { summary.entryUrl },
+    focus = cachedSummary.focus,
+    dock = cachedSummary.dock,
+    commandCenter = cachedSummary.commandCenter,
+    blackBox = cachedSummary.blackBox,
+  )
+}
+
+internal fun WidgetSummaryResponse.hasUsableCloudEnvelope(): Boolean =
+  schemaVersion == 1 && sourceState == "cloud-confirmed" && !summaryVersion.isNullOrBlank() &&
+    code == null && error == null && trustState in acceptedCloudSummaryTrustStates
+
+internal fun decodeWidgetSummaryResponse(json: Json, statusCode: Int, body: String): WidgetSummaryResponse {
+  val summary = json.decodeFromString(WidgetSummaryResponse.serializer(), body)
+  require(statusCode !in 200..299 || summary.hasUsableCloudEnvelope()) {
+    "widget-summary success payload does not describe a usable cloud summary"
+  }
+  return summary
+}
+
+private val acceptedCloudSummaryTrustStates = setOf("verified", "trusted", "provisional")
+
+internal fun buildRetryableSummaryFallback(
+  statusCode: Int,
+  parseFailed: Boolean,
+  summary: WidgetSummaryResponse,
+  cachedSummary: WidgetSummaryResponse?,
+): WidgetSummaryResponse {
+  val rateLimited = statusCode == 429
+  val code = when {
+    rateLimited -> "RATE_LIMITED"
+    parseFailed -> "WIDGET_SUMMARY_INVALID"
+    else -> "WIDGET_TEMPORARILY_UNAVAILABLE"
+  }
+  return buildTransportFallback(
+    cachedSummary,
+    IllegalStateException("widget-summary HTTP ${statusCode}"),
+    reason = if (parseFailed) "summary-parse-failed" else "summary-temporarily-unavailable",
+    code = code,
+  ).copy(retryAfterSeconds = if (rateLimited) summary.retryAfterSeconds?.takeIf { it > 0 } ?: 30 else null)
+}
 internal fun buildTransportFallback(
   cachedSummary: WidgetSummaryResponse?,
   error: Throwable,

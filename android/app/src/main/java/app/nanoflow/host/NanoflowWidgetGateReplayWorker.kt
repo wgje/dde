@@ -69,7 +69,7 @@ internal suspend fun NanoflowWidgetStore.projectPendingWidgetGateActions(
   binding: StoredWidgetBinding,
 ): WidgetSummaryResponse {
   if (summary.blackBox.pendingCount <= 0) return summary
-  val instanceId = readInstanceId(appWidgetId) ?: return summary
+  val identity = readWidgetReplayIdentity(appWidgetId, binding.deviceId) ?: return summary
   val events = try {
     readDurableReplayEvents()
   } catch (error: CancellationException) {
@@ -79,7 +79,7 @@ internal suspend fun NanoflowWidgetStore.projectPendingWidgetGateActions(
     NanoflowWidgetTelemetry.warn("widget_gate_recovery_projection_failed", mapOf("appWidgetId" to appWidgetId), error)
     return summary
   }
-  return projectPendingWidgetGateActions(summary, events, appWidgetId, instanceId, binding)
+  return projectPendingWidgetGateActions(summary, events, appWidgetId, identity, binding)
 }
 
 /** Projects only current, unresolved Gate writes onto the latest displayed snapshot. */
@@ -87,12 +87,12 @@ internal fun projectPendingWidgetGateActions(
   summary: WidgetSummaryResponse,
   events: List<NanoflowWidgetReplayEvent>,
   appWidgetId: Int,
-  instanceId: String,
+  identity: WidgetReplayIdentity,
   binding: StoredWidgetBinding,
 ): WidgetSummaryResponse {
   var blackBox = summary.blackBox
   for (event in events) {
-    if (event.appWidgetId != appWidgetId || event.appWidgetInstanceId != instanceId ||
+    if (event.appWidgetId != appWidgetId || !identity.matches(event) ||
       event.ownerDeviceId != binding.deviceId || event.bindingGeneration != binding.bindingGeneration ||
       event.kind != "gate-action" || event.status !in activeGateReplayStates
     ) continue
@@ -126,45 +126,37 @@ class NanoflowWidgetGateReplayWorker(context: Context, params: WorkerParameters)
     private const val EVENT_ID = "eventId"
 
     // A process may stop after DataStore commits the action but before WorkManager records it.
-    // Renew only the current binding's missing work when the periodic widget job runs.
-    internal suspend fun reschedulePending(context: Context) {
-      val store = NanoflowWidgetStore(context)
+    // Renew work for the current binding, optionally limited to a manually refreshed widget.
+    internal suspend fun reschedulePending(
+      context: Context,
+      store: NanoflowWidgetStore = NanoflowWidgetStore(context),
+      appWidgetId: Int? = null,
+    ) {
       val binding = store.readBinding() ?: return
-      val events = store.readDurableReplayEvents()
-      // Legacy navigation events without an instance id cannot be safely replayed after a
-      // widget incarnation change. Retire them with explicit evidence instead of parking them.
-      val legacyNavigation = events.filter { event ->
-        event.kind == "gate-navigation" && event.appWidgetInstanceId.isNullOrBlank() &&
-          event.status in activeGateReplayStates &&
-          event.ownerDeviceId == binding.deviceId && event.bindingGeneration == binding.bindingGeneration
+      val events = store.readDurableReplayEvents().filter { event ->
+        (appWidgetId == null || event.appWidgetId == appWidgetId) &&
+          event.status in activeGateReplayStates && event.ownerDeviceId == binding.deviceId &&
+          event.bindingGeneration == binding.bindingGeneration &&
+          (event.kind == "gate-action" || event.kind == "gate-navigation")
       }
-      for (event in legacyNavigation) {
+      for (event in events) {
+        val isAction = event.kind == "gate-action"
+        val incomplete = event.appWidgetInstanceId.isNullOrBlank() ||
+          (isAction && (widgetGateAction(event.gateAction) == null || event.entryId.isNullOrBlank()))
+        if (!incomplete) {
+          schedule(context, event.eventId, requiresNetwork = isAction).await()
+          continue
+        }
+
+        // Retain the original action for inspection without guessing a replacement target.
         val claimed = store.takeoverDurableReplayEvents(binding.deviceId, binding.bindingGeneration, event.eventId)
           .singleOrNull()
-          ?.let { store.claimDurableReplayEvent(it) }
-        if (claimed != null) {
-          store.updateDurableReplayEvent(
-            claimed.eventId,
-            "rejected",
-            "legacy gate-navigation missing instance id; retired without replay",
-          )
-          NanoflowWidgetTelemetry.warn(
-            "widget_gate_navigation_legacy_retired",
-            mapOf("appWidgetId" to event.appWidgetId),
-          )
-        }
-      }
-      val scheduled = events.filter { event ->
-        event.appWidgetInstanceId != null && event.status in activeGateReplayStates &&
-          event.ownerDeviceId == binding.deviceId && event.bindingGeneration == binding.bindingGeneration &&
-          when (event.kind) {
-            "gate-action" -> widgetGateAction(event.gateAction) != null && !event.entryId.isNullOrBlank()
-            "gate-navigation" -> true
-            else -> false
-          }
-      }
-      for (event in scheduled) {
-        schedule(context, event.eventId, requiresNetwork = event.kind == "gate-action").await()
+          ?.let { store.claimDurableReplayEvent(it) } ?: continue
+        store.updateDurableReplayEvent(claimed.eventId, "needs-review", "gate replay target or action is missing")
+        NanoflowWidgetTelemetry.warn(
+          "widget_gate_replay_incomplete_retired",
+          mapOf("appWidgetId" to claimed.appWidgetId),
+        )
       }
     }
 

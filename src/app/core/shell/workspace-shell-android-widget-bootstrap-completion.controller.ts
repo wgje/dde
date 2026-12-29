@@ -137,6 +137,7 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
       && left.bootstrapTicketId === right.bootstrapTicketId
       && left.bootstrapTicket === right.bootstrapTicket
       && left.bootstrapPhase === right.bootstrapPhase
+      && left.uninstallFence === right.uninstallFence
       && left.bootstrapActionExpiresAtMs === right.bootstrapActionExpiresAtMs
       && left.originOwnerUserId === right.originOwnerUserId;
   }

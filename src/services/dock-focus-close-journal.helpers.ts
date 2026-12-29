@@ -5,6 +5,7 @@ export interface DockFocusCloseJournalEntry {
   ownerUserId: string;
   sessionId: string;
   operationId: string;
+  predecessorOperationId?: string;
   record: FocusSessionRecord;
   terminalEditPhase?: 'reserved' | 'prepared';
 }
@@ -47,6 +48,7 @@ export function isValidFocusCloseJournalEntry(
     && entry.sessionId.length > 0
     && typeof entry.operationId === 'string'
     && UUID_PATTERN.test(entry.operationId)
+    && isValidFocusClosePredecessor(entry)
     && record?.userId === ownerUserId
     && record.id === entry.sessionId
     && typeof record.startedAt === 'string'
@@ -56,6 +58,12 @@ export function isValidFocusCloseJournalEntry(
     && session?.focusSessionId === entry.sessionId
     && typeof session.focusSessionEndedAt === 'number'
     && Number.isFinite(session.focusSessionEndedAt);
+}
+
+function isValidFocusClosePredecessor(entry: Partial<DockFocusCloseJournalEntry>): boolean {
+  const predecessor = entry.predecessorOperationId;
+  return predecessor === undefined || (typeof predecessor === 'string'
+    && UUID_PATTERN.test(predecessor) && predecessor !== entry.operationId);
 }
 
 export function validFocusCloseJournalEntries(
@@ -87,6 +95,58 @@ export function mergeFocusCloseJournalEntries(
   if (matches.length === 0) return [...existing, entry];
   return matches.every(item => isValidFocusCloseJournalEntry(item, ownerUserId)
     && samePersistedFocusValue(item, entry)) ? existing : null;
+}
+
+/** Move the predecessor reference into the close intent in the same write that replaces its snapshot. */
+export function mergeFocusCloseJournalOnSnapshotWrite(
+  existing: unknown,
+  entry: DockFocusCloseJournalEntry,
+  ownerUserId: string,
+  previous: DockSnapshotWithLocalMetadata | undefined,
+  snapshot: DockSnapshot,
+): unknown[] | null {
+  if (!isValidFocusCloseJournalEntry(entry, ownerUserId)) return null;
+  const { record } = entry;
+  if (record.baseUpdatedAt === undefined || record.baseUpdatedAt !== snapshot.session.focusSessionBaseUpdatedAt
+    || record.baseOperationId !== undefined
+    || !samePersistedFocusValue(record.snapshot, snapshot)) {
+    return mergeFocusCloseJournalEntries(existing, entry, ownerUserId);
+  }
+
+  const stored = validFocusCloseJournalEntries(existing, ownerUserId)
+    .find(candidate => candidate.operationId === entry.operationId);
+  if (stored) {
+    // The calling tab may retry the original snapshot after the journal was enriched on disk.
+    const predecessorOperationId = stored.predecessorOperationId;
+    const enriched = entry.predecessorOperationId === undefined && predecessorOperationId
+      && samePersistedFocusValue(stored, { ...entry, predecessorOperationId });
+    return mergeFocusCloseJournalEntries(existing, enriched ? stored : entry, ownerUserId);
+  }
+
+  const predecessorOperationId = readQueuedFocusPredecessor(previous, entry, snapshot);
+  const captured = predecessorOperationId && entry.predecessorOperationId === undefined
+    ? { ...entry, predecessorOperationId }
+    : entry;
+  return mergeFocusCloseJournalEntries(existing, captured, ownerUserId);
+}
+
+function readQueuedFocusPredecessor(
+  previous: DockSnapshotWithLocalMetadata | undefined,
+  entry: DockFocusCloseJournalEntry,
+  snapshot: DockSnapshot,
+): string | null {
+  const receipt = previous?.localQueueReceipt;
+  const previousSession = previous?.session;
+  const startedAt = snapshot.session.focusSessionStartedAt;
+  if (previous?.focusMode !== true || !previousSession || !receipt) return null;
+  if (receipt.ownerUserId !== entry.ownerUserId || receipt.sessionId !== entry.sessionId
+    || previousSession.focusSessionId !== entry.sessionId || typeof startedAt !== 'number'
+    || !Number.isFinite(startedAt) || previousSession.focusSessionStartedAt !== startedAt
+    || previousSession.focusSessionBaseUpdatedAt !== entry.record.baseUpdatedAt
+    || !(Date.parse(previous.savedAt) <= Date.parse(entry.record.updatedAt))
+    || typeof receipt.operationId !== 'string' || !UUID_PATTERN.test(receipt.operationId)
+    || receipt.operationId === entry.operationId) return null;
+  return receipt.operationId;
 }
 
 export function samePersistedFocusValue(left: unknown, right: unknown): boolean {

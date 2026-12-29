@@ -174,11 +174,14 @@ describe('android host contract', () => {
     expect(wrappedConsumeIndex).toBeGreaterThan(consumeIndex);
     expect(acceptedIndex).toBeGreaterThan(wrappedConsumeIndex);
     expect(durableScheduleIndex).toBeGreaterThan(acceptedIndex);
-    const localRenderIndex = bootstrapCoordinator.indexOf('renderCommittedBinding(appContext, repository, it)', acceptedIndex);
-    expect(localRenderIndex).toBeGreaterThan(acceptedIndex);
-    expect(durableScheduleIndex).toBeGreaterThan(localRenderIndex);
+    const localRenderIndex = bootstrapCoordinator.indexOf(
+      'processScope.launch { renderCommittedBinding(appContext, repository, ticket) }',
+      acceptedIndex,
+    );
+    expect(durableScheduleIndex).toBeGreaterThan(acceptedIndex);
+    expect(localRenderIndex).toBeGreaterThan(durableScheduleIndex);
     expect(bootstrapCoordinator).toMatch(
-      /NanoflowWidgetTargetedRefresh\.enqueueAcceptedBootstrapRefresh\(\s*appContext,\s*consumption\.appWidgetId,\s*consumption\.bindingGeneration,\s*\)/,
+      /NanoflowWidgetTargetedRefresh\.enqueueAcceptedBootstrapRefresh\(\s*appContext,\s*consumption\.appWidgetId,\s*consumption\.bindingGeneration,\s*consumption\.renderTicket\?\.bindingEpoch,\s*\)/,
     );
     expect(bootstrapActivity).not.toContain('getWorkInfoByIdLiveData');
     expect(bootstrapCoordinator).not.toContain('widget-register');

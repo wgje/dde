@@ -200,6 +200,60 @@ describe('DockSnapshotPersistenceService', () => {
       return { snapshot, entry };
     }
 
+    it('persists the exact predecessor with a terminal snapshot before closing is enqueued', async () => {
+      const { snapshot, entry } = terminalState();
+      const previous: DockSnapshot = {
+        ...snapshot,
+        focusMode: true,
+        savedAt: '2025-01-15T11:59:45.000Z',
+        session: { ...snapshot.session, focusSessionEndedAt: undefined },
+      };
+      let durable: unknown = previous;
+      mockGet.mockImplementation(async key => key === service.localCacheKey(owner) ? durable : null);
+      mockUpdate.mockImplementation(async (key, updater) => {
+        if (key === service.localCacheKey(owner)) durable = updater(durable);
+      });
+      await service.recordQueuedSnapshot(owner, previous, predecessorOperationId);
+      await expect(service.persistImmediateSnapshot(() => snapshot, owner, entry)).resolves.toBe(true);
+      // A fresh service has no in-memory enqueue state and reads only the committed IDB record.
+      const restarted = TestBed.runInInjectionContext(() => new serviceClass());
+      await restarted.restoreLocalSnapshot(owner, makeNormalizeContext());
+      expect(restarted.getFocusCloseJournals(owner)).toEqual([{
+        ...entry,
+        predecessorOperationId,
+      }]);
+      expect(durable).not.toHaveProperty('localQueueReceipt');
+      await expect(restarted.persistImmediateSnapshot(() => snapshot, owner, entry)).resolves.toBe(true);
+      expect(restarted.getFocusCloseJournals(owner)[0]?.predecessorOperationId).toBe(predecessorOperationId);
+    });
+
+    it.each(['owner', 'session', 'revision', 'start time', 'future snapshot'])(
+      'does not derive a close predecessor from a mismatched %s', async mismatch => {
+        const { snapshot, entry } = terminalState();
+        let durable: unknown = {
+          ...snapshot,
+          focusMode: true,
+          savedAt: mismatch === 'future snapshot' ? '2025-01-15T12:01:00.000Z' : '2025-01-15T11:59:45.000Z',
+          session: {
+            ...snapshot.session,
+            focusSessionStartedAt: mismatch === 'start time' ? 1 : snapshot.session.focusSessionStartedAt,
+            focusSessionEndedAt: undefined,
+            focusSessionBaseUpdatedAt: mismatch === 'revision' ? '2025-01-15T11:58:00.000Z' : entry.record.baseUpdatedAt,
+          },
+          localQueueReceipt: {
+            ownerUserId: mismatch === 'owner' ? 'other-owner' : owner,
+            sessionId: mismatch === 'session' ? 'other-session' : entry.sessionId,
+            operationId: predecessorOperationId,
+          },
+        };
+        mockUpdate.mockImplementation(async (key, updater) => {
+          if (key === service.localCacheKey(owner)) durable = updater(durable);
+        });
+        await expect(service.persistImmediateSnapshot(() => snapshot, owner, entry)).resolves.toBe(true);
+        expect(service.getFocusCloseJournals(owner)).toEqual([entry]);
+      },
+    );
+
     it('preserves the on-disk journal when another writer replaces the snapshot', async () => {
       const { snapshot, entry } = terminalState();
       let durable: Record<string, unknown> = {

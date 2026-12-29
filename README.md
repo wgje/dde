@@ -116,7 +116,7 @@ npm start
 
 1. 准备一个 Supabase 项目。
 2. 创建一个**私有** Storage bucket，名字必须是 `attachments`。
-3. 执行 [`scripts/init-supabase.sql`](scripts/init-supabase.sql)（包含基础表、RLS、RPC、触发器和索引）。Fresh init 有意省略四个 target-only RPC，清单见 [`scripts/fresh-init-target-rpc-deferrals.json`](scripts/fresh-init-target-rpc-deferrals.json)；完整 target 功能还需协调应用迁移 `20261114030701`、`20261114030826` 和 `20261115165939`（以该 manifest 记录为准）。
+3. 在新库运行 `psql -X -W -f scripts/init-supabase-checked.sql`，连接参数按[私有实例部署指南](docs/deploy-private-instance.md)设置。该入口先检查平台依赖，再加载基础结构和 Focus 小组件回执升级。Fresh init 有意省略四个 target-only RPC，清单见 [`scripts/fresh-init-target-rpc-deferrals.json`](scripts/fresh-init-target-rpc-deferrals.json)；完整 target 功能还需协调应用迁移 `20261114030701`、`20261114030826` 和 `20261115165939`（以该 manifest 记录为准）。
 4. 配置以下环境变量：
 
 ```bash
@@ -148,6 +148,7 @@ FCM_PRIVATE_KEY=...
 
 - 当前只保留 **Android 手机端** widget 路径；桌面端 widget runtime 已退役
 - 没有 `google-services.json` 或 FCM Secrets 也能工作，但会自动退化为**手动刷新 + 解锁触发刷新 + WorkManager 周期刷新**
+- `google-services.json` 必须属于 `app.nanoflow.twa` 且不得提交。自动构建应从受控 CI Secret 临时注入；若 Firebase 返回 `FIS_AUTH_ERROR` / `API_KEY_INVALID`，先修复该配置和签名匹配，再重建宿主。相同 token 故障在 Android 端只按失败签名每 6 小时上送一次 Sentry，本地日志仍逐次保留。
 - 设计边界和验收清单见：[docs/android-widget-host-scaffold.md](docs/android-widget-host-scaffold.md) 与 [docs/pwa-android-widget-cross-platform-implementation-checklist.md](docs/pwa-android-widget-cross-platform-implementation-checklist.md)
 
 ---
@@ -709,6 +710,15 @@ npm run validate-env           # 开发环境变量校验
 npm run validate-env:prod      # 生产环境变量校验
 ```
 
+### 在新 Android 设备上添加 NanoFlow 小组件
+
+1. 安装与你部署的网站匹配的 `app.nanoflow.twa` Android 宿主。自托管时，从本仓库的 `android/` 工程构建宿主，并按下文配置站点和签名。Chrome 的「安装应用」和「添加到主屏幕」安装的是网页应用，站点无法在这个弹窗里切换成 TWA。需要桌面小组件时，请单独安装该部署签名的 Android APK。
+2. 打开桌面的 NanoFlow 应用图标并登录。回到 Android 桌面，长按空白处，打开系统的小部件列表，选择 NanoFlow 并放到桌面。
+3. 点一下新建的小组件，按提示确认账号并返回小组件。看到摘要或已连接空态后，点摘要确认能打开对应的页面。首次连接可以通过手动刷新核对。
+4. 如果持续显示未连接，保留该实例，记下提示和发生时间。开发者可按[实机验收手册](docs/android-widget-artemis-acceptance.md#1-从-launcher-创建小组件)核对创建和绑定回跳，并继续验证 Focus 主任务切换、等待同步与离线恢复。
+
+站点可在 Android 上提供独立的「安装 Android 版」入口，链接到部署者签名的 APK。若已通过 Google Play 发布，也可在 Web Manifest 中声明关联应用，让支持此设置的浏览器优先推荐商店版本。只部署 Web 源码时，浏览器仍按 PWA 的流程安装。
+
 ### Android TWA 壳更新到新设备
 
 - 当前仓库默认 Android 宿主包名：`app.nanoflow.twa`
@@ -830,7 +840,7 @@ npm run db:types               # 从 Supabase 生成 TypeScript 类型
 
 1. 创建 Supabase 项目
 2. 创建私有 `attachments` 存储桶
-3. 执行 [`scripts/init-supabase.sql`](scripts/init-supabase.sql)（v3.9.0，包含基础表/RLS/RPC/触发器/索引）。Fresh init 有意省略四个 target-only RPC，完整清单及 source SHA 见 [`scripts/fresh-init-target-rpc-deferrals.json`](scripts/fresh-init-target-rpc-deferrals.json)；完整 target 功能还需协调应用迁移 `20261114030701`、`20261114030826` 和 `20261115165939`（以 manifest 记录为准）。
+3. 在新库运行带依赖检查的 [`scripts/init-supabase-checked.sql`](scripts/init-supabase-checked.sql)，连接及执行步骤见[私有实例部署指南](docs/deploy-private-instance.md)。Fresh init 有意省略四个 target-only RPC，完整清单及 source SHA 见 [`scripts/fresh-init-target-rpc-deferrals.json`](scripts/fresh-init-target-rpc-deferrals.json)；完整 target 功能还需协调应用迁移 `20261114030701`、`20261114030826` 和 `20261115165939`（以 manifest 记录为准）。
 4. 配置环境变量
 5. 如需语音转写，部署 `transcribe` Edge Function + 设置 `GROQ_API_KEY`
 6. 如需定时清理，执行 [`scripts/cleanup-cron-setup.sql`](scripts/cleanup-cron-setup.sql)（需要 pg_cron 扩展）

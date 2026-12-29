@@ -2,7 +2,9 @@ package app.nanoflow.host
 
 import android.content.Context
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.stringPreferencesKey
 import java.util.UUID
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Before
 import org.junit.runner.RunWith
@@ -11,6 +13,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -25,11 +29,16 @@ class NanoflowWidgetUninstallOutboxTest {
     context.widgetDataStore.edit { it.clear() }
   }
 
-  private fun intent(host: Int = 313, instanceId: String = UUID.randomUUID().toString()) =
+  private fun intent(
+    host: Int = 313,
+    instanceId: String = UUID.randomUUID().toString(),
+    activationId: String? = null,
+  ) =
     NanoflowWidgetUninstallIntent(
       operationId = UUID.randomUUID().toString(),
       appWidgetId = host,
       instanceId = instanceId,
+      activationId = activationId,
       hostInstanceId = host.toString(),
       sizeBucket = "4x2",
       deviceId = UUID.randomUUID().toString(),
@@ -53,9 +62,35 @@ class NanoflowWidgetUninstallOutboxTest {
   }
 
   @Test
+  fun `same host and generation with a different activation is a distinct incarnation`(): Unit = runBlocking {
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    val first = intent(activationId = UUID.randomUUID().toString())
+    assertTrue(outbox.put(first))
+    assertFalse(outbox.put(first.copy(operationId = UUID.randomUUID().toString())))
+    assertTrue(outbox.put(first.copy(
+      operationId = UUID.randomUUID().toString(),
+      activationId = UUID.randomUUID().toString(),
+    )))
+    assertEquals(2, outbox.read().size)
+  }
+
+  @Test
+  fun `legacy outbox rows without activation id remain readable`(): Unit = runBlocking {
+    val outbox = NanoflowWidgetUninstallOutbox(context)
+    outbox.put(intent())
+    val key = stringPreferencesKey("uninstall.outbox.v1")
+    val raw = assertNotNull(context.widgetDataStore.data.first()[key])
+    val legacy = raw.replace("\"activationId\":null,", "")
+    assertTrue(legacy != raw)
+    context.widgetDataStore.edit { it[key] = legacy }
+    assertNull(outbox.read().single().activationId)
+  }
+
+  @Test
   fun `terminal evidence leaves the retry queue and never blocks a later capture`(): Unit = runBlocking {
     val outbox = NanoflowWidgetUninstallOutbox(context)
-    val first = intent()
+    val activationId = UUID.randomUUID().toString()
+    val first = intent(activationId = activationId)
     outbox.put(first)
     assertTrue(outbox.claim(first.operationId) is NanoflowWidgetUninstallClaim.Claimed)
     outbox.markTerminal(first.operationId, "BINDING_GENERATION_MISMATCH", 409)
@@ -65,6 +100,7 @@ class NanoflowWidgetUninstallOutboxTest {
     val evidence = outbox.readTerminalEvidence().single()
     assertEquals("BINDING_GENERATION_MISMATCH", evidence.code)
     assertEquals(409, evidence.statusCode)
+    assertEquals(activationId, evidence.activationId)
 
     outbox.put(first.copy(operationId = UUID.randomUUID().toString()))
     assertEquals(1, outbox.read().size)

@@ -123,7 +123,7 @@ internal class NanoflowWidgetBootstrapExclusions(
       } else {
         current.fallbackSettled
       }
-      if (kept.size == current.entries.size && settled == current.fallbackSettled) return
+      // Even when newer evidence replaced everything we observed, relinquish the claim.
       write(
         current.copy(
           version = current.version + 1,

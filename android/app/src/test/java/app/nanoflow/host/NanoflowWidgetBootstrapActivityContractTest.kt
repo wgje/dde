@@ -106,6 +106,10 @@ class NanoflowWidgetBootstrapActivityContractTest {
     assertTrue(consumeIndex >= 0, "consumption must own the scheduling handoff")
     assertTrue(acceptedIndex > consumeIndex, "only an accepted binding may schedule a refresh")
     assertTrue(enqueueIndex > acceptedIndex, "refresh scheduling must follow the committed binding")
+    val renderIndex = coordinatorSource.indexOf("renderCommittedBinding(appContext, repository, ticket)", acceptedIndex)
+    assertTrue(renderIndex > enqueueIndex, "the first summary must be submitted before local launcher rendering")
+    val launchIndex = coordinatorSource.lastIndexOf("processScope.launch", renderIndex)
+    assertTrue(launchIndex > enqueueIndex, "callback delivery must be independent of launcher rendering")
   }
 
   @Test

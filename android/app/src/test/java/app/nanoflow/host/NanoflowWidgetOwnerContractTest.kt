@@ -25,7 +25,7 @@ class NanoflowWidgetOwnerContractTest {
     return Uri.parse("nanoflow-widget://bootstrap?$query")
   }
 
-  private fun registerCallback(phase: String?, ownerUserId: String?): Uri {
+  private fun registerCallback(phase: String?, ownerUserId: String?, activationId: String? = null): Uri {
     val params = mutableListOf(
       NanoflowBootstrapContract.PARAM_WIDGET_TOKEN to "token",
       NanoflowBootstrapContract.PARAM_INSTALLATION_ID to installation,
@@ -38,6 +38,7 @@ class NanoflowWidgetOwnerContractTest {
     )
     if (phase != null) params += NanoflowBootstrapContract.PARAM_BOOTSTRAP_PHASE to phase
     if (ownerUserId != null) params += NanoflowBootstrapContract.PARAM_OWNER_USER_ID to ownerUserId
+    if (activationId != null) params += NanoflowBootstrapContract.PARAM_WIDGET_ACTIVATION_ID to activationId
     return callback(*params.toTypedArray())
   }
 
@@ -66,6 +67,7 @@ class NanoflowWidgetOwnerContractTest {
     assertTrue(fragment.contains("widgetInstanceId=$instance"))
     assertTrue(fragment.contains("widgetBootstrapNonce=$nonce"))
     assertTrue(fragment.contains("widgetBootstrapTicketId=00000000-0000-4000-8000-000000000099"))
+    assertFalse(fragment.contains("widgetUninstallFence"))
     assertFalse(fragment.contains("widgetDeviceSecret"))
   }
 
@@ -78,12 +80,29 @@ class NanoflowWidgetOwnerContractTest {
     assertEquals(NanoflowBootstrapContract.PHASE_REGISTER, payload.bootstrapPhase)
     assertEquals(owner, payload.ownerUserId)
     assertEquals(instance, payload.instanceId)
+    assertNull(payload.widgetActivationId)
+  }
+
+  @Test fun `register callback activation id must equal the bootstrap nonce`() {
+    val payload = assertNotNull(
+      NanoflowBootstrapContract.parseBootstrapPayload(
+        registerCallback(NanoflowBootstrapContract.PHASE_REGISTER, owner, nonce),
+      ),
+    )
+    assertEquals(nonce, payload.widgetActivationId)
+    assertNull(NanoflowBootstrapContract.parseBootstrapPayload(
+      registerCallback(NanoflowBootstrapContract.PHASE_REGISTER, owner, "00000000-0000-4000-8000-000000000004"),
+    ))
+    assertNull(NanoflowBootstrapContract.parseBootstrapPayload(
+      registerCallback(NanoflowBootstrapContract.PHASE_REGISTER, owner, "not-a-uuid"),
+    ))
   }
 
   @Test fun `legacy callback without phase stays valid and ownerless`() {
     val payload = assertNotNull(NanoflowBootstrapContract.parseBootstrapPayload(registerCallback(null, null)))
     assertNull(payload.bootstrapPhase)
     assertNull(payload.ownerUserId)
+    assertNull(payload.widgetActivationId)
   }
 
   @Test fun `register phase requires a canonical owner and rejects owner-context payloads`() {
@@ -194,6 +213,7 @@ class NanoflowWidgetOwnerContractTest {
     assertTrue("ngsw-bypass" in launchUri.queryParameterNames)
     val fragment = assertNotNull(launchUri.encodedFragment)
     assertTrue(fragment.contains("widgetOriginOwnerUserId=$owner"))
+    assertTrue(fragment.contains("widgetUninstallFence=1"))
     assertFalse(fragment.contains("widgetOwnerUserId=$owner"))
     assertFalse(fragment.contains("ngsw-bypass"))
   }

@@ -2,6 +2,48 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "path": "supabase/migrations/20261228055000_widget_notify_delivery_receipt.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds the nullable provider acceptance receipt column without switching any live notification traffic.",
+      "rollbackStrategy": "Keep the additive column while the Edge revision may still read or write it. Export existing acceptance metadata before any later removal.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261228060000_widget_notify_durable_outbox.sql",
+      "category": "explicit-transaction",
+      "reason": "Activates outbox capture and bounded retry after the delivery receipt preparation and the matching Edge revision are deployed.",
+      "rollbackStrategy": "Export the private outbox. If its cron job exists, record its identity, pause it and wait for active runs to exit. Apply scripts/release-manifests/20261228-widget-notify-durable-outbox.rollback.sql against the verified postimage. Retain pending and failed events for inspected replay.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261228050000_widget_focus_notify_expected_minutes.sql",
+      "category": "explicit-transaction",
+      "reason": "Reclassifies changes to the expected Focus task duration as widget summary changes within the notification window.",
+      "rollbackStrategy": "Capture the function definition, owner and grants before applying. Restore that function body against the verified postimage, keeping the webhook, pending notifications and session data intact.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261228020000_widget_uninstall_activation_fence.sql",
+      "category": "explicit-transaction",
+      "reason": "Ties uninstall settlement and bootstrap receipts to the exact widget activation.",
+      "rollbackStrategy": "Capture current widget instance and function definitions, ACLs, and bootstrap receipt metadata before applying. If a client must be rolled back, keep the activation fence and recorded activation history in place. Correct forward with a reviewed compatibility migration so delayed removals remain fenced.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261228030000_widget_gate_action_installation_fence.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds a service-only RPC that checks the widget installation in the same transaction as a Gate action.",
+      "rollbackStrategy": "Capture the existing Gate RPC definition and ACL. Roll back the matching Edge caller first if needed, preserve canonical Gate receipts, and retire only the new wrapper after verifying that callers have stopped using it.",
+      "requiresDataSafetyExport": true
+    },
+    {
+      "path": "supabase/migrations/20261228040000_widget_focus_action_installation_fence.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds a service-only RPC that checks the widget installation in the same transaction as a Focus action.",
+      "rollbackStrategy": "Capture the existing Focus RPC definition and ACL. Roll back the matching Edge caller first if needed, preserve Focus action receipts and sessions, and retire only the new wrapper after verifying that callers have stopped using it.",
+      "requiresDataSafetyExport": true
+    },
+    {
       "path": "supabase/migrations/20261227010000_widget_summary_push_token_atomic_finalize.sql",
       "category": "explicit-transaction",
       "reason": "Adds a service-only finalizer that commits binding authorization, device/instance touches and an optional push-token preimage CAS in one lock-ordered transaction.",

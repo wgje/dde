@@ -41,6 +41,7 @@ interface WidgetUninstallRequest {
   hostInstanceId?: string;
   sizeBucket?: string;
   operationId?: string;
+  activationId?: string;
 }
 
 type UninstallSettlementStatus =
@@ -48,7 +49,8 @@ type UninstallSettlementStatus =
   | 'already_uninstalled'
   | 'stale_binding'
   | 'instance_conflict'
-  | 'instance_not_found';
+  | 'instance_not_found'
+  | 'activation_mismatch';
 
 interface UninstallSettlementRow {
   status?: UninstallSettlementStatus;
@@ -58,7 +60,6 @@ type SupabaseAdminClient = ReturnType<typeof createServiceRoleClient>;
 
 const WIDGET_DEVICE_SELECT =
   'id,user_id,platform,installation_id,secret_hash,token_hash,binding_generation,revoked_at,expires_at';
-const SETTLEMENT_RPC = 'apply_widget_uninstall_instance';
 
 function errorResponse(headers: Record<string, string>, status: number, code: string, error: string): Response {
   return jsonResponse({ ok: false, code, error }, headers, status);
@@ -142,6 +143,9 @@ Deno.serve(async (req: Request) => {
   if (!isUuidLike(body.operationId)) {
     return errorResponse(responseHeaders, 400, 'INVALID_OPERATION_ID', 'operationId must be a UUID');
   }
+  if (body.activationId !== undefined && !isUuidLike(body.activationId)) {
+    return errorResponse(responseHeaders, 400, 'INVALID_ACTIVATION_ID', 'activationId must be a UUID');
+  }
   if (!positiveInteger(body.bindingGeneration)) {
     return errorResponse(responseHeaders, 400, 'INVALID_BINDING_GENERATION', 'bindingGeneration must be a positive integer');
   }
@@ -209,7 +213,7 @@ Deno.serve(async (req: Request) => {
 
   let settlement: UninstallSettlementRow | null;
   try {
-    const { data, error } = await client.rpc(SETTLEMENT_RPC, {
+    const settlementArgs = {
       p_device_id: device.id,
       p_user_id: device.user_id,
       p_platform: platform,
@@ -219,7 +223,12 @@ Deno.serve(async (req: Request) => {
       p_binding_generation: body.bindingGeneration,
       p_instance_id: body.instanceId,
       p_host_instance_id: body.hostInstanceId,
-    });
+    };
+    const { data, error } = body.activationId === undefined
+      ? await client.rpc('apply_widget_uninstall_instance', settlementArgs)
+      : await client.rpc('apply_widget_uninstall_instance_v2', {
+        ...settlementArgs, p_activation_id: body.activationId,
+      });
     if (error) {
       console.error('[WidgetUninstall] settlement RPC failed', {
         code: error.code ?? 'UNKNOWN',
@@ -265,6 +274,8 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ ok: true, uninstalled: false, alreadyUninstalled: true, ...result }, responseHeaders, 200);
     case 'stale_binding':
       return errorResponse(responseHeaders, 409, 'BINDING_GENERATION_MISMATCH', 'Widget binding generation is stale');
+    case 'activation_mismatch':
+      return errorResponse(responseHeaders, 409, 'WIDGET_ACTIVATION_MISMATCH', 'Widget installation changed during uninstall');
     case 'instance_conflict':
       return errorResponse(responseHeaders, 409, 'INSTANCE_UNINSTALL_CONFLICT', 'Widget instance changed during uninstall');
     case 'instance_not_found':

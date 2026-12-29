@@ -110,7 +110,11 @@ BEGIN
        'focusMode',true,
        'entries',jsonb_build_array(jsonb_build_object(
          'taskId','d117f0c0-0000-4000-8000-000000000201',
-         'status','focusing','isMain',true,'manualOrder',0)),
+         'sourceKind','project-task','sourceProjectId','d117f0c0-0000-4000-8000-000000000100',
+         'status','focusing','isMain',true,'manualOrder',0),jsonb_build_object(
+         'taskId','d117f0c0-0000-4000-8000-000000000202',
+         'sourceKind','project-task','sourceProjectId','d117f0c0-0000-4000-8000-000000000100',
+         'status','focusing','isMain',false,'manualOrder',1)),
        'session',jsonb_build_object(
          'mainTaskId','d117f0c0-0000-4000-8000-000000000201',
          'comboSelectIds',jsonb_build_array('d117f0c0-0000-4000-8000-000000000202'),
@@ -337,6 +341,44 @@ BEGIN
 END;
 $focus_receipt_assert_operation_conflict$;
 
+INSERT INTO public.widget_instances (id, device_id, user_id, platform, host_instance_id, size_bucket, binding_generation, activation_id)
+VALUES ('d117f0c0-0000-4000-8000-000000000601','d117f0c0-0000-4000-8000-000000000401',
+  'd117f0c0-0000-4000-8000-000000000001','android-widget','focus-receipt-host','small',12,
+  'd117f0c0-0000-4000-8000-000000000602');
+
+SET LOCAL ROLE service_role;
+DO $stale_installation$
+DECLARE
+  v_action TEXT;
+  v_activation UUID;
+  v_result JSONB;
+BEGIN
+  FOREACH v_action IN ARRAY ARRAY['complete-front','wait-front','promote-secondary'] LOOP
+    FOREACH v_activation IN ARRAY ARRAY[NULL::UUID,'d117f0c0-0000-4000-8000-000000000603'::UUID] LOOP
+      v_result := public.apply_widget_focus_action_for_instance(
+        'd117f0c0-0000-4000-8000-000000000001','d117f0c0-0000-4000-8000-000000000401',12,
+        'd117f0c0-0000-4000-8000-000000000504',v_action,'d117f0c0-0000-4000-8000-000000000201',
+        CASE WHEN v_action = 'wait-front' THEN 5 ELSE NULL END,
+        'd117f0c0-0000-4000-8000-000000000301',NULL,NULL,NULL,NULL,NULL,NULL,NULL,
+        'd117f0c0-0000-4000-8000-000000000601',v_activation);
+      IF v_result->>'code' IS DISTINCT FROM 'WIDGET_ACTIVATION_MISMATCH' THEN
+        RAISE EXCEPTION 'Stale Focus installation reached % mutation: %',v_action,v_result;
+      END IF;
+    END LOOP;
+  END LOOP;
+END;
+$stale_installation$;
+RESET ROLE;
+
+DO $unchanged_installation$
+BEGIN
+  IF pg_temp.focus_receipt_snapshot()
+    IS DISTINCT FROM (SELECT value FROM focus_receipt_preimages WHERE label = 'baseline') THEN
+    RAISE EXCEPTION 'Stale installation changed the task, session or receipt';
+  END IF;
+END;
+$unchanged_installation$;
+
 -- A new operation applies once, writes one completed receipt, and mutates the
 -- exact task/session rows supplied to the RPC.
 SET LOCAL ROLE service_role;
@@ -344,20 +386,21 @@ DO $focus_receipt_first_apply$
 DECLARE
   v_result jsonb;
 BEGIN
-  SELECT public.apply_widget_focus_action(
+  SELECT public.apply_widget_focus_action_for_instance(
     'd117f0c0-0000-4000-8000-000000000001',
     'd117f0c0-0000-4000-8000-000000000401',
     12,
     'd117f0c0-0000-4000-8000-000000000504',
     'complete-front',
     'd117f0c0-0000-4000-8000-000000000201',
-    NULL,true,
+    NULL,
     'd117f0c0-0000-4000-8000-000000000301',
     '2026-12-08T03:00:00Z',
     jsonb_build_object(
       'focusMode',true,
       'entries',jsonb_build_array(jsonb_build_object(
         'taskId','d117f0c0-0000-4000-8000-000000000202',
+        'sourceKind','project-task','sourceProjectId','d117f0c0-0000-4000-8000-000000000100',
         'status','focusing','isMain',true,'manualOrder',0)),
       'session',jsonb_build_object(
         'mainTaskId','d117f0c0-0000-4000-8000-000000000202',
@@ -373,7 +416,9 @@ BEGIN
     clock_timestamp(),
     'd117f0c0-0000-4000-8000-000000000201',
     'complete',
-    NULL)
+    NULL,
+    'd117f0c0-0000-4000-8000-000000000601',
+    'd117f0c0-0000-4000-8000-000000000602')
     INTO v_result;
   IF v_result->>'ok' IS DISTINCT FROM 'true' THEN
     RAISE EXCEPTION 'first valid apply failed: %',v_result;
@@ -437,6 +482,7 @@ BEGIN
       'focusMode',true,
       'entries',jsonb_build_array(jsonb_build_object(
         'taskId','d117f0c0-0000-4000-8000-000000000202',
+        'sourceKind','project-task','sourceProjectId','d117f0c0-0000-4000-8000-000000000100',
         'status','focusing','isMain',true,'manualOrder',0)),
       'session',jsonb_build_object(
         'mainTaskId','d117f0c0-0000-4000-8000-000000000202',
@@ -470,6 +516,32 @@ BEGIN
   END IF;
 END;
 $focus_receipt_assert_replay$;
+
+UPDATE public.widget_instances SET activation_id = 'd117f0c0-0000-4000-8000-000000000603'
+WHERE id = 'd117f0c0-0000-4000-8000-000000000601';
+SET LOCAL ROLE service_role;
+DO $historical_receipt$
+DECLARE
+  v_result JSONB;
+BEGIN
+  v_result := public.apply_widget_focus_action(
+    'd117f0c0-0000-4000-8000-000000000001','d117f0c0-0000-4000-8000-000000000401',12,
+    'd117f0c0-0000-4000-8000-000000000504','complete-front',
+    'd117f0c0-0000-4000-8000-000000000201',NULL,FALSE,
+    'd117f0c0-0000-4000-8000-000000000301',NULL,NULL,NULL,NULL,NULL,NULL,NULL);
+  IF v_result->>'ok' IS DISTINCT FROM 'true'
+    OR v_result->>'operationId' IS DISTINCT FROM 'd117f0c0-0000-4000-8000-000000000504'
+    OR v_result->>'receiptFocusSessionId' IS DISTINCT FROM 'd117f0c0-0000-4000-8000-000000000301'
+    OR (v_result - 'receiptFocusSessionId') IS DISTINCT FROM current_setting('nanoflow.focus_receipt.first')::jsonb THEN
+    RAISE EXCEPTION 'Re-registration made a committed Focus receipt unreadable: %',v_result;
+  END IF;
+  PERFORM set_config('nanoflow.focus_receipt.edge_fixture', v_result::text, true);
+END;
+$historical_receipt$;
+RESET ROLE;
+
+-- Synthetic fixture for the Edge receipt contract. Both RPC calls ran inside this rollback.
+SELECT current_setting('nanoflow.focus_receipt.edge_fixture') AS widget_focus_edge_receipt_fixture;
 
 DO $focus_receipt_pass$
 BEGIN

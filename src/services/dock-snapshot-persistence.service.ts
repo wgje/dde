@@ -34,6 +34,7 @@ import {
   isValidFocusCloseJournalEntry,
   latestTerminalSnapshotEvidence,
   mergeFocusCloseJournalEntries,
+  mergeFocusCloseJournalOnSnapshotWrite,
   readFocusCloseSettlementEntries,
   terminalDockFingerprint,
   type ConfirmedTerminalSnapshot,
@@ -802,7 +803,7 @@ export class DockSnapshotPersistenceService {
             && (trackTerminalPush || (pending?.ownerUserId === userId && pending.sessionId === sessionId));
           let journal = current?.localFocusCloseJournal;
           if (focusCloseJournal) {
-            journal = mergeFocusCloseJournalEntries(journal, focusCloseJournal, ownerUserId);
+            journal = mergeFocusCloseJournalOnSnapshotWrite(journal, focusCloseJournal, ownerUserId, current, value);
             if (journal === null) return current;
           }
           journal = this.appendConfirmedTerminalSnapshot(journal, cloudBaseline);

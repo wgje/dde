@@ -1147,6 +1147,7 @@ export class DockCloudSyncService implements OnDestroy {
           if (!this.isUsableFocusCloseJournal(frozen, userId) || !verified) {
             return false;
           }
+          this.rememberFocusCloseJournal(userId, frozen);
           onPreparedClose?.(frozen);
           const state = this.basedFocusEnqueues.get(userId) ?? { tail: Promise.resolve(true) };
           const durable = state.tail.then(async () => {
@@ -1184,26 +1185,29 @@ export class DockCloudSyncService implements OnDestroy {
         const stored = focusCloseJournal
           ? this.readStoredFocusCloseJournal(userId, focusCloseJournal)
           : undefined;
-        const storedWasPrepared = Boolean(stored && canonicalizePersistedValue(stored)
-          !== canonicalizePersistedValue(focusCloseJournal));
+        // A changed predecessor hint alone does not freeze the operation payload.
+        const storedWasPrepared = Boolean(stored && (stored.terminalEditPhase === 'prepared'
+          || !samePersistedFocusValue(stored.record, focusCloseJournal?.record)));
         let submitted: DockFocusCloseJournalEntry | undefined;
         if (storedWasPrepared) {
           if (!this.isUsableFocusCloseJournal(stored!, userId)
-            || (prepared && canonicalizePersistedValue(prepared)
-              !== canonicalizePersistedValue(stored!.record))) return false;
+            || (prepared && !samePersistedFocusValue(prepared, stored!.record))) return false;
           if (!await this.ensurePreparedFocusCloseJournal(userId, stored!, stored!)) return false;
           prepared = stored!.record;
           submitted = stored;
         } else {
-          prepared ??= followsPrevious
-            ? { ...record, baseUpdatedAt: undefined, baseOperationId: previous.operationId }
+          const close = stored ?? focusCloseJournal;
+          const predecessor = followsPrevious ? previous.operationId : close?.predecessorOperationId;
+          prepared ??= predecessor
+            ? { ...record, baseUpdatedAt: undefined, baseOperationId: predecessor }
             : record;
-          if (focusCloseJournal) {
-            submitted = { ...focusCloseJournal, record: prepared,
-              ...(focusCloseJournal.terminalEditPhase === 'reserved' ? { terminalEditPhase: 'prepared' as const } : {}) };
-            if (!await this.ensurePreparedFocusCloseJournal(userId, focusCloseJournal, submitted)) return false;
+          if (close) {
+            submitted = { ...close, record: prepared,
+              ...(close.terminalEditPhase === 'reserved' ? { terminalEditPhase: 'prepared' as const } : {}) };
+            if (!await this.ensurePreparedFocusCloseJournal(userId, close, submitted)) return false;
           }
         }
+        if (submitted) this.rememberFocusCloseJournal(userId, submitted);
         if (submitted) onPreparedClose?.(submitted);
         const enqueued = await this.enqueueFocusWrite(userId, prepared, operationId);
         if (enqueued && this.basedFocusEnqueues.get(userId) === state

@@ -30,6 +30,7 @@ const ANDROID_WIDGET_BOOTSTRAP_PARAMS = [
   'widgetHostInstanceId',
   'widgetSizeBucket',
   'widgetBootstrapNonce',
+  'widgetUninstallFence',
   'widgetPendingPushToken',
   'widgetBootstrapPhase',
   'widgetOriginOwnerUserId',
@@ -57,6 +58,7 @@ export interface AndroidWidgetBootstrapRequest {
   hostInstanceId: string;
   sizeBucket: string;
   bootstrapNonce: string;
+  uninstallFence?: true;
   pendingPushToken: string | null;
   originOwnerUserId?: string;
   bootstrapPhase?: AndroidWidgetBootstrapPhase;
@@ -77,6 +79,7 @@ function buildAndroidWidgetBootstrapRequest(input: {
   hostInstanceId: string | null;
   sizeBucket: string | null;
   bootstrapNonce: string | null;
+  uninstallFence: unknown;
   pendingPushToken: string | null;
   originOwnerUserId: string | null;
   bootstrapPhase: AndroidWidgetBootstrapPhase | null;
@@ -100,6 +103,10 @@ function buildAndroidWidgetBootstrapRequest(input: {
   if (input.bootstrapPhase !== null && input.originOwnerUserId !== null && !isUuidLike(input.originOwnerUserId)) {
     return null;
   }
+  if (input.uninstallFence != null && (
+    input.uninstallFence !== true || input.bootstrapPhase !== 'register'
+    || !isCanonicalUuid(input.bootstrapNonce) || input.bootstrapNonce[14] !== '4'
+  )) return null;
   if (input.bootstrapPhase === 'register' && input.originOwnerUserId === null) {
     return null;
   }
@@ -136,6 +143,7 @@ function buildAndroidWidgetBootstrapRequest(input: {
     hostInstanceId: input.hostInstanceId.trim(),
     sizeBucket: input.sizeBucket.trim(),
     bootstrapNonce: input.bootstrapNonce,
+    ...(input.uninstallFence === true ? { uninstallFence: true as const } : {}),
     pendingPushToken: isNonEmptyText(input.pendingPushToken, 4096) ? input.pendingPushToken.trim() : null,
   };
 
@@ -337,6 +345,8 @@ export function resolveAndroidWidgetBootstrapRequest(routeUrl: string | null): A
   const hostInstanceId = params.get('widgetHostInstanceId');
   const sizeBucket = params.get('widgetSizeBucket');
   const bootstrapNonce = params.get('widgetBootstrapNonce');
+  const uninstallFence = params.get('widgetUninstallFence');
+  if (uninstallFence !== null && uninstallFence !== '1') return null;
   const pendingPushToken = params.get('widgetPendingPushToken');
   const originOwnerUserId = readAndroidWidgetOriginOwnerUserId(params);
   if (originOwnerUserId === 'invalid') return null;
@@ -355,6 +365,7 @@ export function resolveAndroidWidgetBootstrapRequest(routeUrl: string | null): A
     hostInstanceId,
     sizeBucket,
     bootstrapNonce,
+    uninstallFence: uninstallFence === '1' ? true : undefined,
     pendingPushToken,
     originOwnerUserId,
     bootstrapPhase: rawPhase,
@@ -390,6 +401,7 @@ export function normalizeAndroidWidgetBootstrapRequest(value: unknown): AndroidW
     hostInstanceId: typeof record.hostInstanceId === 'string' ? record.hostInstanceId : null,
     sizeBucket: typeof record.sizeBucket === 'string' ? record.sizeBucket : null,
     bootstrapNonce: typeof record.bootstrapNonce === 'string' ? record.bootstrapNonce : null,
+    uninstallFence: record.uninstallFence,
     pendingPushToken: typeof record.pendingPushToken === 'string' ? record.pendingPushToken : null,
     originOwnerUserId: typeof rawOriginOwnerUserId === 'string' ? rawOriginOwnerUserId : null,
     bootstrapPhase,

@@ -21,6 +21,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -31,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Per-run bootstrap batch state shared between the follow-up flow and the worker that executes it.
@@ -144,6 +146,37 @@ private fun toPendingRefreshEvidence(info: WorkInfo, settled: Boolean): Nanoflow
   )
 }
 
+internal suspend fun reconcilePendingBootstrapMarker(
+  initial: NanoflowWidgetPendingBootstrapRefresh,
+  readCurrent: suspend () -> NanoflowWidgetPendingBootstrapRefresh?,
+  decide: suspend (NanoflowWidgetPendingBootstrapRefresh) -> PendingBootstrapRefreshRecovery,
+  clear: suspend (NanoflowWidgetPendingBootstrapRefresh) -> Boolean,
+  enqueue: (NanoflowWidgetPendingBootstrapRefresh) -> Unit,
+) {
+  var marker = initial
+  // A concurrent callback can replace the marker while WorkManager is queried.
+  // Re-read once in this pass. Further callbacks also schedule their own refresh.
+  repeat(2) {
+    val decision = decide(marker)
+    val current = readCurrent() ?: return
+    if (current != marker) {
+      marker = current
+      return@repeat
+    }
+    when (decision) {
+      PendingBootstrapRefreshRecovery.KeepWaiting -> return
+      PendingBootstrapRefreshRecovery.EnqueueReplacement -> {
+        enqueue(marker)
+        return
+      }
+      PendingBootstrapRefreshRecovery.ClearMarker -> {
+        if (clear(marker)) return
+        marker = readCurrent() ?: return
+      }
+    }
+  }
+}
+
 internal object NanoflowWidgetTargetedRefresh {
   internal const val TARGET_APP_WIDGET_ID_KEY = "targetAppWidgetId"
   internal const val FOCUS_REFRESH_SESSION_KEY = "focusRefreshSessionId"
@@ -154,13 +187,16 @@ internal object NanoflowWidgetTargetedRefresh {
   internal const val BOOTSTRAP_FOLLOW_UP_TAG = "nanoflow-widget-refresh-bootstrap-followup"
   internal const val BOOTSTRAP_CLAIM_OWNER_KEY = "bootstrapClaimOwner"
   internal const val PENDING_REFRESH_GENERATION_KEY = "pendingRefreshGeneration"
+  internal const val PENDING_REFRESH_EPOCH_KEY = "pendingRefreshEpoch"
   internal const val TARGET_WORK_TAG_PREFIX = "nanoflow-widget-refresh-target-widget-"
   internal const val GENERATION_TAG_PREFIX = "nanoflow-widget-refresh-generation-"
   private const val WORK_PREFIX = "nanoflow-widget-refresh-target"
   private const val BOOTSTRAP_FOLLOW_UP_DEBOUNCE_MS = 2_000L
   private val directExecutor = Executor { command -> command.run() }
   private val globalTwaSweepMutex = Mutex()
+  private val bootstrapRecoveryMutex = Mutex()
   private const val REFRESH_FETCH_CONCURRENCY = 4
+  private const val REPLAY_WAKE_TIMEOUT_MS = 2_000L
 
   /**
    * Records durable exclusion evidence, schedules the exact targeted refresh, then one debounced
@@ -176,11 +212,13 @@ internal object NanoflowWidgetTargetedRefresh {
     context: Context,
     appWidgetId: Int?,
     bindingGeneration: Int? = null,
+    bindingEpoch: Long? = null,
+    scheduleFollowUp: Boolean = true,
   ): UUID? {
     val store = NanoflowWidgetBootstrapExclusions(context)
     if (appWidgetId == null) {
       requestFallback(store, appWidgetId = null)
-      runCatching { enqueueBootstrapFollowUp(context) }
+      if (scheduleFollowUp) runCatching { enqueueBootstrapFollowUp(context) }
       return null
     }
     val targetedWorkId = UUID.randomUUID()
@@ -192,7 +230,7 @@ internal object NanoflowWidgetTargetedRefresh {
       requestFallback(store, appWidgetId = appWidgetId)
     }
     val operation = runCatching {
-      enqueueTargeted(context, appWidgetId, targetedWorkId, bindingGeneration)
+      enqueueTargeted(context, appWidgetId, targetedWorkId, bindingGeneration, bindingEpoch)
     }
       .onFailure { error ->
         store.removeWork(appWidgetId, targetedWorkId)
@@ -205,6 +243,7 @@ internal object NanoflowWidgetTargetedRefresh {
       }
       .getOrNull()
     operation?.observeEnqueueFailure(store, appWidgetId, targetedWorkId)
+    if (!scheduleFollowUp) return targetedWorkId.takeIf { operation != null }
     runCatching { enqueueBootstrapFollowUp(context) }
       .onSuccess {
         NanoflowWidgetTelemetry.info(
@@ -226,52 +265,57 @@ internal object NanoflowWidgetTargetedRefresh {
    * Re-arms bootstrap refreshes whose binding committed but whose targeted enqueue never landed.
    * Called from process attach and periodic refresh; successful work clears its marker in the worker.
    */
-  suspend fun recoverPendingBootstrapRefreshes(context: Context) {
+  suspend fun recoverPendingBootstrapRefreshes(context: Context, scheduleFollowUp: Boolean = true) = bootstrapRecoveryMutex.withLock {
     val pending = NanoflowWidgetPendingBootstrapRefreshStore(context)
-    for (marker in pending.readAll()) {
-      if (!NanoflowWidgetReceiver.hasInstalledWidgets(context, marker.appWidgetId)) {
-        pending.clear(marker)
-        continue
-      }
-      val expectedWorkId = NanoflowWidgetBootstrapExclusions(context)
-        .snapshot()
-        .entries
-        .firstOrNull { it.appWidgetId == marker.appWidgetId }
-        ?.targetedWorkId
-      val states = runCatching {
-        withContext(Dispatchers.IO) {
-          WorkManager.getInstance(context).getWorkInfosForUniqueWork(targetWorkName(marker.appWidgetId)).get()
-        }
-      }.getOrNull()
-      val settlements = NanoflowWidgetTargetSettlementStore(context)
-      val evidence = states?.map { info ->
-        val appWidgetId = targetWorkAppWidgetId(info)
-        val settled = appWidgetId?.let {
-          settlements.isAuthoritativeSettled(it, marker.bindingGeneration, info.id)
-        } == true
-        toPendingRefreshEvidence(info, settled)
-      }
-      val decision = evidence?.let {
-        decidePendingBootstrapRefreshRecovery(
-          marker = marker,
-          expectedWorkId = expectedWorkId,
-          evidence = it,
-        )
-      } ?: PendingBootstrapRefreshRecovery.EnqueueReplacement
-      when (decision) {
-        PendingBootstrapRefreshRecovery.ClearMarker ->
-          pending.clear(marker)
-        PendingBootstrapRefreshRecovery.KeepWaiting -> Unit
-        PendingBootstrapRefreshRecovery.EnqueueReplacement ->
-          enqueueAcceptedBootstrapRefresh(context, marker.appWidgetId, marker.bindingGeneration)
-      }
+    val settlements = NanoflowWidgetTargetSettlementStore(context)
+    val exclusions = NanoflowWidgetBootstrapExclusions(context)
+    for (initial in pending.readAll()) {
+      reconcilePendingBootstrapMarker(
+        initial = initial,
+        readCurrent = { pending.readCurrent(initial.appWidgetId) },
+        decide = { marker -> recoveryDecision(context, marker, settlements, exclusions) },
+        clear = pending::clear,
+        enqueue = { marker ->
+          enqueueAcceptedBootstrapRefresh(
+            context, marker.appWidgetId, marker.bindingGeneration, marker.bindingEpoch, scheduleFollowUp,
+          )
+        },
+      )
     }
   }
 
-  /** Periodic refresh is the durable fallback when no Activity attach occurs after a crash. */
-  suspend fun recoverPendingBootstrapRefreshesIfPeriodic(context: Context, reason: String) {
-    if (reason != "periodic-refresh") return
-    runCatching { recoverPendingBootstrapRefreshes(context) }
+  private suspend fun recoveryDecision(
+    context: Context,
+    marker: NanoflowWidgetPendingBootstrapRefresh,
+    settlements: NanoflowWidgetTargetSettlementStore,
+    exclusions: NanoflowWidgetBootstrapExclusions,
+  ): PendingBootstrapRefreshRecovery {
+    if (!NanoflowWidgetReceiver.hasInstalledWidgets(context, marker.appWidgetId)) {
+      return PendingBootstrapRefreshRecovery.ClearMarker
+    }
+    val expectedWorkId = exclusions.snapshot().entries
+      .firstOrNull { it.appWidgetId == marker.appWidgetId }?.targetedWorkId
+    val states = try {
+      withContext(Dispatchers.IO) {
+        WorkManager.getInstance(context).getWorkInfosForUniqueWork(
+          targetWorkName(marker.appWidgetId, marker.bindingGeneration, marker.bindingEpoch),
+        ).get()
+      }
+    } catch (cancelled: CancellationException) {
+      throw cancelled
+    } catch (_: Exception) {
+      return PendingBootstrapRefreshRecovery.EnqueueReplacement
+    }
+    val settledWorkId = settlements.authoritativeWorkFor(marker)
+    val evidence = states.map { info -> toPendingRefreshEvidence(info, info.id == settledWorkId) }
+    return decidePendingBootstrapRefreshRecovery(marker, expectedWorkId, evidence)
+  }
+
+  /** The callback sweep also recovers a sibling whose pending marker moved to the new binding epoch. */
+  suspend fun recoverPendingBootstrapRefreshesForWorker(context: Context, reason: String) {
+    val periodic = reason == "periodic-refresh"
+    if (!periodic && reason != "bootstrap-callback-followup") return
+    runCatching { recoverPendingBootstrapRefreshes(context, scheduleFollowUp = periodic) }
       .onFailure { error ->
         NanoflowWidgetTelemetry.warn(
           "widget_bootstrap_pending_recovery_failed",
@@ -340,11 +384,10 @@ internal object NanoflowWidgetTargetedRefresh {
   }
 
   /**
-   * One-shot work under a per-widget unique name, independent of the global refresh chain.
+   * One-shot work under a per-widget and per-binding unique name.
    *
-   * A repeated callback for the same widget appends a later run instead of cancelling a running
-   * one, so a post-rebind run is guaranteed and no stale cancellation can clear the new binding.
-   * Publication stays fenced by the binding-epoch ticket.
+   * Repeated callbacks append within one binding. Another binding has an independent chain so
+   * retry backoff from the previous binding cannot delay its first summary.
    */
   internal suspend fun recordTargetSettlement(
     context: Context,
@@ -356,13 +399,17 @@ internal object NanoflowWidgetTargetedRefresh {
     val workId = inputData.getString(TARGET_WORK_ID_KEY)?.let {
       runCatching { UUID.fromString(it) }.getOrNull()
     } ?: return
-    if (appWidgetId != ticket.appWidgetId || generation <= 0 || ticket.owner?.bindingGeneration != generation) return
+    val epoch = inputData.getLong(PENDING_REFRESH_EPOCH_KEY, -1L)
+    if (appWidgetId != ticket.appWidgetId || generation <= 0 || ticket.owner?.bindingGeneration != generation ||
+      (epoch >= 0L && ticket.bindingEpoch != epoch)
+    ) return
     NanoflowWidgetTargetSettlementStore(context).record(
       appWidgetId,
       generation,
       workId,
       ticket.completionQuality,
       ticket.bindingEpoch,
+      ticket.pendingBootstrapMarker ?: return,
     )
   }
 
@@ -371,6 +418,7 @@ internal object NanoflowWidgetTargetedRefresh {
     appWidgetId: Int,
     targetedWorkId: UUID,
     bindingGeneration: Int?,
+    bindingEpoch: Long?,
   ): Operation {
     NanoflowWidgetTelemetry.info(
       "widget_refresh_targeted_enqueued",
@@ -390,13 +438,14 @@ internal object NanoflowWidgetTargetedRefresh {
           .apply {
             bindingGeneration?.takeIf { it > 0 }?.let {
               putInt(PENDING_REFRESH_GENERATION_KEY, it)
+              bindingEpoch?.let { epoch -> putLong(PENDING_REFRESH_EPOCH_KEY, epoch) }
             }
           }
           .build(),
       )
       .build()
     return WorkManager.getInstance(context).enqueueUniqueWork(
-      targetWorkName(appWidgetId),
+      targetWorkName(appWidgetId, bindingGeneration, bindingEpoch),
       ExistingWorkPolicy.APPEND_OR_REPLACE,
       request,
     )
@@ -438,7 +487,12 @@ internal object NanoflowWidgetTargetedRefresh {
       }
     }
 
-  internal fun targetWorkName(appWidgetId: Int): String = "$WORK_PREFIX-$appWidgetId"
+  internal fun targetWorkName(appWidgetId: Int, generation: Int? = null, epoch: Long? = null): String =
+    if (generation != null && generation > 0 && epoch != null && epoch >= 0L) {
+      "$WORK_PREFIX-$appWidgetId-$generation-$epoch"
+    } else {
+      "$WORK_PREFIX-$appWidgetId"
+    }
 
   internal fun targetSettlementQuality(summary: WidgetSummaryResponse?): NanoflowWidgetTargetSettlementQuality =
     if (summary?.sourceState == "cloud-confirmed" &&
@@ -456,6 +510,7 @@ internal object NanoflowWidgetTargetedRefresh {
     repository: NanoflowWidgetRepository,
     reason: String,
     sweep: NanoflowWidgetBootstrapSweepState,
+    enqueueReplayRetry: suspend (Int?) -> Boolean = { false },
   ): Flow<NanoflowWidgetAuthoritativeRefreshTicket> = refreshFlow(
     inputData = inputData,
     context = context,
@@ -464,7 +519,41 @@ internal object NanoflowWidgetTargetedRefresh {
     reason = reason,
     onBootstrapSweep = { claim -> sweep.claim = claim },
     onBootstrapDeferred = { sweep.deferred = true },
+    enqueueReplayRetry = enqueueReplayRetry,
   )
+
+  internal suspend fun wakeReplay(
+    context: Context,
+    repository: NanoflowWidgetRepository,
+    reason: String,
+    appWidgetId: Int?,
+  ): Boolean = coroutineScope {
+    suspend fun wake(domain: String, action: suspend () -> Unit): Boolean {
+      val fields = mapOf("reason" to reason, "domain" to domain)
+      return try {
+        if (withTimeoutOrNull(REPLAY_WAKE_TIMEOUT_MS) { action(); true } == true) {
+          true
+        } else {
+          NanoflowWidgetTelemetry.warn("widget_refresh_replay_wake_timeout", fields)
+          false
+        }
+      } catch (error: CancellationException) {
+        throw error
+      } catch (error: Exception) {
+        NanoflowWidgetTelemetry.warn("widget_refresh_replay_wake_failed", fields, error)
+        runCatching { NanoflowSentry.captureUnexpected(error, "widget_refresh_replay_wake_failed") }
+        false
+      }
+    }
+    // A late enqueue may still reach WorkManager. KEEP makes a recovery retry safe.
+    val focus = async {
+      wake("focus") { NanoflowWidgetFocusReplayWorker.reschedulePending(context, manualWake = appWidgetId != null) }
+    }
+    val gate = async { wake("gate") { repository.wakeGateReplay(appWidgetId) } }
+    val focusArmed = focus.await()
+    val gateArmed = gate.await()
+    focusArmed && gateArmed
+  }
 
   /**
    * Targeted flow for one callback-named widget; the shared sweep otherwise.
@@ -478,12 +567,18 @@ internal object NanoflowWidgetTargetedRefresh {
     reason: String,
     onBootstrapSweep: (NanoflowWidgetBootstrapBatchClaim) -> Unit = {},
     onBootstrapDeferred: () -> Unit = {},
+    enqueueReplayRetry: suspend (Int?) -> Boolean = { false },
   ): Flow<NanoflowWidgetAuthoritativeRefreshTicket> {
+    suspend fun wakeReplayForRefresh(appWidgetId: Int? = null) {
+      if (!wakeReplay(context, repository, reason, appWidgetId) && !enqueueReplayRetry(appWidgetId)) {
+        onBootstrapDeferred()
+      }
+    }
+
     if (!inputData.keyValueMap.containsKey(TARGET_APP_WIDGET_ID_KEY)) {
       return flow {
-        if (reason == "periodic-refresh") {
-          NanoflowWidgetGateReplayWorker.reschedulePending(context)
-          NanoflowWidgetFocusReplayWorker.reschedulePending(context)
+        if (reason == "periodic-refresh" || reason == "user-present" || reason == "force-refresh-broadcast") {
+          wakeReplayForRefresh()
         }
         val protocol = inputData.getInt(BOOTSTRAP_EVIDENCE_PROTOCOL_KEY, 0)
         val componentName = ComponentName(context, NanoflowWidgetReceiver::class.java)
@@ -566,8 +661,23 @@ internal object NanoflowWidgetTargetedRefresh {
       return emptyFlow()
     }
     return flow {
-      if (reason == "widget-click-refresh") NanoflowWidgetFocusReplayWorker.reschedulePending(context, manualWake = true)
-      NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, requested)?.let { emit(it) }
+      if (reason == "widget-click-refresh") {
+        wakeReplayForRefresh(requested)
+      }
+      val generation = inputData.getInt(PENDING_REFRESH_GENERATION_KEY, 0)
+      val pending = NanoflowWidgetPendingBootstrapRefreshStore(context)
+      val marker = if (generation > 0) pending.readCurrent(requested, generation) else null
+      val epoch = inputData.getLong(PENDING_REFRESH_EPOCH_KEY, -1L)
+      if (epoch >= 0L && marker?.bindingEpoch != epoch) return@flow
+      val ticket = NanoflowWidgetTwaSessionRefresh.refreshIfCurrentSession(inputData, context, repository, reason, requested)
+      if (ticket != null) {
+        if (epoch < 0L || (ticket.bindingEpoch == epoch && ticket.owner?.bindingGeneration == generation)) {
+          emit(ticket)
+        }
+      } else if (marker != null && pending.readCurrent(requested, generation) == marker) {
+        // No publication was made, and this exact binding still needs its first summary.
+        onBootstrapDeferred()
+      }
     }
   }
 

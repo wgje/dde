@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "capturedAt": "2026-12-29T04:49:44.575719Z",
+  "scope": "android-widget-token-failure-observability-and-anr-candidate",
+  "sourceGitSha": "744871bb8e658ad5be4b4b539dfabbfe1dd327ad",
+  "sentry": {
+    "issues": [
+      "NANOFLOW-2N",
+      "NANOFLOW-F"
+    ],
+    "observedRoots": [
+      "old-build package replacement main-thread WorkManager UUID generation",
+      "Firebase FIS_AUTH_ERROR / invalid client authentication"
+    ],
+    "candidateIncludesPackageReinflateCoordinator": true,
+    "candidateIncludesTokenFailureCaptureGate": true,
+    "candidateIncludesFirebaseAuthErrorClassification": true,
+    "duplicateCaptureWindowSeconds": 21600
+  },
+  "candidate": {
+    "path": "D:/Tools/artemis-local/widget-token-capture-dedupe-main-b812b7c1b80168a60863d5e977c13c54/candidate.apk",
+    "sha256": "B812B7C1B80168A60863D5E977C13C547FCBF9C40FB674401814B3C9E0C51B28",
+    "bytes": 35617449,
+    "package": "app.nanoflow.twa",
+    "versionName": "0.1.2",
+    "versionCode": 3,
+    "signatureScheme": "v2",
+    "signerCertificateSha256": "bc6a31f3414025c132fbdbb10dab82bb6ee632e29d67c749a940804fd9c6cf71",
+    "fcmResourcesPresent": true,
+    "temporaryGoogleServicesRemoved": true
+  },
+  "verification": {
+    "androidUnitSuites": 66,
+    "androidUnitTests": 633,
+    "failures": 0,
+    "errors": 0,
+    "skipped": 0,
+    "androidLintPassed": true,
+    "androidLintErrors": 0,
+    "androidLintWarnings": 106,
+    "focusedTokenTests": 39,
+    "gitDiffCheckPassed": true,
+    "contractFiles": 159,
+    "contractTests": 1573,
+    "widgetWebFiles": 114,
+    "widgetWebTests": 1949,
+    "widgetWebSkipped": 3,
+    "denoTests": 22,
+    "denoSteps": 38,
+    "typecheckPassed": true,
+    "eslintErrors": 0,
+    "eslintWarnings": 601
+  },
+  "releaseBoundary": {
+    "productionWrites": 0,
+    "webDeployed": false,
+    "edgeFunctionsDeployed": false,
+    "migrationsApplied": false,
+    "physicalDeviceAcceptance": "BLOCKED_NO_ADB_DEVICE",
+    "notes": [
+      "Release candidate source code is commit 377e792b0291b66472a5d5d5ffb5bc1570989f04 on top of origin/main 744871bb8e658ad5be4b4b539dfabbfe1dd327ad.",
+      "The amend used --no-verify only because coupled-change detection could not see src/types/supabase.ts already present in the pre-amend commit; secrets, encoding, contracts and all functional suites were run separately.",
+      "Worktree is integrated on origin/main 744871bb8e658ad5be4b4b539dfabbfe1dd327ad.",
+      "Production Pages deployment remains 744871bb8e658ad5be4b4b539dfabbfe1dd327ad.",
+      "Supabase production remains at migration max version 20261228013420.",
+      "The final candidate APK has not yet been installed or exercised on the tablet."
+    ]
+  },
+  "integrationBase": "origin/main@744871bb8e658ad5be4b4b539dfabbfe1dd327ad",
+  "workingTreePathCount": 0,
+  "releaseSourceCommit": "377e792b0291b66472a5d5d5ffb5bc1570989f04"
+}

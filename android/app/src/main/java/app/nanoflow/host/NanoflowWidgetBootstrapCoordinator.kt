@@ -330,7 +330,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
 internal object NanoflowWidgetBootstrapProcessCoordinator {
   private val lock = Any()
   private val recoveryLock = Any()
-  private val recoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+  private val processScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
   private var recoveryStarted = false
 
   @Volatile
@@ -351,7 +351,7 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
       if (recoveryStarted) return
       recoveryStarted = true
     }
-    recoveryScope.launch {
+    processScope.launch {
       runCatching {
         NanoflowWidgetTargetedRefresh.recoverPendingBootstrapRefreshes(appContext)
       }.onFailure { error ->
@@ -398,12 +398,17 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
         // The binding is committed before delivery, so schedule the first refresh here instead
         // of in the Activity; an Activity/process death must not drop it.
         if (consumption.accepted) {
-          consumption.renderTicket?.let { renderCommittedBinding(appContext, repository, it) }
           NanoflowWidgetTargetedRefresh.enqueueAcceptedBootstrapRefresh(
             appContext,
             consumption.appWidgetId,
             consumption.bindingGeneration,
+            consumption.renderTicket?.bindingEpoch,
           )
+          consumption.renderTicket?.let { ticket ->
+            // The launcher can be slow to apply RemoteViews. The first summary and callback
+            // delivery can proceed while the ticket fences this local render.
+            processScope.launch { renderCommittedBinding(appContext, repository, ticket) }
+          }
         }
         consumption
       },

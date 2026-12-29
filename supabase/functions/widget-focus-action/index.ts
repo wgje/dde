@@ -50,6 +50,8 @@ interface RequestBody {
   operationId?: string;
   originBindingGeneration?: unknown;
   receiptOnly?: boolean;
+  instanceId?: string;
+  activationId?: string;
 }
 
 interface WidgetFocusActionRpcResult {
@@ -494,6 +496,11 @@ async function handleRequest(req: Request): Promise<Response> {
   if (!isUuidLike(operationId)) {
     return errorResponse(responseHeaders, 400, 'INVALID_OPERATION_ID', 'operationId must be a UUID');
   }
+  const { instanceId, activationId } = body;
+  if ((instanceId !== undefined && (!isUuidLike(instanceId) || inspectReceipt))
+    || (activationId !== undefined && (!isUuidLike(activationId) || instanceId === undefined))) {
+    return errorResponse(responseHeaders, 400, 'INVALID_WIDGET_INSTALLATION', 'Invalid widget installation scope');
+  }
   const receiptOnlyErrorDetails = inspectReceipt
     ? { operationId, receiptOnly: true }
     : {};
@@ -768,7 +775,7 @@ async function handleRequest(req: Request): Promise<Response> {
         ? 'wait'
         : null
     : null;
-  const rpcResult = await client.rpc<WidgetFocusActionRpcResult>('apply_widget_focus_action', {
+  const actionArgs = {
     p_user_id: device.user_id,
     p_device_id: device.id,
     p_binding_generation: hasOriginBindingGeneration
@@ -778,7 +785,6 @@ async function handleRequest(req: Request): Promise<Response> {
     p_action: action,
     p_task_id: requestedTaskId ?? null,
     p_wait_minutes: requestedWaitMinutes ?? null,
-    p_apply: true,
     p_focus_session_id: session.id,
     p_expected_updated_at: session.updated_at,
     p_next_session_state: actionResult.snapshot,
@@ -794,7 +800,12 @@ async function handleRequest(req: Request): Promise<Response> {
     p_task_patch_id: taskPatchId,
     p_task_patch_kind: taskPatchKind,
     p_task_patch_wait_minutes: taskPatchKind === 'wait' ? requestedWaitMinutes ?? null : null,
-  });
+  };
+  const rpcResult = instanceId === undefined
+    ? await client.rpc<WidgetFocusActionRpcResult>('apply_widget_focus_action', { ...actionArgs, p_apply: true })
+    : await client.rpc<WidgetFocusActionRpcResult>('apply_widget_focus_action_for_instance', {
+      ...actionArgs, p_instance_id: instanceId, p_activation_id: activationId ?? null,
+    });
   if (rpcResult.error) {
     console.error('[widget-focus-action] durable action RPC failed', rpcResult.error);
     return withSentryFailure(

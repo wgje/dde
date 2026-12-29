@@ -19,7 +19,10 @@ BEGIN
   IF NOT EXISTS (
     SELECT 1 FROM pg_proc
     WHERE oid = v_function
-      AND md5(prosrc) = 'e0d1375ac51960053cb2b62c66899c7f'
+      AND md5(prosrc) IN (
+        'e0d1375ac51960053cb2b62c66899c7f', -- owner history and sibling rotation
+        '296260a9f79796ba7becffb3fd8a2c53'  -- adds the instance activation fence
+      )
       AND prosrc LIKE '%v_sibling_promotion_eligible%'
       AND prosrc LIKE '%v_owner_changed%'
   ) THEN

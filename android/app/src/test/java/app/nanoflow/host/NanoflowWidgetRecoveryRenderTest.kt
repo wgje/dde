@@ -258,7 +258,7 @@ class NanoflowWidgetRecoveryRenderTest {
       acceptedPushToken = null,
     )
     fun summary(session: String) = WidgetSummaryResponse(
-      trustState = "verified", sourceState = "cloud-confirmed",
+      trustState = "verified", sourceState = "cloud-confirmed", summaryVersion = "summary-$session",
       focus = WidgetFocusSummary(active = true, valid = true, focusSessionId = session),
     )
     val first = store.beginAuthoritativeRefresh(id)
@@ -325,7 +325,7 @@ class NanoflowWidgetRecoveryRenderTest {
     val requests = mutableListOf<String?>()
     val repository = NanoflowWidgetRepository(context, store) { _, _, body ->
       requests += Json.parseToJsonElement(body).jsonObject["instanceId"]?.jsonPrimitive?.content
-      NanoflowWidgetRepository.HttpResponse(200, """{"trustState":"verified","sourceState":"cloud-confirmed"}""")
+      NanoflowWidgetRepository.HttpResponse(200, """{"trustState":"verified","sourceState":"cloud-confirmed","summaryVersion":"synthetic-version"}""")
     }
 
     assertNotNull(repository.refreshWidget(newId))

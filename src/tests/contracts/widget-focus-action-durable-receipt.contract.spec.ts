@@ -101,8 +101,10 @@ describe('widget focus action durable receipt candidate', () => {
       'const { receiptFocusSessionId, ...replay }',
       'if (requestedFocusSessionId && replay.ok === true)',
       'const inspectionSuccess =',
-      'const rpcResult = await client.rpc',
+      'const rpcResult = instanceId === undefined',
       'p_apply: true',
+      "'apply_widget_focus_action_for_instance'",
+      'p_activation_id: activationId ?? null',
     ]);
     expect(edge).not.toContain(".from('widget_focus_action_receipts')");
     expect(edge).not.toContain(".from('tasks')");

@@ -44,6 +44,21 @@ class NanoflowWidgetOwnerIdentityTest {
     assertEquals(listOf(ia, ib), finalA.instances.map { it.instanceId })
   }
 
+  @Test fun `commit persists an activation id only when it matches the final nonce`() {
+    val pending = selected(initial, a, ia, 100)
+    val nonce = assertNotNull(pending.pending).nonce
+    val mismatch = NanoflowWidgetOwnerIdentity.commit(pending, scope, nonce, a, ia, 103, id(999))
+    assertFalse(mismatch.accepted)
+    assertSame(pending, mismatch.state)
+
+    val committed = accepted(NanoflowWidgetOwnerIdentity.commit(pending, scope, nonce, a, ia, 103, nonce))
+    assertEquals(nonce, committed.lastCommitted?.activationId)
+    assertNull(committed.pending?.activationId)
+    val restored = assertNotNull(NanoflowWidgetOwnerIdentity.decode(NanoflowWidgetOwnerIdentity.encode(committed), scope))
+    assertEquals(nonce, restored.lastCommitted?.activationId)
+    assertNull(committed(selected(initial, a, ia, 110)).lastCommitted?.activationId)
+  }
+
   @Test fun `selecting an owner does not commit active binding`() {
     val state = selected(initial, a, ia, 100)
     assertNull(state.activeOwnerUserId)

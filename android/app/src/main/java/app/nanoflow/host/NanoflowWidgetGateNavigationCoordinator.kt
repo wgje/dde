@@ -159,7 +159,7 @@ internal class NanoflowWidgetGateNavigationCoordinator<Result>(
 
 internal object NanoflowWidgetGateNavigationProcessCoordinator {
   private val durableScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-  private val coordinator = NanoflowWidgetGateNavigationCoordinator<NavigationResult>(
+  private val coordinator = NanoflowWidgetGateNavigationCoordinator<NavigationResult?>(
     reportFailure = ::reportFailure,
   )
 
@@ -196,26 +196,29 @@ internal object NanoflowWidgetGateNavigationProcessCoordinator {
       coordinator.submit(
         appWidgetId = event.appWidgetId,
         delta = event.delta,
-        persist = {
+        persist = persist@ {
           val claimed = store.claimDurableReplayEvent(event)
             ?: throw IllegalStateException("Widget navigation replay owner or claim changed")
           try {
             val repository = NanoflowWidgetRepository(appContext)
-            val pageIndex = repository.shiftGatePage(claimed)
+            val committed = repository.shiftGatePage(claimed)
               ?: throw IllegalStateException("Widget navigation summary is unavailable")
+            val pageIndex = committed.pageIndex ?: return@persist null
             NavigationResult(repository, pageIndex)
           } catch (error: Throwable) {
             store.updateDurableReplayEvent(event.eventId, "failed", error.message ?: error.javaClass.simpleName)
             throw error
           }
         },
-        telemetry = { result ->
+        telemetry = telemetry@ { result ->
+          if (result == null) return@telemetry
           NanoflowWidgetTelemetry.info(
             eventName,
             mapOf("appWidgetId" to event.appWidgetId, "pageIndex" to result.pageIndex, "operationId" to event.operationId),
           )
         },
-        render = { result ->
+        render = render@ { result ->
+          if (result == null) return@render
           val appWidgetManager = AppWidgetManager.getInstance(appContext)
           NanoflowWidgetReceiver.renderAndApplyWidget(
             context = appContext,

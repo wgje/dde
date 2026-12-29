@@ -47,6 +47,7 @@ export type RegisterDeviceParams = {
   expectedBindingGeneration?: number | null;
   persistRuntimeBinding?: boolean;
   instance?: { id: string; hostInstanceId: string; sizeBucket: string };
+  activationId?: string;
   expectedOwnerUserId?: string | null;
 };
 
@@ -288,19 +289,7 @@ export class WidgetBootstrapProtocolClient {
   /**
    * 注册 Widget 设备绑定并返回宿主后续所需的只读 token / binding 元数据。
    */
-  async registerDevice(params: {
-    deviceId: string;
-    installationId: string;
-    deviceSecret: string;
-    platform: string;
-    pushToken?: string | null;
-    clientVersion?: string | null;
-    clientSurface?: string | null;
-    expectedBindingGeneration?: number | null;
-    persistRuntimeBinding?: boolean;
-    instance?: { id: string; hostInstanceId: string; sizeBucket: string };
-    expectedOwnerUserId?: string | null;
-  }): Promise<Result<WidgetRegisterResult, OperationError>> {
+  async registerDevice(params: RegisterDeviceParams): Promise<Result<WidgetRegisterResult, OperationError>> {
     if (!this.supabase.isConfigured) {
       return failure(ErrorCodes.OPERATION_FAILED, 'Supabase 未配置');
     }
@@ -454,6 +443,7 @@ export class WidgetBootstrapProtocolClient {
             action: 'redeem',
             ticketId: request.bootstrapTicketId,
             ticket: request.bootstrapTicket,
+            ...(request.uninstallFence ? { uninstallFence: true } : {}),
           },
           headers: {
             Authorization: `Bearer ${accessToken}`,
@@ -487,6 +477,7 @@ export class WidgetBootstrapProtocolClient {
         : {}),
       ...(capabilities ? { capabilities } : {}),
       instance: params.instance ?? null,
+      ...(params.activationId === undefined ? {} : { activationId: params.activationId }),
     };
   }
 
@@ -527,6 +518,7 @@ export class WidgetBootstrapProtocolClient {
       || typeof response.widgetToken !== 'string'
       || response.widgetToken.trim().length === 0
       || !this.isRegisterInstanceInScope(response.instance, expectedInstanceId)
+      || response.activationId !== params.activationId
     ) {
       return null;
     }
@@ -536,6 +528,7 @@ export class WidgetBootstrapProtocolClient {
       expiresAt: response.expiresAt,
       widgetToken: response.widgetToken,
       instanceId: expectedInstanceId,
+      ...(params.activationId === undefined ? {} : { activationId: params.activationId }),
     };
   }
 
@@ -670,6 +663,7 @@ export class WidgetBootstrapProtocolClient {
       clientVersion: request.clientVersion,
       clientSurface: request.clientVersion ? 'android-host' : null,
       persistRuntimeBinding: false,
+      ...(request.uninstallFence ? { activationId: request.bootstrapNonce } : {}),
       instance: {
         id: request.instanceId,
         hostInstanceId: request.hostInstanceId,
@@ -1016,6 +1010,8 @@ export class WidgetBootstrapProtocolClient {
       || response.installationId !== request.installationId
       || response.hostInstanceId !== request.hostInstanceId
       || response.bootstrapNonce !== request.bootstrapNonce
+      || (request.uninstallFence && response.activationId !== request.bootstrapNonce)
+      || (response.activationId !== undefined && response.activationId !== request.bootstrapNonce)
       || !instance
       || typeof instance !== 'object'
       || Array.isArray(instance)
@@ -1036,6 +1032,7 @@ export class WidgetBootstrapProtocolClient {
       expiresAt: response.expiresAt,
       widgetToken: response.widgetToken,
       instanceId: (instance as { id: string }).id,
+      ...(request.uninstallFence ? { activationId: request.bootstrapNonce } : {}),
     };
   }
 
@@ -1057,6 +1054,10 @@ export class WidgetBootstrapProtocolClient {
         widgetHostInstanceId: request.hostInstanceId,
         widgetBootstrapNonce: request.bootstrapNonce,
       });
+      if (request.uninstallFence) {
+        if (registerResult.activationId !== request.bootstrapNonce) return null;
+        callbackParams.set('widgetActivationId', registerResult.activationId);
+      }
       if (request.bootstrapPhase === 'register') {
         if (!ownerUserId) return null;
         callbackParams.set('widgetBootstrapPhase', 'register');

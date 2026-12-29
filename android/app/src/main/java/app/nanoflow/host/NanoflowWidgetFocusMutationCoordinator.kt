@@ -298,7 +298,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
       return NanoflowWidgetFocusMutationDelivery.ToastOnly(R.string.nanoflow_widget_focus_wait_menu_toast, NanoflowWidgetFocusReplayDisposition.CONFIRMED)
     }
     repository.settlePreviouslyAttemptedFocusAction(event)?.let { return it }
-    if (!repository.isFocusActionScopeCurrent(appWidgetId, event.focusSessionId)) {
+    if (!repository.isFocusActionScopeCurrent(appWidgetId, event.focusSessionId, event)) {
       return NanoflowWidgetFocusMutationDelivery.ToastOnly(R.string.nanoflow_widget_focus_promote_failed_toast)
     }
     if (focusAction == "promote-secondary") {
@@ -348,7 +348,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
       WidgetOptimisticResult.RejectedStale -> return noPublication
     }
 
-    val outcome = runRemote { repository.completeFrontFocusTask(appWidgetId, taskId, event.operationId, event.bindingGeneration, event.focusSessionId) }
+    val outcome = runRemote { repository.completeFrontFocusTask(appWidgetId, taskId, event.operationId, event.bindingGeneration, event.focusSessionId, event) }
     if (outcome == WidgetFocusRemoteOutcome.CONFIRMED) {
       refreshAfterNonOptimisticSuccess(context, repository, appWidgetId, optimisticSnapshot, generation)
       return refreshDelivery(R.string.nanoflow_widget_focus_complete_toast, "focus-complete-front")
@@ -382,7 +382,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     }
 
     val outcome = runRemote {
-      repository.suspendFrontFocusTask(appWidgetId, taskId, waitMinutes, event.operationId, event.bindingGeneration, event.focusSessionId)
+      repository.suspendFrontFocusTask(appWidgetId, taskId, waitMinutes, event.operationId, event.bindingGeneration, event.focusSessionId, event)
     }
     if (outcome == WidgetFocusRemoteOutcome.CONFIRMED) {
       refreshAfterNonOptimisticSuccess(context, repository, appWidgetId, optimisticSnapshot, generation)
@@ -450,7 +450,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     }
 
     val outcome = runRemote {
-      repository.promoteFocusSecondaryTask(appWidgetId, taskId, event.operationId, event.bindingGeneration, event.focusSessionId)
+      repository.promoteFocusSecondaryTask(appWidgetId, taskId, event.operationId, event.bindingGeneration, event.focusSessionId, event)
     }
     if (outcome == WidgetFocusRemoteOutcome.CONFIRMED) {
       refreshAfterNonOptimisticSuccess(

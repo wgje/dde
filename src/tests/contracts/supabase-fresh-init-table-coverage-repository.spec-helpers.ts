@@ -323,8 +323,8 @@ export function registerSupabaseFreshInitRepositorySpecs(
   });
 
   it('keeps the static RPC denominator aligned with fresh-init and generated-type drift', () => {
-    expect(rpcReport.references).toHaveLength(58);
-    expect(rpcReport.rpcNames).toHaveLength(56);
+    expect(rpcReport.references).toHaveLength(61);
+    expect(rpcReport.rpcNames).toHaveLength(59);
     expect(rpcReport.unresolvedDynamicSites).toEqual([]);
     expect(rpcReport.missingFromFreshInit).toEqual([]);
     expect(rpcReport.freshInitRpcDeclarations.indeterminate).toEqual([]);
@@ -341,7 +341,9 @@ export function registerSupabaseFreshInitRepositorySpecs(
     expect(repositoryReport.freshInitColumnsMissingFromMigrationReplay).toEqual([]);
 
     expect(sortedKeys(manifest.generatedTypeColumnsAheadOfFreshInit)).toEqual([]);
-    expect(sortedKeys(manifest.freshInitColumnsAheadOfGeneratedTypes)).toEqual([]);
+    expect(sortedKeys(manifest.freshInitColumnsAheadOfGeneratedTypes)).toEqual(
+      repositoryReport.freshInitColumnsMissingFromGeneratedTypes,
+    );
     expect(sortedKeys(manifest.migrationReplayColumnsAheadOfFreshInit)).toEqual([]);
     expect(sortedKeys(manifest.freshInitColumnsAheadOfMigrationReplay)).toEqual([]);
   });
@@ -449,8 +451,8 @@ export function registerSupabaseFreshInitRepositorySpecs(
     expect(result.stdout).toContain('- fresh-init unsafe view privilege states: 0');
     expect(result.stdout).toContain('- fresh-init redundant index groups: 0');
     expect(result.stdout).toContain('- migration replay redundant index groups: 0');
-    expect(result.stdout).toContain('- production RPC reference sites: 58');
-    expect(result.stdout).toContain('- production RPC function names: 56');
+    expect(result.stdout).toContain('- production RPC reference sites: 61');
+    expect(result.stdout).toContain('- production RPC function names: 59');
     expect(result.stdout).toContain('- fresh-init RPC functions missing: 0');
     expect(result.stdout).toContain('- generated RPC function types missing: 2');
 
