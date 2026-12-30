@@ -7,8 +7,20 @@ import android.util.SizeF
 import androidx.core.os.BundleCompat
 
 internal fun resolveNanoflowWidgetSizeBucket(options: Bundle, fallback: String? = null): String {
-  // The current renderer publishes one RemoteViews tree. Select a tier that fits every
-  // size the launcher can select, using the width and height from the same size entry.
+  // MIN_WIDTH/MIN_HEIGHT describe the size currently allocated by the launcher after
+  // placement and every resize callback. OPTION_APPWIDGET_SIZES enumerates all sizes
+  // the user may choose; taking its minimum would pin every modern widget to the
+  // smallest renderer even after the user enlarges it.
+  val width = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH)
+  val height = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT)
+  if (width > 0 && height > 0) {
+    return classifyWidgetSize(width.toFloat(), height.toFloat()).bucket
+  }
+
+  if (fallback != null) return fallback
+
+  // Only use the resizable-size catalogue when current bounds are unavailable. Its
+  // minimum remains the safe shared-view fallback for initial previews.
   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
     val sizes = BundleCompat.getParcelableArrayList(
       options, AppWidgetManager.OPTION_APPWIDGET_SIZES, SizeF::class.java,
@@ -19,10 +31,7 @@ internal fun resolveNanoflowWidgetSizeBucket(options: Bundle, fallback: String? 
       .minOrNull()?.let { return it.bucket }
   }
 
-  val width = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH)
-  val height = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT)
-  if (width <= 0 || height <= 0) return fallback ?: WidgetSizeTier.SMALL.bucket
-  return classifyWidgetSize(width.toFloat(), height.toFloat()).bucket
+  return WidgetSizeTier.SMALL.bucket
 }
 
 private fun classifyWidgetSize(width: Float, height: Float): WidgetSizeTier = when {

@@ -695,6 +695,7 @@ export interface WidgetRequestRateLimitUpdate {
 
 export interface WidgetNotifyEventRow {
   webhook_id: string;
+  semantic_event_id: string | null;
   user_id: string | null;
   source_table: string;
   event_type: string;
@@ -707,6 +708,7 @@ export interface WidgetNotifyEventRow {
 
 export interface WidgetNotifyEventInsert {
   webhook_id: string;
+  semantic_event_id?: string | null;
   event_type: string;
   source_table: string;
   user_id?: string | null;
@@ -716,6 +718,7 @@ export interface WidgetNotifyEventInsert {
 }
 
 export interface WidgetNotifyEventUpdate {
+  semantic_event_id?: string | null;
   user_id?: string | null;
   source_table?: string;
   event_type?: string;

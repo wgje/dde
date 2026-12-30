@@ -496,6 +496,22 @@ function dollarTagAt(source, index) {
   return source[index] === '$' && !/[\p{L}\p{N}\p{M}\p{Pc}$]$/u.test(source.slice(0, index))
     ? source.slice(index).match(/^\$[A-Za-z0-9_]*\$/)?.[0] || null : null;
 }
+function escapeStringStartAt(source, index) {
+  return (source[index] === 'E' || source[index] === 'e') && source[index + 1] === "'"
+    && !/[\p{L}\p{N}\p{M}\p{Pc}$]$/u.test(source.slice(0, index));
+}
+function escapeQuotedEnd(source, start) {
+  for (let index = start + 2; index < source.length; index += 1) {
+    if (source[index] === '\\') {
+      if (index + 1 >= source.length) return -1;
+      index += 1;
+    } else if (source[index] === "'") {
+      if (source[index + 1] === "'") index += 1;
+      else return index + 1;
+    }
+  }
+  return -1;
+}
 function quotedEnd(source, start, quote) {
   for (let index = start + 1; index < source.length; index += 1) {
     if (source[index] === quote && source[index + 1] === quote) index += 1;
@@ -531,8 +547,10 @@ function splitSqlStatements(source, filePath) {
       const end = blockCommentEnd(source, index);
       if (end < 0) throw new Error(`${filePath}: unterminated SQL block-comment`);
       index = end;
-    } else if ((source[index] === 'E' || source[index] === 'e') && source[index + 1] === "'") {
-      throw new Error(`${filePath}: unsupported SQL escape string`);
+    } else if (escapeStringStartAt(source, index)) {
+      const end = escapeQuotedEnd(source, index);
+      if (end < 0) throw new Error(`${filePath}: unterminated SQL escape string`);
+      index = end;
     } else if (source[index] === "'" || source[index] === '"') {
       const end = quotedEnd(source, index, source[index]);
       if (end < 0) throw new Error(`${filePath}: unterminated SQL quoted string`);
@@ -596,7 +614,13 @@ function maskProceduralLiteralsAndComments(source, maskQuotedIdentifiers = false
       index = end + dollar.length;
       continue;
     }
-    if ((source[index] === 'E' || source[index] === 'e') && source[index + 1] === "'") throw new Error('unsupported procedural escape string');
+    if (escapeStringStartAt(source, index)) {
+      const end = escapeQuotedEnd(source, index);
+      if (end < 0) throw new Error('unterminated procedural escape string');
+      blank(index, end);
+      index = end;
+      continue;
+    }
     if (source[index] === "'" || source[index] === '"') {
       const quote = source[index];
       const end = quotedEnd(source, index, quote);
@@ -695,6 +719,8 @@ const REVIEWED_DEFINITION_ONLY_DO_STATEMENT_SHA256 = new Set([
   'd03cc00f471b8695378bb20eab27ad1840cb0a4372cf03cba5900229f167013c',
   // 20261225180000: exact preimage-gated status and retry predicates for two fixed signatures.
   '4be1a5f4e33d9377d624a36a0eb603cecc475dc17f503c5afeacafbbc9fe0723',
+  // 20261225110000: byte-identical fresh-init copy of the reviewed Black Box ACK function convergence guard.
+  'f02f6c0c50fcaa833e0821cc595b79063d69a2fee82a60e84f7ea15205dd1a3f',
 ]);
 function analyzeDoBody(body, required, state, certainty) {
   const identifierSource = maskProceduralLiteralsAndComments(body);

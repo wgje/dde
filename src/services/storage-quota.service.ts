@@ -73,6 +73,12 @@ export interface CleanableItem {
   safe: boolean;
 }
 
+export interface StorageQuotaCleanupResult {
+  cleaned: number;
+  freedBytes: number;
+  failed: number;
+}
+
 @Injectable({
   providedIn: 'root'
 })
@@ -111,6 +117,7 @@ export class StorageQuotaService implements OnDestroy {
   /** 是否已初始化 */
   private initialized = false;
   private destroyed = false;
+  private lastCleanupFailure: unknown = null;
 
   /**
    * 初始化配额监控
@@ -284,13 +291,15 @@ export class StorageQuotaService implements OnDestroy {
   /**
    * 清理指定的可清理项目
    */
-  cleanItems(items: CleanableItem[]): { cleaned: number; freedBytes: number } {
+  cleanItems(items: CleanableItem[]): StorageQuotaCleanupResult {
     if (this.destroyed) {
-      return { cleaned: 0, freedBytes: 0 };
+      return { cleaned: 0, freedBytes: 0, failed: 0 };
     }
 
     let cleaned = 0;
     let freedBytes = 0;
+    let failed = 0;
+    this.lastCleanupFailure = null;
 
     for (const item of items) {
       if (this.destroyed) {
@@ -305,6 +314,10 @@ export class StorageQuotaService implements OnDestroy {
         }
         // IndexedDB 清理由 data-integrity 服务处理
       } catch (error) {
+        if (this.lastCleanupFailure === null) {
+          this.lastCleanupFailure = error;
+        }
+        failed++;
         this.logger.warn(`清理失败: ${item.key}`, error);
       }
     }
@@ -317,31 +330,43 @@ export class StorageQuotaService implements OnDestroy {
       }
     }
 
-    return { cleaned, freedBytes };
+    return { cleaned, freedBytes, failed };
   }
 
   /**
    * 紧急清理：仅清理安全的缓存项
    * 在配额接近溢出时自动执行
    */
-  emergencyCleanup(): { cleaned: number; freedBytes: number } {
+  emergencyCleanup(): StorageQuotaCleanupResult {
     if (this.destroyed) {
-      return { cleaned: 0, freedBytes: 0 };
+      return { cleaned: 0, freedBytes: 0, failed: 0 };
+    }
+
+    const items = this.getCleanableItems().filter(item => item.safe);
+    if (items.length === 0) {
+      this.logger.info('存储配额紧急清理无候选');
+      return { cleaned: 0, freedBytes: 0, failed: 0 };
     }
 
     this.logger.warn('执行紧急存储清理');
-
-    const items = this.getCleanableItems().filter(item => item.safe);
     const result = this.cleanItems(items);
 
-    this.sentryLazyLoader.captureException(
-      new Error('存储配额紧急清理已执行'),
-      {
-        emergencyCleanup: true,
-        cleaned: result.cleaned,
-        freedBytes: result.freedBytes,
-      }
-    );
+    if (result.failed > 0) {
+      this.sentryLazyLoader.captureException(
+        this.lastCleanupFailure ?? new Error('存储配额紧急清理失败'),
+        {
+          cleanupFailure: true,
+          cleaned: result.cleaned,
+          freedBytes: result.freedBytes,
+          failed: result.failed,
+          tags: {
+            operation: 'storage.emergency_cleanup',
+            eventType: 'persistence_failure',
+          },
+          fingerprint: ['storage-quota', 'emergency-cleanup-failure'],
+        }
+      );
+    }
 
     return result;
   }
@@ -467,18 +492,15 @@ export class StorageQuotaService implements OnDestroy {
         );
       }
 
-      this.sentryLazyLoader.captureException(
-        new Error('存储配额达到危险阈值'),
-        {
-          originStorageUsed: report.originStorageUsed,
-          originStorageQuota: report.originStorageQuota,
-          originStorageLevel: report.originStorageLevel,
-          localStorageUsed: report.localStorageUsed,
-          localStorageLevel: report.localStorageLevel,
-          indexedDBUsed: report.indexedDBUsed,
-          indexedDBLevel: report.indexedDBLevel,
-        }
-      );
+      this.logger.warn('存储配额达到危险阈值', {
+        originStorageUsed: report.originStorageUsed,
+        originStorageQuota: report.originStorageQuota,
+        originStorageLevel: report.originStorageLevel,
+        localStorageUsed: report.localStorageUsed,
+        localStorageLevel: report.localStorageLevel,
+        indexedDBUsed: report.indexedDBUsed,
+        indexedDBLevel: report.indexedDBLevel,
+      });
     } else if (report.localStorageLevel === 'warning'
       || report.indexedDBLevel === 'warning'
       || report.originStorageLevel === 'warning') {

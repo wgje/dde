@@ -243,3 +243,9 @@ The cleanup Edge Function treats cleanup_logs checkpoint persistence as required
 Owner-scoped dead-letter storage now supports an independent `focus-conflict-archive:<owner>` record in the existing queue-backup IndexedDB object store. An archive entry preserves the complete `DeadLetterItem`, action/item SHA-256 digests, the exact owner/session identity, the remote Focus session readback and `readAt`, with decision `keep-remote-preserve-local`. It is not an ACK, synced receipt, or cursor advancement.
 
 Archive and dead-letter records are changed with a compare-and-write readwrite transaction and readback. Same-identity/same-payload archive is idempotent; same identity with different payload is rejected. Owner/fence loss, transaction failure, mirror failure, or unknown readback keeps the source dead letter visible. Owner restore filters only exact archived material and never treats an unavailable archive lookup as proof that a source may be discarded.
+
+## Widget notification identities (2026-12-29 candidate)
+
+`public.widget_notify_events.webhook_id` remains the transport-level idempotency key and preserves the original PWA-direct or database-outbox UUID. The additive nullable `semantic_event_id` is a partial-unique cross-channel claim used only for equivalent Focus lifecycle notifications. Its current format is `widget-focus-v1:<owner>:<session>:<start|end>`; non-lifecycle events and legacy rows remain `NULL` and continue to use transport identity.
+
+The column is compatible with the deployed Edge revision before it is populated: the new migration must be applied before the Edge writer that uses it. No historical row is rewritten, deleted, or assigned a guessed semantic key. The Android dirty-push dedupe accepts any non-empty event identity up to 256 characters, so this change does not require an APK update or a UUID-only client assumption.

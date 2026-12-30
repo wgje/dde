@@ -2126,15 +2126,66 @@ export type Database = {
         }
         Relationships: []
       }
+      widget_focus_action_receipt_resolutions: {
+        Row: {
+          classification: string
+          device_id: string
+          evidence: Json
+          evidence_digest: string
+          operation_id: string
+          reason: string
+          resolution_version: number
+          resolved_at: string
+          resolved_response: Json
+          resolver_version: number
+        }
+        Insert: {
+          classification: string
+          device_id: string
+          evidence: Json
+          evidence_digest: string
+          operation_id: string
+          reason: string
+          resolution_version: number
+          resolved_at: string
+          resolved_response: Json
+          resolver_version?: number
+        }
+        Update: {
+          classification?: string
+          device_id?: string
+          evidence?: Json
+          evidence_digest?: string
+          operation_id?: string
+          reason?: string
+          resolution_version?: number
+          resolved_at?: string
+          resolved_response?: Json
+          resolver_version?: number
+        }
+        Relationships: [
+          {
+            foreignKeyName: "widget_focus_action_receipt_resolut_device_id_operation_id_fkey"
+            columns: ["device_id", "operation_id"]
+            isOneToOne: false
+            referencedRelation: "widget_focus_action_receipts"
+            referencedColumns: ["device_id", "operation_id"]
+          },
+        ]
+      }
       widget_focus_action_receipts: {
         Row: {
           action: string
+          action_result: Json | null
           binding_generation: number
           canonical_response: Json
           created_at: string
           device_id: string
           expires_at: string
+          failure_stage: string | null
           focus_session_id: string
+          focus_updated_at: string | null
+          next_session_state: Json | null
           operation_id: string
           payload_digest: string
           status: string
@@ -2142,18 +2193,23 @@ export type Database = {
           task_patch_base_updated_at: string | null
           task_patch_id: string | null
           task_patch_kind: string | null
+          task_patch_updated_at: string | null
           task_patch_wait_minutes: number | null
           user_id: string
           wait_minutes: number | null
         }
         Insert: {
           action: string
+          action_result?: Json | null
           binding_generation: number
           canonical_response: Json
           created_at?: string
           device_id: string
           expires_at?: string
+          failure_stage?: string | null
           focus_session_id: string
+          focus_updated_at?: string | null
+          next_session_state?: Json | null
           operation_id: string
           payload_digest: string
           status?: string
@@ -2161,18 +2217,23 @@ export type Database = {
           task_patch_base_updated_at?: string | null
           task_patch_id?: string | null
           task_patch_kind?: string | null
+          task_patch_updated_at?: string | null
           task_patch_wait_minutes?: number | null
           user_id: string
           wait_minutes?: number | null
         }
         Update: {
           action?: string
+          action_result?: Json | null
           binding_generation?: number
           canonical_response?: Json
           created_at?: string
           device_id?: string
           expires_at?: string
+          failure_stage?: string | null
           focus_session_id?: string
+          focus_updated_at?: string | null
+          next_session_state?: Json | null
           operation_id?: string
           payload_digest?: string
           status?: string
@@ -2180,6 +2241,7 @@ export type Database = {
           task_patch_base_updated_at?: string | null
           task_patch_id?: string | null
           task_patch_kind?: string | null
+          task_patch_updated_at?: string | null
           task_patch_wait_minutes?: number | null
           user_id?: string
           wait_minutes?: number | null
@@ -2438,6 +2500,7 @@ export type Database = {
           event_type: string
           last_status: string
           processed_at: string
+          semantic_event_id: string | null
           source_table: string
           summary_cursor: string | null
           updated_at: string
@@ -2450,6 +2513,7 @@ export type Database = {
           event_type: string
           last_status?: string
           processed_at?: string
+          semantic_event_id?: string | null
           source_table: string
           summary_cursor?: string | null
           updated_at?: string
@@ -2462,6 +2526,7 @@ export type Database = {
           event_type?: string
           last_status?: string
           processed_at?: string
+          semantic_event_id?: string | null
           source_table?: string
           summary_cursor?: string | null
           updated_at?: string

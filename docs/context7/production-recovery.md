@@ -304,3 +304,9 @@ preview providers for every real Gate mount must remain memory-only.
 - 平板 root ADB（`-d0`）：登录 tap `(1387,1369)` → modal；email tap `(1515,901)` + synthetic input 后 modal 保持 >60s；注入文字错序，精确输入 NOTPASS，focus/text presence 稳定；取消 tap `(1308,1215)` 一次 → modal 消失，Gate 1/3 相同，URL/tab 不变，无业务动作。不宣称生产登录或 Native ACTIVE。
 - 收敛（CURRENT，未部署）：testdeploy 重试 5094 files/0 violations/exit0；contracts r5 157/1544 exit0；矩阵 r2 exit1（browser 209 files 10 segments 全过、node 1086 仅前 4 segments、shared 04 两失败→42 segments skip），不得称全矩阵通过。
 - 修复与风险：runner 805>800 已压至 800、boundary 3/3 green；storage identity fixture 改 `createdAt` 后 integration 8 green；`beforeunload` 年龄过滤未确认（归档证据真实丢失风险），pr133 本批根修、node 待 freeze 重跑；auth 最终不调用 `startRelogin`，只 `authCoord.authError.set(null)`（37 绿）；storage 的 RED 操作 `git checkout` 覆盖未提交改动，root 已存 47 dirty 到 `tmp/root-candidate-safety-20261215`（设备/用户数据未动），正从 06:37 TEMP + session diff 重建，重建 bytes 非原字节、不得标原 hash 相同；typecheck r8 OOM exit134 保留，r9 4GB exit0 但执行中切版，freeze 后重跑；生产 d6e3cde3/08427428 5 success，候选未部署。
+
+## Android widget completion retry boundary (2026-12-29 candidate)
+
+A thrown widget bootstrap completion is treated as transient only while the captured owner, initialized session, generation and exact durable pending request remain current. The shell may retry with bounded exponential backoff from 1 second up to 30 seconds for at most six attempts; each retry rechecks all identity/request fences before dispatch.
+
+A new pending request, owner/session change, teardown or stale generation cancels the timer without deleting the durable ticket. A later explicit failure clears the transient retry banner instead of leaving a stale “正在自动重试” message. Exhaustion leaves the original request available for reload recovery and reports a refresh action; it never converts transport failure into a successful binding or removes the ticket.

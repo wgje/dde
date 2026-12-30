@@ -1374,6 +1374,11 @@
       "version": "20261217040000",
       "name": "task_metadata_null_equivalence",
       "reason": "Applied to production after the frozen 254-row ledger snapshot; refresh ledger evidence in a separate release receipt after readback."
+    },
+    {
+      "version": "20261229020000",
+      "name": "widget_notify_semantic_dedupe",
+      "reason": "Pending coordinated widget-notify semantic dedupe release recorded in scripts/migration-dry-run-manifest.json; exact local source SHA-256 5ae1a8d1a7d3457b045f3d12a3d096af82aece8fcbb3bf568f89dcaff907ce7f is absent from the frozen 269-row hosted ledger snapshot."
     }
   ],
   "selectedDecember7ForwardDeployment": {

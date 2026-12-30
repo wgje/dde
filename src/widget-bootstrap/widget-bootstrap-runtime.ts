@@ -117,6 +117,7 @@ export async function createWidgetBootstrapRuntime(
       warningToast: (title, message) => {
         warningMessage.set(message ? `${title}：${message}` : title);
       },
+      clearWarning: () => warningMessage.set(null),
     });
 
     const runtime: WidgetBootstrapRuntime = {

@@ -2,6 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 const ts = require('typescript');
 
 const RUNTIME_SOURCE_ROOTS = [
@@ -1957,6 +1958,40 @@ function extractUnsafeViewPrivileges(states) {
     ));
 }
 
+// These hosted migrations add the archived Focus receipt table and its extra columns.
+// Include them in static replay only. The active Supabase migration inventory stays unchanged.
+function readArchivedFocusReceiptReplay(root, initSource) {
+  const aliases = JSON.parse(fs.readFileSync(path.join(root, 'scripts/migration-version-alias-manifest.json'), 'utf8'));
+  const ledger = JSON.parse(fs.readFileSync(path.join(root, 'scripts/migration-ledger-snapshot.json'), 'utf8'));
+  const versions = ['20261217132257', '20261218063352'];
+  return versions.map(version => {
+    const entries = aliases.productionOnly.filter(entry => entry.version === version);
+    const digests = ledger.statementDigests.filter(entry => entry.version === version);
+    const [entry] = entries;
+    const [digest] = digests;
+    if (ledger.projectRef !== aliases.expectedProjectRef || entries.length !== 1 || digests.length !== 1
+      || entry.name !== digest.name || digest.statement_count !== 1
+      || digest.joined_lf_sha256 !== entry.statementSha256) {
+      throw new Error('Archived Focus receipt replay has no exact hosted ledger identity: ' + version);
+    }
+    const filename = version + '_' + entry.name + '.sql';
+    const archivePath = 'supabase/migrations/archive/remote-ledger-widget-focus-20261225/' + filename;
+    if (!/^[0-9A-Za-z_]+\.sql$/.test(filename) || archivePath !== entry.archivePath) {
+      throw new Error('Archived Focus receipt replay path mismatch: ' + version);
+    }
+    const bytes = fs.readFileSync(path.join(root, archivePath));
+    if (createHash('sha256').update(bytes).digest('hex') !== entry.statementSha256) {
+      throw new Error('Archived Focus receipt replay byte mismatch: ' + version);
+    }
+    const source = bytes.toString('utf8');
+    const appendix = '-- BEGIN ' + filename + '\n' + source.trimEnd() + '\n-- END ' + filename;
+    if (initSource.split(appendix).length !== 2) {
+      throw new Error('Archived Focus receipt replay is not copied verbatim into fresh-init: ' + version);
+    }
+    return { filename, source };
+  });
+}
+
 function analyzeRepositorySchemaCoverage(root) {
   const generatedTypesPath = path.join(root, 'src', 'types', 'supabase.ts');
   const generatedTypesSource = fs.readFileSync(generatedTypesPath, 'utf8');
@@ -2000,13 +2035,20 @@ function analyzeRepositorySchemaCoverage(root) {
 
   const migrationTables = new Set();
   const migrationSources = [];
+  const initPath = path.join(root, 'scripts', 'init-supabase.sql');
+  const initSource = fs.readFileSync(initPath, 'utf8');
   const migrationsPath = path.join(root, 'supabase', 'migrations');
   const migrationFiles = fs.readdirSync(migrationsPath, { withFileTypes: true })
     .filter(entry => entry.isFile() && entry.name.endsWith('.sql'))
-    .map(entry => path.join(migrationsPath, entry.name))
-    .sort();
-  for (const migrationPath of migrationFiles) {
-    const migrationSource = fs.readFileSync(migrationPath, 'utf8');
+    .map(entry => ({ filename: entry.name, source: fs.readFileSync(path.join(migrationsPath, entry.name), 'utf8') }));
+  for (const migration of readArchivedFocusReceiptReplay(root, initSource)) {
+    if (migrationFiles.some(({ filename }) => filename.slice(0, 14) === migration.filename.slice(0, 14))) {
+      throw new Error('Archived Focus receipt migration is also present in active replay: ' + migration.filename);
+    }
+    migrationFiles.push(migration);
+  }
+  migrationFiles.sort((left, right) => left.filename < right.filename ? -1 : Number(left.filename > right.filename));
+  for (const { source: migrationSource } of migrationFiles) {
     migrationSources.push(migrationSource);
     applyEventsToSet(
       migrationTables,
@@ -2020,8 +2062,6 @@ function analyzeRepositorySchemaCoverage(root) {
     migrationReplaySource,
   );
 
-  const initPath = path.join(root, 'scripts', 'init-supabase.sql');
-  const initSource = fs.readFileSync(initPath, 'utf8');
   const freshInitTableColumns = extractPublicTableColumns(initSource);
   const freshInitNotNullColumns = extractPublicNotNullColumns(initSource);
   const freshInitRequiredInsertColumns = extractPublicRequiredInsertColumns(initSource);

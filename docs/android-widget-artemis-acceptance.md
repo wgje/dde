@@ -270,7 +270,7 @@ Get-FileHash D:/Tools/artemis-local/<本轮证据目录>/<本轮文件名>.json 
 ### 2. 绑定测试账号
 
 1. 只在 NanoFlow 应用/TWA 中用测试账号登录。密码、token 和回调 URL 不进入报告，也不发送给 ARTEMIS。
-2. 从本轮新实例点按一次，等待宿主启动 NanoFlow。生产 `0.1.2 / code 3` 使用单阶段注册，应核对 `widget-register`、原生回调和摘要刷新。两阶段候选另行核对短期 bootstrap ticket、Web 会话校验 owner context、原生固定 owner/nonce、register ticket、原子注册、回调和摘要刷新。
+2. 从本轮新实例点按一次，等待宿主启动 NanoFlow。当前候选使用两阶段回跳：先核对短期 bootstrap ticket、Web 会话校验 owner context、原生固定 owner/nonce，再核对 register ticket、原子注册、原生回调和摘要刷新。任何中间阶段失败都必须保留现场，不能以最终页面出现就推断两阶段均成功。
 3. 返回桌面，等待一轮刷新，不要连续点按或在等待时删除组件。失败时保留现场，记录时间、实例标记、可见文案和当前测试账号。
 4. 绑定通过必须同时具备：组件不再显示 `Widget 尚未连接`/`等待绑定`；实例、owner、nonce 映射可读回；摘要或明确的已连接状态可见；启动 URL 不含长期 secret 或 push token。
 5. 没有 FCM token 时也应完成绑定。推送只影响刷新速度，不能成为首次绑定前置条件。
@@ -286,6 +286,8 @@ Get-FileHash D:/Tools/artemis-local/<本轮证据目录>/<本轮文件名>.json 
 | Focus/Dock | 点一个允许的槽位动作 | task/entry 与实例一致，其他实例不串状态 |
 | 手动刷新 | 点刷新入口一次 | 记录前后摘要和时间；HTTP 200 单独不足以证明业务成功 |
 | 尺寸 | 将本轮实例横向或纵向拉伸一次 | 布局按实际尺寸调整，无旧尺寸空白/裁切；随后读回摘要 |
+
+FCM dirty push 是刷新小组件的数据信号，不负责创建 `NotificationChannel` 或可见系统通知。验收必须核对 `widget_push_dirty_delivered → WidgetPushSignalWorker → widget_refresh_started → widget_refresh_succeeded` 和最终摘要；没有通知栏记录是预期行为。`dock-created` 条目是虚拟 Focus 实体，只应核对 `sourceBlackBoxEntryId` 指向同 owner 的 `black_box_entries`，不能要求 `tasks` 表存在同 ID 行。
 
 用 `adb shell` 发起不带凭据的 HTTPS 探测，确认页面和 Supabase 域名都能收到响应，再以本轮实例的认证请求检查实际业务连通。离线显示与离线写入分别验收。离线显示依次记录在线摘要、断网后的缓存以及恢复联网后的远端摘要。离线写入仅使用合成任务，核对待同步记录、联网后的服务端回执与最终状态，只允许一次业务效果。通过 `finally` 恢复网络原状态并重新探测两个域名。
 
@@ -787,3 +789,10 @@ ARTEMIS Pro 轨迹 `7f00fd4c-3454-46e4-ad3d-0540e69fad00` 识别了组件，但�
 - The new RPC retains SECURITY DEFINER, an empty search_path and execution restricted to postgres/service_role. HTTP schema-cache visibility, the two consuming Edge deployments and native ACTIVE/summary/offline acceptance are separate remaining gates.
 - Resumed direct Cloudflare identity and Supabase migration reads succeed. ARTEMIS again reports required 5/5 ready, helper v6/protocol2, working screenshot/hierarchy and scrcpy/FFmpeg. No device mutation was performed by this diagnostic.
 - Full deploy test run r8 exited 1: its failing segment reports 6 failed / 612 passed. Focused reproduction of those six scenarios reports 2 failed / 4 passed, with other tests skipped by the name filter. Both results are preserved; neither is a final source-frozen green gate.
+
+### 2026-12-30 平板主空间与缩放复验
+
+- 平板重连后，主空间 ADB 在 ARTEMIS 配置的 5038 端口恢复。诊断 5/5 通过，辅助组件 v6、截图、界面层级、FFmpeg 和 scrcpy 可用。系统读回 NanoFlow 实例 420，Launcher 显示专注任务、完成和等待按钮。
+- 该实例此前已在调试签名候选上通过从 Launcher 创建、两阶段绑定、首份摘要、主任务切换、等待同步、离线单次结算、方向切换和重启恢复。历史回执见 [平板验收记录](/D:/Tools/artemis-local/widget-fresh-device-20261230/final-results.json)。其中可见通知为独立观察项，FCM 的数据消息以实际摘要刷新验收。
+- 两次 ARTEMIS Pro 缩放复验均因模型调用超时结束。Trace 为 `0742720d-95a7-4b3f-a4ed-7d2326fe1f85` 和 `adb76a44-561d-4603-ba95-17a989b9fc27`。仍待确认实际拖动后 Launcher 边界和 provider 尺寸均发生变化。手机与双设备时延尚未实测，正式签名候选尚未装机复验。
+- 本轮启用 FCM 的调试候选已在主空间保数据覆盖安装，设备读回 SHA-256 为 `30426543F40DF98331A61D98289A432D0F97CA3669D0F82CD1D2795EC1001A0C`，实例 420 仍显示原摘要。ARTEMIS 点「等待」后展开预设，随后在原生桌面选择「15分」。测试账号只读核验得到一条 `completed` 的 `wait-front` 回执，等待值 15，随后原生日志记录收到 Focus 推送并以 HTTP 200 刷新云端摘要。原包及安装读回见 [装机证据](/D:/Tools/artemis-local/widget-candidate-install-20261230-095338)。本次使用当前调试 APK 和线上既有 Web、Edge 与数据库。

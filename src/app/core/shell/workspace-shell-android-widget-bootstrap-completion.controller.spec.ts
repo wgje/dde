@@ -42,6 +42,8 @@ function createController(
   const settleBootstrapState = vi.fn();
   const warn = vi.fn();
   const warningToast = vi.fn();
+  const onRetryableException = vi.fn();
+  const clearWarning = vi.fn();
   const controller = new WorkspaceShellAndroidWidgetBootstrapCompletionController({
     completeAndroidBootstrap,
     currentUserId: () => currentUserId,
@@ -50,6 +52,8 @@ function createController(
     settleBootstrapState,
     warn,
     warningToast,
+    onRetryableException,
+    clearWarning,
     ...overrides,
   });
 
@@ -66,6 +70,8 @@ function createController(
     settleBootstrapState,
     warn,
     warningToast,
+    onRetryableException,
+    clearWarning,
   };
 }
 
@@ -101,6 +107,7 @@ describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
     const {
       completeAndroidBootstrap,
       controller,
+      clearWarning,
       navigateToCallback,
       settleBootstrapState,
     } = createController();
@@ -113,6 +120,7 @@ describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
     expect(controller.isInFlight()).toBe(false);
     expect(settleBootstrapState).not.toHaveBeenCalled();
     expect(navigateToCallback).toHaveBeenCalledWith(callback);
+    expect(clearWarning).toHaveBeenCalledTimes(1);
   });
 
   it('keeps the durable request while the verified callback waits for a user gesture', async () => {
@@ -203,9 +211,11 @@ describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
     const {
       completeAndroidBootstrap,
       controller,
+      onRetryableException,
       navigateToCallback,
       settleBootstrapState,
       warn,
+      warningToast,
     } = createController();
     completeAndroidBootstrap.mockRejectedValue(completionError);
 
@@ -218,6 +228,11 @@ describe('WorkspaceShellAndroidWidgetBootstrapCompletionController', () => {
       error: completionError,
       hostInstanceId: '42',
     });
+    expect(warningToast).toHaveBeenCalledWith(
+      '小组件初始化暂未完成',
+      '正在自动重试；仍失败时请刷新页面',
+    );
+    expect(onRetryableException).toHaveBeenCalledWith(BOOTSTRAP_REQUEST);
   });
 
   it('drops a completion result when the authenticated user changes', async () => {

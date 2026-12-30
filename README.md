@@ -735,9 +735,11 @@ npm run validate-env:prod      # 生产环境变量校验
 新设备更新步骤：
 
 1. 先部署最新 Web，并确认 `/.well-known/assetlinks.json` 对应的是当前 release 包名和证书指纹。
-2. 再安装或覆盖更新 Android TWA 壳；`versionCode 3` 用于确保设备会把它识别为新版本而不是同版本覆盖失败。
+2. 再安装或覆盖更新 Android TWA 壳。正式发布应使用与上一版兼容的签名，并提高 `versionCode`。
 3. 如果设备是 Xiaomi / MIUI，安装后执行 `npm run android:miui:init -- -DeviceSerial <serial>`，把 Chrome 与 `app.nanoflow.twa` 的 appops / 后台运行基线恢复到已验证配置。
 4. 首次打开宿主时，优先从桌面图标进入一次，让最新 TWA 启动链、bootstrap 参数与线上 Web 版本重新对齐。
+
+构建前由本机受控环境或 CI 注入 NANOFLOW_RELEASE_STORE_FILE、NANOFLOW_RELEASE_STORE_PASSWORD、NANOFLOW_RELEASE_KEY_ALIAS 和 NANOFLOW_RELEASE_KEY_PASSWORD。四项均未配置时，只能构建未签名产物。证书指纹须与站点 assetlinks.json 对应，签名材料留在仓库外。
 
 推荐直接按下面的 PowerShell / ADB 流程执行：
 
@@ -750,15 +752,20 @@ adb -s <serial> shell dumpsys package app.nanoflow.twa |
   Select-String -Pattern 'versionName|versionCode|lastUpdateTime' |
   Out-String -Width 240
 
-# 3) 构建并通过 ADB 覆盖安装最新 debug 宿主
+# 3) 在受控签名环境构建并验证 release 宿主；调试包只用于本机预验收
+# 仓库不提交 keystore。若产物尚未签名，必须用与线上 assetlinks.json 匹配的
+# release 证书签名，再执行 apksigner verify --print-certs <signed-release.apk>。
 Push-Location android
-.\gradlew.bat :app:installDebug
+.\gradlew.bat :app:assembleRelease
 Pop-Location
 
-# 4) Xiaomi / MIUI 设备建议补一遍已验证基线
+# 4) release 签名、包名和证书指纹核对通过后，才通过 ADB 覆盖安装
+adb -s <serial> install -r <signed-release.apk>
+
+# 5) Xiaomi / MIUI 设备建议补一遍已验证基线
 npm run android:miui:init -- -DeviceSerial <serial>
 
-# 5) 更新后再次验证版本
+# 6) 更新后再次验证版本
 adb -s <serial> shell dumpsys package app.nanoflow.twa |
   Select-String -Pattern 'versionName|versionCode|lastUpdateTime' |
   Out-String -Width 240
@@ -767,7 +774,7 @@ adb -s <serial> shell dumpsys package app.nanoflow.twa |
 说明：
 
 - 如果只有一台设备连接，也建议保留 `-s <serial>`，避免后续多设备调试时误装到别的手机。
-- 第 4 步只对 Xiaomi / MIUI 设备推荐；非 MIUI 设备可以跳过。
+- 第 5 步只对 Xiaomi / MIUI 设备推荐；非 MIUI 设备可以跳过。
 - 当前仓库这轮更新完成后，验证结果应看到 `versionCode=3` 与 `versionName=0.1.2`。
 
 更细的 Android 壳接入、bootstrap 回调协议和验真边界，见上面的 Android 专项文档。
