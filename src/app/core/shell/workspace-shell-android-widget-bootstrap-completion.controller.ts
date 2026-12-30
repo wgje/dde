@@ -10,6 +10,10 @@ export const WIDGET_BOOTSTRAP_TICKET_INVALID_NOTICE = {
   title: '绑定请求已失效',
   detail: '请从桌面重新打开 NanoFlow 小组件',
 } as const;
+export const WIDGET_BOOTSTRAP_RETRY_NOTICE = {
+  title: '小组件初始化暂未完成',
+  detail: '正在自动重试；仍失败时请刷新页面',
+} as const;
 
 export type WorkspaceShellAndroidWidgetBootstrapCompleteResult =
   | { ok: true; value: AndroidWidgetBootstrapCallbackResult }
@@ -26,6 +30,10 @@ export interface WorkspaceShellAndroidWidgetBootstrapCompletionControllerOptions
   settleBootstrapState: () => void;
   warn: (message: string, context?: unknown) => void;
   warningToast: (title: string, message: string) => void;
+  /** Schedules a bounded, backoff retry for a transient completion exception. */
+  onRetryableException?: (request: AndroidWidgetBootstrapRequest) => void;
+  /** Clears a transient retry notice once completion succeeds, when the host supports it. */
+  clearWarning?: () => void;
 }
 
 export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
@@ -50,10 +58,12 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
       try {
         result = await this.options.completeAndroidBootstrap(bootstrapRequest);
       } catch (error) {
-        this.safeWarn('Android widget bootstrap 完成异常', {
+        this.handleCompletionException(
           error,
-          hostInstanceId: bootstrapRequest.hostInstanceId,
-        });
+          bootstrapRequest,
+          completionUserId,
+          sessionInitializedAtStart,
+        );
         return;
       }
 
@@ -68,6 +78,7 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
       }
 
       if (!result.ok) {
+        this.safeClearWarning();
         // An unconfirmed ticket may already have a server receipt. Preserve the
         // owner-bound request for reload and defer automatic retries in this page.
         const canResume = result.error.code === ErrorCodes.WIDGET_BOOTSTRAP_OUTCOME_UNKNOWN
@@ -84,6 +95,7 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
         return;
       }
 
+      this.safeClearWarning();
       // Keep the owner-bound durable request across the callback handoff. A dispatched
       // location assignment can still be silently blocked by Chrome, so only an explicit
       // dismiss, expiry/owner mismatch, or trusted next-phase capture may clear it. A page
@@ -93,6 +105,32 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
     } finally {
       this.inFlight = false;
     }
+  }
+
+  private handleCompletionException(
+    error: unknown,
+    bootstrapRequest: AndroidWidgetBootstrapRequest,
+    completionUserId: string | null,
+    sessionInitializedAtStart: boolean,
+  ): void {
+    if (!this.isCompletionScopeCurrent(completionUserId, sessionInitializedAtStart)) {
+      this.safeWarn('忽略陈旧的 Android widget bootstrap 完成异常', {
+        hostInstanceId: bootstrapRequest.hostInstanceId,
+        completionUserId,
+        currentUserId: this.options.currentUserId(),
+        sessionInitialized: this.options.isSessionInitialized(),
+      });
+      return;
+    }
+    this.safeWarn('Android widget bootstrap 完成异常', {
+      error,
+      hostInstanceId: bootstrapRequest.hostInstanceId,
+    });
+    this.safeWarningToast(
+      WIDGET_BOOTSTRAP_RETRY_NOTICE.title,
+      WIDGET_BOOTSTRAP_RETRY_NOTICE.detail,
+    );
+    this.safeRetry(bootstrapRequest);
   }
 
   private showFailure(code: string, canResume: boolean): void {
@@ -160,6 +198,22 @@ export class WorkspaceShellAndroidWidgetBootstrapCompletionController {
       }
     } catch {
       // Completion cleanup must not depend on observability sinks.
+    }
+  }
+
+  private safeRetry(bootstrapRequest: AndroidWidgetBootstrapRequest): void {
+    try {
+      this.options.onRetryableException?.(bootstrapRequest);
+    } catch {
+      // Retry scheduling is best-effort; the durable request remains for reload recovery.
+    }
+  }
+
+  private safeClearWarning(): void {
+    try {
+      this.options.clearWarning?.();
+    } catch {
+      // A stale transient notice must not block the successful callback handoff.
     }
   }
 

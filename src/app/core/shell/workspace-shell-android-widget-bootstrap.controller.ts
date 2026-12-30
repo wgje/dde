@@ -30,6 +30,8 @@ export interface WorkspaceShellAndroidWidgetBootstrapControllerOptions {
   routeUrl?: () => string | null;
   warn: (message: string, context?: unknown) => void;
   warningToast: (title: string, message: string) => void;
+  onRetryableException?: (request: AndroidWidgetBootstrapRequest) => void;
+  clearWarning?: () => void;
   completionController?: Pick<
     WorkspaceShellAndroidWidgetBootstrapCompletionController,
     'complete' | 'isInFlight'
@@ -79,6 +81,8 @@ export class WorkspaceShellAndroidWidgetBootstrapController {
         settleBootstrapState: () => this.captureController.clearCompletedBootstrapState(),
         warn: options.warn,
         warningToast: options.warningToast,
+        onRetryableException: options.onRetryableException,
+        clearWarning: options.clearWarning,
       });
   }
 

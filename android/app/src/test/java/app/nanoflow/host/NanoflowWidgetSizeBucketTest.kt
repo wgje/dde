@@ -19,17 +19,27 @@ class NanoflowWidgetSizeBucketTest {
     assertEquals("4x3", resolveNanoflowWidgetSizeBucket(legacyOptions(220, 200)))
   }
 
-  @Test fun `the orientation with less space limits a shared view without combining axes`() {
+  @Test fun `current dimensions win over the resizable options on android 12`() {
     val options = legacyOptions(360, 300)
     options.putParcelableArrayList(
       AppWidgetManager.OPTION_APPWIDGET_SIZES, arrayListOf(SizeF(190f, 300f), SizeF(360f, 125f)),
     )
-    assertEquals("2x2", resolveNanoflowWidgetSizeBucket(options, fallback = "4x3"))
+    assertEquals("4x3", resolveNanoflowWidgetSizeBucket(options, fallback = "2x2"))
 
     options.putParcelableArrayList(
       AppWidgetManager.OPTION_APPWIDGET_SIZES, arrayListOf(SizeF(250f, 124f), SizeF(320f, 260f)),
     )
-    assertEquals("4x2", resolveNanoflowWidgetSizeBucket(options))
+    assertEquals("4x3", resolveNanoflowWidgetSizeBucket(options))
+  }
+
+  @Test fun `resizable options remain a conservative fallback when current bounds are absent`() {
+    val options = Bundle().apply {
+      putParcelableArrayList(
+        AppWidgetManager.OPTION_APPWIDGET_SIZES,
+        arrayListOf(SizeF(190f, 300f), SizeF(360f, 125f)),
+      )
+    }
+    assertEquals("2x2", resolveNanoflowWidgetSizeBucket(options))
   }
 
   @Test fun `incomplete launcher bounds preserve the last size`() {

@@ -44,6 +44,7 @@ import {
   isCommittedActiveFocusChange,
   type WidgetNotifySource,
 } from './focus-hint-payload.ts';
+import { buildFocusSemanticEventId } from './semantic-event-id.ts';
 
 type DatabaseWebhookEventType = 'INSERT' | 'UPDATE' | 'DELETE';
 type AllowedWidgetNotifyTable = 'focus_sessions' | 'black_box_entries' | 'tasks' | 'projects';
@@ -75,6 +76,8 @@ interface DatabaseWebhookPayload {
 }
 
 interface WidgetNotifyEventRow {
+  webhook_id?: string | null;
+  semantic_event_id?: string | null;
   last_status?: string | null;
   updated_at?: string | null;
 }
@@ -101,9 +104,15 @@ interface WidgetDeviceRow {
 }
 
 type BeginNotifyEventResult =
-  | { kind: 'created'; claimUpdatedAt: string; acceptedBindings?: ReadonlySet<string> }
-  | { kind: 'duplicate' }
-  | { kind: 'retry-later'; retryAfterSeconds: number };
+  | {
+    kind: 'created';
+    claimWebhookId: string;
+    deliveryEventId: string;
+    claimUpdatedAt: string;
+    acceptedBindings?: ReadonlySet<string>;
+  }
+  | { kind: 'duplicate'; deliveryEventId: string }
+  | { kind: 'retry-later'; deliveryEventId: string; retryAfterSeconds: number };
 
 const ALLOWED_TABLES = new Set<AllowedWidgetNotifyTable>([
   'focus_sessions',
@@ -113,6 +122,7 @@ const ALLOWED_TABLES = new Set<AllowedWidgetNotifyTable>([
 ]);
 
 const NOTIFY_WINDOW_SECONDS = 10;
+const SEMANTIC_RECEIPT_HEADER = 'X-NanoFlow-Widget-Semantic-Receipt';
 // 关键状态变更（专注会话、项目软删 / 归档）对小组件语义至关重要，即使处于 10s 节流窗口
 // 内也必须放行，避免「结束专注后立即开启新专注」这类场景被前一条 black_box_entries
 // 事件把 last_notified_at 压到窗口里，从而吞掉 focus_sessions 的 INSERT / UPDATE。
@@ -263,6 +273,27 @@ function normalizeDatabaseWebhookPayload(value: unknown): DatabaseWebhookPayload
   };
 }
 
+type DirectFocusCommitState = 'committed' | 'not-committed' | 'state-check-failed';
+
+async function readDirectFocusCommitState(
+  client: ReturnType<typeof createServiceRoleClient>,
+  userId: string,
+  focusSessionId: string,
+  focusActive: boolean,
+): Promise<DirectFocusCommitState> {
+  const { data, error } = await client
+    .from('focus_sessions')
+    .select('ended_at')
+    .eq('id', focusSessionId)
+    .eq('user_id', userId)
+    .maybeSingle();
+
+  if (error) return 'state-check-failed';
+  if (!isPlainObject(data)) return 'not-committed';
+
+  if (focusActive) return data.ended_at === null ? 'committed' : 'not-committed';
+  return asNonEmptyText(data.ended_at, 128) ? 'committed' : 'not-committed';
+}
 function extractSummaryCursor(payload: DatabaseWebhookPayload): string | null {
   const candidates = [
     payload.record?.updated_at,
@@ -290,6 +321,7 @@ function hasConfiguredPushProvider(): boolean {
 async function beginNotifyEvent(
   client: ReturnType<typeof createServiceRoleClient>,
   webhookId: string,
+  semanticEventId: string | null,
   payload: DatabaseWebhookPayload,
   summaryCursor: string | null,
   durableDispatch: boolean,
@@ -298,6 +330,7 @@ async function beginNotifyEvent(
     .from('widget_notify_events')
     .insert({
       webhook_id: webhookId,
+      semantic_event_id: semanticEventId,
       source_table: payload.table,
       event_type: payload.type,
       summary_cursor: summaryCursor,
@@ -305,21 +338,53 @@ async function beginNotifyEvent(
     }).select('updated_at').single();
 
   if (!error) {
-    return { kind: 'created', claimUpdatedAt: requireNotifyClaimTime(inserted) };
+    return {
+      kind: 'created',
+      claimWebhookId: webhookId,
+      deliveryEventId: semanticEventId ?? webhookId,
+      claimUpdatedAt: requireNotifyClaimTime(inserted),
+    };
   }
 
   if (error.code === '23505') {
-    const { data: existingData, error: existingError } = await client
+    const selectColumns = durableDispatch
+      ? 'webhook_id,semantic_event_id,last_status,updated_at,accepted_device_bindings'
+      : 'webhook_id,semantic_event_id,last_status,updated_at';
+
+    // Transport idempotency wins when an insert conflicts with both primary and
+    // semantic uniqueness. Otherwise a reused event id could be bound to another
+    // transport's semantic row and finish/reclaim the wrong receipt.
+    let existingData: unknown = null;
+    const { data: transportData, error: transportLookupError } = await client
       .from('widget_notify_events')
-      .select(durableDispatch ? 'last_status, updated_at, accepted_device_bindings' : 'last_status, updated_at')
+      .select(selectColumns)
       .eq('webhook_id', webhookId)
       .maybeSingle();
+    if (transportLookupError) {
+      throw new Error(`load existing widget_notify_event failed: ${transportLookupError.message}`);
+    }
+    const transportHasExistingRow = isPlainObject(transportData);
+    existingData = transportData;
 
-    if (existingError) {
-      throw new Error(`load existing widget_notify_event failed: ${existingError.message}`);
+    if (!transportHasExistingRow && semanticEventId) {
+      const { data, error: semanticLookupError } = await client
+        .from('widget_notify_events')
+        .select(selectColumns)
+        .eq('semantic_event_id', semanticEventId)
+        .maybeSingle();
+      if (semanticLookupError) {
+        throw new Error(`load semantic widget_notify_event failed: ${semanticLookupError.message}`);
+      }
+      existingData = data;
     }
 
     const existing = isPlainObject(existingData) ? existingData as WidgetNotifyEventRow : null;
+    const claimWebhookId = asNonEmptyText(existing?.webhook_id, 256) ?? webhookId;
+    // A transport retry must never inherit a conflicting semantic identity from a
+    // different receipt. Only a semantic-only conflict may bind the incoming key.
+    const canonicalSemanticEventId = asNonEmptyText(existing?.semantic_event_id, 256)
+      ?? (transportHasExistingRow ? null : semanticEventId);
+    const deliveryEventId = canonicalSemanticEventId ?? claimWebhookId;
     const existingStatus = existing?.last_status ?? null;
     const existingUpdatedAt = typeof existing?.updated_at === 'string' ? existing.updated_at : null;
     const existingUpdatedAtMs = typeof existing?.updated_at === 'string'
@@ -336,10 +401,10 @@ async function beginNotifyEvent(
         1,
         Math.ceil((STALE_PROCESSING_RECLAIM_MS - (Date.now() - existingUpdatedAtMs)) / 1000),
       );
-      return { kind: 'retry-later', retryAfterSeconds };
+      return { kind: 'retry-later', deliveryEventId, retryAfterSeconds };
     }
     if (!canReclaim || !existingStatus || !existingUpdatedAt) {
-      return { kind: 'duplicate' };
+      return { kind: 'duplicate', deliveryEventId };
     }
 
     const nowIso = new Date().toISOString();
@@ -347,6 +412,7 @@ async function beginNotifyEvent(
       .from('widget_notify_events')
       .update({
         user_id: null,
+        semantic_event_id: canonicalSemanticEventId,
         source_table: payload.table,
         event_type: payload.type,
         summary_cursor: summaryCursor,
@@ -354,7 +420,7 @@ async function beginNotifyEvent(
         processed_at: nowIso,
         updated_at: nowIso,
       })
-      .eq('webhook_id', webhookId)
+      .eq('webhook_id', claimWebhookId)
       .eq('last_status', existingStatus)
       .eq('updated_at', existingUpdatedAt)
       .select('updated_at')
@@ -367,15 +433,16 @@ async function beginNotifyEvent(
     return reclaimedRow
       ? {
         kind: 'created',
+        claimWebhookId,
+        deliveryEventId,
         claimUpdatedAt: requireNotifyClaimTime(reclaimedRow),
         acceptedBindings: durableDispatch ? readAcceptedDeviceBindings(existingData) : undefined,
       }
-      : { kind: 'retry-later', retryAfterSeconds: 1 };
+      : { kind: 'retry-later', deliveryEventId, retryAfterSeconds: 1 };
   }
 
   throw new Error(`beginNotifyEvent failed: ${error.message}`);
 }
-
 function requireNotifyClaimTime(row: unknown): string {
   if (!isPlainObject(row) || typeof row.updated_at !== 'string' || !row.updated_at) {
     throw new Error('Widget notify claim did not return its update timestamp');
@@ -822,6 +889,29 @@ serveWithSentry('widget-notify', async (req) => {
         return jsonResponse({ error: 'Direct notify payload invalid', code: 'INVALID_PAYLOAD' }, responseHeaders, 400);
       }
 
+      const commitState = await readDirectFocusCommitState(
+        client,
+        authResult.userId,
+        focusSessionId,
+        focusActiveRaw,
+      );
+      if (commitState !== 'committed') {
+        const reason = commitState === 'state-check-failed'
+          ? 'focus-state-check-failed'
+          : 'focus-not-committed';
+        logWidgetEvent('widget_push_dirty_dropped', {
+          userId: authResult.userId,
+          webhookId: directWebhookId,
+          reason,
+          extra: { source: 'direct-notify-focus-preflight' },
+        });
+        return jsonResponse({
+          status: 'deferred',
+          reason,
+          webhookId: directWebhookId,
+        }, responseHeaders, 202);
+      }
+
       // 合成一个与 DB trigger 等价的 UPDATE 形 payload。ended_at 的口径：active=true 时视为 null，
       // active=false 时填入 updatedAt 作为结束时刻——与 focus_sessions 的真实列语义一致，
       // 下游 extractFocusHint / resolveUserId 均能复用现成逻辑。
@@ -866,26 +956,37 @@ serveWithSentry('widget-notify', async (req) => {
 
   const summaryCursor = extractSummaryCursor(payload);
   const durableDispatch = notifySource === 'committed-db-webhook' && !usesStandardWebhookHeaders && payload.durable_dispatch;
-  const beginResult = await beginNotifyEvent(client, webhookId, payload, summaryCursor, durableDispatch);
+  const semanticEventId = buildFocusSemanticEventId(notifySource, payload);
+  const beginResult = await beginNotifyEvent(client, webhookId, semanticEventId, payload, summaryCursor, durableDispatch);
+  if (durableDispatch && semanticEventId && beginResult.deliveryEventId === semanticEventId) {
+    responseHeaders[SEMANTIC_RECEIPT_HEADER] = semanticEventId;
+  }
   if (beginResult.kind === 'retry-later') {
     return jsonResponse({
       status: 'processing',
       reason: 'event-in-progress',
       webhookId,
+      deliveryEventId: beginResult.deliveryEventId,
       retryAfterSeconds: beginResult.retryAfterSeconds,
     }, responseHeaders, 409, { 'Retry-After': String(beginResult.retryAfterSeconds) });
   }
   if (beginResult.kind === 'duplicate') {
-    return jsonResponse({ status: 'duplicate', webhookId }, responseHeaders, 200);
+    return jsonResponse({
+      status: 'duplicate',
+      webhookId,
+      deliveryEventId: beginResult.deliveryEventId,
+    }, responseHeaders, 200);
   }
 
+  const eventWebhookId = beginResult.claimWebhookId;
+  const deliveryEventId = beginResult.deliveryEventId;
   let userId: string | null = null;
   try {
     // directNotify 路径：JWT 已经 authoritative 地给出 user_id，跳过 resolveUserId 的额外 DB 查询，
     // 节省一跳；非 directNotify 仍走原路径（从 webhook payload 反查）。
     userId = directNotifyUserId ?? await resolveUserId(client, payload);
     if (!userId) {
-      await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'skipped-no-user', null, summaryCursor);
+      await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'skipped-no-user', null, summaryCursor);
       logWidgetEvent('widget_push_dirty_dropped', { webhookId, reason: 'no-user' });
       return jsonResponse({ status: 'skipped', reason: 'no-user', webhookId }, responseHeaders, 202);
     }
@@ -894,7 +995,7 @@ serveWithSentry('widget-notify', async (req) => {
     const nowIso = new Date().toISOString();
     const devices = await loadActiveAndroidDevices(client, userId);
     if (devices.length === 0) {
-      await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'skipped-no-devices', userId, summaryCursor);
+      await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'skipped-no-devices', userId, summaryCursor);
       logWidgetEvent('widget_push_dirty_dropped', { userId, webhookId, reason: 'no-active-android-devices' });
       return jsonResponse({
         status: 'skipped',
@@ -921,7 +1022,7 @@ serveWithSentry('widget-notify', async (req) => {
       const suppressedReasons = [...new Set(
         suppressedDecisions.map(({ decision }) => decision.reason ?? (decision.widgetEnabled ? 'push-disabled' : 'widget-disabled')),
       )];
-      await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'skipped-disabled', userId, summaryCursor);
+      await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'skipped-disabled', userId, summaryCursor);
       logWidgetEvent('widget_push_dirty_dropped', {
         userId,
         webhookId,
@@ -945,7 +1046,7 @@ serveWithSentry('widget-notify', async (req) => {
     const remainingDevices = eligibleDevices.filter(device => !previousAcceptances?.has(deviceBindingKey(device)));
     const alreadyAcceptedCount = eligibleDevices.length - remainingDevices.length;
     if (remainingDevices.length === 0) {
-      await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'accepted-fanout', userId, summaryCursor);
+      await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'accepted-fanout', userId, summaryCursor);
       return jsonResponse({
         status: 'accepted', deliveryMode: 'fcm-v1', webhookId,
         eligibleDeviceCount: eligibleDevices.length, successCount: alreadyAcceptedCount, failureCount: 0,
@@ -959,7 +1060,7 @@ serveWithSentry('widget-notify', async (req) => {
     const throttleRow = throttleBypass ? null : await loadNotifyThrottle(client, userId);
     const nowMs = Date.now();
     if (!throttleBypass && isWithinNotifyWindow(throttleRow?.last_notified_at, nowMs)) {
-      await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'throttled', userId, summaryCursor);
+      await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'throttled', userId, summaryCursor);
       logWidgetEvent('widget_push_dirty_dropped', {
         userId,
         webhookId,
@@ -975,7 +1076,7 @@ serveWithSentry('widget-notify', async (req) => {
     }
 
     if (!hasConfiguredPushProvider()) {
-      await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'provider-unavailable', userId, summaryCursor);
+      await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'provider-unavailable', userId, summaryCursor);
       logWidgetEvent('widget_push_dirty_dropped', { userId, webhookId, reason: 'push-provider-unavailable' });
       return jsonResponse({
         status: 'skipped',
@@ -990,7 +1091,7 @@ serveWithSentry('widget-notify', async (req) => {
     const notifyUserScopeKey = await sha256Hex(`widget-notify-user:${userId}`);
     if (limits.notifyUserPerMinute === 0) {
       await finishNotifyEvent(
-        client, webhookId, beginResult.claimUpdatedAt, durableDispatch ? 'quota-disabled' : 'rate-limited', userId, summaryCursor,
+        client, eventWebhookId, beginResult.claimUpdatedAt, durableDispatch ? 'quota-disabled' : 'rate-limited', userId, summaryCursor,
       );
       logWidgetEvent('widget_push_dirty_dropped', { userId, webhookId, reason: 'notify-rate-limited', extra: { scope: 'user-zero' } });
       return jsonResponse({
@@ -1010,7 +1111,7 @@ serveWithSentry('widget-notify', async (req) => {
     );
     if (!notifyUserLimitResult.allowed) {
       await finishNotifyEvent(
-        client, webhookId, beginResult.claimUpdatedAt, durableDispatch ? 'rate-deferred' : 'rate-limited', userId, summaryCursor,
+        client, eventWebhookId, beginResult.claimUpdatedAt, durableDispatch ? 'rate-deferred' : 'rate-limited', userId, summaryCursor,
       );
       logWidgetEvent('widget_push_dirty_dropped', { userId, webhookId, reason: 'notify-rate-limited', extra: { scope: 'user', retryable: durableDispatch } });
       return jsonResponse({
@@ -1026,7 +1127,7 @@ serveWithSentry('widget-notify', async (req) => {
       const ip = getClientIp(req);
       const notifyIpScopeKey = await sha256Hex(`widget-notify:${ip}`);
       if (limits.notifyIpPerMinute === 0) {
-        await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'rate-limited', userId, summaryCursor);
+        await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'rate-limited', userId, summaryCursor);
         logWidgetEvent('widget_push_dirty_dropped', { userId, webhookId, reason: 'notify-rate-limited', extra: { scope: 'ip-zero' } });
         return jsonResponse({
           status: 'skipped',
@@ -1045,7 +1146,7 @@ serveWithSentry('widget-notify', async (req) => {
         limits.blockSeconds,
       );
       if (!ipLimitResult.allowed) {
-        await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'rate-limited', userId, summaryCursor);
+        await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'rate-limited', userId, summaryCursor);
         logWidgetEvent('widget_push_dirty_dropped', { userId, webhookId, reason: 'notify-rate-limited', extra: { scope: 'ip' } });
         return jsonResponse({
           status: 'skipped',
@@ -1062,13 +1163,13 @@ serveWithSentry('widget-notify', async (req) => {
       notifyThrottleClaim = await claimNotifyThrottle(
         client,
         userId,
-        webhookId,
+        eventWebhookId,
         summaryCursor,
         nowIso,
         throttleRow,
       );
       if (notifyThrottleClaim.kind === 'throttled') {
-        await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'throttled', userId, summaryCursor);
+        await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'throttled', userId, summaryCursor);
         logWidgetEvent('widget_push_dirty_dropped', {
           userId,
           webhookId,
@@ -1093,8 +1194,8 @@ serveWithSentry('widget-notify', async (req) => {
         hasClientEmail: Boolean(Deno.env.get('FCM_CLIENT_EMAIL')?.trim()),
         hasPrivateKey: Boolean(Deno.env.get('FCM_PRIVATE_KEY')?.trim()),
       };
-      await releaseNotifyThrottleBestEffort(client, userId, webhookId, notifyThrottleClaim);
-      await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'accepted-dry-run', userId, summaryCursor);
+      await releaseNotifyThrottleBestEffort(client, userId, eventWebhookId, notifyThrottleClaim);
+      await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'accepted-dry-run', userId, summaryCursor);
       logWidgetEvent('widget_push_dirty_sent', {
         userId,
         webhookId,
@@ -1118,13 +1219,13 @@ serveWithSentry('widget-notify', async (req) => {
     try {
       accessToken = await getFcmAccessToken(serviceAccount, providerSignal);
     } catch (tokenError) {
-      await releaseNotifyThrottleBestEffort(client, userId, webhookId, notifyThrottleClaim);
+      await releaseNotifyThrottleBestEffort(client, userId, eventWebhookId, notifyThrottleClaim);
       const retryable = tokenError instanceof FcmOAuthTokenError ? tokenError.retryable : true;
       const oauthStatusCode = tokenError instanceof FcmOAuthTokenError ? tokenError.statusCode : null;
       const retryAfterSeconds = retryable ? 15 : 0;
       await finishNotifyEvent(
         client,
-        webhookId,
+        eventWebhookId,
         beginResult.claimUpdatedAt,
         retryable ? 'provider-unavailable' : 'fanout-failed',
         userId,
@@ -1162,7 +1263,7 @@ serveWithSentry('widget-notify', async (req) => {
       const focusHintForDevice = buildFocusHintPayload({
         source: notifySource,
         payload,
-        eventId: webhookId,
+        eventId: deliveryEventId,
         deviceId: device.id,
         bindingGeneration: device.binding_generation,
       });
@@ -1172,7 +1273,7 @@ serveWithSentry('widget-notify', async (req) => {
         deviceToken: device.push_token as string,
         signal: providerSignal,
         data: {
-          webhookId,
+          webhookId: deliveryEventId,
           type: 'widget_dirty',
           table: payload.table,
           eventType: payload.type,
@@ -1264,16 +1365,16 @@ serveWithSentry('widget-notify', async (req) => {
         : 'fanout-failed';
     if (notifyThrottleClaim) {
       if (anySuccess && !retryableProviderFailure) {
-        await commitNotifyThrottleBestEffort(client, userId, webhookId, summaryCursor, notifyThrottleClaim, new Date().toISOString());
+        await commitNotifyThrottleBestEffort(client, userId, eventWebhookId, summaryCursor, notifyThrottleClaim, new Date().toISOString());
       } else {
-        await releaseNotifyThrottleBestEffort(client, userId, webhookId, notifyThrottleClaim);
+        await releaseNotifyThrottleBestEffort(client, userId, eventWebhookId, notifyThrottleClaim);
       }
     }
     // Keep at most six batches of provider acceptances. A process crash before this commit can still cause a resend.
     const acceptedBindings = durableDispatch && newlyAccepted.length > 0
       ? Array.from(new Set([...(previousAcceptances ?? []), ...newlyAccepted])).slice(-6 * WIDGET_NOTIFY_DEVICE_LIMIT)
       : undefined;
-    await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, finalStatus, userId, summaryCursor, acceptedBindings);
+    await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, finalStatus, userId, summaryCursor, acceptedBindings);
 
     if (anySuccess && !retryableProviderFailure) {
       logWidgetEvent('widget_push_dirty_sent', {
@@ -1343,7 +1444,7 @@ serveWithSentry('widget-notify', async (req) => {
       return jsonResponse({ status: 'processing', reason: 'attempt-superseded', webhookId }, responseHeaders, 409);
     }
     try {
-      await finishNotifyEvent(client, webhookId, beginResult.claimUpdatedAt, 'internal-error', userId, summaryCursor);
+      await finishNotifyEvent(client, eventWebhookId, beginResult.claimUpdatedAt, 'internal-error', userId, summaryCursor);
     } catch (finishError) {
       console.error('widget-notify failed-state persist failed', {
         webhookId,

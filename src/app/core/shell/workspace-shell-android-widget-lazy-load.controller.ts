@@ -19,6 +19,18 @@ import { AUTH_CONFIG } from '../../../config/auth.config';
 import { WIDGET_BOOTSTRAP_TICKET_INVALID_NOTICE } from './workspace-shell-android-widget-bootstrap-completion.controller';
 
 const MAX_CALLBACK_TIMER_MS = 2_147_483_647;
+const BOOTSTRAP_RETRY_BASE_DELAY_MS = 1_000;
+const BOOTSTRAP_RETRY_MAX_DELAY_MS = 30_000;
+const BOOTSTRAP_RETRY_MAX_ATTEMPTS = 6;
+
+interface BootstrapCompletionRetry {
+  request: AndroidWidgetBootstrapRequest;
+  ownerUserId: string;
+  generation: number;
+  attempts: number;
+  exhausted: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
 
 type AndroidWidgetBootstrapCompleteResult =
   | { ok: true; value: AndroidWidgetBootstrapCallbackResult }
@@ -47,6 +59,7 @@ export interface WorkspaceShellAndroidWidgetLazyLoadControllerOptions {
   /** Live route source; guards deferred startup-query cleanup against stale queued syncs. */
   routeUrl?: () => string | null;
   warningToast: (title: string, message: string) => void;
+  clearWarning?: () => void;
 }
 
 export class WorkspaceShellAndroidWidgetLazyLoadController {
@@ -58,6 +71,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
   private completionRequest: AndroidWidgetBootstrapRequest | null = null;
   private manualCallbackScope: { request: AndroidWidgetBootstrapRequest; ownerUserId: string } | null = null;
   private callbackExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+  private completionRetry: BootstrapCompletionRetry | null = null;
   private captureMutationActive = false;
   private tornDown = false;
 
@@ -100,6 +114,11 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       },
       warningToast: (title, message) => {
         if (this.canPublishCompletion()) this.options.warningToast(title, message);
+      },
+      onRetryableException: request => this.scheduleCompletionRetry(request),
+      clearWarning: () => {
+        this.resetCompletionRetry();
+        this.safeClearTransientWarning();
       },
     });
 
@@ -148,6 +167,12 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
 
   syncProcessing(): void {
     if (this.tornDown) return;
+    const pendingRequest = this.options.pendingBootstrap();
+    const retry = this.completionRetry;
+    if (retry && (!pendingRequest || !this.matchesCompletionRetry(retry, pendingRequest, currentWidgetBootstrapAttempt()))) {
+      this.resetCompletionRetry();
+      this.safeClearTransientWarning();
+    }
     this.hasCurrentManualCallback();
     this.processing.sync();
   }
@@ -156,12 +181,15 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
     bootstrapRequest: AndroidWidgetBootstrapRequest,
     generation = currentWidgetBootstrapAttempt(),
   ): Promise<void> {
+    const retry = this.completionRetry;
     if (
       this.tornDown
       || !isWidgetBootstrapAttemptCurrent(generation)
       || this.bootstrap.isInFlight()
       || this.bootstrap.isAwaitingCallback(bootstrapRequest)
       || !this.isBootstrapIdentityReady()
+      || (retry && this.matchesCompletionRetry(retry, bootstrapRequest, generation)
+        && (retry.timer !== undefined || retry.exhausted))
     ) {
       return Promise.resolve();
     }
@@ -177,6 +205,74 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
       this.completionRequest = null;
       if (shouldContinue) this.syncProcessing();
     });
+  }
+
+  private scheduleCompletionRetry(request: AndroidWidgetBootstrapRequest): void {
+    const generation = this.completionGeneration;
+    const ownerUserId = this.options.currentUserId();
+    if (this.tornDown || generation === null || !isWidgetBootstrapAttemptCurrent(generation)
+      || !ownerUserId || !this.isBootstrapIdentityReady()) return;
+    const pendingRequest = this.options.pendingBootstrap();
+    if (!pendingRequest || !this.sameRequest(pendingRequest, request)) return;
+    let retry = this.completionRetry;
+    if (!retry || !this.matchesCompletionRetry(retry, request, generation)) {
+      this.resetCompletionRetry();
+      retry = { request, ownerUserId, generation, attempts: 0, exhausted: false };
+      this.completionRetry = retry;
+    }
+    if (retry.timer !== undefined || retry.exhausted) return;
+    if (retry.attempts >= BOOTSTRAP_RETRY_MAX_ATTEMPTS) {
+      retry.exhausted = true;
+      this.options.warningToast('小组件初始化失败', '自动重试未成功，请刷新页面继续');
+      return;
+    }
+    const scheduledRetry = retry;
+    const delay = Math.min(
+      BOOTSTRAP_RETRY_BASE_DELAY_MS * (2 ** scheduledRetry.attempts),
+      BOOTSTRAP_RETRY_MAX_DELAY_MS,
+    );
+    scheduledRetry.attempts += 1;
+    scheduledRetry.timer = setTimeout(() => {
+      if (this.completionRetry !== scheduledRetry) return;
+      scheduledRetry.timer = undefined;
+      const currentRequest = this.options.pendingBootstrap();
+      if (
+        this.tornDown
+        || !this.isBootstrapIdentityReady()
+        || !currentRequest
+        || !this.matchesCompletionRetry(scheduledRetry, currentRequest, currentWidgetBootstrapAttempt())
+      ) {
+        // This retry owns the transient notice. Clear stale retry state and the
+        // notice together when its owner or durable request is no longer current.
+        this.resetCompletionRetry();
+        this.safeClearTransientWarning();
+        return;
+      }
+      this.syncProcessing();
+    }, delay);
+  }
+
+  private matchesCompletionRetry(
+    retry: BootstrapCompletionRetry,
+    request: AndroidWidgetBootstrapRequest,
+    generation: number,
+  ): boolean {
+    return retry.generation === generation
+      && retry.ownerUserId === this.options.currentUserId()
+      && this.sameRequest(retry.request, request);
+  }
+
+  private safeClearTransientWarning(): void {
+    try {
+      this.options.clearWarning?.();
+    } catch {
+      // Retry cleanup must not depend on the optional warning surface.
+    }
+  }
+  private resetCompletionRetry(): void {
+    const timer = this.completionRetry?.timer;
+    if (timer !== undefined) clearTimeout(timer);
+    this.completionRetry = null;
   }
 
   continueManualCallback(): void {
@@ -196,6 +292,7 @@ export class WorkspaceShellAndroidWidgetLazyLoadController {
 
   teardown(): void {
     this.tornDown = true;
+    this.resetCompletionRetry();
     this.hasCurrentManualCallback();
   }
 

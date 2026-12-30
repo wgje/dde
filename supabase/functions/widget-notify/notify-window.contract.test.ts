@@ -32,6 +32,16 @@ async function signedRequest(eventId: string, payload: unknown): Promise<Request
   });
 }
 
+function directNotifyRequest(body: Record<string, unknown>, token = 'fixture-user-token'): Request {
+  return new Request('https://widget-fixture.invalid/widget-notify', {
+    method: 'POST',
+    body: JSON.stringify(body),
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    },
+  });
+}
 Deno.test('widget-notify delivers a committed Focus revision inside a task notification window', async () => {
   const keyPair = await crypto.subtle.generateKey({
     name: 'RSASSA-PKCS1-v1_5',
@@ -58,16 +68,39 @@ Deno.test('widget-notify delivers a committed Focus revision inside a task notif
   const originalServe = Deno.serve;
   const originalFetch = globalThis.fetch;
   const notifications: Array<Record<string, string>> = [];
-  const receipts = new Map<string, { last_status: string; updated_at: string }>();
+  const receipts = new Map<string, {
+    webhook_id: string;
+    semantic_event_id: string | null;
+    last_status: string;
+    updated_at: string;
+  }>();
+  const semanticReceipts = new Map<string, string>();
+  let focusSessionRow: Record<string, unknown> | null = null;
+  let focusSessionQueryError: { code: string; message: string } | null = null;
+  let focusSessionQueries = 0;
   let lastNotifiedAt: string | null = null;
   let allowUser = true;
   let rateChecks = 0;
   let notifyUserPerMinute = 120;
+  let oauthFailureStatus: number | null = null;
+  let failNextFcmAuthorization = false;
   let unexpectedRequest: string | undefined;
   const routes: Record<string, (request: Request, url: URL) => Response | Promise<Response>> = {
     '/rest/v1/app_config': (_request, url) => Response.json({
       value: url.searchParams.get('key') === 'eq.widget_capabilities' ? { pushAllowed: true } : { notifyUserPerMinute },
     }),
+    '/auth/v1/user': () => Response.json({ id: ownerId }),
+    '/rest/v1/focus_sessions': (_request, url) => {
+      focusSessionQueries += 1;
+      if (focusSessionQueryError) return Response.json(focusSessionQueryError, { status: 503 });
+      const id = url.searchParams.get('id')?.slice(3) ?? '';
+      const userId = url.searchParams.get('user_id')?.slice(3) ?? '';
+      return Response.json(
+        focusSessionRow && focusSessionRow['id'] === id && focusSessionRow['user_id'] === userId
+          ? focusSessionRow
+          : null,
+      );
+    },
     '/rest/v1/projects': () => Response.json([{ owner_id: ownerId }]),
     '/rest/v1/rpc/list_widget_notify_devices': () => Response.json([{
       id: deviceId,
@@ -84,19 +117,36 @@ Deno.test('widget-notify delivers a committed Focus revision inside a task notif
     '/rest/v1/widget_notify_events': async (request, url) => {
       if (request.method === 'POST') {
         const data = await request.json();
-        if (receipts.has(data.webhook_id)) {
+        const semanticId = typeof data.semantic_event_id === 'string' ? data.semantic_event_id : null;
+        if (receipts.has(data.webhook_id)
+          || (semanticId !== null && semanticReceipts.has(semanticId))) {
           return Response.json({ code: '23505', message: 'duplicate' }, { status: 409 });
         }
-        receipts.set(data.webhook_id, { last_status: data.last_status, updated_at: new Date().toISOString() });
-        return Response.json(receipts.get(data.webhook_id), { status: 201 });
+        const receipt = {
+          webhook_id: data.webhook_id,
+          semantic_event_id: semanticId,
+          last_status: data.last_status,
+          updated_at: new Date().toISOString(),
+        };
+        receipts.set(data.webhook_id, receipt);
+        if (semanticId !== null) semanticReceipts.set(semanticId, data.webhook_id);
+        return Response.json(receipt, { status: 201 });
       }
-      const id = url.searchParams.get('webhook_id')?.slice(3) ?? '';
+      const semanticQuery = url.searchParams.get('semantic_event_id')?.slice(3);
+      const webhookQuery = url.searchParams.get('webhook_id')?.slice(3);
+      const id = semanticQuery ? semanticReceipts.get(semanticQuery) ?? '' : webhookQuery ?? '';
       if (request.method === 'PATCH') {
         const current = receipts.get(id);
         const patch = await request.json();
         if (!current || url.searchParams.get('last_status') !== 'eq.' + current.last_status
           || url.searchParams.get('updated_at') !== 'eq.' + current.updated_at) return Response.json(null);
-        receipts.set(id, patch);
+        const next = {
+          ...current,
+          ...patch,
+          webhook_id: id,
+          semantic_event_id: current.semantic_event_id,
+        };
+        receipts.set(id, next);
         return Response.json({ webhook_id: id, updated_at: patch.updated_at });
       }
       return Response.json(receipts.get(id) ?? null);
@@ -134,9 +184,16 @@ Deno.test('widget-notify delivers a committed Focus revision inside a task notif
       const request = new Request(input, init);
       const url = new URL(request.url);
       if (url.href === 'https://oauth2.googleapis.com/token') {
+        if (oauthFailureStatus !== null) {
+          return Response.json({ error: 'synthetic-token-failure' }, { status: oauthFailureStatus });
+        }
         return Response.json({ access_token: 'fixture-access', expires_in: 3600 });
       }
       if (url.href === 'https://fcm.googleapis.com/v1/projects/widget-fixture/messages:send') {
+        if (failNextFcmAuthorization) {
+          failNextFcmAuthorization = false;
+          return Response.json({ error: { code: 401 } }, { status: 401 });
+        }
         notifications.push((await request.json()).message.data);
         return Response.json({ name: 'fixture-message' });
       }
@@ -226,6 +283,279 @@ Deno.test('widget-notify delivers a committed Focus revision inside a task notif
     expectEqual(receipts.get('quota-focus-update')?.last_status, 'accepted-fanout');
     expectEqual(notifications[4]?.webhookId, 'quota-focus-update');
     expectEqual(notifications.length, 5);
+    const reusedSessionId = 'b1b1b1b1-b1b1-41b1-81b1-b1b1b1b1b1b1';
+    const reusedStartSemanticId = `widget-focus-v1:${ownerId}:${reusedSessionId}:start`;
+    const reusedEndSemanticId = `widget-focus-v1:${ownerId}:${reusedSessionId}:end`;
+    receipts.set('reused-transport-id', {
+      webhook_id: 'reused-transport-id',
+      semantic_event_id: reusedEndSemanticId,
+      last_status: 'accepted-fanout',
+      updated_at: new Date().toISOString(),
+    });
+    semanticReceipts.set(reusedEndSemanticId, 'reused-transport-id');
+    receipts.set('other-semantic-transport', {
+      webhook_id: 'other-semantic-transport',
+      semantic_event_id: reusedStartSemanticId,
+      last_status: 'accepted-fanout',
+      updated_at: new Date().toISOString(),
+    });
+    semanticReceipts.set(reusedStartSemanticId, 'other-semantic-transport');
+    const reusedTransport = await handler(await signedRequest('reused-transport-id', {
+      type: 'INSERT',
+      table: 'focus_sessions',
+      schema: 'public',
+      record: {
+        id: reusedSessionId,
+        user_id: ownerId,
+        started_at: '2026-12-25T12:00:00.000001Z',
+        ended_at: null,
+        updated_at: '2026-12-25T12:00:00.000001Z',
+      },
+      old_record: null,
+    }));
+    expectEqual((await reusedTransport.json()).deliveryEventId, reusedEndSemanticId);
+
+    const transportConflictSemanticId = `widget-focus-v1:${ownerId}:${reusedSessionId}:start`;
+    receipts.set('transport-conflict-existing', {
+      webhook_id: 'transport-conflict-existing',
+      semantic_event_id: null,
+      last_status: 'provider-unavailable',
+      updated_at: new Date().toISOString(),
+    });
+    receipts.set('semantic-conflict-other', {
+      webhook_id: 'semantic-conflict-other',
+      semantic_event_id: transportConflictSemanticId,
+      last_status: 'accepted-fanout',
+      updated_at: new Date().toISOString(),
+    });
+    semanticReceipts.set(transportConflictSemanticId, 'semantic-conflict-other');
+    lastNotifiedAt = null;
+    const transportConflictCount = notifications.length;
+    const transportConflict = await handler(await signedRequest('transport-conflict-existing', {
+      type: 'INSERT',
+      table: 'focus_sessions',
+      schema: 'public',
+      record: {
+        id: reusedSessionId,
+        user_id: ownerId,
+        started_at: '2026-12-25T12:20:00.000001Z',
+        ended_at: null,
+        updated_at: '2026-12-25T12:20:00.000001Z',
+      },
+      old_record: null,
+    }));
+    const transportConflictBody = await transportConflict.json();
+    expectEqual(transportConflictBody.status, 'accepted');
+    expectEqual(notifications.length, transportConflictCount + 1);
+    expectEqual(notifications[transportConflictCount]?.webhookId, 'transport-conflict-existing');
+    expectEqual(receipts.get('transport-conflict-existing')?.semantic_event_id, null);
+    expectEqual(receipts.get('semantic-conflict-other')?.last_status, 'accepted-fanout');
+
+    const reclaimedSemanticId = `widget-focus-v1:${ownerId}:${reusedSessionId}:end`;
+    receipts.set('semantic-only-reclaim', {
+      webhook_id: 'semantic-only-reclaim',
+      semantic_event_id: reclaimedSemanticId,
+      last_status: 'provider-unavailable',
+      updated_at: new Date().toISOString(),
+    });
+    semanticReceipts.set(reclaimedSemanticId, 'semantic-only-reclaim');
+    lastNotifiedAt = null;
+    failNextFcmAuthorization = true;
+    oauthFailureStatus = 503;
+    const reclaimedFailureCount = notifications.length;
+    const reclaimedPayload = {
+      type: 'UPDATE',
+      table: 'focus_sessions',
+      schema: 'public',
+      record: {
+        id: reusedSessionId,
+        user_id: ownerId,
+        started_at: '2026-12-25T12:20:00.000001Z',
+        ended_at: '2026-12-25T12:30:00.000001Z',
+        updated_at: '2026-12-25T12:30:00.000001Z',
+      },
+      old_record: {
+        id: reusedSessionId,
+        user_id: ownerId,
+        started_at: '2026-12-25T12:20:00.000001Z',
+        ended_at: null,
+        updated_at: '2026-12-25T12:20:00.000001Z',
+      },
+      widget_focus_changed: false,
+      durable_dispatch: true,
+    };
+    const reclaimedFailure = await handler(await signedRequest('new-transport-semantic-reclaim', reclaimedPayload));
+    expectEqual(reclaimedFailure.status, 503);
+    expectEqual(reclaimedFailure.headers.get('X-NanoFlow-Widget-Semantic-Receipt'), reclaimedSemanticId);
+    expectEqual(notifications.length, reclaimedFailureCount);
+    expectEqual(receipts.get('semantic-only-reclaim')?.last_status, 'provider-unavailable');
+    expectEqual(receipts.get('new-transport-semantic-reclaim'), undefined);
+    oauthFailureStatus = null;
+    allowUser = false;
+    const reclaimedQuota = await handler(await signedRequest('new-transport-semantic-reclaim', reclaimedPayload));
+    expectEqual(reclaimedQuota.status, 429);
+    expectEqual(reclaimedQuota.headers.get('X-NanoFlow-Widget-Semantic-Receipt'), reclaimedSemanticId);
+    expectEqual(receipts.get('semantic-only-reclaim')?.last_status, 'rate-deferred');
+    expectEqual(receipts.get('new-transport-semantic-reclaim'), undefined);
+    allowUser = true;
+    notifyUserPerMinute = 0;
+    const reclaimedDisabledQuota = await handler(await signedRequest('new-transport-semantic-reclaim', reclaimedPayload));
+    expectEqual(reclaimedDisabledQuota.status, 202);
+    expectEqual(receipts.get('semantic-only-reclaim')?.last_status, 'quota-disabled');
+    expectEqual(receipts.get('new-transport-semantic-reclaim'), undefined);
+    notifyUserPerMinute = 120;
+
+    const lifecycleCountBefore = notifications.length;
+    const lifecycleRecord = {
+      id: sessionId,
+      user_id: ownerId,
+      started_at: '2026-12-25T11:00:00.000001Z',
+      ended_at: null,
+      updated_at: '2026-12-25T11:00:00.000001Z',
+    };
+    const lifecyclePayload = {
+      type: 'INSERT', table: 'focus_sessions', schema: 'public',
+      record: lifecycleRecord, old_record: null,
+    };
+    const firstStart = await handler(await signedRequest('direct-transport-start', lifecyclePayload));
+    expectEqual((await firstStart.json()).status, 'accepted');
+    const duplicateStart = await handler(await signedRequest('database-transport-start', lifecyclePayload));
+    expectEqual((await duplicateStart.json()).status, 'duplicate');
+    expectEqual(notifications.length, lifecycleCountBefore + 1);
+    const startSemanticId = `widget-focus-v1:${ownerId}:${sessionId}:start`;
+    expectEqual(notifications[lifecycleCountBefore]?.webhookId, startSemanticId);
+    expectEqual(receipts.get('database-transport-start'), undefined);
+
+    const endedRecord = {
+      ...lifecycleRecord,
+      ended_at: '2026-12-25T11:10:00.000001Z',
+      updated_at: '2026-12-25T11:10:00.000001Z',
+    };
+    const ended = await handler(await signedRequest('database-transport-end', {
+      type: 'UPDATE', table: 'focus_sessions', schema: 'public',
+      record: endedRecord, old_record: lifecycleRecord, widget_focus_changed: false,
+    }));
+    expectEqual((await ended.json()).status, 'accepted');
+    expectEqual(notifications.length, lifecycleCountBefore + 2);
+    expectEqual(
+      notifications[lifecycleCountBefore + 1]?.webhookId,
+      `widget-focus-v1:${ownerId}:${sessionId}:end`,
+    );
+    const directMissingBefore = notifications.length;
+    focusSessionRow = null;
+    focusSessionQueryError = null;
+    const missingCommit = await handler(directNotifyRequest({
+      directNotify: true,
+      webhookId: 'direct-focus-missing-commit',
+      focusSessionId: 'c1c1c1c1-c1c1-41c1-81c1-c1c1c1c1c1c1',
+      focusActive: true,
+      updatedAt: '2026-12-25T13:00:00.000001Z',
+    }));
+    expectEqual(missingCommit.status, 202);
+    expectEqual((await missingCommit.json()).reason, 'focus-not-committed');
+    expectEqual(notifications.length, directMissingBefore);
+    expectEqual(receipts.get('direct-focus-missing-commit'), undefined);
+    expectEqual(semanticReceipts.get(`widget-focus-v1:${ownerId}:c1c1c1c1-c1c1-41c1-81c1-c1c1c1c1c1c1:start`), undefined);
+
+    focusSessionRow = {
+      id: 'c2c2c2c2-c2c2-42c2-82c2-c2c2c2c2c2c2',
+      user_id: ownerId,
+      ended_at: '2026-12-25T13:05:00.000001Z',
+      updated_at: '2026-12-25T13:05:00.000001Z',
+    };
+    const mismatchedCommit = await handler(directNotifyRequest({
+      directNotify: true,
+      webhookId: 'direct-focus-state-mismatch',
+      focusSessionId: 'c2c2c2c2-c2c2-42c2-82c2-c2c2c2c2c2c2',
+      focusActive: true,
+      updatedAt: '2026-12-25T13:06:00.000001Z',
+    }, 'fixture-user-token'));
+    expectEqual(mismatchedCommit.status, 202);
+    expectEqual((await mismatchedCommit.json()).reason, 'focus-not-committed');
+    expectEqual(notifications.length, directMissingBefore);
+    expectEqual(receipts.get('direct-focus-state-mismatch'), undefined);
+    expectEqual(semanticReceipts.get(`widget-focus-v1:${ownerId}:c2c2c2c2-c2c2-42c2-82c2-c2c2c2c2c2c2:start`), undefined);
+
+    focusSessionRow = null;
+    focusSessionQueryError = { code: 'PGRST503', message: 'focus state read unavailable' };
+    const unavailableCommit = await handler(directNotifyRequest({
+      directNotify: true,
+      webhookId: 'direct-focus-state-unavailable',
+      focusSessionId: 'c3c3c3c3-c3c3-43c3-83c3-c3c3c3c3c3c3',
+      focusActive: false,
+      updatedAt: '2026-12-25T13:07:00.000001Z',
+    }));
+    expectEqual(unavailableCommit.status, 202);
+    expectEqual((await unavailableCommit.json()).reason, 'focus-state-check-failed');
+    expectEqual(notifications.length, directMissingBefore);
+    expectEqual(receipts.get('direct-focus-state-unavailable'), undefined);
+    expectEqual(semanticReceipts.get(`widget-focus-v1:${ownerId}:c3c3c3c3-c3c3-43c3-83c3-c3c3c3c3c3c3:end`), undefined);
+
+    const committedSessionId = 'd1d1d1d1-d1d1-41d1-81d1-d1d1d1d1d1d1';
+    focusSessionQueryError = null;
+    focusSessionRow = {
+      id: committedSessionId,
+      user_id: ownerId,
+      ended_at: null,
+      updated_at: '2026-12-25T13:10:00.000001Z',
+    };
+    const committedStartCount = notifications.length;
+    const committedStart = await handler(directNotifyRequest({
+      directNotify: true,
+      webhookId: 'direct-focus-committed-start',
+      focusSessionId: committedSessionId,
+      focusActive: true,
+      updatedAt: '2026-12-25T13:10:00.000001Z',
+    }));
+    expectEqual((await committedStart.json()).status, 'accepted');
+    expectEqual(notifications.length, committedStartCount + 1);
+    expectEqual(receipts.get('direct-focus-committed-start')?.last_status, 'accepted-fanout');
+    const lateCommittedStart = await handler(await signedRequest('database-focus-committed-start', {
+      type: 'INSERT', table: 'focus_sessions', schema: 'public',
+      record: {
+        id: committedSessionId,
+        user_id: ownerId,
+        started_at: '2026-12-25T13:10:00.000001Z',
+        ended_at: null,
+        updated_at: '2026-12-25T13:10:00.000001Z',
+      },
+      old_record: null,
+    }));
+    expectEqual((await lateCommittedStart.json()).status, 'duplicate');
+    expectEqual(notifications.length, committedStartCount + 1);
+
+    focusSessionRow = {
+      ...focusSessionRow,
+      ended_at: '2026-12-25T13:20:00.000001Z',
+      updated_at: '2026-12-25T13:20:00.000001Z',
+    };
+    const committedEndCount = notifications.length;
+    const committedEnd = await handler(directNotifyRequest({
+      directNotify: true,
+      webhookId: 'direct-focus-committed-end',
+      focusSessionId: committedSessionId,
+      focusActive: false,
+      updatedAt: '2026-12-25T13:20:00.000001Z',
+    }));
+    expectEqual((await committedEnd.json()).status, 'accepted');
+    expectEqual(notifications.length, committedEndCount + 1);
+
+    focusSessionQueryError = { code: 'PGRST503', message: 'focus state must not gate black box' };
+    focusSessionRow = null;
+    const blackBoxQueriesBefore = focusSessionQueries;
+    lastNotifiedAt = null;
+    const blackBoxCount = notifications.length;
+    const blackBoxDirect = await handler(directNotifyRequest({
+      directNotify: true,
+      webhookId: 'direct-black-box-unchanged',
+      table: 'black_box_entries',
+      entryId: 'b9b9b9b9-b9b9-49b9-89b9-b9b9b9b9b9b9',
+      blackBoxAction: 'complete',
+      updatedAt: '2026-12-25T13:30:00.000001Z',
+    }));
+    expectEqual((await blackBoxDirect.json()).status, 'accepted');
+    expectEqual(notifications.length, blackBoxCount + 1);
+    expectEqual(focusSessionQueries, blackBoxQueriesBefore);
     expectEqual(unexpectedRequest, undefined);
   } finally {
     Deno.serve = originalServe;

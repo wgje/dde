@@ -216,7 +216,8 @@ describe('widget notify committed focus hint binding', () => {
     );
 
     expect(fanout).toContain('const focusHintForDevice = buildFocusHintPayload({');
-    expect(fanout).toContain('eventId: webhookId');
+    expect(fanout).toContain('eventId: deliveryEventId');
+    expect(fanout).toContain('webhookId: deliveryEventId');
     expect(fanout).toContain('deviceId: device.id');
     expect(fanout).toContain('bindingGeneration: device.binding_generation');
     expect(fanout.indexOf('const focusHintForDevice')).toBeLessThan(fanout.indexOf('sendFcmDataPush'));

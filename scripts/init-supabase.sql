@@ -33860,6 +33860,6563 @@ COMMENT ON FUNCTION public.finalize_widget_summary_binding(UUID, UUID, TEXT, TEX
 COMMIT;
 -- END 20261216010000_widget_summary_binding_finalize.sql
 
+-- BEGIN 20261217132257_widget_focus_action_receipt_atomicity.sql
+-- P1 repair for widget focus action receipts.
+--
+-- 1. Owner/existence/deleted/base checks now precede focus_sessions mutation so
+--    deterministic task rejections never create unknown receipts.
+-- 2. Existing unknown receipts are resolved by an append-only audit classifier.
+--    Resolution never rewrites the original receipt and never auto-replays the
+--    business action.
+-- 3. Unknown receipts are immutable and exempt from retention deletion; only
+--    completed receipts retain the 30-day cleanup/reuse boundary.
+SET LOCAL statement_timeout = '60s';
+SET LOCAL lock_timeout = '5s';
+
+ALTER TABLE public.widget_focus_action_receipts
+  ADD COLUMN IF NOT EXISTS next_session_state JSONB,
+  ADD COLUMN IF NOT EXISTS action_result JSONB,
+  ADD COLUMN IF NOT EXISTS failure_stage TEXT,
+  ADD COLUMN IF NOT EXISTS focus_updated_at TIMESTAMPTZ;
+
+DO $widget_focus_receipt_failure_stage_guard$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_constraint AS constraint_row
+    WHERE constraint_row.conrelid = 'public.widget_focus_action_receipts'::regclass
+      AND constraint_row.conname = 'widget_focus_action_receipts_failure_stage_check'
+  ) THEN
+    ALTER TABLE public.widget_focus_action_receipts
+      ADD CONSTRAINT widget_focus_action_receipts_failure_stage_check
+      CHECK (
+        failure_stage IS NULL
+        OR failure_stage IN ('focus_session_cas', 'task_cas', 'task_patch_exception')
+      );
+  END IF;
+END;
+$widget_focus_receipt_failure_stage_guard$;
+
+CREATE TABLE IF NOT EXISTS public.widget_focus_action_receipt_resolutions (
+  device_id UUID NOT NULL,
+  operation_id UUID NOT NULL,
+  resolution_version INTEGER NOT NULL CHECK (resolution_version >= 1),
+  classification TEXT NOT NULL CHECK (
+    classification IN ('completed', 'not_applied', 'manual_reconciliation_required')
+  ),
+  reason TEXT NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 128),
+  evidence JSONB NOT NULL CHECK (jsonb_typeof(evidence) = 'object'),
+  evidence_digest TEXT NOT NULL CHECK (evidence_digest ~ '^[0-9a-f]{64}$'),
+  resolved_response JSONB NOT NULL CHECK (jsonb_typeof(resolved_response) = 'object'),
+  resolved_at TIMESTAMPTZ NOT NULL,
+  resolver_version INTEGER NOT NULL DEFAULT 1 CHECK (resolver_version >= 1),
+  PRIMARY KEY (device_id, operation_id, resolution_version),
+  FOREIGN KEY (device_id, operation_id)
+    REFERENCES public.widget_focus_action_receipts (device_id, operation_id)
+    ON DELETE RESTRICT
+);
+
+ALTER TABLE public.widget_focus_action_receipt_resolutions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.widget_focus_action_receipt_resolutions FORCE ROW LEVEL SECURITY;
+REVOKE ALL ON TABLE public.widget_focus_action_receipt_resolutions
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.guard_widget_focus_action_receipt_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $guard_widget_focus_action_receipt_mutation$
+BEGIN
+  IF TG_OP = 'UPDATE' AND OLD.status = 'unknown' THEN
+    RAISE EXCEPTION 'unknown widget focus action receipts are immutable'
+      USING ERRCODE = '55000';
+  END IF;
+  IF TG_OP = 'DELETE' AND OLD.status = 'unknown' THEN
+    RAISE EXCEPTION 'unknown widget focus action receipts cannot be deleted'
+      USING ERRCODE = '55000';
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END;
+$guard_widget_focus_action_receipt_mutation$;
+
+DROP TRIGGER IF EXISTS trg_widget_focus_action_receipt_immutable
+  ON public.widget_focus_action_receipts;
+CREATE TRIGGER trg_widget_focus_action_receipt_immutable
+  BEFORE UPDATE OR DELETE ON public.widget_focus_action_receipts
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_widget_focus_action_receipt_mutation();
+
+CREATE OR REPLACE FUNCTION public.guard_widget_focus_action_receipt_resolution_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $guard_widget_focus_action_receipt_resolution_mutation$
+BEGIN
+  RAISE EXCEPTION 'widget focus action receipt resolutions are append-only'
+    USING ERRCODE = '55000';
+END;
+$guard_widget_focus_action_receipt_resolution_mutation$;
+
+DROP TRIGGER IF EXISTS trg_widget_focus_action_resolution_append_only
+  ON public.widget_focus_action_receipt_resolutions;
+CREATE TRIGGER trg_widget_focus_action_resolution_append_only
+  BEFORE UPDATE OR DELETE ON public.widget_focus_action_receipt_resolutions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_widget_focus_action_receipt_resolution_mutation();
+
+DROP TRIGGER IF EXISTS trg_widget_focus_action_resolution_no_truncate
+  ON public.widget_focus_action_receipt_resolutions;
+CREATE TRIGGER trg_widget_focus_action_resolution_no_truncate
+  BEFORE TRUNCATE ON public.widget_focus_action_receipt_resolutions
+  FOR EACH STATEMENT
+  EXECUTE FUNCTION public.guard_widget_focus_action_receipt_resolution_mutation();
+
+REVOKE ALL ON FUNCTION public.guard_widget_focus_action_receipt_mutation()
+  FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION public.guard_widget_focus_action_receipt_resolution_mutation()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.resolve_widget_focus_action_receipt(
+  p_device_id UUID,
+  p_operation_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $resolve_widget_focus_action_receipt$
+DECLARE
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_latest_resolution public.widget_focus_action_receipt_resolutions%ROWTYPE;
+  v_session public.focus_sessions%ROWTYPE;
+  v_task public.tasks%ROWTYPE;
+  v_project_owner_id UUID;
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_resolved_at TIMESTAMPTZ;
+  v_original_code TEXT;
+  v_failure_stage TEXT;
+  v_focus_found BOOLEAN := FALSE;
+  v_focus_updated_matches BOOLEAN := FALSE;
+  v_focus_timestamp_delta_seconds NUMERIC;
+  v_focus_state_matches BOOLEAN := FALSE;
+  v_focus_evidence_ok BOOLEAN := FALSE;
+  v_task_found BOOLEAN := FALSE;
+  v_task_owned BOOLEAN := FALSE;
+  v_task_deleted BOOLEAN := FALSE;
+  v_task_updated_matches BOOLEAN := FALSE;
+  v_task_base_recorded BOOLEAN := FALSE;
+  v_task_base_matches BOOLEAN := FALSE;
+  v_task_state_matches BOOLEAN := FALSE;
+  v_classification TEXT := 'manual_reconciliation_required';
+  v_reason TEXT := 'receipt_outcome_unverified';
+  v_evidence JSONB;
+  v_evidence_digest TEXT;
+  v_resolution_version INTEGER;
+  v_response JSONB;
+BEGIN
+  IF p_device_id IS NULL OR p_operation_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'deviceId and operationId are required to resolve a receipt'
+    );
+  END IF;
+
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.device_id = p_device_id
+    AND receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists for this operation'
+    );
+  END IF;
+  IF v_receipt.status = 'completed' THEN
+    RETURN v_receipt.canonical_response;
+  END IF;
+
+  v_original_code := COALESCE(v_receipt.canonical_response->>'code', '');
+  v_failure_stage := COALESCE(
+    v_receipt.failure_stage,
+    CASE
+      WHEN v_original_code = 'FOCUS_SESSION_CHANGED' THEN 'focus_session_cas'
+      WHEN v_original_code = 'TASK_PATCH_OUTCOME_UNKNOWN'
+        AND v_receipt.task_patch_base_updated_at IS NULL
+        THEN 'legacy_task_lookup_or_exception'
+      WHEN v_original_code = 'TASK_PATCH_OUTCOME_UNKNOWN'
+        THEN 'legacy_task_cas_or_exception'
+      ELSE 'legacy_unknown'
+    END
+  );
+
+  SELECT sessions.*
+  INTO v_session
+  FROM public.focus_sessions AS sessions
+  WHERE sessions.id = v_receipt.focus_session_id
+    AND sessions.user_id = v_receipt.user_id;
+  v_focus_found := FOUND;
+  IF v_focus_found THEN
+    IF v_receipt.focus_updated_at IS NOT NULL THEN
+      v_focus_updated_matches := COALESCE(
+        v_session.updated_at = v_receipt.focus_updated_at,
+        FALSE
+      );
+    ELSE
+      -- Legacy rows stored only the Edge wall-clock action time. Database
+      -- updated_at triggers write transaction NOW(), so accept a bounded
+      -- sub-minute skew while requiring task/base evidence below as well.
+      v_focus_timestamp_delta_seconds := EXTRACT(
+        EPOCH FROM (v_session.updated_at - v_receipt.created_at)
+      );
+      v_focus_updated_matches := COALESCE(
+        pg_catalog.abs(v_focus_timestamp_delta_seconds) <= 30,
+        FALSE
+      );
+    END IF;
+    IF v_receipt.next_session_state IS NOT NULL THEN
+      v_focus_state_matches := COALESCE(
+        v_session.session_state = v_receipt.next_session_state,
+        FALSE
+      );
+    END IF;
+  END IF;
+  v_focus_evidence_ok := v_focus_updated_matches
+    AND (v_receipt.next_session_state IS NULL OR v_focus_state_matches);
+
+  IF v_failure_stage = 'focus_session_cas' THEN
+    v_classification := 'not_applied';
+    v_reason := 'focus_session_cas';
+  ELSIF v_receipt.task_patch_id IS NULL AND v_receipt.task_patch_kind IS NULL THEN
+    IF v_focus_evidence_ok THEN
+      v_classification := 'completed';
+      v_reason := 'focus_session_confirmed';
+    ELSE
+      v_classification := 'manual_reconciliation_required';
+      v_reason := 'focus_session_outcome_unverified';
+    END IF;
+  ELSE
+    SELECT tasks.*
+    INTO v_task
+    FROM public.tasks AS tasks
+    WHERE tasks.id = v_receipt.task_patch_id;
+    v_task_found := FOUND;
+    IF v_task_found THEN
+      SELECT projects.owner_id
+      INTO v_project_owner_id
+      FROM public.projects AS projects
+      WHERE projects.id = v_task.project_id;
+      v_task_owned := COALESCE(v_project_owner_id = v_receipt.user_id, FALSE);
+      v_task_deleted := v_task.deleted_at IS NOT NULL;
+      IF v_receipt.focus_updated_at IS NOT NULL THEN
+        v_task_updated_matches := COALESCE(
+          v_task.updated_at = v_receipt.focus_updated_at,
+          FALSE
+        );
+      ELSE
+        v_task_updated_matches := COALESCE(
+          v_task.updated_at = v_session.updated_at,
+          FALSE
+        );
+      END IF;
+      v_task_base_recorded := v_receipt.task_patch_base_updated_at IS NOT NULL;
+      v_task_base_matches := COALESCE(
+        v_task_base_recorded
+          AND v_task.updated_at = v_receipt.task_patch_base_updated_at,
+        FALSE
+      );
+      IF v_receipt.task_patch_kind = 'complete' THEN
+        v_task_state_matches := v_task.status = 'completed'
+          AND v_task.wait_minutes IS NULL;
+      ELSIF v_receipt.task_patch_kind = 'wait' THEN
+        v_task_state_matches := v_task.wait_minutes
+          IS NOT DISTINCT FROM v_receipt.task_patch_wait_minutes;
+      END IF;
+    END IF;
+
+    IF v_focus_evidence_ok
+      AND v_task_found
+      AND v_task_owned
+      AND NOT v_task_deleted
+      AND v_task_base_recorded
+      AND v_task_updated_matches
+      AND v_task_state_matches
+    THEN
+      v_classification := 'completed';
+      v_reason := 'focus_session_and_task_patch_confirmed';
+    ELSE
+      v_classification := 'manual_reconciliation_required';
+      IF NOT v_focus_evidence_ok THEN
+        v_reason := 'focus_session_outcome_unverified';
+      ELSIF NOT v_task_found THEN
+        v_reason := 'task_missing';
+      ELSIF NOT v_task_owned THEN
+        v_reason := 'task_owner_unverified';
+      ELSIF v_task_deleted THEN
+        v_reason := 'task_deleted';
+      ELSIF NOT v_task_base_recorded THEN
+        v_reason := 'task_base_unrecorded';
+      ELSIF v_task_base_matches THEN
+        v_reason := 'task_patch_not_applied';
+      ELSE
+        v_reason := 'task_patch_state_unverified';
+      END IF;
+    END IF;
+  END IF;
+
+  v_evidence := pg_catalog.jsonb_build_object(
+    'receiptStatus', v_receipt.status,
+    'failureStage', v_failure_stage,
+    'originalCode', v_original_code,
+    'receiptCreatedAt', v_receipt.created_at,
+    'receiptExpiresAt', v_receipt.expires_at,
+    'focusUpdatedAt', v_receipt.focus_updated_at,
+    'legacyTimestampDeltaSeconds', v_focus_timestamp_delta_seconds,
+    'expired', v_receipt.expires_at <= v_now,
+    'focusSession', pg_catalog.jsonb_build_object(
+      'found', v_focus_found,
+      'updatedAtMatchesAction', v_focus_updated_matches,
+      'stateMatchesRecordedPostimage',
+        CASE
+          WHEN v_receipt.next_session_state IS NULL THEN NULL
+          ELSE v_focus_state_matches
+        END
+    ),
+    'taskPatch', pg_catalog.jsonb_build_object(
+      'requested', v_receipt.task_patch_id IS NOT NULL,
+      'found', v_task_found,
+      'owned', v_task_owned,
+      'deleted', v_task_deleted,
+      'baseRecorded', v_task_base_recorded,
+      'updatedAtMatchesAction', v_task_updated_matches,
+      'matchesBase', v_task_base_matches,
+      'matchesRequestedState', v_task_state_matches
+    )
+  );
+  v_evidence_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(v_evidence::TEXT, 'UTF8'),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT resolutions.*
+  INTO v_latest_resolution
+  FROM public.widget_focus_action_receipt_resolutions AS resolutions
+  WHERE resolutions.device_id = p_device_id
+    AND resolutions.operation_id = p_operation_id
+  ORDER BY resolutions.resolution_version DESC
+  LIMIT 1;
+
+  IF FOUND
+    AND v_latest_resolution.classification = v_classification
+    AND v_latest_resolution.evidence_digest = v_evidence_digest
+  THEN
+    RETURN v_latest_resolution.resolved_response;
+  END IF;
+
+  v_resolution_version := COALESCE(v_latest_resolution.resolution_version, 0) + 1;
+  v_resolved_at := GREATEST(
+    v_now,
+    COALESCE(v_latest_resolution.resolved_at + INTERVAL '1 microsecond', v_now)
+  );
+
+  IF v_classification = 'completed' THEN
+    IF v_receipt.action_result IS NOT NULL THEN
+      v_response := pg_catalog.jsonb_build_object(
+        'ok', TRUE,
+        'action', v_receipt.action,
+        'taskId', COALESCE(
+          v_receipt.action_result->'taskId',
+          pg_catalog.to_jsonb(COALESCE(v_receipt.task_patch_id, v_receipt.task_id))
+        ),
+        'mainTaskId', COALESCE(v_receipt.action_result->'mainTaskId', 'null'::jsonb),
+        'comboSelectIds', COALESCE(v_receipt.action_result->'comboSelectIds', '[]'::jsonb),
+        'backupIds', COALESCE(v_receipt.action_result->'backupIds', '[]'::jsonb),
+        'updatedAt', COALESCE(
+          v_receipt.focus_updated_at,
+          v_session.updated_at,
+          v_receipt.created_at
+        )
+      );
+      IF pg_catalog.jsonb_typeof(v_receipt.action_result->'waitEndAt') = 'string' THEN
+        v_response := v_response
+          || pg_catalog.jsonb_build_object('waitEndAt', v_receipt.action_result->'waitEndAt');
+      END IF;
+    ELSE
+      v_response := pg_catalog.jsonb_build_object(
+        'ok', TRUE,
+        'action', v_receipt.action,
+        'taskId', pg_catalog.to_jsonb(
+          COALESCE(v_receipt.task_patch_id, v_receipt.task_id)
+        ),
+        'mainTaskId', COALESCE(
+          v_session.session_state #> '{session,mainTaskId}',
+          'null'::jsonb
+        ),
+        'comboSelectIds', COALESCE(
+          v_session.session_state #> '{session,comboSelectIds}',
+          '[]'::jsonb
+        ),
+        'backupIds', COALESCE(
+          v_session.session_state #> '{session,backupIds}',
+          '[]'::jsonb
+        ),
+        'updatedAt', COALESCE(
+          v_receipt.focus_updated_at,
+          v_session.updated_at,
+          v_receipt.created_at
+        )
+      );
+    END IF;
+    v_response := v_response || pg_catalog.jsonb_build_object(
+      'resolution', 'completed',
+      'resolutionVersion', v_resolution_version,
+      'resolvedAt', v_resolved_at
+    );
+  ELSE
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', CASE
+        WHEN v_classification = 'not_applied' THEN 'WIDGET_FOCUS_ACTION_NOT_APPLIED'
+        ELSE 'WIDGET_FOCUS_ACTION_MANUAL_RECONCILIATION_REQUIRED'
+      END,
+      'error', CASE
+        WHEN v_classification = 'not_applied'
+          THEN 'The focus action was not applied; retry with a new operationId'
+        ELSE 'The focus action outcome requires manual reconciliation'
+      END,
+      'operationId', p_operation_id,
+      'resolution', v_classification,
+      'resolutionVersion', v_resolution_version,
+      'resolvedAt', v_resolved_at,
+      'reason', v_reason,
+      'originalStatus', COALESCE(v_receipt.canonical_response->'status', '503'::jsonb),
+      'expired', v_receipt.expires_at <= v_now
+    );
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipt_resolutions (
+    device_id, operation_id, resolution_version, classification, reason,
+    evidence, evidence_digest, resolved_response, resolved_at, resolver_version
+  ) VALUES (
+    p_device_id, p_operation_id, v_resolution_version, v_classification, v_reason,
+    v_evidence, v_evidence_digest, v_response, v_resolved_at, 1
+  );
+
+  RETURN v_response;
+END;
+$resolve_widget_focus_action_receipt$;
+
+REVOKE ALL ON FUNCTION public.resolve_widget_focus_action_receipt(UUID, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_binding_generation INTEGER,
+  p_operation_id UUID,
+  p_action TEXT,
+  p_task_id UUID,
+  p_wait_minutes INTEGER,
+  p_apply BOOLEAN,
+  p_focus_session_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_next_session_state JSONB,
+  p_action_result JSONB,
+  p_action_now TIMESTAMPTZ,
+  p_task_patch_id UUID,
+  p_task_patch_kind TEXT,
+  p_task_patch_wait_minutes INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_focus_action$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_payload_digest TEXT;
+  v_updated_at TIMESTAMPTZ;
+  v_task_base_updated_at TIMESTAMPTZ;
+  v_task_project_id UUID;
+  v_response JSONB;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_operation_id IS NULL
+    OR p_binding_generation IS NULL OR p_binding_generation < 1
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'userId, deviceId, operationId, and binding generation are required'
+    );
+  END IF;
+
+  IF p_action NOT IN ('promote-secondary', 'complete-front', 'wait-front') THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION',
+      'error', 'action is not supported'
+    );
+  END IF;
+  IF p_action = 'promote-secondary' AND p_task_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_ID', 'error', 'taskId is required'
+    );
+  END IF;
+  IF p_action = 'wait-front' AND (p_wait_minutes IS NULL OR p_wait_minutes <= 0) THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_WAIT_MINUTES',
+      'error', 'waitMinutes must be a positive number'
+    );
+  END IF;
+  IF p_action <> 'wait-front' AND p_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_PAYLOAD',
+      'error', 'waitMinutes is only valid for wait-front'
+    );
+  END IF;
+
+  v_payload_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(
+        pg_catalog.jsonb_build_object(
+          'action', p_action,
+          'taskId', p_task_id,
+          'waitMinutes', p_wait_minutes
+        )::TEXT,
+        'UTF8'
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+  IF v_device.binding_generation IS DISTINCT FROM p_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  -- Serialize reuse of an operation ID, including the rare cross-device collision.
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+  );
+  -- Expired completed receipts retain their historical 30-day reuse semantics.
+  -- Unknown receipts are immutable evidence: never delete or rewrite them.
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF FOUND THEN
+    IF v_receipt.status = 'completed' AND v_receipt.expires_at <= v_now THEN
+      DELETE FROM public.widget_focus_action_receipts AS receipts
+      WHERE receipts.operation_id = p_operation_id
+        AND receipts.status = 'completed'
+        AND receipts.expires_at <= v_now;
+    ELSE
+      IF v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.binding_generation IS DISTINCT FROM p_binding_generation
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.task_id IS DISTINCT FROM p_task_id
+        OR v_receipt.wait_minutes IS DISTINCT FROM p_wait_minutes
+        OR v_receipt.payload_digest IS DISTINCT FROM v_payload_digest
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 409, 'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget focus action'
+        );
+      END IF;
+
+      IF v_receipt.status = 'unknown' THEN
+        RETURN public.resolve_widget_focus_action_receipt(p_device_id, p_operation_id);
+      END IF;
+      RETURN v_receipt.canonical_response;
+    END IF;
+  END IF;
+
+  IF NOT p_apply THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists; load current focus state and submit the mutation'
+    );
+  END IF;
+  IF p_focus_session_id IS NULL OR p_expected_updated_at IS NULL
+    OR p_action_now IS NULL OR p_action_result IS NULL
+    OR pg_catalog.jsonb_typeof(p_action_result) IS DISTINCT FROM 'object'
+    OR pg_catalog.jsonb_typeof(p_action_result->'comboSelectIds') IS DISTINCT FROM 'array'
+    OR pg_catalog.jsonb_typeof(p_action_result->'backupIds') IS DISTINCT FROM 'array'
+    OR p_action_result->>'action' IS DISTINCT FROM p_action
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_RESULT',
+      'error', 'Focus action result is incomplete'
+    );
+  END IF;
+  IF p_task_patch_kind IS NOT NULL
+    AND (p_task_patch_kind NOT IN ('complete', 'wait') OR p_task_patch_id IS NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch identity is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'wait'
+    AND (p_task_patch_wait_minutes IS NULL OR p_task_patch_wait_minutes <= 0)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Wait task patch is invalid'
+    );
+  END IF;
+
+  IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+    -- Resolve owner, existence, deletion state, and the CAS baseline before any
+    -- focus business state changes. Deterministic failures therefore cannot
+    -- become unknown receipts or mutate the focus session.
+    SELECT task.project_id, task.updated_at
+    INTO v_task_project_id, v_task_base_updated_at
+    FROM public.tasks AS task
+    JOIN public.projects AS project ON project.id = task.project_id
+    WHERE task.id = p_task_patch_id
+      AND project.owner_id = p_user_id
+      AND task.deleted_at IS NULL
+      AND task.updated_at IS NOT NULL;
+
+    IF NOT FOUND THEN
+      RETURN pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 409, 'code', 'TASK_PATCH_NOT_APPLICABLE',
+        'operationId', p_operation_id,
+        'error', 'Task patch target is missing, deleted, or not owned by this user'
+      );
+    END IF;
+  END IF;
+
+  UPDATE public.focus_sessions AS focus
+  SET session_state = p_next_session_state,
+      updated_at = p_action_now
+  WHERE focus.id = p_focus_session_id
+    AND focus.user_id = p_user_id
+    AND focus.updated_at = p_expected_updated_at
+    AND focus.ended_at IS NULL
+  RETURNING focus.updated_at INTO v_updated_at;
+
+  IF NOT FOUND THEN
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'FOCUS_SESSION_CHANGED',
+      'operationId', p_operation_id,
+      'error', 'Focus session changed before update'
+    );
+    INSERT INTO public.widget_focus_action_receipts (
+      device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+      payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+      task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+      created_at, expires_at, next_session_state, action_result, failure_stage,
+      focus_updated_at
+    ) VALUES (
+      p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+      v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind, 'unknown',
+      p_task_patch_wait_minutes, v_task_base_updated_at, v_response,
+      p_action_now, p_action_now + INTERVAL '30 days', NULL, p_action_result, 'focus_session_cas',
+      NULL
+    );
+    RETURN v_response;
+  END IF;
+
+  IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+    BEGIN
+      IF p_task_patch_kind = 'complete' THEN
+        UPDATE public.tasks AS task
+        SET status = 'completed', wait_minutes = NULL, updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL;
+      ELSE
+        UPDATE public.tasks AS task
+        SET wait_minutes = p_task_patch_wait_minutes, updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL;
+      END IF;
+
+      IF NOT FOUND THEN
+        v_response := pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 503, 'code', 'TASK_PATCH_OUTCOME_UNKNOWN',
+          'operationId', p_operation_id,
+          'error', 'Focus action committed but task CAS update was not confirmed'
+        );
+        INSERT INTO public.widget_focus_action_receipts (
+          device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+          payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+          task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+          created_at, expires_at, next_session_state, action_result, failure_stage,
+          focus_updated_at
+        ) VALUES (
+          p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+          v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind, 'unknown',
+          p_task_patch_wait_minutes, v_task_base_updated_at, v_response,
+          p_action_now, p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result, 'task_cas',
+          v_updated_at
+        );
+        RETURN v_response;
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      v_response := pg_catalog.jsonb_build_object(
+        'ok', FALSE, 'status', 503, 'code', 'TASK_PATCH_OUTCOME_UNKNOWN',
+        'operationId', p_operation_id,
+        'error', 'Focus action committed but task patch outcome is unknown'
+      );
+      INSERT INTO public.widget_focus_action_receipts (
+        device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+        payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+        task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+        created_at, expires_at, next_session_state, action_result, failure_stage,
+        focus_updated_at
+      ) VALUES (
+        p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+        v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind, 'unknown',
+        p_task_patch_wait_minutes, v_task_base_updated_at, v_response,
+        p_action_now, p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result, 'task_patch_exception',
+        v_updated_at
+      );
+      RETURN v_response;
+    END;
+  END IF;
+
+  v_response := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'action', p_action,
+    'taskId', p_action_result->'taskId',
+    'mainTaskId', p_action_result->'mainTaskId',
+    'comboSelectIds', p_action_result->'comboSelectIds',
+    'backupIds', p_action_result->'backupIds',
+    'updatedAt', v_updated_at
+  );
+  IF pg_catalog.jsonb_typeof(p_action_result->'waitEndAt') = 'string' THEN
+    v_response := v_response || pg_catalog.jsonb_build_object('waitEndAt', p_action_result->'waitEndAt');
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipts (
+    device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+    payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+    task_patch_wait_minutes, task_patch_base_updated_at, canonical_response,
+    created_at, expires_at, focus_updated_at
+  ) VALUES (
+    p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id, p_wait_minutes,
+    v_payload_digest, p_focus_session_id, p_task_patch_id, p_task_patch_kind,
+    'completed', p_task_patch_wait_minutes, v_task_base_updated_at, v_response,
+    p_action_now, p_action_now + INTERVAL '30 days', v_updated_at
+  );
+
+  RETURN v_response;
+END;
+$widget_focus_action$;
+
+CREATE OR REPLACE FUNCTION public.cleanup_widget_focus_action_receipts(
+  p_retention INTERVAL DEFAULT INTERVAL '30 days',
+  p_batch_size INTEGER DEFAULT 5000
+)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $cleanup_widget_focus_action_receipts$
+DECLARE
+  v_deleted INTEGER := 0;
+BEGIN
+  IF p_retention IS NULL OR p_retention < INTERVAL '1 day' OR p_retention > INTERVAL '365 days' THEN
+    RAISE EXCEPTION 'focus receipt retention must be between 1 and 365 days' USING ERRCODE = '22023';
+  END IF;
+  IF p_batch_size IS NULL OR p_batch_size < 1 OR p_batch_size > 10000 THEN
+    RAISE EXCEPTION 'focus receipt batch size must be between 1 and 10000' USING ERRCODE = '22023';
+  END IF;
+  WITH expired AS MATERIALIZED (
+    SELECT ctid
+    FROM public.widget_focus_action_receipts
+    WHERE expires_at <= pg_catalog.clock_timestamp()
+      AND status = 'completed'
+    ORDER BY expires_at, operation_id
+    FOR UPDATE SKIP LOCKED
+    LIMIT p_batch_size
+  ), deleted AS (
+    DELETE FROM public.widget_focus_action_receipts AS receipts
+    WHERE receipts.ctid IN (SELECT ctid FROM expired)
+    RETURNING 1
+  ) SELECT count(*)::INTEGER INTO v_deleted FROM deleted;
+  RETURN v_deleted;
+END;
+$cleanup_widget_focus_action_receipts$;
+
+COMMENT ON FUNCTION public.apply_widget_focus_action(UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ, JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER) IS
+  'Atomically commits or replays one owner/device/binding-bound Widget Focus action without replaying unknown receipts.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ, JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER)
+  FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ, JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER)
+  TO service_role;
+
+REVOKE ALL ON FUNCTION public.cleanup_widget_focus_action_receipts(INTERVAL, INTEGER)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+DO $widget_focus_action_receipt_cron$
+DECLARE
+  v_job RECORD;
+BEGIN
+  IF to_regclass('cron.job') IS NOT NULL THEN
+    FOR v_job IN SELECT jobid FROM cron.job WHERE jobname = 'nanoflow-widget-focus-action-receipt-retention' LOOP
+      PERFORM cron.unschedule(v_job.jobid);
+    END LOOP;
+    PERFORM cron.schedule(
+      'nanoflow-widget-focus-action-receipt-retention',
+      '45 3 * * *',
+      $job$SELECT public.cleanup_widget_focus_action_receipts();$job$
+    );
+  END IF;
+END
+$widget_focus_action_receipt_cron$;
+
+NOTIFY pgrst, 'reload schema';
+-- END 20261217132257_widget_focus_action_receipt_atomicity.sql
+
+-- BEGIN 20261218063352_20261217150000_widget_focus_action_transaction_boundary.sql
+-- Forward transaction-boundary repair for Widget Focus action receipts.
+--
+-- 1. Focus and task writes share one exception subtransaction. A task CAS
+--    miss, task trigger exception, or Focus trigger exception rolls the whole
+--    business write back before a terminal not_applied receipt is recorded.
+-- 2. The terminal receipt is immutable, retained, and returned byte-for-byte
+--    on same-operation replay. It is never re-applied.
+-- 3. Existing UNKNOWN receipts are resolved once. Later mutable Focus/task
+--    state cannot change that first resolution. The prior thirty-second
+--    timestamp heuristic and all variable-state completion guesses are removed.
+-- 4. Only a fully checked legacy dock-created missing-row branch may recover
+--    completed; incomplete evidence remains manual reconciliation.
+--
+-- This is a local forward candidate. Do not apply without target-bound pre-image,
+-- inverse/replay evidence, and explicit production authorization.
+
+BEGIN;
+SET LOCAL statement_timeout = '60s';
+SET LOCAL lock_timeout = '5s';
+SET LOCAL TIME ZONE 'UTC';
+
+ALTER TABLE public.widget_focus_action_receipts
+  ADD COLUMN IF NOT EXISTS task_patch_updated_at TIMESTAMPTZ;
+
+ALTER TABLE public.widget_focus_action_receipts
+  DROP CONSTRAINT IF EXISTS widget_focus_action_receipts_status_check;
+ALTER TABLE public.widget_focus_action_receipts
+  ADD CONSTRAINT widget_focus_action_receipts_status_check
+  CHECK (status IN ('completed', 'unknown', 'not_applied'));
+
+ALTER TABLE public.widget_focus_action_receipts
+  DROP CONSTRAINT IF EXISTS widget_focus_action_receipts_failure_stage_check;
+ALTER TABLE public.widget_focus_action_receipts
+  ADD CONSTRAINT widget_focus_action_receipts_failure_stage_check
+  CHECK (
+    failure_stage IS NULL
+    OR failure_stage IN (
+      'focus_session_cas',
+      'focus_session_exception',
+      'task_precheck',
+      'task_cas',
+      'task_provenance',
+      'task_patch_exception'
+    )
+  );
+
+CREATE OR REPLACE FUNCTION public.guard_widget_focus_action_receipt_mutation()
+RETURNS TRIGGER
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $guard_widget_focus_action_receipt_mutation$
+BEGIN
+  IF TG_OP = 'UPDATE' AND OLD.status = 'unknown' THEN
+    RAISE EXCEPTION 'unknown widget focus action receipts are immutable'
+      USING ERRCODE = '55000';
+  END IF;
+  IF TG_OP = 'UPDATE' AND OLD.status = 'not_applied' THEN
+    RAISE EXCEPTION 'not_applied widget focus action receipts are immutable'
+      USING ERRCODE = '55000';
+  END IF;
+  IF TG_OP = 'DELETE' AND OLD.status = 'unknown' THEN
+    RAISE EXCEPTION 'unknown widget focus action receipts cannot be deleted'
+      USING ERRCODE = '55000';
+  END IF;
+  IF TG_OP = 'DELETE' AND OLD.status = 'not_applied' THEN
+    RAISE EXCEPTION 'not_applied widget focus action receipts cannot be deleted'
+      USING ERRCODE = '55000';
+  END IF;
+  IF TG_OP = 'DELETE' THEN
+    RETURN OLD;
+  END IF;
+  RETURN NEW;
+END;
+$guard_widget_focus_action_receipt_mutation$;
+
+DROP TRIGGER IF EXISTS trg_widget_focus_action_receipt_immutable
+  ON public.widget_focus_action_receipts;
+CREATE TRIGGER trg_widget_focus_action_receipt_immutable
+  BEFORE UPDATE OR DELETE ON public.widget_focus_action_receipts
+  FOR EACH ROW
+  EXECUTE FUNCTION public.guard_widget_focus_action_receipt_mutation();
+
+REVOKE ALL ON FUNCTION public.guard_widget_focus_action_receipt_mutation()
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.resolve_widget_focus_action_receipt(
+  p_device_id UUID,
+  p_operation_id UUID
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $resolve_widget_focus_action_receipt$
+DECLARE
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_latest_resolution public.widget_focus_action_receipt_resolutions%ROWTYPE;
+  v_session public.focus_sessions%ROWTYPE;
+  v_task public.tasks%ROWTYPE;
+  v_project_owner_id UUID;
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_original_code TEXT;
+  v_failure_stage TEXT;
+  v_focus_found BOOLEAN := FALSE;
+  v_focus_revision_matches BOOLEAN := FALSE;
+  v_focus_state_matches BOOLEAN := FALSE;
+  v_focus_evidence_ok BOOLEAN := FALSE;
+  v_task_found BOOLEAN := FALSE;
+  v_task_owned BOOLEAN := FALSE;
+  v_task_deleted BOOLEAN := FALSE;
+  v_task_revision_matches BOOLEAN := FALSE;
+  v_task_state_matches BOOLEAN := FALSE;
+  v_task_patch_confirmed BOOLEAN := FALSE;
+  v_legacy_dock_evidence_ok BOOLEAN := FALSE;
+  v_legacy_dock_reason TEXT := 'legacy_dock_evidence_incomplete';
+  v_classification TEXT := 'manual_reconciliation_required';
+  v_reason TEXT := 'receipt_outcome_unverified';
+  v_evidence JSONB;
+  v_evidence_digest TEXT;
+  v_receipt_digest TEXT;
+  v_resolution_version INTEGER := 1;
+  v_resolved_at TIMESTAMPTZ := v_now;
+  v_response JSONB;
+  v_entry JSONB;
+  v_entry_count INTEGER := 0;
+  v_duplicate_source_count INTEGER := 0;
+  v_saved_at TIMESTAMPTZ;
+  v_wait_end_at TIMESTAMPTZ;
+BEGIN
+  IF p_device_id IS NULL OR p_operation_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'deviceId and operationId are required to resolve a receipt'
+    );
+  END IF;
+
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.device_id = p_device_id
+    AND receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists for this operation'
+    );
+  END IF;
+  IF v_receipt.status IN ('completed', 'not_applied') THEN
+    RETURN v_receipt.canonical_response;
+  END IF;
+
+  -- The first resolution is terminal for API replay. Do not recompute it from
+  -- mutable Focus/task state on later calls.
+  SELECT resolutions.*
+  INTO v_latest_resolution
+  FROM public.widget_focus_action_receipt_resolutions AS resolutions
+  WHERE resolutions.device_id = p_device_id
+    AND resolutions.operation_id = p_operation_id
+  ORDER BY resolutions.resolution_version DESC
+  LIMIT 1;
+  IF FOUND THEN
+    RETURN v_latest_resolution.resolved_response;
+  END IF;
+
+  v_original_code := COALESCE(v_receipt.canonical_response->>'code', '');
+  v_failure_stage := COALESCE(
+    v_receipt.failure_stage,
+    CASE
+      WHEN v_original_code = 'FOCUS_SESSION_CHANGED' THEN 'focus_session_cas'
+      WHEN v_original_code = 'TASK_PATCH_OUTCOME_UNKNOWN' THEN 'legacy_task_patch_unknown'
+      ELSE 'legacy_unknown'
+    END
+  );
+
+  SELECT sessions.*
+  INTO v_session
+  FROM public.focus_sessions AS sessions
+  WHERE sessions.id = v_receipt.focus_session_id
+    AND sessions.user_id = v_receipt.user_id
+  FOR SHARE OF sessions;
+  v_focus_found := FOUND;
+
+  IF v_focus_found THEN
+    v_focus_revision_matches := v_receipt.focus_updated_at IS NOT NULL
+      AND v_session.updated_at = v_receipt.focus_updated_at;
+    v_focus_state_matches := v_receipt.next_session_state IS NOT NULL
+      AND v_session.session_state = v_receipt.next_session_state;
+    v_focus_evidence_ok := v_focus_revision_matches AND v_focus_state_matches;
+  END IF;
+
+  IF v_receipt.task_patch_id IS NULL AND v_receipt.task_patch_kind IS NULL THEN
+    v_task_patch_confirmed := TRUE;
+  ELSIF v_receipt.task_patch_id IS NOT NULL AND v_receipt.task_patch_kind IS NOT NULL THEN
+    SELECT tasks.*
+    INTO v_task
+    FROM public.tasks AS tasks
+    WHERE tasks.id = v_receipt.task_patch_id
+    FOR SHARE OF tasks;
+    v_task_found := FOUND;
+
+    IF v_task_found THEN
+      SELECT projects.owner_id
+      INTO v_project_owner_id
+      FROM public.projects AS projects
+      WHERE projects.id = v_task.project_id;
+      v_task_owned := COALESCE(v_project_owner_id = v_receipt.user_id, FALSE);
+      v_task_deleted := v_task.deleted_at IS NOT NULL;
+      v_task_revision_matches := v_receipt.task_patch_updated_at IS NOT NULL
+        AND v_task.updated_at = v_receipt.task_patch_updated_at;
+
+      IF v_receipt.task_patch_kind = 'complete' THEN
+        v_task_state_matches := v_task.status = 'completed'
+          AND v_task.wait_minutes IS NULL;
+      ELSIF v_receipt.task_patch_kind = 'wait' THEN
+        v_task_state_matches := v_task.wait_minutes
+          IS NOT DISTINCT FROM v_receipt.task_patch_wait_minutes;
+      END IF;
+
+      v_task_patch_confirmed := v_task_owned
+        AND NOT v_task_deleted
+        AND v_receipt.task_patch_base_updated_at IS NOT NULL
+        AND v_task_revision_matches
+        AND v_task_state_matches;
+    END IF;
+  END IF;
+
+  -- Narrow legacy recovery for the previously deployed dock-created path. It
+  -- requires the exact old missing-row branch plus the complete canonical Focus
+  -- postimage, source identity, wait/completion evidence, savedAt identity, and
+  -- proof that no tasks row exists. Any missing field remains manual.
+  IF v_original_code = 'TASK_PATCH_OUTCOME_UNKNOWN'
+    AND v_failure_stage IS DISTINCT FROM 'focus_session_cas'
+    AND v_receipt.task_patch_base_updated_at IS NULL
+    AND v_receipt.task_patch_id IS NOT NULL
+    AND v_receipt.task_patch_id = v_receipt.task_id
+    AND v_receipt.task_patch_kind IS NOT NULL
+    AND v_receipt.focus_session_id IS NOT NULL
+    AND v_receipt.action IN ('complete-front', 'wait-front')
+    AND v_receipt.canonical_response->'ok' IS NOT DISTINCT FROM 'false'::JSONB
+    AND v_receipt.canonical_response->'status' IS NOT DISTINCT FROM '503'::JSONB
+    AND v_receipt.canonical_response->>'operationId' = p_operation_id::TEXT
+    AND v_receipt.canonical_response->>'error' =
+      'Focus action committed but task owner/base lookup was not confirmed'
+    AND v_focus_found
+    AND v_session.ended_at IS NULL
+    AND pg_catalog.jsonb_typeof(v_session.session_state) = 'object'
+    AND pg_catalog.jsonb_typeof(v_session.session_state->'entries') = 'array'
+    AND pg_catalog.jsonb_typeof(v_session.session_state->'session') = 'object'
+    AND v_session.session_state ? 'savedAt'
+    AND pg_catalog.jsonb_typeof(v_session.session_state->'savedAt') = 'string'
+    AND v_session.session_state->>'savedAt' ~
+      '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$'
+    AND pg_catalog.jsonb_typeof(v_session.session_state->'session'->'mainTaskId')
+      IN ('string', 'null')
+    AND pg_catalog.jsonb_typeof(v_session.session_state->'session'->'comboSelectIds') = 'array'
+    AND pg_catalog.jsonb_typeof(v_session.session_state->'session'->'backupIds') = 'array'
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_catalog.jsonb_array_elements(v_session.session_state->'entries') AS entry
+      WHERE pg_catalog.jsonb_typeof(entry) IS DISTINCT FROM 'object'
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_catalog.jsonb_array_elements(v_session.session_state->'session'->'comboSelectIds') AS item
+      WHERE pg_catalog.jsonb_typeof(item) IS DISTINCT FROM 'string'
+    )
+    AND NOT EXISTS (
+      SELECT 1
+      FROM pg_catalog.jsonb_array_elements(v_session.session_state->'session'->'backupIds') AS item
+      WHERE pg_catalog.jsonb_typeof(item) IS DISTINCT FROM 'string'
+    )
+    AND NOT v_task_found
+  THEN
+    v_saved_at := (v_session.session_state->>'savedAt')::TIMESTAMPTZ;
+
+    IF v_saved_at = v_receipt.created_at THEN
+      SELECT count(*)::INTEGER
+      INTO v_entry_count
+      FROM pg_catalog.jsonb_array_elements(v_session.session_state->'entries') AS entry
+      WHERE entry->>'taskId' = v_receipt.task_patch_id::TEXT;
+
+      SELECT count(*)::INTEGER
+      INTO v_duplicate_source_count
+      FROM (
+        SELECT pg_catalog.lower(entry->>'sourceBlackBoxEntryId') AS source_id
+        FROM pg_catalog.jsonb_array_elements(v_session.session_state->'entries') AS entry
+        WHERE entry->>'sourceBlackBoxEntryId' IS NOT NULL
+        GROUP BY 1
+        HAVING pg_catalog.count(*) > 1
+      ) AS duplicate_source;
+
+      IF v_entry_count = 1 AND v_duplicate_source_count = 0 THEN
+        SELECT entry
+        INTO v_entry
+        FROM pg_catalog.jsonb_array_elements(v_session.session_state->'entries') AS entry
+        WHERE entry->>'taskId' = v_receipt.task_patch_id::TEXT;
+
+        IF pg_catalog.jsonb_typeof(v_entry) = 'object'
+          AND v_entry->>'sourceKind' = 'dock-created'
+          AND v_entry ? 'sourceProjectId'
+          AND v_entry->'sourceProjectId' IS NOT DISTINCT FROM 'null'::JSONB
+          AND v_entry ? 'sourceBlackBoxEntryId'
+          AND pg_catalog.jsonb_typeof(v_entry->'sourceBlackBoxEntryId') = 'string'
+          AND v_entry->>'sourceBlackBoxEntryId' ~*
+            '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          IF v_receipt.action = 'complete-front'
+            AND v_receipt.task_patch_kind = 'complete'
+            AND v_receipt.task_patch_wait_minutes IS NULL
+            AND v_entry->>'status' = 'completed'
+            AND v_entry->'isMain' IS NOT DISTINCT FROM 'false'::JSONB
+            AND v_entry ? 'waitMinutes'
+            AND v_entry->'waitMinutes' IS NOT DISTINCT FROM 'null'::JSONB
+            AND v_entry ? 'waitStartedAt'
+            AND v_entry->'waitStartedAt' IS NOT DISTINCT FROM 'null'::JSONB
+            AND v_entry ? 'waitEndAt'
+            AND v_entry->'waitEndAt' IS NOT DISTINCT FROM 'null'::JSONB
+          THEN
+            v_legacy_dock_evidence_ok := TRUE;
+            v_legacy_dock_reason := 'legacy_dock_completion_postimage_confirmed';
+          ELSIF v_receipt.action = 'wait-front'
+            AND v_receipt.task_patch_kind = 'wait'
+            AND v_receipt.task_patch_wait_minutes > 0
+            AND v_entry->>'status' = 'suspended_waiting'
+            AND pg_catalog.jsonb_typeof(v_entry->'waitMinutes') = 'number'
+            AND pg_catalog.jsonb_typeof(v_entry->'waitStartedAt') = 'string'
+            AND v_entry->>'waitStartedAt' ~
+              '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$'
+            AND pg_catalog.jsonb_typeof(v_entry->'waitEndAt') = 'string'
+            AND v_entry->>'waitEndAt' ~
+              '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{1,6})?Z$'
+          THEN
+            IF (v_entry->>'waitMinutes')::NUMERIC
+                = v_receipt.task_patch_wait_minutes::NUMERIC
+              AND (v_entry->>'waitStartedAt')::TIMESTAMPTZ = v_receipt.created_at
+              AND (v_entry->>'waitEndAt')::TIMESTAMPTZ =
+                v_receipt.created_at + pg_catalog.make_interval(
+                  mins => v_receipt.task_patch_wait_minutes
+                )
+            THEN
+              v_wait_end_at := (v_entry->>'waitEndAt')::TIMESTAMPTZ;
+              v_legacy_dock_evidence_ok := TRUE;
+              v_legacy_dock_reason := 'legacy_dock_wait_postimage_confirmed';
+            END IF;
+          END IF;
+        END IF;
+      END IF;
+    END IF;
+  END IF;
+
+  IF v_failure_stage = 'focus_session_cas' THEN
+    v_classification := 'not_applied';
+    v_reason := 'focus_session_cas';
+  ELSIF v_focus_evidence_ok AND v_task_patch_confirmed THEN
+    v_classification := 'completed';
+    v_reason := 'exact_receipt_postimage_and_revision_confirmed';
+  ELSIF v_legacy_dock_evidence_ok THEN
+    v_classification := 'completed';
+    v_reason := v_legacy_dock_reason;
+  ELSE
+    v_classification := 'manual_reconciliation_required';
+    IF NOT v_focus_found THEN
+      v_reason := 'focus_session_missing';
+    ELSIF v_receipt.focus_updated_at IS NULL OR v_receipt.next_session_state IS NULL THEN
+      v_reason := 'legacy_revision_unavailable';
+    ELSIF NOT v_focus_revision_matches THEN
+      v_reason := 'focus_revision_changed';
+    ELSIF NOT v_focus_state_matches THEN
+      v_reason := 'focus_postimage_changed';
+    ELSIF v_receipt.task_patch_id IS NOT NULL AND NOT v_task_found THEN
+      v_reason := 'task_missing';
+    ELSIF v_receipt.task_patch_id IS NOT NULL AND NOT v_task_owned THEN
+      v_reason := 'task_owner_unverified';
+    ELSIF v_receipt.task_patch_id IS NOT NULL AND v_task_deleted THEN
+      v_reason := 'task_deleted';
+    ELSIF v_receipt.task_patch_id IS NOT NULL AND v_receipt.task_patch_updated_at IS NULL THEN
+      v_reason := 'task_revision_unavailable';
+    ELSIF v_receipt.task_patch_id IS NOT NULL AND NOT v_task_revision_matches THEN
+      v_reason := 'task_revision_changed';
+    ELSIF v_receipt.task_patch_id IS NOT NULL AND NOT v_task_state_matches THEN
+      v_reason := 'task_patch_state_unverified';
+    ELSE
+      v_reason := v_legacy_dock_reason;
+    END IF;
+  END IF;
+
+  v_receipt_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(pg_catalog.to_jsonb(v_receipt)::TEXT, 'UTF8'),
+      'sha256'
+    ),
+    'hex'
+  );
+  v_evidence := pg_catalog.jsonb_build_object(
+    'receiptStatus', v_receipt.status,
+    'originalReceiptSha256', v_receipt_digest,
+    'failureStage', v_failure_stage,
+    'originalCode', v_original_code,
+    'receiptCreatedAt', v_receipt.created_at,
+    'receiptExpiresAt', v_receipt.expires_at,
+    'expired', v_receipt.expires_at <= v_now,
+    'legacyTimestampHeuristicUsed', FALSE,
+    'focusSession', pg_catalog.jsonb_build_object(
+      'found', v_focus_found,
+      'ended', CASE WHEN v_focus_found THEN v_session.ended_at IS NOT NULL ELSE NULL END,
+      'recordedPostimage', v_receipt.next_session_state IS NOT NULL,
+      'recordedRevision', v_receipt.focus_updated_at,
+      'revisionMatchesReceipt', v_focus_revision_matches,
+      'stateMatchesRecordedPostimage', v_focus_state_matches
+    ),
+    'taskPatch', pg_catalog.jsonb_build_object(
+      'requested', v_receipt.task_patch_id IS NOT NULL,
+      'recordedBase', v_receipt.task_patch_base_updated_at,
+      'recordedRevision', v_receipt.task_patch_updated_at,
+      'found', v_task_found,
+      'owned', v_task_owned,
+      'deleted', v_task_deleted,
+      'revisionMatchesReceipt', v_task_revision_matches,
+      'stateMatchesRequestedPostimage', v_task_state_matches,
+      'confirmed', v_task_patch_confirmed
+    ),
+    'legacyDockEvidence', pg_catalog.jsonb_build_object(
+      'confirmed', v_legacy_dock_evidence_ok,
+      'reason', v_legacy_dock_reason,
+      'matchingEntryCount', v_entry_count,
+      'duplicateSourceIdCount', v_duplicate_source_count,
+      'recordedSavedAt', v_saved_at,
+      'waitEndAt', v_wait_end_at
+    )
+  );
+  v_evidence_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(v_evidence::TEXT, 'UTF8'),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  IF v_classification = 'completed' THEN
+    IF v_receipt.action_result IS NOT NULL THEN
+      v_response := pg_catalog.jsonb_build_object(
+        'ok', TRUE,
+        'action', v_receipt.action,
+        'taskId', COALESCE(
+          v_receipt.action_result->'taskId',
+          pg_catalog.to_jsonb(COALESCE(v_receipt.task_patch_id, v_receipt.task_id))
+        ),
+        'mainTaskId', COALESCE(v_receipt.action_result->'mainTaskId', 'null'::JSONB),
+        'comboSelectIds', COALESCE(v_receipt.action_result->'comboSelectIds', '[]'::JSONB),
+        'backupIds', COALESCE(v_receipt.action_result->'backupIds', '[]'::JSONB),
+        'updatedAt', COALESCE(
+          v_receipt.focus_updated_at,
+          CASE WHEN v_focus_found THEN v_session.updated_at ELSE NULL END,
+          v_receipt.created_at
+        )
+      );
+      IF pg_catalog.jsonb_typeof(v_receipt.action_result->'waitEndAt') = 'string' THEN
+        v_response := v_response
+          || pg_catalog.jsonb_build_object('waitEndAt', v_receipt.action_result->'waitEndAt');
+      END IF;
+    ELSE
+      v_response := pg_catalog.jsonb_build_object(
+        'ok', TRUE,
+        'action', v_receipt.action,
+        'taskId', pg_catalog.to_jsonb(
+          COALESCE(v_receipt.task_patch_id, v_receipt.task_id)
+        ),
+        'mainTaskId', COALESCE(
+          v_session.session_state #> '{session,mainTaskId}',
+          'null'::JSONB
+        ),
+        'comboSelectIds', COALESCE(
+          v_session.session_state #> '{session,comboSelectIds}',
+          '[]'::JSONB
+        ),
+        'backupIds', COALESCE(
+          v_session.session_state #> '{session,backupIds}',
+          '[]'::JSONB
+        ),
+        'updatedAt', COALESCE(
+          v_receipt.focus_updated_at,
+          CASE WHEN v_focus_found THEN v_session.updated_at ELSE NULL END,
+          v_receipt.created_at
+        )
+      );
+    END IF;
+    IF v_wait_end_at IS NOT NULL THEN
+      v_response := v_response || pg_catalog.jsonb_build_object('waitEndAt', v_wait_end_at);
+    END IF;
+    v_response := v_response || pg_catalog.jsonb_build_object(
+      'resolution', 'completed',
+      'resolutionVersion', v_resolution_version,
+      'resolvedAt', v_resolved_at
+    );
+  ELSE
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', CASE
+        WHEN v_classification = 'not_applied' THEN 'WIDGET_FOCUS_ACTION_NOT_APPLIED'
+        ELSE 'WIDGET_FOCUS_ACTION_MANUAL_RECONCILIATION_REQUIRED'
+      END,
+      'operationId', p_operation_id,
+      'resolution', v_classification,
+      'resolutionVersion', v_resolution_version,
+      'resolvedAt', v_resolved_at,
+      'reason', v_reason,
+      'originalStatus', COALESCE(v_receipt.canonical_response->'status', '503'::JSONB),
+      'expired', v_receipt.expires_at <= v_now,
+      'error', CASE
+        WHEN v_classification = 'not_applied'
+          THEN 'The focus action was not applied; retry with a new operationId'
+        ELSE 'The focus action outcome requires manual reconciliation'
+      END
+    );
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipt_resolutions (
+    device_id,
+    operation_id,
+    resolution_version,
+    classification,
+    reason,
+    evidence,
+    evidence_digest,
+    resolved_response,
+    resolved_at,
+    resolver_version
+  ) VALUES (
+    p_device_id,
+    p_operation_id,
+    v_resolution_version,
+    v_classification,
+    v_reason,
+    v_evidence,
+    v_evidence_digest,
+    v_response,
+    v_resolved_at,
+    2
+  );
+
+  RETURN v_response;
+END;
+$resolve_widget_focus_action_receipt$;
+
+REVOKE ALL ON FUNCTION public.resolve_widget_focus_action_receipt(UUID, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_binding_generation INTEGER,
+  p_operation_id UUID,
+  p_action TEXT,
+  p_task_id UUID,
+  p_wait_minutes INTEGER,
+  p_apply BOOLEAN,
+  p_focus_session_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_next_session_state JSONB,
+  p_action_result JSONB,
+  p_action_now TIMESTAMPTZ,
+  p_task_patch_id UUID,
+  p_task_patch_kind TEXT,
+  p_task_patch_wait_minutes INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_focus_action$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_original_session public.focus_sessions%ROWTYPE;
+  v_provenance_entry JSONB;
+  v_payload_digest TEXT;
+  v_action_target_text TEXT;
+  v_action_target_task_id UUID;
+  v_source_kind TEXT;
+  v_source_project_id_text TEXT;
+  v_source_project_id UUID;
+  v_provenance_match_count INTEGER := 0;
+  v_task_project_id UUID;
+  v_task_base_updated_at TIMESTAMPTZ;
+  v_task_deleted_at TIMESTAMPTZ;
+  v_task_owner_id UUID;
+  v_focus_updated_at TIMESTAMPTZ;
+  v_task_updated_at TIMESTAMPTZ;
+  v_response JSONB;
+  v_write_stage TEXT := 'focus_session';
+  v_failure_stage TEXT;
+  v_rejection_code TEXT;
+  v_rejection_error TEXT;
+  v_sqlstate TEXT;
+  v_error_message TEXT;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_operation_id IS NULL
+    OR p_binding_generation IS NULL OR p_binding_generation < 1
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'userId, deviceId, operationId, and binding generation are required'
+    );
+  END IF;
+
+  IF p_action NOT IN ('promote-secondary', 'complete-front', 'wait-front') THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION',
+      'error', 'action is not supported'
+    );
+  END IF;
+  IF p_action = 'promote-secondary' AND p_task_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_ID', 'error', 'taskId is required'
+    );
+  END IF;
+  IF p_action = 'wait-front' AND (p_wait_minutes IS NULL OR p_wait_minutes <= 0) THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_WAIT_MINUTES',
+      'error', 'waitMinutes must be a positive number'
+    );
+  END IF;
+  IF p_action <> 'wait-front' AND p_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_PAYLOAD',
+      'error', 'waitMinutes is only valid for wait-front'
+    );
+  END IF;
+
+  v_payload_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(
+        pg_catalog.jsonb_build_object(
+          'action', p_action,
+          'taskId', p_task_id,
+          'waitMinutes', p_wait_minutes
+        )::TEXT,
+        'UTF8'
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+  IF v_device.binding_generation IS DISTINCT FROM p_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+  );
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF FOUND THEN
+    IF v_receipt.status = 'completed' AND v_receipt.expires_at <= v_now THEN
+      DELETE FROM public.widget_focus_action_receipts AS receipts
+      WHERE receipts.operation_id = p_operation_id
+        AND receipts.status = 'completed'
+        AND receipts.expires_at <= v_now;
+    ELSE
+      IF v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.binding_generation IS DISTINCT FROM p_binding_generation
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.task_id IS DISTINCT FROM p_task_id
+        OR v_receipt.wait_minutes IS DISTINCT FROM p_wait_minutes
+        OR v_receipt.payload_digest IS DISTINCT FROM v_payload_digest
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 409, 'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget focus action'
+        );
+      END IF;
+
+      IF v_receipt.status = 'unknown' THEN
+        RETURN public.resolve_widget_focus_action_receipt(p_device_id, p_operation_id);
+      END IF;
+      RETURN v_receipt.canonical_response;
+    END IF;
+  END IF;
+
+  IF NOT p_apply THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists; load current focus state and submit the mutation'
+    );
+  END IF;
+  IF p_focus_session_id IS NULL OR p_expected_updated_at IS NULL
+    OR p_action_now IS NULL OR p_action_result IS NULL
+    OR pg_catalog.jsonb_typeof(p_action_result) IS DISTINCT FROM 'object'
+    OR pg_catalog.jsonb_typeof(p_action_result->'comboSelectIds') IS DISTINCT FROM 'array'
+    OR pg_catalog.jsonb_typeof(p_action_result->'backupIds') IS DISTINCT FROM 'array'
+    OR p_action_result->>'action' IS DISTINCT FROM p_action
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_RESULT',
+      'error', 'Focus action result is incomplete'
+    );
+  END IF;
+  IF p_task_patch_kind IS NOT NULL
+    AND (p_task_patch_kind NOT IN ('complete', 'wait') OR p_task_patch_id IS NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch identity is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'wait'
+    AND (p_task_patch_wait_minutes IS NULL OR p_task_patch_wait_minutes <= 0)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Wait task patch is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'complete' AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Complete task patch cannot carry wait minutes'
+    );
+  END IF;
+  IF p_task_patch_kind IS NULL AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch wait minutes require a task patch kind'
+    );
+  END IF;
+  IF p_action = 'promote-secondary'
+    AND (p_task_patch_id IS NOT NULL
+      OR p_task_patch_kind IS NOT NULL
+      OR p_task_patch_wait_minutes IS NOT NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'promote-secondary cannot carry a task patch'
+    );
+  END IF;
+
+  v_write_stage := 'focus_session';
+  BEGIN
+    SELECT sessions.*
+    INTO v_original_session
+    FROM public.focus_sessions AS sessions
+    WHERE sessions.id = p_focus_session_id
+      AND sessions.user_id = p_user_id
+    FOR UPDATE OF sessions;
+
+    IF NOT FOUND THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_original_session.updated_at IS DISTINCT FROM p_expected_updated_at
+      OR v_original_session.ended_at IS NOT NULL
+    THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_action IN ('complete-front', 'wait-front') THEN
+      v_action_target_text := NULLIF(
+        pg_catalog.btrim(p_action_result->>'taskId'),
+        ''
+      );
+      IF v_action_target_text IS NULL THEN
+        v_action_target_text := COALESCE(
+          p_task_patch_id::TEXT,
+          p_task_id::TEXT
+        );
+      END IF;
+
+      IF v_action_target_text IS NULL
+        OR v_action_target_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Action target task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_action_target_task_id := v_action_target_text::UUID;
+
+      IF (p_task_id IS NOT NULL AND p_task_id IS DISTINCT FROM v_action_target_task_id)
+        OR (p_task_patch_id IS NOT NULL
+          AND p_task_patch_id IS DISTINCT FROM v_action_target_task_id)
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+        v_rejection_error := 'Task patch, request, and action result identities disagree';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      IF pg_catalog.jsonb_typeof(v_original_session.session_state) IS DISTINCT FROM 'object'
+        OR pg_catalog.jsonb_typeof(v_original_session.session_state->'entries') IS DISTINCT FROM 'array'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session lacks a verifiable entries array';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT count(*)::INTEGER
+      INTO v_provenance_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF v_provenance_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session must contain exactly one target task entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_provenance_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_provenance_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_source_kind := v_provenance_entry->>'sourceKind';
+
+      IF v_source_kind = 'project-task' THEN
+        IF p_task_patch_id IS DISTINCT FROM v_action_target_task_id
+          OR p_task_patch_kind IS DISTINCT FROM (CASE
+            WHEN p_action = 'complete-front' THEN 'complete'
+            WHEN p_action = 'wait-front' THEN 'wait'
+            ELSE NULL
+          END)
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'project-task provenance requires an exact task patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_provenance_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'project-task entry requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id_text := pg_catalog.btrim(
+          v_provenance_entry->>'sourceProjectId'
+        );
+        IF v_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id := v_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id
+        INTO v_task_project_id,
+             v_task_base_updated_at,
+             v_task_deleted_at,
+             v_task_owner_id
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_action_target_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_project_id IS DISTINCT FROM v_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Task project does not match the captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_deleted_at IS NOT NULL
+          OR v_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_task_base_updated_at IS NULL
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_source_kind = 'dock-created' THEN
+        IF p_task_patch_id IS NOT NULL OR p_task_patch_kind IS NOT NULL THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'dock-created source must not carry a tasks patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR v_provenance_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'dock-created entry requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+
+    UPDATE public.focus_sessions AS focus
+    SET session_state = p_next_session_state,
+        updated_at = p_action_now
+    WHERE focus.id = p_focus_session_id
+      AND focus.user_id = p_user_id
+      AND focus.updated_at = p_expected_updated_at
+      AND focus.ended_at IS NULL
+    RETURNING focus.updated_at INTO v_focus_updated_at;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'WIDGET_FOCUS_SESSION_CAS_LOST'
+        USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+      v_write_stage := 'task_patch';
+      IF p_task_patch_kind = 'complete' THEN
+        UPDATE public.tasks AS task
+        SET status = 'completed',
+            wait_minutes = NULL,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      ELSE
+        UPDATE public.tasks AS task
+        SET wait_minutes = p_task_patch_wait_minutes,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      END IF;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'WIDGET_FOCUS_TASK_CAS_LOST'
+          USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS
+      v_sqlstate = RETURNED_SQLSTATE,
+      v_error_message = MESSAGE_TEXT;
+
+    IF v_sqlstate IN ('40001', '40P01', '55P03', '57014') THEN
+      RAISE;
+    END IF;
+
+    IF v_error_message = 'WIDGET_FOCUS_PROVENANCE_REJECTED' THEN
+      NULL;
+    ELSIF v_error_message = 'WIDGET_FOCUS_SESSION_CAS_LOST' THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+    ELSIF v_error_message = 'WIDGET_FOCUS_TASK_CAS_LOST' THEN
+      v_failure_stage := 'task_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task changed before its patch; the focus action was rolled back';
+    ELSIF v_write_stage = 'task_patch' THEN
+      v_failure_stage := 'task_patch_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task patch failed; the focus action was rolled back';
+    ELSE
+      v_failure_stage := 'focus_session_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session write failed; no business write was applied';
+    END IF;
+
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', v_rejection_code,
+      'resolution', 'not_applied',
+      'operationId', p_operation_id,
+      'failureStage', v_failure_stage,
+      'reason', v_failure_stage,
+      'error', v_rejection_error
+    );
+    INSERT INTO public.widget_focus_action_receipts (
+      device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+      payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+      task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+      canonical_response, created_at, expires_at, next_session_state, action_result,
+      failure_stage, focus_updated_at
+    ) VALUES (
+      p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+      p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+      p_task_patch_kind, 'not_applied', p_task_patch_wait_minutes,
+      v_task_base_updated_at, NULL, v_response, p_action_now,
+      p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+      v_failure_stage, NULL
+    );
+    RETURN v_response;
+  END;
+
+  v_response := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'action', p_action,
+    'taskId', p_action_result->'taskId',
+    'mainTaskId', p_action_result->'mainTaskId',
+    'comboSelectIds', p_action_result->'comboSelectIds',
+    'backupIds', p_action_result->'backupIds',
+    'updatedAt', v_focus_updated_at
+  );
+  IF pg_catalog.jsonb_typeof(p_action_result->'waitEndAt') = 'string' THEN
+    v_response := v_response
+      || pg_catalog.jsonb_build_object('waitEndAt', p_action_result->'waitEndAt');
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipts (
+    device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+    payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+    task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+    canonical_response, created_at, expires_at, next_session_state, action_result,
+    failure_stage, focus_updated_at
+  ) VALUES (
+    p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+    p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+    p_task_patch_kind, 'completed', p_task_patch_wait_minutes,
+    v_task_base_updated_at, v_task_updated_at, v_response, p_action_now,
+    p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+    NULL, v_focus_updated_at
+  );
+
+  RETURN v_response;
+END;
+$widget_focus_action$;
+
+COMMENT ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) IS
+  'Atomically commits or replays one owner/device/binding-bound Widget Focus action; task failures roll back Focus and record a terminal not_applied receipt.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) TO service_role;
+
+DO $widget_focus_action_transaction_boundary_postcondition$
+DECLARE
+  v_status_constraint TEXT;
+  v_failure_constraint TEXT;
+  v_apply_oid OID := pg_catalog.to_regprocedure(
+    'public.apply_widget_focus_action(uuid,uuid,integer,uuid,text,uuid,integer,boolean,uuid,timestamp with time zone,jsonb,jsonb,timestamp with time zone,uuid,text,integer)'
+  );
+  v_resolve_oid OID := pg_catalog.to_regprocedure(
+    'public.resolve_widget_focus_action_receipt(uuid,uuid)'
+  );
+  v_guard_oid OID := pg_catalog.to_regprocedure(
+    'public.guard_widget_focus_action_receipt_mutation()'
+  );
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1
+    FROM pg_catalog.pg_attribute
+    WHERE attrelid = 'public.widget_focus_action_receipts'::regclass
+      AND attname = 'task_patch_updated_at'
+      AND attnotnull IS FALSE
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_FOCUS_ACTION_TASK_REVISION_COLUMN_MISSING'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT pg_catalog.pg_get_constraintdef(constraint_row.oid, TRUE)
+  INTO v_status_constraint
+  FROM pg_catalog.pg_constraint AS constraint_row
+  WHERE constraint_row.conrelid = 'public.widget_focus_action_receipts'::regclass
+    AND constraint_row.conname = 'widget_focus_action_receipts_status_check';
+  IF v_status_constraint IS NULL OR v_status_constraint NOT LIKE '%not_applied%' THEN
+    RAISE EXCEPTION 'WIDGET_FOCUS_ACTION_STATUS_CONSTRAINT_DRIFT'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  SELECT pg_catalog.pg_get_constraintdef(constraint_row.oid, TRUE)
+  INTO v_failure_constraint
+  FROM pg_catalog.pg_constraint AS constraint_row
+  WHERE constraint_row.conrelid = 'public.widget_focus_action_receipts'::regclass
+    AND constraint_row.conname = 'widget_focus_action_receipts_failure_stage_check';
+  IF v_failure_constraint IS NULL
+    OR v_failure_constraint NOT LIKE '%task_precheck%'
+    OR v_failure_constraint NOT LIKE '%task_provenance%'
+    OR v_failure_constraint NOT LIKE '%focus_session_exception%'
+  THEN
+    RAISE EXCEPTION 'WIDGET_FOCUS_ACTION_FAILURE_STAGE_CONSTRAINT_DRIFT'
+      USING ERRCODE = 'P0001';
+  END IF;
+
+  IF v_apply_oid IS NULL OR v_resolve_oid IS NULL OR v_guard_oid IS NULL THEN
+    RAISE EXCEPTION 'WIDGET_FOCUS_ACTION_TRANSACTION_FUNCTION_MISSING'
+      USING ERRCODE = 'P0001';
+  END IF;
+  IF has_function_privilege('anon', v_apply_oid, 'EXECUTE')
+    OR has_function_privilege('authenticated', v_apply_oid, 'EXECUTE')
+    OR NOT has_function_privilege('service_role', v_apply_oid, 'EXECUTE')
+  THEN
+    RAISE EXCEPTION 'WIDGET_FOCUS_ACTION_APPLY_ACL_DRIFT'
+      USING ERRCODE = 'P0001';
+  END IF;
+  IF has_function_privilege('anon', v_resolve_oid, 'EXECUTE')
+    OR has_function_privilege('authenticated', v_resolve_oid, 'EXECUTE')
+    OR has_function_privilege('service_role', v_resolve_oid, 'EXECUTE')
+  THEN
+    RAISE EXCEPTION 'WIDGET_FOCUS_ACTION_RESOLVER_ACL_DRIFT'
+      USING ERRCODE = 'P0001';
+  END IF;
+END;
+$widget_focus_action_transaction_boundary_postcondition$;
+
+NOTIFY pgrst, 'reload schema';
+COMMIT;
+-- END 20261218063352_20261217150000_widget_focus_action_transaction_boundary.sql
+
+-- BEGIN 20261218063354_20261218120000_widget_focus_action_task_actionability.sql
+-- Task actionability boundary for Widget Focus actions.
+--
+-- Validates the action target and every successor that the next snapshot makes
+-- actionable (focusing/main) before any focus_sessions row is written. Project
+-- tasks must be active, owner-scoped, and undeleted; trusted dock-created inline
+-- entries with explicit null sourceProjectId remain snapshot-only.
+--
+-- Replay/idempotency behavior is unchanged: receipts are resolved before this
+-- validation, and all rejections are recorded as terminal not_applied receipts.
+
+BEGIN;
+SET LOCAL statement_timeout = '60s';
+SET LOCAL lock_timeout = '5s';
+SET LOCAL TIME ZONE 'UTC';
+
+CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_binding_generation INTEGER,
+  p_operation_id UUID,
+  p_action TEXT,
+  p_task_id UUID,
+  p_wait_minutes INTEGER,
+  p_apply BOOLEAN,
+  p_focus_session_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_next_session_state JSONB,
+  p_action_result JSONB,
+  p_action_now TIMESTAMPTZ,
+  p_task_patch_id UUID,
+  p_task_patch_kind TEXT,
+  p_task_patch_wait_minutes INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_focus_action$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_original_session public.focus_sessions%ROWTYPE;
+  v_provenance_entry JSONB;
+  v_payload_digest TEXT;
+  v_action_target_text TEXT;
+  v_action_target_task_id UUID;
+  v_source_kind TEXT;
+  v_source_project_id_text TEXT;
+  v_source_project_id UUID;
+  v_provenance_match_count INTEGER := 0;
+  v_task_project_id UUID;
+  v_task_base_updated_at TIMESTAMPTZ;
+  v_task_deleted_at TIMESTAMPTZ;
+  v_task_owner_id UUID;
+  v_task_status TEXT;
+  v_successor_id_text TEXT;
+  v_successor_task_id UUID;
+  v_successor_entry JSONB;
+  v_successor_match_count INTEGER := 0;
+  v_successor_source_kind TEXT;
+  v_successor_source_project_id_text TEXT;
+  v_successor_source_project_id UUID;
+  v_successor_task_project_id UUID;
+  v_successor_task_updated_at TIMESTAMPTZ;
+  v_successor_task_deleted_at TIMESTAMPTZ;
+  v_successor_task_owner_id UUID;
+  v_successor_task_status TEXT;
+  v_focus_updated_at TIMESTAMPTZ;
+  v_task_updated_at TIMESTAMPTZ;
+  v_response JSONB;
+  v_write_stage TEXT := 'focus_session';
+  v_failure_stage TEXT;
+  v_rejection_code TEXT;
+  v_rejection_error TEXT;
+  v_sqlstate TEXT;
+  v_error_message TEXT;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_operation_id IS NULL
+    OR p_binding_generation IS NULL OR p_binding_generation < 1
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'userId, deviceId, operationId, and binding generation are required'
+    );
+  END IF;
+
+  IF p_action NOT IN ('promote-secondary', 'complete-front', 'wait-front') THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION',
+      'error', 'action is not supported'
+    );
+  END IF;
+  IF p_action = 'promote-secondary' AND p_task_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_ID', 'error', 'taskId is required'
+    );
+  END IF;
+  IF p_action = 'wait-front' AND (p_wait_minutes IS NULL OR p_wait_minutes <= 0) THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_WAIT_MINUTES',
+      'error', 'waitMinutes must be a positive number'
+    );
+  END IF;
+  IF p_action <> 'wait-front' AND p_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_PAYLOAD',
+      'error', 'waitMinutes is only valid for wait-front'
+    );
+  END IF;
+
+  v_payload_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(
+        pg_catalog.jsonb_build_object(
+          'action', p_action,
+          'taskId', p_task_id,
+          'waitMinutes', p_wait_minutes
+        )::TEXT,
+        'UTF8'
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+  IF v_device.binding_generation IS DISTINCT FROM p_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+  );
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF FOUND THEN
+    IF v_receipt.status = 'completed' AND v_receipt.expires_at <= v_now THEN
+      DELETE FROM public.widget_focus_action_receipts AS receipts
+      WHERE receipts.operation_id = p_operation_id
+        AND receipts.status = 'completed'
+        AND receipts.expires_at <= v_now;
+    ELSE
+      IF v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.binding_generation IS DISTINCT FROM p_binding_generation
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.task_id IS DISTINCT FROM p_task_id
+        OR v_receipt.wait_minutes IS DISTINCT FROM p_wait_minutes
+        OR v_receipt.payload_digest IS DISTINCT FROM v_payload_digest
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 409, 'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget focus action'
+        );
+      END IF;
+
+      IF v_receipt.status = 'unknown' THEN
+        RETURN public.resolve_widget_focus_action_receipt(p_device_id, p_operation_id);
+      END IF;
+      RETURN v_receipt.canonical_response;
+    END IF;
+  END IF;
+
+  IF NOT p_apply THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists; load current focus state and submit the mutation'
+    );
+  END IF;
+  IF p_focus_session_id IS NULL OR p_expected_updated_at IS NULL
+    OR p_action_now IS NULL OR p_action_result IS NULL
+    OR pg_catalog.jsonb_typeof(p_action_result) IS DISTINCT FROM 'object'
+    OR pg_catalog.jsonb_typeof(p_action_result->'comboSelectIds') IS DISTINCT FROM 'array'
+    OR pg_catalog.jsonb_typeof(p_action_result->'backupIds') IS DISTINCT FROM 'array'
+    OR p_action_result->>'action' IS DISTINCT FROM p_action
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_RESULT',
+      'error', 'Focus action result is incomplete'
+    );
+  END IF;
+  IF p_task_patch_kind IS NOT NULL
+    AND (p_task_patch_kind NOT IN ('complete', 'wait') OR p_task_patch_id IS NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch identity is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'wait'
+    AND (p_task_patch_wait_minutes IS NULL OR p_task_patch_wait_minutes <= 0)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Wait task patch is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'complete' AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Complete task patch cannot carry wait minutes'
+    );
+  END IF;
+  IF p_task_patch_kind IS NULL AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch wait minutes require a task patch kind'
+    );
+  END IF;
+  IF p_action = 'promote-secondary'
+    AND (p_task_patch_id IS NOT NULL
+      OR p_task_patch_kind IS NOT NULL
+      OR p_task_patch_wait_minutes IS NOT NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'promote-secondary cannot carry a task patch'
+    );
+  END IF;
+
+  v_write_stage := 'focus_session';
+  BEGIN
+    SELECT sessions.*
+    INTO v_original_session
+    FROM public.focus_sessions AS sessions
+    WHERE sessions.id = p_focus_session_id
+      AND sessions.user_id = p_user_id
+    FOR UPDATE OF sessions;
+
+    IF NOT FOUND THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_original_session.updated_at IS DISTINCT FROM p_expected_updated_at
+      OR v_original_session.ended_at IS NOT NULL
+    THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_action IN ('complete-front', 'wait-front', 'promote-secondary') THEN
+      v_action_target_text := NULLIF(
+        pg_catalog.btrim(p_action_result->>'taskId'),
+        ''
+      );
+      IF v_action_target_text IS NULL THEN
+        v_action_target_text := COALESCE(
+          p_task_patch_id::TEXT,
+          p_task_id::TEXT
+        );
+      END IF;
+
+      IF v_action_target_text IS NULL
+        OR v_action_target_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Action target task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_action_target_task_id := v_action_target_text::UUID;
+
+      IF p_action = 'promote-secondary' AND p_task_id IS NULL
+        OR (p_task_id IS NOT NULL AND p_task_id IS DISTINCT FROM v_action_target_task_id)
+        OR (p_task_patch_id IS NOT NULL
+          AND p_task_patch_id IS DISTINCT FROM v_action_target_task_id)
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+        v_rejection_error := 'Task patch, request, and action result identities disagree';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      IF pg_catalog.jsonb_typeof(v_original_session.session_state) IS DISTINCT FROM 'object'
+        OR pg_catalog.jsonb_typeof(v_original_session.session_state->'entries') IS DISTINCT FROM 'array'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session lacks a verifiable entries array';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT count(*)::INTEGER
+      INTO v_provenance_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF v_provenance_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session must contain exactly one target task entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_provenance_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_provenance_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_source_kind := v_provenance_entry->>'sourceKind';
+
+      IF v_source_kind = 'project-task' THEN
+        IF p_action = 'promote-secondary' THEN
+          IF p_task_patch_id IS NOT NULL
+            OR p_task_patch_kind IS NOT NULL
+            OR p_task_patch_wait_minutes IS NOT NULL
+          THEN
+            v_failure_stage := 'task_provenance';
+            v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+            v_rejection_error := 'promote-secondary must not carry a task patch';
+            RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+          END IF;
+        ELSIF p_task_patch_id IS DISTINCT FROM v_action_target_task_id
+          OR p_task_patch_kind IS DISTINCT FROM (CASE
+            WHEN p_action = 'complete-front' THEN 'complete'
+            WHEN p_action = 'wait-front' THEN 'wait'
+            ELSE NULL
+          END)
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'project-task provenance requires an exact task patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_provenance_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'project-task entry requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id_text := pg_catalog.btrim(
+          v_provenance_entry->>'sourceProjectId'
+        );
+        IF v_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id := v_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id,
+               task.status
+        INTO v_task_project_id,
+             v_task_base_updated_at,
+             v_task_deleted_at,
+             v_task_owner_id,
+             v_task_status
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_action_target_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_project_id IS DISTINCT FROM v_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Task project does not match the captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_deleted_at IS NOT NULL
+          OR v_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_task_base_updated_at IS NULL
+          OR v_task_status IS DISTINCT FROM 'active'
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task target is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_source_kind = 'dock-created' THEN
+        IF p_task_patch_id IS NOT NULL OR p_task_patch_kind IS NOT NULL THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'dock-created source must not carry a tasks patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR v_provenance_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'dock-created entry requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+
+    -- Any task that will be made actionable by the next snapshot (focusing or
+    -- main) must have trusted provenance and be active for the current owner.
+    -- This covers automatic successor promotion without rejecting trusted inline
+    -- dock-created tasks that intentionally have no public.tasks row.
+    FOR v_successor_id_text IN
+      SELECT DISTINCT candidate.task_id
+      FROM (
+        SELECT NULLIF(
+          pg_catalog.btrim(entry->>'taskId'),
+          ''
+        ) AS task_id
+        FROM pg_catalog.jsonb_array_elements(
+          CASE
+            WHEN pg_catalog.jsonb_typeof(p_next_session_state->'entries') = 'array'
+            THEN p_next_session_state->'entries'
+            ELSE '[]'::JSONB
+          END
+        ) AS entry
+        WHERE entry->>'status' = 'focusing'
+          OR entry->>'isMain' = 'true'
+        UNION ALL
+        SELECT NULLIF(
+          pg_catalog.btrim(p_next_session_state->'session'->>'mainTaskId'),
+          ''
+        )
+        WHERE pg_catalog.jsonb_typeof(p_next_session_state->'session') = 'object'
+      ) AS candidate
+      WHERE candidate.task_id IS NOT NULL
+    LOOP
+      IF v_successor_id_text !~*
+        '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_successor_task_id := v_successor_id_text::UUID;
+
+      SELECT count(*)::INTEGER
+      INTO v_successor_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_successor_task_id::TEXT;
+
+      IF v_successor_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor must have exactly one original session entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_successor_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_successor_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_successor_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_successor_source_kind := v_successor_entry->>'sourceKind';
+
+      IF v_successor_source_kind = 'project-task' THEN
+        IF NOT (v_successor_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_successor_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Actionable successor requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_successor_source_project_id_text := pg_catalog.btrim(
+          v_successor_entry->>'sourceProjectId'
+        );
+        IF v_successor_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Actionable successor sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_successor_source_project_id := v_successor_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id,
+               task.status
+        INTO v_successor_task_project_id,
+             v_successor_task_updated_at,
+             v_successor_task_deleted_at,
+             v_successor_task_owner_id,
+             v_successor_task_status
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_successor_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Actionable successor is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_successor_task_project_id IS DISTINCT FROM v_successor_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Actionable successor project does not match captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_successor_task_deleted_at IS NOT NULL
+          OR v_successor_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_successor_task_updated_at IS NULL
+          OR v_successor_task_status IS DISTINCT FROM 'active'
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Actionable successor is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_successor_source_kind = 'dock-created' THEN
+        IF NOT (v_successor_entry ? 'sourceProjectId')
+          OR v_successor_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Dock-created actionable successor requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END LOOP;
+
+    UPDATE public.focus_sessions AS focus
+    SET session_state = p_next_session_state,
+        updated_at = p_action_now
+    WHERE focus.id = p_focus_session_id
+      AND focus.user_id = p_user_id
+      AND focus.updated_at = p_expected_updated_at
+      AND focus.ended_at IS NULL
+    RETURNING focus.updated_at INTO v_focus_updated_at;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'WIDGET_FOCUS_SESSION_CAS_LOST'
+        USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+      v_write_stage := 'task_patch';
+      IF p_task_patch_kind = 'complete' THEN
+        UPDATE public.tasks AS task
+        SET status = 'completed',
+            wait_minutes = NULL,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      ELSE
+        UPDATE public.tasks AS task
+        SET wait_minutes = p_task_patch_wait_minutes,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      END IF;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'WIDGET_FOCUS_TASK_CAS_LOST'
+          USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS
+      v_sqlstate = RETURNED_SQLSTATE,
+      v_error_message = MESSAGE_TEXT;
+
+    IF v_sqlstate IN ('40001', '40P01', '55P03', '57014') THEN
+      RAISE;
+    END IF;
+
+    IF v_error_message = 'WIDGET_FOCUS_PROVENANCE_REJECTED' THEN
+      NULL;
+    ELSIF v_error_message = 'WIDGET_FOCUS_SESSION_CAS_LOST' THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+    ELSIF v_error_message = 'WIDGET_FOCUS_TASK_CAS_LOST' THEN
+      v_failure_stage := 'task_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task changed before its patch; the focus action was rolled back';
+    ELSIF v_write_stage = 'task_patch' THEN
+      v_failure_stage := 'task_patch_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task patch failed; the focus action was rolled back';
+    ELSE
+      v_failure_stage := 'focus_session_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session write failed; no business write was applied';
+    END IF;
+
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', v_rejection_code,
+      'resolution', 'not_applied',
+      'operationId', p_operation_id,
+      'failureStage', v_failure_stage,
+      'reason', v_failure_stage,
+      'error', v_rejection_error
+    );
+    INSERT INTO public.widget_focus_action_receipts (
+      device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+      payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+      task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+      canonical_response, created_at, expires_at, next_session_state, action_result,
+      failure_stage, focus_updated_at
+    ) VALUES (
+      p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+      p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+      p_task_patch_kind, 'not_applied', p_task_patch_wait_minutes,
+      v_task_base_updated_at, NULL, v_response, p_action_now,
+      p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+      v_failure_stage, NULL
+    );
+    RETURN v_response;
+  END;
+
+  v_response := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'action', p_action,
+    'taskId', p_action_result->'taskId',
+    'mainTaskId', p_action_result->'mainTaskId',
+    'comboSelectIds', p_action_result->'comboSelectIds',
+    'backupIds', p_action_result->'backupIds',
+    'updatedAt', v_focus_updated_at
+  );
+  IF pg_catalog.jsonb_typeof(p_action_result->'waitEndAt') = 'string' THEN
+    v_response := v_response
+      || pg_catalog.jsonb_build_object('waitEndAt', p_action_result->'waitEndAt');
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipts (
+    device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+    payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+    task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+    canonical_response, created_at, expires_at, next_session_state, action_result,
+    failure_stage, focus_updated_at
+  ) VALUES (
+    p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+    p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+    p_task_patch_kind, 'completed', p_task_patch_wait_minutes,
+    v_task_base_updated_at, v_task_updated_at, v_response, p_action_now,
+    p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+    NULL, v_focus_updated_at
+  );
+
+  RETURN v_response;
+END;
+$widget_focus_action$;
+
+COMMENT ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) IS
+  'Atomically commits or replays one owner/device/binding-bound Widget Focus action with actionability validation.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) TO service_role;
+
+COMMIT;
+-- END 20261218063354_20261218120000_widget_focus_action_task_actionability.sql
+
+-- BEGIN 20261220024859_widget_focus_action_wait_expected_minutes.sql
+-- Normalize expected_minutes for Widget Focus wait patches.
+--
+-- PWA task writes keep wait_minutes <= expected_minutes by raising an empty or
+-- shorter expected_minutes to the requested wait duration. The Widget Focus
+-- RPC historically updated only wait_minutes: wait 60 on expected 25 violated
+-- tasks_wait_within_expected_check and rolled back. A NULL expected_minutes is
+-- permitted by that constraint, but was left unnormalized unlike PWA writes.
+--
+-- This forward migration keeps the task constraint unchanged, preserves the
+-- existing actionability/provenance/idempotency behavior, and applies the same
+-- wait/expected normalization inside the atomic task patch.
+
+BEGIN;
+SET LOCAL statement_timeout = '60s';
+SET LOCAL lock_timeout = '5s';
+SET LOCAL TIME ZONE 'UTC';
+DO $r42_guard$
+DECLARE f oid := 'public.apply_widget_focus_action(uuid,uuid,integer,uuid,text,uuid,integer,boolean,uuid,timestamp with time zone,jsonb,jsonb,timestamp with time zone,uuid,text,integer)'::regprocedure;
+BEGIN
+ IF NOT EXISTS (SELECT 1 FROM pg_proc p WHERE p.oid=f AND md5(p.prosrc)='a49bb45c06c5eb2d803ea13d660e0652' AND pg_get_userbyid(p.proowner)='postgres' AND p.prosecdef AND p.proconfig=ARRAY['search_path=""']::text[] AND p.proacl::text='{postgres=X/postgres,service_role=X/postgres}' AND obj_description(p.oid,'pg_proc') IS NOT DISTINCT FROM 'Atomically commits or replays one owner/device/binding-bound Widget Focus action with actionability validation.') THEN RAISE EXCEPTION 'R42_RPC_PREIMAGE_DRIFT'; END IF;
+ IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='public.tasks'::regclass AND conname='tasks_wait_within_expected_check' AND convalidated AND pg_get_constraintdef(oid)='CHECK (((expected_minutes IS NULL) OR (wait_minutes IS NULL) OR (wait_minutes <= expected_minutes)))') THEN RAISE EXCEPTION 'R42_TASK_CONSTRAINT_DRIFT'; END IF;
+END;
+$r42_guard$;
+
+
+CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_binding_generation INTEGER,
+  p_operation_id UUID,
+  p_action TEXT,
+  p_task_id UUID,
+  p_wait_minutes INTEGER,
+  p_apply BOOLEAN,
+  p_focus_session_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_next_session_state JSONB,
+  p_action_result JSONB,
+  p_action_now TIMESTAMPTZ,
+  p_task_patch_id UUID,
+  p_task_patch_kind TEXT,
+  p_task_patch_wait_minutes INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_focus_action$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_original_session public.focus_sessions%ROWTYPE;
+  v_provenance_entry JSONB;
+  v_payload_digest TEXT;
+  v_action_target_text TEXT;
+  v_action_target_task_id UUID;
+  v_source_kind TEXT;
+  v_source_project_id_text TEXT;
+  v_source_project_id UUID;
+  v_provenance_match_count INTEGER := 0;
+  v_task_project_id UUID;
+  v_task_base_updated_at TIMESTAMPTZ;
+  v_task_deleted_at TIMESTAMPTZ;
+  v_task_owner_id UUID;
+  v_task_status TEXT;
+  v_successor_id_text TEXT;
+  v_successor_task_id UUID;
+  v_successor_entry JSONB;
+  v_successor_match_count INTEGER := 0;
+  v_successor_source_kind TEXT;
+  v_successor_source_project_id_text TEXT;
+  v_successor_source_project_id UUID;
+  v_successor_task_project_id UUID;
+  v_successor_task_updated_at TIMESTAMPTZ;
+  v_successor_task_deleted_at TIMESTAMPTZ;
+  v_successor_task_owner_id UUID;
+  v_successor_task_status TEXT;
+  v_focus_updated_at TIMESTAMPTZ;
+  v_task_updated_at TIMESTAMPTZ;
+  v_response JSONB;
+  v_write_stage TEXT := 'focus_session';
+  v_failure_stage TEXT;
+  v_rejection_code TEXT;
+  v_rejection_error TEXT;
+  v_sqlstate TEXT;
+  v_error_message TEXT;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_operation_id IS NULL
+    OR p_binding_generation IS NULL OR p_binding_generation < 1
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'userId, deviceId, operationId, and binding generation are required'
+    );
+  END IF;
+
+  IF p_action NOT IN ('promote-secondary', 'complete-front', 'wait-front') THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION',
+      'error', 'action is not supported'
+    );
+  END IF;
+  IF p_action = 'promote-secondary' AND p_task_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_ID', 'error', 'taskId is required'
+    );
+  END IF;
+  IF p_action = 'wait-front' AND (p_wait_minutes IS NULL OR p_wait_minutes <= 0) THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_WAIT_MINUTES',
+      'error', 'waitMinutes must be a positive number'
+    );
+  END IF;
+  IF p_action <> 'wait-front' AND p_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_PAYLOAD',
+      'error', 'waitMinutes is only valid for wait-front'
+    );
+  END IF;
+
+  v_payload_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(
+        pg_catalog.jsonb_build_object(
+          'action', p_action,
+          'taskId', p_task_id,
+          'waitMinutes', p_wait_minutes
+        )::TEXT,
+        'UTF8'
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+  IF v_device.binding_generation IS DISTINCT FROM p_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+  );
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF FOUND THEN
+    IF v_receipt.status = 'completed' AND v_receipt.expires_at <= v_now THEN
+      DELETE FROM public.widget_focus_action_receipts AS receipts
+      WHERE receipts.operation_id = p_operation_id
+        AND receipts.status = 'completed'
+        AND receipts.expires_at <= v_now;
+    ELSE
+      IF v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.binding_generation IS DISTINCT FROM p_binding_generation
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.task_id IS DISTINCT FROM p_task_id
+        OR v_receipt.wait_minutes IS DISTINCT FROM p_wait_minutes
+        OR v_receipt.payload_digest IS DISTINCT FROM v_payload_digest
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 409, 'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget focus action'
+        );
+      END IF;
+
+      IF v_receipt.status = 'unknown' THEN
+        RETURN public.resolve_widget_focus_action_receipt(p_device_id, p_operation_id);
+      END IF;
+      RETURN v_receipt.canonical_response;
+    END IF;
+  END IF;
+
+  IF NOT p_apply THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists; load current focus state and submit the mutation'
+    );
+  END IF;
+  IF p_focus_session_id IS NULL OR p_expected_updated_at IS NULL
+    OR p_action_now IS NULL OR p_action_result IS NULL
+    OR pg_catalog.jsonb_typeof(p_action_result) IS DISTINCT FROM 'object'
+    OR pg_catalog.jsonb_typeof(p_action_result->'comboSelectIds') IS DISTINCT FROM 'array'
+    OR pg_catalog.jsonb_typeof(p_action_result->'backupIds') IS DISTINCT FROM 'array'
+    OR p_action_result->>'action' IS DISTINCT FROM p_action
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_RESULT',
+      'error', 'Focus action result is incomplete'
+    );
+  END IF;
+  IF p_task_patch_kind IS NOT NULL
+    AND (p_task_patch_kind NOT IN ('complete', 'wait') OR p_task_patch_id IS NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch identity is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'wait'
+    AND (p_task_patch_wait_minutes IS NULL OR p_task_patch_wait_minutes <= 0)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Wait task patch is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'complete' AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Complete task patch cannot carry wait minutes'
+    );
+  END IF;
+  IF p_task_patch_kind IS NULL AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch wait minutes require a task patch kind'
+    );
+  END IF;
+  IF p_action = 'promote-secondary'
+    AND (p_task_patch_id IS NOT NULL
+      OR p_task_patch_kind IS NOT NULL
+      OR p_task_patch_wait_minutes IS NOT NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'promote-secondary cannot carry a task patch'
+    );
+  END IF;
+
+  v_write_stage := 'focus_session';
+  BEGIN
+    SELECT sessions.*
+    INTO v_original_session
+    FROM public.focus_sessions AS sessions
+    WHERE sessions.id = p_focus_session_id
+      AND sessions.user_id = p_user_id
+    FOR UPDATE OF sessions;
+
+    IF NOT FOUND THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_original_session.updated_at IS DISTINCT FROM p_expected_updated_at
+      OR v_original_session.ended_at IS NOT NULL
+    THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_action IN ('complete-front', 'wait-front', 'promote-secondary') THEN
+      v_action_target_text := NULLIF(
+        pg_catalog.btrim(p_action_result->>'taskId'),
+        ''
+      );
+      IF v_action_target_text IS NULL THEN
+        v_action_target_text := COALESCE(
+          p_task_patch_id::TEXT,
+          p_task_id::TEXT
+        );
+      END IF;
+
+      IF v_action_target_text IS NULL
+        OR v_action_target_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Action target task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_action_target_task_id := v_action_target_text::UUID;
+
+      IF p_action = 'promote-secondary' AND p_task_id IS NULL
+        OR (p_task_id IS NOT NULL AND p_task_id IS DISTINCT FROM v_action_target_task_id)
+        OR (p_task_patch_id IS NOT NULL
+          AND p_task_patch_id IS DISTINCT FROM v_action_target_task_id)
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+        v_rejection_error := 'Task patch, request, and action result identities disagree';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      IF pg_catalog.jsonb_typeof(v_original_session.session_state) IS DISTINCT FROM 'object'
+        OR pg_catalog.jsonb_typeof(v_original_session.session_state->'entries') IS DISTINCT FROM 'array'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session lacks a verifiable entries array';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT count(*)::INTEGER
+      INTO v_provenance_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF v_provenance_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session must contain exactly one target task entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_provenance_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_provenance_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_source_kind := v_provenance_entry->>'sourceKind';
+
+      IF v_source_kind = 'project-task' THEN
+        IF p_action = 'promote-secondary' THEN
+          IF p_task_patch_id IS NOT NULL
+            OR p_task_patch_kind IS NOT NULL
+            OR p_task_patch_wait_minutes IS NOT NULL
+          THEN
+            v_failure_stage := 'task_provenance';
+            v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+            v_rejection_error := 'promote-secondary must not carry a task patch';
+            RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+          END IF;
+        ELSIF p_task_patch_id IS DISTINCT FROM v_action_target_task_id
+          OR p_task_patch_kind IS DISTINCT FROM (CASE
+            WHEN p_action = 'complete-front' THEN 'complete'
+            WHEN p_action = 'wait-front' THEN 'wait'
+            ELSE NULL
+          END)
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'project-task provenance requires an exact task patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_provenance_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'project-task entry requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id_text := pg_catalog.btrim(
+          v_provenance_entry->>'sourceProjectId'
+        );
+        IF v_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id := v_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id,
+               task.status
+        INTO v_task_project_id,
+             v_task_base_updated_at,
+             v_task_deleted_at,
+             v_task_owner_id,
+             v_task_status
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_action_target_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_project_id IS DISTINCT FROM v_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Task project does not match the captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_deleted_at IS NOT NULL
+          OR v_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_task_base_updated_at IS NULL
+          OR v_task_status IS DISTINCT FROM 'active'
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task target is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_source_kind = 'dock-created' THEN
+        IF p_task_patch_id IS NOT NULL OR p_task_patch_kind IS NOT NULL THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'dock-created source must not carry a tasks patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR v_provenance_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'dock-created entry requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+
+    -- Any task that will be made actionable by the next snapshot (focusing or
+    -- main) must have trusted provenance and be active for the current owner.
+    -- This covers automatic successor promotion without rejecting trusted inline
+    -- dock-created tasks that intentionally have no public.tasks row.
+    FOR v_successor_id_text IN
+      SELECT DISTINCT candidate.task_id
+      FROM (
+        SELECT NULLIF(
+          pg_catalog.btrim(entry->>'taskId'),
+          ''
+        ) AS task_id
+        FROM pg_catalog.jsonb_array_elements(
+          CASE
+            WHEN pg_catalog.jsonb_typeof(p_next_session_state->'entries') = 'array'
+            THEN p_next_session_state->'entries'
+            ELSE '[]'::JSONB
+          END
+        ) AS entry
+        WHERE entry->>'status' = 'focusing'
+          OR entry->>'isMain' = 'true'
+        UNION ALL
+        SELECT NULLIF(
+          pg_catalog.btrim(p_next_session_state->'session'->>'mainTaskId'),
+          ''
+        )
+        WHERE pg_catalog.jsonb_typeof(p_next_session_state->'session') = 'object'
+      ) AS candidate
+      WHERE candidate.task_id IS NOT NULL
+    LOOP
+      IF v_successor_id_text !~*
+        '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_successor_task_id := v_successor_id_text::UUID;
+
+      SELECT count(*)::INTEGER
+      INTO v_successor_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_successor_task_id::TEXT;
+
+      IF v_successor_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor must have exactly one original session entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_successor_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_successor_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_successor_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_successor_source_kind := v_successor_entry->>'sourceKind';
+
+      IF v_successor_source_kind = 'project-task' THEN
+        IF NOT (v_successor_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_successor_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Actionable successor requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_successor_source_project_id_text := pg_catalog.btrim(
+          v_successor_entry->>'sourceProjectId'
+        );
+        IF v_successor_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Actionable successor sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_successor_source_project_id := v_successor_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id,
+               task.status
+        INTO v_successor_task_project_id,
+             v_successor_task_updated_at,
+             v_successor_task_deleted_at,
+             v_successor_task_owner_id,
+             v_successor_task_status
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_successor_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Actionable successor is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_successor_task_project_id IS DISTINCT FROM v_successor_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Actionable successor project does not match captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_successor_task_deleted_at IS NOT NULL
+          OR v_successor_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_successor_task_updated_at IS NULL
+          OR v_successor_task_status IS DISTINCT FROM 'active'
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Actionable successor is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_successor_source_kind = 'dock-created' THEN
+        IF NOT (v_successor_entry ? 'sourceProjectId')
+          OR v_successor_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Dock-created actionable successor requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END LOOP;
+
+    UPDATE public.focus_sessions AS focus
+    SET session_state = p_next_session_state,
+        updated_at = p_action_now
+    WHERE focus.id = p_focus_session_id
+      AND focus.user_id = p_user_id
+      AND focus.updated_at = p_expected_updated_at
+      AND focus.ended_at IS NULL
+    RETURNING focus.updated_at INTO v_focus_updated_at;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'WIDGET_FOCUS_SESSION_CAS_LOST'
+        USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+      v_write_stage := 'task_patch';
+      IF p_task_patch_kind = 'complete' THEN
+        UPDATE public.tasks AS task
+        SET status = 'completed',
+            wait_minutes = NULL,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      ELSE
+        UPDATE public.tasks AS task
+        SET expected_minutes = CASE
+              WHEN task.expected_minutes IS NULL
+                OR task.expected_minutes < p_task_patch_wait_minutes
+              THEN p_task_patch_wait_minutes
+              ELSE task.expected_minutes
+            END,
+            wait_minutes = p_task_patch_wait_minutes,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      END IF;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'WIDGET_FOCUS_TASK_CAS_LOST'
+          USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS
+      v_sqlstate = RETURNED_SQLSTATE,
+      v_error_message = MESSAGE_TEXT;
+
+    IF v_sqlstate IN ('40001', '40P01', '55P03', '57014') THEN
+      RAISE;
+    END IF;
+
+    IF v_error_message = 'WIDGET_FOCUS_PROVENANCE_REJECTED' THEN
+      NULL;
+    ELSIF v_error_message = 'WIDGET_FOCUS_SESSION_CAS_LOST' THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+    ELSIF v_error_message = 'WIDGET_FOCUS_TASK_CAS_LOST' THEN
+      v_failure_stage := 'task_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task changed before its patch; the focus action was rolled back';
+    ELSIF v_write_stage = 'task_patch' THEN
+      v_failure_stage := 'task_patch_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task patch failed; the focus action was rolled back';
+    ELSE
+      v_failure_stage := 'focus_session_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session write failed; no business write was applied';
+    END IF;
+
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', v_rejection_code,
+      'resolution', 'not_applied',
+      'operationId', p_operation_id,
+      'failureStage', v_failure_stage,
+      'reason', v_failure_stage,
+      'error', v_rejection_error
+    );
+    INSERT INTO public.widget_focus_action_receipts (
+      device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+      payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+      task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+      canonical_response, created_at, expires_at, next_session_state, action_result,
+      failure_stage, focus_updated_at
+    ) VALUES (
+      p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+      p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+      p_task_patch_kind, 'not_applied', p_task_patch_wait_minutes,
+      v_task_base_updated_at, NULL, v_response, p_action_now,
+      p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+      v_failure_stage, NULL
+    );
+    RETURN v_response;
+  END;
+
+  v_response := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'action', p_action,
+    'taskId', p_action_result->'taskId',
+    'mainTaskId', p_action_result->'mainTaskId',
+    'comboSelectIds', p_action_result->'comboSelectIds',
+    'backupIds', p_action_result->'backupIds',
+    'updatedAt', v_focus_updated_at
+  );
+  IF pg_catalog.jsonb_typeof(p_action_result->'waitEndAt') = 'string' THEN
+    v_response := v_response
+      || pg_catalog.jsonb_build_object('waitEndAt', p_action_result->'waitEndAt');
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipts (
+    device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+    payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+    task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+    canonical_response, created_at, expires_at, next_session_state, action_result,
+    failure_stage, focus_updated_at
+  ) VALUES (
+    p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+    p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+    p_task_patch_kind, 'completed', p_task_patch_wait_minutes,
+    v_task_base_updated_at, v_task_updated_at, v_response, p_action_now,
+    p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+    NULL, v_focus_updated_at
+  );
+
+  RETURN v_response;
+END;
+$widget_focus_action$;
+
+COMMENT ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) IS
+  'Atomically commits or replays one owner/device/binding-bound Widget Focus action with actionability validation and wait/expected normalization.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) TO service_role;
+
+COMMIT;
+-- END 20261220024859_widget_focus_action_wait_expected_minutes.sql
+
+-- BEGIN 20261220131257_widget_focus_session_lifecycle_selection.sql
+-- Prefer the newest focus-session lifecycle instead of the row with the latest
+-- revision timestamp, and expose an owner-scoped focusSessionsWatermark
+-- (max(updated_at)) independent of which lifecycle row is selected. A late
+-- update to an old ended session may refresh updated_at, but it must neither
+-- shadow a newer active session nor resurrect an older unended session after a
+-- newer lifecycle has ended. The separate watermark lets summary version
+-- cursors remain monotonic when lifecycle selection changes rows.
+--
+-- Source preimage: 20261213040000_widget_summary_dock_completion_filter.sql
+-- Source SHA256: 5b1f890859971b6893e59526be9d03b4875b6aa5a442d9721720282688e4e30d
+-- Reviewed prosrc canonical predecessor: 18772b41cb1a4394c43ad34b092c6efe809bc95a3646ce1b64494753161529b6
+-- Reviewed prosrc local-only unpublished candidate preimage: 847f295a8192a3b1a1a5ebdc2a34a0131098a6528a04d3648b6aa506edf4d61f (not production evidence)
+-- Reviewed prosrc postimage: ec9c0cacd670b4f7134a8e7ff4e4495d010992bd20ba509f9690f2e85fdc5e78
+-- This forward migration changes only focus-session lifecycle selection and the
+-- additive owner-scoped watermark. Existing summary aggregation behavior is
+-- unchanged. It pins the canonical function signature, body, search path,
+-- volatility and ACL boundary before replacement so an unknown live definition
+-- cannot be overwritten. The 847f... hash is accepted solely to converge a
+-- local database that applied the previous unpublished candidate; it is not
+-- production evidence.
+--
+-- Lifecycle order is: started_at DESC, updated_at DESC, id DESC.
+-- ended_at is deliberately not a selection predicate: active-first selection
+-- would resurrect an older unended row after a newer lifecycle has ended.
+
+BEGIN;
+SET LOCAL statement_timeout = '30s';
+SET LOCAL lock_timeout = '5s';
+SET LOCAL TIME ZONE 'UTC';
+
+DO $widget_summary_focus_lifecycle_preimage_guard$
+DECLARE
+  v_function oid := to_regprocedure('public.widget_summary_wave1(uuid,date,integer)');
+  v_owner text;
+  v_language_oid oid;
+  v_security_definer boolean;
+  v_volatility "char";
+  v_config text[];
+  v_return_type oid;
+  v_arg_names text[];
+  v_arg_default_count smallint;
+  v_arg_defaults text;
+  v_body_hash text;
+  v_canonical_preimage_hash constant text := '18772b41cb1a4394c43ad34b092c6efe809bc95a3646ce1b64494753161529b6';
+  -- Local-only unpublished candidate convergence only; not production evidence.
+  v_unpublished_candidate_preimage_hash constant text := '847f295a8192a3b1a1a5ebdc2a34a0131098a6528a04d3648b6aa506edf4d61f';
+  v_postimage_hash constant text := 'ec9c0cacd670b4f7134a8e7ff4e4495d010992bd20ba509f9690f2e85fdc5e78';
+BEGIN
+  IF v_function IS NULL THEN
+    RAISE EXCEPTION 'widget_summary_wave1 preimage is missing';
+  END IF;
+  SELECT p.prosrc, pg_catalog.pg_get_userbyid(p.proowner),
+         p.prolang, p.prosecdef, p.provolatile, p.proconfig, p.prorettype,
+         p.proargnames, p.pronargdefaults,
+         pg_catalog.pg_get_expr(p.proargdefaults, 0)
+    INTO v_body_hash, v_owner,
+         v_language_oid, v_security_definer, v_volatility, v_config, v_return_type,
+         v_arg_names, v_arg_default_count, v_arg_defaults
+    FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = v_function;
+  v_body_hash := encode(extensions.digest(v_body_hash, 'sha256'), 'hex');
+  IF v_owner IS DISTINCT FROM 'postgres'
+     OR v_language_oid IS DISTINCT FROM (
+       SELECT l.oid FROM pg_catalog.pg_language AS l WHERE l.lanname = 'plpgsql'
+     )
+     OR v_security_definer IS NOT TRUE
+     OR v_volatility IS DISTINCT FROM 's'
+     OR v_return_type IS DISTINCT FROM 'jsonb'::regtype
+     OR v_arg_names IS DISTINCT FROM ARRAY['p_user_id', 'p_today', 'p_preview_limit']::text[]
+     OR v_arg_default_count IS DISTINCT FROM 1
+     OR v_arg_defaults IS DISTINCT FROM '6'
+     OR NOT (
+       ((v_body_hash = v_canonical_preimage_hash
+         OR v_body_hash = v_unpublished_candidate_preimage_hash)
+        AND v_config = ARRAY['search_path=pg_catalog, public']::text[])
+       OR (v_body_hash = v_postimage_hash AND v_config = ARRAY['search_path=pg_catalog, public']::text[])
+     ) THEN
+    RAISE EXCEPTION 'widget_summary_wave1 preimage is not the reviewed focus lifecycle shape';
+  END IF;
+  IF EXISTS (
+    SELECT 1
+      FROM pg_catalog.pg_proc AS metadata
+      CROSS JOIN LATERAL pg_catalog.aclexplode(
+        COALESCE(metadata.proacl, pg_catalog.acldefault('f', metadata.proowner))
+      ) AS acl
+      LEFT JOIN pg_catalog.pg_roles AS grantee ON grantee.oid = acl.grantee
+     WHERE metadata.oid = v_function
+       AND acl.privilege_type = 'EXECUTE'
+       AND (
+         acl.grantee = 0
+         OR grantee.rolname IS NULL
+         OR grantee.rolname NOT IN ('postgres', 'service_role')
+         OR (grantee.rolname = 'service_role' AND acl.is_grantable)
+       )
+  ) THEN
+    RAISE EXCEPTION 'widget_summary_wave1 preimage ACL is outside the reviewed boundary';
+  END IF;
+  IF NOT has_function_privilege('service_role', v_function, 'EXECUTE')
+     OR has_function_privilege('anon', v_function, 'EXECUTE')
+     OR has_function_privilege('authenticated', v_function, 'EXECUTE') THEN
+    RAISE EXCEPTION 'widget_summary_wave1 preimage ACL is outside the reviewed boundary';
+  END IF;
+END;
+$widget_summary_focus_lifecycle_preimage_guard$;
+
+create or replace function public.widget_summary_wave1(
+  p_user_id uuid,
+  p_today date,
+  p_preview_limit int default 6
+)
+returns jsonb
+language plpgsql
+stable
+security definer
+set search_path = pg_catalog, public
+as $$
+declare
+  v_session_json jsonb := null;
+  v_focus_sessions_watermark timestamptz;
+  v_accessible_project_ids uuid[] := array[]::uuid[];
+  v_pending_count int := 0;
+  v_unread_count int := 0;
+  v_preview jsonb := '[]'::jsonb;
+  v_black_box_watermark timestamptz;
+  v_gate_read_cooldown_cutoff timestamptz := now() - interval '30 minutes';
+  v_next_gate_review_at timestamptz;
+  v_dock_count int := 0;
+  v_dock_watermark timestamptz;
+begin
+  -- focus_sessions row identity represents one lifecycle generation. The
+  -- started_at value is its generation key; updated_at is only a revision
+  -- tie-breaker. A late update to an old ended row must neither shadow a newer
+  -- active lifecycle nor resurrect an older unended row after a newer lifecycle
+  -- has ended.
+  select jsonb_build_object(
+    'id', id,
+    'updated_at', updated_at,
+    'session_state', session_state
+  )
+    into v_session_json
+    from public.focus_sessions
+    where user_id = p_user_id
+    order by started_at desc, updated_at desc, id desc
+    limit 1;
+
+  -- The version watermark is owner-scoped and independent of which lifecycle row
+  -- is selected above. A late update to an older session may keep this watermark
+  -- monotonic when lifecycle selection moves to a row with an older updated_at.
+  select max(updated_at)
+    into v_focus_sessions_watermark
+    from public.focus_sessions
+    where user_id = p_user_id;
+
+  select coalesce(array_agg(id), array[]::uuid[])
+    into v_accessible_project_ids
+    from public.projects
+    where owner_id = p_user_id
+      and deleted_at is null;
+
+  select count(*)::int
+    into v_pending_count
+    from public.black_box_entries
+    where user_id = p_user_id
+      and deleted_at is null
+      and is_completed = false
+      and is_archived = false
+      and date < p_today
+      and (snooze_until is null or snooze_until <= p_today)
+      and (is_read = false or updated_at <= v_gate_read_cooldown_cutoff);
+
+  select count(*)::int
+    into v_unread_count
+    from public.black_box_entries
+    where user_id = p_user_id
+      and deleted_at is null
+      and is_read = false
+      and is_completed = false
+      and is_archived = false
+      and date < p_today
+      and (snooze_until is null or snooze_until <= p_today);
+
+  select max(updated_at)
+    into v_black_box_watermark
+    from public.black_box_entries
+    where user_id = p_user_id
+      and deleted_at is null
+      and is_archived = false
+      and date < p_today;
+
+  select min(updated_at + interval '30 minutes')
+    into v_next_gate_review_at
+    from public.black_box_entries
+    where user_id = p_user_id
+      and deleted_at is null
+      and is_read = true
+      and is_completed = false
+      and is_archived = false
+      and date < p_today
+      and (snooze_until is null or snooze_until <= p_today)
+      and updated_at > v_gate_read_cooldown_cutoff;
+
+  select coalesce(jsonb_agg(
+      jsonb_build_object(
+        'id', bb.id,
+        'date', bb.date,
+        'project_id', bb.project_id,
+        'content', bb.content,
+        'is_read', bb.is_read,
+        'created_at', bb.created_at,
+        'snooze_until', bb.snooze_until,
+        'updated_at', bb.updated_at
+      ) order by bb.created_at asc
+    ), '[]'::jsonb)
+    into v_preview
+    from (
+      select id, date, project_id, content, is_read, created_at, snooze_until, updated_at
+        from public.black_box_entries
+        where user_id = p_user_id
+          and deleted_at is null
+          and is_completed = false
+          and is_archived = false
+          and date < p_today
+          and (snooze_until is null or snooze_until <= p_today)
+          and (is_read = false or updated_at <= v_gate_read_cooldown_cutoff)
+        order by created_at asc
+        limit greatest(p_preview_limit, 0)
+    ) bb;
+
+  if array_length(v_accessible_project_ids, 1) is not null then
+    select (count(*) filter (where status is distinct from 'completed'))::int,
+           max(updated_at)
+      into v_dock_count, v_dock_watermark
+      from public.tasks
+      where project_id = any(v_accessible_project_ids)
+        and deleted_at is null
+        and parking_meta @> '{"state":"parked"}'::jsonb;
+  end if;
+
+  return jsonb_build_object(
+    'focusSession', v_session_json,
+    'focusSessionsWatermark', v_focus_sessions_watermark,
+    'accessibleProjectIds', to_jsonb(v_accessible_project_ids),
+    'pendingBlackBoxCount', v_pending_count,
+    'unreadBlackBoxCount', v_unread_count,
+    'nextGateReviewAt', v_next_gate_review_at,
+    'blackBoxPreview', v_preview,
+    'blackBoxWatermark', v_black_box_watermark,
+    'dockCount', v_dock_count,
+    'dockWatermark', v_dock_watermark
+  );
+end;
+$$;
+
+revoke all on function public.widget_summary_wave1(uuid, date, int) from public, anon, authenticated;
+grant execute on function public.widget_summary_wave1(uuid, date, int) to service_role;
+comment on function public.widget_summary_wave1(uuid, date, int) is
+  'Widget summary 第一波聚合：focus_sessions + projects + black_box read cooldown pending/unread counts/preview/watermark + dock count/watermark 合并到单次 RPC。';
+
+DO $widget_summary_focus_lifecycle_postcondition$
+DECLARE
+  v_function oid := to_regprocedure('public.widget_summary_wave1(uuid,date,integer)');
+  v_body_hash text;
+  v_owner text;
+  v_security_definer boolean;
+  v_volatility "char";
+  v_config text[];
+BEGIN
+  SELECT encode(extensions.digest(p.prosrc, 'sha256'), 'hex'),
+         pg_catalog.pg_get_userbyid(p.proowner),
+         p.prosecdef, p.provolatile, p.proconfig
+    INTO v_body_hash, v_owner, v_security_definer, v_volatility, v_config
+    FROM pg_catalog.pg_proc AS p
+   WHERE p.oid = v_function;
+  IF v_body_hash IS DISTINCT FROM 'ec9c0cacd670b4f7134a8e7ff4e4495d010992bd20ba509f9690f2e85fdc5e78'
+     OR v_owner IS DISTINCT FROM 'postgres'
+     OR v_security_definer IS NOT TRUE
+     OR v_volatility IS DISTINCT FROM 's'
+     OR v_config IS DISTINCT FROM ARRAY['search_path=pg_catalog, public']::text[]
+     OR NOT has_function_privilege('service_role', v_function, 'EXECUTE')
+     OR has_function_privilege('anon', v_function, 'EXECUTE')
+     OR has_function_privilege('authenticated', v_function, 'EXECUTE') THEN
+    RAISE EXCEPTION 'widget_summary_wave1 focus lifecycle/watermark postcondition failed';
+  END IF;
+END;
+$widget_summary_focus_lifecycle_postcondition$;
+
+COMMIT;
+-- END 20261220131257_widget_focus_session_lifecycle_selection.sql
+
+-- BEGIN 20261222192232_widget_action_canonical_ack.sql
+-- Canonical Widget action acknowledgements.
+--
+-- Existing migrations remain immutable. This migration replaces the two public
+-- action RPCs only: apply_widget_focus_action and
+-- apply_widget_black_box_action. Successful first applies and exact existing-
+-- receipt replays return identity derived from the validated operation and the
+-- committed receipt. The Focus receipt resolver is not replaced.
+CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_binding_generation INTEGER,
+  p_operation_id UUID,
+  p_action TEXT,
+  p_task_id UUID,
+  p_wait_minutes INTEGER,
+  p_apply BOOLEAN,
+  p_focus_session_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_next_session_state JSONB,
+  p_action_result JSONB,
+  p_action_now TIMESTAMPTZ,
+  p_task_patch_id UUID,
+  p_task_patch_kind TEXT,
+  p_task_patch_wait_minutes INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_focus_action$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_original_session public.focus_sessions%ROWTYPE;
+  v_provenance_entry JSONB;
+  v_payload_digest TEXT;
+  v_action_target_text TEXT;
+  v_action_target_task_id UUID;
+  v_source_kind TEXT;
+  v_source_project_id_text TEXT;
+  v_source_project_id UUID;
+  v_provenance_match_count INTEGER := 0;
+  v_task_project_id UUID;
+  v_task_base_updated_at TIMESTAMPTZ;
+  v_task_deleted_at TIMESTAMPTZ;
+  v_task_owner_id UUID;
+  v_focus_updated_at TIMESTAMPTZ;
+  v_task_updated_at TIMESTAMPTZ;
+  v_response JSONB;
+  v_write_stage TEXT := 'focus_session';
+  v_failure_stage TEXT;
+  v_rejection_code TEXT;
+  v_rejection_error TEXT;
+  v_sqlstate TEXT;
+  v_error_message TEXT;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_operation_id IS NULL
+    OR p_binding_generation IS NULL OR p_binding_generation < 1
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'userId, deviceId, operationId, and binding generation are required'
+    );
+  END IF;
+
+  IF p_action NOT IN ('promote-secondary', 'complete-front', 'wait-front') THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION',
+      'error', 'action is not supported'
+    );
+  END IF;
+  IF p_action = 'promote-secondary' AND p_task_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_ID', 'error', 'taskId is required'
+    );
+  END IF;
+  IF p_action = 'wait-front' AND (p_wait_minutes IS NULL OR p_wait_minutes <= 0) THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_WAIT_MINUTES',
+      'error', 'waitMinutes must be a positive number'
+    );
+  END IF;
+  IF p_action <> 'wait-front' AND p_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_PAYLOAD',
+      'error', 'waitMinutes is only valid for wait-front'
+    );
+  END IF;
+
+  v_payload_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(
+        pg_catalog.jsonb_build_object(
+          'action', p_action,
+          'taskId', p_task_id,
+          'waitMinutes', p_wait_minutes
+        )::TEXT,
+        'UTF8'
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+  IF v_device.binding_generation IS DISTINCT FROM p_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+  );
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF FOUND THEN
+    IF v_receipt.status = 'completed' AND v_receipt.expires_at <= v_now THEN
+      DELETE FROM public.widget_focus_action_receipts AS receipts
+      WHERE receipts.operation_id = p_operation_id
+        AND receipts.status = 'completed'
+        AND receipts.expires_at <= v_now;
+    ELSE
+      IF v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.binding_generation IS DISTINCT FROM p_binding_generation
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.task_id IS DISTINCT FROM p_task_id
+        OR v_receipt.wait_minutes IS DISTINCT FROM p_wait_minutes
+        OR v_receipt.payload_digest IS DISTINCT FROM v_payload_digest
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 409, 'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget focus action'
+        );
+      END IF;
+
+      IF v_receipt.status = 'unknown' THEN
+        v_response := public.resolve_widget_focus_action_receipt(p_device_id, p_operation_id);
+      ELSE
+        v_response := v_receipt.canonical_response;
+      END IF;
+
+      -- Preserve terminal rejections and reconciliation metadata verbatim. Only
+      -- successful receipts may have missing legacy identity fields added.
+      IF pg_catalog.jsonb_typeof(v_response) = 'object'
+        AND v_response->'ok' = 'false'::JSONB
+      THEN
+        RETURN v_response;
+      END IF;
+      v_action_target_text := COALESCE(
+        v_receipt.task_id::TEXT,
+        v_receipt.task_patch_id::TEXT,
+        v_receipt.action_result->>'taskId',
+        v_response->>'taskId'
+      );
+      IF pg_catalog.jsonb_typeof(v_response) IS DISTINCT FROM 'object'
+        OR v_response->'ok' IS DISTINCT FROM 'true'::JSONB
+        OR v_action_target_text IS NULL
+        OR v_action_target_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        OR (v_response ? 'operationId' AND (
+          pg_catalog.jsonb_typeof(v_response->'operationId') IS DISTINCT FROM 'string'
+          OR v_response->>'operationId' IS DISTINCT FROM v_receipt.operation_id::TEXT
+        ))
+        OR (v_response ? 'action' AND (
+          pg_catalog.jsonb_typeof(v_response->'action') IS DISTINCT FROM 'string'
+          OR v_response->>'action' IS DISTINCT FROM v_receipt.action
+        ))
+        OR (v_response ? 'taskId' AND (
+          pg_catalog.jsonb_typeof(v_response->'taskId') IS DISTINCT FROM 'string'
+          OR v_response->>'taskId' IS DISTINCT FROM v_action_target_text
+        ))
+        OR (v_response ? 'status' AND (
+          pg_catalog.jsonb_typeof(v_response->'status') IS DISTINCT FROM 'number'
+          OR v_response->>'status' !~ '^2[0-9]{2}$'
+        ))
+        OR (v_response ? 'receiptOnly' AND v_response->'receiptOnly' IS DISTINCT FROM 'false'::JSONB)
+        OR (v_response ? 'resolution' AND v_response->'resolution' IS DISTINCT FROM '"completed"'::JSONB)
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 502, 'code', 'INVALID_DURABLE_RESPONSE',
+          'error', 'Durable focus receipt contains an invalid success acknowledgement',
+          'operationId', v_receipt.operation_id
+        );
+      END IF;
+      -- A contradictory existing value is never overwritten with request data.
+      -- These additive fields come only from the identity-checked durable row.
+      RETURN v_response || pg_catalog.jsonb_build_object(
+        'operationId', v_receipt.operation_id,
+        'action', v_receipt.action,
+        'taskId', v_action_target_text
+      );
+    END IF;
+  END IF;
+
+  IF NOT p_apply THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists; load current focus state and submit the mutation'
+    );
+  END IF;
+  IF p_focus_session_id IS NULL OR p_expected_updated_at IS NULL
+    OR p_action_now IS NULL OR p_action_result IS NULL
+    OR pg_catalog.jsonb_typeof(p_action_result) IS DISTINCT FROM 'object'
+    OR pg_catalog.jsonb_typeof(p_action_result->'comboSelectIds') IS DISTINCT FROM 'array'
+    OR pg_catalog.jsonb_typeof(p_action_result->'backupIds') IS DISTINCT FROM 'array'
+    OR p_action_result->>'action' IS DISTINCT FROM p_action
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_RESULT',
+      'error', 'Focus action result is incomplete'
+    );
+  END IF;
+  IF p_task_patch_kind IS NOT NULL
+    AND (p_task_patch_kind NOT IN ('complete', 'wait') OR p_task_patch_id IS NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch identity is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'wait'
+    AND (p_task_patch_wait_minutes IS NULL OR p_task_patch_wait_minutes <= 0)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Wait task patch is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'complete' AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Complete task patch cannot carry wait minutes'
+    );
+  END IF;
+  IF p_task_patch_kind IS NULL AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch wait minutes require a task patch kind'
+    );
+  END IF;
+  IF p_action = 'promote-secondary'
+    AND (p_task_patch_id IS NOT NULL
+      OR p_task_patch_kind IS NOT NULL
+      OR p_task_patch_wait_minutes IS NOT NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'promote-secondary cannot carry a task patch'
+    );
+  END IF;
+
+  v_write_stage := 'focus_session';
+  BEGIN
+    SELECT sessions.*
+    INTO v_original_session
+    FROM public.focus_sessions AS sessions
+    WHERE sessions.id = p_focus_session_id
+      AND sessions.user_id = p_user_id
+    FOR UPDATE OF sessions;
+
+    IF NOT FOUND THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_original_session.updated_at IS DISTINCT FROM p_expected_updated_at
+      OR v_original_session.ended_at IS NOT NULL
+    THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_action IN ('complete-front', 'wait-front') THEN
+      v_action_target_text := NULLIF(
+        pg_catalog.btrim(p_action_result->>'taskId'),
+        ''
+      );
+      IF v_action_target_text IS NULL THEN
+        v_action_target_text := COALESCE(
+          p_task_patch_id::TEXT,
+          p_task_id::TEXT
+        );
+      END IF;
+
+      IF v_action_target_text IS NULL
+        OR v_action_target_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Action target task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_action_target_task_id := v_action_target_text::UUID;
+
+      IF (p_task_id IS NOT NULL AND p_task_id IS DISTINCT FROM v_action_target_task_id)
+        OR (p_task_patch_id IS NOT NULL
+          AND p_task_patch_id IS DISTINCT FROM v_action_target_task_id)
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+        v_rejection_error := 'Task patch, request, and action result identities disagree';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      IF pg_catalog.jsonb_typeof(v_original_session.session_state) IS DISTINCT FROM 'object'
+        OR pg_catalog.jsonb_typeof(v_original_session.session_state->'entries') IS DISTINCT FROM 'array'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session lacks a verifiable entries array';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT count(*)::INTEGER
+      INTO v_provenance_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF v_provenance_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session must contain exactly one target task entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_provenance_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_provenance_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_source_kind := v_provenance_entry->>'sourceKind';
+
+      IF v_source_kind = 'project-task' THEN
+        IF p_task_patch_id IS DISTINCT FROM v_action_target_task_id
+          OR p_task_patch_kind IS DISTINCT FROM (CASE
+            WHEN p_action = 'complete-front' THEN 'complete'
+            WHEN p_action = 'wait-front' THEN 'wait'
+            ELSE NULL
+          END)
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'project-task provenance requires an exact task patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_provenance_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'project-task entry requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id_text := pg_catalog.btrim(
+          v_provenance_entry->>'sourceProjectId'
+        );
+        IF v_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id := v_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id
+        INTO v_task_project_id,
+             v_task_base_updated_at,
+             v_task_deleted_at,
+             v_task_owner_id
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_action_target_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_project_id IS DISTINCT FROM v_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Task project does not match the captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_deleted_at IS NOT NULL
+          OR v_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_task_base_updated_at IS NULL
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_source_kind = 'dock-created' THEN
+        IF p_task_patch_id IS NOT NULL OR p_task_patch_kind IS NOT NULL THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'dock-created source must not carry a tasks patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR v_provenance_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'dock-created entry requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+
+    UPDATE public.focus_sessions AS focus
+    SET session_state = p_next_session_state,
+        updated_at = p_action_now
+    WHERE focus.id = p_focus_session_id
+      AND focus.user_id = p_user_id
+      AND focus.updated_at = p_expected_updated_at
+      AND focus.ended_at IS NULL
+    RETURNING focus.updated_at INTO v_focus_updated_at;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'WIDGET_FOCUS_SESSION_CAS_LOST'
+        USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+      v_write_stage := 'task_patch';
+      IF p_task_patch_kind = 'complete' THEN
+        UPDATE public.tasks AS task
+        SET status = 'completed',
+            wait_minutes = NULL,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      ELSE
+        UPDATE public.tasks AS task
+        SET wait_minutes = p_task_patch_wait_minutes,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      END IF;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'WIDGET_FOCUS_TASK_CAS_LOST'
+          USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS
+      v_sqlstate = RETURNED_SQLSTATE,
+      v_error_message = MESSAGE_TEXT;
+
+    IF v_sqlstate IN ('40001', '40P01', '55P03', '57014') THEN
+      RAISE;
+    END IF;
+
+    IF v_error_message = 'WIDGET_FOCUS_PROVENANCE_REJECTED' THEN
+      NULL;
+    ELSIF v_error_message = 'WIDGET_FOCUS_SESSION_CAS_LOST' THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+    ELSIF v_error_message = 'WIDGET_FOCUS_TASK_CAS_LOST' THEN
+      v_failure_stage := 'task_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task changed before its patch; the focus action was rolled back';
+    ELSIF v_write_stage = 'task_patch' THEN
+      v_failure_stage := 'task_patch_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task patch failed; the focus action was rolled back';
+    ELSE
+      v_failure_stage := 'focus_session_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session write failed; no business write was applied';
+    END IF;
+
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', v_rejection_code,
+      'resolution', 'not_applied',
+      'operationId', p_operation_id,
+      'failureStage', v_failure_stage,
+      'reason', v_failure_stage,
+      'error', v_rejection_error
+    );
+    INSERT INTO public.widget_focus_action_receipts (
+      device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+      payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+      task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+      canonical_response, created_at, expires_at, next_session_state, action_result,
+      failure_stage, focus_updated_at
+    ) VALUES (
+      p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+      p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+      p_task_patch_kind, 'not_applied', p_task_patch_wait_minutes,
+      v_task_base_updated_at, NULL, v_response, p_action_now,
+      p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+      v_failure_stage, NULL
+    );
+    RETURN v_response;
+  END;
+
+  v_response := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'operationId', p_operation_id,
+    'action', p_action,
+    'taskId', p_action_result->'taskId',
+    'mainTaskId', p_action_result->'mainTaskId',
+    'comboSelectIds', p_action_result->'comboSelectIds',
+    'backupIds', p_action_result->'backupIds',
+    'updatedAt', v_focus_updated_at
+  );
+  IF pg_catalog.jsonb_typeof(p_action_result->'waitEndAt') = 'string' THEN
+    v_response := v_response
+      || pg_catalog.jsonb_build_object('waitEndAt', p_action_result->'waitEndAt');
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipts (
+    device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+    payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+    task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+    canonical_response, created_at, expires_at, next_session_state, action_result,
+    failure_stage, focus_updated_at
+  ) VALUES (
+    p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+    p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+    p_task_patch_kind, 'completed', p_task_patch_wait_minutes,
+    v_task_base_updated_at, v_task_updated_at, v_response, p_action_now,
+    p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+    NULL, v_focus_updated_at
+  );
+
+  RETURN v_response;
+END;
+$widget_focus_action$;
+
+CREATE OR REPLACE FUNCTION public.apply_widget_black_box_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_entry_id UUID,
+  p_action TEXT,
+  p_origin_binding_generation INTEGER,
+  p_operation_id UUID DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_black_box_action$
+DECLARE
+  v_now TIMESTAMPTZ;
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_black_box_action_receipts%ROWTYPE;
+  v_entry public.black_box_entries%ROWTYPE;
+  v_result JSONB;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_entry_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 400,
+      'code', 'INVALID_REQUEST',
+      'error', 'userId, deviceId, and entryId are required'
+    );
+  END IF;
+
+  IF p_action IS DISTINCT FROM 'read' AND p_action IS DISTINCT FROM 'complete' THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 400,
+      'code', 'INVALID_ACTION',
+      'error', 'action must be read or complete'
+    );
+  END IF;
+
+  IF p_origin_binding_generation IS NULL OR p_origin_binding_generation < 1 THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 400,
+      'code', 'INVALID_BINDING_GENERATION',
+      'error', 'originBindingGeneration must be a positive integer'
+    );
+  END IF;
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 401,
+      'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+
+  IF p_operation_id IS NOT NULL THEN
+    -- The operation lock also serializes the vanishingly rare cross-device
+    -- UUID collision before the globally unique receipt is inspected.
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+    );
+    v_now := pg_catalog.clock_timestamp();
+
+    DELETE FROM public.widget_black_box_action_receipts AS receipts
+    WHERE receipts.operation_id = p_operation_id
+      AND receipts.expires_at <= v_now;
+
+    SELECT receipts.*
+    INTO v_receipt
+    FROM public.widget_black_box_action_receipts AS receipts
+    WHERE receipts.operation_id = p_operation_id
+    FOR UPDATE OF receipts;
+
+    IF FOUND THEN
+      IF v_device.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.entry_id IS DISTINCT FROM p_entry_id
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.origin_binding_generation IS DISTINCT FROM p_origin_binding_generation
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE,
+          'status', 409,
+          'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget action'
+        );
+      END IF;
+
+      IF v_receipt.canonical_response IS NULL
+        OR pg_catalog.jsonb_typeof(v_receipt.canonical_response) IS DISTINCT FROM 'object'
+        OR pg_catalog.jsonb_typeof(v_receipt.canonical_response -> 'ok') IS DISTINCT FROM 'boolean'
+        OR (v_receipt.canonical_response -> 'ok') IS DISTINCT FROM 'true'::JSONB
+        OR pg_catalog.jsonb_typeof(v_receipt.canonical_response -> 'entryId') IS DISTINCT FROM 'string'
+        OR (v_receipt.canonical_response ->> 'entryId') IS DISTINCT FROM v_receipt.entry_id::TEXT
+        OR pg_catalog.jsonb_typeof(v_receipt.canonical_response -> 'action') IS DISTINCT FROM 'string'
+        OR (v_receipt.canonical_response ->> 'action') IS DISTINCT FROM v_receipt.action
+        OR (
+          v_receipt.canonical_response ? 'operationId'
+          AND (
+            pg_catalog.jsonb_typeof(v_receipt.canonical_response -> 'operationId') IS DISTINCT FROM 'string'
+            OR (v_receipt.canonical_response ->> 'operationId')
+              IS DISTINCT FROM v_receipt.operation_id::TEXT
+          )
+        )
+        OR (v_receipt.canonical_response ? 'status' AND (
+          pg_catalog.jsonb_typeof(v_receipt.canonical_response->'status') IS DISTINCT FROM 'number'
+          OR v_receipt.canonical_response->>'status' !~ '^2[0-9]{2}$'
+        ))
+        OR (v_receipt.canonical_response ? 'receiptOnly'
+          AND v_receipt.canonical_response->'receiptOnly' IS DISTINCT FROM 'false'::JSONB)
+        OR (v_receipt.canonical_response ? 'resolution'
+          AND v_receipt.canonical_response->'resolution' IS DISTINCT FROM '"completed"'::JSONB)
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE,
+          'status', 409,
+          'code', 'RECEIPT_MALFORMED',
+          'error', 'Receipt response is invalid',
+          'operationId', v_receipt.operation_id
+        );
+      END IF;
+
+      RETURN v_receipt.canonical_response || pg_catalog.jsonb_build_object(
+        'ok', TRUE,
+        'operationId', v_receipt.operation_id,
+        'entryId', v_receipt.entry_id,
+        'action', v_receipt.action
+      );
+    END IF;
+  END IF;
+
+  v_now := pg_catalog.clock_timestamp();
+
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 401,
+      'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 401,
+      'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 401,
+      'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+
+  IF v_device.binding_generation IS DISTINCT FROM p_origin_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  IF p_action = 'read' THEN
+    UPDATE public.black_box_entries AS entries
+    SET is_read = TRUE
+    WHERE entries.id = p_entry_id
+      AND entries.user_id = p_user_id
+      AND entries.deleted_at IS NULL
+    RETURNING entries.* INTO v_entry;
+  ELSE
+    UPDATE public.black_box_entries AS entries
+    SET
+      is_completed = TRUE,
+      completed_at = COALESCE(entries.completed_at, v_now)
+    WHERE entries.id = p_entry_id
+      AND entries.user_id = p_user_id
+      AND entries.deleted_at IS NULL
+    RETURNING entries.* INTO v_entry;
+  END IF;
+
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 404,
+      'code', 'ENTRY_NOT_FOUND',
+      'error', 'Black box entry not found for user'
+    );
+  END IF;
+
+  v_result := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'operationId', p_operation_id,
+    'entryId', v_entry.id,
+    'action', p_action,
+    'isRead', v_entry.is_read,
+    'isCompleted', v_entry.is_completed,
+    'completedAt', v_entry.completed_at,
+    'snoozeUntil', v_entry.snooze_until,
+    'updatedAt', v_entry.updated_at
+  );
+
+  IF p_operation_id IS NOT NULL THEN
+    INSERT INTO public.widget_black_box_action_receipts (
+      device_id,
+      operation_id,
+      user_id,
+      entry_id,
+      action,
+      origin_binding_generation,
+      canonical_response,
+      created_at,
+      expires_at
+    )
+    VALUES (
+      p_device_id,
+      p_operation_id,
+      p_user_id,
+      p_entry_id,
+      p_action,
+      p_origin_binding_generation,
+      v_result,
+      v_now,
+      v_now + INTERVAL '30 days'
+    );
+  END IF;
+
+  RETURN v_result;
+END;
+$widget_black_box_action$;
+COMMENT ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) IS
+  'Atomically commits or replays one Widget Focus action and returns its canonical operationId/action/taskId ACK.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) TO service_role;
+
+COMMENT ON FUNCTION public.apply_widget_black_box_action(UUID, UUID, UUID, TEXT, INTEGER, UUID) IS
+  'Atomically applies or replays one owner-bound Widget Gate action and returns its canonical operationId/action/entryId ACK.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_black_box_action(UUID, UUID, UUID, TEXT, INTEGER, UUID)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.apply_widget_black_box_action(UUID, UUID, UUID, TEXT, INTEGER, UUID)
+  TO service_role;
+
+NOTIFY pgrst, 'reload schema';
+-- END 20261222192232_widget_action_canonical_ack.sql
+
+-- BEGIN 20261222234440_widget_focus_action_session_identity_fence.sql
+-- Enforce focus-session identity on durable Widget Focus receipt replays.
+--
+-- This forward migration reuses the latest canonical ACK function and changes
+-- only receipt conflict matching. Existing receipt payload digests remain
+-- untouched. Callers that omit focusSessionId preserve legacy replay semantics;
+-- callers that provide one are fenced to the receipt's original session id.
+
+CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_binding_generation INTEGER,
+  p_operation_id UUID,
+  p_action TEXT,
+  p_task_id UUID,
+  p_wait_minutes INTEGER,
+  p_apply BOOLEAN,
+  p_focus_session_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_next_session_state JSONB,
+  p_action_result JSONB,
+  p_action_now TIMESTAMPTZ,
+  p_task_patch_id UUID,
+  p_task_patch_kind TEXT,
+  p_task_patch_wait_minutes INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_focus_action$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_original_session public.focus_sessions%ROWTYPE;
+  v_provenance_entry JSONB;
+  v_payload_digest TEXT;
+  v_action_target_text TEXT;
+  v_action_target_task_id UUID;
+  v_source_kind TEXT;
+  v_source_project_id_text TEXT;
+  v_source_project_id UUID;
+  v_provenance_match_count INTEGER := 0;
+  v_task_project_id UUID;
+  v_task_base_updated_at TIMESTAMPTZ;
+  v_task_deleted_at TIMESTAMPTZ;
+  v_task_owner_id UUID;
+  v_focus_updated_at TIMESTAMPTZ;
+  v_task_updated_at TIMESTAMPTZ;
+  v_response JSONB;
+  v_write_stage TEXT := 'focus_session';
+  v_failure_stage TEXT;
+  v_rejection_code TEXT;
+  v_rejection_error TEXT;
+  v_sqlstate TEXT;
+  v_error_message TEXT;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_operation_id IS NULL
+    OR p_binding_generation IS NULL OR p_binding_generation < 1
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'userId, deviceId, operationId, and binding generation are required'
+    );
+  END IF;
+
+  IF p_action NOT IN ('promote-secondary', 'complete-front', 'wait-front') THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION',
+      'error', 'action is not supported'
+    );
+  END IF;
+  IF p_action = 'promote-secondary' AND p_task_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_ID', 'error', 'taskId is required'
+    );
+  END IF;
+  IF p_action = 'wait-front' AND (p_wait_minutes IS NULL OR p_wait_minutes <= 0) THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_WAIT_MINUTES',
+      'error', 'waitMinutes must be a positive number'
+    );
+  END IF;
+  IF p_action <> 'wait-front' AND p_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_PAYLOAD',
+      'error', 'waitMinutes is only valid for wait-front'
+    );
+  END IF;
+
+  v_payload_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(
+        pg_catalog.jsonb_build_object(
+          'action', p_action,
+          'taskId', p_task_id,
+          'waitMinutes', p_wait_minutes
+        )::TEXT,
+        'UTF8'
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+  IF v_device.binding_generation IS DISTINCT FROM p_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+  );
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF FOUND THEN
+    IF v_receipt.status = 'completed' AND v_receipt.expires_at <= v_now THEN
+      DELETE FROM public.widget_focus_action_receipts AS receipts
+      WHERE receipts.operation_id = p_operation_id
+        AND receipts.status = 'completed'
+        AND receipts.expires_at <= v_now;
+    ELSE
+      IF v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.binding_generation IS DISTINCT FROM p_binding_generation
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.task_id IS DISTINCT FROM p_task_id
+        OR v_receipt.wait_minutes IS DISTINCT FROM p_wait_minutes
+        OR v_receipt.payload_digest IS DISTINCT FROM v_payload_digest
+        OR (
+          p_focus_session_id IS NOT NULL
+          AND v_receipt.focus_session_id IS DISTINCT FROM p_focus_session_id
+        )
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 409, 'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget focus action'
+        );
+      END IF;
+
+      IF v_receipt.status = 'unknown' THEN
+        v_response := public.resolve_widget_focus_action_receipt(p_device_id, p_operation_id);
+      ELSE
+        v_response := v_receipt.canonical_response;
+      END IF;
+
+      -- Preserve terminal rejections and reconciliation metadata verbatim. Only
+      -- successful receipts may have missing legacy identity fields added.
+      IF pg_catalog.jsonb_typeof(v_response) = 'object'
+        AND v_response->'ok' = 'false'::JSONB
+      THEN
+        RETURN v_response;
+      END IF;
+      v_action_target_text := COALESCE(
+        v_receipt.task_id::TEXT,
+        v_receipt.task_patch_id::TEXT,
+        v_receipt.action_result->>'taskId',
+        v_response->>'taskId'
+      );
+      IF pg_catalog.jsonb_typeof(v_response) IS DISTINCT FROM 'object'
+        OR v_response->'ok' IS DISTINCT FROM 'true'::JSONB
+        OR v_action_target_text IS NULL
+        OR v_action_target_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        OR (v_response ? 'operationId' AND (
+          pg_catalog.jsonb_typeof(v_response->'operationId') IS DISTINCT FROM 'string'
+          OR v_response->>'operationId' IS DISTINCT FROM v_receipt.operation_id::TEXT
+        ))
+        OR (v_response ? 'action' AND (
+          pg_catalog.jsonb_typeof(v_response->'action') IS DISTINCT FROM 'string'
+          OR v_response->>'action' IS DISTINCT FROM v_receipt.action
+        ))
+        OR (v_response ? 'taskId' AND (
+          pg_catalog.jsonb_typeof(v_response->'taskId') IS DISTINCT FROM 'string'
+          OR v_response->>'taskId' IS DISTINCT FROM v_action_target_text
+        ))
+        OR (v_response ? 'status' AND (
+          pg_catalog.jsonb_typeof(v_response->'status') IS DISTINCT FROM 'number'
+          OR v_response->>'status' !~ '^2[0-9]{2}$'
+        ))
+        OR (v_response ? 'receiptOnly' AND v_response->'receiptOnly' IS DISTINCT FROM 'false'::JSONB)
+        OR (v_response ? 'resolution' AND v_response->'resolution' IS DISTINCT FROM '"completed"'::JSONB)
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 502, 'code', 'INVALID_DURABLE_RESPONSE',
+          'error', 'Durable focus receipt contains an invalid success acknowledgement',
+          'operationId', v_receipt.operation_id
+        );
+      END IF;
+      -- A contradictory existing value is never overwritten with request data.
+      -- These additive fields come only from the identity-checked durable row.
+      RETURN v_response || pg_catalog.jsonb_build_object(
+        'operationId', v_receipt.operation_id,
+        'action', v_receipt.action,
+        'taskId', v_action_target_text
+      );
+    END IF;
+  END IF;
+
+  IF NOT p_apply THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists; load current focus state and submit the mutation'
+    );
+  END IF;
+  IF p_focus_session_id IS NULL OR p_expected_updated_at IS NULL
+    OR p_action_now IS NULL OR p_action_result IS NULL
+    OR pg_catalog.jsonb_typeof(p_action_result) IS DISTINCT FROM 'object'
+    OR pg_catalog.jsonb_typeof(p_action_result->'comboSelectIds') IS DISTINCT FROM 'array'
+    OR pg_catalog.jsonb_typeof(p_action_result->'backupIds') IS DISTINCT FROM 'array'
+    OR p_action_result->>'action' IS DISTINCT FROM p_action
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_RESULT',
+      'error', 'Focus action result is incomplete'
+    );
+  END IF;
+  IF p_task_patch_kind IS NOT NULL
+    AND (p_task_patch_kind NOT IN ('complete', 'wait') OR p_task_patch_id IS NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch identity is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'wait'
+    AND (p_task_patch_wait_minutes IS NULL OR p_task_patch_wait_minutes <= 0)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Wait task patch is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'complete' AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Complete task patch cannot carry wait minutes'
+    );
+  END IF;
+  IF p_task_patch_kind IS NULL AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch wait minutes require a task patch kind'
+    );
+  END IF;
+  IF p_action = 'promote-secondary'
+    AND (p_task_patch_id IS NOT NULL
+      OR p_task_patch_kind IS NOT NULL
+      OR p_task_patch_wait_minutes IS NOT NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'promote-secondary cannot carry a task patch'
+    );
+  END IF;
+
+  v_write_stage := 'focus_session';
+  BEGIN
+    SELECT sessions.*
+    INTO v_original_session
+    FROM public.focus_sessions AS sessions
+    WHERE sessions.id = p_focus_session_id
+      AND sessions.user_id = p_user_id
+    FOR UPDATE OF sessions;
+
+    IF NOT FOUND THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_original_session.updated_at IS DISTINCT FROM p_expected_updated_at
+      OR v_original_session.ended_at IS NOT NULL
+    THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_action IN ('complete-front', 'wait-front') THEN
+      v_action_target_text := NULLIF(
+        pg_catalog.btrim(p_action_result->>'taskId'),
+        ''
+      );
+      IF v_action_target_text IS NULL THEN
+        v_action_target_text := COALESCE(
+          p_task_patch_id::TEXT,
+          p_task_id::TEXT
+        );
+      END IF;
+
+      IF v_action_target_text IS NULL
+        OR v_action_target_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Action target task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_action_target_task_id := v_action_target_text::UUID;
+
+      IF (p_task_id IS NOT NULL AND p_task_id IS DISTINCT FROM v_action_target_task_id)
+        OR (p_task_patch_id IS NOT NULL
+          AND p_task_patch_id IS DISTINCT FROM v_action_target_task_id)
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+        v_rejection_error := 'Task patch, request, and action result identities disagree';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      IF pg_catalog.jsonb_typeof(v_original_session.session_state) IS DISTINCT FROM 'object'
+        OR pg_catalog.jsonb_typeof(v_original_session.session_state->'entries') IS DISTINCT FROM 'array'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session lacks a verifiable entries array';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT count(*)::INTEGER
+      INTO v_provenance_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF v_provenance_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session must contain exactly one target task entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_provenance_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_provenance_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_source_kind := v_provenance_entry->>'sourceKind';
+
+      IF v_source_kind = 'project-task' THEN
+        IF p_task_patch_id IS DISTINCT FROM v_action_target_task_id
+          OR p_task_patch_kind IS DISTINCT FROM (CASE
+            WHEN p_action = 'complete-front' THEN 'complete'
+            WHEN p_action = 'wait-front' THEN 'wait'
+            ELSE NULL
+          END)
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'project-task provenance requires an exact task patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_provenance_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'project-task entry requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id_text := pg_catalog.btrim(
+          v_provenance_entry->>'sourceProjectId'
+        );
+        IF v_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id := v_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id
+        INTO v_task_project_id,
+             v_task_base_updated_at,
+             v_task_deleted_at,
+             v_task_owner_id
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_action_target_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_project_id IS DISTINCT FROM v_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Task project does not match the captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_deleted_at IS NOT NULL
+          OR v_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_task_base_updated_at IS NULL
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_source_kind = 'dock-created' THEN
+        IF p_task_patch_id IS NOT NULL OR p_task_patch_kind IS NOT NULL THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'dock-created source must not carry a tasks patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR v_provenance_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'dock-created entry requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+
+    UPDATE public.focus_sessions AS focus
+    SET session_state = p_next_session_state,
+        updated_at = p_action_now
+    WHERE focus.id = p_focus_session_id
+      AND focus.user_id = p_user_id
+      AND focus.updated_at = p_expected_updated_at
+      AND focus.ended_at IS NULL
+    RETURNING focus.updated_at INTO v_focus_updated_at;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'WIDGET_FOCUS_SESSION_CAS_LOST'
+        USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+      v_write_stage := 'task_patch';
+      IF p_task_patch_kind = 'complete' THEN
+        UPDATE public.tasks AS task
+        SET status = 'completed',
+            wait_minutes = NULL,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      ELSE
+        UPDATE public.tasks AS task
+        SET wait_minutes = p_task_patch_wait_minutes,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      END IF;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'WIDGET_FOCUS_TASK_CAS_LOST'
+          USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS
+      v_sqlstate = RETURNED_SQLSTATE,
+      v_error_message = MESSAGE_TEXT;
+
+    IF v_sqlstate IN ('40001', '40P01', '55P03', '57014') THEN
+      RAISE;
+    END IF;
+
+    IF v_error_message = 'WIDGET_FOCUS_PROVENANCE_REJECTED' THEN
+      NULL;
+    ELSIF v_error_message = 'WIDGET_FOCUS_SESSION_CAS_LOST' THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+    ELSIF v_error_message = 'WIDGET_FOCUS_TASK_CAS_LOST' THEN
+      v_failure_stage := 'task_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task changed before its patch; the focus action was rolled back';
+    ELSIF v_write_stage = 'task_patch' THEN
+      v_failure_stage := 'task_patch_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task patch failed; the focus action was rolled back';
+    ELSE
+      v_failure_stage := 'focus_session_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session write failed; no business write was applied';
+    END IF;
+
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', v_rejection_code,
+      'resolution', 'not_applied',
+      'operationId', p_operation_id,
+      'failureStage', v_failure_stage,
+      'reason', v_failure_stage,
+      'error', v_rejection_error
+    );
+    INSERT INTO public.widget_focus_action_receipts (
+      device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+      payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+      task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+      canonical_response, created_at, expires_at, next_session_state, action_result,
+      failure_stage, focus_updated_at
+    ) VALUES (
+      p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+      p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+      p_task_patch_kind, 'not_applied', p_task_patch_wait_minutes,
+      v_task_base_updated_at, NULL, v_response, p_action_now,
+      p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+      v_failure_stage, NULL
+    );
+    RETURN v_response;
+  END;
+
+  v_response := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'operationId', p_operation_id,
+    'action', p_action,
+    'taskId', p_action_result->'taskId',
+    'mainTaskId', p_action_result->'mainTaskId',
+    'comboSelectIds', p_action_result->'comboSelectIds',
+    'backupIds', p_action_result->'backupIds',
+    'updatedAt', v_focus_updated_at
+  );
+  IF pg_catalog.jsonb_typeof(p_action_result->'waitEndAt') = 'string' THEN
+    v_response := v_response
+      || pg_catalog.jsonb_build_object('waitEndAt', p_action_result->'waitEndAt');
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipts (
+    device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+    payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+    task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+    canonical_response, created_at, expires_at, next_session_state, action_result,
+    failure_stage, focus_updated_at
+  ) VALUES (
+    p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+    p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+    p_task_patch_kind, 'completed', p_task_patch_wait_minutes,
+    v_task_base_updated_at, v_task_updated_at, v_response, p_action_now,
+    p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+    NULL, v_focus_updated_at
+  );
+
+  RETURN v_response;
+END;
+$widget_focus_action$;
+
+COMMENT ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) IS
+  'Atomically commits or replays one Widget Focus action and returns its canonical operationId/action/taskId ACK; explicit focusSessionId replay is receipt-session bound.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) TO service_role;
+-- END 20261222234440_widget_focus_action_session_identity_fence.sql
+
+-- BEGIN 20261225084200_widget_focus_receipt_scope_proof.sql
+-- Restore Focus task actionability and wait normalization while preserving canonical ACK and session-bound replay with authenticated receipt proof.
+BEGIN;
+SET LOCAL statement_timeout = '60s';
+SET LOCAL lock_timeout = '5s';
+
+DO $focus_contract_preimage$
+DECLARE
+  rpc oid := 'public.apply_widget_focus_action(uuid,uuid,integer,uuid,text,uuid,integer,boolean,uuid,timestamp with time zone,jsonb,jsonb,timestamp with time zone,uuid,text,integer)'::regprocedure;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    WHERE p.oid = rpc
+      AND pg_catalog.encode(extensions.digest(p.prosrc, 'sha256'), 'hex') = 'c5b608e68db50815a959fe1c7acd4338ea6a8e1bc0c9f40516471a4e4f044f45'
+      AND pg_catalog.pg_get_userbyid(p.proowner) = 'postgres'
+      AND p.prosecdef
+      AND p.proconfig = ARRAY['search_path=""']::text[]
+      AND p.proacl::text = '{postgres=X/postgres,service_role=X/postgres}'
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_FOCUS_CONTRACT_PREIMAGE_DRIFT';
+  END IF;
+END;
+$focus_contract_preimage$;
+
+CREATE OR REPLACE FUNCTION public.apply_widget_focus_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_binding_generation INTEGER,
+  p_operation_id UUID,
+  p_action TEXT,
+  p_task_id UUID,
+  p_wait_minutes INTEGER,
+  p_apply BOOLEAN,
+  p_focus_session_id UUID,
+  p_expected_updated_at TIMESTAMPTZ,
+  p_next_session_state JSONB,
+  p_action_result JSONB,
+  p_action_now TIMESTAMPTZ,
+  p_task_patch_id UUID,
+  p_task_patch_kind TEXT,
+  p_task_patch_wait_minutes INTEGER
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_focus_action$
+DECLARE
+  v_now TIMESTAMPTZ := pg_catalog.clock_timestamp();
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_focus_action_receipts%ROWTYPE;
+  v_original_session public.focus_sessions%ROWTYPE;
+  v_provenance_entry JSONB;
+  v_payload_digest TEXT;
+  v_action_target_text TEXT;
+  v_action_target_task_id UUID;
+  v_source_kind TEXT;
+  v_source_project_id_text TEXT;
+  v_source_project_id UUID;
+  v_provenance_match_count INTEGER := 0;
+  v_task_project_id UUID;
+  v_task_base_updated_at TIMESTAMPTZ;
+  v_task_deleted_at TIMESTAMPTZ;
+  v_task_owner_id UUID;
+  v_task_status TEXT;
+  v_successor_id_text TEXT;
+  v_successor_task_id UUID;
+  v_successor_entry JSONB;
+  v_successor_match_count INTEGER := 0;
+  v_successor_source_kind TEXT;
+  v_successor_source_project_id_text TEXT;
+  v_successor_source_project_id UUID;
+  v_successor_task_project_id UUID;
+  v_successor_task_updated_at TIMESTAMPTZ;
+  v_successor_task_deleted_at TIMESTAMPTZ;
+  v_successor_task_owner_id UUID;
+  v_successor_task_status TEXT;
+  v_focus_updated_at TIMESTAMPTZ;
+  v_task_updated_at TIMESTAMPTZ;
+  v_response JSONB;
+  v_receipt_context JSONB;
+  v_write_stage TEXT := 'focus_session';
+  v_failure_stage TEXT;
+  v_rejection_code TEXT;
+  v_rejection_error TEXT;
+  v_sqlstate TEXT;
+  v_error_message TEXT;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_operation_id IS NULL
+    OR p_binding_generation IS NULL OR p_binding_generation < 1
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_OPERATION_IDENTITY',
+      'error', 'userId, deviceId, operationId, and binding generation are required'
+    );
+  END IF;
+
+  IF p_action NOT IN ('promote-secondary', 'complete-front', 'wait-front') THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION',
+      'error', 'action is not supported'
+    );
+  END IF;
+  IF p_action = 'promote-secondary' AND p_task_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_ID', 'error', 'taskId is required'
+    );
+  END IF;
+  IF p_action = 'wait-front' AND (p_wait_minutes IS NULL OR p_wait_minutes <= 0) THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_WAIT_MINUTES',
+      'error', 'waitMinutes must be a positive number'
+    );
+  END IF;
+  IF p_action <> 'wait-front' AND p_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_PAYLOAD',
+      'error', 'waitMinutes is only valid for wait-front'
+    );
+  END IF;
+
+  v_payload_digest := pg_catalog.encode(
+    extensions.digest(
+      pg_catalog.convert_to(
+        pg_catalog.jsonb_build_object(
+          'action', p_action,
+          'taskId', p_task_id,
+          'waitMinutes', p_wait_minutes
+        )::TEXT,
+        'UTF8'
+      ),
+      'sha256'
+    ),
+    'hex'
+  );
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 401, 'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+  IF v_device.binding_generation IS DISTINCT FROM p_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 409, 'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  PERFORM pg_catalog.pg_advisory_xact_lock(
+    pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+  );
+  SELECT receipts.*
+  INTO v_receipt
+  FROM public.widget_focus_action_receipts AS receipts
+  WHERE receipts.operation_id = p_operation_id
+  FOR UPDATE OF receipts;
+
+  IF FOUND THEN
+    IF v_receipt.status = 'completed' AND v_receipt.expires_at <= v_now THEN
+      DELETE FROM public.widget_focus_action_receipts AS receipts
+      WHERE receipts.operation_id = p_operation_id
+        AND receipts.status = 'completed'
+        AND receipts.expires_at <= v_now;
+    ELSE
+      IF v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.binding_generation IS DISTINCT FROM p_binding_generation
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.task_id IS DISTINCT FROM p_task_id
+        OR v_receipt.wait_minutes IS DISTINCT FROM p_wait_minutes
+        OR v_receipt.payload_digest IS DISTINCT FROM v_payload_digest
+        OR (
+          p_focus_session_id IS NOT NULL
+          AND v_receipt.focus_session_id IS DISTINCT FROM p_focus_session_id
+        )
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 409, 'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget focus action'
+        );
+      END IF;
+
+      IF v_receipt.status = 'unknown' THEN
+        v_response := public.resolve_widget_focus_action_receipt(p_device_id, p_operation_id);
+      ELSE
+        v_response := v_receipt.canonical_response;
+      END IF;
+
+      -- Only an explicit probe needs proof, after all receipt identity checks.
+      -- Keep it out of the stored canonical receipt, apply ACK and legacy probes.
+      v_receipt_context := CASE
+        WHEN NOT p_apply AND p_focus_session_id IS NOT NULL
+          THEN pg_catalog.jsonb_build_object('receiptFocusSessionId', v_receipt.focus_session_id)
+        ELSE '{}'::JSONB
+      END;
+      -- Preserve terminal rejections and reconciliation metadata.
+      -- Successful receipts may have missing legacy identity fields added.
+      IF pg_catalog.jsonb_typeof(v_response) = 'object'
+        AND v_response->'ok' = 'false'::JSONB
+      THEN
+        RETURN v_response;
+      END IF;
+      v_action_target_text := COALESCE(
+        v_receipt.task_id::TEXT,
+        v_receipt.task_patch_id::TEXT,
+        v_receipt.action_result->>'taskId',
+        v_response->>'taskId'
+      );
+      IF pg_catalog.jsonb_typeof(v_response) IS DISTINCT FROM 'object'
+        OR v_response->'ok' IS DISTINCT FROM 'true'::JSONB
+        OR v_action_target_text IS NULL
+        OR v_action_target_text !~* '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        OR (v_response ? 'operationId' AND (
+          pg_catalog.jsonb_typeof(v_response->'operationId') IS DISTINCT FROM 'string'
+          OR v_response->>'operationId' IS DISTINCT FROM v_receipt.operation_id::TEXT
+        ))
+        OR (v_response ? 'action' AND (
+          pg_catalog.jsonb_typeof(v_response->'action') IS DISTINCT FROM 'string'
+          OR v_response->>'action' IS DISTINCT FROM v_receipt.action
+        ))
+        OR (v_response ? 'taskId' AND (
+          pg_catalog.jsonb_typeof(v_response->'taskId') IS DISTINCT FROM 'string'
+          OR v_response->>'taskId' IS DISTINCT FROM v_action_target_text
+        ))
+        OR (v_response ? 'status' AND (
+          pg_catalog.jsonb_typeof(v_response->'status') IS DISTINCT FROM 'number'
+          OR v_response->>'status' !~ '^2[0-9]{2}$'
+        ))
+        OR (v_response ? 'receiptOnly' AND v_response->'receiptOnly' IS DISTINCT FROM 'false'::JSONB)
+        OR (v_response ? 'resolution' AND v_response->'resolution' IS DISTINCT FROM '"completed"'::JSONB)
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE, 'status', 502, 'code', 'INVALID_DURABLE_RESPONSE',
+          'error', 'Durable focus receipt contains an invalid success acknowledgement',
+          'operationId', v_receipt.operation_id
+        );
+      END IF;
+      -- A contradictory existing value is never overwritten with request data.
+      -- These additive fields come only from the identity-checked durable row.
+      RETURN v_response || pg_catalog.jsonb_build_object(
+        'operationId', v_receipt.operation_id,
+        'action', v_receipt.action,
+        'taskId', v_action_target_text
+      ) || v_receipt_context;
+    END IF;
+  END IF;
+
+  IF NOT p_apply THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 425, 'code', 'RECEIPT_NOT_FOUND',
+      'error', 'No durable result exists; load current focus state and submit the mutation'
+    );
+  END IF;
+  IF p_focus_session_id IS NULL OR p_expected_updated_at IS NULL
+    OR p_action_now IS NULL OR p_action_result IS NULL
+    OR pg_catalog.jsonb_typeof(p_action_result) IS DISTINCT FROM 'object'
+    OR pg_catalog.jsonb_typeof(p_action_result->'comboSelectIds') IS DISTINCT FROM 'array'
+    OR pg_catalog.jsonb_typeof(p_action_result->'backupIds') IS DISTINCT FROM 'array'
+    OR p_action_result->>'action' IS DISTINCT FROM p_action
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_ACTION_RESULT',
+      'error', 'Focus action result is incomplete'
+    );
+  END IF;
+  IF p_task_patch_kind IS NOT NULL
+    AND (p_task_patch_kind NOT IN ('complete', 'wait') OR p_task_patch_id IS NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch identity is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'wait'
+    AND (p_task_patch_wait_minutes IS NULL OR p_task_patch_wait_minutes <= 0)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Wait task patch is invalid'
+    );
+  END IF;
+  IF p_task_patch_kind = 'complete' AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Complete task patch cannot carry wait minutes'
+    );
+  END IF;
+  IF p_task_patch_kind IS NULL AND p_task_patch_wait_minutes IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'Task patch wait minutes require a task patch kind'
+    );
+  END IF;
+  IF p_action = 'promote-secondary'
+    AND (p_task_patch_id IS NOT NULL
+      OR p_task_patch_kind IS NOT NULL
+      OR p_task_patch_wait_minutes IS NOT NULL)
+  THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE, 'status', 400, 'code', 'INVALID_TASK_PATCH',
+      'error', 'promote-secondary cannot carry a task patch'
+    );
+  END IF;
+
+  v_write_stage := 'focus_session';
+  BEGIN
+    SELECT sessions.*
+    INTO v_original_session
+    FROM public.focus_sessions AS sessions
+    WHERE sessions.id = p_focus_session_id
+      AND sessions.user_id = p_user_id
+    FOR UPDATE OF sessions;
+
+    IF NOT FOUND THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+    IF v_original_session.updated_at IS DISTINCT FROM p_expected_updated_at
+      OR v_original_session.ended_at IS NOT NULL
+    THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+      RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_action IN ('complete-front', 'wait-front', 'promote-secondary') THEN
+      v_action_target_text := NULLIF(
+        pg_catalog.btrim(p_action_result->>'taskId'),
+        ''
+      );
+      IF v_action_target_text IS NULL THEN
+        v_action_target_text := COALESCE(
+          p_task_patch_id::TEXT,
+          p_task_id::TEXT
+        );
+      END IF;
+
+      IF v_action_target_text IS NULL
+        OR v_action_target_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Action target task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_action_target_task_id := v_action_target_text::UUID;
+
+      IF p_action = 'promote-secondary' AND p_task_id IS NULL
+        OR (p_task_id IS NOT NULL AND p_task_id IS DISTINCT FROM v_action_target_task_id)
+        OR (p_task_patch_id IS NOT NULL
+          AND p_task_patch_id IS DISTINCT FROM v_action_target_task_id)
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+        v_rejection_error := 'Task patch, request, and action result identities disagree';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      IF pg_catalog.jsonb_typeof(v_original_session.session_state) IS DISTINCT FROM 'object'
+        OR pg_catalog.jsonb_typeof(v_original_session.session_state->'entries') IS DISTINCT FROM 'array'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session lacks a verifiable entries array';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT count(*)::INTEGER
+      INTO v_provenance_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF v_provenance_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Original focus session must contain exactly one target task entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_provenance_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_action_target_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_provenance_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_source_kind := v_provenance_entry->>'sourceKind';
+
+      IF v_source_kind = 'project-task' THEN
+        IF p_action = 'promote-secondary' THEN
+          IF p_task_patch_id IS NOT NULL
+            OR p_task_patch_kind IS NOT NULL
+            OR p_task_patch_wait_minutes IS NOT NULL
+          THEN
+            v_failure_stage := 'task_provenance';
+            v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+            v_rejection_error := 'promote-secondary must not carry a task patch';
+            RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+          END IF;
+        ELSIF p_task_patch_id IS DISTINCT FROM v_action_target_task_id
+          OR p_task_patch_kind IS DISTINCT FROM (CASE
+            WHEN p_action = 'complete-front' THEN 'complete'
+            WHEN p_action = 'wait-front' THEN 'wait'
+            ELSE NULL
+          END)
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'project-task provenance requires an exact task patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_provenance_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'project-task entry requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id_text := pg_catalog.btrim(
+          v_provenance_entry->>'sourceProjectId'
+        );
+        IF v_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_source_project_id := v_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id,
+               task.status
+        INTO v_task_project_id,
+             v_task_base_updated_at,
+             v_task_deleted_at,
+             v_task_owner_id,
+             v_task_status
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_action_target_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task patch target is missing, deleted, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_project_id IS DISTINCT FROM v_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Task project does not match the captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_task_deleted_at IS NOT NULL
+          OR v_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_task_base_updated_at IS NULL
+          OR v_task_status IS DISTINCT FROM 'active'
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Task target is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_source_kind = 'dock-created' THEN
+        IF p_task_patch_id IS NOT NULL OR p_task_patch_kind IS NOT NULL THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'dock-created source must not carry a tasks patch';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF NOT (v_provenance_entry ? 'sourceProjectId')
+          OR v_provenance_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'dock-created entry requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Target task sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+
+    -- Any task that will be made actionable by the next snapshot (focusing or
+    -- main) must have trusted provenance and be active for the current owner.
+    -- This covers automatic successor promotion without rejecting trusted inline
+    -- dock-created tasks that intentionally have no public.tasks row.
+    FOR v_successor_id_text IN
+      SELECT DISTINCT candidate.task_id
+      FROM (
+        SELECT NULLIF(
+          pg_catalog.btrim(entry->>'taskId'),
+          ''
+        ) AS task_id
+        FROM pg_catalog.jsonb_array_elements(
+          CASE
+            WHEN pg_catalog.jsonb_typeof(p_next_session_state->'entries') = 'array'
+            THEN p_next_session_state->'entries'
+            ELSE '[]'::JSONB
+          END
+        ) AS entry
+        WHERE entry->>'status' = 'focusing'
+          OR entry->>'isMain' = 'true'
+        UNION ALL
+        SELECT NULLIF(
+          pg_catalog.btrim(p_next_session_state->'session'->>'mainTaskId'),
+          ''
+        )
+        WHERE pg_catalog.jsonb_typeof(p_next_session_state->'session') = 'object'
+      ) AS candidate
+      WHERE candidate.task_id IS NOT NULL
+    LOOP
+      IF v_successor_id_text !~*
+        '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+      THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor task id is not a valid UUID';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_successor_task_id := v_successor_id_text::UUID;
+
+      SELECT count(*)::INTEGER
+      INTO v_successor_match_count
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_successor_task_id::TEXT;
+
+      IF v_successor_match_count <> 1 THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor must have exactly one original session entry';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+
+      SELECT entry
+      INTO v_successor_entry
+      FROM pg_catalog.jsonb_array_elements(
+        v_original_session.session_state->'entries'
+      ) AS entry
+      WHERE pg_catalog.lower(pg_catalog.btrim(entry->>'taskId'))
+        = v_successor_task_id::TEXT;
+
+      IF pg_catalog.jsonb_typeof(v_successor_entry) IS DISTINCT FROM 'object' THEN
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor provenance entry is not an object';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+      v_successor_source_kind := v_successor_entry->>'sourceKind';
+
+      IF v_successor_source_kind = 'project-task' THEN
+        IF NOT (v_successor_entry ? 'sourceProjectId')
+          OR pg_catalog.jsonb_typeof(v_successor_entry->'sourceProjectId') IS DISTINCT FROM 'string'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Actionable successor requires an explicit sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_successor_source_project_id_text := pg_catalog.btrim(
+          v_successor_entry->>'sourceProjectId'
+        );
+        IF v_successor_source_project_id_text !~*
+          '^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$'
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Actionable successor sourceProjectId is not a valid UUID';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        v_successor_source_project_id := v_successor_source_project_id_text::UUID;
+
+        SELECT task.project_id,
+               task.updated_at,
+               task.deleted_at,
+               project.owner_id,
+               task.status
+        INTO v_successor_task_project_id,
+             v_successor_task_updated_at,
+             v_successor_task_deleted_at,
+             v_successor_task_owner_id,
+             v_successor_task_status
+        FROM public.tasks AS task
+        LEFT JOIN public.projects AS project ON project.id = task.project_id
+        WHERE task.id = v_successor_task_id;
+
+        IF NOT FOUND THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Actionable successor is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_successor_task_project_id IS DISTINCT FROM v_successor_source_project_id THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_PATCH_PROVENANCE_MISMATCH';
+          v_rejection_error := 'Actionable successor project does not match captured sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+        IF v_successor_task_deleted_at IS NOT NULL
+          OR v_successor_task_owner_id IS DISTINCT FROM p_user_id
+          OR v_successor_task_updated_at IS NULL
+          OR v_successor_task_status IS DISTINCT FROM 'active'
+        THEN
+          v_failure_stage := 'task_precheck';
+          v_rejection_code := 'TASK_PATCH_NOT_APPLICABLE';
+          v_rejection_error := 'Actionable successor is missing, deleted, inactive, or not owned by this user';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSIF v_successor_source_kind = 'dock-created' THEN
+        IF NOT (v_successor_entry ? 'sourceProjectId')
+          OR v_successor_entry->'sourceProjectId' IS DISTINCT FROM 'null'::JSONB
+        THEN
+          v_failure_stage := 'task_provenance';
+          v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+          v_rejection_error := 'Dock-created actionable successor requires an explicit null sourceProjectId';
+          RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+        END IF;
+      ELSE
+        v_failure_stage := 'task_provenance';
+        v_rejection_code := 'TASK_SOURCE_PROVENANCE_UNRESOLVED';
+        v_rejection_error := 'Actionable successor sourceKind must be project-task or dock-created';
+        RAISE EXCEPTION 'WIDGET_FOCUS_PROVENANCE_REJECTED' USING ERRCODE = 'P0001';
+      END IF;
+    END LOOP;
+
+    UPDATE public.focus_sessions AS focus
+    SET session_state = p_next_session_state,
+        updated_at = p_action_now
+    WHERE focus.id = p_focus_session_id
+      AND focus.user_id = p_user_id
+      AND focus.updated_at = p_expected_updated_at
+      AND focus.ended_at IS NULL
+    RETURNING focus.updated_at INTO v_focus_updated_at;
+
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'WIDGET_FOCUS_SESSION_CAS_LOST'
+        USING ERRCODE = 'P0001';
+    END IF;
+
+    IF p_task_patch_id IS NOT NULL AND p_task_patch_kind IS NOT NULL THEN
+      v_write_stage := 'task_patch';
+      IF p_task_patch_kind = 'complete' THEN
+        UPDATE public.tasks AS task
+        SET status = 'completed',
+            wait_minutes = NULL,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      ELSE
+        UPDATE public.tasks AS task
+        SET expected_minutes = CASE
+              WHEN task.expected_minutes IS NULL
+                OR task.expected_minutes < p_task_patch_wait_minutes
+              THEN p_task_patch_wait_minutes
+              ELSE task.expected_minutes
+            END,
+            wait_minutes = p_task_patch_wait_minutes,
+            updated_at = p_action_now
+        FROM public.projects AS project
+        WHERE task.id = p_task_patch_id
+          AND task.project_id = v_task_project_id
+          AND project.id = task.project_id
+          AND project.owner_id = p_user_id
+          AND task.updated_at = v_task_base_updated_at
+          AND task.deleted_at IS NULL
+        RETURNING task.updated_at INTO v_task_updated_at;
+      END IF;
+
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'WIDGET_FOCUS_TASK_CAS_LOST'
+          USING ERRCODE = 'P0001';
+      END IF;
+    END IF;
+  EXCEPTION WHEN OTHERS THEN
+    GET STACKED DIAGNOSTICS
+      v_sqlstate = RETURNED_SQLSTATE,
+      v_error_message = MESSAGE_TEXT;
+
+    IF v_sqlstate IN ('40001', '40P01', '55P03', '57014') THEN
+      RAISE;
+    END IF;
+
+    IF v_error_message = 'WIDGET_FOCUS_PROVENANCE_REJECTED' THEN
+      NULL;
+    ELSIF v_error_message = 'WIDGET_FOCUS_SESSION_CAS_LOST' THEN
+      v_failure_stage := 'focus_session_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session changed; no business write was applied';
+    ELSIF v_error_message = 'WIDGET_FOCUS_TASK_CAS_LOST' THEN
+      v_failure_stage := 'task_cas';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task changed before its patch; the focus action was rolled back';
+    ELSIF v_write_stage = 'task_patch' THEN
+      v_failure_stage := 'task_patch_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Task patch failed; the focus action was rolled back';
+    ELSE
+      v_failure_stage := 'focus_session_exception';
+      v_rejection_code := 'WIDGET_FOCUS_ACTION_NOT_APPLIED';
+      v_rejection_error := 'Focus session write failed; no business write was applied';
+    END IF;
+
+    v_response := pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', v_rejection_code,
+      'resolution', 'not_applied',
+      'operationId', p_operation_id,
+      'failureStage', v_failure_stage,
+      'reason', v_failure_stage,
+      'error', v_rejection_error
+    );
+    INSERT INTO public.widget_focus_action_receipts (
+      device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+      payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+      task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+      canonical_response, created_at, expires_at, next_session_state, action_result,
+      failure_stage, focus_updated_at
+    ) VALUES (
+      p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+      p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+      p_task_patch_kind, 'not_applied', p_task_patch_wait_minutes,
+      v_task_base_updated_at, NULL, v_response, p_action_now,
+      p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+      v_failure_stage, NULL
+    );
+    RETURN v_response;
+  END;
+
+  v_response := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'operationId', p_operation_id,
+    'action', p_action,
+    'taskId', p_action_result->'taskId',
+    'mainTaskId', p_action_result->'mainTaskId',
+    'comboSelectIds', p_action_result->'comboSelectIds',
+    'backupIds', p_action_result->'backupIds',
+    'updatedAt', v_focus_updated_at
+  );
+  IF pg_catalog.jsonb_typeof(p_action_result->'waitEndAt') = 'string' THEN
+    v_response := v_response
+      || pg_catalog.jsonb_build_object('waitEndAt', p_action_result->'waitEndAt');
+  END IF;
+
+  INSERT INTO public.widget_focus_action_receipts (
+    device_id, operation_id, user_id, binding_generation, action, task_id, wait_minutes,
+    payload_digest, focus_session_id, task_patch_id, task_patch_kind, status,
+    task_patch_wait_minutes, task_patch_base_updated_at, task_patch_updated_at,
+    canonical_response, created_at, expires_at, next_session_state, action_result,
+    failure_stage, focus_updated_at
+  ) VALUES (
+    p_device_id, p_operation_id, p_user_id, p_binding_generation, p_action, p_task_id,
+    p_wait_minutes, v_payload_digest, p_focus_session_id, p_task_patch_id,
+    p_task_patch_kind, 'completed', p_task_patch_wait_minutes,
+    v_task_base_updated_at, v_task_updated_at, v_response, p_action_now,
+    p_action_now + INTERVAL '30 days', p_next_session_state, p_action_result,
+    NULL, v_focus_updated_at
+  );
+
+  RETURN v_response;
+END;
+$widget_focus_action$;
+
+COMMENT ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) IS
+  'Atomically commits or replays one owner/device/binding-bound Widget Focus action with task actionability checks, wait normalization, canonical ACK, and session-bound replay with authenticated receipt proof.';
+
+REVOKE ALL ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.apply_widget_focus_action(
+  UUID, UUID, INTEGER, UUID, TEXT, UUID, INTEGER, BOOLEAN, UUID, TIMESTAMPTZ,
+  JSONB, JSONB, TIMESTAMPTZ, UUID, TEXT, INTEGER
+) TO service_role;
+
+DO $focus_contract_postimage$
+DECLARE
+  rpc oid := 'public.apply_widget_focus_action(uuid,uuid,integer,uuid,text,uuid,integer,boolean,uuid,timestamp with time zone,jsonb,jsonb,timestamp with time zone,uuid,text,integer)'::regprocedure;
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_catalog.pg_proc p
+    WHERE p.oid = rpc
+      AND pg_catalog.encode(extensions.digest(p.prosrc, 'sha256'), 'hex') = '356376e835a4c938995e7cc33b6c1934c8b0f55ff1d8f2f71f50550b0cecda3b'
+      AND pg_catalog.pg_get_userbyid(p.proowner) = 'postgres'
+      AND p.prosecdef
+      AND p.proconfig = ARRAY['search_path=""']::text[]
+      AND p.proacl::text = '{postgres=X/postgres,service_role=X/postgres}'
+  ) THEN
+    RAISE EXCEPTION 'WIDGET_FOCUS_CONTRACT_POSTIMAGE_DRIFT';
+  END IF;
+END;
+$focus_contract_postimage$;
+COMMIT;
+-- END 20261225084200_widget_focus_receipt_scope_proof.sql
+
+-- BEGIN 20261225110000_widget_black_box_canonical_ack.sql
+-- Align the active replay and checked installer with the deployed Gate ACK.
+-- Only the black-box function from production ledger 20261222192232 is used.
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '30s';
+
+DO $gate_ack_convergence$
+DECLARE
+  target oid := to_regprocedure('public.apply_widget_black_box_action(uuid,uuid,uuid,text,integer,uuid)');
+  current_function pg_catalog.pg_proc%ROWTYPE;
+  body_md5 text;
+BEGIN
+  SELECT * INTO current_function FROM pg_catalog.pg_proc WHERE oid = target;
+  IF NOT FOUND
+    OR current_function.proowner <> 'postgres'::regrole
+    OR NOT current_function.prosecdef
+    OR current_function.provolatile <> 'v'
+    OR current_function.prorettype <> 'jsonb'::regtype
+    OR current_function.proretset
+    OR current_function.proconfig IS DISTINCT FROM ARRAY['search_path=""']::text[]
+    OR pg_catalog.pg_get_function_arguments(target) IS DISTINCT FROM
+      'p_user_id uuid, p_device_id uuid, p_entry_id uuid, p_action text, p_origin_binding_generation integer, p_operation_id uuid DEFAULT NULL::uuid'
+    OR NOT pg_catalog.has_function_privilege('service_role', target, 'EXECUTE')
+    OR EXISTS (
+      SELECT 1 FROM pg_catalog.aclexplode(current_function.proacl) AS grant_entry
+      WHERE grant_entry.grantee <> current_function.proowner
+        AND (grant_entry.grantee <> 'service_role'::regrole OR grant_entry.is_grantable)
+    )
+  THEN
+    RAISE EXCEPTION 'Black-box action RPC identity, owner, settings or ACL drift';
+  END IF;
+
+  body_md5 := pg_catalog.md5(pg_catalog.replace(current_function.prosrc, E'\r\n', E'\n'));
+  IF body_md5 = 'cc5112444a1537fe1e0b0ce91903801f' THEN
+    RETURN;
+  END IF;
+  IF body_md5 NOT IN ('a0864ccda79e94b01dd8b116559aba5d', 'c0e429ddc6538d5f83826089145ec4bf') THEN
+    RAISE EXCEPTION 'Unreviewed black-box action RPC body: %', body_md5;
+  END IF;
+
+  EXECUTE $black_box_ack_ddl$
+CREATE OR REPLACE FUNCTION public.apply_widget_black_box_action(
+  p_user_id UUID,
+  p_device_id UUID,
+  p_entry_id UUID,
+  p_action TEXT,
+  p_origin_binding_generation INTEGER,
+  p_operation_id UUID DEFAULT NULL
+)
+RETURNS JSONB
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $widget_black_box_action$
+DECLARE
+  v_now TIMESTAMPTZ;
+  v_device public.widget_devices%ROWTYPE;
+  v_receipt public.widget_black_box_action_receipts%ROWTYPE;
+  v_entry public.black_box_entries%ROWTYPE;
+  v_result JSONB;
+BEGIN
+  IF p_user_id IS NULL OR p_device_id IS NULL OR p_entry_id IS NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 400,
+      'code', 'INVALID_REQUEST',
+      'error', 'userId, deviceId, and entryId are required'
+    );
+  END IF;
+
+  IF p_action IS DISTINCT FROM 'read' AND p_action IS DISTINCT FROM 'complete' THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 400,
+      'code', 'INVALID_ACTION',
+      'error', 'action must be read or complete'
+    );
+  END IF;
+
+  IF p_origin_binding_generation IS NULL OR p_origin_binding_generation < 1 THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 400,
+      'code', 'INVALID_BINDING_GENERATION',
+      'error', 'originBindingGeneration must be a positive integer'
+    );
+  END IF;
+
+  SELECT devices.*
+  INTO v_device
+  FROM public.widget_devices AS devices
+  WHERE devices.id = p_device_id
+  FOR UPDATE OF devices;
+
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 401,
+      'code', 'TOKEN_INVALID',
+      'error', 'Widget device does not exist'
+    );
+  END IF;
+
+  IF p_operation_id IS NOT NULL THEN
+    -- The operation lock also serializes the vanishingly rare cross-device
+    -- UUID collision before the globally unique receipt is inspected.
+    PERFORM pg_catalog.pg_advisory_xact_lock(
+      pg_catalog.hashtextextended(p_operation_id::TEXT, 0)
+    );
+    v_now := pg_catalog.clock_timestamp();
+
+    DELETE FROM public.widget_black_box_action_receipts AS receipts
+    WHERE receipts.operation_id = p_operation_id
+      AND receipts.expires_at <= v_now;
+
+    SELECT receipts.*
+    INTO v_receipt
+    FROM public.widget_black_box_action_receipts AS receipts
+    WHERE receipts.operation_id = p_operation_id
+    FOR UPDATE OF receipts;
+
+    IF FOUND THEN
+      IF v_device.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.device_id IS DISTINCT FROM p_device_id
+        OR v_receipt.user_id IS DISTINCT FROM p_user_id
+        OR v_receipt.entry_id IS DISTINCT FROM p_entry_id
+        OR v_receipt.action IS DISTINCT FROM p_action
+        OR v_receipt.origin_binding_generation IS DISTINCT FROM p_origin_binding_generation
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE,
+          'status', 409,
+          'code', 'OPERATION_ID_CONFLICT',
+          'error', 'operationId is already bound to a different Widget action'
+        );
+      END IF;
+
+      IF v_receipt.canonical_response IS NULL
+        OR pg_catalog.jsonb_typeof(v_receipt.canonical_response) IS DISTINCT FROM 'object'
+        OR pg_catalog.jsonb_typeof(v_receipt.canonical_response -> 'ok') IS DISTINCT FROM 'boolean'
+        OR (v_receipt.canonical_response -> 'ok') IS DISTINCT FROM 'true'::JSONB
+        OR pg_catalog.jsonb_typeof(v_receipt.canonical_response -> 'entryId') IS DISTINCT FROM 'string'
+        OR (v_receipt.canonical_response ->> 'entryId') IS DISTINCT FROM v_receipt.entry_id::TEXT
+        OR pg_catalog.jsonb_typeof(v_receipt.canonical_response -> 'action') IS DISTINCT FROM 'string'
+        OR (v_receipt.canonical_response ->> 'action') IS DISTINCT FROM v_receipt.action
+        OR (
+          v_receipt.canonical_response ? 'operationId'
+          AND (
+            pg_catalog.jsonb_typeof(v_receipt.canonical_response -> 'operationId') IS DISTINCT FROM 'string'
+            OR (v_receipt.canonical_response ->> 'operationId')
+              IS DISTINCT FROM v_receipt.operation_id::TEXT
+          )
+        )
+        OR (v_receipt.canonical_response ? 'status' AND (
+          pg_catalog.jsonb_typeof(v_receipt.canonical_response->'status') IS DISTINCT FROM 'number'
+          OR v_receipt.canonical_response->>'status' !~ '^2[0-9]{2}$'
+        ))
+        OR (v_receipt.canonical_response ? 'receiptOnly'
+          AND v_receipt.canonical_response->'receiptOnly' IS DISTINCT FROM 'false'::JSONB)
+        OR (v_receipt.canonical_response ? 'resolution'
+          AND v_receipt.canonical_response->'resolution' IS DISTINCT FROM '"completed"'::JSONB)
+      THEN
+        RETURN pg_catalog.jsonb_build_object(
+          'ok', FALSE,
+          'status', 409,
+          'code', 'RECEIPT_MALFORMED',
+          'error', 'Receipt response is invalid',
+          'operationId', v_receipt.operation_id
+        );
+      END IF;
+
+      RETURN v_receipt.canonical_response || pg_catalog.jsonb_build_object(
+        'ok', TRUE,
+        'operationId', v_receipt.operation_id,
+        'entryId', v_receipt.entry_id,
+        'action', v_receipt.action
+      );
+    END IF;
+  END IF;
+
+  v_now := pg_catalog.clock_timestamp();
+
+  IF v_device.user_id IS DISTINCT FROM p_user_id THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 401,
+      'code', 'BINDING_MISMATCH',
+      'error', 'Widget device belongs to another user'
+    );
+  END IF;
+
+  IF v_device.revoked_at IS NOT NULL THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 401,
+      'code', 'DEVICE_REVOKED',
+      'error', 'Widget binding has been revoked'
+    );
+  END IF;
+
+  IF v_device.expires_at <= v_now THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 401,
+      'code', 'TOKEN_EXPIRED',
+      'error', 'Widget token has expired'
+    );
+  END IF;
+
+  IF v_device.binding_generation IS DISTINCT FROM p_origin_binding_generation THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 409,
+      'code', 'BINDING_GENERATION_MISMATCH',
+      'error', 'Widget action originated from a stale binding generation'
+    );
+  END IF;
+
+  IF p_action = 'read' THEN
+    UPDATE public.black_box_entries AS entries
+    SET is_read = TRUE
+    WHERE entries.id = p_entry_id
+      AND entries.user_id = p_user_id
+      AND entries.deleted_at IS NULL
+    RETURNING entries.* INTO v_entry;
+  ELSE
+    UPDATE public.black_box_entries AS entries
+    SET
+      is_completed = TRUE,
+      completed_at = COALESCE(entries.completed_at, v_now)
+    WHERE entries.id = p_entry_id
+      AND entries.user_id = p_user_id
+      AND entries.deleted_at IS NULL
+    RETURNING entries.* INTO v_entry;
+  END IF;
+
+  IF NOT FOUND THEN
+    RETURN pg_catalog.jsonb_build_object(
+      'ok', FALSE,
+      'status', 404,
+      'code', 'ENTRY_NOT_FOUND',
+      'error', 'Black box entry not found for user'
+    );
+  END IF;
+
+  v_result := pg_catalog.jsonb_build_object(
+    'ok', TRUE,
+    'operationId', p_operation_id,
+    'entryId', v_entry.id,
+    'action', p_action,
+    'isRead', v_entry.is_read,
+    'isCompleted', v_entry.is_completed,
+    'completedAt', v_entry.completed_at,
+    'snoozeUntil', v_entry.snooze_until,
+    'updatedAt', v_entry.updated_at
+  );
+
+  IF p_operation_id IS NOT NULL THEN
+    INSERT INTO public.widget_black_box_action_receipts (
+      device_id,
+      operation_id,
+      user_id,
+      entry_id,
+      action,
+      origin_binding_generation,
+      canonical_response,
+      created_at,
+      expires_at
+    )
+    VALUES (
+      p_device_id,
+      p_operation_id,
+      p_user_id,
+      p_entry_id,
+      p_action,
+      p_origin_binding_generation,
+      v_result,
+      v_now,
+      v_now + INTERVAL '30 days'
+    );
+  END IF;
+
+  RETURN v_result;
+END;
+$widget_black_box_action$;
+$black_box_ack_ddl$;
+
+  IF (SELECT pg_catalog.md5(pg_catalog.replace(p.prosrc, E'\r\n', E'\n'))
+        FROM pg_catalog.pg_proc AS p WHERE p.oid = target)
+      IS DISTINCT FROM 'cc5112444a1537fe1e0b0ce91903801f' THEN
+    RAISE EXCEPTION 'Black-box action RPC postimage mismatch';
+  END IF;
+  COMMENT ON FUNCTION public.apply_widget_black_box_action(uuid,uuid,uuid,text,integer,uuid) IS
+    'Atomically applies or replays one owner-bound Widget Gate action and returns its canonical operationId/action/entryId ACK.';
+  NOTIFY pgrst, 'reload schema';
+END
+$gate_ack_convergence$;
+COMMIT;
+-- END 20261225110000_widget_black_box_canonical_ack.sql
+
 -- BEGIN 20261225130000_black_box_updated_at_write_invariant.sql
 -- Keep every newly written Black Box entry reachable by the existing keyset.
 -- Paired rollback: scripts/release-manifests/20261225-black-box-updated-at-write-invariant.rollback.sql
@@ -36620,3 +43177,168 @@ $install_ordered_restore$;
 
 COMMIT;
 -- END 20261229010000_sync_task_projection_ordered_shadow_history.sql
+-- BEGIN 20261229020000_widget_notify_semantic_dedupe.sql
+BEGIN;
+SET LOCAL lock_timeout = '2s';
+SET LOCAL statement_timeout = '20s';
+
+-- The transport webhook id remains the primary idempotency key. This additive
+-- key only collapses equivalent Focus lifecycle notifications that arrive from
+-- the PWA direct path and the committed database trigger with different ids.
+ALTER TABLE public.widget_notify_events
+  ADD COLUMN IF NOT EXISTS semantic_event_id TEXT;
+
+DO $guard$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_attribute
+    WHERE attrelid = 'public.widget_notify_events'::regclass
+      AND attname = 'semantic_event_id'
+      AND NOT attisdropped
+      AND atttypid = 'text'::regtype
+  ) THEN
+    RAISE EXCEPTION 'Unexpected widget_notify_events semantic_event_id column';
+  END IF;
+END;
+$guard$;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_widget_notify_events_semantic_event_id
+  ON public.widget_notify_events (semantic_event_id)
+  WHERE semantic_event_id IS NOT NULL;
+
+COMMENT ON COLUMN public.widget_notify_events.semantic_event_id IS
+  'Optional deterministic cross-channel Focus lifecycle identity; NULL for legacy rows and non-lifecycle events.';
+
+-- The losing transport has no receipt of its own. The linked Edge response can
+-- identify the canonical receipt, whose status still determines settlement.
+CREATE OR REPLACE FUNCTION nanoflow_internal.drain_widget_notify_outbox()
+RETURNS void
+LANGUAGE plpgsql
+SET search_path = pg_catalog
+AS $worker$
+DECLARE
+  item nanoflow_internal.widget_notify_outbox%ROWTYPE;
+  v_now timestamptz := clock_timestamp();
+  v_http integer;
+  v_retry_after integer;
+  v_response_at timestamptz;
+  v_next_due_at timestamptz;
+  v_receipt text;
+  v_semantic_receipt text;
+  v_focus_lifecycle text;
+  v_deadline timestamptz;
+  v_quota_due_at timestamptz;
+  v_outcome text;
+  v_next_request bigint;
+BEGIN
+  FOR item IN
+    SELECT * FROM nanoflow_internal.widget_notify_outbox
+    WHERE outcome IS NULL AND due_at <= v_now
+    ORDER BY due_at, event_id LIMIT 100 FOR UPDATE SKIP LOCKED
+  LOOP
+    SELECT status_code, response_headers.semantic_receipt, response_headers.retry_seconds, response.created
+      INTO v_http, v_semantic_receipt, v_retry_after, v_response_at
+    FROM net._http_response AS response
+    LEFT JOIN LATERAL (
+      SELECT max(CASE WHEN lower(key) = 'retry-after' AND value ~ '^[0-9]{1,10}$'
+        THEN least(value::bigint, 86400) END)::integer AS retry_seconds,
+        CASE WHEN count(*) FILTER (WHERE lower(key) = 'x-nanoflow-widget-semantic-receipt') = 1
+          THEN max(value) FILTER (WHERE lower(key) = 'x-nanoflow-widget-semantic-receipt') END AS semantic_receipt
+      FROM jsonb_each_text(CASE WHEN jsonb_typeof(response.headers) = 'object' THEN response.headers ELSE '{}'::jsonb END)
+    ) AS response_headers ON true
+    WHERE response.id = item.request_id AND response.timed_out IS NOT TRUE AND response.error_msg IS NULL;
+
+    -- Count the backoff from the response, even if cron saw it after a pause.
+    v_response_at := least(v_now, greatest(item.created_at, coalesce(v_response_at, v_now)));
+
+    SELECT last_status INTO v_receipt FROM public.widget_notify_events
+      WHERE webhook_id = item.event_id::text;
+
+    IF v_receipt IS NULL AND v_semantic_receipt IS NOT NULL AND item.payload->>'table' = 'focus_sessions' THEN
+      v_focus_lifecycle := CASE
+        WHEN item.payload->>'type' = 'INSERT' AND item.payload #> '{record,ended_at}' = 'null'::jsonb THEN 'start'
+        WHEN item.payload->>'type' = 'DELETE' AND item.payload #> '{old_record,ended_at}' = 'null'::jsonb THEN 'end'
+        WHEN item.payload->>'type' = 'UPDATE'
+          AND item.payload->'widget_focus_changed' IS DISTINCT FROM 'true'::jsonb
+          AND item.payload #> '{old_record,ended_at}' = 'null'::jsonb
+          AND nullif(btrim(item.payload #>> '{record,ended_at}'), '') IS NOT NULL THEN 'end'
+      END;
+      IF v_semantic_receipt = 'widget-focus-v1:' || item.owner_id::text || ':'
+        || lower(coalesce(item.payload #>> '{record,id}', item.payload #>> '{old_record,id}')) || ':' || v_focus_lifecycle THEN
+        SELECT last_status INTO v_receipt FROM public.widget_notify_events
+          WHERE semantic_event_id = v_semantic_receipt AND source_table = 'focus_sessions';
+      END IF;
+    END IF;
+
+    v_deadline := coalesce(item.retry_deadline_at, item.created_at + interval '1 hour');
+    v_quota_due_at := NULL;
+    -- Only a matching quota receipt and response can extend the transport retry horizon.
+    IF v_retry_after > 0 AND ((v_http = 429 AND v_receipt = 'rate-deferred')
+      OR (v_http = 202 AND v_receipt = 'rate-limited')) THEN
+      v_quota_due_at := v_response_at + make_interval(secs => v_retry_after);
+      IF v_quota_due_at < item.created_at + interval '24 hours' THEN
+        v_deadline := greatest(v_deadline, least(v_quota_due_at + interval '1 hour', item.created_at + interval '24 hours'));
+      END IF;
+    END IF;
+    v_outcome := CASE
+      WHEN v_receipt = 'accepted-fanout' THEN 'delivered'
+      WHEN v_receipt IN ('skipped-no-user', 'skipped-no-devices', 'skipped-disabled',
+        'throttled', 'quota-disabled', 'accepted-dry-run') THEN 'skipped'
+      WHEN v_receipt = 'fanout-failed' THEN 'failed'
+      WHEN v_http BETWEEN 400 AND 499 AND v_http NOT IN (408, 409, 425, 429) THEN 'failed'
+      WHEN v_quota_due_at >= item.created_at + interval '24 hours' THEN 'failed'
+      WHEN item.attempts >= 6 OR v_now >= v_deadline THEN 'failed'
+    END;
+    -- A task event may outlive its project or a transfer of ownership. Do not route it to a new owner.
+    IF v_outcome IS NULL AND item.payload->>'table' = 'tasks' AND NOT EXISTS (
+      SELECT 1 FROM public.projects WHERE id = coalesce(
+        item.payload #>> '{record,project_id}', item.payload #>> '{old_record,project_id}')::uuid
+        AND owner_id = item.owner_id
+    ) THEN
+      v_outcome := 'skipped';
+    END IF;
+
+    IF v_outcome IS NOT NULL THEN
+      UPDATE nanoflow_internal.widget_notify_outbox SET outcome = v_outcome, finished_at = v_now,
+        last_http_status = coalesce(v_http, last_http_status), payload = CASE WHEN v_outcome = 'failed' THEN payload END
+        WHERE event_id = item.event_id;
+      CONTINUE;
+    END IF;
+
+    IF item.request_id IS NOT NULL THEN
+      v_next_due_at := least(v_deadline, greatest(coalesce(v_quota_due_at, v_response_at),
+        v_response_at + make_interval(secs => greatest(least(coalesce(v_retry_after, 0), 3600),
+          15 * (1 << least(item.attempts - 1, 5))))));
+      IF v_next_due_at > v_now THEN
+        UPDATE nanoflow_internal.widget_notify_outbox SET request_id = NULL,
+          last_http_status = coalesce(v_http, last_http_status),
+          retry_deadline_at = v_deadline, due_at = v_next_due_at
+          WHERE event_id = item.event_id;
+        CONTINUE;
+      END IF;
+    END IF;
+
+    BEGIN
+      v_next_request := nanoflow_internal.dispatch_widget_notify(item.event_id, item.payload);
+    EXCEPTION WHEN OTHERS THEN
+      RAISE LOG 'widget-notify retry dispatch failed [%]', SQLSTATE;
+      v_next_request := NULL;
+    END;
+    UPDATE nanoflow_internal.widget_notify_outbox SET request_id = v_next_request,
+      last_http_status = coalesce(v_http, last_http_status), retry_deadline_at = v_deadline,
+      attempts = attempts + 1, due_at = v_now + interval '65 seconds'
+      WHERE event_id = item.event_id;
+  END LOOP;
+
+  WITH expired AS (
+    SELECT event_id FROM nanoflow_internal.widget_notify_outbox
+    WHERE outcome IS NOT NULL AND finished_at < v_now - interval '7 days'
+    ORDER BY finished_at, event_id LIMIT 1000 FOR UPDATE SKIP LOCKED
+  )
+  DELETE FROM nanoflow_internal.widget_notify_outbox AS outbox USING expired
+    WHERE outbox.event_id = expired.event_id;
+END;
+$worker$;
+
+COMMIT;
+-- END 20261229020000_widget_notify_semantic_dedupe.sql

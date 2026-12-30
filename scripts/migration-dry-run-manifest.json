@@ -2,6 +2,13 @@
   "schemaVersion": 1,
   "entries": [
     {
+      "path": "supabase/migrations/20261229020000_widget_notify_semantic_dedupe.sql",
+      "category": "explicit-transaction",
+      "reason": "Adds an optional semantic event key and partial unique index. The durable outbox uses the linked Edge response to locate the canonical Focus receipt and honors its delivery, failure, or quota state.",
+      "rollbackStrategy": "Capture the prior drain function definition and ACL plus pending/failed outbox evidence. Keep the additive column while the matching Edge revision may write it; restore the prior drain only after exporting semantic race evidence, then roll back the Edge writer before retiring the column.",
+      "requiresDataSafetyExport": true
+    },
+    {
       "path": "supabase/migrations/20261228055000_widget_notify_delivery_receipt.sql",
       "category": "explicit-transaction",
       "reason": "Adds the nullable provider acceptance receipt column without switching any live notification traffic.",

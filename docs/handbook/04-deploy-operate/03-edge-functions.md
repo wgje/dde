@@ -614,6 +614,14 @@ widget 共用 `logWidgetEvent()`，日志前缀是：
 
 新版宿主的 Focus 完成、等待和切换请求也会携带安装标识。应用 Focus 动作迁移后更新 `widget-focus-action`。核对旧安装发出的写请求会返回 `WIDGET_ACTIVATION_MISMATCH`，并确认已结算的历史回执仍可查询。
 
+## 2026-12-29 `widget-notify` 跨通道语义去重与 outbox 结算
+
+`widget_notify_events.webhook_id` 记录首次声明该事件的传输 ID。可空的 `semantic_event_id` 用于合并 PWA 直连和数据库触发器上报的同一次 Focus 开始或结束。后台队列通过 Edge 响应定位原回执，并根据回执状态确认已投递、跳过、失败或等待重试。正在进行的会话内切换任务和修改等待时长仍各自发送更新。
+
+先核对目标项目迁移账本，再定向应用 `20261229020000_widget_notify_semantic_dedupe.sql`，读回可空列和部分唯一索引。部署 `widget-notify` 后，用同一条测试事件核对回执、桌面摘要和后台队列的结算。另测一次限流，确认原回执仍可重试。迁移时间戳早于生产最新条目时，以目标项目的实际迁移记录为准。
+
+没有独立传输回执时，后台队列只使用关联 HTTP 响应中的语义回执标识，并核对账号、会话和生命周期。原回执为 `accepted-fanout` 才记为已投递。原回执失败则保留待检查的事件，限流则按回执和 `Retry-After` 处理。缺少关联响应、标识不符或回执尚未结算时，继续按原重试边界处理。
+
 ## 下一步
 
 - Supabase 主体运维：[Supabase 运维](02-supabase-operations.md)。

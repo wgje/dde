@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS net._http_response (
   headers jsonb,
   timed_out boolean,
   error_msg text,
+  content text,
   created timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 CREATE TEMP TABLE sent_widget_notifications (
@@ -32,10 +33,21 @@ DECLARE
   beyond_quota_id constant uuid := '93939393-9393-4393-8393-939393939393';
   legacy_quota_id constant uuid := '94949494-9494-4494-8494-949494949494';
   disabled_quota_id constant uuid := '95959595-9595-4595-8595-959595959595';
+  semantic_duplicate_id constant uuid := 'a1a1a1a1-a1a1-41a1-81a1-a1a1a1a1a1a1';
+  missing_response_id constant uuid := 'a2a2a2a2-a2a2-42a2-82a2-a2a2a2a2a2a2';
+  malformed_duplicate_id constant uuid := 'a3a3a3a3-a3a3-43a3-83a3-a3a3a3a3a3a3';
+  non_duplicate_200_id constant uuid := 'a4a4a4a4-a4a4-44a4-84a4-a4a4a4a4a4a4';
+  duplicate_202_id constant uuid := 'a5a5a5a5-a5a5-45a5-85a5-a5a5a5a5a5a5';
+  duplicate_409_id constant uuid := 'a6a6a6a6-a6a6-46a6-86a6-a6a6a6a6a6a6';
+  semantic_failed_id constant uuid := 'a7a7a7a7-a7a7-47a7-87a7-a7a7a7a7a7a7';
+  semantic_quota_id constant uuid := 'a8a8a8a8-a8a8-48a8-88a8-a8a8a8a8a8a8';
+  semantic_wrong_session_id constant uuid := 'a9a9a9a9-a9a9-49a9-89a9-a9a9a9a9a9a9';
   aged_provider_id constant uuid := '96969696-9696-4696-8696-969696969696';
   aged_quota_id constant uuid := '97979797-9797-4797-8797-979797979797';
   fixture_owner constant uuid := '11111111-1111-4111-8111-111111111111';
   original_payload constant jsonb := '{"type":"UPDATE","table":"focus_sessions","schema":"public","widget_focus_changed":true}';
+  lifecycle_payload constant jsonb := '{"type":"INSERT","table":"focus_sessions","schema":"public","record":{"id":"22222222-2222-4222-8222-222222222222","ended_at":null}}';
+  semantic_prefix constant text := 'widget-focus-v1:11111111-1111-4111-8111-111111111111:';
   current_request bigint;
 BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles AS roles WHERE rolname IN ('anon', 'authenticated', 'service_role')
@@ -55,7 +67,16 @@ BEGIN
     (long_quota_id, fixture_owner, original_payload, 9000007, 1),
     (beyond_quota_id, fixture_owner, original_payload, 9000008, 1),
     (legacy_quota_id, fixture_owner, original_payload, 9000009, 1),
-    (disabled_quota_id, fixture_owner, original_payload, 9000010, 1);
+    (disabled_quota_id, fixture_owner, original_payload, 9000010, 1),
+    (semantic_duplicate_id, fixture_owner, lifecycle_payload, 9000013, 1),
+    (missing_response_id, fixture_owner, original_payload, 9000014, 1),
+    (malformed_duplicate_id, fixture_owner, original_payload, 9000015, 1),
+    (non_duplicate_200_id, fixture_owner, original_payload, 9000016, 1),
+    (duplicate_202_id, fixture_owner, original_payload, 9000017, 1),
+    (duplicate_409_id, fixture_owner, original_payload, 9000018, 1),
+    (semantic_failed_id, fixture_owner, jsonb_set(lifecycle_payload, '{record,id}', '"33333333-3333-4333-8333-333333333333"'), 9000019, 1),
+    (semantic_quota_id, fixture_owner, jsonb_set(lifecycle_payload, '{record,id}', '"44444444-4444-4444-8444-444444444444"'), 9000020, 1),
+    (semantic_wrong_session_id, fixture_owner, lifecycle_payload, 9000021, 1);
   INSERT INTO public.widget_notify_events (webhook_id, source_table, event_type, last_status) VALUES
     (retry_id::text, 'focus_sessions', 'UPDATE', 'provider-unavailable'),
     (done_id::text, 'focus_sessions', 'UPDATE', 'accepted-fanout'),
@@ -64,6 +85,14 @@ BEGIN
     (beyond_quota_id::text, 'focus_sessions', 'UPDATE', 'rate-deferred'),
     (legacy_quota_id::text, 'focus_sessions', 'UPDATE', 'rate-limited'),
     (disabled_quota_id::text, 'focus_sessions', 'UPDATE', 'quota-disabled');
+  INSERT INTO public.widget_notify_events
+    (webhook_id, source_table, event_type, last_status, semantic_event_id) VALUES
+    ('canonical-semantic-focus-start', 'focus_sessions', 'INSERT', 'accepted-fanout',
+      semantic_prefix || '22222222-2222-4222-8222-222222222222:start'),
+    ('canonical-semantic-focus-failed', 'focus_sessions', 'INSERT', 'fanout-failed',
+      semantic_prefix || '33333333-3333-4333-8333-333333333333:start'),
+    ('canonical-semantic-focus-quota', 'focus_sessions', 'INSERT', 'rate-deferred',
+      semantic_prefix || '44444444-4444-4444-8444-444444444444:start');
   INSERT INTO net._http_response (id, status_code, headers, timed_out) VALUES
     (9000001, 503, '{"Retry-After":"180"}', false),
     (9000003, 503, '{}', false),
@@ -73,7 +102,22 @@ BEGIN
     (9000007, 429, '{"Retry-After":"7200"}', false),
     (9000008, 429, '{"Retry-After":"172800"}', false),
     (9000009, 202, '{"Retry-After":"300"}', false),
-    (9000010, 202, '{}', false);
+    (9000010, 202, '{}', false),
+    (9000013, 200, jsonb_build_object('X-NanoFlow-Widget-Semantic-Receipt', semantic_prefix || '22222222-2222-4222-8222-222222222222:start'), false),
+    (9000015, 200, '{}', false),
+    (9000016, 200, '{}', false),
+    (9000017, 202, '{}', false),
+    (9000018, 409, '{}', false),
+    (9000019, 200, jsonb_build_object('x-nanoflow-widget-semantic-receipt', semantic_prefix || '33333333-3333-4333-8333-333333333333:start'), false),
+    (9000020, 429, jsonb_build_object('Retry-After', '7200', 'x-nanoflow-widget-semantic-receipt', semantic_prefix || '44444444-4444-4444-8444-444444444444:start'), false),
+    (9000021, 200, jsonb_build_object('x-nanoflow-widget-semantic-receipt', semantic_prefix || '33333333-3333-4333-8333-333333333333:start'), false);
+  UPDATE net._http_response SET content = 'ok' WHERE id = 9000004;
+  UPDATE net._http_response SET content = '{"status":"duplicate","webhookId":"canonical-semantic-focus-start"}'
+    WHERE id = 9000013;
+  UPDATE net._http_response SET content = '{"status":"duplicate"' WHERE id = 9000015;
+  UPDATE net._http_response SET content = '{"status":"processing"}' WHERE id = 9000016;
+  UPDATE net._http_response SET content = '{"status":"duplicate"}' WHERE id = 9000017;
+  UPDATE net._http_response SET content = '{"status":"duplicate"}' WHERE id = 9000018;
 
   PERFORM nanoflow_internal.drain_widget_notify_outbox();
   IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = retry_id
@@ -110,6 +154,48 @@ BEGIN
   IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = disabled_quota_id
     AND outcome = 'skipped' AND payload IS NULL) THEN
     RAISE EXCEPTION 'Explicitly disabled quota did not settle as skipped';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.widget_notify_events WHERE webhook_id = semantic_duplicate_id::text) THEN
+    RAISE EXCEPTION 'Fixture did not model a losing transport without its own receipt';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = semantic_duplicate_id
+    AND outcome = 'delivered' AND payload IS NULL AND last_http_status = 200 AND attempts = 1) THEN
+    RAISE EXCEPTION 'Accepted canonical receipt did not settle the losing transport';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = semantic_failed_id
+    AND outcome = 'failed' AND payload IS NOT NULL AND last_http_status = 200) THEN
+    RAISE EXCEPTION 'Failed canonical receipt was incorrectly treated as delivered';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = semantic_quota_id
+    AND outcome IS NULL AND request_id IS NULL AND due_at > clock_timestamp() + interval '7190 seconds') THEN
+    RAISE EXCEPTION 'Canonical quota receipt did not preserve the losing transport backoff';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = semantic_wrong_session_id
+    AND outcome IS NULL AND request_id IS NULL AND payload = lifecycle_payload) THEN
+    RAISE EXCEPTION 'Unrelated canonical receipt was used to settle the transport';
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.widget_notify_events WHERE webhook_id = semantic_duplicate_id::text) THEN
+    RAISE EXCEPTION 'Semantic duplicate settlement added an alias receipt row';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = missing_response_id
+    AND outcome IS NULL AND request_id IS NULL AND payload = original_payload AND last_http_status IS NULL) THEN
+    RAISE EXCEPTION 'Missing linked response was incorrectly settled';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = malformed_duplicate_id
+    AND outcome IS NULL AND request_id IS NULL AND payload = original_payload AND last_http_status = 200) THEN
+    RAISE EXCEPTION 'Malformed duplicate response was incorrectly settled';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = non_duplicate_200_id
+    AND outcome IS NULL AND request_id IS NULL AND payload = original_payload AND last_http_status = 200) THEN
+    RAISE EXCEPTION 'Valid HTTP 200 without duplicate status was incorrectly settled';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = duplicate_202_id
+    AND outcome IS NULL AND request_id IS NULL AND payload = original_payload AND last_http_status = 202) THEN
+    RAISE EXCEPTION 'Non-200 duplicate response was incorrectly settled';
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM nanoflow_internal.widget_notify_outbox WHERE event_id = duplicate_409_id
+    AND outcome IS NULL AND request_id IS NULL AND payload = original_payload AND last_http_status = 409) THEN
+    RAISE EXCEPTION 'HTTP 409 duplicate response was incorrectly settled';
   END IF;
   IF EXISTS (SELECT 1 FROM sent_widget_notifications) THEN
     RAISE EXCEPTION 'Retry ran before the dispatch delay';

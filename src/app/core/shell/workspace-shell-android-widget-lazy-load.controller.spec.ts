@@ -38,11 +38,125 @@ const STARTUP_ENTRY_INTENT: StartupEntryIntent = {
 };
 
 afterEach(() => {
+  vi.useRealTimers();
   window.sessionStorage.removeItem('nanoflow.android-widget-bootstrap');
   window.sessionStorage.removeItem('nanoflow.android-widget-startup-intent');
 });
 
 describe('WorkspaceShellAndroidWidgetLazyLoadController', () => {
+  it.each([false, true])('enforces bootstrap retry backoff on repeated sync (exhaust: %s)', async exhaust => {
+    vi.useFakeTimers();
+    const request = { ...VALID_BOOTSTRAP_REQUEST, originOwnerUserId: 'user-a' };
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(request);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    const completeAndroidBootstrap = vi.fn()
+      .mockRejectedValue(new Error('transient native bridge failure'));
+    if (!exhaust) completeAndroidBootstrap.mockRejectedValueOnce(new Error('transient native bridge failure'))
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: 'expected-test-stop', message: 'stop after retry evidence' },
+      });
+    const warningToast = vi.fn();
+    const clearWarning = vi.fn();
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent: signal<StartupEntryIntent | null>(null),
+      currentUserId: () => 'user-a',
+      isSessionInitialized: () => true,
+      completeAndroidBootstrap,
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign: vi.fn(), replace: vi.fn() } }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast,
+      clearWarning,
+    });
+
+    try {
+      controller.persistPendingBootstrap(request);
+      await controller.complete(request);
+      expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
+      expect(warningToast).toHaveBeenCalledWith(
+        '小组件初始化暂未完成',
+        '正在自动重试；仍失败时请刷新页面',
+      );
+
+      // The real route and auth effects may run again while retry is pending.
+      controller.syncProcessing();
+      await controller.complete(request);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
+
+      await vi.advanceTimersByTimeAsync(1);
+
+      expect(completeAndroidBootstrap).toHaveBeenCalledTimes(2);
+      expect(completeAndroidBootstrap).toHaveBeenLastCalledWith(request);
+      if (exhaust) {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(completeAndroidBootstrap).toHaveBeenCalledTimes(7);
+        expect(warningToast).toHaveBeenLastCalledWith('小组件初始化失败', '自动重试未成功，请刷新页面继续');
+        expect(pendingBootstrap()).toEqual(request);
+        controller.syncProcessing();
+        await controller.complete(request);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(completeAndroidBootstrap).toHaveBeenCalledTimes(7);
+      } else {
+        expect(clearWarning).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      controller.teardown();
+    }
+  });
+  it('clears a transient retry notice when the owner changes before retry', async () => {
+    vi.useFakeTimers();
+    const request = { ...VALID_BOOTSTRAP_REQUEST, originOwnerUserId: 'user-a' };
+    const pendingBootstrap = signal<AndroidWidgetBootstrapRequest | null>(request);
+    const pendingCallback = signal<AndroidWidgetBootstrapCallbackResult | null>(null);
+    let currentUser = 'user-a';
+    const completeAndroidBootstrap = vi.fn().mockRejectedValueOnce(new Error('transient completion failure'));
+    const warningToast = vi.fn();
+    const clearWarning = vi.fn();
+    const controller = new WorkspaceShellAndroidWidgetLazyLoadController({
+      getStorage: () => window.sessionStorage,
+      pendingBootstrap,
+      pendingCallback,
+      deferredStartupEntryIntent: signal<StartupEntryIntent | null>(null),
+      currentUserId: () => currentUser,
+      isSessionInitialized: () => true,
+      completeAndroidBootstrap,
+      consumeStartupEntryIntent: vi.fn(),
+      beforeUnloadManager: { suppressNextConfirmation: vi.fn() },
+      logger: { warn: vi.fn() },
+      getWindow: () => ({ location: { assign: vi.fn(), replace: vi.fn() } }),
+      getDocument: () => ({}),
+      readRuntimePlatform: () => ({ isAndroid: true, isTwa: true }),
+      warningToast,
+      clearWarning,
+    });
+
+    try {
+      controller.persistPendingBootstrap(request);
+      await controller.complete(request);
+      expect(warningToast).toHaveBeenCalledWith(
+        '小组件初始化暂未完成',
+        '正在自动重试；仍失败时请刷新页面',
+      );
+
+      currentUser = 'user-b';
+      controller.syncProcessing();
+      expect(pendingBootstrap()).toBeNull();
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      expect(completeAndroidBootstrap).toHaveBeenCalledTimes(1);
+      expect(clearWarning).toHaveBeenCalledTimes(1);
+    } finally {
+      controller.teardown();
+    }
+  });
   it.each(['bootstrapTicket', 'bootstrapTicketId'] as const)(
     'does not publish an old callback or stall a renewed %s with the same nonce', async field => {
       const owner = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';

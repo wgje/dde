@@ -41,10 +41,12 @@ class NanoflowWidgetReceiverPackageReplaceContractTest {
   }
 
   @Test
-  fun `package worker uses KEEP watchdog and existing full renderer`() {
+  fun `package worker uses KEEP watchdog, IO handoff, and existing full renderer`() {
     val workerSource = readSource("NanoflowWidgetPackageReinflateWorker.kt")
 
     assertTrue(workerSource.contains("ExistingWorkPolicy.KEEP"))
+    assertTrue(workerSource.contains("private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)"))
+    assertTrue(workerSource.contains("schedule = { command -> scope.launch { command() } }"))
     assertTrue(workerSource.contains("HANDOFF_WATCHDOG_MS = 8_000L"))
     assertTrue(workerSource.contains("enqueueUniqueWork("))
     assertTrue(workerSource.contains("renderAndApplyWidget("))

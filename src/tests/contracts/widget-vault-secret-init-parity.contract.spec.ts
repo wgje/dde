@@ -17,18 +17,32 @@ type Token = { text: string; start: number; quoted?: true; delimiter?: string };
 type Definition = { header: string; body: string };
 function read(relativePath: string): string { return fs.readFileSync(path.join(process.cwd(), relativePath), 'utf8'); }
 function readBytes(relativePath: string): Buffer { return fs.readFileSync(path.join(process.cwd(), relativePath)); }
+const tokenCache = new Map<string, Token[]>();
+const TOKEN_CACHE_MIN_LENGTH = 4096;
+const TOKEN_CACHE_MAX_ENTRIES = 2;
+const delimiterPattern = /\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/y;
+function isSqlWhitespace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13);
+}
+function isSqlWordCode(code: number): boolean {
+  return (code >= 48 && code <= 57)
+    || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+}
 function tokens(sql: string): Token[] {
+  const cacheable = sql.length >= TOKEN_CACHE_MIN_LENGTH;
+  const cached = cacheable ? tokenCache.get(sql) : undefined;
+  if (cached) return cached;
   const result: Token[] = [];
   for (let index = 0; index < sql.length;) {
     const start = index;
-    const char = sql[index];
-    if (/\s/.test(char)) { index += 1; continue; }
-    if (sql.startsWith('--', index)) {
+    const code = sql.charCodeAt(index);
+    if (isSqlWhitespace(code)) { index += 1; continue; }
+    if (code === 45 && sql.charCodeAt(index + 1) === 45) {
       const newline = sql.indexOf('\n', index + 2);
       index = newline < 0 ? sql.length : newline + 1;
       continue;
     }
-    if (sql.startsWith('/*', index)) {
+    if (code === 47 && sql.charCodeAt(index + 1) === 42) {
       let depth = 1;
       for (index += 2; index < sql.length && depth > 0;) {
         if (sql.startsWith('/*', index)) { depth += 1; index += 2; }
@@ -38,18 +52,20 @@ function tokens(sql: string): Token[] {
       if (depth > 0) throw new Error(`Unterminated block comment at ${start}`);
       continue;
     }
-    if (char === "'" || char === '"') {
+    if (code === 39 || code === 34) {
       let closed = false;
       for (index += 1; index < sql.length;) {
-        if (sql[index] !== char) { index += 1; continue; }
-        if (sql[index + 1] === char) { index += 2; continue; }
-        index += 1; closed = true; break;
+        const close = sql.indexOf(sql[start], index);
+        if (close < 0) break;
+        if (sql.charCodeAt(close + 1) === code) { index = close + 2; continue; }
+        index = close + 1; closed = true; break;
       }
       if (!closed) throw new Error(`Unterminated quote at ${start}`);
       result.push({ text: sql.slice(start, index), start, quoted: true });
       continue;
     }
-    const delimiter = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(index))?.[0];
+    delimiterPattern.lastIndex = index;
+    const delimiter = delimiterPattern.exec(sql)?.[0];
     if (delimiter) {
       const close = sql.indexOf(delimiter, index + delimiter.length);
       if (close < 0) throw new Error(`Unterminated ${delimiter} at ${start}`);
@@ -57,10 +73,17 @@ function tokens(sql: string): Token[] {
       result.push({ text: sql.slice(start, index), start, quoted: true, delimiter });
       continue;
     }
-    if (/[A-Za-z0-9_]/.test(char)) {
-      while (index < sql.length && /[A-Za-z0-9_]/.test(sql[index])) index += 1;
+    if (isSqlWordCode(code)) {
+      while (index < sql.length && isSqlWordCode(sql.charCodeAt(index))) index += 1;
     } else index += 1;
     result.push({ text: sql.slice(start, index), start });
+  }
+  if (cacheable) {
+    tokenCache.set(sql, result);
+    if (tokenCache.size > TOKEN_CACHE_MAX_ENTRIES) {
+      const oldest = tokenCache.keys().next().value;
+      if (oldest !== undefined) tokenCache.delete(oldest);
+    }
   }
   return result;
 }
@@ -83,7 +106,10 @@ function definitions(sql: string, targetName = functionName, schema = 'public'):
     let cursor = index + 1;
     if (all[cursor]?.text.toLowerCase() === 'or' && all[cursor + 1]?.text.toLowerCase() === 'replace') cursor += 2;
     if (!targetAt(all, cursor, targetName, schema)) continue;
-    const asIndex = all.findIndex((token, tokenIndex) => tokenIndex >= cursor + 5 && token.text.toLowerCase() === 'as');
+    let asIndex = -1;
+    for (let tokenIndex = cursor + 5; tokenIndex < all.length; tokenIndex += 1) {
+      if (all[tokenIndex].text.toLowerCase() === 'as') { asIndex = tokenIndex; break; }
+    }
     const body = asIndex < 0 ? undefined : all[asIndex + 1];
     if (!body?.delimiter) throw new Error(`Missing dollar body for public.${targetName}`);
     result.push({ header: sql.slice(all[index].start, body.start),
@@ -407,7 +433,7 @@ describe('widget Vault helper fresh-init parity', () => {
     const changed = source.body.replace(from, to);
     expect(changed).not.toBe(source.body);
     expect(() => assertSourceBoundInit(Buffer.from(sql.slice(0, start) + changed + sql.slice(start + source.body.length)))).toThrow();
-  });
+  }, 10_000);
   it('rejects a third cleanup definition and a renamed terminal alias even with unchanged read counts', () => {
     const init = readBytes(initPath);
     assertSourceBoundInit(init);

@@ -631,6 +631,44 @@ class ProjectDataService {
     expect(report.missing).toEqual(['alpha', 'alpha;danger', 'comment_bearing', 'sync_upsert_task']);
     expect(report.present).toEqual(['keep']);
   });
+  it.each([
+    [
+      'escaped backslash',
+      String.raw`SELECT E'path\\to\\file; $tag$ DROP FUNCTION public.alpha(); /* not a comment */';`,
+    ],
+    [
+      'escaped quote',
+      String.raw`SELECT e'it\'s; DROP FUNCTION public.alpha(); -- not a comment';`,
+    ],
+  ])('keeps statements and comments inside top-level PostgreSQL E-strings: %s', (_label, statement) => {
+    const report = coverage.analyzeFreshInitRpcDeclarationCoverage(`
+      CREATE FUNCTION public.alpha() RETURNS void LANGUAGE sql AS $$ SELECT $$;
+      CREATE FUNCTION public.beta() RETURNS void LANGUAGE sql AS $$ SELECT $$;
+      ${statement}
+      DROP FUNCTION public.beta();
+    `, ['alpha', 'beta']);
+
+    expect(report).toEqual({ indeterminate: [], missing: ['beta'], present: ['alpha'] });
+  });
+
+  it('masks PostgreSQL E-strings inside DO bodies without exposing embedded DDL or comments', () => {
+    const report = coverage.analyzeFreshInitRpcDeclarationCoverage(
+      String.raw`
+        CREATE FUNCTION public.alpha() RETURNS void LANGUAGE sql AS $$ SELECT $$;
+        CREATE FUNCTION public.beta() RETURNS void LANGUAGE sql AS $$ SELECT $$;
+        DO $body$
+        BEGIN
+          PERFORM E'path\\to\\file; $tag$ it\'s; ALTER FUNCTION public.alpha() RENAME TO hidden; -- not a comment';
+          PERFORM E'trailing\\';
+          DROP FUNCTION public.beta();
+        END;
+        $body$;
+      `,
+      ['alpha', 'beta'],
+    );
+
+    expect(report).toEqual({ indeterminate: [], missing: ['beta'], present: ['alpha'] });
+  });
   it('applies direct procedural and ROUTINE removals in source order', () => {
     const report = coverage.analyzeFreshInitRpcDeclarationCoverage(`
       CREATE FUNCTION public.alpha() RETURNS void LANGUAGE sql AS $$ SELECT $$;
@@ -761,6 +799,7 @@ class ProjectDataService {
     ['nested dollar string', '$nested$ unterminated'],
     ['nested quoted string', "'unterminated"],
     ['nested quoted identifier', '"unterminated'],
+    ['nested escape string', String.raw`E'unterminated`],
   ])('rejects procedural lexical damage: %s', (_label, damage) => {
     expect(() => coverage.analyzeFreshInitRpcDeclarationCoverage(`
       DO $body$
@@ -789,13 +828,9 @@ class ProjectDataService {
       ['alpha'],
     )).toThrow(/unresolved DO body/i);
     expect(() => coverage.analyzeFreshInitRpcDeclarationCoverage(
-      "DO $body$ BEGIN RAISE NOTICE E'hello'; END $body$;",
-      ['alpha'],
-    )).toThrow(/unsupported procedural escape string/i);
-    expect(() => coverage.analyzeFreshInitRpcDeclarationCoverage(
-      "SELECT E'hello';",
+      "SELECT E'unterminated;",
       [],
-    )).toThrow(/unsupported SQL escape string/i);
+    )).toThrow(/unterminated SQL escape string/i);
   });
 
   it('applies lifecycle statements after nested leading comments', () => {

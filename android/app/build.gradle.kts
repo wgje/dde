@@ -59,6 +59,29 @@ val sentryDsn = propertyOrEnv(
   defaultValue = "",
 ).trim()
 
+fun optionalEnv(name: String): String? =
+  providers.environmentVariable(name).orNull?.takeIf { it.isNotBlank() }
+
+val releaseStoreFile = optionalEnv("NANOFLOW_RELEASE_STORE_FILE")
+val releaseStorePassword = optionalEnv("NANOFLOW_RELEASE_STORE_PASSWORD")
+val releaseKeyAlias = optionalEnv("NANOFLOW_RELEASE_KEY_ALIAS")
+val releaseKeyPassword = optionalEnv("NANOFLOW_RELEASE_KEY_PASSWORD")
+val releaseSigningInputs = listOf(
+  releaseStoreFile,
+  releaseStorePassword,
+  releaseKeyAlias,
+  releaseKeyPassword,
+)
+val releaseSigningRequested = releaseSigningInputs.any { it != null }
+val releaseSigningReady = releaseSigningInputs.all { it != null }
+if (releaseSigningRequested && !releaseSigningReady) {
+  error(
+    "Incomplete release signing environment; set NANOFLOW_RELEASE_STORE_FILE, " +
+      "NANOFLOW_RELEASE_STORE_PASSWORD, NANOFLOW_RELEASE_KEY_ALIAS and " +
+      "NANOFLOW_RELEASE_KEY_PASSWORD together."
+  )
+}
+
 val assetStatements = """[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"web","site":"$webOrigin"}}]"""
 
 android {
@@ -87,12 +110,26 @@ android {
     resValue("string", "asset_statements", quoted(assetStatements))
   }
 
+  signingConfigs {
+    if (releaseSigningReady) {
+      create("release") {
+        storeFile = rootProject.file(requireNotNull(releaseStoreFile))
+        storePassword = requireNotNull(releaseStorePassword)
+        keyAlias = requireNotNull(releaseKeyAlias)
+        keyPassword = requireNotNull(releaseKeyPassword)
+      }
+    }
+  }
+
   buildTypes {
     debug {
       isMinifyEnabled = false
     }
     release {
       isMinifyEnabled = false
+      if (releaseSigningReady) {
+        signingConfig = signingConfigs.getByName("release")
+      }
       proguardFiles(
         getDefaultProguardFile("proguard-android-optimize.txt"),
         "proguard-rules.pro",

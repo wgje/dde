@@ -69,6 +69,18 @@ describe('StorageQuotaService', () => {
     } as Storage;
   }
 
+  function createService(): StorageQuotaService {
+    TestBed.configureTestingModule({
+      providers: [
+        StorageQuotaService,
+        { provide: LoggerService, useValue: logger },
+        { provide: ToastService, useValue: toast },
+        { provide: SentryLazyLoaderService, useValue: sentryLazyLoader },
+      ],
+    });
+    return TestBed.inject(StorageQuotaService);
+  }
+
   it('does not start periodic quota checks after destroy while startup check is pending', async () => {
     vi.useFakeTimers();
     originalStorageDescriptor = Object.getOwnPropertyDescriptor(navigator, 'storage');
@@ -151,7 +163,7 @@ describe('StorageQuotaService', () => {
     });
     const service = TestBed.inject(StorageQuotaService);
     const cleanupSpy = vi.spyOn(service, 'emergencyCleanup')
-      .mockReturnValue({ cleaned: 0, freedBytes: 0 });
+      .mockReturnValue({ cleaned: 0, freedBytes: 0, failed: 0 });
 
     const first = service.checkQuota();
     const second = service.checkQuota();
@@ -179,7 +191,7 @@ describe('StorageQuotaService', () => {
     service.ngOnDestroy();
     const result = service.emergencyCleanup();
 
-    expect(result).toEqual({ cleaned: 0, freedBytes: 0 });
+    expect(result).toEqual({ cleaned: 0, freedBytes: 0, failed: 0 });
     expect(localStorage.getItem('nanoflow.temp-cache')).not.toBeNull();
     expect(sentryLazyLoader.captureException).not.toHaveBeenCalled();
   });
@@ -262,7 +274,7 @@ describe('StorageQuotaService', () => {
 
         expect(() => service.getCleanableItems()).not.toThrow();
         expect(service.getCleanableItems()).toEqual([]);
-        expect(service.emergencyCleanup()).toEqual({ cleaned: 0, freedBytes: 0 });
+        expect(service.emergencyCleanup()).toEqual({ cleaned: 0, freedBytes: 0, failed: 0 });
         expect(storage.removeItem).not.toHaveBeenCalled();
       } finally {
         Object.defineProperty(globalThis, 'localStorage', {
@@ -338,7 +350,7 @@ describe('StorageQuotaService', () => {
     });
     const service = TestBed.inject(StorageQuotaService);
     const cleanup = vi.spyOn(service, 'emergencyCleanup')
-      .mockReturnValue({ cleaned: 0, freedBytes: 0 });
+      .mockReturnValue({ cleaned: 0, freedBytes: 0, failed: 0 });
 
     const report = await service.checkQuota();
 
@@ -434,7 +446,7 @@ describe('StorageQuotaService', () => {
     });
     const service = TestBed.inject(StorageQuotaService);
     const cleanup = vi.spyOn(service, 'emergencyCleanup')
-      .mockReturnValue({ cleaned: 0, freedBytes: 0 });
+      .mockReturnValue({ cleaned: 0, freedBytes: 0, failed: 0 });
 
     const report = await service.checkQuota();
 
@@ -466,5 +478,159 @@ describe('StorageQuotaService', () => {
         safe: true,
       },
     ]);
+  });
+
+  it('does not create a Sentry issue when emergency cleanup has no safe candidates', () => {
+    sentryLazyLoader.captureException.mockClear();
+    const service = createService();
+    localStorage.setItem('nanoflow.preferences', 'y'.repeat(2048));
+
+    const result = service.emergencyCleanup();
+
+    expect(result).toEqual({ cleaned: 0, freedBytes: 0, failed: 0 });
+    expect(sentryLazyLoader.captureException).not.toHaveBeenCalled();
+  });
+
+  it('does not create a Sentry issue when emergency cleanup succeeds', () => {
+    sentryLazyLoader.captureException.mockClear();
+    const service = createService();
+    localStorage.setItem('nanoflow.temp-cache', 'x'.repeat(2048));
+
+    const result = service.emergencyCleanup();
+
+    expect(result).toEqual({ cleaned: 1, freedBytes: 2048, failed: 0 });
+    expect(localStorage.getItem('nanoflow.temp-cache')).toBeNull();
+    expect(sentryLazyLoader.captureException).not.toHaveBeenCalled();
+  });
+
+  it('reports one atomic cleanup failure without claiming the item was removed', () => {
+    sentryLazyLoader.captureException.mockClear();
+    const failure = new DOMException('persistence denied', 'SecurityError');
+    const removeItem = vi.fn(() => {
+      throw failure;
+    });
+    const storage = {
+      get length() {
+        return 1;
+      },
+      key: vi.fn(() => 'nanoflow.temp-cache'),
+      getItem: vi.fn(() => 'x'.repeat(2048)),
+      removeItem,
+      setItem: vi.fn(),
+      clear: vi.fn(),
+    } as Storage;
+    const originalLocalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: storage,
+    });
+    try {
+      const service = createService();
+
+      const result = service.emergencyCleanup();
+
+      expect(result).toEqual({ cleaned: 0, freedBytes: 0, failed: 1 });
+      expect(removeItem).toHaveBeenCalledOnce();
+      expect(sentryLazyLoader.captureException).toHaveBeenCalledOnce();
+      expect(sentryLazyLoader.captureException.mock.calls[0][0]).toBe(failure);
+      expect(sentryLazyLoader.captureException.mock.calls[0][1]).toEqual({
+        cleanupFailure: true,
+        cleaned: 0,
+        freedBytes: 0,
+        failed: 1,
+        tags: {
+          operation: 'storage.emergency_cleanup',
+          eventType: 'persistence_failure',
+        },
+        fingerprint: ['storage-quota', 'emergency-cleanup-failure'],
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalLocalStorage,
+      });
+    }
+  });
+
+  it('keeps the critical report while creating one issue for a real cleanup failure', async () => {
+    originalStorageDescriptor = Object.getOwnPropertyDescriptor(navigator, 'storage');
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: {
+        estimate: vi.fn().mockResolvedValue({
+          usage: 55 * 1024 * 1024,
+          quota: 55 * 1024 * 1024,
+          usageDetails: { indexedDB: 20 * 1024 * 1024 },
+        }),
+      },
+    });
+    const failure = new DOMException('persistence denied', 'SecurityError');
+    const storage = {
+      get length() {
+        return 1;
+      },
+      key: vi.fn(() => 'nanoflow.temp-cache'),
+      getItem: vi.fn(() => 'x'.repeat(2048)),
+      removeItem: vi.fn(() => {
+        throw failure;
+      }),
+      setItem: vi.fn(),
+      clear: vi.fn(),
+    } as Storage;
+    const originalLocalStorage = globalThis.localStorage;
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: storage,
+    });
+    try {
+      sentryLazyLoader.captureException.mockClear();
+      const service = createService();
+
+      const report = await service.checkQuota();
+
+      expect(report.originStorageLevel).toBe('critical');
+      expect(service.overallLevel()).toBe('critical');
+      expect(toast.warning).toHaveBeenCalledWith('存储空间即将耗尽', expect.any(String));
+      expect(sentryLazyLoader.captureException).toHaveBeenCalledOnce();
+      expect(sentryLazyLoader.captureException.mock.calls[0][0]).toBe(failure);
+      expect(sentryLazyLoader.captureException.mock.calls[0][1]).toEqual({
+        cleanupFailure: true,
+        cleaned: 0,
+        freedBytes: 0,
+        failed: 1,
+        tags: {
+          operation: 'storage.emergency_cleanup',
+          eventType: 'persistence_failure',
+        },
+        fingerprint: ['storage-quota', 'emergency-cleanup-failure'],
+      });
+    } finally {
+      Object.defineProperty(globalThis, 'localStorage', {
+        configurable: true,
+        value: originalLocalStorage,
+      });
+    }
+  });
+  it('keeps the critical report and user warning without creating an issue when cleanup has no failure', async () => {
+    originalStorageDescriptor = Object.getOwnPropertyDescriptor(navigator, 'storage');
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: {
+        estimate: vi.fn().mockResolvedValue({
+          usage: 55 * 1024 * 1024,
+          quota: 55 * 1024 * 1024,
+          usageDetails: { indexedDB: 20 * 1024 * 1024 },
+        }),
+      },
+    });
+    sentryLazyLoader.captureException.mockClear();
+    const service = createService();
+
+    const report = await service.checkQuota();
+
+    expect(report.originStorageLevel).toBe('critical');
+    expect(service.overallLevel()).toBe('critical');
+    expect(toast.warning).toHaveBeenCalledWith('存储空间即将耗尽', expect.any(String));
+    expect(sentryLazyLoader.captureException).not.toHaveBeenCalled();
   });
 });

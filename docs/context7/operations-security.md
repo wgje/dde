@@ -173,3 +173,9 @@ npm run perf:guard
 ```
 
 See the non-Context7 runbook at `docs/perf-gate-runbook.md` for operational details.
+
+## Storage quota cleanup telemetry boundary (2026-12-29 candidate)
+
+Emergency storage cleanup removes only allowlisted safe cache keys and never reports a successful removal when the persistence API throws. The cleanup result carries `cleaned`, `freedBytes` and `failed`; a genuine persistence failure keeps the original exception, is aggregated once with stable storage tags/fingerprint, and leaves the unremoved data intact.
+
+No safe candidate and a successful cleanup are expected operational states and remain local logs, not Sentry Issues. Reaching the critical quota threshold still sets the critical state, shows the user warning and records bounded local diagnostics, but does not create a synthetic issue. Expected-state telemetry must not consume Sentry quota or obscure real persistence failures; absence of a new issue is only absence of observation and does not prove storage health.
