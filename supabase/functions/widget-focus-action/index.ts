@@ -46,6 +46,8 @@ interface RequestBody {
   receiptAction?: unknown;
   taskId?: string;
   waitMinutes?: number;
+  actionAt?: unknown;
+  focusSessionUpdatedAt?: unknown;
   focusSessionId?: string;
   operationId?: string;
   originBindingGeneration?: unknown;
@@ -489,6 +491,30 @@ async function handleRequest(req: Request): Promise<Response> {
       'waitMinutes is only valid for wait-front',
     );
   }
+  let requestedWaitStartedAt: string | undefined;
+  const expectedTapRevision = body.focusSessionUpdatedAt;
+  if (expectedTapRevision !== undefined && (inspectReceipt || action !== 'wait-front'
+    || typeof expectedTapRevision !== 'string' || expectedTapRevision.length > 40
+    || !Number.isFinite(Date.parse(expectedTapRevision)))) {
+    return errorResponse(responseHeaders, 400, 'INVALID_ACTION_PAYLOAD', 'Invalid Focus session revision');
+  }
+  if (body.actionAt !== undefined && body.actionAt !== null) {
+    const actionAt = body.actionAt;
+    const parsedActionAt = typeof actionAt === 'string' && (actionAt.length === 20 || actionAt.length === 24)
+      ? Date.parse(actionAt) : Number.NaN;
+    const canonical = Number.isFinite(parsedActionAt) ? new Date(parsedActionAt).toISOString() : undefined;
+    if (inspectReceipt || action !== 'wait-front' || !canonical || typeof actionAt !== 'string'
+      || (actionAt !== canonical && actionAt !== canonical.replace('.000Z', 'Z'))
+      || parsedActionAt > Date.now() + 60_000) {
+      return errorResponse(
+        responseHeaders,
+        400,
+        'INVALID_ACTION_TIMESTAMP',
+        'actionAt must be a UTC timestamp for wait-front within clock-skew tolerance',
+      );
+    }
+    requestedWaitStartedAt = canonical;
+  }
   if (typeof body.operationId !== 'string' || body.operationId.trim().length === 0) {
     return errorResponse(responseHeaders, 400, 'OPERATION_ID_REQUIRED', 'operationId is required');
   }
@@ -716,6 +742,16 @@ async function handleRequest(req: Request): Promise<Response> {
     return errorResponse(responseHeaders, 404, 'ACTIVE_FOCUS_SESSION_NOT_FOUND', 'No active focus session found');
   }
 
+  // Both summary and this lookup preserve the exact PostgREST value. Comparing parsed
+  // milliseconds would erase the microseconds that can distinguish an A→B→A transition.
+  if ((expectedTapRevision !== undefined && expectedTapRevision !== session.updated_at)
+    || (requestedWaitStartedAt !== undefined && expectedTapRevision === undefined)) {
+    return errorResponse(responseHeaders, 409, 'FOCUS_SESSION_REVISION_CHANGED', 'Focus changed since the widget action');
+  }
+  if (requestedWaitStartedAt && Date.parse(requestedWaitStartedAt) < Date.parse(session.started_at)) {
+    return errorResponse(responseHeaders, 400, 'INVALID_ACTION_TIMESTAMP', 'actionAt predates the Focus session');
+  }
+  // A client tap timestamp is limited to the wait fields, never the server CAS/version or receipt time.
   const nowIso = new Date().toISOString();
   const actionResult = (() => {
     if (action === 'promote-secondary') {
@@ -739,7 +775,7 @@ async function handleRequest(req: Request): Promise<Response> {
     }
 
     const waitMinutes = requestedWaitMinutes as number;
-    return suspendFrontTask(session.session_state, requestedTaskId, waitMinutes, nowIso);
+    return suspendFrontTask(session.session_state, requestedTaskId, waitMinutes, nowIso, requestedWaitStartedAt);
   })();
   if (!actionResult.ok) {
     return errorResponse(responseHeaders, actionErrorStatus(actionResult.code), actionResult.code, actionResult.error);

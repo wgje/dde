@@ -91,6 +91,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     taskId: String?,
     waitMinutes: Int,
     focusSessionId: String?,
+    focusSessionUpdatedAt: String?,
     finish: () -> Unit,
   ) {
     launchFocusEvent(
@@ -101,6 +102,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
       waitMinutes = waitMinutes.coerceAtLeast(1),
       targetIndex = null,
       focusSessionId = focusSessionId,
+      focusSessionUpdatedAt = focusSessionUpdatedAt,
       finish = finish,
     )
   }
@@ -131,6 +133,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     waitMinutes: Int,
     targetIndex: Int?,
     focusSessionId: String?,
+    focusSessionUpdatedAt: String? = null,
     finish: () -> Unit,
   ) {
     replayScope.launch {
@@ -142,6 +145,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
         waitMinutes = waitMinutes,
         targetIndex = targetIndex,
         focusSessionId = focusSessionId,
+        focusSessionUpdatedAt = focusSessionUpdatedAt,
         finish = finish,
       )
     }
@@ -155,6 +159,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
     waitMinutes: Int,
     targetIndex: Int?,
     focusSessionId: String?,
+    focusSessionUpdatedAt: String? = null,
     finish: () -> Unit,
   ) {
     val appContext = context.applicationContext
@@ -178,6 +183,7 @@ internal object NanoflowWidgetDurableReplayCoordinator {
         appWidgetId = appWidgetId,
         focusAction = focusAction,
         focusSessionId = focusSessionId,
+        focusSessionUpdatedAt = focusSessionUpdatedAt,
         taskId = taskId,
         waitMinutes = waitMinutes,
         targetIndex = targetIndex,

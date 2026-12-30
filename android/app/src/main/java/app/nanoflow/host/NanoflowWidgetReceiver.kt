@@ -297,6 +297,7 @@ class NanoflowWidgetReceiver : AppWidgetProvider() {
       taskId = taskId,
       waitMinutes = waitMinutes,
       focusSessionId = intent.getStringExtra(NanoflowWidgetActionFactory.EXTRA_FOCUS_SESSION_ID),
+      focusSessionUpdatedAt = intent.getStringExtra(NanoflowWidgetActionFactory.EXTRA_FOCUS_SESSION_UPDATED_AT),
       finish = pendingResult::finish,
     )
   }

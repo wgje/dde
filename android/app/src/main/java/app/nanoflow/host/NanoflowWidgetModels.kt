@@ -164,6 +164,9 @@ data class WidgetFocusPromoteRequestPayload(
   val focusSessionId: String? = null,
   val instanceId: String? = null,
   val activationId: String? = null,
+  /** Original tap time for durable offline wait replay; never reset the wait on retry. */
+  val actionAt: String? = null,
+  val focusSessionUpdatedAt: String? = null,
   val receiptAction: String? = null,
 )
 
@@ -224,6 +227,7 @@ enum class WidgetSizeTier(val bucket: String) {
 
 data class WidgetRenderModel(
   val focusSessionId: String? = null,
+  val focusSessionUpdatedAt: String? = null,
   val modeLabel: String,
   val statusBadge: String?,
   val title: String,
@@ -300,6 +304,7 @@ data class NanoflowWidgetReplayEvent(
   val updatedAtMs: Long,
   val lastError: String? = null,
   val appWidgetActivationId: String? = null,
+  val focusSessionUpdatedAt: String? = null,
 )
 
 /**

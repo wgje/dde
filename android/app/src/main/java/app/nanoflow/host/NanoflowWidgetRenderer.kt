@@ -29,10 +29,15 @@ object NanoflowWidgetRenderer {
       return renderCompact(context, appWidgetId, model, showReplayDiagnostics)
     }
 
-    // 2026-04-22 蓝图 UI：LARGE / MEDIUM 共用 large layout（focus 或 gate 二选一），
-    // 仅 SMALL 继续使用 compact 单行样式。这保证 2×4 倒下长方体与海报 1:1 还原。
+    // Focus keeps the poster treatment at LARGE, while MEDIUM uses a floor-safe 4x2
+    // resource so the four slots and both action collections remain inside 220x120dp.
     return when (model.sizeTier) {
-      WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> renderLarge(context, appWidgetId, model, showReplayDiagnostics)
+      WidgetSizeTier.MEDIUM -> if (model.isGateMode) {
+        renderLarge(context, appWidgetId, model, showReplayDiagnostics)
+      } else {
+        renderMedium(context, appWidgetId, model, showReplayDiagnostics)
+      }
+      WidgetSizeTier.LARGE -> renderLarge(context, appWidgetId, model, showReplayDiagnostics)
       else -> renderCompact(context, appWidgetId, model, showReplayDiagnostics)
     }
   }
@@ -64,14 +69,15 @@ object NanoflowWidgetRenderer {
     }
 
     val tierTag = when (model.sizeTier) {
-      WidgetSizeTier.LARGE, WidgetSizeTier.MEDIUM -> "large"
+      WidgetSizeTier.MEDIUM -> "medium"
+      WidgetSizeTier.LARGE -> "large"
       else -> "compact"
     }
     if (tierTag == "compact") return "compact$diagnosticsTag"
     val useGateLayout = model.isGateMode || model.showSetup || model.showAuthRequired || model.showUntrusted
     if (useGateLayout) return "large-gate$diagnosticsTag"
     val waitMenuTag = if (model.focusWaitMenuOpen) "|wait-menu" else ""
-    return "large-focus$diagnosticsTag$waitMenuTag|${buildFocusAdapterStateToken(model)}"
+    return "$tierTag-focus$diagnosticsTag$waitMenuTag|${buildFocusAdapterStateToken(model)}"
   }
 
   // --- 紧凑布局：SMALL / MEDIUM 共用，单一 click -> 打开 App ---
@@ -107,11 +113,32 @@ object NanoflowWidgetRenderer {
     return views
   }
 
-  // --- 中大尺寸布局：Focus / Gate / 状态页（已不再单独走 medium 分支） ---
-  @Suppress("unused")
-  private fun renderMedium(context: Context, appWidgetId: Int, model: WidgetRenderModel): RemoteViews {
-    // 保留函数签名以兼容旧路径；当前所有 MEDIUM/LARGE 都走 renderLarge。
-    return renderLarge(context, appWidgetId, model, showReplayDiagnostics = false)
+  private fun renderMedium(
+    context: Context,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+    showReplayDiagnostics: Boolean,
+  ): RemoteViews {
+    val views = RemoteViews(context.packageName, R.layout.nano_widget_medium)
+    views.setOnClickPendingIntent(
+      R.id.nano_widget_root,
+      NanoflowWidgetReceiver.primaryActionPendingIntent(context, appWidgetId, model.primaryAction),
+    )
+    renderSyncBadge(context, views, appWidgetId, model)
+    renderModeHeader(context, views, appWidgetId, model)
+    renderFocusBody(context, views, appWidgetId, model)
+    if (showReplayDiagnostics) {
+      val overlayWidth = (44 * context.resources.displayMetrics.density).roundToInt()
+      views.setViewPadding(R.id.nano_widget_tab_list, 0, 0, overlayWidth, 0)
+    }
+    renderReplayDiagnosticAction(
+      context,
+      views,
+      appWidgetId,
+      showReplayDiagnostics,
+      headerId = R.id.nano_widget_header,
+    )
+    return views
   }
 
   private fun shouldUseStaticStatusLayout(model: WidgetRenderModel): Boolean {
@@ -155,12 +182,7 @@ object NanoflowWidgetRenderer {
         views.setViewVisibility(R.id.nano_widget_gate_actions_list, View.GONE)
       }
     } else {
-      renderTabList(context, views, appWidgetId, model)
-      // 2026-04-24：移除右下角 refresh GridView。focus 模式不再渲染 refresh 接收器，
-      // 用户操作通过 root 点击与 tab slot 完成。layoutRes 不再含 R.id.nano_widget_refresh_list。
-      renderFocusFooter(context, views, model)
-      renderFocusActionsList(context, views, appWidgetId, model)
-      renderFocusWaitPresetList(context, views, appWidgetId, model)
+      renderFocusBody(context, views, appWidgetId, model)
     }
 
     renderReplayDiagnosticAction(
@@ -171,6 +193,18 @@ object NanoflowWidgetRenderer {
       headerId = R.id.nano_widget_header,
     )
     return views
+  }
+
+  private fun renderFocusBody(
+    context: Context,
+    views: RemoteViews,
+    appWidgetId: Int,
+    model: WidgetRenderModel,
+  ) {
+    renderTabList(context, views, appWidgetId, model)
+    renderFocusFooter(context, views, model)
+    renderFocusActionsList(context, views, appWidgetId, model)
+    renderFocusWaitPresetList(context, views, appWidgetId, model)
   }
 
   private fun renderTabList(context: Context, views: RemoteViews, appWidgetId: Int, model: WidgetRenderModel) {
@@ -323,6 +357,8 @@ object NanoflowWidgetRenderer {
   private fun buildFocusAdapterStateToken(model: WidgetRenderModel): String {
     val state = buildString {
       append(model.focusSessionId.orEmpty()).append('|')
+      // Only a visible wait-preset collection embeds the revision in its click targets.
+      if (model.focusWaitMenuOpen) append(model.focusSessionUpdatedAt.orEmpty()).append('|')
       for (task in model.tasks.take(4)) {
         append(task.taskId.orEmpty()).append('|')
         append(task.title.length).append(':').append(task.title)

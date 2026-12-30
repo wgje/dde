@@ -225,7 +225,6 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
   )
 
   fun invalidateBinding() = coordinator.invalidateBinding()
-
   fun submitFocusAction(
     context: Context,
     appWidgetId: Int,
@@ -233,8 +232,9 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     taskId: String?,
     waitMinutes: Int,
     focusSessionId: String?,
+    focusSessionUpdatedAt: String?,
     finish: () -> Unit,
-  ) = NanoflowWidgetDurableReplayCoordinator.submitFocusAction(context, appWidgetId, focusAction, taskId, waitMinutes, focusSessionId, finish)
+  ) = NanoflowWidgetDurableReplayCoordinator.submitFocusAction(context, appWidgetId, focusAction, taskId, waitMinutes, focusSessionId, focusSessionUpdatedAt, finish)
 
   internal fun submitFocusActionInternal(
     context: Context,
@@ -372,7 +372,7 @@ internal object NanoflowWidgetFocusMutationProcessCoordinator {
     event: NanoflowWidgetReplayEvent,
   ): NanoflowWidgetFocusMutationDelivery {
     val optimisticResult = runCatching {
-      repository.applyOptimisticFocusWait(appWidgetId, taskId, waitMinutes)
+      repository.applyOptimisticFocusWait(appWidgetId, taskId, waitMinutes, event.createdAtMs)
     }.getOrDefault(WidgetOptimisticResult.CurrentNoSnapshot)
     val optimisticSnapshot = when (optimisticResult) {
       is WidgetOptimisticResult.Committed -> optimisticResult.snapshot.also {

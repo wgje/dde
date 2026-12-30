@@ -21,9 +21,9 @@
     android:background="@drawable/nano_widget_root_gate"
     android:clipToOutline="true"
     android:paddingStart="9dp"
-    android:paddingTop="9dp"
+    android:paddingTop="0dp"
     android:paddingEnd="9dp"
-    android:paddingBottom="4dp">
+    android:paddingBottom="0dp">
 
     <!-- ==== 背景技术网格：纵线 ==== -->
     <LinearLayout
@@ -64,7 +64,7 @@
         <LinearLayout
             android:id="@+id/nano_widget_header"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+        android:layout_height="21dp"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
@@ -154,7 +154,7 @@
 
         <TextView
             android:layout_width="match_parent"
-            android:layout_height="2dp" />
+            android:layout_height="0dp" />
 
         <ImageView
             android:layout_width="match_parent"
@@ -165,12 +165,10 @@
 
         <TextView
             android:layout_width="match_parent"
-            android:layout_height="2dp" />
+            android:layout_height="0dp" />
 
-        <!-- 中央大卡片：gate 模式只有 1 条。weighted FrameLayout 限定可视区，
-             内部 ScrollView + wrap_content ListView 让列表只占内容高度；列表下方
-             空白不再属于 ListView 触摸区，点击落到 root 的整卡 PendingIntent。
-             内容高于可视区时由 ScrollView 滚动，动作按钮仍留在界内。 -->
+        <!-- 大门单条卡片：FrameLayout 限定可视区；ListView 只占卡片高度，
+             剩余空白保留给整卡入口。底部两个动作使用独立固定空间。 -->
         <FrameLayout
             android:id="@+id/nano_widget_gate_content_frame"
             android:layout_width="match_parent"

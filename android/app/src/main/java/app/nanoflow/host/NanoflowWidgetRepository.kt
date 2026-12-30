@@ -864,6 +864,7 @@ class NanoflowWidgetRepository internal constructor(
     appWidgetId: Int,
     taskId: String,
     waitMinutes: Int,
+    actionAtMs: Long,
   ): WidgetOptimisticResult<WidgetFocusOptimisticSnapshot> =
     store.readOptimisticSummary(appWidgetId).mapCommitted { source ->
       val cached = source.summary
@@ -873,11 +874,11 @@ class NanoflowWidgetRepository internal constructor(
       if (target.taskId != taskId || !target.valid) return@mapCommitted source.currentNoSnapshot()
 
       val normalizedWait = waitMinutes.coerceAtLeast(1)
-      val waitEndAt = Instant.now().plus(Duration.ofMinutes(normalizedWait.toLong())).toString()
+      val deadline = Instant.ofEpochMilli(actionAtMs).plus(Duration.ofMinutes(normalizedWait.toLong()))
       val suspended = target.copy(
         waitMinutes = normalizedWait,
-        waitEndAt = waitEndAt,
-        waitExpired = false,
+        waitEndAt = deadline.toString(),
+        waitExpired = !deadline.isAfter(Instant.now()),
       )
       val reorderedTasks = visibleTasks.drop(1) + suspended
       val previousSelectedTaskIndex = store.readSelectedTaskIndex(appWidgetId)
@@ -1091,6 +1092,9 @@ class NanoflowWidgetRepository internal constructor(
         action = action,
         taskId = taskId,
         waitMinutes = waitMinutes,
+        actionAt = event?.takeIf { action == "wait-front" }?.createdAtMs?.takeIf { it > 0L }
+          ?.let(Instant::ofEpochMilli)?.toString(),
+        focusSessionUpdatedAt = event?.focusSessionUpdatedAt?.takeIf { action == "wait-front" },
         operationId = operationId,
         originBindingGeneration = originBindingGeneration,
         focusSessionId = focusSessionId,
@@ -1736,7 +1740,7 @@ class NanoflowWidgetRepository internal constructor(
     }
 
     val statusLine = buildStatusLine(summary)
-    val statusBadge = buildStatusBadge(summary)
+    val statusBadge = buildWidgetStatusBadge(context, summary)
     val privacyMode = if (preparation == null) store.isPrivacyModeEnabled()
       else store.readPrivacyModeForAuthoritativeRender()
     val gateEntries = resolveRenderableGateEntries(summary, privacyMode)
@@ -1808,7 +1812,7 @@ class NanoflowWidgetRepository internal constructor(
         displayedGateEntryIsActionable = displayedGateEntryIsActionable,
         contentCards = gateContentCards,
         canChooseFocusSession = canChooseFocusSession,
-        syncBadgeLabel = buildCompactSyncBadge(summary, appWidgetId),
+        syncBadgeLabel = buildWidgetCompactSyncBadge(context, summary) { store.readSummaryUpdatedAt(appWidgetId) },
       )
     }
 
@@ -1820,7 +1824,7 @@ class NanoflowWidgetRepository internal constructor(
     // 专注模式的小组件永远以 C 位 #1 作为当前任务，不再保留独立的本地 tab 选中态。
     val selectedTaskIndex = 0
     val selectedCard = taskCards.firstOrNull()
-    val syncBadgeLabel = buildCompactSyncBadge(summary, appWidgetId)
+    val syncBadgeLabel = buildWidgetCompactSyncBadge(context, summary) { store.readSummaryUpdatedAt(appWidgetId) }
     val contentCards = buildTaskContentCards(taskCards).ifEmpty {
       listOf(
         WidgetContentCard(
@@ -1850,6 +1854,7 @@ class NanoflowWidgetRepository internal constructor(
 
     return WidgetRenderModel(
       focusSessionId = summary.focus.focusSessionId.takeIf { hasFocusState },
+      focusSessionUpdatedAt = summary.focus.focusSessionUpdatedAt.takeIf { hasFocusState },
       modeLabel = context.getString(
         if (hasFocusState || showIdleDockSelectionState) R.string.nanoflow_widget_focus_label
         else R.string.nanoflow_widget_gate_label,
@@ -2020,26 +2025,6 @@ class NanoflowWidgetRepository internal constructor(
     )
   }
 
-  /** 紧凑版同步徽章：「刚刚」「N 分前」「较旧」。 */
-  private suspend fun buildCompactSyncBadge(summary: WidgetSummaryResponse, appWidgetId: Int): String? {
-    // 优先使用本地 wall-clock fetch 时间：这样即便服务端数据未变（cloudUpdatedAt 不变），
-    // 用户点了刷新仍然能看到时间归零为「刚刚」，符合"刷新生效"的直觉。
-    val localFetchedAtMs = runCatching { store.readSummaryUpdatedAt(appWidgetId) }.getOrNull()
-    val instant = if (localFetchedAtMs != null && localFetchedAtMs > 0L) {
-      Instant.ofEpochMilli(localFetchedAtMs)
-    } else {
-      val cloudUpdatedAt = summary.cloudUpdatedAt?.takeIf { it.isNotBlank() } ?: return null
-      runCatching { Instant.parse(cloudUpdatedAt) }.getOrNull() ?: return null
-    }
-    val minutes = Duration.between(instant, Instant.now()).toMinutes().coerceAtLeast(0)
-    return when {
-      minutes <= 1 -> "刚刚"
-      minutes < 60 -> "${minutes} 分前"
-      minutes < 1440 -> "${minutes / 60} 小时前"
-      else -> "较旧"
-    }
-  }
-
   private suspend fun resolveSizeBucket(
     appWidgetId: Int,
     preparation: NanoflowWidgetAuthoritativeRenderPreparation? = null,
@@ -2077,16 +2062,6 @@ class NanoflowWidgetRepository internal constructor(
       "INSTANCE_CONTEXT_REQUIRED", "INSTANCE_CONTEXT_INVALID" -> context.getString(R.string.nanoflow_widget_syncing)
       "INSTANCE_BINDING_MISMATCH" -> context.getString(R.string.nanoflow_widget_target_changed)
       else -> context.getString(R.string.nanoflow_widget_setup_required)
-    }
-  }
-
-  private fun buildStatusBadge(summary: WidgetSummaryResponse): String {
-    return when {
-      summary.code == "WIDGET_REFRESH_DISABLED" -> context.getString(R.string.nanoflow_widget_badge_paused)
-      summary.sourceState == "cloud-pending-local-hint" -> context.getString(R.string.nanoflow_widget_badge_syncing)
-      summary.sourceState == "cache-only" -> context.getString(R.string.nanoflow_widget_badge_cached)
-      summary.freshnessState == "stale" || summary.freshnessState == "aging" -> context.getString(R.string.nanoflow_widget_badge_stale)
-      else -> context.getString(R.string.nanoflow_widget_badge_ready)
     }
   }
 

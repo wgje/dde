@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Compact 4x2 Focus slot with the same IDs and click target as the LARGE slot. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="44dp"
+    android:padding="1dp">
+
+    <FrameLayout
+        android:id="@+id/nano_widget_tab_slot"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="@drawable/nano_widget_slot_secondary"
+        android:paddingStart="3dp"
+        android:paddingEnd="3dp"
+        android:paddingTop="3dp"
+        android:paddingBottom="3dp">
+
+        <FrameLayout
+            android:id="@+id/nano_widget_tab_badge"
+            android:layout_width="14dp"
+            android:layout_height="14dp"
+            android:layout_gravity="top|start"
+            android:background="@drawable/nano_widget_badge_secondary">
+
+            <TextView
+                android:id="@+id/nano_widget_tab_badge_text"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:gravity="center"
+                android:includeFontPadding="false"
+                android:text=""
+                android:textColor="#F6FBFF"
+                android:textSize="8sp"
+                android:textStyle="bold" />
+        </FrameLayout>
+
+        <ImageView
+            android:id="@+id/nano_widget_tab_icon"
+            android:layout_width="12dp"
+            android:layout_height="12dp"
+            android:layout_gravity="top|end"
+            android:importantForAccessibility="no"
+            android:src="@drawable/nano_widget_icon_flag" />
+
+        <TextView
+            android:id="@+id/nano_widget_tab_label"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_gravity="bottom|start"
+            android:ellipsize="end"
+            android:gravity="start"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:text=""
+            android:textColor="#F6FBFF"
+            android:textSize="9sp" />
+
+        <TextView
+            android:id="@+id/nano_widget_action_chip"
+            android:layout_width="1dp"
+            android:layout_height="1dp"
+            android:text=""
+            android:visibility="invisible" />
+    </FrameLayout>
+</FrameLayout>

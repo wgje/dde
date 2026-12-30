@@ -224,9 +224,12 @@ class NanoflowWidgetTargetedRefreshTest {
       val expired = NanoflowWidgetFocusWaitRefresh.Deadline(sessionId, dueAt.toEpochMilli())
       val nextName = NanoflowWidgetFocusWaitRefresh.workName(sessionId, nextAt.toEpochMilli())
       assertTrue(work.getWorkInfosForUniqueWork(nextName).get(5, TimeUnit.SECONDS).isEmpty())
+      assertEquals("刚刚", repository.buildRenderModel(392).syncBadgeLabel)
       assertTrue(checkNotNull(repository.refreshWidget(392, expired)).retryRequired)
       assertEquals(1, work.getWorkInfosForUniqueWork(nextName).get(5, TimeUnit.SECONDS).size)
-      val tasks = repository.buildRenderModel(392).tasks.associateBy { it.taskId }
+      val offlineModel = repository.buildRenderModel(392)
+      assertEquals(context.getString(R.string.nanoflow_widget_badge_cached), offlineModel.syncBadgeLabel)
+      val tasks = offlineModel.tasks.associateBy { it.taskId }
       assertEquals(5, tasks["due-task"]?.waitMinutes)
       assertTrue(checkNotNull(tasks["due-task"]).waitExpired)
       assertFalse(checkNotNull(tasks["next-task"]).waitExpired)

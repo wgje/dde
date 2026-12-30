@@ -444,9 +444,11 @@ Deno.test("widget-focus-action origin generation contract", async (t) => {
 
     await t.step("sends absolute wait minutes and matching task/session to durable apply", async () => {
       resetScenario();
+      const actionAt = "2026-12-08T04:00:00.000Z";
       const response = await handleRequest(focusRequest({
         action: "wait-front", taskId: TASK_A, focusSessionId: SESSION_ID,
         operationId: OPERATION_LEGACY, waitMinutes: 60, originBindingGeneration: 12,
+        actionAt, focusSessionUpdatedAt: activeSession.updated_at,
       }));
       const body = await response.json();
       strictEqual(response.status, 200, JSON.stringify(body));
@@ -459,7 +461,37 @@ Deno.test("widget-focus-action origin generation contract", async (t) => {
       strictEqual(apply?.p_task_patch_id, TASK_A);
       strictEqual(apply?.p_focus_session_id, SESSION_ID);
       const snapshot = apply?.p_next_session_state as typeof activeSession.session_state;
-      strictEqual(snapshot.entries.find(entry => entry.taskId === TASK_A)?.status, "suspended_waiting");
+      const suspended = snapshot.entries.find(entry => entry.taskId === TASK_A);
+      strictEqual(suspended?.status, "suspended_waiting");
+      strictEqual((suspended as { waitStartedAt?: string } | undefined)?.waitStartedAt, actionAt);
+      strictEqual((suspended as { waitEndAt?: string } | undefined)?.waitEndAt, "2026-12-08T05:00:00.000Z");
+      strictEqual(Date.parse(String(apply?.p_action_now)) > Date.parse("2026-12-08T05:00:00.000Z"), true);
+    });
+
+    await t.step("rejects a future durable wait action time", async () => {
+      resetScenario();
+      const response = await handleRequest(focusRequest({
+        action: "wait-front", taskId: TASK_A, focusSessionId: SESSION_ID,
+        operationId: OPERATION_LEGACY, waitMinutes: 60, originBindingGeneration: 12,
+        actionAt: "2099-01-01T00:00:00.000Z",
+      }));
+      const body = await response.json();
+      strictEqual(response.status, 400, JSON.stringify(body));
+      strictEqual(body.code, "INVALID_ACTION_TIMESTAMP");
+      deepStrictEqual(rpcCalls, []);
+    });
+
+    await t.step("rejects an action time from before the selected Focus session without applying", async () => {
+      resetScenario();
+      const response = await handleRequest(focusRequest({
+        action: "wait-front", taskId: TASK_A, focusSessionId: SESSION_ID,
+        operationId: OPERATION_LEGACY, waitMinutes: 60, originBindingGeneration: 12,
+        actionAt: "2026-12-08T02:59:59Z", focusSessionUpdatedAt: activeSession.updated_at,
+      }));
+      const body = await response.json();
+      strictEqual(response.status, 400, JSON.stringify(body));
+      strictEqual(body.code, "INVALID_ACTION_TIMESTAMP");
+      deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
     });
 
     await t.step("a PWA primary switch rejects the queued wait for the old front", async () => {
@@ -488,6 +520,49 @@ Deno.test("widget-focus-action origin generation contract", async (t) => {
       const body = await response.json();
       strictEqual(response.status, 409, JSON.stringify(body));
       strictEqual(body.code, "FOCUS_TARGET_CHANGED");
+      deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
+    });
+
+    await t.step("a PWA A-to-B-to-A switch cannot revive a queued wait", async () => {
+      resetScenario();
+      selectedSession = { ...activeSession, updated_at: "2026-12-08T03:01:00.123457+00:00" };
+      const response = await handleRequest(focusRequest({
+        action: "wait-front", taskId: TASK_A, focusSessionId: SESSION_ID,
+        operationId: OPERATION_LEGACY, waitMinutes: 5, originBindingGeneration: 12,
+        actionAt: "2026-12-08T03:01:00.123Z", focusSessionUpdatedAt: "2026-12-08T03:01:00.123456+00:00",
+      }));
+      const body = await response.json();
+      strictEqual(response.status, 409, JSON.stringify(body));
+      strictEqual(body.code, "FOCUS_SESSION_REVISION_CHANGED");
+      deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
+    });
+
+    await t.step("a timestamped wait without its original revision does not apply", async () => {
+      resetScenario();
+      const response = await handleRequest(focusRequest({
+        action: "wait-front", taskId: TASK_A, focusSessionId: SESSION_ID,
+        operationId: OPERATION_LEGACY, waitMinutes: 5, originBindingGeneration: 12,
+        actionAt: "2026-12-08T04:00:00Z",
+      }));
+      strictEqual(response.status, 409);
+      strictEqual((await response.json()).code, "FOCUS_SESSION_REVISION_CHANGED");
+      deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
+    });
+
+    await t.step("a settled wait returns its original receipt even after the session changed", async () => {
+      resetScenario();
+      const deadline = "2026-12-08T03:06:00.000Z";
+      selectedSession = { ...activeSession, updated_at: "2026-12-08T03:10:00.000Z" };
+      receiptProbe = { ...canonicalReceipt(), action: "wait-front", taskId: TASK_A, waitEndAt: deadline,
+        receiptFocusSessionId: SESSION_ID };
+      const response = await handleRequest(focusRequest({
+        action: "wait-front", taskId: TASK_A, focusSessionId: SESSION_ID,
+        operationId: OPERATION_RECEIPT, waitMinutes: 5, originBindingGeneration: 12,
+        actionAt: "2026-12-08T03:01:00Z", focusSessionUpdatedAt: activeSession.updated_at,
+      }));
+      strictEqual(response.status, 200);
+      strictEqual((await response.json()).waitEndAt, deadline);
+      strictEqual(focusSessionReads, 0);
       deepStrictEqual(rpcCalls.map(call => call.args.p_apply), [false]);
     });
 

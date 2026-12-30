@@ -746,6 +746,7 @@ export function suspendFrontTask(
   expectedTaskId: string | null | undefined,
   waitMinutes: number,
   savedAtIso: string,
+  requestedWaitStartedAt?: string,
 ): FrontTaskActionResult {
   if (!isValidFocusWaitMinutes(waitMinutes)) {
     return {
@@ -772,7 +773,8 @@ export function suspendFrontTask(
     return { ok: false, code: 'FOCUS_TARGET_NOT_FOUND', error: 'front task is not in the active dock' };
   }
 
-  const waitEndAt = addMinutesIso(savedAtIso, normalizedWaitMinutes);
+  const waitStartedAt = requestedWaitStartedAt ?? savedAtIso;
+  const waitEndAt = addMinutesIso(waitStartedAt, normalizedWaitMinutes);
   const successor = selectAutomaticSuccessor(
     input.visibleOrder.filter(taskId => taskId !== currentFrontTaskId),
     input.active,
@@ -786,7 +788,7 @@ export function suspendFrontTask(
         ...entry,
         status: 'suspended_waiting',
         waitMinutes: normalizedWaitMinutes,
-        waitStartedAt: savedAtIso,
+        waitStartedAt,
         waitEndAt,
         isMain: entry.isMain === true,
         systemSelected: false,

@@ -13,6 +13,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.CoroutineContext
 
+private const val BOOTSTRAP_QUEUE_CAPACITY_ERROR_TYPE = "BootstrapQueueCapacityExceeded"
+
 internal class NanoflowWidgetBootstrapOwner internal constructor(
   internal val id: Long,
 )
@@ -155,7 +157,7 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
       } else {
         lastCompleted = null
         if (pending.size >= maxPendingRequests) {
-          immediateResult = ConsumptionResult.Failed(QUEUE_CAPACITY_ERROR_TYPE)
+          immediateResult = ConsumptionResult.Failed(BOOTSTRAP_QUEUE_CAPACITY_ERROR_TYPE)
           shouldReportImmediateFailure = true
         } else {
           pending.addLast(
@@ -212,7 +214,9 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
         active = null
         val generation = current.generation
         val ownerId = current.ownerId
-        if (generation == latestGeneration) {
+        // A thrown operation can be retried with the original callback identity.
+        // The durable nonce and binding fences still decide whether it can commit.
+        if (generation == latestGeneration && result is ConsumptionResult.Completed) {
           lastCompleted = CompletedRequest(current.fingerprint, result)
         }
         Delivery(
@@ -322,7 +326,6 @@ internal class NanoflowWidgetBootstrapCoordinator<Request>(
 
   private companion object {
     const val DEFAULT_MAX_PENDING_REQUESTS = 32
-    const val QUEUE_CAPACITY_ERROR_TYPE = "BootstrapQueueCapacityExceeded"
     const val UNKNOWN_ERROR_TYPE = "UnknownBootstrapFailure"
   }
 }
@@ -355,11 +358,13 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
       runCatching {
         NanoflowWidgetTargetedRefresh.recoverPendingBootstrapRefreshes(appContext)
       }.onFailure { error ->
+        if (error is CancellationException) throw error
         NanoflowWidgetTelemetry.warn(
           event = "widget_bootstrap_pending_recovery_failed",
           fields = mapOf("source" to "activity-attach"),
           error = error,
         )
+        NanoflowSentry.captureBootstrapFailure(appContext, NanoflowWidgetBootstrapFailureStage.RECOVERY)
       }
     }
   }
@@ -392,6 +397,9 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
             "errorType" to failure.exceptionType,
           ),
         )
+        if (failure.exceptionType != BOOTSTRAP_QUEUE_CAPACITY_ERROR_TYPE) {
+          NanoflowSentry.captureBootstrapFailure(appContext, NanoflowWidgetBootstrapFailureStage.CONSUME)
+        }
       },
       consume = { uri ->
         val consumption = repository.consumeBootstrapUri(uri)
@@ -442,6 +450,7 @@ internal object NanoflowWidgetBootstrapProcessCoordinator {
         mapOf("appWidgetId" to ticket.appWidgetId),
         error,
       )
+      NanoflowSentry.captureBootstrapFailure(context, NanoflowWidgetBootstrapFailureStage.RENDER)
     }
   }
 

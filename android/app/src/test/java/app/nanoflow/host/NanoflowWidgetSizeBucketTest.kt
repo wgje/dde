@@ -16,7 +16,9 @@ class NanoflowWidgetSizeBucketTest {
     assertEquals("2x2", resolveNanoflowWidgetSizeBucket(legacyOptions(180, 260)))
     assertEquals("2x2", resolveNanoflowWidgetSizeBucket(legacyOptions(300, 90)))
     assertEquals("4x2", resolveNanoflowWidgetSizeBucket(legacyOptions(220, 120)))
-    assertEquals("4x3", resolveNanoflowWidgetSizeBucket(legacyOptions(220, 200)))
+    assertEquals("4x2", resolveNanoflowWidgetSizeBucket(legacyOptions(220, 200)))
+    assertEquals("4x2", resolveNanoflowWidgetSizeBucket(legacyOptions(279, 250)))
+    assertEquals("4x3", resolveNanoflowWidgetSizeBucket(legacyOptions(280, 200)))
   }
 
   @Test fun `current dimensions win over the resizable options on android 12`() {
@@ -47,6 +49,16 @@ class NanoflowWidgetSizeBucketTest {
     options.putParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES, arrayListOf(SizeF(300f, 0f)))
     assertEquals("4x2", resolveNanoflowWidgetSizeBucket(options, fallback = "4x2"))
     assertEquals("2x2", resolveNanoflowWidgetSizeBucket(options))
+  }
+
+  @Test fun `reported sizes replace the stored bucket when legacy bounds are incomplete`() {
+    val options = legacyOptions(0, 300).apply {
+      putParcelableArrayList(
+        AppWidgetManager.OPTION_APPWIDGET_SIZES,
+        arrayListOf(SizeF(300f, 240f), SizeF(320f, 270f)),
+      )
+    }
+    assertEquals("4x3", resolveNanoflowWidgetSizeBucket(options, fallback = "2x2"))
   }
 
   private fun legacyOptions(width: Int, height: Int) = Bundle().apply {

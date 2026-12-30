@@ -1,74 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- MEDIUM (4×2 横向蓝图风) 小组件：专注模式固定四插槽，大门模式保留顶部标题与底部刷新。 -->
+<!-- Floor-safe 4x2 Focus layout: four slots plus the Complete/Wait and preset collections. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/nano_widget_root"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@drawable/nano_widget_root_focus"
     android:clipToOutline="true"
-    android:padding="14dp">
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:orientation="horizontal">
-
-        <ImageView
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1" />
-
-        <ImageView
-            android:layout_width="1dp"
-            android:layout_height="match_parent"
-            android:background="#12FFFFFF" />
-
-        <ImageView
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1" />
-
-        <ImageView
-            android:layout_width="1dp"
-            android:layout_height="match_parent"
-            android:background="#12FFFFFF" />
-
-        <ImageView
-            android:layout_width="0dp"
-            android:layout_height="match_parent"
-            android:layout_weight="1" />
-    </LinearLayout>
-
-    <LinearLayout
-        android:layout_width="match_parent"
-        android:layout_height="match_parent"
-        android:orientation="vertical">
-
-        <ImageView
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
-
-        <ImageView
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="#12FFFFFF" />
-
-        <ImageView
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
-
-        <ImageView
-            android:layout_width="match_parent"
-            android:layout_height="1dp"
-            android:background="#12FFFFFF" />
-
-        <ImageView
-            android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1" />
-    </LinearLayout>
+    android:paddingStart="8dp"
+    android:paddingEnd="8dp"
+    android:paddingTop="8dp"
+    android:paddingBottom="8dp">
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -76,84 +17,143 @@
         android:orientation="vertical">
 
         <LinearLayout
+            android:id="@+id/nano_widget_header"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:gravity="start|center_vertical"
+            android:layout_height="18dp"
+            android:gravity="center_vertical"
             android:orientation="horizontal">
+
+            <ImageView
+                android:layout_width="14dp"
+                android:layout_height="14dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/nano_widget_icon_target" />
+
+            <TextView
+                android:layout_width="4dp"
+                android:layout_height="1dp" />
+
+            <TextView
+                android:id="@+id/nano_widget_mode_label"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:text="@string/nanoflow_widget_focus_label"
+                android:textColor="#F6FBFF"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/nano_widget_footer_label"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:ellipsize="end"
+                android:gravity="end|center_vertical"
+                android:maxLines="1"
+                android:text=""
+                android:textColor="#AFC3E7"
+                android:textSize="9sp" />
 
             <TextView
                 android:id="@+id/nano_widget_sync_badge"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:background="@null"
-                android:drawableEnd="@drawable/nano_widget_state_dot_green"
-                android:drawablePadding="6dp"
-                android:gravity="center_vertical"
-                android:paddingStart="0dp"
-                android:paddingEnd="4dp"
-                android:paddingTop="2dp"
-                android:paddingBottom="2dp"
+                android:layout_marginStart="4dp"
+                android:ellipsize="end"
+                android:maxLines="1"
                 android:text=""
-                android:textColor="#EAF3FF"
-                android:textSize="10sp" />
-
-            <GridView
-                android:id="@+id/nano_widget_tab_list"
-                android:layout_width="0dp"
-                android:layout_weight="1"
-                android:layout_height="50dp"
-                android:columnWidth="54dp"
-                android:numColumns="4"
-                android:stretchMode="columnWidth"
-                android:gravity="center_vertical"
-                android:horizontalSpacing="3dp"
-                android:verticalSpacing="0dp"
-                android:scrollbars="none"
-                android:fadingEdge="none"
-                android:overScrollMode="never"
-                android:requiresFadingEdge="none" />
+                android:textColor="#9FB8DE"
+                android:textSize="8sp" />
         </LinearLayout>
 
-        <ListView
-            android:id="@+id/nano_widget_content_list"
+        <TextView
             android:layout_width="match_parent"
-            android:layout_height="0dp"
-            android:layout_weight="1"
-            android:clipToPadding="false"
-            android:divider="@android:color/transparent"
-            android:dividerHeight="8dp"
-            android:paddingTop="10dp"
-            android:paddingBottom="4dp"
-            android:scrollbars="none" />
+            android:layout_height="2dp" />
+
+        <GridView
+            android:id="@+id/nano_widget_tab_list"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:columnWidth="36dp"
+            android:fadingEdge="none"
+            android:gravity="center"
+            android:horizontalSpacing="3dp"
+            android:numColumns="4"
+            android:overScrollMode="never"
+            android:requiresFadingEdge="none"
+            android:scrollbars="none"
+            android:stretchMode="columnWidth"
+            android:verticalSpacing="0dp" />
 
         <TextView
-            android:id="@+id/nano_widget_footer_label"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp"
-            android:layout_marginBottom="2dp"
-            android:paddingStart="2dp"
-            android:paddingEnd="84dp"
-            android:ellipsize="end"
-            android:maxLines="1"
-            android:text=""
-            android:textColor="#AFC3E7"
-            android:textSize="11sp"
-            android:visibility="gone" />
+            android:layout_height="2dp" />
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="34dp">
+
+            <GridView
+                android:id="@+id/nano_widget_focus_actions_list"
+                android:layout_width="match_parent"
+                android:layout_height="34dp"
+                android:columnWidth="72dp"
+                android:fadingEdge="none"
+                android:gravity="center"
+                android:horizontalSpacing="8dp"
+                android:numColumns="2"
+                android:overScrollMode="never"
+                android:requiresFadingEdge="none"
+                android:scrollbars="none"
+                android:stretchMode="columnWidth"
+                android:verticalSpacing="0dp" />
+
+            <GridView
+                android:id="@+id/nano_widget_focus_wait_presets_list"
+                android:layout_width="match_parent"
+                android:layout_height="34dp"
+                android:columnWidth="44dp"
+                android:fadingEdge="none"
+                android:gravity="center"
+                android:horizontalSpacing="2dp"
+                android:numColumns="4"
+                android:overScrollMode="never"
+                android:requiresFadingEdge="none"
+                android:scrollbars="none"
+                android:stretchMode="columnWidth"
+                android:verticalSpacing="0dp"
+                android:visibility="gone" />
+
+            <ListView
+                android:id="@+id/nano_widget_content_list"
+                android:layout_width="0dp"
+                android:layout_height="0dp"
+                android:visibility="gone" />
+        </FrameLayout>
     </LinearLayout>
 
-    <GridView
-        android:id="@+id/nano_widget_refresh_list"
-        android:layout_width="80dp"
-        android:layout_height="42dp"
-        android:layout_gravity="bottom|end"
-        android:columnWidth="80dp"
-        android:fadingEdge="none"
-        android:horizontalSpacing="0dp"
-        android:numColumns="1"
-        android:overScrollMode="never"
-        android:requiresFadingEdge="none"
-        android:scrollbars="none"
-        android:stretchMode="none"
-        android:verticalSpacing="0dp" />
+    <FrameLayout
+        android:id="@+id/nano_widget_replay_diagnostic"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:layout_gravity="top|end"
+        android:clickable="true"
+        android:contentDescription="@string/nanoflow_widget_evidence_share_action"
+        android:focusable="true"
+        android:importantForAccessibility="yes"
+        android:visibility="gone">
+
+        <ImageView
+            android:id="@+id/nano_widget_replay_diagnostic_icon"
+            android:layout_width="18dp"
+            android:layout_height="18dp"
+            android:layout_gravity="top|end"
+            android:layout_marginTop="2dp"
+            android:layout_marginEnd="2dp"
+            android:importantForAccessibility="no"
+            android:src="@drawable/nano_widget_icon_overflow" />
+    </FrameLayout>
 </FrameLayout>

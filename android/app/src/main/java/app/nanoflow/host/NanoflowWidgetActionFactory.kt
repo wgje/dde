@@ -57,6 +57,7 @@ class NanoflowWidgetActionFactory(
     val gateEntryId: String? = null,
     val focusAction: String? = null,
     val focusSessionId: String? = null,
+    val focusSessionUpdatedAt: String? = null,
     val waitMinutes: Int? = null,
     val gateCreatedLabel: String? = null,
     val gateReadAtLabel: String? = null,
@@ -69,6 +70,7 @@ class NanoflowWidgetActionFactory(
   }
 
   private var items: List<ActionItem> = emptyList()
+  private var compactFocusSlots = false
 
   override fun onCreate() {
     // RemoteViewsService.onBind 在主线程调用 onCreate，不能在这里读取数据集：
@@ -82,6 +84,7 @@ class NanoflowWidgetActionFactory(
 
   override fun onDestroy() {
     items = emptyList()
+    compactFocusSlots = false
   }
 
   override fun getCount(): Int = items.size
@@ -217,7 +220,10 @@ class NanoflowWidgetActionFactory(
 
     if (listKind == LIST_KIND_TABS) {
       // 蓝图 C 位插槽：中央图标 + 左上编号徽章 + 底部标签 + 主/副两档描边
-      val views = RemoteViews(context.packageName, R.layout.nano_widget_tab_item)
+      val views = RemoteViews(
+        context.packageName,
+        if (compactFocusSlots) R.layout.nano_widget_medium_focus_tab_item else R.layout.nano_widget_tab_item,
+      )
       val isMasterTask = item.isMasterTask
       val slotBg = if (isMasterTask) R.drawable.nano_widget_slot_primary else R.drawable.nano_widget_slot_secondary
       val badgeBg = when {
@@ -290,7 +296,11 @@ class NanoflowWidgetActionFactory(
       context.packageName,
       when (listKind) {
         LIST_KIND_CONTENT -> R.layout.nano_widget_content_item
-        LIST_KIND_TABS -> R.layout.nano_widget_tab_item
+        LIST_KIND_TABS -> if (compactFocusSlots) {
+          R.layout.nano_widget_medium_focus_tab_item
+        } else {
+          R.layout.nano_widget_tab_item
+        }
         LIST_KIND_GATE_ACTIONS -> R.layout.nano_widget_gate_action_item
         LIST_KIND_FOCUS_ACTIONS,
         LIST_KIND_FOCUS_WAIT_PRESETS -> R.layout.nano_widget_focus_action_item
@@ -302,6 +312,7 @@ class NanoflowWidgetActionFactory(
   private fun refreshItems() {
     items = runBlocking {
       val model = NanoflowWidgetRepository(context).buildRenderModel(appWidgetId)
+      compactFocusSlots = model.sizeTier == WidgetSizeTier.MEDIUM && !model.isGateMode
       val replayDiagnostics = if (listKind == LIST_KIND_REFRESH && !model.isGateMode) {
         runCatching {
           NanoflowWidgetReplayEvidenceVisibilityIndex.read(
@@ -318,6 +329,7 @@ class NanoflowWidgetActionFactory(
 
   @androidx.annotation.RequiresApi(31)
   internal fun buildFocusCollection(model: WidgetRenderModel): RemoteViews.RemoteCollectionItems {
+    compactFocusSlots = model.sizeTier == WidgetSizeTier.MEDIUM && !model.isGateMode
     items = itemsForModel(model, replayDiagnostics = false)
     val collection = RemoteViews.RemoteCollectionItems.Builder()
       .setHasStableIds(hasStableIds())
@@ -329,7 +341,10 @@ class NanoflowWidgetActionFactory(
   private fun itemsForModel(model: WidgetRenderModel, replayDiagnostics: Boolean): List<ActionItem> =
     computeItems(model, replayDiagnostics).map { item ->
       if (item.kind == ActionItem.Kind.TAB || item.kind == ActionItem.Kind.FOCUS_ACTION) {
-        item.copy(focusSessionId = model.focusSessionId)
+        item.copy(
+          focusSessionId = model.focusSessionId,
+          focusSessionUpdatedAt = model.focusSessionUpdatedAt.takeIf { item.focusAction == FOCUS_ACTION_WAIT_PRESET },
+        )
       } else item
     }
 
@@ -580,6 +595,7 @@ class NanoflowWidgetActionFactory(
       fill.putExtra(EXTRA_FOCUS_ACTION, it)
     }
     item.focusSessionId?.let { fill.putExtra(EXTRA_FOCUS_SESSION_ID, it) }
+    item.focusSessionUpdatedAt?.let { fill.putExtra(EXTRA_FOCUS_SESSION_UPDATED_AT, it) }
     item.waitMinutes?.let {
       fill.putExtra(EXTRA_WAIT_MINUTES, it)
     }
@@ -618,6 +634,7 @@ class NanoflowWidgetActionFactory(
     const val EXTRA_PRIMARY_ACTION = "extra.PRIMARY_ACTION"
     const val EXTRA_GATE_ACTION = "extra.GATE_ACTION"
     const val EXTRA_FOCUS_SESSION_ID = "extra.FOCUS_SESSION_ID"
+    const val EXTRA_FOCUS_SESSION_UPDATED_AT = "extra.FOCUS_SESSION_UPDATED_AT"
     const val EXTRA_FOCUS_ACTION = "extra.FOCUS_ACTION"
     const val EXTRA_WAIT_MINUTES = "extra.WAIT_MINUTES"
     const val GATE_ACTION_READ = "read"

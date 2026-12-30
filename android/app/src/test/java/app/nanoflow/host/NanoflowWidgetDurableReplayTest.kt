@@ -1422,6 +1422,7 @@ class NanoflowWidgetDurableReplayTest {
             waitMinutes = 5,
             targetIndex = null,
             focusSessionId = "session-wait",
+            focusSessionUpdatedAt = "2026-12-30T03:59:58.123456+00:00",
             finish = { order += "finish" },
           )
         }
@@ -1429,6 +1430,7 @@ class NanoflowWidgetDurableReplayTest {
         assertTrue(store.readDurableReplayEvents().any {
           it.eventId.isNotBlank() &&
             it.focusAction == NanoflowWidgetActionFactory.FOCUS_ACTION_WAIT_PRESET &&
+            it.focusSessionUpdatedAt == "2026-12-30T03:59:58.123456+00:00" &&
             it.status == "pending"
         })
       } finally {

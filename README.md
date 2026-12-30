@@ -149,6 +149,7 @@ FCM_PRIVATE_KEY=...
 - 当前只保留 **Android 手机端** widget 路径；桌面端 widget runtime 已退役
 - 没有 `google-services.json` 或 FCM Secrets 也能工作，但会自动退化为**手动刷新 + 解锁触发刷新 + WorkManager 周期刷新**
 - `google-services.json` 必须属于 `app.nanoflow.twa` 且不得提交。自动构建应从受控 CI Secret 临时注入；若 Firebase 返回 `FIS_AUTH_ERROR` / `API_KEY_INVALID`，先修复该配置和签名匹配，再重建宿主。相同 token 故障在 Android 端只按失败签名每 6 小时上送一次 Sentry，本地日志仍逐次保留。
+- Android 原生 Sentry 与 PWA 分开配置。需要收集 APK 的崩溃、ANR 和意外绑定故障时，在构建环境注入目标项目的 `SENTRY_DSN`；未配置时只保留原生日志。绑定意外故障按阶段每设备最多 6 小时一条，不上送原始回跳参数或异常文本。过期、取消和正常拒绝不创建 Sentry Issue。
 - 设计边界和验收清单见：[docs/android-widget-host-scaffold.md](docs/android-widget-host-scaffold.md) 与 [docs/pwa-android-widget-cross-platform-implementation-checklist.md](docs/pwa-android-widget-cross-platform-implementation-checklist.md)
 
 ---

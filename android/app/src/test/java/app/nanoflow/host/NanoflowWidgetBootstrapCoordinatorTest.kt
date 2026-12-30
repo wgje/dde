@@ -198,6 +198,24 @@ class NanoflowWidgetBootstrapCoordinatorTest {
   }
 
   @Test
+  fun `explicit resubmission retries a failed callback with the same identity`() = runBlocking {
+    var calls = 0
+    val outcomes = Channel<NanoflowWidgetBootstrapOutcome>(Channel.UNLIMITED)
+    val coordinator = coordinator<String> {
+      calls += 1
+      if (calls == 1) throw SensitiveBootstrapFailure("temporary storage failure")
+      true
+    }
+    val owner = coordinator.attach { outcomes.trySend(it).getOrThrow() }
+
+    coordinator.submit(owner, "same-callback")
+    assertIs<NanoflowWidgetBootstrapOutcome.Failed>(outcomes.receive())
+    coordinator.submit(owner, "same-callback")
+    assertTrue(assertIs<NanoflowWidgetBootstrapOutcome.Completed>(outcomes.receive()).accepted)
+    assertEquals(2, calls)
+  }
+
+  @Test
   fun `stale errors remain diagnostic without reaching stale UI`() = runBlocking {
     val firstStarted = CompletableDeferred<Unit>()
     val releaseFirst = CompletableDeferred<Unit>()

@@ -46,7 +46,15 @@ class NanoflowWidgetFocusActionIdentityRequestTest {
       val promoteOperation = UUID.randomUUID().toString()
       val legacyOperation = UUID.randomUUID().toString()
       val event = event(fixture, completeOperation)
-      val waitEvent = event.copy(operationId = waitOperation, focusAction = "wait-front", waitMinutes = 5)
+      val waitStartedAt = java.time.Instant.parse("2026-12-30T04:00:00Z")
+      val waitBaseline = "2026-12-30T03:59:58.123456+00:00"
+      val waitEvent = event.copy(
+        operationId = waitOperation,
+        focusAction = "wait-front",
+        waitMinutes = 5,
+        createdAtMs = waitStartedAt.toEpochMilli(),
+        focusSessionUpdatedAt = waitBaseline,
+      )
       val promoteEvent = event.copy(operationId = promoteOperation, focusAction = "promote-secondary", targetIndex = 0)
       val receiptEvent = event.copy(attemptCount = 2)
 
@@ -72,10 +80,29 @@ class NanoflowWidgetFocusActionIdentityRequestTest {
         assertEquals(fixture.instanceId, body.getValue("instanceId").jsonPrimitive.content)
         assertEquals(fixture.activationId, body.getValue("activationId").jsonPrimitive.content)
       }
+      assertEquals(waitStartedAt.toString(), bodies[1].getValue("actionAt").jsonPrimitive.content)
+      assertEquals(waitBaseline, bodies[1].getValue("focusSessionUpdatedAt").jsonPrimitive.content)
+      assertFalse(bodies[0].containsKey("actionAt"))
+      assertFalse(bodies[2].containsKey("actionAt"))
       assertFalse(bodies[3].containsKey("instanceId"))
       assertFalse(bodies[3].containsKey("activationId"))
+      assertFalse(bodies[3].containsKey("focusSessionUpdatedAt"))
       assertFalse(bodies[4].containsKey("instanceId"))
       assertFalse(bodies[4].containsKey("activationId"))
+    }
+  }
+
+  @Test
+  fun `optimistic replay preserves an already elapsed wait deadline`() = runBlocking {
+    withFixture(withActivation = true) { fixture ->
+      val repository = repository(fixture, mutableListOf())
+      val started = java.time.Instant.parse("2025-01-01T10:00:00Z")
+      repository.applyOptimisticFocusWait(fixture.appWidgetId, fixture.taskId, 15, started.toEpochMilli())
+      val summary = assertNotNull(fixture.store.readSummary(fixture.appWidgetId))
+      val waiting = summary.commandCenter.slots.single { it.taskId == fixture.taskId }
+      assertEquals(15, waiting.waitMinutes)
+      assertEquals("2025-01-01T10:15:00Z", waiting.waitEndAt)
+      assertTrue(waiting.waitExpired == true)
     }
   }
 
