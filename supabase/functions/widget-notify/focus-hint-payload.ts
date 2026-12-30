@@ -11,7 +11,7 @@ export interface FocusHintWebhookPayload {
 }
 
 export interface FocusHintPayloadInput {
-  source: WidgetNotifySource;
+  source: WidgetNotifySource | 'verified-direct-focus';
   eventId: string;
   deviceId: string;
   bindingGeneration: number;
@@ -64,6 +64,10 @@ function timestampMicros(value: unknown, parseTimestamp: SummaryTimestampParser)
   return (BigInt(instant) * 1000n + subMillisecondMicros).toString();
 }
 
+export function isFocusHintTimestamp(value: unknown): value is string {
+  return timestampMicros(value, extractSummaryVersionTimestamp) !== null;
+}
+
 export function isCommittedActiveFocusChange(
   source: WidgetNotifySource,
   payload: FocusHintWebhookPayload,
@@ -85,7 +89,7 @@ export function buildFocusHintPayload(
   input: FocusHintPayloadInput,
   parseTimestamp: SummaryTimestampParser = extractSummaryVersionTimestamp,
 ): FocusHintPayload | null {
-  if (input.source !== 'committed-db-webhook' || input.payload.table !== 'focus_sessions') {
+  if (input.source === 'direct-notify' || input.payload.table !== 'focus_sessions') {
     return null;
   }
 

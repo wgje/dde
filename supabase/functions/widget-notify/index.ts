@@ -42,6 +42,7 @@ import {
 import {
   buildFocusHintPayload,
   isCommittedActiveFocusChange,
+  isFocusHintTimestamp,
   type WidgetNotifySource,
 } from './focus-hint-payload.ts';
 import { buildFocusSemanticEventId } from './semantic-event-id.ts';
@@ -273,7 +274,9 @@ function normalizeDatabaseWebhookPayload(value: unknown): DatabaseWebhookPayload
   };
 }
 
-type DirectFocusCommitState = 'committed' | 'not-committed' | 'state-check-failed';
+type DirectFocusCommitState =
+  | { kind: 'committed'; updatedAt: string; endedAt: string | null }
+  | { kind: 'not-committed' | 'state-check-failed' };
 
 async function readDirectFocusCommitState(
   client: ReturnType<typeof createServiceRoleClient>,
@@ -283,16 +286,19 @@ async function readDirectFocusCommitState(
 ): Promise<DirectFocusCommitState> {
   const { data, error } = await client
     .from('focus_sessions')
-    .select('ended_at')
+    .select('updated_at,ended_at')
     .eq('id', focusSessionId)
     .eq('user_id', userId)
     .maybeSingle();
 
-  if (error) return 'state-check-failed';
-  if (!isPlainObject(data)) return 'not-committed';
-
-  if (focusActive) return data.ended_at === null ? 'committed' : 'not-committed';
-  return asNonEmptyText(data.ended_at, 128) ? 'committed' : 'not-committed';
+  if (error) return { kind: 'state-check-failed' };
+  if (!isPlainObject(data)) return { kind: 'not-committed' };
+  const { ended_at: endedAt, updated_at: updatedAt } = data;
+  if (focusActive !== (endedAt === null)) return { kind: 'not-committed' };
+  if (!isFocusHintTimestamp(updatedAt) || (endedAt !== null && !isFocusHintTimestamp(endedAt))) {
+    return { kind: 'state-check-failed' };
+  }
+  return { kind: 'committed', updatedAt, endedAt };
 }
 function extractSummaryCursor(payload: DatabaseWebhookPayload): string | null {
   const candidates = [
@@ -895,8 +901,8 @@ serveWithSentry('widget-notify', async (req) => {
         focusSessionId,
         focusActiveRaw,
       );
-      if (commitState !== 'committed') {
-        const reason = commitState === 'state-check-failed'
+      if (commitState.kind !== 'committed') {
+        const reason = commitState.kind === 'state-check-failed'
           ? 'focus-state-check-failed'
           : 'focus-not-committed';
         logWidgetEvent('widget_push_dirty_dropped', {
@@ -912,9 +918,8 @@ serveWithSentry('widget-notify', async (req) => {
         }, responseHeaders, 202);
       }
 
-      // 合成一个与 DB trigger 等价的 UPDATE 形 payload。ended_at 的口径：active=true 时视为 null，
-      // active=false 时填入 updatedAt 作为结束时刻——与 focus_sessions 的真实列语义一致，
-      // 下游 extractFocusHint / resolveUserId 均能复用现成逻辑。
+      // Use the committed row as the revision source. The prior-state marker
+      // represents the direct lifecycle transition for the shared throttle rule.
       verifiedPayload = {
         type: 'UPDATE' as const,
         table: 'focus_sessions' as const,
@@ -922,14 +927,14 @@ serveWithSentry('widget-notify', async (req) => {
         record: {
           id: focusSessionId,
           user_id: authResult.userId,
-          ended_at: focusActiveRaw ? null : updatedAt,
-          updated_at: updatedAt,
+          ended_at: commitState.endedAt,
+          updated_at: commitState.updatedAt,
         },
         old_record: {
           id: focusSessionId,
           user_id: authResult.userId,
-          ended_at: focusActiveRaw ? updatedAt : null,
-          updated_at: updatedAt,
+          ended_at: focusActiveRaw ? commitState.updatedAt : null,
+          updated_at: commitState.updatedAt,
         },
       };
     }
@@ -1261,7 +1266,9 @@ serveWithSentry('widget-notify', async (req) => {
       accessTokenForSend: string,
     ) => {
       const focusHintForDevice = buildFocusHintPayload({
-        source: notifySource,
+        source: notifySource === 'direct-notify' && payload.table === 'focus_sessions'
+          ? 'verified-direct-focus'
+          : notifySource,
         payload,
         eventId: deliveryEventId,
         deviceId: device.id,

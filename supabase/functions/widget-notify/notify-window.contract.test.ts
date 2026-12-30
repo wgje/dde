@@ -500,15 +500,35 @@ Deno.test('widget-notify delivers a committed Focus revision inside a task notif
       updated_at: '2026-12-25T13:10:00.000001Z',
     };
     const committedStartCount = notifications.length;
+    const authoritativeStartRow = focusSessionRow;
+    focusSessionRow = { ...authoritativeStartRow, updated_at: 'unusable-fixture-revision' };
+    const unverifiedRevision = await handler(directNotifyRequest({
+      directNotify: true,
+      webhookId: 'direct-focus-invalid-revision',
+      focusSessionId: committedSessionId,
+      focusActive: true,
+      updatedAt: '2026-12-25T13:10:00.000001Z',
+    }));
+    expectEqual(unverifiedRevision.status, 202);
+    expectEqual((await unverifiedRevision.json()).reason, 'focus-state-check-failed');
+    expectEqual(receipts.get('direct-focus-invalid-revision'), undefined);
+    expectEqual(notifications.length, committedStartCount);
+    focusSessionRow = authoritativeStartRow;
     const committedStart = await handler(directNotifyRequest({
       directNotify: true,
       webhookId: 'direct-focus-committed-start',
       focusSessionId: committedSessionId,
       focusActive: true,
-      updatedAt: '2026-12-25T13:10:00.000001Z',
+      updatedAt: '2026-12-25T13:10:00.999999Z',
     }));
     expectEqual((await committedStart.json()).status, 'accepted');
     expectEqual(notifications.length, committedStartCount + 1);
+    expectEqual(notifications[committedStartCount]?.focusActiveHint, 'true');
+    expectEqual(notifications[committedStartCount]?.focusSessionHint, committedSessionId);
+    expectEqual(notifications[committedStartCount]?.focusRevisionMicrosHint, '1798204200000001');
+    expectEqual(notifications[committedStartCount]?.focusEventIdHint, 'widget-focus-v1:' + ownerId + ':' + committedSessionId + ':start');
+    expectEqual(notifications[committedStartCount]?.focusDeviceIdHint, deviceId);
+    expectEqual(notifications[committedStartCount]?.focusBindingGenerationHint, '3');
     expectEqual(receipts.get('direct-focus-committed-start')?.last_status, 'accepted-fanout');
     const lateCommittedStart = await handler(await signedRequest('database-focus-committed-start', {
       type: 'INSERT', table: 'focus_sessions', schema: 'public',
@@ -535,9 +555,23 @@ Deno.test('widget-notify delivers a committed Focus revision inside a task notif
       webhookId: 'direct-focus-committed-end',
       focusSessionId: committedSessionId,
       focusActive: false,
-      updatedAt: '2026-12-25T13:20:00.000001Z',
+      updatedAt: '2026-12-25T13:20:00.888888Z',
     }));
     expectEqual((await committedEnd.json()).status, 'accepted');
+    expectEqual(notifications.length, committedEndCount + 1);
+    const endHint = notifications[committedEndCount];
+    expectEqual(endHint?.focusActiveHint, 'false');
+    expectEqual(endHint?.focusSessionHint, committedSessionId);
+    expectEqual(endHint?.focusRevisionMicrosHint, '1798204800000001');
+    expectEqual(endHint?.focusEventIdHint, 'widget-focus-v1:' + ownerId + ':' + committedSessionId + ':end');
+    expectEqual(endHint?.focusDeviceIdHint, deviceId);
+    expectEqual(endHint?.focusBindingGenerationHint, '3');
+    const lateCommittedEnd = await handler(await signedRequest('database-focus-committed-end', {
+      type: 'UPDATE', table: 'focus_sessions', schema: 'public',
+      record: focusSessionRow,
+      old_record: { ...focusSessionRow, ended_at: null, updated_at: '2026-12-25T13:10:00.000001Z' },
+    }));
+    expectEqual((await lateCommittedEnd.json()).status, 'duplicate');
     expectEqual(notifications.length, committedEndCount + 1);
 
     focusSessionQueryError = { code: 'PGRST503', message: 'focus state must not gate black box' };
@@ -555,6 +589,7 @@ Deno.test('widget-notify delivers a committed Focus revision inside a task notif
     }));
     expectEqual((await blackBoxDirect.json()).status, 'accepted');
     expectEqual(notifications.length, blackBoxCount + 1);
+    expectEqual(notifications[blackBoxCount]?.focusActiveHint, undefined);
     expectEqual(focusSessionQueries, blackBoxQueriesBefore);
     expectEqual(unexpectedRequest, undefined);
   } finally {
