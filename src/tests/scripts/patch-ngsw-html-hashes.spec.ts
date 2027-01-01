@@ -44,6 +44,64 @@ function createFixture(): string {
 }
 
 describe('patch-ngsw-html-hashes', () => {
+  function startupFixture(): string {
+    const distDir = createFixture();
+    const outputs = {
+      'main-A.js': { entryPoint: 'main.ts', imports: [
+        { kind: 'import-statement', path: 'chunk-runtime.js' },
+        { kind: 'dynamic-import', path: 'chunk-diagnostics.js' },
+      ] },
+      'chunk-runtime.js': {},
+      'chunk-root.js': { entryPoint: 'src/app.component.ts' },
+      'chunk-routes.js': { entryPoint: 'src/app.routes.ts', imports: [
+        { kind: 'import-statement', path: 'chunk-state.js' },
+        { kind: 'dynamic-import', path: 'chunk-flow.js' },
+      ] },
+      'chunk-state.js': { imports: [{ kind: 'import-statement', path: 'chunk-runtime.js' }] },
+      'chunk-text.js': { entryPoint: 'src/app/features/text/components/text-view.component.ts' },
+      'chunk-login.js': { entryPoint: 'src/app/shared/modals/login-modal.component.ts' },
+      'chunk-flow.js': { entryPoint: 'src/app/features/flow/components/flow-view.component.ts' },
+      'chunk-diagnostics.js': { entryPoint: 'src/services/web-vitals.service.ts' },
+    };
+    const urls = Object.keys(outputs).map(file => '/' + file);
+    for (const file of Object.keys(outputs)) writeFile(path.join(distDir, file), file);
+    writeFile(path.join(distDir, '../stats.json'), JSON.stringify({ outputs }));
+    writeFile(path.join(distDir, 'ngsw.json'), JSON.stringify({
+      hashTable: Object.fromEntries(urls.map(url => [url, sha1(url.slice(1))])),
+      assetGroups: [
+        { name: 'app-core', installMode: 'prefetch', urls: ['/index.html', '/main-A.js'] },
+        { name: 'app-lazy', installMode: 'lazy', urls: urls.slice(1) },
+      ],
+    }));
+    return distDir;
+  }
+
+  it('installs the full startup graph before first offline reopen, leaving Flow and diagnostics lazy', () => {
+    const distDir = startupFixture();
+    const { patchNgswHtmlHashes } = require('../../../scripts/patch-ngsw-html-hashes.cjs');
+    patchNgswHtmlHashes({ distDir });
+    const manifest = path.join(distDir, 'ngsw.json');
+    const first = fs.readFileSync(manifest, 'utf8');
+    const [core, lazy] = JSON.parse(first).assetGroups;
+    expect(core.urls.sort()).toEqual([
+      '/index.html', '/main-A.js', '/chunk-runtime.js', '/chunk-root.js', '/chunk-routes.js',
+      '/chunk-state.js', '/chunk-text.js', '/chunk-login.js',
+    ].sort());
+    expect(lazy.urls).toEqual(['/chunk-flow.js', '/chunk-diagnostics.js']);
+    patchNgswHtmlHashes({ distDir });
+    expect(fs.readFileSync(manifest, 'utf8')).toBe(first);
+  });
+
+  it('rejects an incomplete version before publishing a partial manifest', () => {
+    const distDir = startupFixture();
+    const { patchNgswHtmlHashes } = require('../../../scripts/patch-ngsw-html-hashes.cjs');
+    const manifest = path.join(distDir, 'ngsw.json');
+    const before = fs.readFileSync(manifest, 'utf8');
+    writeFile(path.join(distDir, 'chunk-runtime.js'), '<!doctype html>');
+    expect(() => patchNgswHtmlHashes({ distDir })).toThrow(/chunk-runtime/);
+    expect(fs.readFileSync(manifest, 'utf8')).toBe(before);
+  });
+
   afterEach(() => {
     while (tempRoots.length > 0) {
       const root = tempRoots.pop();

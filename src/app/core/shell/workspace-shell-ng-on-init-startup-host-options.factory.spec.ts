@@ -68,7 +68,6 @@ describe('createWorkspaceShellNgOnInitStartupHostOptions', () => {
     hostOptions.setupRouteSync();
     hostOptions.initializeLazyLifecycles();
     hostOptions.setupSidebarResize();
-    hostOptions.scheduleSessionBootstrap();
     hostOptions.scheduleStartupFontInitialization();
     hostOptions.initializeStartupTier();
     hostOptions.scheduleFocusModePreload('startup');
@@ -87,7 +86,6 @@ describe('createWorkspaceShellNgOnInitStartupHostOptions', () => {
       'routeSync.setupRouteSync',
       'lazyLifecycles.initializeNgOnInitStage',
       'interactionLifecycle.setupNgOnInitStage',
-      'authCoord.scheduleSessionBootstrap',
       'startupLazyServices.scheduleStartupFontInitialization',
       'startupTier.initialize',
       'sidebarTools.scheduleFocusModePreload:startup',

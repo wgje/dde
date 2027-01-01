@@ -595,6 +595,13 @@ async function startApplication() {
         logError('Widget worker bypass initialization failed', error);
       }
     }
+    // Start fetching Text alongside the router. The project shell still owns activation and errors.
+    const path = window.location.hash.split('?', 1)[0];
+    if (!sensitiveStartupUrlLoggingBlocked && /^(?:#\/(?:projects(?:\/[^/]+(?:\/text)?)?\/?)?)?$/.test(path)) {
+      void import('./src/app/features/text/components/text-view.component').catch(() => {
+        // The existing @defer block renders the retry action if the module is still unavailable.
+      });
+    }
     const [
       appComponentModule,
       appRoutesModule,

@@ -55,7 +55,11 @@ export function createWorkspaceShellNgOnInitStartupController(
     createWorkspaceShellNgOnInitStartupLazyLoadHostLoader({ options });
 
   return new WorkspaceShellNgOnInitStartupLazyDelegateController({
-    loadDelegate: loadNgOnInitStartupHost,
+    loadDelegate: () => {
+      // Owner restoration is critical even when the optional startup host is unavailable.
+      options.authCoord.scheduleSessionBootstrap();
+      return loadNgOnInitStartupHost();
+    },
     warn: options.warn,
   });
 }

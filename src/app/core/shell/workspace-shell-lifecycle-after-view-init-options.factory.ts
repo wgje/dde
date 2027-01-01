@@ -8,6 +8,7 @@ export type WorkspaceShellLifecycleAfterViewInitOptions = Omit<
 >;
 
 export interface WorkspaceShellLifecycleAfterViewInitOptionsFactoryOptions {
+  readonly uiState: { readonly isMobile: () => boolean };
   readonly handoffControllers: {
     readonly readiness:
       WorkspaceShellLifecycleAfterViewInitOptions['handoffReadiness'];
@@ -18,6 +19,7 @@ export function createWorkspaceShellLifecycleAfterViewInitOptions(
   options: WorkspaceShellLifecycleAfterViewInitOptionsFactoryOptions,
 ): WorkspaceShellLifecycleAfterViewInitOptions {
   return {
+    isMobile: options.uiState.isMobile,
     handoffReadiness: options.handoffControllers.readiness,
   };
 }

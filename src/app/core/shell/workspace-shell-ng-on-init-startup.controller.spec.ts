@@ -30,7 +30,6 @@ function createController(overrides: {
     initializeLazyLifecycles: push('lazyLifecycles.initializeNgOnInitStage'),
     setupSidebarResize: push('sidebarResize.setup'),
     setupActionsDocumentClick: push('actions.setupDocumentClickListener'),
-    scheduleSessionBootstrap: push('authCoord.scheduleSessionBootstrap'),
     scheduleStartupFontInitialization: push('startupLazyServices.scheduleStartupFontInitialization'),
     initializeStartupTier: push('startupTier.initialize'),
     scheduleFocusModePreload: reason => record.push(`sidebarTools.scheduleFocusModePreload:${reason}`),
@@ -63,7 +62,6 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       'lazyLifecycles.initializeNgOnInitStage',
       'sidebarResize.setup',
       'actions.setupDocumentClickListener',
-      'authCoord.scheduleSessionBootstrap',
       'startupLazyServices.scheduleStartupFontInitialization',
       'startupTier.initialize',
       'sidebarTools.scheduleFocusModePreload:startup',
@@ -93,7 +91,6 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       'lazyLifecycles.initializeNgOnInitStage',
       'sidebarResize.setup',
       'actions.setupDocumentClickListener',
-      'authCoord.scheduleSessionBootstrap',
       'startupLazyServices.scheduleStartupFontInitialization',
       'startupTier.initialize',
       'sidebarTools.scheduleFocusModePreload:startup',
@@ -135,7 +132,6 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       initializeLazyLifecycles: push('lazyLifecycles.initializeNgOnInitStage'),
       setupSidebarResize: push('sidebarResize.setup'),
       setupActionsDocumentClick: push('actions.setupDocumentClickListener'),
-      scheduleSessionBootstrap: push('authCoord.scheduleSessionBootstrap'),
       scheduleStartupFontInitialization: push('startupLazyServices.scheduleStartupFontInitialization'),
       initializeStartupTier: push('startupTier.initialize'),
       scheduleFocusModePreload: reason => record.push(`sidebarTools.scheduleFocusModePreload:${reason}`),
@@ -160,7 +156,6 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       'lazyLifecycles.initializeNgOnInitStage',
       'sidebarResize.setup',
       'actions.setupDocumentClickListener',
-      'authCoord.scheduleSessionBootstrap',
       'startupLazyServices.scheduleStartupFontInitialization',
       'startupTier.initialize',
       'sidebarTools.scheduleFocusModePreload:startup',
@@ -191,7 +186,6 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       initializeLazyLifecycles: push('lazyLifecycles.initializeNgOnInitStage'),
       setupSidebarResize: push('sidebarResize.setup'),
       setupActionsDocumentClick: push('actions.setupDocumentClickListener'),
-      scheduleSessionBootstrap: push('authCoord.scheduleSessionBootstrap'),
       scheduleStartupFontInitialization: push('startupLazyServices.scheduleStartupFontInitialization'),
       initializeStartupTier: push('startupTier.initialize'),
       scheduleFocusModePreload: reason => record.push(`sidebarTools.scheduleFocusModePreload:${reason}`),
@@ -217,7 +211,6 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       'lazyLifecycles.initializeNgOnInitStage',
       'sidebarResize.setup',
       'actions.setupDocumentClickListener',
-      'authCoord.scheduleSessionBootstrap',
       'startupLazyServices.scheduleStartupFontInitialization',
       'startupTier.initialize',
       'sidebarTools.scheduleFocusModePreload:startup',
@@ -228,15 +221,15 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       'routeSync.cleanup',
     ]);
 
+    const retryStart = record.length;
     controller.initialize();
 
     expect(warmMobileProjectGateSnapshot).toHaveBeenCalledTimes(2);
-    expect(record.slice(13)).toEqual([
+    expect(record.slice(retryStart)).toEqual([
       'routeSync.setup',
       'lazyLifecycles.initializeNgOnInitStage',
       'sidebarResize.setup',
       'actions.setupDocumentClickListener',
-      'authCoord.scheduleSessionBootstrap',
       'startupLazyServices.scheduleStartupFontInitialization',
       'startupTier.initialize',
       'sidebarTools.scheduleFocusModePreload:startup',
@@ -258,7 +251,6 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       initializeLazyLifecycles: vi.fn(),
       setupSidebarResize: vi.fn(),
       setupActionsDocumentClick: vi.fn(),
-      scheduleSessionBootstrap: vi.fn(),
       scheduleStartupFontInitialization: vi.fn(),
       initializeStartupTier: vi.fn(),
       scheduleFocusModePreload: vi.fn(),
@@ -307,7 +299,6 @@ describe('WorkspaceShellNgOnInitStartupController', () => {
       initializeLazyLifecycles: vi.fn(),
       setupSidebarResize: vi.fn(),
       setupActionsDocumentClick: vi.fn(),
-      scheduleSessionBootstrap: vi.fn(),
       scheduleStartupFontInitialization: vi.fn(),
       initializeStartupTier: vi.fn(),
       scheduleFocusModePreload: vi.fn(),

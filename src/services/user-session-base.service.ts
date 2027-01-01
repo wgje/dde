@@ -540,16 +540,20 @@ export abstract class UserSessionBase implements OnDestroy {
   prehydrateFromSnapshot(): boolean {
     // Store 已有数据，无需预填充
     if (this.projectState.projects().length > 0) {
-      this.markStartupProjectCatalogResolved();
+      // A second guard or shell pass does not supply any new entity evidence.
+      if (!this.prehydratedSnapshotApplied) this.markStartupProjectCatalogResolved();
       return true;
     }
 
     const snapshot = this.readSnapshotForPrehydrate();
     if (snapshot?.projects?.length) {
       const trustedSnapshotOwnerId = this.resolveTrustedSnapshotOwnerId(snapshot);
-      if (trustedSnapshotOwnerId) {
+      // An anonymous session can inherit the last local-mode launch hint. The
+      // durable guest snapshot may already contain a different active project.
+      const localHintOnly = trustedSnapshotOwnerId === AUTH_CONFIG.LOCAL_MODE_USER_ID && !this.currentUserId();
+      if (trustedSnapshotOwnerId && !localHintOnly) {
         if (this.applyTrustedPrehydrateSnapshot(snapshot, trustedSnapshotOwnerId)) return true;
-      } else {
+      } else if (!trustedSnapshotOwnerId) {
         this.logger.debug('跳过未验证 owner 的启动快照预填充', {
           snapshotUserId: snapshot.userId ?? null,
         });

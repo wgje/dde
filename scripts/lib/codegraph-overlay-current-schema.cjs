@@ -6,6 +6,7 @@ const crypto = require('node:crypto');
 const { createRequire } = require('node:module');
 const predecessor = require('./codegraph-nanoflow-overlay-v1-schema.cjs');
 const currentGraph = require('./codegraph-nanoflow-overlay-current-graph.cjs');
+const legacyGraph = require('./codegraph-nanoflow-overlay-current-legacy-graph.cjs');
 const currentSupabaseAndroid = require('./codegraph-nanoflow-overlay-current-supabase-android.cjs');
 const currentTypescript = require('./codegraph-nanoflow-overlay-current-typescript.cjs');
 const currentContract = require('../contracts/codegraph-overlay-current-schema.json');
@@ -20,7 +21,10 @@ if (currentContract.extensionId !== currentGraph.EXTENSION_ID
 const schemaPath = path.join(__dirname, 'codegraph-nanoflow-overlay-v1-schema.cjs');
 const baseRequire = createRequire(schemaPath);
 // Each authenticated profile runs the streaming validator with its exact descriptors.
-const validatorSource = fs.readFileSync(schemaPath, 'utf8');
+// Compile the local validator once. Each invocation still owns its module state
+// and descriptor bindings, without crossing a vm context for every JSON token.
+const initializeValidator = vm.compileFunction(fs.readFileSync(schemaPath, 'utf8'),
+  ['module', 'exports', 'require'], { filename: schemaPath });
 function loadValidator(schemaContract, descriptorOverrides = {}, mismatchCode = 'current-schema-runtime-digest-mismatch') {
   const descriptorFor = request => request === './codegraph-nanoflow-overlay-v1-schema-graph.cjs'
     ? descriptorOverrides.graph
@@ -29,12 +33,9 @@ function loadValidator(schemaContract, descriptorOverrides = {}, mismatchCode = 
       : request === './codegraph-nanoflow-overlay-v1-schema-typescript.cjs'
         ? descriptorOverrides.typescript : undefined;
   const isolatedModule = { exports: {} };
-  vm.runInNewContext(validatorSource, {
-    Buffer, Intl, Map, Object, Set, Symbol, TextDecoder, Uint8Array, process,
-    module: isolatedModule, exports: isolatedModule.exports,
-    require: request => request === '../contracts/codegraph-nanoflow-overlay-v1.json' ? schemaContract
-      : descriptorFor(request) ?? baseRequire(request),
-  }, { filename: schemaPath });
+  const requireForProfile = request => request === '../contracts/codegraph-nanoflow-overlay-v1.json'
+    ? schemaContract : descriptorFor(request) ?? baseRequire(request);
+  initializeValidator(isolatedModule, isolatedModule.exports, requireForProfile);
   const schema = isolatedModule.exports;
   if (schema.OVERLAY_V1_SCHEMA_DIGEST !== schemaContract.schemaDigest) throw new Error(mismatchCode);
   return schema;
@@ -43,7 +44,7 @@ const profile = (contract, schema) => Object.freeze({ contract, schema,
   contractDigest: crypto.createHash('sha256').update(canonicalControlBytes(contract)).digest('hex') });
 const predecessorProfile = profile(predecessorGeneration, predecessor);
 Object.freeze(currentGeneration);
-const currentDescriptors = Object.freeze({ graph: currentGraph.descriptor,
+const currentDescriptors = Object.freeze({ graph: legacyGraph.descriptor,
   supabaseAndroid: currentSupabaseAndroid, typescript: currentTypescript });
 const currentProfile = profile(currentGeneration, loadValidator(currentContract, currentDescriptors));
 if (capacity.baseSchemaDigest !== currentContract.schemaDigest) throw new Error('current-capacity-base-digest-mismatch');
@@ -52,6 +53,26 @@ const capacityContract = { ...currentContract, schemaDigest: capacity.schemaDige
 const capacityGeneration = Object.freeze({ ...currentGeneration, overlaySchemaDigest: capacity.schemaDigest,
   limits: Object.freeze({ ...currentGeneration.limits, generationBytes: capacity.generationBytes }) });
 const capacityProfile = profile(capacityGeneration, loadValidator(capacityContract, currentDescriptors));
+// Existing generations retain their exact graph grammar, including the capacity profile.
+const routeMethodContract = {
+  ...capacityContract,
+  limits: { ...capacityContract.limits, androidKotlinProperties: 8192 },
+  descriptorDigests: {
+    ...capacityContract.descriptorDigests,
+    typescript: 'b08e5752f36e0d3506204a07d35df2698d0c69f207b9805a553309be67b185cf',
+    graph: 'a6d25b69c098935f72c095161d4413c4064244c8c90d779219e4d92ad3789b23',
+  },
+  descriptorManifestDigest: '7d18ce119f5e27aedd7f5317bb546302378a417af63772ea52039bcc8f80b429',
+  schemaDigest: '3173068dcf55dacb9a40df8cad828d5fb120baee1ad0a0170cf3a38ad6b012d5',
+};
+const routeMethodProfile = profile(
+  Object.freeze({ ...capacityGeneration, overlaySchemaDigest: routeMethodContract.schemaDigest }),
+  loadValidator(routeMethodContract, {
+    ...currentDescriptors,
+    graph: currentGraph.descriptor,
+    typescript: currentTypescript.routeMethodDescriptor,
+  }),
+);
 const metadataV1Contract = require('../contracts/codegraph-overlay-metadata-v1-schema.json');
 const metadataV1Generation = require('../contracts/codegraph-overlay-metadata-v1-generation.json');
 const metadataV1Graph = require('./codegraph-nanoflow-overlay-metadata-v1-graph.cjs');
@@ -64,7 +85,6 @@ const metadataV1Profile = profile(metadataV1Generation,
 let legacyCurrentProfile;
 function getLegacyCurrentProfile() {
   if (legacyCurrentProfile) return legacyCurrentProfile;
-  const legacyGraph = require('./codegraph-nanoflow-overlay-current-legacy-graph.cjs');
   const legacySupabaseAndroid = require('./codegraph-nanoflow-overlay-current-legacy-supabase-android.cjs');
   const legacyTypescript = require('./codegraph-nanoflow-overlay-current-legacy-typescript.cjs');
   const legacyContract = require('../contracts/codegraph-overlay-current-legacy-schema.json');
@@ -82,6 +102,7 @@ function getLegacyCurrentProfile() {
 }
 
 function selectOverlaySchemaProfile(digest) {
+  if (digest === routeMethodContract.schemaDigest) return routeMethodProfile;
   if (digest === predecessorGeneration.overlaySchemaDigest) return predecessorProfile;
   if (digest === currentGeneration.overlaySchemaDigest) return currentProfile;
   if (digest === capacityGeneration.overlaySchemaDigest) return capacityProfile;
@@ -89,6 +110,7 @@ function selectOverlaySchemaProfile(digest) {
   if (digest === metadataV1Generation.overlaySchemaDigest) return metadataV1Profile;
   throw new Error('unregistered-overlay-schema-digest');
 }
-module.exports = Object.freeze({ CURRENT_SCHEMA_DIGEST: capacityContract.schemaDigest,
+module.exports = Object.freeze({ CURRENT_SCHEMA_DIGEST: routeMethodContract.schemaDigest,
+  CURRENT_NODE_ORDERS: currentGraph.descriptor.nodeOrdersByKind,
   CURRENT_EXTENSION_ID: currentGraph.EXTENSION_ID, CURRENT_NODE_METADATA_ORDERS: currentGraph.NODE_METADATA_ORDERS,
-  createCurrentOverlayValidator: capacityProfile.schema.createOverlayV1Validator, selectOverlaySchemaProfile });
+  createCurrentOverlayValidator: routeMethodProfile.schema.createOverlayV1Validator, selectOverlaySchemaProfile });

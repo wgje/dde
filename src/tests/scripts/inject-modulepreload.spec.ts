@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import vm from 'node:vm';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -71,6 +72,47 @@ function createDistFixture(): string {
 }
 
 describe('inject-modulepreload', () => {
+  it('runs the exact storage authority after the origin gate without a blocking fetch in either entry', () => {
+    const distDir = createDistFixture();
+    const asset = 'assets/auth-canonical-storage-bootstrap-v1.js';
+    const script = 'window.authority = "$&";';
+    writeFile(path.join(distDir, asset), script);
+    const pages = ['index.html', 'launch.html'].map(file => path.join(distDir, file));
+    for (const page of pages) {
+      const before = fs.readFileSync(page, 'utf8');
+      writeFile(page, before.replace('<head>', '<head><script id="canonical-origin-gate"></script><script src="/' + asset + '"></script>'));
+    }
+    processModulePreload({ distDir });
+    for (const page of pages) {
+      const html = fs.readFileSync(page, 'utf8');
+      expect(html).not.toContain('src="/' + asset + '"');
+      const position = html.indexOf('window.authority');
+      expect(position).toBeGreaterThan(html.indexOf('canonical-origin-gate'));
+      expect(position).toBeLessThan(html.indexOf('rel="modulepreload"'));
+      const inline = html.slice(position, html.indexOf('</script>', position));
+      const window = { authority: '' };
+      vm.runInNewContext(inline, { window });
+      expect(window.authority).toBe('$&');
+    }
+  });
+
+  it('prioritizes the actual application bootstrap over optional imports in main', () => {
+    const distDir = createDistFixture();
+    writeFile(path.join(distDir, 'main-ABC123.js'), 'import("./chunk-idle.js");import("./chunk-app.js");');
+    writeFile(path.join(distDir, 'chunk-idle.js'), 'export const webVitals = true;');
+    writeFile(path.join(distDir, 'chunk-app.js'), 'export const app = 1;');
+    writeFile(path.join(distDir, '../stats.json'), JSON.stringify({ outputs: {
+      'main-ABC123.js': { entryPoint: 'main.ts', imports: [
+        { kind: 'dynamic-import', path: 'chunk-idle.js' },
+        { kind: 'dynamic-import', path: 'chunk-app.js' },
+      ] },
+      'chunk-idle.js': { entryPoint: 'src/services/web-vitals.service.ts' },
+      'chunk-app.js': { entryPoint: 'src/app.component.ts' },
+    } }));
+    const { selected } = processModulePreload({ distDir, maxCriticalPreloads: 1 });
+    expect(selected).toEqual(['chunk-app.js']);
+  });
+
   afterEach(() => {
     while (tempRoots.length > 0) {
       const root = tempRoots.pop();

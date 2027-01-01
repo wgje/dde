@@ -349,6 +349,20 @@ describe('projectExistsGuard', () => {
     expect(captureMessage).not.toHaveBeenCalled();
   });
 
+  it('冷启动目录为空时由壳层加载数据，守卫不能启动新会话使自己失效', async () => {
+    vi.useFakeTimers();
+    userSessionMock.canAuthoritativelyRejectProjectRoute.mockReturnValue(false);
+    userSessionMock.loadProjects.mockImplementation(async () => { sessionGeneration += 1; });
+    const route = { params: { projectId: 'local-project' } } as unknown as ActivatedRouteSnapshot;
+    const state = { url: '/projects/local-project/text' } as RouterStateSnapshot;
+    const result = TestBed.runInInjectionContext(() => projectExistsGuard(route, state));
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toBe(true);
+    expect(userSessionMock.loadProjects).not.toHaveBeenCalled();
+    expect(sessionGeneration).toBe(1);
+    expect(routerMock.navigate).not.toHaveBeenCalled();
+  });
+
   it('首次加载无项目时静默返回项目列表，不显示删除或权限错误', async () => {
     vi.useFakeTimers();
     projectStateMock.projects.mockReturnValue([]);

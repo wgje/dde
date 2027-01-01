@@ -5,6 +5,15 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
+// Native Codex passes workspace variables literally. Keep expansion inside
+// the Node launch process, with the task directory supplied by the host.
+const WORKSPACE_LAUNCHER = "process.argv = process.argv.map(arg => arg.replaceAll('$' + '{workspaceFolder}', () => process.cwd())); require(process.argv[1]);";
+
+function encodeLaunchArgs(args, expand) {
+  const values = expand ? ['-e', WORKSPACE_LAUNCHER, ...args] : args;
+  return '[' + values.map(value => JSON.stringify(value)).join(', ') + ']';
+}
+
 function getCodexConfigPath() {
   if (process.env.NANOFLOW_CODEGRAPH_CODEX_CONFIG) {
     return path.resolve(process.env.NANOFLOW_CODEGRAPH_CODEX_CONFIG);
@@ -77,7 +86,7 @@ function repairCodexCodegraphMcpConfig(root, contract) {
     before,
     'mcp_servers.codegraph',
     'args',
-    `[${repairedArgs.map((value) => JSON.stringify(value)).join(', ')}]`,
+    encodeLaunchArgs(repairedArgs, config.server.expandWorkspace),
   );
   for (const [key, value] of Object.entries(contract.requiredEnv ?? {})) {
     after = setTomlAssignment(
@@ -244,6 +253,10 @@ function parseCodegraphServer(text) {
     if (section === 'mcp_servers.codegraph') {
       if (key === 'args') {
         server.args = parseTomlStringArray(rawValue);
+        if (server.args[0] === '-e' && server.args[1] === WORKSPACE_LAUNCHER) {
+          server.expandWorkspace = true;
+          server.args = server.args.slice(2);
+        }
       } else if (key === 'command' || key === 'url') {
         server[key] = parseTomlString(rawValue);
       }

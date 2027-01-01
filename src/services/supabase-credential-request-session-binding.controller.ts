@@ -187,6 +187,10 @@ export class SupabaseCredentialRequestSessionBindingController {
   currentFetchContext(): CredentialSignInFetchContext | null {
     return this.activeFetchContext;
   }
+
+  isActivePasswordGrant(url: RequestInfo | URL, options: RequestInit): boolean {
+    return this.activeFetchContext !== null && this.isPasswordGrantRequest(url, options);
+  }
   async bindResponse(
     context: CredentialSignInFetchContext | null,
     url: RequestInfo | URL,
@@ -611,7 +615,8 @@ export class SupabaseCredentialRequestSessionBindingController {
     const rawUrl = typeof Request !== 'undefined' && url instanceof Request ? url.url : String(url);
     try {
       const parsed = new URL(rawUrl);
-      return parsed.pathname.endsWith('/auth/v1/token')
+      const endpoint = new URL(this.options.getSupabaseUrl().replace(/\/+$/, '') + '/auth/v1/token');
+      return parsed.origin === endpoint.origin && parsed.pathname === endpoint.pathname
         && parsed.searchParams.get('grant_type') === 'password';
     } catch {
       return false;

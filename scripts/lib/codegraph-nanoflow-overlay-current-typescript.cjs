@@ -66,14 +66,41 @@ function canonical(value) {
   return JSON.stringify(value, [...keys].sort());
 }
 
-const { descriptorDigest: ignored, ...projection } = descriptor;
-descriptor.descriptorDigest = crypto.createHash('sha256')
-  .update('nanoflow-overlay-v1-descriptor\0typescript\0' + canonical(projection)).digest('hex');
-const pending = [descriptor];
-while (pending.length > 0) {
-  const item = pending.pop();
-  if (!item || typeof item !== 'object' || Object.isFrozen(item)) continue;
-  pending.push(...Object.values(item));
-  Object.freeze(item);
+function finalize(profile) {
+  const { descriptorDigest: ignored, ...projection } = profile;
+  profile.descriptorDigest = crypto.createHash('sha256')
+    .update('nanoflow-overlay-v1-descriptor\0typescript\0' + canonical(projection)).digest('hex');
+  const pending = [profile];
+  while (pending.length > 0) {
+    const item = pending.pop();
+    if (!item || typeof item !== 'object' || Object.isFrozen(item)) continue;
+    pending.push(...Object.values(item));
+    Object.freeze(item);
+  }
+  return profile;
 }
-module.exports = descriptor;
+
+// Preserve the previous descriptor bytes. Only the new profile admits these exact paths.
+const extended = structuredClone(descriptor);
+const source = 'typescript.functions[].localDeclarations.interfaces[]';
+const target = 'typescript.classes[].methods[].localDeclarations.interfaces[]';
+for (const [name, keys, orders] of [...extended.objectRules]) {
+  if (name.startsWith(source)) extended.objectRules.push([name.replace(source, target), keys, orders]);
+  if (name === 'typescript.functions[].supabaseSelects[]') orders.push(['fields', 'line', 'column']);
+}
+for (const name of [...extended.arrayPaths]) {
+  if (name.startsWith(source)) extended.arrayPaths.push(name.replace(source, target));
+}
+for (const [, paths] of extended.scalarTypeGroups) {
+  for (const name of [...paths]) {
+    if (name.startsWith(source)) paths.push(name.replace(source, target));
+    if (name === 'typescript.functions[].nestedFunctions[].localTypeReferences[]') {
+      paths.push('typescript.functions[].nestedFunctions[].nestedFunctions[].localTypeReferences[]');
+    }
+  }
+  paths.sort();
+}
+extended.arrayPaths.sort();
+extended.objectRules.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+Object.defineProperty(descriptor, 'routeMethodDescriptor', { value: finalize(extended) });
+module.exports = finalize(descriptor);

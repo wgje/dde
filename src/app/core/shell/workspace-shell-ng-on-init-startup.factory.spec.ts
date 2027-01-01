@@ -96,6 +96,8 @@ describe('createWorkspaceShellNgOnInitStartupController', () => {
     const { controller, record, scheduleTimeout } = createController();
 
     controller.initialize();
+    // Authentication must be scheduled even if an auxiliary chunk never loads.
+    expect(record).toEqual(['authCoord.scheduleSessionBootstrap']);
     await vi.waitFor(() => {
       expect(scheduleTimeout).toHaveBeenCalledWith(
         expect.any(Function),
@@ -104,10 +106,10 @@ describe('createWorkspaceShellNgOnInitStartupController', () => {
     });
 
     expect(record).toEqual([
+      'authCoord.scheduleSessionBootstrap',
       'routeSync.setupRouteSync',
       'lazyLifecycles.initializeNgOnInitStage',
       'interactionLifecycle.setupNgOnInitStage',
-      'authCoord.scheduleSessionBootstrap',
       'startupLazyServices.scheduleStartupFontInitialization',
       'startupTier.initialize',
       'sidebarTools.scheduleFocusModePreload:startup',

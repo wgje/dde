@@ -41,6 +41,28 @@ async function render(state: string) {
 afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
 
 describe('real responsive text-area preview', () => {
+  it('focuses the new title on the first tap and isolates the direct editor preview', async () => {
+    const view = await render('mobile-collapsed');
+    const count = view.componentInstance.memory.allTasks().length;
+    const scroll = HTMLElement.prototype.scrollIntoView;
+    HTMLElement.prototype.scrollIntoView = vi.fn();
+    try {
+      view.nativeElement.querySelector('[data-testid="add-task-btn"]').click();
+      await view.whenStable();
+      view.detectChanges();
+      await vi.waitFor(() => expect(document.activeElement?.getAttribute('data-testid')).toBe('task-title-input'));
+      expect(view.componentInstance.memory.allTasks()).toHaveLength(count + 1);
+    } finally {
+      view.destroy();
+      HTMLElement.prototype.scrollIntoView = scroll;
+    }
+    TestBed.resetTestingModule();
+    const result = await render('mobile-unassigned-ready');
+    expect(result.nativeElement.querySelector('[data-testid="task-title-input"]')).toBeTruthy();
+    expect(result.componentInstance.memory.allTasks()).toHaveLength(count);
+    result.destroy();
+  });
+
   it('preserves open stage and canonical editor bindings when task data changes', async () => {
     const view = await render('default');
     try {

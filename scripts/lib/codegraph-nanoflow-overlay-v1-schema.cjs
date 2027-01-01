@@ -271,6 +271,7 @@ class OverlaySchemaEngine {
     if (schemaPath === 'typescript.functions') limit = this.limits.typescriptFunctions;
     if (schemaPath === 'typescript.exports') limit = this.limits.typescriptExports;
     if (schemaPath === 'typescript.variables') limit = this.limits.typescriptVariables;
+    if (schemaPath === 'android.kotlinProperties') limit = this.limits.androidKotlinProperties ?? limit;
     if (length > limit) fail('OVERLAY_SCHEMA_ARRAY_LIMIT', schemaPath);
   }
 
