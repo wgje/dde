@@ -7,13 +7,15 @@ import { Subject } from 'rxjs';
 import { Project } from '../models';
 import { ProjectDataService, SyncStateService, type SyncConflictData } from '../core-bridge';
 import { ConflictResolutionService } from './conflict-resolution.service';
-import { ConflictStorageService } from './conflict-storage.service';
+import { ConflictStorageService, createProjectConflictRecordFingerprint } from './conflict-storage.service';
+import { compareLwwTimestamp } from '../utils/timestamp-order';
+import type { ProjectResyncResult } from './project-sync-operations.service';
 import { type ConflictResolutionPlan } from './conflict-resolution.types';
 import { LoggerService } from './logger.service';
 import { Result, OperationError } from '../utils/result';
-import { buildConflictSnapshotSignature } from './sync-coordinator-signatures';
+import { buildConflictSnapshotSignature, captureLocalProjectRefreshState } from './sync-coordinator-signatures';
 import type { TaskDeleteBaseUpdatedAtMap } from './action-queue.types';
-import type { OperationConflictRecord } from './conflict-storage.helpers';
+import type { ConflictRecord, OperationConflictRecord } from './conflict-storage.helpers';
 import type { TaskTombstones } from './conflict-resolution-merge.helpers';
 
 /**
@@ -170,6 +172,54 @@ export class SyncCoordinatorConflictService {
       pendingTaskDeleteIds, pendingTaskDeleteBaseUpdatedAtMap,
     });
     return true;
+  }
+
+  /** An inactive conflict card must never dispatch a save or replace the active workspace. */
+  async refreshConflictSnapshot(
+    projectId: string, fingerprint: string, signal: AbortSignal,
+  ): Promise<ProjectResyncResult> {
+    const owner = this.auth?.currentUserId();
+    const unavailable = { success: false, message: '云端状态未能确认，原冲突记录已保留；请稍后重试' };
+    if (!owner || owner === AUTH_CONFIG.LOCAL_MODE_USER_ID || !fingerprint || signal.aborted) return unavailable;
+    const isCurrent = this.createConflictFence(owner, () => !signal.aborted);
+    const prior = await this.conflictStorage.getConflict(projectId, { requireCompleteRead: true });
+    if (!isCurrent() || !prior || !this.cardMatches(prior, projectId, owner, fingerprint)) return unavailable;
+
+    // Bypass the normal request cache; a graph moving between full reads is not a decision baseline.
+    const first = await this.projectData.loadFullProjectFresh(projectId, owner);
+    if (!isCurrent() || !first || first.id !== projectId || !this.isUsableCardSnapshot(first)) return unavailable;
+    const signature = captureLocalProjectRefreshState(first).signature;
+    const remote = await this.projectData.loadFullProjectFresh(projectId, owner);
+    if (!isCurrent() || !remote || !this.matchesStableRead(prior, remote, signature)) return unavailable;
+
+    const saved = await this.conflictStorage.refreshConflictRemoteSnapshot(prior, remote, isCurrent);
+    if (!saved || !isCurrent()) return unavailable;
+    const active = this.syncStateService.syncState().conflictData;
+    if (active?.projectId === projectId && active.conflictedAt === prior.conflictedAt) {
+      this.syncStateService.setConflict({ ...active, remote, remoteSnapshotFresh: true });
+    }
+    return { success: true, message: '已重新读取云端，原始记录已保留，请核对差异', conflictDetected: true };
+  }
+
+  private cardMatches(prior: ConflictRecord, projectId: string, owner: string, fingerprint: string): boolean {
+    return prior.ownerUserId === owner && prior.projectId === projectId && prior.localProject.id === projectId
+      && !prior.localHandoff && !prior.acknowledged && createProjectConflictRecordFingerprint(prior) === fingerprint;
+  }
+
+  private matchesStableRead(prior: ConflictRecord, remote: Project, signature: string): boolean {
+    if (!this.isUsableCardSnapshot(remote) || signature !== captureLocalProjectRefreshState(remote).signature) return false;
+    if ((remote.version ?? 0) < (prior.remoteVersion ?? prior.remoteProject?.version ?? 0)) return false;
+    const baseline = prior.remoteProject?.updatedAt;
+    return !baseline || compareLwwTimestamp(remote.updatedAt, baseline) >= 0;
+  }
+
+  private isUsableCardSnapshot(project: Project): boolean {
+    if (!Array.isArray(project.tasks) || !Array.isArray(project.connections) || project.deletedAt
+      || !Number.isSafeInteger(project.version) || !Number.isFinite(Date.parse(project.updatedAt ?? ''))) return false;
+    return project.tasks.every(task => !!task?.id && typeof task.content === 'string')
+      && project.connections.every(connection => !!connection?.id)
+      && new Set(project.tasks.map(task => task.id)).size === project.tasks.length
+      && new Set(project.connections.map(connection => connection.id)).size === project.connections.length;
   }
 
   async tryReloadConflictData(

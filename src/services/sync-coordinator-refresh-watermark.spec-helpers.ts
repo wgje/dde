@@ -31,6 +31,33 @@ export function registerSyncCoordinatorRefreshWatermarkSpecs(
   registerSyncCoordinatorActiveProjectQueueRaceSpecs(context);
   registerSyncCoordinatorActiveProjectTombstoneCompletenessSpecs(context);
 
+  it('keeps the remote revision on a clean peer refresh without syncing the device viewport', async () => {
+    const local = createTestProject({
+      id: 'proj-peer-revision', version: 4, viewState: { scale: 2, positionX: 12, positionY: 8 },
+      tasks: [createTestTask({ id: 'task-peer-revision' })],
+    });
+    const remote = {
+      ...local, viewState: undefined, version: 5, updatedAt: '2026-12-31T12:00:00.000Z',
+      tasks: [{ ...local.tasks[0], x: 33, y: 44 }],
+    };
+    mockProjectStateService.projects.set([local]);
+    mockProjectStateService.activeProjectId.set(local.id);
+    mockAuthService.currentUserId.mockReturnValue('user-123');
+    mockSyncService.loadFullProjectFresh.mockResolvedValueOnce(remote);
+    mockConflictService.smartMerge.mockReturnValueOnce({
+      project: { ...remote, viewState: local.viewState, version: 6, updatedAt: '2027-01-01T00:00:00.000Z' },
+      issues: [], conflictCount: 0,
+    });
+
+    const result = await service.refreshActiveProjectSilent('peer', { taskSettledInPeerTab: true });
+
+    expect(result.refreshed).toBe(true);
+    expect(mockProjectStateService.projects()[0]).toMatchObject({
+      version: remote.version, updatedAt: remote.updatedAt, viewState: local.viewState, tasks: remote.tasks,
+    });
+    expect(mockSyncService.commitProjectSyncCursor).not.toHaveBeenCalled();
+  });
+
   it('refreshActiveProjectSilent 在远端水位未超过拉取游标时应走快路跳过远端拉取', async () => {
     (FEATURE_FLAGS as unknown as Record<string, boolean>).RESUME_WATERMARK_RPC_V1 = true;
 

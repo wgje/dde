@@ -333,6 +333,40 @@ describe('DockDailySlotService', () => {
   // -----------------------------------------------------------------------
 
   describe('resetDailySlotsIfNeeded', () => {
+    it('does not create a Focus edit at midnight or on cold resume with no daily slots', async () => {
+      ctx = buildContext({ dailySlots: [], dailyResetDate: '2026-12-29' });
+      service.init(ctx);
+      const slots = ctx.dailySlots();
+      vi.spyOn(service, 'todayDateKey').mockReturnValue('2027-01-01');
+
+      await expect(service.resetDailySlotsIfNeeded()).resolves.toBe(false);
+      await expect(service.resetDailySlotsIfNeeded()).resolves.toBe(false);
+      expect(ctx.dailyResetDate()).toBe('2026-12-29');
+      expect(ctx.dailySlots()).toBe(slots);
+      expect(ctx.persistCurrentSnapshot).not.toHaveBeenCalled();
+    });
+
+    it('dates the first slot after an empty rollover so the next tick preserves its progress', async () => {
+      ctx = buildContext({ dailySlots: [], dailyResetDate: '2026-12-29' });
+      service.init(ctx);
+      vi.spyOn(service, 'todayDateKey').mockReturnValue('2027-01-01');
+      const id = await service.addDailySlot('New today');
+      await service.completeDailySlot(id);
+      await expect(service.resetDailySlotsIfNeeded()).resolves.toBe(false);
+      expect(ctx.dailyResetDate()).toBe('2027-01-01');
+      expect(ctx.dailySlots()[0].todayCompletedCount).toBe(1);
+    });
+
+    it('restores the original date if the first slot cannot be saved', async () => {
+      ctx = buildContext({ dailySlots: [], dailyResetDate: '2026-12-29' });
+      service.init(ctx);
+      vi.spyOn(service, 'todayDateKey').mockReturnValue('2027-01-01');
+      vi.mocked(ctx.persistCurrentSnapshot).mockResolvedValueOnce(false);
+      expect(await service.addDailySlot('New today')).toBe('');
+      expect(ctx.dailyResetDate()).toBe('2026-12-29');
+      expect(ctx.dailySlots()).toEqual([]);
+    });
+
     it('resets todayCompletedCount when date changes', () => {
       // Seed with a slot that has completions
       ctx = buildContext({

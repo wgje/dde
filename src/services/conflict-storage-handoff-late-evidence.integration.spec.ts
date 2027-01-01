@@ -55,6 +55,39 @@ describe('durable handoff with late evidence (real IndexedDB)', () => {
       conflictRecord: original })).toEqual({ status: 'committed' });
     return { original, identity };
   }
+  it('refreshes only the cloud snapshot and retains the original evidence across repeated reads', async () => {
+    const original = conflict('Keep my draft');
+    const old = { ...original.localProject, name: 'Previous cloud', version: 2 };
+    const fresh = { ...old, name: 'New cloud', version: 3 };
+    expect(await service.saveConflict({ ...original, remoteProject: old, remoteVersion: 2,
+      remoteSnapshotFresh: false, pendingTaskDeleteIds: ['keep-delete'] })).toBe(true);
+    const before = (await service.getConflict(projectId))!;
+    expect(await service.refreshConflictRemoteSnapshot(before, fresh, () => true)).toBe(true);
+    const updated = (await service.getConflict(projectId))!;
+    expect(updated).toMatchObject({ remoteProject: fresh, remoteSnapshotFresh: true, remoteVersion: 3,
+      localProject: original.localProject, pendingTaskDeleteIds: ['keep-delete'] });
+    expect(updated.historicalConflictSnapshots?.map(s => s.remoteProject?.name)).toEqual(['Previous cloud']);
+    expect(await service.refreshConflictRemoteSnapshot(updated, fresh, () => true)).toBe(true);
+    expect((await service.getConflict(projectId))?.historicalConflictSnapshots).toHaveLength(1);
+    expect(await service.refreshConflictRemoteSnapshot(before, old, () => true)).toBe(false);
+    expect((await service.getConflict(projectId))?.remoteProject).toEqual(fresh);
+  });
+
+  it('does not resurrect deleted evidence, overwrite a handoff, or write after cancellation', async () => {
+    const original = conflict('Original');
+    const fresh = { ...original.localProject, name: 'New cloud' };
+    expect(await service.saveConflict(original)).toBe(true);
+    const before = (await service.getConflict(projectId))!;
+    expect(await service.refreshConflictRemoteSnapshot(before, fresh, () => false)).toBe(false);
+    expect(await service.deleteConflict(projectId, owner, { expectedRecord: before })).toBe(true);
+    expect(await service.refreshConflictRemoteSnapshot(before, fresh, () => true)).toBe(false);
+    expect(await service.getConflict(projectId)).toBeNull();
+    await beginDecision();
+    const decided = (await service.getConflict(projectId))!;
+    expect(await service.refreshConflictRemoteSnapshot(decided, fresh, () => true)).toBe(false);
+    expect((await service.getConflict(projectId))?.localHandoff).toEqual(decided.localHandoff);
+  });
+
   it('can recover the original durable decision after a later saveConflict', async () => {
     const { original, identity } = await beginDecision();
     expect(await service.saveConflict({ ...conflict('Later local edit'),

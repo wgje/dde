@@ -11,6 +11,7 @@ import { BlackBoxSyncService } from './black-box-sync.service';
 import { AuthService } from './auth.service';
 import { SyncCoordinatorConflictService } from './sync-coordinator-conflicts.service';
 import { ProjectSyncOperationsService } from './project-sync-operations.service';
+import { projectForPull } from './project-pull-revision.helpers';
 import { AUTH_CONFIG } from '../config/auth.config';
 import { FEATURE_FLAGS } from '../config/feature-flags.config';
 import { TIMEOUT_CONFIG } from '../config/timeout.config';
@@ -318,7 +319,7 @@ export class SyncCoordinatorProjectRefreshService {
         continue;
       }
 
-      context.mergedProjects.push(await this.mergeDownloadedProject(localProject, remoteProject));
+      context.mergedProjects.push(await this.mergeDownloadedProject(localProject, remoteProject, context.userId));
     }
   }
 
@@ -330,18 +331,23 @@ export class SyncCoordinatorProjectRefreshService {
     });
   }
 
-  private async mergeDownloadedProject(localProject: Project, remoteProject: Project): Promise<Project> {
+  private async mergeDownloadedProject(localProject: Project, remoteProject: Project, ownerId: string): Promise<Project> {
     const tombstoneResult = await this.taskSyncOps.getTombstoneIdsWithStatus(remoteProject.id);
     const mergeResult = this.conflictCoordinator.smartMerge(
       localProject,
       remoteProject,
       createTaskTombstoneSnapshot(tombstoneResult.ids, tombstoneResult.deletedAtByTaskId),
     );
-    return this.projectSyncOps.validateAndRebalance({
+    const pendingSync = this.changeTracker.hasProjectChanges(remoteProject.id)
+      || this.actionQueue.getProjectPendingWriteState(remoteProject.id, ownerId) !== 'clear'
+      || this.retryQueue.getProjectPendingWriteState(remoteProject.id, ownerId) !== 'clear';
+    const validated = this.projectSyncOps.validateAndRebalance({
       ...mergeResult.project,
       syncSource: 'synced',
-      pendingSync: this.changeTracker.hasProjectChanges(remoteProject.id),
+      pendingSync,
     });
+    return projectForPull(localProject, remoteProject, validated, mergeResult.conflictCount,
+      pendingSync || !tombstoneResult.fromRemote || tombstoneResult.localCacheOnly);
   }
 
   private appendMissingRemoteMetaShells(context: DownloadMergeContext): void {
@@ -575,12 +581,14 @@ export class SyncCoordinatorProjectRefreshService {
 
     const tombstoneResult = await this.taskSyncOps.getTombstoneIdsWithStatus(context.projectId);
     if (!tombstoneResult.fromRemote || tombstoneResult.localCacheOnly) return null;
-    const mergedProject = this.conflictCoordinator.smartMerge(
+    const mergeResult = this.conflictCoordinator.smartMerge(
       context.localProject,
       remoteProject,
       createTaskTombstoneSnapshot(tombstoneResult.ids, tombstoneResult.deletedAtByTaskId),
-    ).project;
-    return this.projectSyncOps.validateAndRebalance(mergedProject);
+    );
+    const validated = this.projectSyncOps.validateAndRebalance(mergeResult.project);
+    return projectForPull(context.localProject, remoteProject, validated, mergeResult.conflictCount,
+      this.changeTracker.hasProjectChanges(context.projectId));
   }
 
   private publishActiveProjectRefresh(projectId: string, validatedProject: Project): void {

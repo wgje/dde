@@ -281,6 +281,7 @@ describe('DashboardModalComponent conflict resolution', () => {
   } | null>(null);
   const syncCoordinatorMock = {
     resyncActiveProject: vi.fn(),
+    refreshConflictSnapshot: vi.fn(),
     probeCloudReachability: vi.fn().mockResolvedValue(true),
     captureConflict: vi.fn(),
     conflictData: activeConflict,
@@ -400,6 +401,22 @@ describe('DashboardModalComponent conflict resolution', () => {
     });
 
     component = runInInjectionContext(injector, () => new DashboardModalComponent());
+  });
+
+  it('refreshes the selected conflict only and never starts an active project upload', async () => {
+    const record = { ...createConflictRecord(false), ownerUserId: 'user-1' };
+    conflictStorageMock.getAllConflicts.mockResolvedValue([record]);
+    await component.loadConflicts();
+    syncCoordinatorMock.refreshConflictSnapshot.mockResolvedValueOnce({
+      success: true, message: '仅更新了云端快照', conflictDetected: true,
+    });
+    await component.resyncProject(component.conflictItems()[0]);
+    expect(syncCoordinatorMock.resyncActiveProject).not.toHaveBeenCalled();
+    expect(syncCoordinatorMock.refreshConflictSnapshot).toHaveBeenCalledWith(
+      record.projectId, expect.any(String), expect.any(AbortSignal),
+    );
+    expect(component.manualSyncResult()?.message).toBe('仅更新了云端快照');
+    expect(component.conflictItems()).toHaveLength(1);
   });
 
   it('releases the resync button on a bounded timeout and aborts the operation', async () => {

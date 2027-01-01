@@ -28,7 +28,7 @@ import {
   isRetryQueueRawInspectError,
   retryQueueRawInspectReasonOf,
 } from '../../../services/retry-queue-raw-evidence';
-import { ConflictStorageService, ConflictRecord } from '../../../services/conflict-storage.service';
+import { ConflictStorageService, ConflictRecord, createProjectConflictRecordFingerprint } from '../../../services/conflict-storage.service';
 import { ProjectOperationService } from '../../../services/project-operation.service';
 import type { ConflictResolutionFailureView } from '../../../services/project-operation-conflict.types';
 import { UserSessionService } from '../../../services/user-session.service';
@@ -344,6 +344,7 @@ interface ConflictItem {
   hasPendingTaskDeletes: boolean;
   /** 当前 UI 条目对应的持久化冲突指纹，防止旧建议应用到新冲突 */
   sourceFingerprint?: ConflictFingerprint;
+  refreshFingerprint?: string;
   /** 仅用于计划选择与刷新连续性的决策依据指纹；durable CAS 仍使用 sourceFingerprint。 */
   resolutionFingerprint?: ConflictResolutionFingerprint;
   /** 用户逐任务选择结果 */
@@ -1513,7 +1514,7 @@ export class DashboardModalComponent implements OnInit {
     // Durable removal is asynchronous; the queue view confirms its result.
   }
 
-  async resyncProject(): Promise<void> {
+  async resyncProject(conflict?: ConflictItem): Promise<void> {
     if (this.isResyncing()) return;
     if (!this.isOnline()) {
       this.toastService.warning('当前离线', '本地更改已保存；联网后会自动同步。');
@@ -1522,11 +1523,17 @@ export class DashboardModalComponent implements OnInit {
     this.isResyncing.set(true);
     this.manualSyncResult.set(null);
     const controller = new AbortController();
+    const owner = this.authService.currentUserId();
+    const fence = this.authService.captureAuthIdentityFence();
+    const isCurrent = () => owner === this.authService.currentUserId() && fence === this.authService.captureAuthIdentityFence();
     try {
       const result = await this.awaitBoundedResync(
-        this.syncCoordinator.resyncActiveProject({ signal: controller.signal }),
+        conflict
+          ? this.syncCoordinator.refreshConflictSnapshot(conflict.projectId, conflict.refreshFingerprint ?? '', controller.signal)
+          : this.syncCoordinator.resyncActiveProject({ signal: controller.signal }),
         controller,
       );
+      if (!isCurrent()) return;
       if (!result) {
         const message = '云端状态未能确认，本地数据未改动；请稍后重试';
         this.manualSyncResult.set({ title: '同步未完成', message });
@@ -1534,6 +1541,7 @@ export class DashboardModalComponent implements OnInit {
         return;
       }
       await this.loadConflicts();
+      if (!isCurrent()) return;
       if (result.queued) {
         this.manualSyncResult.set({ title: '本地更改已排队', message: result.message });
         this.toastService.warning('本地更改已排队', result.message);
@@ -1565,6 +1573,7 @@ export class DashboardModalComponent implements OnInit {
       this.manualSyncResult.set({ title: '同步完成', message: result.message });
       this.toastService.success('同步完成', result.message);
     } catch (error) {
+      if (!isCurrent()) return;
       if (error instanceof ResyncUiTimeoutError) {
         const message = '云端结果尚未确认，本地数据已保留；请稍后重新同步核对';
         this.manualSyncResult.set({ title: '同步暂时未完成', message });
@@ -2403,6 +2412,7 @@ export class DashboardModalComponent implements OnInit {
       alignedProjectContent,
       hasPendingTaskDeletes,
       sourceFingerprint: captureConflictFingerprint(record, null, this.authService.currentUserId()),
+      refreshFingerprint: createProjectConflictRecordFingerprint(record),
       resolutionFingerprint,
       selectiveMode: true,
       isOrphan,

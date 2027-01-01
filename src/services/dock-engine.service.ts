@@ -545,7 +545,7 @@ export class DockEngineService {
       persistLocalSnapshotImmediately: (snapshot: DockSnapshot, userId: string) =>
         this.persistLocalSnapshotImmediately(snapshot, userId),
       updateDailySlots: (updater: (prev: DailySlotEntry[]) => DailySlotEntry[]) =>
-        this.lifecycle.applyCloudRoutineHydration(() => this.dailySlots.update(updater)),
+        this.lifecycle.applyCloudRoutineHydration(() => this.dailySlotService.hydrateRoutineSlots(updater)),
       getNonCriticalHoldDelay: () => this.lifecycle.getNonCriticalHoldDelay(),
       getFocusSessionContext: () => this.focusSessionContext(),
       setFocusSessionContext: (ctx: { id: string; startedAt: number }) => this.focusSessionContext.set(ctx),

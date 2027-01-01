@@ -214,6 +214,35 @@ describe('ConflictDetectionService', () => {
   // ==================== 任务字段级合并 ====================
 
   describe('mergeTaskFields', () => {
+    it.each(['expected_minutes', 'cognitive_load', 'wait_minutes', 'priority', 'dueDate', 'tags'] as const)(
+      'treats a missing local %s and its empty cloud default as equivalent in both directions',
+      field => {
+        const task = createTask({ updatedAt: '2026-12-29T06:22:06.230Z' });
+        const cloud = { ...task, [field]: field === 'tags' ? [] : null, updatedAt: '2026-12-29T06:22:08.482752Z' };
+        for (const [left, right] of [[task, cloud], [cloud, task]]) {
+          const result = service.mergeTaskFields(left, right, 'proj-1');
+          expect(result.hasConflict).toBe(false);
+          expect(result.mergedTask.updatedAt).toBe(cloud.updatedAt);
+          expect(result.contentConflictCopy).toBeUndefined();
+        }
+      },
+    );
+
+    it('does not manufacture a conflict for the same deletion seen on both sides', () => {
+      const task = createTask({ deletedAt: '2026-12-29T06:22:08.482752Z' });
+      expect(service.mergeTaskFields(task, { ...task }, 'proj-1').hasConflict).toBe(false);
+      const changed = { ...task, deletedAt: '2026-12-29T06:22:08.482753Z' };
+      expect(service.mergeTaskFields(task, changed, 'proj-1').hasConflict).toBe(true);
+    });
+
+    it('still reports real edits when the remote materializes empty fields', () => {
+      const task = createTask();
+      for (const change of [{ content: 'changed' }, { tags: ['urgent'] }, { wait_minutes: 0 }, { deletedAt: '2026-12-29T06:22:08Z' }]) {
+        expect(service.mergeTaskFields(task, { ...task, tags: [], expected_minutes: null, ...change }, 'proj-1')
+          .hasConflict).toBe(true);
+      }
+    });
+
     it('should return merged result with no conflict when tasks are identical', () => {
       const task = createTask({ updatedAt: '2024-01-01T00:00:00Z' });
       const result = service.mergeTaskFields(task, { ...task }, 'proj-1');

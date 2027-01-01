@@ -256,7 +256,7 @@ export const DEMO_PREVIEW_SCENARIOS: readonly DemoPreviewScenario[] = [
   {"widget":"dashboard","state":"decision-pending","title":"仪表盘 · 原选择待完成","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"decision-ready","title":"仪表盘 · 继续完成原选择","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"status","title":"仪表盘 · 同步状态","steps":"只操作虚拟同步队列，不发送网络请求。"},
-  {"widget":"dashboard","state":"resync-timeout-before","title":"仪表盘 · 重试同步等待","steps":"点击重试同步；请求保持等待，35 秒后按钮恢复并显示结果未确认，不发送真实网络请求。"},
+  {"widget":"dashboard","state":"resync-timeout-before","title":"仪表盘 · 重试同步等待","steps":"展开“其他处理方式”，点击“重新读取云端”。35 秒后恢复按钮并显示未确认结果，不发送网络请求。"},
   {"widget":"dashboard","state":"resync-timeout-result","title":"仪表盘 · 重试同步结果未确认","steps":"直接展示按钮已恢复和结果未确认提示；打开不执行同步或云端写入。"},
   {"widget":"dashboard","state":"queue","title":"仪表盘 · 待同步队列","steps":"只操作虚拟同步队列，不发送网络请求。"},
   {"widget":"dashboard","state":"queue-completed-result","title":"同步中心 · 完成后当前状态","steps":"保留上次已同步数量，显示当前空队列与冲突状态；打开不执行同步或归档。"},

@@ -2369,6 +2369,67 @@ describe('DisasterBackupService', () => {
     expect(logger.error).toHaveBeenCalled();
   });
 
+  it('exports the refreshed conflict together with the prior cloud evidence and pending delete intent', async () => {
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
+    let currentUserId = 'user-1';
+
+    const injector = Injector.create({
+      providers: [
+        { provide: DisasterBackupService, useClass: DisasterBackupService },
+        { provide: ConflictStorageService, useClass: ConflictStorageService },
+        { provide: LoggerService, useValue: { category: () => logger } },
+        { provide: AuthService, useValue: { currentUserId: vi.fn(() => currentUserId) } },
+        { provide: ThemeService, useValue: { theme: signal('forest'), colorMode: signal('dark') } },
+        { provide: UiStateService, useValue: { layoutDirection: signal('rtl'), floatingWindowPref: signal('fixed') } },
+        { provide: PreferenceService, useValue: { autoResolveConflicts: signal(false) } },
+        { provide: FocusPreferenceService, useValue: { preferences: signal({}), getPreferences: vi.fn(() => ({})) } },
+        { provide: BlackBoxService, useValue: { entriesMap: signal(new Map()) } },
+        { provide: SupabaseClientService, useValue: { isConfigured: false, client: vi.fn() } },
+        { provide: ExternalSourceLinkService, useValue: { ensureLoaded: vi.fn().mockResolvedValue(undefined), activeLinksForTask: vi.fn(() => []) } },
+        { provide: ExternalSourceCacheService, useValue: { loadPendingLinks: vi.fn().mockResolvedValue([]) } },
+        strictEmptyAttachmentOutboxProvider(),
+      ],
+    });
+
+    const conflictStorage = injector.get(ConflictStorageService);
+    trackedConflictStorage = conflictStorage;
+    const service = injector.get(DisasterBackupService);
+
+    currentUserId = 'user-1';
+    const local = createProject();
+    const oldCloud = { ...local, name: 'Cloud before read', version: 4 };
+    const fresh = { ...oldCloud, name: 'Verified cloud', version: 5 };
+    const pending = crypto.randomUUID();
+    expect(await conflictStorage.saveConflict({
+      projectId: local.id, ownerUserId: currentUserId,
+      localProject: local, remoteProject: oldCloud, remoteSnapshotFresh: false,
+      conflictedAt: '2026-03-12T00:00:00.000Z', reason: 'field_conflict',
+      localVersion: local.version ?? 0, remoteVersion: 4, pendingTaskDeleteIds: [pending],
+    })).toBe(true);
+    const original = await conflictStorage.getConflict(local.id, { requireCompleteRead: true });
+    expect(original).not.toBeNull();
+    expect(await conflictStorage.refreshConflictRemoteSnapshot(original!, fresh, () => true)).toBe(true);
+
+    const { payload, blob } = await service.buildLocalBlob([local], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const records = payload.localState?.conflicts;
+    expect(records).toHaveLength(1);
+    expect(records?.[0]).toMatchObject({
+      projectId: local.id, ownerUserId: currentUserId, localProject: { id: local.id, name: local.name },
+      remoteProject: { id: local.id, name: fresh.name }, remoteVersion: 5, remoteSnapshotFresh: true,
+      pendingTaskDeleteIds: [pending],
+      historicalConflictSnapshots: [expect.objectContaining({
+        remoteProject: expect.objectContaining({ id: local.id, name: oldCloud.name }),
+        pendingTaskDeleteIds: [pending],
+      })],
+    });
+    const exported = await blob.text();
+    expect(exported).toContain(oldCloud.name);
+    expect(exported).toContain(fresh.name);
+    expect(exported).toContain(pending);
+  });
+
   it('buildLocalPayload should include only current owner conflict records from real conflict storage', async () => {
     const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() };
     let currentUserId = 'user-1';

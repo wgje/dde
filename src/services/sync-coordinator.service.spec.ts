@@ -36,7 +36,7 @@ import { ActionQueueProcessorsService } from './action-queue-processors.service'
 import { DeltaSyncCoordinatorService } from './delta-sync-coordinator.service';
 import { ProjectSyncOperationsService } from './project-sync-operations.service';
 import { ConflictResolutionService } from './conflict-resolution.service';
-import { ConflictStorageService } from './conflict-storage.service';
+import { ConflictStorageService, createProjectConflictRecordFingerprint, type ConflictRecord } from './conflict-storage.service';
 import { ChangeTrackerService } from './change-tracker.service';
 import { ProjectStateService } from './project-state.service';
 import { AuthService } from './auth.service';
@@ -330,6 +330,7 @@ const mockLoggerService = {
 // ========== 新增缺失的 mock 服务 ==========
 
 const mockConflictStorageService = {
+  refreshConflictRemoteSnapshot: vi.fn(),
   saveConflict: vi.fn().mockResolvedValue(true),
   getAllConflicts: vi.fn().mockResolvedValue([]),
   getConflict: vi.fn().mockResolvedValue(null),
@@ -675,6 +676,51 @@ describe('SyncCoordinatorService', () => {
 
     expect(service.hasPendingChangesForProject(projectId)).toBe(true);
   });
+
+  it.each(['stable', 'changed', 'cancelled', 'wrong-project', 'owner-changed', 'stale-card', 'cas-lost'])(
+    'reads only the conflict card project and never pushes or publishes an unrelated project: %s', async mode => {
+      const local = createTestProject({ id: 'card-b', version: 2 });
+      const before: ConflictRecord = {
+        ownerUserId: 'user-123', projectId: local.id, localProject: local, localVersion: 2,
+        conflictedAt: '2026-12-29T00:00:00.000Z', reason: 'version_mismatch', remoteSnapshotFresh: false,
+      };
+      const remote = { ...local, version: 3, tasks: [createTestTask({ content: 'cloud version' })] };
+      const controller = new AbortController();
+      mockProjectStateService.activeProjectId.set('active-a');
+      mockConflictStorageService.getConflict.mockResolvedValueOnce(before);
+      mockConflictStorageService.refreshConflictRemoteSnapshot.mockResolvedValue(mode !== 'cas-lost');
+      mockSyncService.loadFullProjectFresh.mockReset().mockImplementation(async () => {
+        if (mode === 'cancelled') controller.abort();
+        if (mode === 'owner-changed') mockAuthService.captureAuthIdentityFence.mockReturnValue('new-session');
+        if (mode === 'wrong-project') return { ...remote, id: 'active-a' };
+        if (mode === 'changed' && mockSyncService.loadFullProjectFresh.mock.calls.length > 1) {
+          return { ...remote, tasks: [{ ...remote.tasks[0], content: 'newer edit' }] };
+        }
+        return remote;
+      });
+      try {
+        const result = await service.refreshConflictSnapshot(local.id,
+          mode === 'stale-card' ? 'old-card' : createProjectConflictRecordFingerprint(before), controller.signal);
+        expect(result.success).toBe(mode === 'stable');
+        if (mode === 'stable' || mode === 'cas-lost') {
+          expect(mockSyncService.loadFullProjectFresh).toHaveBeenCalledTimes(2);
+          expect(mockSyncService.loadFullProjectFresh).toHaveBeenCalledWith('card-b', 'user-123');
+          expect(mockConflictStorageService.refreshConflictRemoteSnapshot)
+            .toHaveBeenCalledWith(before, remote, expect.any(Function));
+        } else {
+          expect(mockConflictStorageService.refreshConflictRemoteSnapshot).not.toHaveBeenCalled();
+        }
+        expect(mockProjectStateService.updateProjects).not.toHaveBeenCalled();
+        expect(mockSyncService.saveProjectSmart).not.toHaveBeenCalled();
+        expect(mockSyncService.commitProjectSyncCursor).not.toHaveBeenCalled();
+        expect(mockConflictStorageService.deleteConflict).not.toHaveBeenCalled();
+        expect(mockProjectStateService.activeProjectId()).toBe('active-a');
+      } finally {
+        mockSyncService.loadFullProjectFresh.mockReset().mockResolvedValue(null);
+        mockConflictStorageService.getConflict.mockReset().mockResolvedValue(null);
+      }
+    },
+  );
 
   it('完整项目加载失败时不得应用远端状态、写离线快照或推进项目游标', async () => {
     const localProject = createTestProject({ id: 'project-integrity-guard' });

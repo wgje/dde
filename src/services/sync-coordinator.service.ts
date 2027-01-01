@@ -615,9 +615,17 @@ export class SyncCoordinatorService {
   async resyncActiveProject(options: ProjectResyncOptions = {}): Promise<ProjectResyncResult> {
     // Sprint 9 技术债务修复：委托给 ProjectSyncOperationsService
     return this.projectSyncOps.resyncActiveProject(
-      (projectId, signal) => this.getTaskTombstones(projectId, signal),
+      async (projectId, signal) => {
+        const result = await this.taskSyncOps.getTombstoneIdsWithStatus(projectId, signal);
+        if (!result.fromRemote || result.localCacheOnly) return undefined;
+        return createTaskTombstoneSnapshot(result.ids, result.deletedAtByTaskId);
+      },
       options,
     );
+  }
+
+  refreshConflictSnapshot(projectId: string, fingerprint: string, signal: AbortSignal): Promise<ProjectResyncResult> {
+    return this.conflictCoordinator.refreshConflictSnapshot(projectId, fingerprint, signal);
   }
 
   /** Re-check transport before manual queue replay. */

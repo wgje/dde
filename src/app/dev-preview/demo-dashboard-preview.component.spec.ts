@@ -94,6 +94,7 @@ describe('DemoDashboardPreviewComponent', () => {
   it('restores the real resync button after the bounded preview timeout', async () => {
     const network = vi.spyOn(globalThis, 'fetch');
     const fixture = await render('resync-timeout-before');
+    const refresh = vi.spyOn(fixture.componentInstance.memory, 'refreshConflictSnapshot');
     try {
       const button = fixture.nativeElement.querySelector('[data-testid="dashboard-conflict-refresh"]') as HTMLButtonElement;
       expect(button.textContent).toContain('重新读取云端');
@@ -102,6 +103,7 @@ describe('DemoDashboardPreviewComponent', () => {
       fixture.detectChanges();
       expect(button.disabled).toBe(true);
       expect(button.textContent).toContain('正在读取');
+      expect(refresh).toHaveBeenCalledWith(expect.any(String), expect.any(String), expect.any(AbortSignal));
 
       await vi.advanceTimersByTimeAsync(RESYNC_UI_TIMEOUT_MS);
       fixture.detectChanges();
