@@ -713,6 +713,8 @@ export class DockEngineLifecycleService {
     this.ctx.reset();
     this.ctx.setSnapshotSavedAt(EMPTY_LOCAL_SNAPSHOT_SAVED_AT);
     this.cloudSync.seedFocusModeBaseline(userId, this.ctx.exportSnapshot());
+    // Resetting an empty cache is hydration too. Record it before restoringSnapshot flips.
+    this.recordHydratedSnapshotBaseline();
   }
 
   private startSnapshotRestore(

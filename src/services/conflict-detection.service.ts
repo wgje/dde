@@ -222,7 +222,7 @@ export class ConflictDetectionService {
     const { local, remote, mergedTask } = context;
     this.mergePriorityAndDueDate(context);
 
-    if (local.expected_minutes !== remote.expected_minutes) {
+    if (!this.fieldEqual(local.expected_minutes, remote.expected_minutes)) {
       context.hasConflict = true;
       if (this.isTaskFieldLocked(context, 'expected_minutes')) {
         mergedTask.expected_minutes = local.expected_minutes;
@@ -231,7 +231,7 @@ export class ConflictDetectionService {
       }
     }
 
-    if (local.cognitive_load !== remote.cognitive_load) {
+    if (!this.fieldEqual(local.cognitive_load, remote.cognitive_load)) {
       context.hasConflict = true;
       if (this.isTaskFieldLocked(context, 'cognitive_load')) {
         mergedTask.cognitive_load = local.cognitive_load;
@@ -240,7 +240,7 @@ export class ConflictDetectionService {
       }
     }
 
-    if (local.wait_minutes !== remote.wait_minutes) {
+    if (!this.fieldEqual(local.wait_minutes, remote.wait_minutes)) {
       context.hasConflict = true;
       if (this.isTaskFieldLocked(context, 'wait_minutes')) {
         mergedTask.wait_minutes = local.wait_minutes;
@@ -253,14 +253,14 @@ export class ConflictDetectionService {
   private mergePriorityAndDueDate(context: TaskMergeContext): void {
     const { local, remote, mergedTask } = context;
 
-    if (local.priority !== remote.priority) {
+    if (!this.fieldEqual(local.priority, remote.priority)) {
       context.hasConflict = true;
       mergedTask.priority = this.isTaskFieldLocked(context, 'priority')
         ? local.priority
         : this.pickNewerValue(local.priority, remote.priority, context);
     }
 
-    if (local.dueDate !== remote.dueDate) {
+    if (!this.fieldEqual(local.dueDate, remote.dueDate)) {
       context.hasConflict = true;
       mergedTask.dueDate = this.isTaskFieldLocked(context, 'dueDate')
         ? local.dueDate
@@ -277,7 +277,7 @@ export class ConflictDetectionService {
       const mergedTags = this.mergeTagsWithIntent(localTags, remoteTags, context.localTime, context.remoteTime);
       mergedTask.tags = mergedTags.length > 0 ? mergedTags : undefined;
       // 标签变化也算冲突
-      if (local.tags?.length !== remote.tags?.length ||
+      if (localTags.length !== remoteTags.length ||
           !localTags.every(t => remoteTags.includes(t))) {
         context.hasConflict = true;
       }
@@ -344,6 +344,7 @@ export class ConflictDetectionService {
 
     // 删除标记：任一方删除则删除（删除优先）
     // 这样确保在任何一个标签页删除的任务，在合并时都会保持删除状态
+    if (local.deletedAt === remote.deletedAt) return;
     if (local.deletedAt || remote.deletedAt) {
       context.hasConflict = true;
       // 使用最早的删除时间，或者如果只有一方删除，使用那个删除时间

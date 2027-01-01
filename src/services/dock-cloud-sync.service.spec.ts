@@ -982,6 +982,25 @@ describe('DockCloudSyncService', () => {
       };
     }
 
+    it('ignores a savedAt-only repeat after restart but links the next real active edit to the receipt', async () => {
+      const original = focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true });
+      const repeated = { ...original, savedAt: '2026-12-25T11:21:45.000Z' };
+      service.init(makeCallbacks());
+      mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(firstOperationId);
+      service.seedFocusModeBaseline(ownerUserId, original);
+
+      await expect(service.enqueueFocusSessionSync(ownerUserId, repeated)).resolves.toBe(true);
+      expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+
+      const edit = { ...repeated, muteWaitTone: !repeated.muteWaitTone };
+      await expect(service.enqueueFocusSessionSync(ownerUserId, edit)).resolves.toBe(true);
+      expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledOnce();
+      const successor = queuedFocusWrite();
+      expect(successor.operationId).not.toBe(firstOperationId);
+      expect(successor.payload.record.baseOperationId).toBe(firstOperationId);
+      expect(successor.payload.record.snapshot).toEqual(edit);
+    });
+
     it('binds a post-restart successor to the receipt on the restored Focus snapshot', async () => {
       const predecessorSnapshot = focusSnapshot('2026-12-25T11:21:42.000Z', { focusMode: true });
       const predecessor = persistedFocusAction({

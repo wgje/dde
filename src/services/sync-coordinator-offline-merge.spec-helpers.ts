@@ -309,6 +309,19 @@ export function registerSyncCoordinatorOfflineMergeSpecs(context: SyncCoordinato
       );
     });
 
+    it('does not turn a cache-only tombstone read into a confirmed empty delete set on manual sync', async () => {
+      context.mockTaskSyncOperationsService().getTombstoneIdsWithStatus.mockResolvedValueOnce({
+        ids: new Set<string>(), fromRemote: false, localCacheOnly: true,
+      });
+      mockProjectSyncOperationsService.resyncActiveProject.mockImplementationOnce(
+        async (read: (projectId: string) => Promise<unknown>) => {
+          expect(await read('proj-1')).toBeUndefined();
+          return { success: false, message: 'unconfirmed' };
+        },
+      );
+      await service.resyncActiveProject();
+    });
+
     registerSyncCoordinatorRefreshWatermarkSpecs(context);
 
     registerSyncCoordinatorBlackBoxWatermarkSpecs(context);

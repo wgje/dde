@@ -387,7 +387,7 @@
                   <details class="conflict-utility" data-testid="conflict-project-choices">
                     <summary class="conflict-utility-summary">其他处理方式</summary>
                     <div class="conflict-action-grid conflict-alt-actions">
-                        <button type="button" data-testid="dashboard-conflict-refresh" (click)="resyncProject()" [disabled]="isResyncing() || !isOnline()" class="conflict-button conflict-button--secondary conflict-button--wide">{{ isResyncing() ? '正在读取…' : '重新读取云端' }}</button>
+                        <button type="button" data-testid="dashboard-conflict-refresh" (click)="resyncProject(conflict)" [disabled]="isResyncing() || !isOnline()" class="conflict-button conflict-button--secondary conflict-button--wide">{{ isResyncing() ? '正在读取…' : '重新读取云端' }}</button>
                       @if (canApplySuggestedResolution(conflict)) {
                         <button type="button" data-testid="conflict-apply-suggested" (click)="applyAutoResolution(conflict)" [disabled]="conflict.isResolving"
                           class="conflict-button conflict-button--secondary conflict-button--wide">

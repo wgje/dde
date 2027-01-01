@@ -91,6 +91,15 @@ export class DockDailySlotService {
     return `${year}-${month}-${day}`;
   }
 
+  hydrateRoutineSlots(updater: (previous: DailySlotEntry[]) => DailySlotEntry[]): void {
+    const c = this.ctx();
+    const previous = c.dailySlots();
+    const next = updater(previous);
+    // Newly hydrated routines have zero progress. Date them inside the hydration baseline.
+    if (previous.length === 0 && next.length > 0) c.dailyResetDate.set(this.todayDateKey());
+    c.dailySlots.set(next);
+  }
+
   async addDailySlot(title: string, maxDailyCount = 1): Promise<string> {
     const c = this.ctx();
     const id = crypto.randomUUID();
@@ -103,9 +112,13 @@ export class DockDailySlotService {
       isEnabled: true,
       createdAt: new Date().toISOString(),
     };
+    // An empty Dock has no day-bound progress. Start its first counter on today's logical date.
+    const previousResetDate = c.dailyResetDate();
+    if (previousSlots.length === 0) c.dailyResetDate.set(this.todayDateKey());
     c.dailySlots.update(prev => [...prev, slot]);
     const persisted = await this.persistSlotMutationOrRollback(c, previousSlots, 'addDailySlot');
     if (!persisted) {
+      if (previousSlots.length === 0) c.dailyResetDate.set(previousResetDate);
       return '';
     }
 
@@ -247,6 +260,8 @@ export class DockDailySlotService {
     if (today === c.dailyResetDate()) return false;
     const previousResetDate = c.dailyResetDate();
     const previousSlots = c.dailySlots();
+    // Mutating either signal would enqueue a full Focus snapshot against a potentially stale revision.
+    if (previousSlots.length === 0) return false;
 
     c.dailyResetDate.set(today);
     c.dailySlots.update(prev => prev.map(slot => ({ ...slot, todayCompletedCount: 0 })));

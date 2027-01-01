@@ -400,6 +400,21 @@ describe('RemoteChangeHandlerService', () => {
     expect(localProjects[0].tasks.map(task => task.id)).toEqual(['task-local-newer']);
   });
 
+  it('applies clean remote node positions with the observed revision rather than a new write version', async () => {
+    const task = createTask();
+    localProjects = [createProject({ version: 1, tasks: [task] })];
+    const remote = createProject({
+      version: 2, updatedAt: '2026-12-31T01:00:00.000Z', tasks: [{ ...task, x: 100, y: 200 }],
+    });
+    mockSyncCoordinator.core.loadSingleProject.mockResolvedValueOnce(remote);
+    mockSyncCoordinator.smartMerge.mockReturnValueOnce({
+      project: { ...remote, version: 3, updatedAt: '2027-01-01T00:00:00.000Z' }, conflictCount: 0,
+    });
+    service.setupCallbacks(vi.fn().mockResolvedValue(undefined));
+    await projectChangeCallback!({ eventType: 'UPDATE', projectId: 'project-1' });
+    expect(localProjects[0]).toMatchObject({ version: 2, updatedAt: remote.updatedAt, tasks: remote.tasks });
+  });
+
   it('项目级合并必须使用当前 TaskStore 数据而不是陈旧 ProjectStore 壳', async () => {
     localProjects = [createProject({
       id: 'project-1',

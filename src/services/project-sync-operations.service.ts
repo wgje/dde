@@ -10,10 +10,13 @@
  */
 
 import { Injectable, inject } from '@angular/core';
-import { ProjectDataService, ProjectSaveFlightCoordinatorService } from '../core-bridge';
+import { ProjectDataService, ProjectSaveFlightCoordinatorService, RetryQueueService } from '../core-bridge';
+import { ActionQueueService } from './action-queue.service';
+import { captureLocalProjectRefreshState } from './sync-coordinator-signatures';
+import { projectForPull } from './project-pull-revision.helpers';
 import { ConflictResolutionService } from './conflict-resolution.service';
 import { ConflictStorageService } from './conflict-storage.service';
-import { ProjectStateService } from './project-state.service';
+import { ProjectStateService, type ActiveProjectOwner } from './project-state.service';
 import { AuthService } from './auth.service';
 import { ChangeTrackerService } from './change-tracker.service';
 import { LayoutService } from './layout.service';
@@ -67,10 +70,13 @@ const RESYNC_CANCELLED_MESSAGE = '同步已取消，本次结果未应用到界�
 const RESYNC_SUPERSEDED_MESSAGE = '账号或项目已切换，本次结果未应用到界面；请重新同步核对云端状态';
 const RESYNC_WRITE_UNCONFIRMED_MESSAGE = '云端写入结果尚未确认，本地数据已保留；请重新同步核对云端状态';
 
-type ResyncFenceReason = 'timeout' | 'cancelled' | 'superseded';
+type ResyncTombstoneReader = (projectId: string, signal?: AbortSignal) => Promise<TaskTombstones | undefined>;
+type ResyncFenceReason = 'timeout' | 'cancelled' | 'superseded' | 'local-changed';
 
 interface ResyncFence {
   readonly sequence: number;
+  readonly projectOwner: ActiveProjectOwner;
+  readonly localSignature: string;
   readonly projectId: string;
   readonly ownerUserId: string;
   readonly authFence: string | null;
@@ -93,6 +99,8 @@ class ResyncFenceError extends Error {
 })
 export class ProjectSyncOperationsService {
   private readonly projectData = inject(ProjectDataService);
+  private readonly actionQueue = inject(ActionQueueService);
+  private readonly retryQueue = inject(RetryQueueService);
   private readonly projectSaveCoordinator = inject(ProjectSaveFlightCoordinatorService);
   private readonly conflictService = inject(ConflictResolutionService);
   private readonly conflictStorage = inject(ConflictStorageService);
@@ -110,7 +118,7 @@ export class ProjectSyncOperationsService {
    * 重新同步当前活动项目
    */
   async resyncActiveProject(
-    getTombstoneIds: (projectId: string, signal?: AbortSignal) => Promise<TaskTombstones>,
+    getTombstoneIds: ResyncTombstoneReader,
     options: ProjectResyncOptions = {},
   ): Promise<ProjectResyncResult> {
     const projectId = this.projectState.activeProjectId();
@@ -121,14 +129,12 @@ export class ProjectSyncOperationsService {
       return { success: false, message: '无活动项目或未登录' };
     }
     
-    const activeProject = this.projectState.activeProject();
-    const localProject = this.projectState.getProjectWithCurrentData(projectId)
-      ?? (activeProject?.id === projectId ? activeProject : null);
+    const localProject = this.projectState.getProjectWithCurrentData(projectId);
     if (!localProject) {
       return { success: false, message: '本地项目不存在' };
     }
 
-    const fence = this.createResyncFence(projectId, userId, authFence, options.signal);
+    const fence = this.createResyncFence(localProject, userId, authFence, options.signal);
     const detachExternalAbort = this.monitorExternalResyncAbort(fence);
     
     this.logger.info('开始重新同步项目', { projectId });
@@ -156,9 +162,11 @@ export class ProjectSyncOperationsService {
             ? RESYNC_TIMEOUT_MESSAGE
             : fence.remoteWriteStarted
               ? RESYNC_WRITE_UNCONFIRMED_MESSAGE
-              : error.reason === 'cancelled'
-              ? RESYNC_CANCELLED_MESSAGE
-              : RESYNC_SUPERSEDED_MESSAGE,
+              : error.reason === 'local-changed'
+                ? '本地有新改动或待确认的写入，已保留本地数据；请稍后重试'
+                : error.reason === 'cancelled'
+                  ? RESYNC_CANCELLED_MESSAGE
+                  : RESYNC_SUPERSEDED_MESSAGE,
         };
       }
       this.logger.error('重新同步失败', {
@@ -179,7 +187,7 @@ export class ProjectSyncOperationsService {
   }
 
   private async readResyncProjectInputs(
-    getTombstoneIds: (projectId: string, signal?: AbortSignal) => Promise<TaskTombstones>,
+    getTombstoneIds: ResyncTombstoneReader,
     projectId: string,
     userId: string,
     fence: ResyncFence,
@@ -205,54 +213,33 @@ export class ProjectSyncOperationsService {
     this.assertResyncFenceCurrent(fence);
     const { remoteProject, tombstoneIds } = readResult;
 
-    if (!remoteProject) {
-      return { success: false, message: '云端项目不存在' };
+    if (!remoteProject || remoteProject.id !== projectId) {
+      return { success: false, message: '云端状态未能确认，本地数据未改动；请稍后重试' };
     }
 
     if (!tombstoneIds) {
       return { success: false, message: '云端删除状态未能确认，本地数据未改动；请稍后重试' };
     }
+    this.assertResyncBaselineCurrent(fence);
     const localVersion = localProject.version ?? 0;
     const remoteVersion = remoteProject.version ?? 0;
-
-    if (localVersion === remoteVersion) {
-      return await this.applySameVersionResync(
-        projectId, localProject, remoteProject, tombstoneIds, userId, authFence, fence,
-      );
+    if (localVersion > remoteVersion) {
+      return this.pushLocalNewerProject(projectId, userId, localProject, authFence, fence);
     }
 
-    if (remoteVersion > localVersion) {
-      return await this.applyRemoteNewerResync(
-        projectId, localProject, remoteProject, tombstoneIds, userId, authFence, fence,
-      );
-    }
-
-    return await this.pushLocalNewerProject(projectId, userId, localProject, authFence, fence);
-  }
-
-  private async applySameVersionResync(
-    projectId: string,
-    localProject: Project,
-    remoteProject: Project,
-    tombstoneIds: TaskTombstones,
-    ownerUserId: string,
-    authFence: string | null,
-    fence: ResyncFence,
-  ): Promise<ProjectResyncResult> {
-    this.assertResyncFenceCurrent(fence);
     const mergeAttempt = await this.mergeResyncProject(
-      projectId, localProject, remoteProject, tombstoneIds, ownerUserId, authFence, fence,
+      projectId, localProject, remoteProject, tombstoneIds, userId, authFence, fence,
     );
     if (!mergeAttempt.ok) return mergeAttempt.result;
+    this.assertResyncBaselineCurrent(fence);
     const mergeResult = mergeAttempt.result;
     if (mergeResult.conflictCount > 0) {
       const conflictPersisted = await this.saveConflictSilently(
-        localProject, remoteProject, mergeResult.issues, ownerUserId, authFence, fence,
+        localProject, remoteProject, mergeResult.issues, userId, authFence, fence,
       );
       if (!conflictPersisted) {
         return this.createConflictEvidenceSaveFailedResult(projectId, mergeResult.conflictCount);
       }
-      // Do not publish a merged project before the user resolves the captured conflict.
       return {
         success: true,
         message: `检测到 ${mergeResult.conflictCount} 处冲突，已保存双方原始证据，等待你在冲突中心处理`,
@@ -260,48 +247,27 @@ export class ProjectSyncOperationsService {
       };
     }
 
-    this.assertResyncFenceCurrent(fence);
-    this.updateProjectInState(projectId, mergeResult.project, ownerUserId, fence);
-    return { success: true, message: '数据已是最新', conflictDetected: false };
+    const applied = this.applyValidatedPull(localProject, remoteProject, mergeResult, userId);
+    if (!applied.ok) return { success: false, message: applied.error.message };
+    return {
+      success: true,
+      message: localVersion === remoteVersion ? '数据已是最新' : '已与云端同步',
+      conflictDetected: false,
+    };
   }
 
-  private async applyRemoteNewerResync(
-    projectId: string,
-    localProject: Project,
-    remoteProject: Project,
-    tombstoneIds: TaskTombstones,
-    ownerUserId: string,
-    authFence: string | null,
-    fence: ResyncFence,
-  ): Promise<ProjectResyncResult> {
-    this.assertResyncFenceCurrent(fence);
-    const mergeAttempt = await this.mergeResyncProject(
-      projectId, localProject, remoteProject, tombstoneIds, ownerUserId, authFence, fence,
+  private applyValidatedPull(
+    localProject: Project, remoteProject: Project, mergeResult: MergeResult, userId: string,
+  ): Result<Project, OperationError> {
+    const projectId = localProject.id;
+    // Pulling is not acknowledgement of a local write. Never clear field locks here.
+    const validated = this.validateAndRebalanceWithResult(mergeResult.project);
+    if (isFailure(validated)) return validated;
+    const project = projectForPull(
+      localProject, remoteProject, validated.value, mergeResult.conflictCount, this.changeTracker.hasProjectChanges(projectId),
     );
-    if (!mergeAttempt.ok) return mergeAttempt.result;
-    const mergeResult = mergeAttempt.result;
-    if (mergeResult.conflictCount > 0) {
-      const conflictPersisted = await this.saveConflictSilently(
-        localProject, remoteProject, mergeResult.issues, ownerUserId, authFence, fence,
-      );
-      if (!conflictPersisted) {
-        return this.createConflictEvidenceSaveFailedResult(projectId, mergeResult.conflictCount);
-      }
-      this.logger.info('检测到冲突，已保存到冲突仓库', {
-        projectId,
-        conflictCount: mergeResult.conflictCount
-      });
-      return {
-        success: true,
-        message: `检测到 ${mergeResult.conflictCount} 处冲突，已保存双方原始证据，等待你在冲突中心处理`,
-        conflictDetected: true,
-      };
-    }
-
-    this.assertResyncFenceCurrent(fence);
-    this.updateProjectInState(projectId, mergeResult.project, ownerUserId, fence);
-    this.changeTracker.clearProjectFieldLocks(projectId);
-    return { success: true, message: '已与云端同步', conflictDetected: false };
+    this.projectState.updateProjects(ps => ps.map(p => p.id === projectId ? project : p), userId);
+    return success(project);
   }
 
   /**
@@ -370,7 +336,8 @@ export class ProjectSyncOperationsService {
       return { queued: true, message: '本地更改已排队，等待云端同步' };
     }
     if (saveResult.success) {
-      this.changeTracker.clearProjectFieldLocks(projectId);
+      this.assertResyncBaselineCurrent(fence);
+      if (!this.changeTracker.hasProjectChanges(projectId)) this.changeTracker.clearProjectFieldLocks(projectId);
       return { success: true, message: '本地更改已推送到云端' };
     }
 
@@ -392,20 +359,6 @@ export class ProjectSyncOperationsService {
       message: '发现版本冲突，已保存到冲突仓库',
       conflictDetected: true
     };
-  }
-
-  private updateProjectInState(
-    projectId: string,
-    project: Project,
-    ownerUserId: string,
-    fence: ResyncFence,
-  ): void {
-    this.assertResyncFenceCurrent(fence);
-    const validated = this.validateAndRebalance(project);
-    this.projectState.updateProjects(ps =>
-      ps.map(p => p.id === projectId ? validated : p),
-      ownerUserId,
-    );
   }
 
   /**
@@ -775,14 +728,16 @@ export class ProjectSyncOperationsService {
   }
 
   private createResyncFence(
-    projectId: string,
+    project: Project,
     ownerUserId: string,
     authFence: string | null,
     externalSignal?: AbortSignal,
   ): ResyncFence {
     return {
       sequence: ++this.resyncSequence,
-      projectId,
+      projectId: project.id,
+      projectOwner: this.projectState.captureActiveProjectOwner(),
+      localSignature: captureLocalProjectRefreshState(project).signature,
       ownerUserId,
       authFence,
       externalSignal,
@@ -856,6 +811,17 @@ export class ProjectSyncOperationsService {
     });
   }
 
+  private assertResyncBaselineCurrent(fence: ResyncFence): void {
+    this.assertResyncFenceCurrent(fence);
+    const { projectId, ownerUserId } = fence;
+    if (this.actionQueue.getProjectPendingWriteState(projectId, ownerUserId) !== 'clear'
+      || this.retryQueue.getProjectPendingWriteState(projectId, ownerUserId) !== 'clear'
+      || captureLocalProjectRefreshState(this.projectState.getProjectWithCurrentData(projectId)).signature
+        !== fence.localSignature) {
+      throw new ResyncFenceError('local-changed');
+    }
+  }
+
   private assertResyncFenceCurrent(fence: ResyncFence): void {
     const reason = fence.reason
       ?? (fence.externalSignal?.aborted ? 'cancelled' : null)
@@ -865,6 +831,7 @@ export class ProjectSyncOperationsService {
     if (
       fence.sequence !== this.resyncSequence
       || this.projectState.activeProjectId() !== fence.projectId
+      || !this.projectState.isActiveProjectOwnerCurrent(fence.projectOwner)
       || !this.isAuthOwnerCurrent(fence.ownerUserId, fence.authFence)
     ) {
       fence.reason = 'superseded';

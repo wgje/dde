@@ -343,6 +343,76 @@ describe('DockEngineService', () => {
     expect(schedulePush).toHaveBeenCalledWith('user-1', expect.objectContaining({ muteWaitTone: snapshot.muteWaitTone }));
   });
 
+  it('keeps an idle cross-day restore with no slots quiet through ticks, then sends a real edit', async () => {
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(5000);
+    TestBed.flushEffects();
+    const push = vi.spyOn(TestBed.inject(DockCloudSyncService), 'scheduleCloudPush');
+    const old = service.exportSnapshot();
+    const snapshot = {
+      ...old,
+      dailySlots: [],
+      dailyResetDate: '2020-01-01',
+      session: { ...old.session, focusSessionId: crypto.randomUUID(), focusSessionStartedAt: Date.now() - 60000,
+        focusSessionBaseUpdatedAt: '2020-01-01T04:37:48.697872+00:00' },
+      savedAt: '2020-01-01T05:00:00.000Z',
+    };
+    mockActionQueue.enqueueDurablyForOwner.mockClear();
+    service.restoreSnapshot(snapshot);
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(23000);
+    TestBed.flushEffects();
+    expect(push).not.toHaveBeenCalled();
+    expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+    expect(service.exportSnapshot().savedAt).toBe(snapshot.savedAt);
+    service.muteWaitTone.set(!snapshot.muteWaitTone);
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(3500);
+    expect(push).toHaveBeenCalledOnce();
+    expect(mockActionQueue.enqueueDurablyForOwner).toHaveBeenCalledExactlyOnceWith('user-1', expect.objectContaining({
+      entityType: 'focus-session', entityId: snapshot.session.focusSessionId,
+      payload: expect.objectContaining({ record: expect.objectContaining({
+        baseUpdatedAt: snapshot.session.focusSessionBaseUpdatedAt,
+        snapshot: expect.objectContaining({ muteWaitTone: !snapshot.muteWaitTone }),
+      }) }),
+    }));
+  });
+
+  it('starts an empty local Dock without creating a new cloud session', async () => {
+    const push = vi.spyOn(TestBed.inject(DockCloudSyncService), 'scheduleCloudPush');
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(12000);
+    TestBed.flushEffects();
+    expect(service.exportSnapshot().entries).toEqual([]);
+    expect(push).not.toHaveBeenCalled();
+    expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+  });
+
+  it('does not push a stale Focus revision when hydrating the first remote routine after midnight', async () => {
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(5000);
+    TestBed.flushEffects();
+    const savedAt = '2020-01-01T05:00:00.000Z';
+    service.restoreSnapshot({ ...service.exportSnapshot(), dailySlots: [], dailyResetDate: '2020-01-01', savedAt });
+    TestBed.flushEffects();
+    const cloud = TestBed.inject(FocusConsoleSyncService);
+    vi.spyOn(cloud, 'loadFocusSession').mockResolvedValue({ ok: true, value: null });
+    const id = crypto.randomUUID();
+    vi.spyOn(cloud, 'listRoutineTasks').mockResolvedValue({ ok: true, value: [{
+      routineId: id, title: 'Remote', triggerCondition: 'any-blank-period', maxTimesPerDay: 2, isEnabled: true,
+    }] });
+    const push = vi.spyOn(TestBed.inject(DockCloudSyncService), 'scheduleCloudPush');
+    service.refreshFocusSessionFromCloud('user-1');
+    await vi.advanceTimersByTimeAsync(1000);
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(11000);
+    TestBed.flushEffects();
+    expect(service.exportSnapshot().dailySlots).toMatchObject([{ id, todayCompletedCount: 0 }]);
+    expect(service.exportSnapshot().dailyResetDate).not.toBe('2020-01-01');
+    expect(push).not.toHaveBeenCalled();
+    expect(service.exportSnapshot().savedAt).toBe(savedAt);
+  });
+
   it.each([false, true])('hydrates remote routines with pending local edit=%s', async (localEdit) => {
     TestBed.flushEffects();
     await vi.advanceTimersByTimeAsync(5000);

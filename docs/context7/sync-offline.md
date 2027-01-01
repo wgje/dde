@@ -18,6 +18,14 @@ Project deferred results are classified by their structured project error marker
 Project deferred results are classified by their structured project error marker, so network and SDK readiness waits remain budget-neutral in the real queue classifier. When the same result already transferred a durable project payload to RetryQueue, ActionQueue settles that source action instead of retaining a duplicate replay. An SDK initialization rejection checks the session fence before writing sync state or telemetry.
 # Sync and Offline Behavior
 
+## Pull revisions and conflict triage
+
+A clean pull is not a write. `projectForPull` keeps the validated entities and device viewport but reuses the observed cloud version and timestamp when content matches after validation. It never turns a real conflict, local-only draft, or known pending change into confirmation. The write-intent revision from `smartMerge` still applies to an actual merge that needs uploading. Optional null/missing plan fields, empty tag collections and identical delete markers are not opposing edits.
+
+Manual refresh checks the active project generation, auth identity, complete local projection and both owner-scoped write queues before applying a read. A null detail response or local-only tombstones cannot prove absence. Late acknowledgements must not unlock subsequent edits. Empty Dock hydration and a logical-day change with no daily slots must not manufacture Focus writes. Existing pending writes and conflict evidence stay recoverable. Keep `OFFLINE_COMMAND_CAPTURE_V1` off at boot while legacy delivery still owns writes.
+
+The Dashboard's conflict-card refresh is not a project resync. Two fresh, matching full reads for the card's owner and project supply a candidate remote snapshot. A guarded IndexedDB transaction compares the observed conflict fingerprint and rejects replacement on cancellation, ambiguous fallback evidence, completed resolution or handoff. It preserves the original local draft, prior remote evidence, pending deletes and operations without pushing to the cloud, settling a queue entry or advancing a pull cursor.
+
 ## Project links during startup
 
 A matching project-manifest watermark can reuse local catalog entries for startup. A partial local catalog cannot establish that a project is missing. Opening an unresolved project link requests the owner-scoped catalog in the background. The app keeps the link while the result is pending and can reject a missing project after a complete catalog read for the current session.

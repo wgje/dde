@@ -692,6 +692,10 @@ export class DemoDashboardMemoryService {
     return false;
   }
   async resolveConflictWithPlan(_projectId: string): Promise<boolean> { return false; }
+  async refreshConflictSnapshot(projectId: string): Promise<{ success: boolean; conflictDetected: boolean; message: string }> {
+    if (this.conflict?.projectId !== projectId) throw new Error('Unexpected preview conflict');
+    return this.resyncActiveProject();
+  }
   async resyncActiveProject(): Promise<{ success: boolean; conflictDetected: boolean; message: string }> {
     if (this.resyncPending) return new Promise(() => undefined);
     return {

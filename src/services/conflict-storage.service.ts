@@ -17,6 +17,7 @@ import {
  * - 只存元数据就像只留路标却清理了事故现场 —— 不负责任
  */
 import { Injectable, inject, signal, computed, effect } from '@angular/core';
+import { mergeDeferredConflictSnapshots, toDeferredConflictSnapshot } from './conflict-storage-evidence.helpers';
 import { LoggerService } from './logger.service';
 import { AuthService } from './auth.service';
 import { SentryLazyLoaderService } from './sentry-lazy-loader.service';
@@ -419,6 +420,47 @@ export class ConflictStorageService {
       try { assertConflictRecordCapacity(mergedRecord); } catch { return false; }
       return this.fallbackSaveToLocalStorage(mergedRecord);
     }
+  }
+
+  /** Read-only cloud verification may replace a baseline, never a decision or the local draft. */
+  async refreshConflictRemoteSnapshot(
+    expected: ConflictRecord, remote: NonNullable<ConflictRecord['remoteProject']>, isCurrent: () => boolean,
+  ): Promise<boolean> {
+    const owner = expected.ownerUserId;
+    if (!owner || owner !== this.getCurrentOwnerUserId() || expected.projectId !== remote.id
+      || expected.localHandoff || expected.acknowledged || !isCurrent()) return false;
+    const fingerprint = createProjectConflictRecordFingerprint(expected);
+    return this.runConflictWriter(owner, async () => {
+      const db = await this.getDb();
+      if (!isCurrent()) return false;
+      return new Promise<boolean>(resolve => {
+        const tx = db.transaction([STORE_NAME], 'readwrite');
+        const store = tx.objectStore(STORE_NAME);
+        let written = false;
+        tx.oncomplete = () => resolve(written);
+        tx.onabort = tx.onerror = () => resolve(false);
+        const read = store.get(getScopedConflictId(remote.id, owner));
+        read.onsuccess = () => {
+          try {
+            const current: StoredConflictRecord | undefined = read.result;
+            // An independent fallback cannot be compared and swapped in this transaction.
+            if (!current || current.ownerUserId !== owner || current.localHandoff || current.acknowledged
+              || !isCurrent() || owner !== this.getCurrentOwnerUserId()
+              || this.readRawFallbackConflictRecord(remote.id, owner)
+              || createProjectConflictRecordFingerprint(current) !== fingerprint) return;
+            const next = { ...current, remoteProject: remote, remoteVersion: remote.version, remoteSnapshotFresh: true };
+            const previous = toDeferredConflictSnapshot(next, current);
+            if (previous) next.historicalConflictSnapshots = mergeDeferredConflictSnapshots(
+              current.historicalConflictSnapshots, previous,
+            );
+            assertConflictRecordCapacity(next);
+            store.put(next).onsuccess = () => { written = true; };
+          } catch {
+            tx.abort();
+          }
+        };
+      });
+    });
   }
 
   async reserveProjectConflictLocalHandoff(

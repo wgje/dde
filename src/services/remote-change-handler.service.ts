@@ -1,6 +1,7 @@
 /** 处理远程项目/任务变更；订阅、持久化、会话管理分别由 SyncCoordinator/UserSession 负责。 */
 import { Injectable, inject, DestroyRef } from '@angular/core';
 import { SyncCoordinatorService } from './sync-coordinator.service';
+import { projectForPull } from './project-pull-revision.helpers';
 import { ActionQueueService } from './action-queue.service';
 import { ProjectDataService, TaskSyncOperationsService } from '../core-bridge';
 import { UndoService } from './undo.service';
@@ -375,7 +376,11 @@ export class RemoteChangeHandlerService {
       this.toastService.warning('合并提示', '检测到与远程更改的冲突，已自动合并');
     }
 
-    const validated = this.syncCoordinator.validateAndRebalance(mergeResult.project);
+    const validated = projectForPull(
+      mergeBaseProject, cleanedRemoteProject, this.syncCoordinator.validateAndRebalance(mergeResult.project),
+      mergeResult.conflictCount, this.syncCoordinator.hasPendingLocalChanges()
+        || !tombstoneResult.fromRemote || tombstoneResult.localCacheOnly,
+    );
     this.projectState.updateProjects(ps => ps.map(p => p.id === projectId ? validated : p));
   }
 

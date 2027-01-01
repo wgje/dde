@@ -6,6 +6,8 @@ import { SimpleSyncService } from '../app/core/services/simple-sync.service';
 import { beforeEach, describe, expect, it, vi } from './sync-coordinator.service.spec-context';
 import type { Project, Task } from './sync-coordinator.service.spec-context';
 import { AuthService } from './auth.service';
+import { ActionQueueService } from './action-queue.service';
+import { RetryQueueService } from '../core-bridge';
 import { ChangeTrackerService } from './change-tracker.service';
 import { ConflictResolutionService } from './conflict-resolution.service';
 import { ConnectionMergeBlockedError } from '../utils/connection-merge-blocked-error';
@@ -38,7 +40,11 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
     const mockProjectSyncOpsConflictStorage = {
       saveConflict: vi.fn(),
     };
+    const actionPending = vi.fn();
+    const retryPending = vi.fn();
     const mockProjectSyncOpsProjectState = {
+      captureActiveProjectOwner: vi.fn(() => ({ projectId: 'active', generation: 1 })),
+      isActiveProjectOwnerCurrent: vi.fn(),
       activeProjectId: vi.fn(),
       activeProject: vi.fn(),
       getProjectWithCurrentData: vi.fn(),
@@ -50,6 +56,7 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
     };
     const mockProjectSyncOpsChangeTracker = {
       clearProjectFieldLocks: vi.fn(),
+      hasProjectChanges: vi.fn(() => false),
     };
     const mockProjectSyncOpsLayoutService = {
       validateAndFixTree: vi.fn((project: Project) => ({ project, issues: [] })),
@@ -80,6 +87,10 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
 
     beforeEach(() => {
       vi.clearAllMocks();
+      mockProjectSyncOpsProjectState.updateProjects.mockReset();
+      mockProjectSyncOpsProjectState.isActiveProjectOwnerCurrent.mockReturnValue(true);
+      actionPending.mockReturnValue('clear');
+      retryPending.mockReturnValue('clear');
 
       mockProjectSyncOpsAuthService.currentUserId.mockReturnValue('user-123');
       mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValue(null);
@@ -89,6 +100,8 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
       projectSyncOpsInjector = Injector.create({
         providers: [
           { provide: ProjectSyncOperationsService, useClass: ProjectSyncOperationsService },
+          { provide: ActionQueueService, useValue: { getProjectPendingWriteState: actionPending } },
+          { provide: RetryQueueService, useValue: { getProjectPendingWriteState: retryPending } },
           { provide: SimpleSyncService, useValue: mockProjectSyncOpsSyncService },
           { provide: ProjectDataService, useValue: { loadFullProject: mockProjectSyncOpsSyncService.loadSingleProject } },
           { provide: ProjectSaveFlightCoordinatorService, useValue: { save: mockProjectSyncOpsSyncService.saveProjectSmart } },
@@ -185,6 +198,155 @@ export function registerSyncCoordinatorProjectSyncOperationsSpecs(
       expect(result).toEqual({ success: true, message: '数据已是最新', conflictDetected: false });
       expect(mockProjectSyncOpsProjectState.updateProjects).toHaveBeenCalledWith(expect.any(Function), 'user-123');
       expect(mockProjectSyncOpsConflictStorage.saveConflict).not.toHaveBeenCalled();
+    });
+
+    it.each([4, 5])('does not turn a clean pull of version %i into a push on the next refresh', async version => {
+      const task = createTestTask({ id: 'task-refresh', content: 'unchanged' });
+      let local = createTestProject({ id: 'proj-repeat-refresh', version: 4, tasks: [task] });
+      const remote = {
+        ...local, version, updatedAt: '2026-12-31T12:00:00.000Z',
+        tasks: version === 4 ? [task] : [task, createTestTask({ id: 'remote-only', order: 2, rank: 2000 })],
+      };
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(local.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(local);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockImplementation(() => local);
+      mockProjectSyncOpsProjectState.updateProjects.mockImplementation((update: (ps: Project[]) => Project[]) => {
+        [local] = update([local]);
+      });
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValue(remote);
+      mockProjectSyncOpsConflictService.smartMerge.mockReturnValue({
+        project: { ...remote, version: version + 1, updatedAt: '2027-01-01T12:00:00.000Z' },
+        issues: [], conflictCount: 0,
+      });
+      const tombstones = vi.fn(async () => new Set<string>());
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await expect(projectSyncOpsService.resyncActiveProject(tombstones)).resolves.toMatchObject({ success: true });
+      }
+      expect(mockProjectSyncOpsSyncService.saveProjectSmart).not.toHaveBeenCalled();
+      expect(tombstones).toHaveBeenCalledTimes(2);
+      expect(local).toMatchObject({ version, updatedAt: remote.updatedAt, tasks: remote.tasks });
+    });
+
+    it.each([3, 4, 5])('fences same-timestamp edits during a version %i read before merge, upload or unlock', async version => {
+      const task = createTestTask({ id: 'task-edit', content: 'before' });
+      const initial = createTestProject({ id: 'proj-edit', version: 4, tasks: [task] });
+      const remote = { ...initial, version };
+      const current = { ...initial, tasks: [{ ...task, content: 'typed while offline' }] };
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(initial.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(initial);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(initial);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remote);
+      mockProjectSyncOpsConflictService.smartMerge.mockReturnValue({ project: remote, issues: [], conflictCount: 0 });
+      const result = await projectSyncOpsService.resyncActiveProject(async () => {
+        mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(current);
+        return new Set<string>();
+      });
+      expect(result.success).toBe(false);
+      expect(mockProjectSyncOpsConflictService.smartMerge).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsSyncService.saveProjectSmart).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsConflictStorage.saveConflict).not.toHaveBeenCalled();
+    });
+
+    it('does not release new field locks when a previous local save finishes late', async () => {
+      const task = createTestTask({ id: 'task-late', content: 'first edit' });
+      const local = createTestProject({ id: 'proj-late', version: 4, tasks: [task] });
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(local.id);
+      mockProjectSyncOpsProjectState.activeProject.mockReturnValue(local);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(local);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce({ ...local, version: 3 });
+      mockProjectSyncOpsSyncService.saveProjectSmart.mockImplementationOnce(async () => {
+        mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue({
+          ...local, tasks: [{ ...task, content: 'second edit' }],
+        });
+        return { success: true };
+      });
+      await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+      expect(mockProjectSyncOpsSyncService.saveProjectSmart).toHaveBeenCalledOnce();
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+    });
+
+    it('does not report a missing project when a remote read is inconclusive', async () => {
+      const local = createTestProject({ id: 'proj-unconfirmed' });
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(local.id);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(local);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(null);
+      const result = await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+      expect(result.success).toBe(false);
+      expect(result.message).not.toContain('不存在');
+      expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+      expect(mockProjectSyncOpsSyncService.saveProjectSmart).not.toHaveBeenCalled();
+    });
+
+    it('preserves a real local-only task and its proposed write revision', async () => {
+      const local = createTestProject({ id: 'proj-local-only', version: 4, tasks: [createTestTask()] });
+      const remote = { ...local, version: 5, tasks: [] };
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(local.id);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(local);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remote);
+      mockProjectSyncOpsConflictService.smartMerge.mockReturnValueOnce({
+        project: { ...local, version: 6 }, issues: [], conflictCount: 0,
+      });
+      await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+      const update = mockProjectSyncOpsProjectState.updateProjects.mock.calls[0][0];
+      expect(update([local])[0]).toMatchObject({ version: 6, tasks: local.tasks });
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+    });
+
+    it.each(['action', 'retry', 'project-switch', 'unconfirmed-deletes'])(
+      'does not publish a stale read while blocked by %s', async kind => {
+        const local = createTestProject({ id: 'proj-blocked', version: 4 });
+        const remote = { ...local, version: 5 };
+        mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(local.id);
+        mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(local);
+        mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remote);
+        mockProjectSyncOpsConflictService.smartMerge.mockReturnValue({ project: remote, issues: [], conflictCount: 0 });
+        const result = await projectSyncOpsService.resyncActiveProject(async () => {
+          if (kind === 'action') actionPending.mockReturnValue('pending');
+          if (kind === 'retry') retryPending.mockReturnValue('unknown');
+          if (kind === 'project-switch') mockProjectSyncOpsProjectState.isActiveProjectOwnerCurrent.mockReturnValue(false);
+          return kind === 'unconfirmed-deletes' ? undefined : new Set<string>();
+        });
+        expect(result.success).toBe(false);
+        expect(mockProjectSyncOpsConflictService.smartMerge).not.toHaveBeenCalled();
+        expect(mockProjectSyncOpsSyncService.saveProjectSmart).not.toHaveBeenCalled();
+        expect(mockProjectSyncOpsProjectState.updateProjects).not.toHaveBeenCalled();
+        expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+      },
+    );
+
+    it('retains a pending write intent even if its current projection already matches the cloud', async () => {
+      const local = createTestProject({ id: 'proj-dirty', version: 4, pendingSync: true });
+      const remote = { ...local, version: 5, pendingSync: false };
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(local.id);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(local);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remote);
+      mockProjectSyncOpsConflictService.smartMerge.mockReturnValueOnce({
+        project: { ...local, version: 6 }, issues: [], conflictCount: 0,
+      });
+      await projectSyncOpsService.resyncActiveProject(async () => new Set<string>());
+      const update = mockProjectSyncOpsProjectState.updateProjects.mock.calls[0][0];
+      expect(update([local])[0]).toMatchObject({ version: 6, pendingSync: true });
+      expect(mockProjectSyncOpsChangeTracker.clearProjectFieldLocks).not.toHaveBeenCalled();
+    });
+
+    it('keeps tombstone filtering even when the two original project projections look identical', async () => {
+      const task = createTestTask({ id: 'removed-at-source' });
+      const local = createTestProject({ id: 'proj-tombstones', version: 4, tasks: [task] });
+      const remote = { ...local };
+      const tombstones = new Set([task.id]);
+      mockProjectSyncOpsProjectState.activeProjectId.mockReturnValue(local.id);
+      mockProjectSyncOpsProjectState.getProjectWithCurrentData.mockReturnValue(local);
+      mockProjectSyncOpsSyncService.loadSingleProject.mockResolvedValueOnce(remote);
+      mockProjectSyncOpsConflictService.smartMerge.mockReturnValueOnce({
+        project: { ...local, tasks: [], version: 5 }, issues: ['tombstone'], conflictCount: 0,
+      });
+      await projectSyncOpsService.resyncActiveProject(async () => tombstones);
+      expect(mockProjectSyncOpsConflictService.smartMerge).toHaveBeenCalledWith(local, remote, tombstones);
+      const update = mockProjectSyncOpsProjectState.updateProjects.mock.calls[0][0];
+      expect(update([local])[0].tasks).toEqual([]);
+      expect(mockProjectSyncOpsSyncService.saveProjectSmart).not.toHaveBeenCalled();
     });
 
     it('resyncActiveProject times out and discards a late remote read', async () => {
