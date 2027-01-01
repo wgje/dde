@@ -43,6 +43,14 @@ function validate(metadata: Record<string, unknown>, currentProfile = true) {
   return validator.finish();
 }
 describe('registered current metadata extension and frozen predecessor', () => {
+  it('bounds the Kotlin property inventory independently of other arrays and historical profiles', () => {
+    const prior = current.selectOverlaySchemaProfile('222496a036aa13d43dc3cc065bf60d9b22ca7ff4eaf7d7b2d6f76d0517f75ce6');
+    const active = current.selectOverlaySchemaProfile(current.CURRENT_SCHEMA_DIGEST);
+    expect(active.schema.OVERLAY_V1_LIMITS.androidKotlinProperties).toBe(8192);
+    expect(active.schema.OVERLAY_V1_LIMITS.defaultArray).toBe(4096);
+    expect(prior.schema.OVERLAY_V1_LIMITS.androidKotlinProperties).toBeUndefined();
+  });
+
   it.each(cases)('validates exact current $relation shape with distinct identity while predecessor rejects it', metadata => {
     expect(validate(metadata).schemaDigest).toBe(current.CURRENT_SCHEMA_DIGEST);
     expect(current.CURRENT_SCHEMA_DIGEST).not.toBe(predecessor.OVERLAY_V1_SCHEMA_DIGEST);

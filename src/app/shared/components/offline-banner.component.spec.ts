@@ -93,6 +93,19 @@ describe('OfflineBannerComponent', () => {
     vi.restoreAllMocks();
   });
 
+  it('starts offline on mobile with the indicator and no toast covering the editor', () => {
+    fixture.destroy();
+    networkOnline.set(false);
+    isMobile.set(true);
+    const info = vi.mocked(TestBed.inject(ToastService).info);
+    info.mockClear();
+
+    fixture = TestBed.createComponent(OfflineBannerComponent);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="offline-indicator"]')).toBeTruthy();
+    expect(info).not.toHaveBeenCalled();
+  });
+
   it('keeps the desktop offline indicator near the safe-area top edge', () => {
     expect(component.offlineIndicatorTop()).toBe('calc(env(safe-area-inset-top, 0px) + 8px)');
   });

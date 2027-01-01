@@ -96,9 +96,11 @@ export class OfflineBannerComponent {
   private fadeOutTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
-    // 【NEW-7】首次加载时检测离线状态 — 使用平和的语气
+    // 手机首屏已有离线指示器，重复通知会挡住文本栏的创建按钮。
     if ((typeof navigator !== 'undefined' && !navigator.onLine) || !this.networkAwareness.isOnline()) {
-      this.toast.info('离线模式已启用', '您可以继续编辑，所有更改都安全地保存在本地，联网后自动同步');
+      if (!this.isMobile()) {
+        this.toast.info('离线模式已启用', '您可以继续编辑，所有更改都安全地保存在本地，联网后自动同步');
+      }
       this.showIndicator.set(true);
     }
     

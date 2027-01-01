@@ -3,6 +3,7 @@ export interface WorkspaceShellAfterViewInitHandoffReadiness {
 }
 
 export interface WorkspaceShellAfterViewInitControllerOptions {
+  isMobile?: () => boolean;
   handoffReadiness: WorkspaceShellAfterViewInitHandoffReadiness;
   flowPrewarm: {
     scheduleAggressivePrewarm(reason: string): void;
@@ -14,6 +15,8 @@ export class WorkspaceShellAfterViewInitController {
 
   initialize(): void {
     this.options.handoffReadiness.signalWorkspaceHandoffReady();
-    this.options.flowPrewarm.scheduleAggressivePrewarm('workspace-after-view-init');
+    if (!this.options.isMobile?.()) {
+      this.options.flowPrewarm.scheduleAggressivePrewarm('workspace-after-view-init');
+    }
   }
 }

@@ -19,9 +19,12 @@ describe('workspace shell lifecycle after-view-init options', () => {
       readiness: handoffReadiness,
     };
 
+    const isMobile = vi.fn(() => true);
     expect(createWorkspaceShellLifecycleAfterViewInitOptions({
+      uiState: { isMobile },
       handoffControllers,
     })).toEqual({
+      isMobile,
       handoffReadiness,
     });
   });

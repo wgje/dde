@@ -26,7 +26,6 @@ export function createWorkspaceShellNgOnInitStartupHostOptions(
     setupSidebarResize: () => options.interactionLifecycle.setupNgOnInitStage(),
     cleanupSidebarResize: () => options.interactionLifecycle.cleanupViewportStage(),
     setupActionsDocumentClick: () => undefined,
-    scheduleSessionBootstrap: () => options.authCoord.scheduleSessionBootstrap(),
     scheduleStartupFontInitialization: () =>
       options.startupLazyServices.scheduleStartupFontInitialization(),
     initializeStartupTier: () => options.startupTier.initialize(),

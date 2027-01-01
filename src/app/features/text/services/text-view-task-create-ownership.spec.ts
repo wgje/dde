@@ -249,7 +249,7 @@ describe('TextViewTaskOpsService project-owned creation', () => {
     expect(ownerFixture.listenerCount()).toBe(0);
   });
 
-  it('fences delayed scroll and focus publication by the captured owner', async () => {
+  it.each(['same', 'switch', 'return'] as const)('focuses after creation only in the same project generation (%s)', async transition => {
     vi.useFakeTimers();
     const animationFrames: FrameRequestCallback[] = [];
     vi.spyOn(window, 'requestAnimationFrame').mockImplementation(callback => {
@@ -268,12 +268,13 @@ describe('TextViewTaskOpsService project-owned creation', () => {
     hostElement.appendChild(taskCard);
     mockTaskOpsAdapter.addTask.mockResolvedValue({ ok: true, value: 'task-a' });
     await service.onCreateUnassigned();
-    ownerFixture.switchProject('project-b');
+    if (transition !== 'same') ownerFixture.switchProject('project-b');
+    if (transition === 'return') ownerFixture.switchProject('project-a');
     while (animationFrames.length > 0) animationFrames.shift()!(0);
+    expect(scrollIntoView).toHaveBeenCalledTimes(transition === 'same' ? 1 : 0);
+    expect(focus).toHaveBeenCalledTimes(transition === 'same' ? 1 : 0);
     vi.runAllTimers();
-
-    expect(scrollIntoView).not.toHaveBeenCalled();
-    expect(focus).not.toHaveBeenCalled();
+    expect(focus).toHaveBeenCalledTimes(transition === 'same' ? 1 : 0);
   });
 
   it('cancels scheduled animation work and prevents post-destroy side effects', () => {

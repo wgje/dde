@@ -47,6 +47,10 @@
       "test": "src/app/dev-preview/demo-controls-preview.component.spec.ts",
       "scenario": { "widget": "controls", "state": "reset-password" }
     },
+    "app-offline-banner": {
+      "test": "src/app/dev-preview/demo-feedback-preview.component.spec.ts",
+      "scenario": { "widget": "feedback", "state": "mobile-offline-startup" }
+    },
     "app-toast-container": {
       "test": "src/app/dev-preview/demo-startup-hint-overlay-preview.component.spec.ts",
       "scenario": {

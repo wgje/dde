@@ -5,6 +5,8 @@ import type { ParkingNotice, Task } from '../../models';
 import { SyncStatusComponent } from '../shared/components/sync-status.component';
 import { SyncQueueStatusProjectionService } from '../shared/components/sync-queue-status-projection.service';
 import { ToastContainerComponent } from '../shared/components/toast-container.component';
+import { OfflineBannerComponent } from '../shared/components/offline-banner.component';
+import { NetworkAwarenessService } from '../../services/network-awareness.service';
 import { PwaInstallPromptBannerComponent } from '../shared/components/pwa-install-prompt-banner.component';
 import { ParkingNoticeComponent } from '../features/parking/parking-notice.component';
 import { ActionQueueService } from '../../services/action-queue.service';
@@ -41,6 +43,7 @@ export class DemoFeedbackMemory {
   readonly messages = signal<ToastMessage[]>([]);
   readonly hasMessages = computed(() => this.messages().length > 0);
   readonly isMobile = signal(false);
+  readonly isOnline = computed(() => this.syncState().isOnline);
   readonly result = signal('');
   readonly promptVisible = signal(true);
   readonly activeNotice = signal<ParkingNotice | null>(null);
@@ -117,6 +120,8 @@ export class DemoFeedbackMemory {
   }
 
   reset(state: string): void {
+    const offlineStartup = state === 'mobile-offline-startup';
+    this.isMobile.set(offlineStartup);
     const isExpired = state === 'sync-expired';
     const isPaused = state === 'sync-paused';
     const isUpgradeRequired = state === 'sync-upgrade-required';
@@ -129,7 +134,7 @@ export class DemoFeedbackMemory {
     this.promptVisible.set(state === 'pwa');
     this.accountId.set(isExpired || isPaused || isUpgradeRequired || state === 'sync-restored' || isRawInspectState ? 'preview-user' : null);
     this.syncState.set({
-      isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null as string | null,
+      isOnline: !offlineStartup, isSyncing: false, syncError: null, backgroundSyncNotice: null as string | null,
       cloudSyncPausedReason: isUpgradeRequired ? 'upgrade-required' : isPaused ? 'no-session' : null, sessionExpired: isExpired,
       offlineMode: false, pendingCount: 0, lastSyncTime: null,
     });
@@ -268,11 +273,12 @@ export class DemoFeedbackMemory {
 export const DEMO_FEEDBACK_PROVIDERS = [DemoFeedbackMemory,SyncQueueStatusProjectionService,...[ActionQueueService,SyncStateService,SyncCoordinatorService,ProjectStateService,AuthService,ConflictStorageService,RetryQueueService,ToastService,LoggerService,UiStateService,PwaInstallPromptService,ParkingService,SimpleReminderService,GateService,DisasterBackupService,AppLifecycleReloadCoordinator].map(provide=>({provide,useExisting:DemoFeedbackMemory}))];
 
 @Component({selector:'app-demo-feedback-preview',standalone:true,changeDetection:ChangeDetectionStrategy.OnPush,
- imports:[SyncStatusComponent,ToastContainerComponent,PwaInstallPromptBannerComponent,ParkingNoticeComponent],
- providers:DEMO_FEEDBACK_PROVIDERS,
+ imports:[SyncStatusComponent,ToastContainerComponent,OfflineBannerComponent,PwaInstallPromptBannerComponent,ParkingNoticeComponent],
+ providers:[...DEMO_FEEDBACK_PROVIDERS, { provide: NetworkAwarenessService, useExisting: DemoFeedbackMemory }],
  template:`<section class="feedback" data-testid="demo-feedback-preview">
  @switch(state()){@case('sync'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-failures'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-cleared'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-restored'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-expired'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-paused'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-upgrade-required'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-frozen'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-review-embedded'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('mobile-sync-review'){<div style="width:390px;max-width:100%"><app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" [sidebarSummary]="true" /></div>}@case('sync-review'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-panel-result'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-raw-inspect'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-raw-inspect-result'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-exported'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-compact'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [compact]="true" />}
  @case('pwa'){<app-pwa-install-prompt-banner top="24px" />}@case('parking-reminder'){<app-parking-notice />}@case('parking-eviction'){<app-parking-notice />}
+ @case('mobile-offline-startup'){<app-offline-banner /><app-toast-container />}
  @default{<app-toast-container />}}
  </section><p role="status">{{memory.result()}}</p>`,styles:[`:host{display:block;min-width:0}.feedback{position:relative;transform:translateZ(0);min-height:300px;padding:16px;border:1px solid #d6d3d1;border-radius:12px}p{font-size:12px;margin-top:10px}`]})
 export class DemoFeedbackPreviewComponent implements AfterViewInit {

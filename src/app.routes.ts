@@ -1,5 +1,5 @@
 import { inject, Injector, runInInjectionContext } from '@angular/core';
-import { CanActivateFn, CanDeactivateFn, Routes, UrlMatcher } from '@angular/router';
+import { CanActivateFn, CanDeactivateFn, Router, Routes, UrlMatcher } from '@angular/router';
 import { firstValueFrom, isObservable } from 'rxjs';
 import { environment } from './environments/environment';
 import { ProjectShellComponent } from './app/core/shell/project-shell.component';
@@ -118,18 +118,30 @@ export const requireAuthThenRestoreFenceGuardLazy: CanActivateFn = async (route,
 export const projectExistsGuardLazy: CanActivateFn = async (route, state) => {
   // 关键：在 await 之前捕获注入上下文，否则 async 恢复后 inject() 会抛 NG0203
   const injector = inject(Injector);
+  const router = inject(Router);
+  const navigation = router.getCurrentNavigation();
+  // Cancelling the first deep link would leave an empty router outlet. Only
+  // redirect the original navigation, never a later route or a mounted editor.
+  const isInitial = () => navigation && !navigation.previousNavigation
+    && router.getCurrentNavigation()?.id === navigation.id;
+  const reject = () => isInitial() ? router.parseUrl('/projects') : false;
+  let recoveryCleared = false;
   try {
     const restoreFence = await runRestoreFence(injector);
-    if (restoreFence.status !== 'CLEAR') return false;
+    if (restoreFence.status !== 'CLEAR') {
+      if (isInitial()) window.dispatchEvent(new Event('nanoflow:restore-blocked'));
+      return false;
+    }
+    recoveryCleared = true;
 
     const module = await loadProjectGuardModule();
     const result = runInInjectionContext(injector, () => module.projectExistsGuard(route, state));
-    if (isObservable(result)) {
-      return firstValueFrom(result);
-    }
-    return result;
+    const decision = isObservable(result) ? await firstValueFrom(result) : await result;
+    return decision === false ? reject() : decision;
   } catch {
     // Project data must not hydrate until the restore fence can be verified.
+    if (recoveryCleared) return reject();
+    if (isInitial()) window.dispatchEvent(new Event('nanoflow:restore-blocked'));
     return false;
   }
 };

@@ -199,6 +199,7 @@ describe('workspace shell lifecycle surface', () => {
     mappedOptions.startupBootstrap.conflictHandler.cleanup();
     expect(conflictSubscription.unsubscribe).toHaveBeenCalledTimes(1);
     expect(mappedOptions.afterViewInit).toEqual({
+      isMobile: uiState.isMobile,
       handoffReadiness: handoffControllers.readiness,
     });
     expect(mappedOptions.ngOnInitStartup).toEqual(

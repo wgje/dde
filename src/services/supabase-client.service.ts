@@ -500,7 +500,11 @@ export class SupabaseClientService {
     authGeneration?: SupabaseAuthClientCandidate,
   ): Promise<Response> {
     const credentialSignInContext = this.credentialRequestSessionBinding.currentFetchContext();
-    if (isBrowserNetworkSuspendedWindow()) {
+    // A user can submit immediately after returning to the tab. Only the
+    // bound password POST can establish connectivity during the resume grace.
+    const foregroundLogin = typeof document !== 'undefined' && document.visibilityState === 'visible'
+      && this.credentialRequestSessionBinding.isActivePasswordGrant(url, options);
+    if (!foregroundLogin && isBrowserNetworkSuspendedWindow()) {
       throw createBrowserNetworkSuspendedError();
     }
     // 离线时直接拒绝，避免等待超时产生 AbortError
@@ -509,7 +513,7 @@ export class SupabaseClientService {
       throw new DOMException('Device is offline', 'NetworkError');
     }
 
-    if (this.isOfflineMode()) {
+    if (!foregroundLogin && this.isOfflineMode()) {
       // A late failure can latch the SDK offline after the browser's online
       // event. Reuse the bounded health probe so a queued request can recover
       // the connection without dispatching the held request from this layer.

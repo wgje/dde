@@ -5,7 +5,6 @@ export interface WorkspaceShellNgOnInitStartupControllerOptions {
   setupSidebarResize: () => void;
   cleanupSidebarResize?: () => void;
   setupActionsDocumentClick: () => void;
-  scheduleSessionBootstrap: () => void;
   scheduleStartupFontInitialization: () => void;
   initializeStartupTier: () => void;
   scheduleFocusModePreload: (reason: 'startup') => void;
@@ -46,7 +45,6 @@ export class WorkspaceShellNgOnInitStartupController {
       this.options.setupSidebarResize();
       this.trackRegisteredStartupListenerCleanup(this.options.cleanupSidebarResize);
       this.options.setupActionsDocumentClick();
-      this.options.scheduleSessionBootstrap();
       this.options.scheduleStartupFontInitialization();
       this.options.initializeStartupTier();
       this.options.scheduleFocusModePreload('startup');

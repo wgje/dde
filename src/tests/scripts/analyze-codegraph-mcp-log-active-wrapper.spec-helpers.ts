@@ -416,6 +416,20 @@ export function registerAnalyzeCodegraphMcpLogActiveWrapperSpecs(): void {
         codegraphServerConfigured: true,
         expectedCodegraphTarget: '@colbymchenry/codegraph@1.6.2',
       }));
+      const directLog = makeLog([
+        wrapperStartEvent('direct-worker-env', script, {
+          codegraphTarget: '@colbymchenry/codegraph@1.6.2',
+          env: configuredEnv,
+          observedEnvKeys: Object.keys(configuredEnv),
+          envObservationSchemaVersion: 1,
+        }),
+        contextResponseEvent('direct-worker-env', 'direct-worker-context'),
+      ]);
+      const direct = runAnalyzer(directLog, ['--project-root', projectRoot, '--fail-on-untrusted-direct-mcp'], {
+        NANOFLOW_CODEGRAPH_CODEX_CONFIG: undefined,
+      });
+      expect(JSON.parse(direct.stdout).codexMcpConfig.currentContextWrapperEnv.mismatchedKeys).toEqual([]);
+      expect(direct.status, direct.stderr).toBe(0);
       expect(summary.directMcpResponseEvidence).toEqual(expect.objectContaining({
         status: 'response-trusted-adapter-probe-only',
         provenance: 'adapter-fallback-or-smoke',

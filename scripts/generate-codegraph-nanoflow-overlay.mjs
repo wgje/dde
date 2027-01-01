@@ -10331,7 +10331,7 @@ function variableKind(symbol) {
 
 function canonicalGraphNode(node) {
   const keys = Object.keys(node);
-  const orders = graphSchema.nodeOrdersByKind.find(([kind]) => kind === node.kind)?.[1];
+  const orders = currentSchema.CURRENT_NODE_ORDERS.find(([kind]) => kind === node.kind)?.[1];
   const order = orders?.find(candidate => candidate.length === keys.length
     && candidate.every(key => keys.includes(key)));
   if (!order) throw new Error('codegraph-overlay-graph-node-order-missing: ' + keys.join(','));

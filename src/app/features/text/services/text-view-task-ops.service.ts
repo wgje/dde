@@ -80,6 +80,7 @@ export class TextViewTaskOpsService {
   readonly pendingTimers: ReturnType<typeof setTimeout>[] = [];
   private readonly pendingAnimationFrames = new Set<number>();
   private destroyed = false;
+  private focusRequest = 0;
   private pendingContainerClickGuardTaskId: string | null = null;
 
   /** 初始化：接收组件 signal 和 ViewChild 引用 */
@@ -355,34 +356,38 @@ export class TextViewTaskOpsService {
   }
 
   scrollToTaskAndFocus(taskId: string, inputSelector?: string): void {
-    this.scrollToTaskAndFocusWhen(taskId, inputSelector, () => !this.destroyed);
-  }
+    // The create operation releases its duplicate-click guard before the next
+    // paint. The rendered editor belongs to the project generation captured here.
+    const owner = this.projectState.captureActiveProjectOwner();
+    const request = ++this.focusRequest;
+    const priorFocus = document.activeElement;
+    let revealed = false;
+    let framesLeft = 5;
+    const focusWhenRendered = () => {
+      if (request !== this.focusRequest || !this.projectState.isActiveProjectOwnerCurrent(owner)) return;
+      if (document.activeElement !== priorFocus && document.activeElement !== document.body) return;
 
-  private scrollToTaskAndFocusWhen(
-    taskId: string,
-    inputSelector: string | undefined,
-    canPublishUi: () => boolean,
-  ): void {
-    this.ngZone.runOutsideAngular(() => {
-      this.scheduleAnimationFrame(() => {
-        if (!canPublishUi()) return;
-        this.scheduleAnimationFrame(() => {
-          if (!canPublishUi()) return;
-          const el = this.elementRef.nativeElement.querySelector(`[data-task-id="${taskId}"]`)
-            ?? this.elementRef.nativeElement.querySelector(`[data-unassigned-task="${taskId}"]`);
-          if (el) {
-            el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            if (inputSelector) {
-              const focusTimer = setTimeout(() => {
-                if (canPublishUi()) this.focusTaskInput(el, inputSelector);
-                this.removeTimer(focusTimer);
-              }, 100);
-              this.pendingTimers.push(focusTimer);
-            }
-          }
-        });
-      });
-    });
+      const row: HTMLElement | null = this.elementRef.nativeElement.querySelector(
+        `[data-task-id="${taskId}"], [data-unassigned-task="${taskId}"]`,
+      );
+      const input = inputSelector ? row?.querySelector<HTMLInputElement | HTMLTextAreaElement>(inputSelector) : null;
+      if (row && (!inputSelector || input)) {
+        row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        input?.focus({ preventScroll: true });
+        input?.select();
+        return;
+      }
+
+      if (row && !revealed && inputSelector === 'input[data-title-input]') {
+        const preview = row.querySelector<HTMLElement>('[data-title-preview-trigger]');
+        if (preview) {
+          revealed = true;
+          preview.click();
+        }
+      }
+      if (--framesLeft > 0) this.scheduleAnimationFrame(focusWhenRendered);
+    };
+    this.ngZone.runOutsideAngular(() => this.scheduleAnimationFrame(focusWhenRendered));
   }
 
   removeTimer(timer: ReturnType<typeof setTimeout>): void {
@@ -392,46 +397,6 @@ export class TextViewTaskOpsService {
     }
   }
 
-  private focusTaskInput(el: Element, inputSelector: string): void {
-    const input = el.querySelector<HTMLInputElement | HTMLTextAreaElement>(inputSelector);
-    if (input) {
-      input.focus();
-      input.select?.();
-      return;
-    }
-
-    if (inputSelector !== 'input[data-title-input]') {
-      return;
-    }
-
-    const previewTrigger = el.querySelector<HTMLElement>('[data-title-preview-trigger]');
-    if (!previewTrigger) {
-      return;
-    }
-
-    previewTrigger.click();
-
-    this.retryFocusTaskInput(el, inputSelector, 4);
-  }
-
-  private retryFocusTaskInput(el: Element, inputSelector: string, attemptsLeft: number): void {
-    const retryTimer = setTimeout(() => {
-      const revealedInput = el.querySelector<HTMLInputElement | HTMLTextAreaElement>(inputSelector);
-      if (revealedInput) {
-        revealedInput.focus();
-        revealedInput.select?.();
-        this.removeTimer(retryTimer);
-        return;
-      }
-
-      this.removeTimer(retryTimer);
-      if (attemptsLeft > 0) {
-        this.retryFocusTaskInput(el, inputSelector, attemptsLeft - 1);
-      }
-    }, 0);
-
-    this.pendingTimers.push(retryTimer);
-  }
 
   private isTaskVisibleUnderCurrentRootFilter(task: Task): boolean {
     const rootFilter = this.uiState.stageViewRootFilter();
@@ -555,7 +520,7 @@ export class TextViewTaskOpsService {
         this.toast.error('创建任务失败', getErrorMessage(result.error));
       } else {
         await this.ctx.getUnassignedRef()?.setEditingTask(result.value, true);
-        if (canPublishUi()) this.scrollToTaskAndFocusWhen(result.value, 'input', canPublishUi);
+        if (canPublishUi()) this.scrollToTaskAndFocus(result.value, 'input[data-title-input]');
       }
     });
   }
@@ -776,7 +741,7 @@ export class TextViewTaskOpsService {
       }
     }
     this.ctx.selectedTaskId.set(taskId);
-    this.scrollToTaskAndFocusWhen(taskId, 'input[data-title-input]', canPublishUi);
+    if (canPublishUi()) this.scrollToTaskAndFocus(taskId, 'input[data-title-input]');
   }
 
   displayStageForTask(taskId: string, fallback: number | null): number | null {

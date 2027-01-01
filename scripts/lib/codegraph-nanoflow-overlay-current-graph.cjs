@@ -3,6 +3,7 @@ const crypto = require('node:crypto');
 const predecessor = require('./codegraph-nanoflow-overlay-v1-schema-graph.cjs');
 const EXTENSION_ID = 'nanoflow-current-metadata/2';
 const NODE_METADATA_ORDERS = Object.freeze([
+  ['@none:route', [['framework', 'path', 'pathMatch']]],
   ['route-target', [['relation', 'framework', 'path']]],
   ['migration-constraint-validation', [['relation', 'table']]],
   ['migration-constraint', [
@@ -19,6 +20,14 @@ function canonical(value) {
 }
 function freeze(value) { if (value && typeof value === 'object') { for (const child of Object.values(value)) freeze(child); Object.freeze(value); } return value; }
 const descriptor = JSON.parse(JSON.stringify(predecessor));
+// A documented generic callable property may have no standalone returnType.
+const genericMethod = [
+  'id', 'kind', 'name', 'qualifiedName', 'filePath', 'language',
+  'startLine', 'endLine', 'startColumn', 'endColumn',
+  'docstring', 'signature', 'typeParameters', 'updatedAt',
+];
+descriptor.nodeOrdersByKind.find(([kind]) => kind === 'method')[1].push(genericMethod);
+descriptor.objectRules.find(([name]) => name === 'graph.nodes[]')[2].push(genericMethod);
 for (const [relation, orders] of NODE_METADATA_ORDERS) {
   const row = descriptor.nodeMetadataOrders.find(([name]) => name === relation);
   if (row) row[1].push(...orders); else descriptor.nodeMetadataOrders.push([relation, orders]);
@@ -26,6 +35,7 @@ for (const [relation, orders] of NODE_METADATA_ORDERS) {
   for (const order of orders) if (!objectRule[2].some(existing => JSON.stringify(existing) === JSON.stringify(order))) objectRule[2].push(order);
 }
 const EDGE_METADATA_ORDERS = [
+  ['angular-route-guard', [['relation', 'guardKind']]],
   ['migration-constraint', [
     ['relation', 'constraintName', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onDeleteColumns', 'notValid'],
     ['relation', 'constraintName', 'table', 'constraintType', 'constraintSource', 'columns', 'referencedTable', 'referencedColumns', 'onDelete', 'onDeleteColumns', 'onUpdate', 'notValid'],

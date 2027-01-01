@@ -12,6 +12,8 @@
 
 const fs = require('fs');
 const path = require('path');
+const esbuild = require('esbuild');
+const { BOOTSTRAP_ENTRIES, readBuildOutputs } = require('./patch-ngsw-html-hashes.cjs');
 
 const DEFAULT_DIST_DIR = path.join(__dirname, '..', 'dist', 'browser');
 const DEFAULT_INDEX_HTML = path.join(DEFAULT_DIST_DIR, 'index.html');
@@ -115,7 +117,8 @@ function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
     quiet = false,
   } = options;
 
-  if (excludedPatterns.some((pattern) => pattern.test(file)) && !isEagerHomeRouteChunk(file, distDir)) {
+  const isHomeRoute = isEagerHomeRouteChunk(file, distDir, options.outputs);
+  if (excludedPatterns.some((pattern) => pattern.test(file)) && !isHomeRoute) {
     return true;
   }
 
@@ -124,11 +127,11 @@ function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
     return true;
   }
 
-  const head = fs.readFileSync(filepath, 'utf8').slice(0, 65536);
-  if (isEagerHomeRouteChunk(file, distDir)) {
+  if (isHomeRoute) {
     return false;
   }
 
+  const head = fs.readFileSync(filepath, 'utf8').slice(0, 65536);
   const contentExcluded = excludedContentMarkers.some((marker) =>
     head.toLowerCase().includes(marker.toLowerCase()),
   );
@@ -140,25 +143,12 @@ function isExcludedChunk(file, distDir = DEFAULT_DIST_DIR, options = {}) {
   return contentExcluded;
 }
 
-function isEagerHomeRouteChunk(file, distDir = DEFAULT_DIST_DIR) {
-  const statsPath = path.join(distDir, '..', 'stats.json');
-  if (fs.existsSync(statsPath)) {
-    try {
-      const outputs = JSON.parse(fs.readFileSync(statsPath, 'utf8')).outputs || {};
-      const output = outputs[file];
-      if (output) {
-        const inputs = Object.keys(output.inputs || {});
-        return inputs.some((input) => input.endsWith('src/app.routes.ts'))
-          && inputs.some((input) => input.includes('workspace-shell.component.ts'))
-          && inputs.some((input) => input.includes('project-shell.component.ts'))
-          && !inputs.some(input => EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS.some(pattern => pattern.test(input)));
-      }
-    } catch {
-      // Fall back to generated chunk markers below.
-    }
-  }
-
-  return false;
+function isEagerHomeRouteChunk(file, distDir = DEFAULT_DIST_DIR, outputs = readBuildOutputs(distDir)) {
+  const inputs = Object.keys(outputs?.[file]?.inputs || {});
+  return inputs.some(input => input.endsWith('src/app.routes.ts'))
+    && inputs.some(input => input.includes('workspace-shell.component.ts'))
+    && inputs.some(input => input.includes('project-shell.component.ts'))
+    && !inputs.some(input => EAGER_HOME_ROUTE_FORBIDDEN_INPUT_PATTERNS.some(pattern => pattern.test(input)));
 }
 
 function traceCriticalChunks(mainFile, maxDepth, distDir = DEFAULT_DIST_DIR, options = {}) {
@@ -180,7 +170,12 @@ function traceCriticalChunks(mainFile, maxDepth, distDir = DEFAULT_DIST_DIR, opt
       });
     }
 
-    const imports = getChunkImports(file, distDir);
+    const outputs = options.outputs;
+    const imports = outputs?.[file]
+      ? (outputs[file].imports || []).filter(item => !item.external && (item.kind === 'import-statement'
+          || (file === mainFile && BOOTSTRAP_ENTRIES.has(outputs[item.path]?.entryPoint))))
+        .map(item => item.path)
+      : getChunkImports(file, distDir);
     for (const importedFile of imports) {
       if (!visited.has(importedFile)) {
         queue.push({ file: importedFile, depth: depth + 1 });
@@ -246,7 +241,12 @@ function injectModulePreloads(html, modules, options = {}) {
   ${links}
 `;
 
-  return html.replace('</head>', `${snippet}</head>`);
+  // Discover the entry as soon as the origin and authentication gates have run.
+  const marker = '<meta http-equiv="Content-Security-Policy"';
+  const start = html.indexOf(marker);
+  const end = start < 0 ? -1 : html.indexOf('>', start);
+  if (end < 0) return html.replace('</head>', () => snippet + '</head>');
+  return html.slice(0, end + 1) + snippet + html.slice(end + 1);
 }
 
 function findMainFile(distDir = DEFAULT_DIST_DIR) {
@@ -255,6 +255,17 @@ function findMainFile(distDir = DEFAULT_DIST_DIR) {
 
 function findPolyfillsFile(distDir = DEFAULT_DIST_DIR) {
   return fs.readdirSync(distDir).find((file) => /^polyfills-.*\.js$/.test(file)) || null;
+}
+
+function inlineAuthAuthority(html, distDir) {
+  const asset = 'assets/auth-canonical-storage-bootstrap-v1.js';
+  const reference = '<script src="/' + asset + '"></script>';
+  if (!html.includes(reference)) return html;
+  const source = fs.readFileSync(path.join(distDir, asset), 'utf8');
+  const { code } = esbuild.transformSync(source, { minify: true, charset: 'utf8' });
+  if (!code.trim() || /<\/script\b/i.test(code)) throw new Error('Invalid startup authority script');
+  // Keep the original execution position so callback scrubbing still precedes all resource hints.
+  return html.replace(reference, () => '<script>' + code + '</script>');
 }
 
 function processModulePreload(options = {}) {
@@ -277,19 +288,20 @@ function processModulePreload(options = {}) {
     return { strictMode: parseStrictMode(html), removedCount, selected: [], processedHtmls: [] };
   }
 
-  const allChunks = traceCriticalChunks(mainFile, maxTraceDepth, distDir, { quiet });
+  const outputs = readBuildOutputs(distDir);
+  const allChunks = traceCriticalChunks(mainFile, maxTraceDepth, distDir, { quiet, outputs });
   const selected = selectCriticalChunks(
     allChunks,
     maxCriticalPreloads,
     maxChunkBytes,
-    file => isEagerHomeRouteChunk(file, distDir)
+    file => isEagerHomeRouteChunk(file, distDir, outputs)
       && fs.statSync(path.join(distDir, file)).size <= MAX_EAGER_HOME_ROUTE_CHUNK_BYTES,
   );
   const processedHtmls = [];
 
   for (const htmlFile of resolveHtmlFiles(distDir, htmlFiles)) {
     const htmlPath = path.join(distDir, htmlFile);
-    const html = readBuiltHtml(htmlPath);
+    const html = inlineAuthAuthority(readBuiltHtml(htmlPath), distDir);
     const strictMode = parseStrictMode(html);
     const { cleanedHtml, removedCount } = removeAllModulePreload(html);
     const entryModules = extractEntryModules(cleanedHtml, { mainFile, polyfillsFile });

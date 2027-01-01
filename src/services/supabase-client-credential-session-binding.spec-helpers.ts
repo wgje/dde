@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { SupabaseClientService } from './supabase-client.service';
+import { ensureBrowserNetworkSuspensionTracking } from '../utils/browser-network-suspension';
 import {
   confirmationResponse,
   createSignupSession,
@@ -222,6 +223,47 @@ export function registerSupabaseClientCredentialSessionBindingSpecs(
       );
       return { bundle, clients, compareAndSwap, readBundle, signUp };
     }
+
+    it('sends a foreground password submission once during resume grace and keeps background traffic paused', async () => {
+      const { credentialClient, clientFetch } = await initializeClient();
+      const tokenUrl = 'https://example.supabase.co/auth/v1/token?grant_type=password';
+      context.fetchSpy.mockResolvedValue(passwordResponse('token-resume'));
+      context.authClientMock.auth.signInWithPassword.mockImplementation(async () => {
+        const response = await clientFetch(tokenUrl, { method: 'POST' });
+        await response.json();
+        expect(credentialClient.consumeCredentialRequestIdForAccessToken('token-resume')?.requestId)
+          .toBe('credential-resume');
+        return { data: {}, error: null };
+      });
+      // Install the same lifecycle listener used on the first real client request.
+      ensureBrowserNetworkSuspensionTracking();
+      document.dispatchEvent(new Event('visibilitychange'));
+      const paused = { name: 'BrowserNetworkSuspendedError' };
+      await expect(clientFetch(tokenUrl, { method: 'POST' })).rejects.toMatchObject(paused);
+      await expect(credentialClient.signInWithPassword('user@example.com', 'test', 'credential-resume'))
+        .resolves.toMatchObject({ error: null });
+      await expect(clientFetch('https://example.supabase.co/rest/v1/projects', {})).rejects.toMatchObject(paused);
+      expect(context.fetchSpy).toHaveBeenCalledOnce();
+    });
+
+    it.each(['hidden', 'offline', 'refresh', 'foreign'] as const)(
+      'keeps the network hold for %s requests even during password sign-in', async reason => {
+        const { credentialClient, clientFetch } = await initializeClient();
+        ensureBrowserNetworkSuspensionTracking();
+        document.dispatchEvent(new Event('visibilitychange'));
+        if (reason === 'hidden') Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true });
+        if (reason === 'offline') Object.defineProperty(navigator, 'onLine', { value: false, configurable: true });
+        const host = reason === 'foreign' ? 'other.example' : 'example.supabase.co';
+        const grant = reason === 'refresh' ? 'refresh_token' : 'password';
+        context.authClientMock.auth.signInWithPassword.mockImplementation(async () => {
+          await clientFetch('https://' + host + '/auth/v1/token?grant_type=' + grant, { method: 'POST' });
+          return { data: {}, error: null };
+        });
+        await expect(credentialClient.signInWithPassword('user@example.com', 'test', 'paused-test'))
+          .rejects.toMatchObject({ name: reason === 'offline' ? 'NetworkError' : 'BrowserNetworkSuspendedError' });
+        expect(context.fetchSpy).not.toHaveBeenCalled();
+      },
+    );
 
     it('binds the opaque request id to the exact response token before auth continuation', async () => {
       const { credentialClient, clientFetch } = await initializeClient();

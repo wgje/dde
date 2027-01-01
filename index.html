@@ -718,17 +718,18 @@
   <!-- LAUNCH_SHARED_LOADER_DISMISS_START -->
   <script>
     // 加载指示器消除逻辑
-    // WorkspaceShell.ngAfterViewInit() 会直接隐藏 #initial-loader。
-    // 此脚本仅作为兜底：Angular 完全无法启动时显示错误。
+    // Angular 完成交接前，由入口负责处理脚本加载失败和启动超时。
     (function() {
       var startTime = Date.now();
       var dismissed = false;
+      var failed = false;
       var recoveryParam = 'nanoflow-startup-recovery';
       var recoveryValue = 'bypass-worker-v1';
 
       function dismissLoader() {
         if (dismissed) return;
         dismissed = true;
+        window.removeEventListener('error', onEntryError, true);
         var loader = document.getElementById('initial-loader');
         if (loader) loader.style.display = 'none';
       }
@@ -741,20 +742,23 @@
         }
       });
 
-      // 兜底轮询 — 仅在 WorkspaceShell 真正渲染后才隐藏 loader
-      // 不能仅靠 app-root.children.length > 0 判断，因为 AppComponent 模板
-      // 只有一个空的 <div><router-outlet></div>，此时 WorkspaceShell 可能还未渲染
+      // A missing static import fails the entry before main.ts can start its watchdog.
+      function onEntryError(event) {
+        var entry = event.target;
+        if (!entry || entry.tagName !== 'SCRIPT' || entry.type !== 'module' || !entry.src) return;
+        var src = new URL(entry.src, window.location.href);
+        if (src.origin !== new URL(window.location.href).origin || !/^\/(main|polyfills)-[\w-]+\.js$/.test(src.pathname)) return;
+        recoverStartup('loader.entry_failed');
+      }
+      window.addEventListener('error', onEntryError, true);
+      window.addEventListener('nanoflow:restore-blocked', function() {
+        recoverStartup('loader.restore_blocked');
+      }, { once: true });
+
       var checkReady = function() {
-        if (dismissed || !document.getElementById('initial-loader')) return;
+        if (dismissed || failed || !document.getElementById('initial-loader')) return;
 
-        // WorkspaceShell 已渲染（router-outlet 内有实质内容）
-        var shellRoot = document.querySelector('app-workspace-shell');
-        if (shellRoot && shellRoot.children.length > 0) {
-          dismissLoader();
-          return;
-        }
-
-        // 或者 boot-stage 全局标记已就绪
+        // Shell children can still be empty route outlets or deferred placeholders.
         if (window.__NANOFLOW_BOOT_STAGE__ === 'ready' || window.__NANOFLOW_BOOT_STAGE__ === 'handoff') {
           dismissLoader();
           return;
@@ -768,35 +772,48 @@
         if (elapsed < 25000) {
           setTimeout(checkReady, 100);
         } else {
-          var currentUrl = new URL(window.location.href);
-          var recoveryAttempted = currentUrl.searchParams.get(recoveryParam) === recoveryValue;
-          window.__NANOFLOW_PUSH_STARTUP_TRACE__ && window.__NANOFLOW_PUSH_STARTUP_TRACE__('loader.handoff_timeout', {
-            elapsedMs: elapsed,
-            recoveryAttempted: recoveryAttempted,
-            lastTraceEvent: (window.__NANOFLOW_STARTUP_TRACE__ || []).slice(-1)[0]?.event || null
-          });
-          if (!recoveryAttempted && navigator.onLine) {
-            currentUrl.searchParams.set('ngsw-bypass', '');
-            currentUrl.searchParams.set(recoveryParam, recoveryValue);
-            window.__NANOFLOW_PUSH_STARTUP_TRACE__ && window.__NANOFLOW_PUSH_STARTUP_TRACE__('loader.worker_bypass', {
-              elapsedMs: elapsed
-            });
-            window.location.replace(currentUrl.href);
-            return;
-          }
-
-          // 超时 - 显示错误
-          var loader = document.getElementById('initial-loader');
-          if (loader) {
-            loader.innerHTML = '<div style="text-align:center;padding:2rem;">' +
-              '<h2 style="color:#dc2626;">加载超时</h2>' +
-              '<p style="color:inherit;margin:1rem 0;">请检查网络后重试。</p>' +
-              '<div style="display:flex;gap:0.5rem;justify-content:center;margin-top:1rem;flex-wrap:wrap;">' +
-              '<button onclick="location.reload()" style="min-height:48px;padding:0.5rem 1rem;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">重试</button>' +
-              '</div></div>';
-          }
+          recoverStartup('loader.handoff_timeout');
         }
       };
+
+      function recoverStartup(reason) {
+        if (dismissed || failed) return;
+        failed = true;
+        window.removeEventListener('error', onEntryError, true);
+        var currentUrl = new URL(window.location.href);
+        var recoveryAttempted = currentUrl.searchParams.get(recoveryParam) === recoveryValue;
+        var elapsed = Date.now() - startTime;
+        var sensitive = window.__NANOFLOW_AUTH_CALLBACK_CAPTURE__?.blocked ||
+          /(?:auth\/callback|reset-password|widgetBootstrap|access_token=|refresh_token=)/i.test(currentUrl.href);
+        window.__NANOFLOW_PUSH_STARTUP_TRACE__ && window.__NANOFLOW_PUSH_STARTUP_TRACE__(reason, {
+          elapsedMs: elapsed,
+          recoveryAttempted: recoveryAttempted,
+          lastTraceEvent: (window.__NANOFLOW_STARTUP_TRACE__ || []).slice(-1)[0]?.event || null
+        });
+        var restoreBlocked = reason === 'loader.restore_blocked';
+        if (!restoreBlocked && !recoveryAttempted && navigator.onLine && !sensitive) {
+          currentUrl.searchParams.set('ngsw-bypass', '');
+          currentUrl.searchParams.set(recoveryParam, recoveryValue);
+          window.__NANOFLOW_PUSH_STARTUP_TRACE__ && window.__NANOFLOW_PUSH_STARTUP_TRACE__('loader.worker_bypass', {
+            elapsedMs: elapsed
+          });
+          window.location.replace(currentUrl.href);
+          return;
+        }
+
+        // 超时 - 显示错误
+        var loader = document.getElementById('initial-loader');
+        if (loader) {
+          var title = reason === 'loader.handoff_timeout' ? '加载超时' : '加载失败';
+          var message = restoreBlocked ? '暂时无法确认本地恢复状态，请重试。' : '请检查网络后重试。';
+          loader.innerHTML = '<div style="text-align:center;padding:2rem;">' +
+            '<h2 style="color:#dc2626;">' + title + '</h2>' +
+            '<p style="color:inherit;margin:1rem 0;">' + message + '</p>' +
+            '<div style="display:flex;gap:0.5rem;justify-content:center;margin-top:1rem;flex-wrap:wrap;">' +
+            '<button onclick="location.reload()" style="min-height:48px;padding:0.5rem 1rem;background:#4f46e5;color:#fff;border:none;border-radius:6px;cursor:pointer;">重试</button>' +
+            '</div></div>';
+        }
+      }
 
       setTimeout(checkReady, 100);
     })();

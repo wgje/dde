@@ -161,6 +161,46 @@ beforeEach(() => {
 });
 
 describe('production workspace routes integration', () => {
+  it('keeps the project and workspace closed on an unresolved restore and ends the loader', async () => {
+    await createRouterFixture();
+    const blocked = vi.fn();
+    window.addEventListener('nanoflow:restore-blocked', blocked, { once: true });
+    doubles.restoreFence.run.mockRejectedValueOnce(new Error('owner unavailable'));
+    await expect(router.navigateByUrl('/projects/private/text')).resolves.toBe(false);
+    await settleUi();
+    expect(blocked).toHaveBeenCalledOnce();
+    expect(projectExistsGuardMock).not.toHaveBeenCalled();
+    expect(workspaceShellInstances).toHaveLength(0);
+    expect(projectShellInstances).toHaveLength(0);
+  });
+
+  it.each(['guard', 'module'] as const)('lands in the workspace on a cold %s rejection without opening the denied project', async reason => {
+    await createRouterFixture();
+    if (reason === 'guard') projectExistsGuardMock.mockResolvedValueOnce(false);
+    if (reason === 'module') projectExistsGuardMock.mockRejectedValueOnce(new Error('module unavailable'));
+
+    await expect(router.navigateByUrl('/projects/private/text')).resolves.toBe(true);
+    await settleUi();
+    expect(router.url).toBe('/projects');
+    expect(workspaceShellInstances).toHaveLength(1);
+    expect(projectShellInstances).toHaveLength(1);
+    expect(doubles.restoreFence.run).toHaveBeenCalledOnce();
+    expect(projectExistsGuardMock).toHaveBeenCalledOnce();
+  });
+
+  it('does not replace a later navigation when the original cold guard finishes late', async () => {
+    await createRouterFixture();
+    let rejectFirst!: (value: boolean) => void;
+    projectExistsGuardMock.mockReturnValueOnce(new Promise<boolean>(resolve => { rejectFirst = resolve; }));
+    const first = router.navigateByUrl('/projects/first/text');
+    await vi.waitFor(() => expect(projectExistsGuardMock).toHaveBeenCalledOnce());
+    await expect(router.navigateByUrl('/projects/second/text')).resolves.toBe(true);
+    rejectFirst(false);
+    await expect(first).resolves.toBe(false);
+    await settleUi();
+    expect(router.url).toBe('/projects/second/text');
+  });
+
   it('activates / and /projects and keeps WorkspaceShell alive when opening a deep link', async () => {
     await createRouterFixture();
 

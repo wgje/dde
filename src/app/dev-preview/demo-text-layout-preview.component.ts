@@ -1,4 +1,6 @@
-import { AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, Component, ElementRef, Injectable, Input, OnChanges, ViewChild, computed, inject, signal } from '@angular/core';
+import { AfterViewInit, ChangeDetectionStrategy, ChangeDetectorRef, Component, DestroyRef, ElementRef, EventEmitter, Injectable, Input, OnChanges, ViewChild, computed, inject, signal } from '@angular/core';
+import { TextViewTaskOpsService } from '../features/text/services/text-view-task-ops.service';
+import { TextViewDragDropService } from '../features/text/services/text-view-drag-drop.service';
 import { TextViewHeaderComponent } from '../features/text/components/text-view-header.component';
 import { TextUnfinishedComponent } from '../features/text/components/text-unfinished.component';
 import { TextUnassignedComponent } from '../features/text/components/text-unassigned.component';
@@ -92,7 +94,8 @@ class TextLayoutPreviewMemory {
   changeDetection: ChangeDetectionStrategy.OnPush,
   imports: [TextViewHeaderComponent, TextUnfinishedComponent, TextUnassignedComponent, TextStagesComponent, TextDeleteDialogComponent],
   providers: [
-    ...DEMO_TASK_PREVIEW_PROVIDERS, TextLayoutPreviewMemory,
+    ...DEMO_TASK_PREVIEW_PROVIDERS, TextLayoutPreviewMemory, TextViewTaskOpsService,
+    { provide: TextViewDragDropService, useValue: {} },
     { provide: UiStateService, useFactory: () => {
       const memory = inject(TextLayoutPreviewMemory);
       return { markEditing: () => {}, isTextSidebarVisible: () => true,
@@ -115,6 +118,12 @@ class TextLayoutPreviewMemory {
     { provide: TaskOperationAdapterService, useFactory: () => {
       const memory = inject(TextLayoutPreviewMemory); const source = memory.source;
       return {
+        addTaskForUiOwner: async () => {
+          const order = source.additionalTasks().length + 2;
+          const task = { ...createDemoTask('active'), title: '新任务', content: '', stage: null, displayId: '?', order, rank: order };
+          source.additionalTasks.update(tasks => [...tasks, task]);
+          return { ok: true, value: task.id };
+        },
         updateTaskStatus: (id: string, status: Task['status']) => source.setStatus(id, status),
         updateTaskTitle: (id: string, title: string) => source.patch(id, { title }),
         updateTaskContent: (id: string, content: string) => source.patch(id, { content }),
@@ -140,7 +149,7 @@ class TextLayoutPreviewMemory {
         [selected]="memory.scopeFilter()" [label]="scopeLabel()" (openChange)="scopeOpen.set($event)" (scopeChange)="memory.scopeFilter.set($event)" />
       <div class="text-layout-content" (click)="onBlankClick($event)">
         <app-text-unfinished [isMobile]="isMobile" (jumpToTask)="selectedTaskId.set($event)" />
-        <app-text-unassigned [isMobile]="isMobile" (createUnassigned)="createUnassigned()" (taskClick)="memory.source.message.set('已选择待分配任务：' + $event.title)" />
+        <app-text-unassigned [isMobile]="isMobile" (createUnassigned)="ops.onCreateUnassigned()" (taskClick)="memory.source.message.set('已选择待分配任务：' + $event.title)" />
         <app-text-stages [isMobile]="isMobile" [userId]="memory.source.userId" [projectId]="memory.source.projectId"
           [selectedTaskId]="selectedTaskId()" (taskSelect)="selectTask($event)"
           (addSibling)="memory.source.addRelative($event, false)" (addChild)="memory.source.addRelative($event, true)"
@@ -164,6 +173,9 @@ class TextLayoutPreviewMemory {
 export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit {
   @Input() state = 'default';
   @ViewChild(TextStagesComponent) private stages?: TextStagesComponent;
+  @ViewChild(TextUnassignedComponent) private unassigned?: TextUnassignedComponent;
+  readonly ops = inject(TextViewTaskOpsService);
+  private readonly destroyRef = inject(DestroyRef);
   readonly memory = inject(TextLayoutPreviewMemory);
   readonly selectedTaskId = signal<string | null>(null);
   readonly pendingDelete = signal<Task | null>(null);
@@ -214,7 +226,21 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
     this.deletePending.set(this.state === 'delete-pending');
   }
   ngAfterViewInit(): void {
+    this.ops.init({
+      selectedTaskId: this.selectedTaskId,
+      deleteConfirmTask: this.pendingDelete,
+      deleteKeepChildren: signal(false),
+      focusFlowNode: new EventEmitter<string>(),
+      isMobile: signal(this.isMobile),
+      getStagesRef: () => this.stages,
+      getUnassignedRef: () => this.unassigned,
+    });
+    this.destroyRef.onDestroy(() => this.ops.destroy());
     queueMicrotask(() => {
+      if (this.state === 'mobile-unassigned-ready') {
+        const draft = this.memory.allTasks().find(task => task.stage === null);
+        if (draft) void this.unassigned?.setEditingTask(draft.id, true);
+      }
       this.stages?.collapsedStages.set(new Set(this.state === 'mobile-collapsed' ? [1, 2, 3, 4] : this.state === 'mobile-stage-open' ? [2, 3, 4] : []));
       this.changeDetector.detectChanges();
       if (!this.editing) return;
@@ -239,9 +265,6 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
   }
 
   selectTask(task: Task): void { if (!task?.id) return; this.selectedTaskId.set(this.selectedTaskId() === task.id ? null : task.id); }
-  createUnassigned(): void {
-    this.memory.source.additionalTasks.update(tasks => [...tasks, { ...createDemoTask('active'), title: '刚记下的新想法', content: '', stage: null, displayId: '?', order: tasks.length + 2, rank: tasks.length + 2 }]);
-  }
   removeTask(id: string): void {
     if (id === this.memory.source.task().id) {
       const [replacement, ...remaining] = this.memory.source.additionalTasks();

@@ -15,6 +15,36 @@ export function registerUserSessionSnapshotPrehydrateSpecs(
 
   // ====== 快照预填充测试 ======
   describe('prehydrateFromSnapshot', () => {
+    it('匿名启动时不把上次的本地项目提示当成当前可编辑项目', () => {
+      const oldProject = context.createProject({ id: crypto.randomUUID() });
+      localStorage.setItem('nanoflow.launch-snapshot.v2', JSON.stringify({
+        version: 2,
+        userId: AUTH_CONFIG.LOCAL_MODE_USER_ID,
+        activeProjectId: oldProject.id,
+        projects: [{ id: oldProject.id, name: oldProject.name }],
+      }));
+
+      expect(context.service.prehydrateFromSnapshot()).toBe(false);
+      expect(context.mockProjectState['setActiveProjectId']).not.toHaveBeenCalled();
+      expect(context.mockProjectState['setProjectsMetadataOnly']).not.toHaveBeenCalled();
+      expect(context.service.canAuthoritativelyRejectProjectRoute()).toBe(false);
+    });
+
+    it('重复预热不会把只含启动元数据的项目目录提升为已确认', () => {
+      const project = context.createProject({ id: crypto.randomUUID() });
+      context.userIdSignal.set('same-owner');
+      localStorage.setItem('nanoflow.launch-snapshot.v2', JSON.stringify({
+        version: 2,
+        userId: 'same-owner',
+        activeProjectId: project.id,
+        projects: [{ id: project.id, name: project.name }],
+      }));
+      expect(context.service.prehydrateFromSnapshot()).toBe(true);
+      expect(context.service.prehydrateFromSnapshot()).toBe(true);
+      expect(context.service.startupProjectCatalogStage()).toBe('partial');
+      expect(context.service.trustedPrehydratedSnapshotVisible()).toBe(true);
+    });
+
     it('Store 为空时应从全局快照预填充项目元数据但不 materialize recentTasks', () => {
       (context.mockProjectState['projects'] as ReturnType<typeof vi.fn>).mockReturnValue([]);
       (context.mockAuthService['peekPersistedSessionIdentity'] as ReturnType<typeof vi.fn>).mockReturnValue({

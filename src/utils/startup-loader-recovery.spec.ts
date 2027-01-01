@@ -11,6 +11,7 @@ interface LoaderHarness {
     getElementById: MockFunction;
     querySelector: MockFunction;
   };
+  dispatchWindowEvent: (type: string, event?: Event) => void;
   getPendingTimer: () => (() => void) | null;
   getLoader: () => { innerHTML: string; style: { display: string } };
   location: { href: string; replace: MockFunction };
@@ -50,6 +51,9 @@ function createHarness(href: string, online = true): LoaderHarness {
     __NANOFLOW_STARTUP_TRACE__: [],
     location,
     addEventListener: vi.fn((type: string, listener: EventListener) => listeners.set(type, listener as (event: Event) => void)),
+    removeEventListener: vi.fn((type: string, listener: EventListener) => {
+      if (listeners.get(type) === listener) listeners.delete(type);
+    }),
   };
   const context = vm.createContext({
     URL,
@@ -69,6 +73,10 @@ vm.runInContext(script!, context);
 
   return {
     document,
+    dispatchWindowEvent(type, event) {
+      const listener = listeners.get(type);
+      if (listener) listener(event ?? ({} as Event));
+    },
     getPendingTimer: () => timer,
     getLoader: () => loader,
     location,
@@ -89,6 +97,36 @@ describe('launch loader worker recovery', () => {
 
     expect(harness.location.replace).not.toHaveBeenCalled();
     expect(harness.getLoader().style.display).toBe('none');
+  });
+
+  it('recovers once when a stale entry module fails to load', () => {
+    const harness = createHarness('https://nanoflow.pages.dev/app?keep=1#/projects/p/text?taskId=t');
+    const entryError = {
+      target: { tagName: 'SCRIPT', type: 'module', src: 'https://nanoflow.pages.dev/main-OLD.js' },
+    } as unknown as Event;
+
+    harness.dispatchWindowEvent('error', entryError);
+    harness.dispatchWindowEvent('error', entryError);
+
+    expect(harness.location.replace).toHaveBeenCalledTimes(1);
+    const recovered = new URL(harness.location.replace.mock.calls[0]?.[0] as string);
+    expect(recovered.searchParams.get('keep')).toBe('1');
+    expect(recovered.searchParams.get('ngsw-bypass')).toBe('');
+    expect(recovered.searchParams.get('nanoflow-startup-recovery')).toBe('bypass-worker-v1');
+    expect(recovered.hash).toBe('#/projects/p/text?taskId=t');
+    expect(harness.pushTrace).toHaveBeenCalledWith('loader.entry_failed', expect.any(Object));
+  });
+
+  it('does not automatically bypass an auth callback after entry failure', () => {
+    const harness = createHarness('https://nanoflow.pages.dev/?access_token=secret#/');
+    const entryError = {
+      target: { tagName: 'SCRIPT', type: 'module', src: 'https://nanoflow.pages.dev/main-OLD.js' },
+    } as unknown as Event;
+
+    harness.dispatchWindowEvent('error', entryError);
+
+    expect(harness.location.replace).not.toHaveBeenCalled();
+    expect(harness.getLoader().innerHTML).toContain('加载失败');
   });
 
   it('preserves URL state and bypasses the worker once after handoff timeout', () => {

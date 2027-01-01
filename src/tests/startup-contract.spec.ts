@@ -1,11 +1,85 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 
 const normalizeTemplateLiteralSource = (value: string | undefined): string | undefined =>
   value?.trim().replace(/\\\$\{/g, '${');
 
+function runLoader(href = 'https://example.test/?entry=shortcut#/projects/demo/text', online = true) {
+  const source = fs.readFileSync(path.join(process.cwd(), 'index.html'), 'utf8');
+  const script = source.split('<!-- LAUNCH_SHARED_LOADER_DISMISS_START -->')[1].split('<script>')[1].split('</script>')[0];
+  const listeners = new Map<string, (event: unknown) => void>();
+  const redirects: string[] = [];
+  const loader = { style: { display: 'flex' }, innerHTML: '' };
+  const timers: Array<() => void> = [];
+  const window = {
+    location: { href, replace: (next: string) => redirects.push(next) },
+    addEventListener: (name: string, handler: (event: unknown) => void) => listeners.set(name, handler),
+    removeEventListener: (name: string) => listeners.delete(name),
+  };
+  vm.runInNewContext(script, {
+    URL, window, navigator: { onLine: online, serviceWorker: { controller: {} } },
+    document: {
+      getElementById: (id: string) => id === 'initial-loader' ? loader : null,
+      querySelector: (selector: string) => selector === 'app-workspace-shell' ? { children: [{}] } : null,
+    },
+    setTimeout: (callback: () => void) => timers.push(callback),
+  });
+  return {
+    loader, redirects, tick: () => timers.shift()?.(),
+    ready: () => listeners.get('nanoflow:boot-stage')?.({ detail: { stage: 'ready' } }),
+    hold: () => listeners.get('nanoflow:restore-blocked')?.({}),
+    fail: (src: string) => listeners.get('error')?.({ target: { tagName: 'SCRIPT', type: 'module', src } }),
+  };
+}
+
 describe('startup launch contract', () => {
+  it('stops the loader on a restore hold and presents a retry without navigating', () => {
+    const harness = runLoader();
+    harness.hold();
+    harness.tick();
+    expect(harness.redirects).toHaveLength(0);
+    expect(harness.loader.innerHTML).toContain('本地恢复状态');
+    expect(harness.loader.innerHTML).toContain('重试');
+  });
+  it('recovers a missing entry dependency immediately, preserving the deep link exactly once', () => {
+    const harness = runLoader();
+    harness.fail('https://example.test/chunk-TOOLS.js');
+    harness.fail('https://other.test/main-OLD.js');
+    expect(harness.redirects).toHaveLength(0);
+    harness.fail('https://example.test/main-OLD.js');
+    harness.fail('https://example.test/polyfills-OLD.js');
+    expect(harness.redirects).toHaveLength(1);
+    const next = new URL(harness.redirects[0]);
+    expect(next.hash).toBe('#/projects/demo/text');
+    expect(next.searchParams.get('entry')).toBe('shortcut');
+    expect(next.searchParams.has('ngsw-bypass')).toBe(true);
+    const second = runLoader(next.href);
+    second.fail('https://example.test/main-OLD.js');
+    expect(second.redirects).toHaveLength(0);
+    expect(second.loader.innerHTML).toContain('重试');
+  });
+
+  it('retains a single loader until handoff and leaves a working page alone', () => {
+    const harness = runLoader();
+    harness.tick();
+    expect(harness.loader.style.display).toBe('flex');
+    harness.ready();
+    expect(harness.loader.style.display).toBe('none');
+    harness.fail('https://example.test/main-OLD.js');
+    expect(harness.redirects).toHaveLength(0);
+  });
+
+  it('does not automatically replay callbacks or navigate away from an offline startup', () => {
+    const callback = runLoader('https://example.test/#/auth/callback');
+    const offline = runLoader(undefined, false);
+    for (const harness of [callback, offline]) {
+      harness.fail('https://example.test/main-OLD.js');
+      expect(harness.redirects).toHaveLength(0);
+      expect(harness.loader.innerHTML).toContain('重试');
+    }
+  });
   it('app tsconfig should not inherit root test/build tool entries into Angular production compilation', () => {
     const tsconfigPath = path.join(process.cwd(), 'tsconfig.app.json');
     const tsconfig = JSON.parse(fs.readFileSync(tsconfigPath, 'utf8')) as {
