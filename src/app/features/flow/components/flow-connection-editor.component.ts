@@ -379,7 +379,7 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
         width: typeof window !== 'undefined' ? window.innerWidth : 1000,
         height: typeof window !== 'undefined' ? window.innerHeight : 800,
       },
-      editor: { width: 208, height: 180 },
+      editor: { width: 288, height: this.isEditMode() ? 360 : 228 },
       padding: 12,
     });
   });
@@ -422,6 +422,7 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
    */
   @HostListener('document:touchstart', ['$event'])
   onDocumentTouchStart(event: TouchEvent): void {
+    if (event.target instanceof Element && this.editorContainer?.nativeElement.contains(event.target)) return;
     this.documentInteraction.handleTouchStart(event.target);
   }
 
@@ -470,7 +471,33 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
     this.scheduleFocusInput();
   }
 
+  onFieldEscape(event: KeyboardEvent): void {
+    if (event.defaultPrevented) return;
+    if (event.isComposing || event.keyCode === 229 || event.repeat || this.isComposing()) {
+      event.stopPropagation();
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    const field = event.target;
+    if ((field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) &&
+        field.selectionStart !== field.selectionEnd) {
+      field.setSelectionRange(field.selectionEnd, field.selectionEnd);
+      return;
+    }
+    this.exitEditMode();
+    if (!this.isEditMode()) {
+      this.editorContainer?.nativeElement.querySelector<HTMLButtonElement>('.flow-connection-meta button')?.focus({ preventScroll: true });
+    }
+  }
+
   onPreviewClick(event: Event): void {
+    const selection = window.getSelection();
+    if (selection?.anchorNode && !selection.isCollapsed && event.currentTarget instanceof Element &&
+        event.currentTarget.contains(selection.anchorNode)) {
+      event.stopPropagation();
+      return;
+    }
     if (event instanceof MouseEvent && this.handlePreviewLinkClick(event)) {
       return;
     }
@@ -774,7 +801,14 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
     this.delete.emit();
   }
 
+  @HostListener('document:mouseup')
+  @HostListener('window:blur')
+  releaseTextSelection(): void {
+    this.isSelecting = false;
+  }
+
   onDragStart(event: MouseEvent | TouchEvent): void {
+    if (event.target instanceof Element && event.target.closest('button')) return;
     event.preventDefault();
     this.dragStart.emit(event);
   }
@@ -793,7 +827,8 @@ export class FlowConnectionEditorComponent implements OnInit, OnDestroy {
       }
 
       const input = this.titleInput?.nativeElement ?? this.descInput?.nativeElement;
-      if (input) {
+      const active = document.activeElement;
+      if (input && this.isEditMode() && (!active || active === document.body || active.matches('.flow-connection-meta button'))) {
         input.focus();
       }
 

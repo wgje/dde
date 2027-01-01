@@ -107,7 +107,7 @@ export class BlackBoxTextInputComponent {
    * 处理 Enter 键
    */
   onEnterKey(event: KeyboardEvent): void {
-    if (event.isComposing) {
+    if (event.isComposing || event.keyCode === 229 || event.repeat) {
       return;
     }
 

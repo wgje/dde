@@ -57,6 +57,8 @@ export class TextTaskEditorDraftPersistenceController {
   private readonly submittedText = new TextTaskEditorSubmittedTextController();
   readonly textSaveState = this.submittedText.saveState;
   private readonly provisional = new Map<TextTaskEditorDraftField, ProvisionalField>();
+  /** 每个文本字段最近一次提交；快速待办追加前据此等待正文保存落定。 */
+  private readonly latestTextSubmission = new Map<TextTaskEditorSubmittedField, Promise<boolean>>();
   private provisionalRevision = 0;
   private observedUserId: string | null = null;
   private userGeneration = 0;
@@ -113,7 +115,38 @@ export class TextTaskEditorDraftPersistenceController {
     return true;
   }
 
-  async submitText(
+  hasPendingTextSubmission(field: TextTaskEditorSubmittedField): boolean {
+    return this.latestTextSubmission.has(field);
+  }
+
+  /** 等待该字段最近一次提交落定；没有进行中的提交时立即返回 true。 */
+  async awaitLatestTextSubmission(field: TextTaskEditorSubmittedField): Promise<boolean> {
+    let pending = this.latestTextSubmission.get(field);
+    let saved = true;
+    while (pending) {
+      saved = await pending;
+      const next = this.latestTextSubmission.get(field);
+      if (next === pending) break;
+      pending = next;
+    }
+    return saved;
+  }
+
+  submitText(
+    field: TextTaskEditorSubmittedField,
+    taskId: string,
+    value: string,
+    submit: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const run = this.runTextSubmission(field, taskId, value, submit);
+    this.latestTextSubmission.set(field, run);
+    void run.finally(() => {
+      if (this.latestTextSubmission.get(field) === run) this.latestTextSubmission.delete(field);
+    });
+    return run;
+  }
+
+  private async runTextSubmission(
     field: TextTaskEditorSubmittedField,
     taskId: string,
     value: string,

@@ -27,6 +27,12 @@ This page summarizes the major user-facing workflows and the architecture bounda
 
 Parking owns scheduling (`expected_minutes`, `wait_minutes`, `cognitive_load`), parking/focus markers and the park action. Task sidecars project only attention, risk, resources and tags. Text and Flow render independent groups and call the same context-only summary. The split changes no schema, ID, draft persistence or sync write path; planning-only tasks must not create sidecar markers or wings. Text editor read mode keeps its context-only sidecar summary as a sibling of the parking planner; leaving edit mode must not hide attention context. Direct fixtures: `task/combined-preview` and `task/combined-mobile-preview`.
 
+## Editing across Text, Flow and Parking Dock
+
+Text keeps the selected task readable and supports entering edit mode by tapping a field. Tap or pull down the short handle, click outside the editor, or press Escape to return to reading. Escape clears a text selection first. Completing the task remains a task status action. Text places parking values beside the content and keeps the SiYuan link in a separate area.
+
+Flow has its own detail and connection editors. Parking Dock keeps its quick editor and preset controls. Their inputs share focus, selection, and scroll styling in `src/styles.css`. Task-backed planning fields in the Dock display the current task projection after session ordering. Project and source checks protect that projection, so changes made in Text, Flow or Dock agree while active countdowns and temporary entries keep their session state. The development fixture `flow/detail-linked-text` exposes the same sample task in all three views.
+
 ## Independent save acknowledgements
 
 Text/Flow planner state is aggregated from the latest request for each field, not the latest request overall. A failed field stays failed until that field is saved, a separate pending field keeps the aggregate pending, and owner/task retirement invalidates old tickets. Projection refreshes are not acknowledgements. Planner/attention draft cleanup requires a current per-field revision, including identical-value retries. The tracker carries no payloads and changes neither persistence nor queue order. Planner patches capture only requested fields at enqueue; normalization runs inside the recorder FIFO callback using the authoritative execution task. Adjacent queued edits must not restore old minutes/load or resurrect explicitly cleared values.

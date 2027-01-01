@@ -218,7 +218,7 @@
                 <input
                   class="nf-outlined-field-control radar-number-input"
                   data-testid="dock-v3-preview-expected-input"
-                  type="number"
+                  type="number" inputmode="numeric"
                   min="1"
                   [value]="entry.expectedMinutes ?? ''"
                   (change)="commitPreviewMinutes('expected', $event)"
@@ -230,7 +230,7 @@
                 <input
                   class="nf-outlined-field-control radar-number-input"
                   data-testid="dock-v3-preview-wait-input"
-                  type="number"
+                  type="number" inputmode="numeric"
                   min="0"
                   [value]="entry.waitMinutes ?? ''"
                   (change)="commitPreviewMinutes('wait', $event)"
@@ -274,7 +274,7 @@
                     <input
                       class="nf-outlined-field-control radar-number-input"
                       data-testid="dock-v3-preview-expected-input"
-                      type="number"
+                      type="number" inputmode="numeric"
                       min="1"
                       [value]="entry.expectedMinutes ?? ''"
                       (change)="commitPreviewMinutes('expected', $event)"
@@ -286,7 +286,7 @@
                     <input
                       class="nf-outlined-field-control radar-number-input"
                       data-testid="dock-v3-preview-wait-input"
-                      type="number"
+                      type="number" inputmode="numeric"
                       min="0"
                       [value]="entry.waitMinutes ?? ''"
                       (change)="commitPreviewMinutes('wait', $event)"

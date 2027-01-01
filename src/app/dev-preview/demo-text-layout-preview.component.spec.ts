@@ -90,6 +90,129 @@ describe('real responsive text-area preview', () => {
     } finally { view.destroy(); }
   });
 
+  it.each(['mobile-task-list-dark', 'mobile-task-reading-dark', 'mobile-task-editing-dark',
+    'mobile-task-completed-dark', 'mobile-task-options-dark', 'mobile-task-editing',
+    'mobile-task-planned-reading-dark', 'mobile-task-link-input-dark', 'mobile-task-reference-reading-dark',
+    'desktop-task-options', 'desktop-task-planned-reading', 'desktop-task-list', 'desktop-task-reading', 'desktop-task-editing'])('mounts task workflow %s without a durable action', async state => {
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const view = await render(state);
+    try {
+      const host = view.nativeElement as HTMLElement;
+      const card = host.querySelector('[data-testid="task-card"]')!;
+      const editing = !state.includes('-list') && !state.includes('-reading');
+      expect(card.querySelector('.text-task-card-meta')).not.toBeNull();
+      expect(!!card.querySelector('[data-drag-handle]')).toBe(state.startsWith('mobile'));
+      expect(!!card.querySelector('app-text-task-editor')).toBe(!state.includes('-list'));
+      expect(!!card.querySelector('[data-testid="task-content-editor"]')).toBe(editing);
+      expect(view.componentInstance.memory.source.task().title).toBe('阶段 1: 环境搭建');
+      if (editing) {
+        const bar = card.querySelector('.text-task-writing-header')!;
+        expect(bar.querySelector('[aria-pressed="true"]')?.textContent?.trim()).toBe(state.includes('-completed') ? '已完成' : '进行中');
+        expect(bar.querySelector('.text-task-mode-toggle')).toBeNull();
+        expect(bar.querySelector('[data-testid="task-preview-grip"]')).not.toBeNull();
+        expect(card.querySelector('details')).toBeNull();
+        expect(card.querySelectorAll('[data-plan-field]')).toHaveLength(3);
+        expect(card.querySelector<HTMLInputElement>('[data-plan-field="expected"]')?.value).toBe(state.includes('-options') ? '25' : '');
+        expect(!!card.querySelector('[data-testid="knowledge-anchor-input"]')).toBe(state.includes('-link-input'));
+      } else if (state.includes('-reading')) {
+        expect(card.querySelectorAll('[data-plan-edit]')).toHaveLength(state.includes('-planned') ? 3 : 0);
+        expect(!!card.querySelector('[data-testid="knowledge-anchor-chip"]')).toBe(state.includes('-reference'));
+        expect(card.querySelector('[data-testid="knowledge-anchor-input"], details')).toBeNull();
+      }
+      expect(write).not.toHaveBeenCalled();
+    } finally { view.destroy(); }
+  });
+
+  it('opens the linked task panel and returns to the same reading card without applying any action', async () => {
+    const view = await render('mobile-task-reference-reading-dark');
+    try {
+      const root = view.nativeElement as HTMLElement;
+      const memory = view.componentInstance.memory.source;
+      const original = memory.links();
+      const chip = root.querySelector<HTMLButtonElement>('app-text-task-editor .knowledge-anchor-chip')!;
+      expect(chip.getAttribute('aria-haspopup')).toBe('dialog');
+      chip.click();
+      view.detectChanges();
+      await view.whenStable();
+      view.detectChanges();
+      const modal = root.querySelector<HTMLDialogElement>('dialog[open]')!;
+      expect(modal.querySelector('.anchor-excerpt')?.textContent).toContain('虚拟思源块正文');
+      expect(modal.querySelectorAll('.sheet-action')).toHaveLength(4);
+      modal.querySelector<HTMLButtonElement>('.anchor-close')!.click();
+      view.detectChanges();
+      expect(document.activeElement).toBe(chip);
+      expect(root.querySelector('[data-testid="task-title-preview"]')).toBeTruthy();
+      expect(memory.links()).toBe(original);
+    } finally { view.destroy(); }
+  });
+
+  it('keeps the inline fields independent of links, parking and the task body', async () => {
+    const view = await render('mobile-task-reading-dark');
+    try {
+      const root = view.nativeElement as HTMLElement;
+      const memory = view.componentInstance.memory.source;
+      const original = memory.task();
+      // Field blur deliberately holds a 10s editing lock. Only wait for the memory update and ngModel.
+      const renderChanges = async () => {
+        view.detectChanges();
+        await Promise.resolve();
+        await Promise.resolve();
+        view.detectChanges();
+      };
+      root.querySelector<HTMLButtonElement>('[aria-label="编辑任务"]')!.click();
+      await renderChanges();
+      const expected = root.querySelector<HTMLInputElement>('[data-plan-field="expected"]')!;
+      expected.value = '35';
+      expected.dispatchEvent(new Event('input'));
+      await renderChanges();
+      expect(memory.task()).toMatchObject({ id: original.id, content: original.content, expected_minutes: 35 });
+      expect(memory.task().parkingMeta).toEqual(original.parkingMeta);
+      root.querySelector<HTMLButtonElement>('[data-testid="task-link-add"]')!.click();
+      await renderChanges();
+      const link = root.querySelector<HTMLInputElement>('[data-testid="knowledge-anchor-input"]')!;
+      expect(link).toBeTruthy();
+      link.value = '待关联的链接';
+      link.dispatchEvent(new Event('input', { bubbles: true }));
+      link.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      view.detectChanges();
+      expect(root.querySelector('[data-testid="knowledge-anchor-input"]')).toBeNull();
+      expect(root.querySelector('[data-plan-field="expected"]')).toBe(expected);
+      root.querySelector<HTMLButtonElement>('[data-testid="task-preview-grip"]')!.click();
+      view.detectChanges();
+      expect(root.querySelectorAll('[data-plan-edit]')).toHaveLength(1);
+      expect(root.querySelector('[data-plan-edit="expected"]')?.textContent).toContain('35');
+      root.querySelector<HTMLButtonElement>('[data-plan-edit="expected"]')!.click();
+      view.detectChanges();
+      root.querySelector<HTMLButtonElement>('[data-testid="task-link-add"]')!.click();
+      await renderChanges();
+      expect(root.querySelector<HTMLInputElement>('[data-testid="knowledge-anchor-input"]')?.value).toBe('待关联的链接');
+      expect(memory.links()).toHaveLength(0);
+    } finally { view.destroy(); }
+  });
+
+  it('keeps returning to reading separate from task completion and resets on a fresh visit', async () => {
+    const view = await render('mobile-task-editing-dark');
+    const root = view.nativeElement as HTMLElement;
+    const previous = view.componentInstance.memory.source.task();
+    try {
+      root.querySelector<HTMLButtonElement>('[data-task-state="completed"]')!.click();
+      await view.whenStable(); view.detectChanges();
+      expect(view.componentInstance.memory.source.task()).toMatchObject({ id: previous.id, content: previous.content, status: 'completed' });
+      expect(root.querySelector('[data-task-state="completed"]')?.getAttribute('aria-pressed')).toBe('true');
+      root.querySelector<HTMLButtonElement>('[data-task-state="active"]')!.click();
+      await view.whenStable(); view.detectChanges();
+      root.querySelector<HTMLButtonElement>('[data-testid="task-preview-grip"]')!.click();
+      view.detectChanges();
+      expect(root.querySelector('[data-testid="task-title-preview"]')).not.toBeNull();
+      expect(view.componentInstance.memory.source.task().status).toBe('active');
+    } finally { view.destroy(); TestBed.resetTestingModule(); }
+    const fresh = await render('mobile-task-editing-dark');
+    try {
+      expect(fresh.componentInstance.memory.source.task().id).not.toBe(previous.id);
+      expect(fresh.componentInstance.memory.source.task().status).toBe('active');
+    } finally { fresh.destroy(); }
+  });
+
   it('mounts the outlined task labels in the isolated dark mobile editor', async () => {
     const view = await render('mobile-editing-dark');
     try {
@@ -111,6 +234,9 @@ describe('real responsive text-area preview', () => {
       expect(view.componentInstance.selectedTaskId()).toBe(task.id);
       expect(view.componentInstance.isMobile).toBe(state === 'mobile-reading');
       expect(editor.isPreview()).toBe(true);
+      const card = view.nativeElement.querySelector('app-text-task-editor')?.closest('[data-testid="task-card"]') as HTMLElement | null;
+      expect(card?.classList.contains('text-task-card--writing')).toBe(true);
+      expect(card?.classList.contains('text-task-card--editing')).toBe(false);
       expect(view.nativeElement.querySelector('[data-testid="task-title-preview"]')).not.toBeNull();
       expect(view.nativeElement.querySelector('[data-testid="task-title-input"]')).toBeNull();
       expect(view.nativeElement.querySelector('[data-testid="task-content-editor"]')).toBeNull();
@@ -157,7 +283,7 @@ describe('real responsive text-area preview', () => {
     } finally { second.destroy(); }
   });
 
-  it.each(['editing', 'mobile-editing', 'long-editing'])('uses separate rounded outlined title and body fields with an explicit completion control: %s', async state => {
+  it.each(['editing', 'mobile-editing', 'long-editing'])('uses separate rounded outlined title and body fields with a gesture to return to reading: %s', async state => {
     const view = await render(state);
     try {
       const editorHost = view.nativeElement.querySelector('app-text-task-editor') as HTMLElement;
@@ -167,7 +293,10 @@ describe('real responsive text-area preview', () => {
       const titleField = titleInput?.closest('label.nf-outlined-field') as HTMLElement | null;
       const contentField = contentEditor?.closest('label.nf-outlined-field') as HTMLElement | null;
       const modeToggle = editorHost.querySelector('.text-task-mode-toggle') as HTMLButtonElement | null;
+      const card = editorHost.closest('[data-testid="task-card"]') as HTMLElement | null;
 
+      expect(card?.classList.contains('text-task-card--writing')).toBe(true);
+      expect(card?.classList.contains('text-task-card--editing')).toBe(true);
       expect(writingSurface).not.toBeNull();
       expect(titleField).not.toBeNull();
       expect(contentField).not.toBeNull();
@@ -176,30 +305,33 @@ describe('real responsive text-area preview', () => {
       expect(contentField?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('任务内容');
       expect(titleInput?.classList.contains('nf-outlined-field-control')).toBe(true);
       expect(contentEditor?.classList.contains('nf-outlined-field-control')).toBe(true);
-      expect(modeToggle?.textContent?.trim()).toBe('完成');
-      expect(modeToggle?.getAttribute('aria-label')).toBe('完成任务编辑');
+      expect(modeToggle).toBeNull();
+      expect(editorHost.querySelector('[aria-label="完成任务编辑"]')).toBeNull();
+      expect(editorHost.querySelector('[data-testid="task-preview-grip"]')?.getAttribute('aria-keyshortcuts')).toBe('Escape');
       expect(writingSurface?.querySelector('.text-task-preview-toggle, .text-task-writing-title, .text-task-writing-mark')).toBeNull();
       expect(editorHost.querySelector('app-text-task-connections')).toBeNull();
     } finally { view.destroy(); }
   });
-  it('loads long-editing with long mixed-language Markdown and closed, mounted task options', async () => {
+  it('loads long-editing with independent inline time fields, quick todo and attention', async () => {
     const write = vi.spyOn(Storage.prototype, 'setItem');
     const view = await render('long-editing');
     try {
       const editor = view.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
       const contentEditor = view.nativeElement.querySelector('[data-testid="task-content-editor"]') as HTMLTextAreaElement;
-      const options = view.nativeElement.querySelector('details[data-testid="task-options"]') as HTMLDetailsElement | null;
+      const host = view.nativeElement as HTMLElement;
       expect(editor.isPreview()).toBe(false);
       expect(contentEditor.value).toContain('## Pre-release checklist');
       expect(contentEditor.value).toContain('The editor should feel like one continuous writing surface');
       expect(contentEditor.value.split('\n').length).toBeGreaterThan(22);
-      expect(options).not.toBeNull();
-      expect(options?.open).toBe(false);
-      expect(options?.querySelector('[data-testid="task-attention-editor"]')).not.toBeNull();
-      expect(options?.querySelector('[data-testid="task-parking-planner"]')).not.toBeNull();
-      const quickTodoInput = options?.querySelector('input[placeholder^="输入待办内容"]') as HTMLInputElement | null;
-      const planner = options?.querySelector('[data-testid="task-parking-planner"]') as HTMLElement | null;
-      const attentionInput = options?.querySelector('[data-testid="task-attention-input"]') as HTMLInputElement | null;
+      expect(host.querySelector('details')).toBeNull();
+      expect(host.querySelector('[data-testid="task-link-add"]')).not.toBeNull();
+      expect(host.querySelector('[data-testid="knowledge-anchor-input"]')).toBeNull();
+      const quickTodoInput = view.nativeElement.querySelector('input[placeholder^="输入待办内容"]') as HTMLInputElement | null;
+      expect(quickTodoInput).not.toBeNull();
+      expect(quickTodoInput?.closest('details')).toBeNull();
+      expect(view.nativeElement.querySelector('[data-testid="task-attention-editor"]')).not.toBeNull();
+      const planner = host.querySelector('[data-testid="task-parking-planner"]') as HTMLElement | null;
+      const attentionInput = view.nativeElement.querySelector('[data-testid="task-attention-input"]') as HTMLInputElement | null;
       expect(quickTodoInput?.closest('.text-task-quick-todo-row')).not.toBeNull();
       expect(quickTodoInput?.closest('label.nf-outlined-field')).not.toBeNull();
       expect(planner?.querySelector('.text-task-planning-grid')).not.toBeNull();

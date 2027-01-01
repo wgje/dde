@@ -6,7 +6,7 @@
        [style.right.px]="position().x < 0 ? 0 : null"
        [style.top.px]="position().y < 0 ? 24 : position().y"
        [style.left.px]="position().x >= 0 ? position().x : null">
-     <div class="w-64 max-h-96 bg-white/95 dark:bg-stone-800/95 backdrop-blur-xl border border-stone-200/50 dark:border-stone-600/50 shadow-xl overflow-hidden flex flex-col rounded-xl">
+     <div class="flow-detail-floating bg-white/95 dark:bg-stone-800/95 backdrop-blur-xl border border-stone-200/50 dark:border-stone-600/50 shadow-xl overflow-hidden flex flex-col rounded-xl">
          <!-- 可拖动标题栏 - 双击重置位置 -->
          <div class="px-3 py-2 border-b border-stone-100 dark:border-stone-700 flex justify-between items-center cursor-move select-none bg-gradient-to-r from-stone-50 dark:from-stone-700 to-white dark:to-stone-800"
               (mousedown)="startDrag($event)"
@@ -17,14 +17,14 @@
                   <span class="text-[8px] text-stone-400 dark:text-stone-500">☰</span>
                   <h3 class="font-bold text-stone-700 dark:text-stone-200 text-xs">任务详情</h3>
              </div>
-             <button (click)="uiState.isFlowDetailOpen.set(false)" class="text-stone-400 dark:text-stone-500 hover:text-stone-600 dark:hover:text-stone-300 p-1">
+             <button type="button" aria-label="关闭任务详情" (click)="uiState.isFlowDetailOpen.set(false)" class="text-stone-400 dark:text-stone-500 hover:text-stone-600 dark:hover:text-stone-300 p-1">
                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                  <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" />
                </svg>
              </button>
          </div>
 
-         <div class="flex-1 overflow-y-auto px-3 py-2 space-y-2 select-none">
+         <div class="flow-detail-scroll flex-1 overflow-y-auto px-3 py-2 space-y-2">
              @if (task(); as t) {
                  <ng-container *ngTemplateOutlet="taskContent; context: { $implicit: t }"></ng-container>
              } @else if (projectState.activeProject()) {
@@ -131,8 +131,8 @@
 
 <!-- 桌面端任务内容模板 -->
 <ng-template #taskContent let-task>
-  <div class="space-y-2">
-      <div class="flex items-center justify-between">
+  <div class="space-y-2 flow-detail-layout">
+      <div class="flex items-center justify-between flow-detail-meta">
           <div class="flex items-center gap-2 text-[10px]">
               <span class="font-bold text-retro-muted dark:text-stone-400 bg-stone-100 dark:bg-stone-700 px-1.5 py-0.5 rounded">{{projectState.compressDisplayId(displayId())}}</span>
               <span class="text-stone-400">{{task.createdDate | date:'MM-dd'}}</span>
@@ -154,9 +154,9 @@
               </span>
           </div>
           <button
-              (click)="onEditToggleClick()"
+              (click)="onEditToggleClick()" [attr.aria-label]="isEditMode() ? '返回预览' : '编辑任务'" [attr.aria-pressed]="isEditMode()" data-flow-mode
             data-testid="flow-edit-toggle-btn"
-              class="text-[9px] px-1.5 py-0.5 rounded transition-all duration-200"
+              class="px-1.5 py-0.5 rounded transition-colors"
               [ngClass]="{
                 'bg-indigo-100 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-300': isEditMode(),
                 'bg-stone-100 dark:bg-stone-700 text-stone-500 dark:text-stone-400 hover:bg-indigo-50 dark:hover:bg-indigo-900/20': !isEditMode(),
@@ -168,7 +168,7 @@
       </div>
 
       @if (!isEditMode()) {
-          <div class="cursor-pointer" (click)="onPreviewClick($event)">
+          <div class="flow-reading cursor-pointer" (click)="onPreviewClick($event)">
             <h4 data-testid="flow-task-title" class="text-xs font-medium text-stone-800 dark:text-stone-200 mb-1">{{ task.title || '无标题' }}</h4>
               @if (localContent() || task.content) {
                   <div
@@ -180,7 +180,7 @@
               }
           </div>
        } @else {
-           <div class="flow-detail-writing-fields">
+           <div class="flow-detail-writing-fields" (keydown.escape)="onWritingEscape($event)">
              <label class="nf-outlined-field flow-detail-title-field">
                <span class="nf-outlined-field-label">标题</span>
                <input data-testid="flow-task-title-input" type="text"
@@ -216,7 +216,7 @@
                   <span class="font-medium text-amber-700 dark:text-amber-300">僚机</span>
                   <span class="rounded bg-stone-100 px-1 text-[9px] text-stone-500 dark:bg-stone-700 dark:text-stone-300">{{ attentionDraftRows().length }}</span>
                   @if (hiddenAttentionRowCount() > 0) {
-                    <button type="button" (click)="toggleAttentionRowsExpanded()" class="ml-auto rounded px-1 py-0.5 text-[9px] text-stone-500 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-700">
+                    <button type="button" [attr.aria-expanded]="isAttentionRowsExpanded()" aria-label="展开或收起注意事项" (click)="toggleAttentionRowsExpanded()" class="ml-auto rounded px-1 py-0.5 text-[9px] text-stone-500 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-700">
                       {{ isAttentionRowsExpanded() ? '收起' : '+' + hiddenAttentionRowCount() }}
                     </button>
                   } @else if (attentionDraftRows().length === 0) {
@@ -226,10 +226,10 @@
                     type="button"
                     (click)="addAttentionDraftRow()"
                     class="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-900/30"
-                    title="添加注意">+</button>
+                    aria-label="添加注意事项" title="添加注意">+</button>
                 </div>
                 @if (attentionDraftRows().length > 0) {
-                  <div class="flow-detail-attention-list mt-1 max-h-24 overflow-y-auto pr-0.5">
+                  <div class="flow-detail-attention-list">
                     @for (row of visibleAttentionDraftRows(); track row.item.id ?? row.index) {
                       <div class="flow-detail-attention-row flex items-center gap-1">
                         <input
@@ -246,7 +246,7 @@
                           type="button"
                           (click)="removeAttentionDraftRow(row.index)"
                           class="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-stone-400 hover:bg-stone-100 hover:text-amber-700 dark:text-stone-500 dark:hover:bg-stone-700 dark:hover:text-amber-300"
-                          title="删除注意事项">×</button>
+                          [attr.aria-label]="'删除第' + (row.index + 1) + '条注意事项'" title="删除注意事项">×</button>
                       </div>
                     }
                   </div>
@@ -263,7 +263,7 @@
          [compact]="!isEditMode()">
        </app-knowledge-anchor>
 
-       @if (sidecarSummary().hasSignals) {
+       @if (!isEditMode() && sidecarSummary().hasSignals) {
          <div class="flex items-start gap-1.5 rounded-md border border-stone-200/70 bg-white/70 px-1.5 py-1 text-[9px] text-stone-600 dark:border-stone-700/70 dark:bg-stone-800/50 dark:text-stone-300" data-testid="flow-task-sidecar-summary">
            <span class="mt-0.5 flex-shrink-0 font-semibold text-amber-700 dark:text-amber-300">僚机</span>
            <div class="flex min-w-0 flex-1 flex-wrap gap-1">
@@ -289,7 +289,7 @@
             <label class="flow-detail-planner-field nf-outlined-field nf-outlined-field--compact min-w-0">
               <span class="nf-outlined-field-label">预计</span>
               <input
-                type="number"
+                type="number" inputmode="numeric"
                 min="1"
                 [ngModel]="task.expected_minutes ?? ''"
                 (ngModelChange)="onExpectedMinutesChange(task.id, $event)"
@@ -310,7 +310,7 @@
             <label class="flow-detail-planner-field nf-outlined-field nf-outlined-field--compact min-w-0">
               <span class="nf-outlined-field-label">等待</span>
               <input
-                type="number"
+                type="number" inputmode="numeric"
                 min="1"
                 [ngModel]="task.wait_minutes ?? ''"
                 (ngModelChange)="onWaitMinutesChange(task.id, $event)"
@@ -332,6 +332,7 @@
             @if (task.cognitive_load) { <span>{{ task.cognitive_load === 'high' ? '高负荷' : '低负荷' }}</span> }
           </div>
         }
+        <div class="flow-detail-dock-actions">
         <button data-testid="flow-task-park-button" (click)="onParkTaskClick(task, $event)"
           type="button" class="w-full px-2 py-1 bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-500 text-amber-600 dark:text-amber-400 hover:text-white border border-amber-200 dark:border-amber-700 hover:border-amber-500 text-[10px] font-medium rounded transition-all"
           title="停泊任务，稍后处理">
@@ -373,9 +374,10 @@
             </div>
           }
         </div>
+        </div>
       </fieldset>
 
-       <div class="flex gap-1.5 pt-1">
+       <div class="flow-detail-actions">
           <button (click)="addSibling.emit(task)"
               class="flex-1 px-2 py-1 bg-retro-teal/10 hover:bg-retro-teal text-retro-teal hover:text-white border border-retro-teal/30 text-[10px] font-medium rounded transition-all">
               +同级
@@ -394,7 +396,7 @@
               {{task.status === 'completed' ? '撤销' : '完成'}}
           </button>
       </div>
-      <div class="flex gap-1.5">
+      <div class="flow-detail-secondary">
           <button (click)="archiveTask.emit(task)"
               class="flex-1 px-2 py-1 text-[10px] font-medium rounded transition-all border"
               [ngClass]="{
@@ -415,7 +417,7 @@
 
 <!-- 移动端任务内容模式-->
 <ng-template #mobileTaskContent let-task>
-  <div class="flex items-center gap-1.5 mb-1 flex-wrap">
+  <div class="flex items-center gap-1.5 mb-1 flex-wrap flow-detail-meta">
     <span class="font-bold text-retro-muted dark:text-stone-400 text-[8px] tracking-wider bg-stone-100 dark:bg-stone-700 px-1.5 py-0.5 rounded">{{projectState.compressDisplayId(displayId())}}</span>
     <span class="text-[9px] text-stone-400">{{task.createdDate | date:'MM-dd'}}</span>
     @if (task.parkingMeta?.state === 'parked') {
@@ -429,8 +431,8 @@
       {{task.status === 'completed' ? '完成' : '进行中'}}
     </span>
     <button
-      (click)="onEditToggleClick()"
-      class="ml-auto text-[9px] px-1.5 py-0.5 rounded transition-all duration-200"
+      (click)="onEditToggleClick()" [attr.aria-label]="isEditMode() ? '返回预览' : '编辑任务'" [attr.aria-pressed]="isEditMode()" data-flow-mode
+      class="ml-auto px-1.5 py-0.5 rounded transition-colors"
       [ngClass]="{
         'bg-indigo-100 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-300': !isEditMode(),
         'bg-stone-100 dark:bg-stone-700 text-stone-500 dark:text-stone-400': isEditMode(),
@@ -442,7 +444,7 @@
   </div>
 
   @if (!isEditMode()) {
-    <div class="cursor-pointer space-y-1" (click)="onPreviewClick($event)">
+    <div class="flow-reading cursor-pointer space-y-1" (click)="onPreviewClick($event)">
       <h4 class="text-xs font-medium text-stone-800 dark:text-stone-100 leading-tight" [class.line-clamp-1]="isCompactMode()">{{ task.title || '无标题' }}</h4>
       @if (localContent() || task.content) {
         <div class="text-[11px] text-stone-600 leading-relaxed markdown-preview" [innerHTML]="(localContent() || task.content) | safeMarkdown:'raw'"></div>
@@ -450,7 +452,7 @@
     </div>
   } @else {
     <div class="flow-detail-mobile-edit-stack space-y-1.5">
-      <div class="flow-detail-writing-fields">
+      <div class="flow-detail-writing-fields" (keydown.escape)="onWritingEscape($event)">
         <label class="nf-outlined-field flow-detail-title-field">
           <span class="nf-outlined-field-label">标题</span>
           <input type="text"
@@ -479,13 +481,13 @@
             placeholder="任务内容（支持 Markdown）..."></textarea>
         </label>
 
-        <div class="flex items-center gap-1.5">
+        <div class="flex items-center gap-1.5" data-quick-todo-row>
           <label class="flow-detail-quick-todo-field nf-outlined-field nf-outlined-field--compact min-w-0 flex-1">
             <span class="nf-outlined-field-label">添加待办</span>
             <input
               #quickTodoInput
               type="text"
-              (keydown.enter)="addQuickTodo(task.id, quickTodoInput)"
+              (keydown.enter)="!$event.isComposing && $event.keyCode !== 229 && !$event.repeat ? addQuickTodo(task.id, quickTodoInput) : undefined"
               spellcheck="false"
               class="nf-outlined-field-control w-full"
               aria-label="添加待办"
@@ -506,7 +508,7 @@
           <span class="font-medium text-amber-700 dark:text-amber-300">僚机</span>
           <span class="rounded bg-stone-100 px-1 text-[8px] text-stone-500 dark:bg-stone-700 dark:text-stone-300">{{ attentionDraftRows().length }}</span>
           @if (hiddenAttentionRowCount() > 0) {
-            <button type="button" (click)="toggleAttentionRowsExpanded()" class="ml-auto rounded px-1 py-0.5 text-[8px] text-stone-500 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-700">
+            <button type="button" [attr.aria-expanded]="isAttentionRowsExpanded()" aria-label="展开或收起注意事项" (click)="toggleAttentionRowsExpanded()" class="ml-auto rounded px-1 py-0.5 text-[8px] text-stone-500 hover:bg-stone-100 dark:text-stone-300 dark:hover:bg-stone-700">
               {{ isAttentionRowsExpanded() ? '收起' : '+' + hiddenAttentionRowCount() }}
             </button>
           } @else if (attentionDraftRows().length === 0) {
@@ -516,10 +518,10 @@
             type="button"
             (click)="addAttentionDraftRow()"
             class="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-amber-700 hover:bg-amber-50 dark:text-amber-300 dark:hover:bg-amber-900/30"
-            title="添加注意">+</button>
+            aria-label="添加注意事项" title="添加注意">+</button>
         </div>
         @if (attentionDraftRows().length > 0) {
-          <div class="flow-detail-attention-list mt-1 max-h-20 overflow-y-auto pr-0.5">
+          <div class="flow-detail-attention-list">
             @for (row of visibleAttentionDraftRows(); track row.item.id ?? row.index) {
               <div class="flow-detail-attention-row flex items-center gap-1">
                 <input
@@ -536,7 +538,7 @@
                   type="button"
                   (click)="removeAttentionDraftRow(row.index)"
                   class="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded text-stone-400 hover:bg-stone-100 hover:text-amber-700 dark:text-stone-500 dark:hover:bg-stone-700 dark:hover:text-amber-300"
-                  title="删除注意事项">×</button>
+                  [attr.aria-label]="'删除第' + (row.index + 1) + '条注意事项'" title="删除注意事项">×</button>
               </div>
             }
           </div>
@@ -555,7 +557,7 @@
     [compact]="!isEditMode()">
   </app-knowledge-anchor>
 
-  @if (sidecarSummary().hasSignals) {
+  @if (!isEditMode() && sidecarSummary().hasSignals) {
     <div class="mt-1 flex items-start gap-1 rounded-md border border-stone-200/70 bg-white/70 px-1.5 py-1 text-[8px] text-stone-600 dark:border-stone-700/70 dark:bg-stone-800/50 dark:text-stone-300" data-testid="flow-task-sidecar-summary-mobile">
       <span class="mt-0.5 flex-shrink-0 font-semibold text-amber-700 dark:text-amber-300">僚机</span>
       <div class="flex min-w-0 flex-1 flex-wrap gap-1">
@@ -620,7 +622,7 @@
               <label class="flow-detail-planner-field nf-outlined-field nf-outlined-field--compact min-w-0">
                 <span class="nf-outlined-field-label">预计</span>
                 <input
-                  type="number"
+                  type="number" inputmode="numeric"
                   min="1"
                   [ngModel]="task.expected_minutes ?? ''"
                   (ngModelChange)="onExpectedMinutesChange(task.id, $event)"
@@ -641,7 +643,7 @@
               <label class="flow-detail-planner-field nf-outlined-field nf-outlined-field--compact min-w-0">
                 <span class="nf-outlined-field-label">等待</span>
                 <input
-                  type="number"
+                  type="number" inputmode="numeric"
                   min="1"
                   [ngModel]="task.wait_minutes ?? ''"
                   (ngModelChange)="onWaitMinutesChange(task.id, $event)"

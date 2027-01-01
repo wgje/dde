@@ -253,7 +253,7 @@ import { getWaitRemainingSeconds } from '../../../../services/dock-engine.utils'
               type="text"
               data-testid="dock-v3-daily-title-input"
               [(ngModel)]="newTitle"
-              (keydown.enter)="addSlot()"
+              (keydown.enter)="!$event.isComposing && $event.keyCode !== 229 && !$event.repeat ? addSlot() : undefined"
               class="nf-outlined-field-control"
               aria-label="日常任务名称" />
           </label>
@@ -262,7 +262,7 @@ import { getWaitRemainingSeconds } from '../../../../services/dock-engine.utils'
             <label class="nf-outlined-field nf-outlined-field--compact daily-count-field">
               <span class="nf-outlined-field-label">每日</span>
               <input
-                type="number"
+                type="number" inputmode="numeric"
                 data-testid="dock-v3-daily-count-input"
                 [(ngModel)]="newMaxCount"
                 min="1"

@@ -5,545 +5,547 @@
 }
 
 .text-task-editor-layout {
-  --nf-field-surface: #fffdf9;
-  --nf-field-text: #3f3832;
-  --nf-field-muted: #7d7064;
-  --nf-field-border: #8e8073;
-  --nf-field-hover: #8d7b6b;
+  --ink: var(--card-ink, #312e29);
+  --muted: var(--card-muted, #706b61);
+  --accent: var(--card-accent, #276e68);
+  --paper: var(--card-paper, #fffefa);
+  --line: color-mix(in srgb, var(--ink) 14%, transparent);
+  --tint: color-mix(in srgb, var(--accent) 10%, transparent);
+  --danger: #af3933;
+  --warning: #86561e;
+  --hit: 34px;
+  --gap: 12px;
   --nf-field-focus: #9d633e;
-  --nf-field-error: #b3261e;
-  --nf-field-disabled: #f2ede7;
-  align-items: flex-start;
-}
-
-:host-context([data-color-mode="dark"]) .text-task-editor-layout {
-  --nf-field-surface: #24211f;
-  --nf-field-text: #e7e2dc;
-  --nf-field-muted: #afa59b;
-  --nf-field-border: #776b60;
-  --nf-field-hover: #928579;
-  --nf-field-focus: #c7ab8b;
-  --nf-field-error: #f2b8b5;
-  --nf-field-disabled: #302c29;
-}
-
-:host-context([data-color-mode="dark"]) .text-task-outlined-field {
-  --nf-field-surface: color-mix(in srgb, var(--theme-card-bg, #2a2a2a) 65%, var(--theme-bg, #1a1a1a));
-}
-
-:host-context([data-color-mode="dark"]) .text-task-editor-layout .nf-outlined-field > .nf-outlined-field-label {
-  /* Leave the card visible above the notch and cover the top border itself. */
-  background: linear-gradient(transparent calc(50% - 1px), var(--nf-field-surface) calc(50% - 1px));
-}
-
-.text-task-editor-main {
-  flex: 1 1 18rem;
-}
-
-.text-task-writing-surface {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  --nf-field-text: var(--ink);
+  --nf-field-muted: var(--muted);
+  --nf-field-surface: var(--paper);
+  --nf-field-border: color-mix(in srgb, var(--ink) 24%, transparent);
+  --nf-field-hover: color-mix(in srgb, var(--ink) 48%, transparent);
+  --nf-field-radius: 8px;
+  --nf-field-error: var(--danger);
+  display: flex;
+  flex-wrap: wrap;
   align-items: start;
-  min-width: 0;
-  column-gap: 1rem;
-  row-gap: 1.125rem;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
+  gap: 16px;
+  color: var(--ink);
+}
+:host-context([data-color-mode="dark"]) .text-task-editor-layout {
+  --ink: var(--card-ink, #f2eee8);
+  --muted: var(--card-muted, #b5afa6);
+  --paper: var(--card-paper, #302d2a);
+  --accent: var(--card-accent, #8acfc3);
+  --nf-field-focus: #c7ab8b;
+  --danger: #ffaba3;
+  --warning: #ebbf85;
+}
+.text-task-editor-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap);
+  flex: 1 1 24rem;
+}
+.text-task-editor-layout > app-text-task-connections { flex: 1 1 10rem; min-width: 0; max-width: 15rem; }
+@container (max-width: 36rem) {
+  .text-task-editor-layout > app-text-task-connections { flex-basis: 100%; max-width: none; }
 }
 
-.text-task-writing-surface,
-.text-task-writing-surface * {
-  font-family: inherit !important;
+button { cursor: pointer; -webkit-tap-highlight-color: transparent; }
+button { font-family: inherit; }
+button:disabled { cursor: progress; opacity: .6; }
+button:focus-visible {
+  outline: 2px solid var(--nf-field-focus, #9d633e);
+  outline-offset: -2px;
 }
-
-.text-task-writing-header {
+svg:not(.text-task-action-icon) {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.7;
+  fill: none;
+}
+.text-task-writing-header, .task-state-switch, .task-state-switch button,
+.text-task-mode-toggle, .text-task-action-button, .text-task-attention-add,
+.text-task-attention-footer, .text-task-attention-row, .text-task-quick-todo-row,
+.task-unpark {
   display: flex;
   align-items: center;
-  justify-content: flex-end;
-  grid-column: 2;
-  grid-row: 1;
-  min-height: 2.5rem;
-  gap: 0.75rem;
+  min-width: 0;
+  gap: 6px;
 }
-
-.text-task-content-section {
+.text-task-writing-header { margin-bottom: calc(-1 * var(--gap)); }
+.text-task-writing-header.is-editing { margin-bottom: 0; }
+.text-task-mode-toggle, .task-state-switch button, .text-task-action-button,
+.text-task-quick-todo-add, .text-task-attention-add, .text-task-attention-remove,
+.text-task-attention-expand, .task-unpark button {
+  justify-content: center;
+  min-height: var(--hit);
+  border-radius: 7px;
+  padding: 0 8px;
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  line-height: 1.3;
+  transition: color 120ms, background-color 120ms;
+}
+.task-park-shortcut {
   display: grid;
-  gap: 0.65rem;
-  min-width: 0;
-  grid-column: 1 / -1;
-  grid-row: 2;
+  flex: 0 0 var(--hit);
+  place-items: center;
+  min-height: var(--hit);
+  margin-inline-start: auto;
+  color: var(--muted);
+  border-radius: 7px;
 }
-
-.text-task-title-preview {
-  grid-column: 1;
-  grid-row: 1;
-  min-width: 0;
-  min-height: 2.625rem;
-  padding: 0.5rem 0.875rem;
-  border: 0;
-  border-radius: var(--nf-field-radius, 8px);
-  background: transparent;
-  font-size: 1rem;
-  font-weight: 600;
-  line-height: 1.5;
-  outline: none;
-  box-shadow: none;
+.task-park-shortcut svg { width: 18px; height: 18px; }
+.task-park-shortcut.is-parked { color: var(--warning); }
+@container (max-width: 18.5rem) {
+  .text-task-writing-header:not(.is-editing) { gap: 1px; }
+  .text-task-editor-layout--mobile .text-task-writing-header .text-task-mode-toggle { min-width: 44px; padding-inline: 0; }
+  .text-task-editor-layout--mobile .text-task-writing-header .text-task-mode-toggle svg { display: none; }
+  :host ::ng-deep .text-task-writing-header .text-task-created-date { display: none; }
 }
-
-.text-task-title-preview:hover {
-  background: color-mix(in srgb, var(--theme-text, #57534e) 6%, transparent);
+.text-task-mode-toggle {
+  flex: none;
+  color: var(--accent);
+  gap: 4px;
 }
-
-.text-task-content-surface,
-.text-task-content-input {
+/* Only this small strip owns vertical movement. The document and fields keep native pan. */
+.task-preview-grip {
+  flex: 0 1 84px;
+  margin-inline-start: auto;
+  display: grid;
+  place-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  touch-action: none;
+  user-select: none;
+  border-radius: 8px;
+  cursor: pointer;
+  color: var(--muted);
+}
+.task-preview-grip span {
+  position: relative;
   display: block;
-  box-sizing: border-box;
+  height: 4px;
+  width: 30px;
+  border-radius: 8px;
+  background: currentColor;
+  opacity: .48;
+  pointer-events: none;
+}
+.task-preview-grip:active span, .task-preview-grip span.is-ready {
+  color: var(--accent);
+  opacity: 1;
+}
+.task-preview-grip span.is-ready { width: 36px; }
+.text-task-writing-header.is-editing { user-select: none; min-height: 44px; }
+@media (hover: hover) and (pointer: fine) {
+  .task-preview-grip:hover { background: var(--tint); color: var(--accent); }
+  .task-preview-grip:hover span { opacity: 1; }
+}
+.task-state-switch {
+  flex: none;
+  padding: 2px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+  gap: 0;
+}
+.task-state-switch button { width: 72px; color: var(--muted); gap: 3px; }
+.task-state-switch button[aria-pressed="true"] {
+  background: var(--paper);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 3px #0001;
+}
+.task-state-switch button svg { width: 14px; height: 14px; stroke-width: 2; }
+.task-unpark, .text-task-inline-error {
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.task-unpark { flex-wrap: wrap; justify-content: flex-end; background: var(--tint); }
+.task-unpark span { margin-inline-end: auto; }
+.task-unpark button:last-child { color: var(--accent); font-weight: 600; }
+.text-task-inline-error { color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, transparent); }
+
+/* Title, body and inputs use the whole column, independent of the toolbar width. */
+.text-task-writing-surface { display: grid; grid-template-columns: minmax(0, 1fr); row-gap: 6px; }
+.text-task-writing-surface.is-editing { row-gap: 1.125rem; margin-top: 4px; }
+.text-task-title-preview, .text-task-content-surface {
   width: 100%;
-  padding: 0.5rem 0.875rem;
-  font-size: 0.9375rem;
-  line-height: 1.75;
-}
-
-.text-task-content-surface {
-  min-height: 0;
-  max-height: 22rem;
-  overflow-y: auto;
-  border: 0;
-  border-radius: var(--nf-field-radius, 8px);
-  background: transparent;
-  outline: none;
-}
-
-.text-task-content-empty {
-  min-height: 2.5rem;
-}
-
-.text-task-content-surface:hover {
-  background: color-mix(in srgb, var(--theme-text, #57534e) 5%, transparent);
-}
-
-.text-task-outlined-field {
   min-width: 0;
-  width: 100%;
+  padding: 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  border-radius: 4px;
 }
-
+.text-task-title-preview {
+  user-select: text;
+  -webkit-user-select: text;
+  font-size: 1rem;
+  line-height: 1.5;
+  font-weight: 600;
+  color: var(--ink);
+}
+.text-task-content-surface {
+  font-size: 14px;
+  line-height: 1.65;
+  color: color-mix(in srgb, var(--ink) 88%, var(--paper));
+  max-width: 100%;
+}
+.text-task-content-empty { color: var(--muted); min-height: var(--hit); }
+.text-task-outlined-field { border-radius: var(--nf-field-radius, 8px); min-width: 0; }
 .text-task-title-field {
   --nf-field-control-height: 2.5rem;
-  --nf-field-min-height: 2.5rem;
-  --nf-field-padding: 0.5rem 0.875rem;
-  --nf-field-font-size: 1rem;
-  --nf-field-line-height: 1.5;
-  grid-column: 1;
-  grid-row: 1;
+  --nf-field-min-height: var(--nf-field-control-height);
+  --nf-field-font-size: .9375rem;
+  --nf-field-padding: 6px 11px;
 }
-
+.text-task-title-input { font-weight: 600; }
 .text-task-content-field {
   --nf-field-control-height: 5rem;
-  --nf-field-min-height: 5rem;
-  --nf-field-textarea-height: 5rem;
-  --nf-field-padding: 0.625rem 0.875rem;
-  --nf-field-font-size: 0.9375rem;
-  --nf-field-line-height: 1.75;
-  grid-column: 1 / -1;
-  grid-row: 2;
+  --nf-field-textarea-height: var(--nf-field-control-height);
+  --nf-field-font-size: .875rem;
+  --nf-field-padding: 10px 11px;
+  --nf-field-line-height: 1.6;
 }
-
-.text-task-editor-layout .nf-outlined-field > .nf-outlined-field-label {
-  font-weight: 500;
-  letter-spacing: 0.01em;
-}
-
-.text-task-title-input {
-  box-sizing: border-box;
-  font-weight: 600;
-}
-
-.text-task-content-input {
-  max-height: 22rem;
-  field-sizing: content;
-  overflow-y: auto;
-}
-
-.text-task-writing-surface .text-task-content-field > textarea.nf-outlined-field-control {
+.text-task-content-field .text-task-content-input {
   resize: none;
+  field-sizing: content;
+  max-height: min(20rem, 42dvh);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--nf-field-border) transparent;
 }
-
-.text-task-mode-toggle {
-  min-height: 2.25rem;
-  padding: 0.375rem 0.875rem;
-  border: 1px solid color-mix(in srgb, var(--theme-border, #a8a29e) 72%, transparent);
-  border-radius: var(--nf-field-radius, 8px);
-  color: var(--theme-muted, #78716c);
-  background: transparent;
-  font-size: 0.875rem;
-  font-weight: 500;
-  line-height: 1.2;
-  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease;
+:host ::ng-deep .text-task-editor-layout ::selection {
+  background-color: var(--task-selection, color-mix(in srgb, var(--accent) 20%, var(--paper)));
+  color: var(--ink);
+  text-shadow: none;
 }
-
-.text-task-mode-toggle:hover {
-  border-color: color-mix(in srgb, var(--theme-text, #57534e) 42%, transparent);
-  color: var(--theme-text-dark, #44403c);
-  background: color-mix(in srgb, var(--theme-text, #57534e) 8%, transparent);
+.text-task-editor-layout button:active:not(:disabled) {
+  background-color: color-mix(in srgb, var(--accent) 17%, transparent);
+  color: var(--accent);
+  transform: none;
 }
-
-.text-task-mode-toggle.is-editing {
-  border-color: var(--nf-field-focus, #9d633e);
-  color: var(--nf-field-surface, #fff);
-  background: var(--nf-field-focus, #9d633e);
+.text-task-writing-surface .text-task-content-surface:active {
+  background-color: color-mix(in srgb, var(--accent) 5%, transparent);
 }
-
-.text-task-mode-toggle.is-editing:hover {
-  border-color: color-mix(in srgb, var(--nf-field-focus, #9d633e) 88%, black);
-  color: var(--nf-field-surface, #fff);
-  background: color-mix(in srgb, var(--nf-field-focus, #9d633e) 88%, black);
+:host ::ng-deep .text-task-writing-surface .text-task-content-surface:has([data-todo-index]:active, a:active) {
+  background-color: transparent;
 }
-
-.text-task-options {
-  border-top: 1px solid color-mix(in srgb, var(--theme-border, #d6d3d1) 55%, transparent);
-  margin-top: 0.25rem;
-}
-
-.text-task-options-summary {
-  padding: 0.65rem 0.25rem;
-  color: var(--theme-muted, #78716c);
-  cursor: pointer;
-  font-size: 0.75rem;
-  line-height: 1.5;
-}
-
-.text-task-options-body {
-  display: grid;
-  gap: 1rem;
-  padding-block: 0 0.75rem;
-}
-
-.text-task-options:not([open]) > .text-task-options-body {
-  display: none;
-}
-
-.text-task-quick-todo-row {
-  --nf-field-radius: 6px;
-}
-
-.text-task-quick-todo-field {
+.text-task-editor-layout :is(input,textarea) { caret-color: var(--accent); }
+.text-task-quick-todo-row { margin-top: 4px; }
+.text-task-quick-todo-field, .text-task-planner-field {
   --nf-field-control-height: 2.125rem;
-  --nf-field-min-height: 2.125rem;
-  --nf-field-padding: 0.375rem 0.75rem;
-  --nf-field-font-size: 0.75rem;
+  --nf-field-min-height: var(--nf-field-control-height);
+  --nf-field-font-size: .8125rem;
+  --nf-field-padding: 5px 9px;
   --nf-field-line-height: 1.35;
-  min-width: 0;
-  flex: 1 1 auto;
 }
-
-.text-task-quick-todo-add {
-  width: 2.25rem;
-  min-width: 2.25rem;
-  min-height: 2.25rem;
-  border-radius: var(--nf-field-radius, 6px);
+.text-task-quick-todo-row .text-task-quick-todo-field { display: flex; align-items: center; }
+.text-task-quick-todo-glyph { margin-left: 10px; color: var(--muted); }
+.text-task-quick-todo-field input { flex: 1; }
+.text-task-quick-todo-add, .text-task-attention-remove, .text-task-attention-expand {
+  display: inline-grid;
+  place-items: center;
+  min-width: var(--hit);
+  color: var(--muted);
 }
-
-.text-task-attention-row {
-  --nf-field-radius: 6px;
-  gap: 0.5rem;
-}
-
-.text-task-attention-input {
-  --nf-field-control-height: 2.25rem;
-  --nf-field-min-height: 2.25rem;
-  --nf-field-padding: 0.375rem 0.75rem;
-  --nf-field-radius: 6px;
-  font-size: 0.75rem;
-  line-height: 1.4;
-}
-
-.text-task-attention-remove {
-  width: 2.25rem;
-  min-width: 2.25rem;
-  min-height: 2.25rem;
-  border-radius: var(--nf-field-radius, 6px);
-}
-
-.text-task-planner {
-  padding-top: 0.75rem;
-}
-
-.text-task-planner-field {
-  --nf-field-control-height: 2.125rem;
-  --nf-field-min-height: 2.125rem;
-  --nf-field-padding: 0.375rem 0.75rem;
-  --nf-field-font-size: 0.75rem;
-  --nf-field-line-height: 1.35;
-  --nf-field-radius: 6px;
-  min-width: 0;
-  width: 100%;
-}
-
-.text-task-planner-control {
-  box-sizing: border-box;
-  width: 100%;
-  min-width: 0;
-}
-
-.text-task-planning-grid {
-  column-gap: 0.75rem;
-  row-gap: 1rem;
-}
-
-
-.text-task-editor-layout--mobile .text-task-writing-surface {
-  column-gap: 0.625rem;
-  row-gap: 1rem;
-}
-
-.text-task-editor-layout--mobile .text-task-writing-header {
-  min-height: 2.75rem;
-}
-
-.text-task-editor-layout--mobile .text-task-mode-toggle {
-  min-height: 2.75rem;
-  width: 3.5rem;
-  min-width: 3.5rem;
-  padding-inline: 0;
-  font-size: 1rem;
-}
-
-.text-task-editor-layout--mobile .text-task-title-preview {
-  min-height: 2.75rem;
-  padding: 0.5rem 0.875rem;
-  font-size: 1rem;
-  line-height: 1.5;
-}
-
-.text-task-editor-layout--mobile .text-task-title-field {
-  --nf-field-control-height: 2.625rem;
-  --nf-field-min-height: 2.625rem;
-  --nf-field-padding: 0.5rem 0.875rem;
-  --nf-field-font-size: 1.125rem;
-  --nf-field-line-height: 1.5;
-}
-
-.text-task-editor-layout--mobile .text-task-content-surface {
-  padding: 0.5rem 0.875rem;
-  font-size: 0.9375rem;
-}
-
-.text-task-editor-layout--mobile .text-task-content-empty {
-  min-height: 2.75rem;
-}
-
-.text-task-editor-layout--mobile .text-task-content-field {
-  --nf-field-padding: 0.625rem 0.875rem;
-  --nf-field-font-size: 0.9375rem;
-}
-
-.text-task-editor-layout--mobile .text-task-quick-todo-add,
-.text-task-editor-layout--mobile .text-task-attention-remove {
-  width: 2.75rem;
-  min-width: 2.75rem;
-  min-height: 2.75rem;
-}
-
-.text-task-editor-layout--mobile .text-task-quick-todo-field {
-  --nf-field-control-height: 2.625rem;
-  --nf-field-min-height: 2.625rem;
-  --nf-field-padding: 0.5rem 0.75rem;
-  --nf-field-font-size: 0.875rem;
-}
-
-.text-task-editor-layout--mobile .text-task-attention-input {
+.text-task-quick-todo-add { color: var(--accent); background: var(--tint); }
+.text-task-attention-editor { display: grid; gap: 4px; margin-block: -6px; }
+.text-task-attention-editor:not(.is-empty) { margin-top: 0; }
+.text-task-attention-list { display: grid; gap: 6px; }
+.text-task-attention-row .text-task-attention-input {
   --nf-field-control-height: 2.75rem;
-  --nf-field-min-height: 2.75rem;
-  --nf-field-padding: 0.5rem 0.75rem;
-  font-size: 0.875rem;
+  --nf-field-min-height: var(--hit);
+  --nf-field-padding: 5px 9px;
+  --nf-field-font-size: .875rem;
 }
-
-.text-task-editor-layout--mobile .text-task-planner-field {
-  --nf-field-control-height: 2.625rem;
-  --nf-field-min-height: 2.625rem;
-  --nf-field-padding: 0.5rem 0.75rem;
-  --nf-field-font-size: 0.875rem;
+.text-task-attention-remove { font-size: 19px; }
+.text-task-attention-add { color: var(--warning); gap: 4px; padding-inline-start: 0; }
+.text-task-attention-expand { margin-inline-start: auto; }
+.text-task-more-chevron.is-open { transform: rotate(180deg); }
+.text-task-attention-footer { flex-wrap: wrap; column-gap: 8px; row-gap: 0; }
+.task-link-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline: 6px;
+  border-radius: 7px;
+  min-height: var(--hit);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
 }
-
-.text-task-options-count {
-  margin-inline-start: 0.35rem;
-  color: var(--theme-text, #57534e);
-  font-size: 0.65rem;
+.task-link-add[aria-expanded=true] { color: var(--accent); background: var(--tint); }
+.task-links { display: block; min-width: 0; max-width: 36rem; }
+:host ::ng-deep .text-task-editor-main > .task-links:not(:has(.knowledge-anchor-list, form, dialog)) { display: none; }
+:host ::ng-deep .text-task-editor-main > .task-links .knowledge-anchor-field {
+  min-width: 0;
+  flex: 1 1 8rem;
+  --nf-field-control-height: var(--hit);
+  --nf-field-font-size: 1rem;
 }
-
-.text-task-editor-actions > .text-task-action-button,
-.text-task-secondary-actions > .text-task-action-button {
-  background: transparent;
-  border-color: color-mix(in srgb, var(--theme-border, #a8a29e) 45%, transparent);
-  color: var(--theme-muted, #78716c);
+:host ::ng-deep .text-task-editor-main > .task-links :is(.knowledge-anchor-submit, .anchor-inline-action, .knowledge-anchor-chip) {
+  min-height: var(--hit);
+  font-size: 12px;
+  border-radius: 7px;
 }
-
-.text-task-editor-actions .text-task-action-button:hover {
-  background: color-mix(in srgb, var(--theme-muted, #78716c) 12%, transparent);
-  color: var(--theme-text-dark, #44403c);
+:host ::ng-deep .text-task-editor-main > .task-links .knowledge-anchor-row { row-gap: 0; width: 100%; }
+:host ::ng-deep .text-task-editor-main > .task-links .knowledge-anchor-list { width: min(100%, 26rem); }
+:host ::ng-deep .text-task-editor-main > .task-links .knowledge-anchor { min-width: 0; }
+:host ::ng-deep .text-task-editor-main > .task-links .knowledge-anchor .knowledge-anchor-chip {
+  flex: 1 1 6rem;
+  border: 0;
+  color: var(--accent);
+  background: var(--tint);
+  font-size: 12px;
+  overflow: hidden;
+  min-width: 0;
 }
-
-.text-task-editor-layout > app-text-task-connections {
-  flex: 0 1 9rem;
+:host ::ng-deep .text-task-editor-main > .task-links .knowledge-anchor .anchor-inline-action {
+  min-width: var(--hit);
+  border: 0;
+  padding-inline: 6px;
+  color: var(--muted);
+  background: none;
+}
+/* On mobile, both tap and long press already offer management in the panel. */
+:host ::ng-deep .text-task-editor-layout--mobile .task-links .knowledge-anchor--compact .anchor-inline-action { display: none; }
+:host ::ng-deep .text-task-editor-layout--mobile .task-links .knowledge-anchor--compact .knowledge-anchor-chip {
+  flex: 0 1 auto;
   max-width: 100%;
-  min-width: min(100%, 8rem);
+  padding-inline: 10px;
 }
+:host ::ng-deep .text-task-editor-main > .task-links .knowledge-anchor .anchor-inline-action:hover { color: var(--ink); background: var(--line); }
+:host ::ng-deep .text-task-editor-main > .task-links .knowledge-anchor .anchor-inline-danger:hover { color: var(--danger); }
+:host ::ng-deep .text-task-editor-main > .task-links button:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
-.text-task-editor-layout--mobile > app-text-task-connections {
-  flex-basis: 100%;
-  min-width: 0;
+.text-task-planner { min-width: 0; margin: 0; padding: 0; border: 0; }
+.task-plan-values {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  margin-block: -6px;
+}
+.task-plan-values button {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: var(--hit);
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.task-plan-values svg { color: var(--accent); width: 14px; height: 14px; }
+.text-task-planning-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(5.25rem, .95fr);
   width: 100%;
+  max-width: 28rem;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--ink) 4%, transparent);
 }
-
-.text-task-planning-grid > * {
+.text-task-planning-grid .text-task-planner-field {
+  display: flex;
+  align-items: center;
+  gap: 3px;
   min-width: 0;
+  min-height: var(--hit);
+  padding-inline: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+  background: none;
+  border: 0;
+  cursor: text;
+  border-radius: 7px;
+  --nf-field-padding: 0;
 }
-
-.text-task-editor-actions .text-task-action-button {
-  min-width: 4.75rem;
+@media (hover: hover) and (pointer: fine) {
+  .text-task-planning-grid .text-task-planner-field:hover { background-color: var(--tint); }
 }
-
-.text-task-editor-actions .text-task-action-button--delete {
-  flex: 0 0 auto;
-  min-width: 2rem;
+.text-task-planner-field + .text-task-planner-field::before {
+  content: '';
+  width: 1px;
+  height: 45%;
+  background: var(--line);
+  position: absolute;
+  left: 0;
+  top: 27.5%;
 }
-
-@container (max-width: 36rem) {
-  .text-task-editor-layout {
-    gap: 0.5rem;
-  }
-
-  .text-task-editor-main,
-  .text-task-editor-layout > app-text-task-connections {
-    flex-basis: 100%;
-    width: 100%;
-  }
-
-  .text-task-editor-layout > app-text-task-connections {
-    min-width: 0;
-  }
-
-  .text-task-editor-actions .text-task-action-button:not(.text-task-action-button--delete) {
-    flex-basis: calc(50% - 0.25rem);
-  }
+.text-task-planning-grid .text-task-planner-field:focus-within {
+  box-shadow: inset 0 0 0 1.5px var(--nf-field-focus);
+  background: var(--paper);
+  color: var(--ink);
 }
-
-@container (max-width: 24rem) {
-  .text-task-planning-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.text-task-planner-field .text-task-planner-control {
+  min-width: 0;
+  text-align: center;
+  flex: 1 1 0;
+  font-variant-numeric: tabular-nums;
+  color: var(--ink);
+  appearance: textfield;
 }
-
-@container (max-width: 20rem) {
-  .text-task-editor-actions .text-task-action-button:not(.text-task-action-button--delete) {
-    flex-basis: 100%;
-  }
+.text-task-planner-field input::-webkit-inner-spin-button,
+.text-task-planner-field input::-webkit-outer-spin-button { appearance: none; margin: 0; }
+.text-task-planning-grid .task-load { padding: 0; cursor: pointer; }
+.task-load .text-task-planner-select {
+  appearance: none;
+  --nf-field-padding: 0 18px 0 4px;
+  width: 100%;
+  text-align-last: center;
+  cursor: pointer;
 }
-
-.animate-collapse-open {
-  animation: collapseOpen 0.15s ease-out;
+.task-load .text-task-planner-select.is-empty { color: var(--muted); }
+.text-task-planning-grid .text-task-planner-field svg { width: 13px; height: 13px; }
+@container (min-width: 16rem) and (max-width: 20rem) {
+  .text-task-planning-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 5rem; }
+  .text-task-planning-grid .text-task-planner-field:not(.task-load) { padding-inline: 3px; gap: 1px; }
+  .text-task-planning-grid .task-load .text-task-planner-select { --nf-field-padding: 0 15px 0 1px; }
 }
-@keyframes collapseOpen {
-  from { opacity: 0; transform: translateY(-4px); }
-  to { opacity: 1; transform: translateY(0); }
+.task-load svg { position: absolute; right: 4px; pointer-events: none; width: 12px; height: 12px; }
+.task-load option { background: var(--paper); color: var(--ink); }
+@container (width < 16rem) {
+  .text-task-planning-grid { grid-template-columns: 1fr 1fr; row-gap: 2px; }
+  .text-task-planning-grid .task-load { grid-column: 1 / -1; border-top: 1px solid var(--line); }
+  .task-load.text-task-planner-field::before { display: none; }
+  .task-load svg { right: 12px; }
+  .text-task-writing-header { gap: 2px; }
+  .task-plan-values { column-gap: 8px; }
+  .task-plan-values button svg { display: none; }
+  .task-plan-values button { font-size: 12px; }
 }
-
-
-.text-task-secondary-actions {
-  display: contents;
+.text-task-sidecar-summary { padding-left: 10px; border-left: 2px solid var(--warning); font-size: 13px; overflow-wrap: anywhere; }
+.text-task-sidecar-heading, .text-task-planner-legend {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
 }
-
-.text-task-more-trigger,
-.text-task-delete-label {
-  display: none;
+.text-task-editor-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  margin-top: 0;
+  border-top: 1px solid var(--line);
 }
-
-.text-task-more-chevron {
-  transition: transform 150ms ease;
+.text-task-action-button { color: var(--muted); }
+.text-task-action-icon { width: 15px; height: 15px; flex: none; }
+.text-task-action-button--sibling, .text-task-action-button--child { background: var(--tint); color: var(--accent); }
+.text-task-action-button--park { color: var(--warning); background: color-mix(in srgb, var(--warning) 8%, transparent); }
+.text-task-action-button--delete { color: var(--danger); }
+.text-task-more-trigger[aria-expanded="true"] { background: var(--line); color: var(--ink); }
+.text-task-more-chevron { display: inline-flex; }
+.text-task-secondary-actions { display: none; }
+.text-task-secondary-actions.is-open { display: flex; grid-column: 1 / -1; gap: 6px; }
+.text-task-secondary-actions .text-task-action-button { flex: 1; }
+.text-task-editor-layout--mobile { --hit: 44px; }
+@container (min-width: 30rem) {
+  .text-task-editor-actions { grid-template-columns: repeat(3, max-content); }
+  .text-task-editor-actions .text-task-action-button { min-width: 86px; padding-inline: 15px; }
+  .text-task-quick-todo-row { max-width: 36rem; }
 }
-
-.text-task-more-chevron.is-open {
-  transform: rotate(180deg);
+:host ::ng-deep .text-task-content-surface.markdown-preview :is(p, li) { color: inherit; }
+:host ::ng-deep .text-task-content-surface [data-todo-index] {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  margin-inline-end: -4px;
+  font-size: 0;
+  min-height: 24px;
+  color: var(--muted);
 }
-
-button:focus-visible {
-  outline: 2px solid var(--theme-text-dark, #44403c);
-  outline-offset: 3px;
+:host ::ng-deep .text-task-content-surface [data-todo-index]::before {
+  content: '';
+  width: 15px;
+  height: 15px;
+  border: 1.5px solid currentColor;
+  border-radius: 4px;
 }
-
-/* Phone keeps its original compact sizing; only secondary actions are grouped. */
-.text-task-editor-layout--mobile .text-task-more-trigger { display: flex; }
-.text-task-editor-layout--mobile .text-task-editor-actions > .text-task-action-button { flex: 1 1 0; min-width: 0; }
-.text-task-editor-layout--mobile .text-task-secondary-actions { display: none; }
-.text-task-editor-layout--mobile .text-task-secondary-actions.is-open { display: flex; flex: 0 0 100%; flex-wrap: wrap; gap: 6px; }
-.text-task-editor-layout--mobile .text-task-secondary-actions .text-task-action-button { min-width: 0; }
-
+:host ::ng-deep .text-task-content-surface [data-todo-index][aria-checked=true]::before {
+  content: '✓';
+  font: 600 12px/13px system-ui, sans-serif;
+  text-align: center;
+  background: var(--accent);
+  color: var(--paper);
+  border-color: var(--accent);
+}
+:host ::ng-deep .text-task-content-surface [data-todo-index][aria-checked="true"] + span {
+  color: var(--muted);
+  text-decoration-color: color-mix(in srgb, currentColor 65%, transparent);
+}
+:host ::ng-deep .text-task-content-surface [data-todo-index]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+  border-radius: 6px;
+}
+:host ::ng-deep .text-task-content-surface [data-todo-index]:active {
+  color: var(--accent);
+  background: var(--tint);
+  border-radius: 6px;
+  transform: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  :host ::ng-deep .text-task-content-surface [data-todo-index]:hover { color: var(--accent); transform: none; }
+}
+.text-task-editor-layout--mobile :is(.text-task-title-field,.text-task-quick-todo-field,.text-task-planner-field) {
+  --nf-field-control-height: 2.625rem;
+  --nf-field-font-size: 1rem;
+}
+.text-task-editor-layout--mobile :is(.text-task-content-field, .text-task-attention-input) { --nf-field-font-size: 1rem; }
+.text-task-editor-layout--mobile .text-task-mode-toggle { min-width: 3.5rem; }
 @media (pointer: coarse) {
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-editor-actions {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 8px;
-    padding-top: 8px;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-secondary-actions {
-    display: none;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-secondary-actions.is-open {
-    display: flex;
-    flex-wrap: wrap;
-    grid-column: 1 / -1;
-    gap: 8px;
-    padding-top: 4px;
-    animation: collapseOpen 150ms ease-out;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-more-trigger {
-    display: flex;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-delete-label {
-    display: inline;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) button,
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-editor-actions .text-task-action-button {
-    min-width: 48px;
-    min-height: 48px;
-  }
-
-  .text-task-editor-layout:not(.text-task-editor-layout--mobile) .text-task-secondary-actions .text-task-action-button {
-    flex: 1 1 0;
-    gap: 8px;
-  }
-
-  .text-task-editor-layout :is(input:not([type="checkbox"]), textarea, select) {
-    font-size: 16px;
-  }
-
-  .text-task-title-field {
-    --nf-field-line-height: 1.5;
-  }
-
-  .text-task-content-field {
-    --nf-field-line-height: 1.75;
-  }
-
-  .text-task-planner-field {
-    --nf-field-line-height: 1.35;
-  }
+  .text-task-editor-layout { --hit: 44px; }
+  .text-task-writing-surface .text-task-title-preview { min-height: 32px; }
+  .text-task-editor-layout :is(.text-task-outlined-field,.text-task-quick-todo-field,.text-task-planner-field,.text-task-attention-input) { --nf-field-font-size: 1rem; }
 }
-
+@container (max-width: 24rem) {
+  .text-task-writing-header:has(.task-state-switch) { gap: 4px; }
+  .task-preview-grip { flex-basis: 60px; }
+  .task-state-switch button { width: 64px; padding-inline: 3px; font-size: 12px; }
+}
+@container (max-width: 15.5rem) {
+  .text-task-writing-header.is-editing { flex-wrap: wrap; }
+  .task-preview-grip { flex-basis: 68px; }
+  .text-task-writing-header .task-state-switch { order: 1; flex: 1 0 100%; }
+  .task-state-switch button { flex: 1; }
+}
+@container (max-width: 17rem) {
+  .text-task-editor-actions .text-task-action-button { padding-inline: 2px; gap: 3px; }
+}
+@media (hover: hover) and (pointer: fine) {
+  .text-task-mode-toggle:hover, .text-task-attention-add:hover,
+  .text-task-action-button:hover, .text-task-attention-remove:hover,
+  .text-task-quick-todo-add:hover, .task-state-switch button:not([aria-pressed="true"]):hover,
+  .task-unpark button:hover { background: var(--line); }
+  .text-task-action-button--delete:hover, .text-task-attention-remove:hover { color: var(--danger); }
+  .text-task-title-preview:hover, .task-plan-values button:hover, .task-link-add:hover, .task-park-shortcut:hover { color: var(--accent); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .text-task-more-chevron { transition: transform 150ms; }
+  .task-preview-grip span { transition: width 130ms, opacity 130ms, color 130ms; }
+  .animate-collapse-open { animation: reveal 140ms ease-out; }
+  @keyframes reveal { from { opacity: .6; } }
+}
 @media (prefers-reduced-motion: reduce) {
-  .animate-collapse-open,
-  .text-task-secondary-actions.is-open {
-    animation: none;
-  }
-
-  .text-task-more-chevron {
-    transition: none;
-  }
+  .text-task-editor-layout button { transition: none; }
+  .task-preview-grip span { transform: none !important; }
+}
+@media (forced-colors: active) {
+  .task-state-switch button[aria-pressed=true] { outline: 2px solid Highlight; outline-offset: -3px; }
+  .task-preview-grip span { background: ButtonText; }
+  .text-task-editor-layout :is(input,textarea)::selection { background: Highlight; color: HighlightText; }
 }

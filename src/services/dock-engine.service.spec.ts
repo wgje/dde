@@ -409,6 +409,70 @@ describe('DockEngineService', () => {
     testBed: TestBed,
   });
 
+  it('refreshes a docked project task after Text and Flow edits without writing the snapshot', async () => {
+    seedTask('linked', { title: '原名', content: '原稿', expected_minutes: 25, wait_minutes: 10, cognitive_load: 'high' });
+    await service.dockTask('linked');
+    const stored = service.entries();
+    const before = structuredClone(service.exportSnapshot().entries);
+    const writes = mockTaskOps.updateTaskPlannerFields.mock.calls.length;
+    expect(service.orderedDockEntries()[0].title).toBe('原名');
+    seedTask('linked', { title: '已修改', content: '最后一行', expected_minutes: 50, wait_minutes: 15, cognitive_load: 'low' });
+    const updated = { title: '已修改', detail: '最后一行', expectedMinutes: 50, waitMinutes: 15, load: 'low' };
+    expect(service.orderedDockEntries()[0]).toMatchObject(updated);
+    expect(service.consoleVisibleEntries()[0]).toMatchObject(updated);
+    expect(service.entries()).toBe(stored);
+    expect(service.exportSnapshot().entries).toEqual(before);
+    expect(mockTaskOps.updateTaskPlannerFields).toHaveBeenCalledTimes(writes);
+    // Changing just the wait should not put an old estimate back on the task.
+    await service.setWaitTime('linked', 20);
+    expect(mockTaskOps.updateTaskPlannerFields).toHaveBeenLastCalledWith('linked', { expectedMinutes: 50, waitMinutes: 20 });
+    await service.toggleLoad('linked', 'up');
+    expect(mockTaskOps.updateTaskPlannerFields).toHaveBeenLastCalledWith('linked', { cognitiveLoad: 'high' });
+  });
+
+  it('keeps the dock timer, ignores stale owners and leaves inline entries independent', async () => {
+    seedTask('scoped', { title: '原名', expected_minutes: 25, wait_minutes: 10 });
+    await service.dockTask('scoped');
+    const original = service.entries()[0];
+    const running = { ...original, status: 'suspended_waiting' as const, waitStartedAt: new Date().toISOString() };
+    service.entries.set([running]);
+    seedTask('scoped', { title: '新题目', expected_minutes: 35, wait_minutes: 30 });
+    expect(service.orderedDockEntries()[0]).toMatchObject({title: '新题目', waitMinutes: 10, waitStartedAt: running.waitStartedAt});
+    await service.setExpectedTime('scoped', 55);
+    expect(mockTaskOps.updateTaskPlannerFields).toHaveBeenLastCalledWith('scoped', { expectedMinutes: 55, waitMinutes: 30 });
+    expect(service.entries()[0]).toMatchObject({waitMinutes: 10, waitStartedAt: running.waitStartedAt});
+    service.entries.set([{ ...original, sourceKind: 'dock-created' }]);
+    expect(service.orderedDockEntries()[0].title).toBe('原名');
+    service.entries.set([original]);
+    seedTask('scoped', { projectId: 'other', title: '不应混入' });
+    expect(service.orderedDockEntries()[0].title).toBe('原名');
+    const writes = mockTaskOps.updateTaskPlannerFields.mock.calls.length;
+    await expect(service.setExpectedTime('scoped', 120)).resolves.toBe(false);
+    expect(mockTaskOps.updateTaskPlannerFields).toHaveBeenCalledTimes(writes);
+    seedTask('scoped', { title: '已删除', deletedAt: new Date().toISOString() });
+    expect(service.orderedDockEntries()[0].title).toBe('原名');
+    seedTask('scoped', { title: '原名', content: '', expected_minutes: null, wait_minutes: null });
+    expect(service.orderedDockEntries()[0]).toMatchObject({ expectedMinutes: null, waitMinutes: null });
+    mockTaskStore.tasksMap.set(new Map());
+    expect(service.orderedDockEntries()[0]).toMatchObject({ expectedMinutes: 25, waitMinutes: 10 });
+    await expect(service.setWaitTime('scoped', 5)).resolves.toBe(false);
+    expect(mockTaskOps.updateTaskPlannerFields).toHaveBeenCalledTimes(writes);
+  });
+
+  it('does not apply a previous project save after the source task moved to another project', async () => {
+    seedTask('moved', { expected_minutes: 42 });
+    await service.dockTask('moved');
+    const stored = service.entries();
+    mockTaskOps.updateTaskPlannerFields.mockImplementationOnce(async () => {
+      seedTask('moved', { projectId: 'other', expected_minutes: 120 });
+      return true;
+    });
+    await expect(service.setWaitTime('moved', 12)).resolves.toBe(false);
+    expect(service.entries()).toBe(stored);
+    expect(service.orderedDockEntries()[0].waitMinutes).toBeNull();
+    expect(taskMap.get('moved')?.expected_minutes).toBe(120);
+  });
+
   it('dockTask should inherit expected/load/wait attributes from task entity', async () => {
     seedTask('inherit-task', {
       expected_minutes: 35,
@@ -447,9 +511,22 @@ describe('DockEngineService', () => {
     seedTask('sync-task');
     await service.dockTask('sync-task');
 
+    // Publish the actual patch, including explicit clears, before the next gesture reads it.
+    const publish = async (id: string, patch: Partial<{ expectedMinutes: number | null; waitMinutes: number | null; cognitiveLoad: 'low' | 'high' | null }>) => {
+      const task = taskMap.get(id)!;
+      mockTaskStore.setTask({
+        ...task,
+        ...('expectedMinutes' in patch ? { expected_minutes: patch.expectedMinutes } : {}),
+        ...('waitMinutes' in patch ? { wait_minutes: patch.waitMinutes } : {}),
+        ...('cognitiveLoad' in patch ? { cognitive_load: patch.cognitiveLoad } : {}),
+      }, 'project-1');
+      return true;
+    };
+    mockTaskOps.updateTaskPlannerFields.mockImplementationOnce(publish).mockImplementationOnce(publish).mockImplementationOnce(publish);
     await service.toggleLoad('sync-task', 'up');
     await service.setExpectedTime('sync-task', 42);
     await service.setWaitTime('sync-task', 15);
+    expect(service.orderedDockEntries()[0]).toMatchObject({expectedMinutes: 42, waitMinutes: 15, load: 'high'});
 
     expect(mockTaskOps.updateTaskPlannerFields).toHaveBeenCalledWith('sync-task', { cognitiveLoad: 'high' });
     expect(mockTaskOps.updateTaskPlannerFields).toHaveBeenCalledWith('sync-task', {

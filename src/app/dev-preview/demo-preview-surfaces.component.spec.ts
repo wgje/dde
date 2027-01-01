@@ -142,6 +142,10 @@ describe('DemoPreviewSurfacesComponent memory isolation', () => {
     const fixture = render('focus', 'daily-add');
     const title = fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-title-input"]') as HTMLInputElement;
     const count = fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-count-input"]') as HTMLInputElement;
+    expect(count.inputMode).toBe('numeric');
+    title.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true }));
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="dock-v3-daily-title-input"]')).toBe(title);
     expect(title).toBeTruthy();
     expect(count).toBeTruthy();
     expect(title.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('日常任务');

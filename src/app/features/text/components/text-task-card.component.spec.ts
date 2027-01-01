@@ -285,6 +285,29 @@ describe('TextTaskCardComponent', () => {
     const component = createComponent(true);
     expect(component.cardClasses['virtual-list-item']).toBe(false);
   });
+  it('frames the selected card by editor mode and yields to drag and Dock focus states', () => {
+    const component = createComponent(true) as ReturnType<typeof createComponent> & {
+      isDockFocused: () => boolean;
+      onEditorPreviewChange: (isPreview: boolean) => void;
+    };
+    component.isDockFocused = () => false;
+    expect(component.cardClasses['text-task-card--writing']).toBe(true);
+    expect(component.cardClasses['text-task-card--editing']).toBe(false);
+
+    component.onEditorPreviewChange(false);
+    expect(component.cardClasses['text-task-card--writing']).toBe(true);
+    expect(component.cardClasses['text-task-card--editing']).toBe(true);
+
+    component.isDragging = () => true;
+    expect(component.cardClasses['text-task-card--writing']).toBe(false);
+    expect(component.cardClasses['text-task-card--editing']).toBe(false);
+    expect(component.cardClasses['opacity-40 scale-98 border-2 border-retro-teal border-dashed bg-retro-teal/5']).toBe(true);
+
+    component.isDragging = () => false;
+    component.isDockFocused = () => true;
+    expect(component.cardClasses['text-task-card--writing']).toBe(false);
+    expect(component.cardClasses['text-task-card--editing']).toBe(false);
+  });
   it('should emit select on repeated desktop clicks when the card is unselected again', () => {
     const component = createComponent(false);
     const stopPropagation = vi.fn();
@@ -503,6 +526,6 @@ describe('TextTaskCardComponent', () => {
   it('reports all actual task status labels, including archived', () => {
     const card = TestBed.runInInjectionContext(() => new TextTaskCardComponent());
     (card as unknown as { task: () => Task }).task = () => createTask({ status: 'archived' });
-    expect(card.statusLabel()).toBe('Archived');
+    expect(card.statusLabel()).toBe('已归档');
   });
 });

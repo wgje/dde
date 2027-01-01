@@ -192,6 +192,10 @@ export class TextViewTaskOpsService {
     if (target.closest('[data-task-id]') || target.closest('[data-unassigned-task]')) return;
     const isInteractiveTarget = this.eventPathContains(event, node => this.isInteractiveNode(node))
       || isInteractiveSelectionTarget(target);
+    // Let the editor consume the first background click. Collapsing it here
+    // would destroy the fields before its document click listener sees the intent.
+    const editing = this.elementRef.nativeElement.querySelector('[data-task-editing]');
+    if (editing && editing.getAttribute('data-task-editing') === this.ctx.selectedTaskId()) return;
     const clearedSelection = clearActiveTextSelection();
 
     if (isInteractiveTarget) {

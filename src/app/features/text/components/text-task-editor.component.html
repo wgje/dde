@@ -1,27 +1,71 @@
- <div class="text-task-editor-layout animate-collapse-open min-w-0 flex flex-wrap"
-     (click)="$event.stopPropagation()"
-     (keydown.escape)="closeMoreActions($event)"
-    [ngClass]="{'mt-2 gap-3': !isMobile(), 'mt-1.5 gap-1.5 text-task-editor-layout--mobile': isMobile()}">
+<div class="text-task-editor-layout animate-collapse-open min-w-0"
+     (click)="focusController.onSurfaceClick($event)"
+     (keydown.escape)="onEditorEscape($event)"
+     [attr.data-task-editing]="isPreview() ? null : task().id"
+     [class.text-task-editor-layout--mobile]="isMobile()">
 
   <!-- 主编辑区域-->
-  <div class="text-task-editor-main min-w-0" [ngClass]="{'space-y-2': !isMobile(), 'space-y-1.5': isMobile()}">
+  <div class="text-task-editor-main min-w-0">
+
+    <header class="text-task-writing-header" [class.is-editing]="!isPreview()" (click)="focusController.onHeaderClick($event)">
+      <ng-content select="[taskMeta]" />
+      @if (!isPreview() && task().status !== 'archived') {
+        <div class="task-state-switch" role="group" aria-label="任务状态"
+          [attr.aria-busy]="statusPending()">
+          @for (state of taskStates; track state.value) {
+            <button type="button" data-stable-press [attr.aria-pressed]="task().status === state.value"
+              [disabled]="statusPending()" [attr.data-task-state]="state.value"
+              (click)="chooseStatus(state.value)">
+              @if (task().status === state.value) {
+                <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m3 8 3 3 7-7"/></svg>
+              }
+              {{ state.label }}
+            </button>
+          }
+        </div>
+      }
+      @if (isPreview()) {
+        <button type="button" class="task-park-shortcut" data-testid="park-task-btn" data-stable-press
+          [attr.aria-label]="task().parkingMeta?.state === 'parked' ? '任务已停泊' : '停泊任务'"
+          [title]="task().parkingMeta?.state === 'parked' ? '任务已停泊' : '停泊任务'"
+          [class.is-parked]="task().parkingMeta?.state === 'parked'"
+          (click)="onSecondaryAction('park', $event)">
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <circle cx="12" cy="5" r="2.5"/><path d="M12 8v13M7 11h10M3 16c1 3 5 5 9 5s8-2 9-5M3 19v-3h3m12 0h3v3"/>
+          </svg>
+        </button>
+        <button type="button" (click)="enterEditMode('content', $event); $event.stopPropagation()"
+          class="text-task-mode-toggle" aria-label="编辑任务" data-stable-press>
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M4 12.5 13.8 2.7a1.5 1.5 0 0 1 2.1 0l1.4 1.4a1.5 1.5 0 0 1 0 2.1L7.5 16 3 17zM12 4.5 15.5 8"/>
+          </svg>
+          编辑
+        </button>
+      } @else {
+        <button type="button" class="task-preview-grip" data-stable-press
+          data-testid="task-preview-grip" aria-label="返回预览" aria-keyshortcuts="Escape"
+          title="轻点或下拉返回预览，也可按 Esc"
+          (pointerdown)="focusController.startPreviewPull($event)" (pointermove)="focusController.movePreviewPull($event)"
+          (pointerup)="focusController.endPreviewPull($event)" (pointercancel)="focusController.cancelPreviewPull()"
+          (lostpointercapture)="focusController.cancelPreviewPull()" (click)="focusController.onPreviewGripClick($event)">
+          <span aria-hidden="true" [style.transform]="'translateY(' + focusController.pullOffset() + 'px)'"
+            [class.is-ready]="focusController.pullReady()"></span>
+        </button>
+      }
+      <ng-content select="[taskGrip]" />
+    </header>
+    @if (confirmUnpark() && !isPreview() && task().parkingMeta?.state === 'parked') {
+      <div class="task-unpark" role="group" aria-label="确认解除停泊">
+        <span>标为已完成会同时解除停泊。</span>
+        <button type="button" (click)="confirmUnpark.set(false)">取消</button>
+        <button type="button" (click)="chooseStatus('completed', true)">确认完成</button>
+      </div>
+    }
+    @if (statusFailed()) {
+      <div class="text-task-inline-error" role="alert">任务状态未保存，请重试</div>
+    }
 
     <section class="text-task-writing-surface" [class.is-editing]="!isPreview()">
-      <header class="text-task-writing-header">
-        <button
-          type="button"
-          (click)="onPreviewToggleButtonClick($event)"
-          class="text-task-mode-toggle"
-          [ngClass]="{
-            'is-preview': isPreview(),
-            'is-editing': !isPreview()
-          }"
-          [attr.aria-label]="isPreview() ? '编辑任务' : '完成任务编辑'"
-          title="切换预览/编辑">
-          {{ isPreview() ? '编辑' : '完成' }}
-        </button>
-      </header>
-
       @if (isPreview()) {
         <button
           type="button"
@@ -29,19 +73,19 @@
           data-title-preview-trigger
           data-stable-press
           (click)="enterEditMode('title', $event); $event.stopPropagation()"
-          class="text-task-title-preview w-full text-left font-medium text-retro-dark dark:text-stone-200 transition-colors line-clamp-2"
+          class="text-task-title-preview"
           title="点击编辑标题">
           {{ previewTitle() }}
         </button>
 
         <!-- Markdown 预览 - 点击切换到编辑模式，点击 checkbox 切换待办状态 -->
-        <div class="text-task-content-section relative">
+        <div class="text-task-content-section">
           @if (hasPreviewContent()) {
             <div
               data-testid="task-content"
               (click)="onPreviewClick($event)"
-              class="text-task-content-surface w-full overflow-hidden markdown-preview markdown-preview-adaptive cursor-pointer transition-colors"
-              [ngClass]="{'max-h-20 px-1 py-0.5 text-xs': !isMobile(), 'max-h-16 px-0.5 py-0.5 text-[11px]': isMobile()}"
+              (keydown)="focusController.onReadingKey($event)"
+              class="text-task-content-surface w-full overflow-hidden markdown-preview markdown-preview-adaptive cursor-pointer"
               [innerHTML]="localContent() | safeMarkdown"
               title="点击编辑">
             </div>
@@ -51,10 +95,8 @@
               data-testid="task-content-empty"
               data-stable-press
               (click)="enterEditMode('content', $event); $event.stopPropagation()"
-              class="text-task-content-surface text-task-content-empty w-full text-left text-stone-400 dark:text-stone-500 italic transition-colors"
-              [ngClass]="{'px-1 py-0.5 text-xs': !isMobile(), 'px-0.5 py-0.5 text-[11px]': isMobile()}"
-              title="点击输入内容">
-              点击输入内容...
+              class="text-task-content-surface text-task-content-empty w-full text-left">
+              点击输入内容
             </button>
           }
         </div>
@@ -73,8 +115,6 @@
             (blur)="onInputBlur('title')"
             (compositionstart)="onCompositionStart('title')"
             (compositionend)="onCompositionEnd('title', titleInput.value)"
-            (mousedown)="isSelecting = true"
-            (mouseup)="isSelecting = false"
             spellcheck="false"
             class="nf-outlined-field-control text-task-title-input touch-manipulation">
         </label>
@@ -91,61 +131,49 @@
             (blur)="onInputBlur('content')"
             (compositionstart)="onCompositionStart('content')"
             (compositionend)="onCompositionEnd('content', contentInput.value)"
-            (mousedown)="isSelecting = true"
-            (mouseup)="isSelecting = false"
             spellcheck="false"
-            class="nf-outlined-field-control text-task-content-input touch-manipulation"></textarea>
+            class="nf-outlined-field-control text-task-content-input touch-manipulation" rows="4"></textarea>
         </label>
       }
     </section>
 
-    @if (!isPreview() && textSaveState() === 'failed') {
+    @if (isPreview() && attentionSaveState() === 'failed') {
+      <div role="alert" class="text-task-inline-error">注意事项本地保存失败，请稍后重试</div>
+    }
+    @if (textSaveState() === 'failed') {
       <div
         data-testid="task-text-save-error"
-        class="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-700 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
+        role="alert"
+        class="text-task-inline-error">
         任务文本本地保存失败，请稍后重试
       </div>
     }
 
-    <details data-testid="task-options" class="text-task-options"
-      [open]="plannerSaveState() === 'failed' || attentionSaveState() === 'failed'">
-      <summary class="text-task-options-summary">任务选项
-        @if (sidecarSummary().hasSignals) {
-          <span class="text-task-options-count">{{ sidecarSummary().badges.length }}</span>
-        }
-      </summary>
-      <div class="text-task-options-body">
-        <app-knowledge-anchor
-          [taskId]="task().id"
-          [isMobile]="isMobile()"
-          [editable]="!isPreview()"
-          [manageable]="isPreview()"
-          [compact]="isPreview()">
-        </app-knowledge-anchor>
     <!-- 快速待办输入 - 仅在编辑模式下显示 -->
     @if (!isPreview()) {
-      <div class="text-task-quick-todo-row flex items-stretch gap-1.5">
+      <div class="text-task-quick-todo-row">
         <label class="nf-outlined-field nf-outlined-field--compact text-task-quick-todo-field min-w-0 flex-1">
           <span class="nf-outlined-field-label">快速待办</span>
+          <svg class="text-task-quick-todo-glyph" viewBox="0 0 20 20" aria-hidden="true"><rect x="3" y="3" width="14" height="14" rx="3"/><path d="m6 10 3 3 5-6"/></svg>
           <input
             #quickTodoInput
             type="text"
             aria-label="快速待办"
-            (keydown.enter)="addQuickTodo(quickTodoInput)"
+            [value]="quickTodoDraft()"
+            (input)="quickTodoDraft.set(quickTodoInput.value)"
+            (keydown.enter)="onQuickTodoEnter($event, quickTodoInput)"
             (focus)="onInputFocus('todo')"
             (blur)="onInputBlur('todo')"
-            (mousedown)="isSelecting = true"
-            (mouseup)="isSelecting = false"
             spellcheck="false"
             class="nf-outlined-field-control text-task-quick-todo-input"
-            placeholder="输入待办内容，按回车添加...">
+            placeholder="输入待办内容">
         </label>
         <button
           type="button"
           (click)="addQuickTodo(quickTodoInput)"
           [disabled]="quickTodoSavePending()"
           [attr.aria-busy]="quickTodoSavePending()"
-          class="text-task-quick-todo-add flex-shrink-0 bg-retro-rust text-white hover:bg-retro-rust/90 disabled:opacity-50 rounded transition-colors flex items-center justify-center"
+          class="text-task-quick-todo-add" data-stable-press
           aria-label="添加待办"
           title="添加待办">
           <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true">
@@ -159,22 +187,12 @@
     @if (!isPreview()) {
       <div
         data-testid="task-attention-editor"
-        class="space-y-1 rounded-lg border border-amber-200 bg-amber-50/70 dark:border-amber-700 dark:bg-amber-900/20"
-        [ngClass]="{'p-2': !isMobile(), 'p-1.5': isMobile()}">
-        <div class="flex items-center justify-between gap-2 text-[11px] font-medium text-amber-700 dark:text-amber-200">
-          <span>注意事项 · {{ attentionDraftRows().length }}</span>
-          @if (hiddenAttentionRowCount() > 0) {
-            <button type="button" (click)="toggleAttentionRowsExpanded()" class="rounded px-1.5 py-0.5 hover:bg-amber-100 dark:hover:bg-amber-900/40">
-              {{ isAttentionRowsExpanded() ? '收起' : '展开 +' + hiddenAttentionRowCount() }}
-            </button>
-          }
-        </div>
-        <div class="max-h-40 space-y-1 overflow-y-auto pr-0.5">
-        @if (attentionDraftRows().length === 0) {
-          <div class="rounded bg-white/70 px-2 py-1.5 text-[11px] text-amber-600 dark:bg-stone-800/70 dark:text-amber-200">暂无注意事项</div>
-        }
+        class="text-task-attention-editor"
+        [class.is-empty]="attentionDraftRows().length === 0">
+        @if (attentionDraftRows().length > 0) {
+        <div class="text-task-attention-list">
         @for (row of visibleAttentionDraftRows(); track row.item.id ?? row.index) {
-          <div class="text-task-attention-row flex items-center gap-1.5">
+          <div class="text-task-attention-row">
             <input
               #attentionInput
               data-testid="task-attention-input"
@@ -191,110 +209,122 @@
               data-testid="task-attention-remove"
               type="button"
               (click)="removeAttentionRow(row.index)"
-              class="text-task-attention-remove flex flex-shrink-0 items-center justify-center rounded text-amber-600 hover:bg-amber-100 dark:text-amber-300 dark:hover:bg-amber-900/40"
+              class="text-task-attention-remove" data-stable-press
               title="删除注意事项">×</button>
           </div>
         }
         </div>
-        <button
-          data-testid="task-attention-add"
-          type="button"
-          (click)="addAttentionRow()"
-          class="w-full rounded border border-dashed border-amber-300 px-2 py-1 text-[11px] font-medium text-amber-700 hover:bg-amber-100 dark:border-amber-700 dark:text-amber-200 dark:hover:bg-amber-900/40">
-          + 添加注意
-        </button>
+        }
+        <div class="text-task-attention-footer">
+          <button
+            data-testid="task-attention-add"
+            type="button"
+            (click)="addAttentionRow()"
+            class="text-task-attention-add" data-stable-press>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 4v12M4 10h12"/></svg>注意事项
+          </button>
+          <button type="button" data-testid="task-link-add" class="task-link-add" data-stable-press
+            [attr.aria-expanded]="linkInputOpen()" [attr.aria-controls]="'task-links-' + task().id"
+            (click)="toggleLinkInput()">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m9 15 6-6M7 11l-2 2a4.25 4.25 0 0 0 6 6l2-2M11 7l2-2a4.25 4.25 0 0 1 6 6l-2 2"/>
+            </svg>关联思源
+          </button>
+          @if (hiddenAttentionRowCount() > 0 || isAttentionRowsExpanded()) {
+            <button type="button" class="text-task-attention-expand" data-stable-press
+              [attr.aria-expanded]="isAttentionRowsExpanded()"
+              (click)="toggleAttentionRowsExpanded()">
+              {{ isAttentionRowsExpanded() ? '收起' : '+' + hiddenAttentionRowCount() }}
+            </button>
+          }
+        </div>
+        @if (attentionSaveState() === 'failed') {
+          <div data-testid="task-attention-save-error" role="alert" class="text-task-inline-error">注意事项本地保存失败，请稍后重试</div>
+        }
       </div>
 
     }
 
     @if (isPreview() && sidecarSummary().hasSignals) {
-      <section data-testid="task-sidecar-summary" aria-label="任务僚机"
-        class="space-y-2 rounded-lg border border-amber-200 bg-amber-50/70 p-2 dark:border-amber-700 dark:bg-amber-900/20">
-        <h3 class="text-xs font-medium text-amber-700 dark:text-amber-200">僚机</h3>
-        <ul class="space-y-1 text-xs text-stone-700 dark:text-stone-200">
+      <section data-testid="task-sidecar-summary" aria-label="任务僚机" class="text-task-sidecar-summary">
+        <h3 class="text-task-sidecar-heading">僚机</h3>
+        <ul>
           @for (line of sidecarSummary().tooltipLines; track $index) {
             <li>{{ line }}</li>
           }
         </ul>
       </section>
     }
+    <app-knowledge-anchor class="task-links" [id]="'task-links-' + task().id"
+      [taskId]="task().id" [isMobile]="isMobile()"
+      [editable]="!isPreview() && linkInputOpen()" [manageable]="true" [compact]="isPreview()">
+    </app-knowledge-anchor>
 
-      <fieldset data-testid="task-parking-planner" class="text-task-planner min-w-0 space-y-2 rounded-lg border border-stone-200 p-2 dark:border-stone-600">
-        <legend class="px-1 text-xs font-medium text-stone-700 dark:text-stone-200">停泊规划</legend>
-        @if (!isPreview()) {
-          <div class="text-task-planning-grid grid grid-cols-3 gap-2">
+    @if (!isPreview() || task().expected_minutes || task().wait_minutes || task().cognitive_load) {
+      <fieldset data-testid="task-parking-planner" class="text-task-planner" [class.is-reading]="isPreview()">
+        <legend class="text-task-planner-legend">停泊规划</legend>
+        @if (isPreview()) {
+          <div class="task-plan-values">
+            @if (task().expected_minutes) {
+              <button type="button" data-plan-edit="expected" data-stable-press
+                (click)="editPlan('expected', $event)" title="编辑预计时长">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="7.5"/><path d="M10 5.5v5l3 1.5"/></svg>
+                预计 {{ task().expected_minutes }} 分
+              </button>
+            }
+            @if (task().wait_minutes) {
+              <button type="button" data-plan-edit="wait" data-stable-press
+                (click)="editPlan('wait', $event)" title="编辑等待时间">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M5 2.5h10m-10 15h10m-9-15V5q0 2 4 5t4 5v2.5m0-15V5q0 2-4 5t-4 5v2.5"/></svg>
+                等待 {{ task().wait_minutes }} 分
+              </button>
+            }
+            @if (task().cognitive_load) {
+              <button type="button" data-plan-edit="load" data-stable-press
+                (click)="editPlan('load', $event)" title="编辑认知负荷">
+                <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 16v-4m6 4V8m6 8V4"/></svg>
+                {{ task().cognitive_load === 'high' ? '高负荷' : '低负荷' }}
+              </button>
+            }
+          </div>
+        } @else {
+          <div class="text-task-planning-grid">
             <label class="nf-outlined-field nf-outlined-field--compact text-task-planner-field">
-              <span class="nf-outlined-field-label">预计</span>
-              <input
-                type="number"
-                #expectedMinutesInput
-                min="1"
-                [value]="localExpectedMinutes()"
-                (input)="onExpectedMinutesChange(expectedMinutesInput.value)"
-                class="nf-outlined-field-control text-task-planner-control"
-                aria-label="停泊预计时长（分钟）">
+              <span>预计</span>
+              <input type="number" min="1" inputmode="numeric" placeholder="—" #expectedMinutesInput
+                data-plan-field="expected" aria-label="停泊预计时长（分钟）"
+                [value]="localExpectedMinutes()" (input)="onExpectedMinutesChange(expectedMinutesInput.value)"
+                class="nf-outlined-field-control text-task-planner-control">
+              <span class="plan-unit">分</span>
             </label>
             <label class="nf-outlined-field nf-outlined-field--compact text-task-planner-field">
-              <span class="nf-outlined-field-label">负荷</span>
-              <select
-                aria-label="停泊认知负荷"
-                #cognitiveLoadSelect
-                [value]="localCognitiveLoad()"
-                (change)="onCognitiveLoadChange(cognitiveLoadSelect.value)"
+              <span>等待</span>
+              <input type="number" min="1" inputmode="numeric" placeholder="—" #waitMinutesInput
+                data-plan-field="wait" aria-label="停泊等待时长（分钟）"
+                [value]="localWaitMinutes()" (input)="onWaitMinutesChange(waitMinutesInput.value)"
+                class="nf-outlined-field-control text-task-planner-control">
+              <span class="plan-unit">分</span>
+            </label>
+            <label class="nf-outlined-field nf-outlined-field--compact text-task-planner-field task-load">
+              <select #cognitiveLoadSelect data-plan-field="load" aria-label="停泊认知负荷"
+                [value]="localCognitiveLoad()" (change)="onCognitiveLoadChange(cognitiveLoadSelect.value)"
+                [class.is-empty]="!localCognitiveLoad()"
                 class="nf-outlined-field-control text-task-planner-control text-task-planner-select">
-                <option value="">未设</option>
+                <option value="">负荷</option>
                 <option value="low">低负荷</option>
                 <option value="high">高负荷</option>
               </select>
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
             </label>
-            <label class="nf-outlined-field nf-outlined-field--compact text-task-planner-field">
-              <span class="nf-outlined-field-label">等待</span>
-              <input
-                type="number"
-                #waitMinutesInput
-                min="1"
-                [value]="localWaitMinutes()"
-                (input)="onWaitMinutesChange(waitMinutesInput.value)"
-                class="nf-outlined-field-control text-task-planner-control"
-                aria-label="停泊等待时长（分钟）">
-            </label>
-          </div>
-          @if (plannerSaveState() === 'failed') {
-            <div
-              data-testid="task-planner-save-error"
-              class="rounded border border-amber-200 bg-amber-50 px-2 py-1 text-[11px] text-amber-700 dark:border-amber-700 dark:bg-amber-900/20 dark:text-amber-200">
-              规划字段本地保存失败，请稍后重试
-            </div>
-          }
-        } @else {
-          <div class="flex flex-wrap gap-2 text-xs text-stone-600 dark:text-stone-300">
-            @if ((task().expected_minutes ?? 0) > 0) { <span>预计 {{ task().expected_minutes }}m</span> }
-            @if ((task().wait_minutes ?? 0) > 0) { <span>等待 {{ task().wait_minutes }}m</span> }
-            @if (task().cognitive_load) { <span>{{ task().cognitive_load === 'high' ? '高负荷' : '低负荷' }}</span> }
           </div>
         }
-        <button
-          type="button"
-          (click)="onSecondaryAction('park', $event)"
-          data-testid="park-task-btn"
-          class="text-task-action-button w-full font-medium rounded-md flex items-center justify-center transition-colors duration-200"
-          [ngClass]="{
-          'px-2 py-1 text-xs gap-1': !isMobile(),
-          'px-1.5 py-0.5 text-[10px] gap-0.5': isMobile(),
-          'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-600': task().parkingMeta?.state === 'parked',
-          'bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-500 text-amber-600 dark:text-amber-400 hover:text-white border border-amber-200 dark:border-amber-700 hover:border-amber-500': task().parkingMeta?.state !== 'parked'
-          }"
-          [title]="task().parkingMeta?.state === 'parked' ? '任务已在停泊坞中' : '停泊任务，稍后处理'">
-          <svg [ngClass]="{'w-3 h-3': !isMobile(), 'w-2.5 h-2.5': isMobile()}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-          <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
-          <polyline points="17 21 17 13 7 13 7 21"/>
-          </svg>
-          {{ task().parkingMeta?.state === 'parked' ? '已停泊' : '停泊' }}
-        </button>
       </fieldset>
-
+    }
+    @if (plannerSaveState() === 'failed') {
+      <div data-testid="task-planner-save-error" role="alert" class="text-task-inline-error">
+        规划字段本地保存失败，请稍后重试
       </div>
-    </details>
+    }
 
     <!-- 桌面端：附件管理独立显示 - 暂时隐藏 -->
     <!-- @if (!isMobile() && userId() && projectId()) {
@@ -311,26 +341,27 @@
 
     <!-- 操作按钮 - 仅在编辑模式下显示 -->
     @if (!isPreview()) {
-      <div class="text-task-editor-actions flex flex-wrap border-t border-stone-100 dark:border-stone-700"
-           [ngClass]="{'gap-2 pt-2': !isMobile(), 'gap-1.5 pt-1.5': isMobile()}">
+      <div class="text-task-editor-actions">
         <button
+          type="button"
           (click)="onAddSiblingAction($event)"
-          class="text-task-action-button flex-1 bg-retro-teal/10 hover:bg-retro-teal text-retro-teal hover:text-white border border-retro-teal/30 font-medium rounded-md flex items-center justify-center transition-colors"
-          [ngClass]="{'px-2 py-1 text-xs gap-1': !isMobile(), 'px-1.5 py-0.5 text-[10px] gap-0.5': isMobile()}"
+          data-stable-press class="text-task-action-button text-task-action-button--sibling flex-1"
+          [ngClass]="{'py-0.5 text-[10px]': isMobile()}"
           title="添加同级">
-          <svg [ngClass]="{'w-3 h-3': !isMobile(), 'w-2.5 h-2.5': isMobile()}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="text-task-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <line x1="12" y1="5" x2="12" y2="19"/>
             <line x1="5" y1="12" x2="19" y2="12"/>
           </svg>
           同级
         </button>
         <button
+          type="button"
           (click)="onAddChildAction($event)"
           data-testid="add-child-task-btn"
-          class="text-task-action-button flex-1 bg-retro-rust/10 hover:bg-retro-rust text-retro-rust hover:text-white border border-retro-rust/30 font-medium rounded-md flex items-center justify-center transition-colors"
-          [ngClass]="{'px-2 py-1 text-xs gap-1': !isMobile(), 'px-1.5 py-0.5 text-[10px] gap-0.5': isMobile()}"
+          data-stable-press class="text-task-action-button text-task-action-button--child flex-1"
+          [ngClass]="{'py-0.5 text-[10px]': isMobile()}"
           title="添加下级">
-          <svg [ngClass]="{'w-3 h-3': !isMobile(), 'w-2.5 h-2.5': isMobile()}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="text-task-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <polyline points="15 10 20 15 15 20"/>
             <path d="M4 4v7a4 4 0 0 0 4 4h12"/>
           </svg>
@@ -365,12 +396,12 @@
           #moreActionsTrigger
           type="button"
           data-testid="task-more-actions-trigger"
-          class="text-task-action-button text-task-more-trigger flex items-center justify-center gap-1 rounded-md border border-stone-200 dark:border-stone-600 bg-stone-50 dark:bg-stone-700 text-stone-600 dark:text-stone-300"
-          [ngClass]="{'px-2 py-1 text-xs': !isMobile(), 'px-1.5 py-0.5 text-[10px] gap-0.5': isMobile()}"
+          data-stable-press class="text-task-action-button text-task-more-trigger"
+          [ngClass]="{'py-0.5 text-[10px]': isMobile()}"
           [attr.aria-expanded]="isMoreActionsOpen()"
           [attr.aria-controls]="'task-secondary-actions-' + task().id"
           (click)="toggleMoreActions($event)">
-          更多 <span aria-hidden="true" class="text-task-more-chevron" [class.is-open]="isMoreActionsOpen()">⌄</span>
+          更多 <span aria-hidden="true" class="text-task-more-chevron" [class.is-open]="isMoreActionsOpen()"><svg viewBox="0 0 16 16"><path d="m4 6 4 4 4-4"/></svg></span>
         </button>
         <div
           class="text-task-secondary-actions"
@@ -381,28 +412,25 @@
           type="button"
           (click)="onSecondaryAction('park', $event)"
           data-testid="park-task-btn"
-          class="text-task-action-button flex-1 font-medium rounded-md flex items-center justify-center transition-colors duration-200"
-          [ngClass]="{
-            'px-2 py-1 text-xs gap-1': !isMobile(),
-            'px-1.5 py-0.5 text-[10px] gap-0.5': isMobile(),
-            'bg-amber-100 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-600': task().parkingMeta?.state === 'parked',
-            'bg-amber-50 dark:bg-amber-900/20 hover:bg-amber-500 text-amber-600 dark:text-amber-400 hover:text-white border border-amber-200 dark:border-amber-700 hover:border-amber-500': task().parkingMeta?.state !== 'parked'
-          }"
+          data-stable-press class="text-task-action-button text-task-action-button--park flex-1"
+          [class.is-parked]="task().parkingMeta?.state === 'parked'"
+          [ngClass]="{'py-0.5 text-[10px]': isMobile()}"
           [title]="task().parkingMeta?.state === 'parked' ? '任务已在停泊坞中' : '停泊任务，稍后处理'">
-          <svg [ngClass]="{'w-3 h-3': !isMobile(), 'w-2.5 h-2.5': isMobile()}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="text-task-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
             <polyline points="17 21 17 13 7 13 7 21"/>
           </svg>
           {{ task().parkingMeta?.state === 'parked' ? '已停泊' : '停泊' }}
         </button>
         <button
+          type="button"
           (click)="onSecondaryAction('delete', $event)"
           data-testid="delete-task-btn"
-          class="text-task-action-button text-task-action-button--delete bg-stone-100 dark:bg-stone-700 hover:bg-red-500 text-stone-400 dark:text-stone-500 hover:text-white border border-stone-200 dark:border-stone-600 hover:border-red-500 font-medium rounded-md flex items-center justify-center transition-colors"
-          [ngClass]="{'px-2 py-1 text-xs': !isMobile(), 'px-1.5 py-0.5 text-[10px]': isMobile()}"
+          data-stable-press class="text-task-action-button text-task-action-button--delete"
+          [ngClass]="{'py-0.5 text-[10px]': isMobile()}"
           aria-label="删除任务"
           title="删除任务">
-          <svg [ngClass]="{'w-3 h-3': !isMobile(), 'w-2.5 h-2.5': isMobile()}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <svg class="text-task-action-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
             <polyline points="3 6 5 6 21 6"/>
             <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>
           </svg>

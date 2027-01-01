@@ -26,7 +26,7 @@ import { TextStageCardComponent } from './text-stage-card.component';
       class="text-stages-section flex-1 min-h-0 min-w-0 overflow-hidden flex flex-col"
       [ngClass]="{'px-4 pb-6': !isMobile, 'px-2 pb-4': isMobile}">
       <div 
-        class="text-stages-surface rounded-xl bg-panel/70 border border-retro-muted/20 px-2 py-2 w-full flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden"
+        class="text-stages-surface rounded-xl bg-panel/70 dark:bg-stone-800/40 border border-retro-muted/20 dark:border-stone-700/60 px-2 py-2 w-full flex-1 min-h-0 min-w-0 flex flex-col overflow-hidden"
         [ngClass]="{'rounded-2xl px-4 py-3': !isMobile}">
         
         <div class="inline-filter-area" (click)="$event.stopPropagation()" (keydown.escape)="closeFilters()">
@@ -73,7 +73,7 @@ import { TextStageCardComponent } from './text-stage-card.component';
         </div>
 
         <!-- 阶段列表 -->
-           <div class="stage-scroll-container custom-scrollbar w-full flex-1 min-h-0 min-w-0 overflow-auto"
+           <div class="stage-scroll-container w-full flex-1 min-h-0 min-w-0 overflow-auto"
              data-stage-scroll-container>
           @for (stage of visibleStages(); track stage.stageNumber) {
             <app-text-stage-card
@@ -170,8 +170,17 @@ import { TextStageCardComponent } from './text-stage-card.component';
       transform: translateZ(0);
     }
 
-    :host(.text-stages-mobile) .stage-scroll-container { gap: 8px; scrollbar-gutter: stable; }
+    :host(.text-stages-mobile) .stage-scroll-container { gap: 8px; }
     :host(.text-stages-mobile) .add-stage-button { padding: 16px 0; }
+    .stage-scroll-container::-webkit-scrollbar { width: 3px; }
+    .stage-scroll-container::-webkit-scrollbar-thumb {
+      background: color-mix(in srgb, var(--theme-text, #78716c) 28%, transparent);
+      border-radius: 8px;
+    }
+    .stage-scroll-container::-webkit-scrollbar-thumb:hover { background: var(--theme-text, #78716c); }
+    @supports not selector(::-webkit-scrollbar) {
+      .stage-scroll-container { scrollbar-width: thin; scrollbar-color: var(--theme-border, #a8a29e) transparent; }
+    }
     .stage-scroll-item {
       min-width: 0;
       scroll-margin-block: 0.75rem;

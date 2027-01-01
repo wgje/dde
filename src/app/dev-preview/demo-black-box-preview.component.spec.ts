@@ -31,6 +31,12 @@ describe('complete inbox preview', () => {
     expect(textInput.classList.contains('nf-outlined-field-control')).toBe(true);
     expect(textInput.closest('label.nf-outlined-field')?.querySelector('.nf-outlined-field-label')?.textContent?.trim()).toBe('想法');
     expect(textInput.closest('.nf-outlined-dark')).not.toBeNull();
+    textInput.value = '尚在输入的想法';
+    textInput.dispatchEvent(new Event('input', {bubbles: true}));
+    textInput.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',ctrlKey:true,repeat:true,bubbles:true}));
+    textInput.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter',ctrlKey:true,isComposing:true,bubbles:true}));
+    panel.detectChanges();
+    expect(textInput.value).toBe('尚在输入的想法');
     panel.destroy();
     TestBed.resetTestingModule();
 

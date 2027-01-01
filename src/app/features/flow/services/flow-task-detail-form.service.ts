@@ -1,4 +1,4 @@
-import { Injectable, inject, signal, effect } from '@angular/core';
+import { afterNextRender, effect, inject, Injectable, type Injector, signal } from '@angular/core';
 import { ProjectStateService } from '../../../../services/project-state.service';
 import { ChangeTrackerService } from '../../../../services/change-tracker.service';
 import { LoggerService } from '../../../../services/logger.service';
@@ -230,6 +230,54 @@ export class FlowTaskDetailFormService {
     return null;
   }
 
+  focusWritingField(host: HTMLElement, injector: Injector, currentId: () => string | undefined,
+      taskId: string, field: 'title' | 'content'): void {
+    afterNextRender(() => {
+      if (!this.isEditMode() || currentId() !== taskId || !host.isConnected) return;
+      const active = document.activeElement;
+      if (active && active !== document.body && !active.matches('[data-flow-mode]')) return;
+      const input = host.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        field === 'title' ? '.flow-detail-title-field input' : '.flow-detail-content-field textarea',
+      );
+      if (!input) return;
+      input.focus();
+      queueMicrotask(() => {
+        if (document.activeElement !== input || currentId() !== taskId) return;
+        if (field === 'title') input.select();
+        else input.setSelectionRange(input.value.length, input.value.length);
+      });
+    }, { injector });
+  }
+
+  onWritingEscape(event: KeyboardEvent, host: HTMLElement, injector: Injector): void {
+    if (event.defaultPrevented || !this.isEditMode()) return;
+    if (event.isComposing || event.keyCode === 229 || event.repeat) {
+      event.stopPropagation();
+      return;
+    }
+    const field = event.target;
+    if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement)) return;
+    event.stopPropagation();
+    event.preventDefault();
+    if (field.selectionStart !== field.selectionEnd) {
+      field.setSelectionRange(field.selectionEnd, field.selectionEnd);
+      return;
+    }
+    if (field.closest('.flow-detail-quick-todo-field') && field.value.trim()) {
+      field.blur();
+      return;
+    }
+    field.blur();
+    this.isEditMode.set(false);
+    this.isTogglingMode.set(false);
+    const trigger = host.querySelector<HTMLButtonElement>('[data-flow-mode]');
+    const previousId = this.currentTaskId;
+    afterNextRender(() => {
+      if (!trigger?.isConnected || this.isEditMode() || this.currentTaskId !== previousId) return;
+      if (document.activeElement === document.body || !document.activeElement) trigger.focus({ preventScroll: true });
+    }, { injector });
+  }
+
   /** 切换编辑模式（带节流保护，防止 Rage Click） */
   toggleEditMode(): void {
     if (this.isTogglingMode()) {
@@ -256,7 +304,8 @@ export class FlowTaskDetailFormService {
     if (this.isSelecting) return false;
 
     const clickedInsideContainer = containerElement.contains(target);
-    const isInteractiveTarget = isInteractiveSelectionTarget(target);
+    const isInteractiveTarget = isInteractiveSelectionTarget(target)
+      || (target instanceof Element && !!target.closest('label.nf-outlined-field, [tabindex="0"], [role="dialog"]'));
     const isInteractiveElement = clickedInsideContainer && isInteractiveTarget;
     const selection = window.getSelection();
     const activeElement = this.getScopedActiveElement(containerElement);

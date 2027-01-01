@@ -569,6 +569,10 @@ export class FlowTaskDetailComponent implements OnDestroy {
     this.cdr.markForCheck();
   }
 
+  onWritingEscape(event: KeyboardEvent): void {
+    this.formService.onWritingEscape(event, this.elementRef.nativeElement, this.injector);
+  }
+
   onEditToggleClick(): void {
     if (Date.now() < this.ignorePreviewClicksUntil && this.isEditMode()) {
       if (this.isTogglingMode()) {
@@ -581,7 +585,10 @@ export class FlowTaskDetailComponent implements OnDestroy {
 
   toggleEditMode(): void {
     const task = this.task();
-    if (task && this.projectOwner.isTaskCurrent(task.id, task)) this.formService.toggleEditMode();
+    if (!task || !this.projectOwner.isTaskCurrent(task.id, task)) return;
+    const wasEditing = this.isEditMode();
+    this.formService.toggleEditMode();
+    if (!wasEditing && this.isEditMode()) this.formService.focusWritingField(this.elementRef.nativeElement, this.injector, () => this.task()?.id, task.id, 'title');
   }
 
   /**
@@ -589,6 +596,12 @@ export class FlowTaskDetailComponent implements OnDestroy {
    * 点击待办 checkbox 时切换完成状态；点击其他区域进入编辑模式
    */
   async onPreviewClick(event: MouseEvent): Promise<void> {
+    const selection = window.getSelection();
+    if (selection?.anchorNode && !selection.isCollapsed && event.currentTarget instanceof Element &&
+        event.currentTarget.contains(selection.anchorNode)) {
+      event.stopPropagation();
+      return;
+    }
     if (this.handlePreviewLinkClick(event)) {
       return;
     }
@@ -617,7 +630,9 @@ export class FlowTaskDetailComponent implements OnDestroy {
         return;
       }
       this.suppressedDocumentClickStamp = event.timeStamp;
-      this.toggleEditMode();
+      const field = event.target instanceof Element && event.target.closest('h4') ? 'title' : 'content';
+      this.formService.toggleEditMode();
+      if (this.isEditMode()) this.formService.focusWritingField(this.elementRef.nativeElement, this.injector, () => this.task()?.id, task.id, field);
     }
   }
 
@@ -651,24 +666,17 @@ export class FlowTaskDetailComponent implements OnDestroy {
     }
   }
 
-  /** 监听 document 触摸事件（移动端），编辑模式下触摸非交互区域退出编辑 */
-  @HostListener('document:touchstart', ['$event'])
-  onDocumentTouchStart(event: TouchEvent): void {
-    const activeElement = document.activeElement;
-    if (activeElement && (activeElement.tagName === 'INPUT' || activeElement.tagName === 'TEXTAREA')) {
-      return;
-    }
-    if (this.formService.shouldExitEditMode(event.target as HTMLElement, this.elementRef.nativeElement)) {
-      this.isEditMode.set(false);
-      if (this.isTogglingMode()) {
-        this.isTogglingMode.set(false);
-      }
-    }
+  // End a selection even when a drag releases outside the field.
+  @HostListener('document:mouseup')
+  @HostListener('window:blur')
+  releaseTextSelection(): void {
+    this.formService.isSelecting = false;
   }
 
+  private dragSize = {width: 320, height: 480};
 
-  
   startDrag(event: MouseEvent | TouchEvent) {
+    if (event.target instanceof Element && event.target.closest('button, a, input, textarea, select')) return;
     event.preventDefault();
     const _pos = this.position();
     const clientX = event instanceof MouseEvent ? event.clientX : event.touches[0].clientX;
@@ -683,6 +691,7 @@ export class FlowTaskDetailComponent implements OnDestroy {
     
     const parentRect = parentEl.getBoundingClientRect();
     const panelRect = panelEl.getBoundingClientRect();
+    this.dragSize = { width: panelRect.width || 320, height: panelRect.height || 480 };
     
     this.dragState = {
       isDragging: true,
@@ -724,8 +733,8 @@ export class FlowTaskDetailComponent implements OnDestroy {
       offsetY: this.dragState.offsetY,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
-      panelWidth: 256,
-      panelHeight: 384,
+      panelWidth: this.dragSize.width,
+      panelHeight: this.dragSize.height,
       marginPx: 20,
     });
 
@@ -879,16 +888,28 @@ export class FlowTaskDetailComponent implements OnDestroy {
     }
   }
 
-  async addQuickTodo(taskId: string, inputEl: HTMLInputElement): Promise<boolean> {
-    const text = inputEl.value.trim();
-    if (!text) return false;
+  private readonly pendingQuickTodos = new WeakSet<HTMLInputElement>();
 
-    const operation = this.projectOwner.startOperation(taskId, this.task(),
-      () => this.flowTaskOps.addQuickTodo(taskId, text));
-    if (!operation || !(await operation.result) || !operation.isCurrent()) return false;
-    inputEl.value = '';
-    inputEl.focus();
-    return true;
+  async addQuickTodo(taskId: string, inputEl: HTMLInputElement): Promise<boolean> {
+    const submitted = inputEl.value;
+    const text = submitted.trim();
+    if (!text || this.pendingQuickTodos.has(inputEl)) return false;
+
+    this.pendingQuickTodos.add(inputEl);
+    try {
+      const operation = this.projectOwner.startOperation(taskId, this.task(),
+        () => this.flowTaskOps.addQuickTodo(taskId, text));
+      if (!operation || !(await operation.result) || !operation.isCurrent()) return false;
+      if (inputEl.value === submitted) {
+        inputEl.value = '';
+        if (inputEl.isConnected && inputEl.closest('[data-quick-todo-row]')?.contains(document.activeElement)) {
+          inputEl.focus({ preventScroll: true });
+        }
+      }
+      return true;
+    } finally {
+      this.pendingQuickTodos.delete(inputEl);
+    }
   }
   private retireProjectTaskUi(): void {
     this.showReminderMenu.set(false);

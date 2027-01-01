@@ -21,6 +21,7 @@ import { ToastService } from './toast.service';
 
 export interface DockEntryFieldContext {
   entries: WritableSignal<DockEntry[]>;
+  currentEntry?: (taskId: string) => DockEntry | undefined;
   focusSessionContext: () => { id: string; startedAt: number } | null;
   rebalanceAutoZones: () => void;
   persistDockSnapshotNow: (entries: DockEntry[]) => Promise<boolean>;
@@ -63,15 +64,30 @@ export class DockEntryFieldService {
     this._ctx = ctx;
   }
 
+  // Do not fall back to the snapshot if the project guard rejected the current owner.
+  private currentEntry(taskId: string): DockEntry | undefined {
+    return this.ctx.currentEntry ? this.ctx.currentEntry(taskId) : this.ctx.entries().find(entry => entry.taskId === taskId);
+  }
+
+  private sameSource(previous: DockEntry, current: DockEntry | undefined): boolean {
+    return !!current && current.sourceKind === previous.sourceKind
+      && current.sourceProjectId === previous.sourceProjectId
+      && current.sourceBlackBoxEntryId === previous.sourceBlackBoxEntryId;
+  }
+
+  private stillEditing(previous: DockEntry): boolean {
+    return this.sameSource(previous, this.currentEntry(previous.taskId));
+  }
+
   async toggleLoad(taskId: string, direction: 'up' | 'down'): Promise<boolean> {
     return this.runTaskFieldOperation(taskId, async () => {
       const nextLoad: CognitiveLoad = direction === 'up' ? 'high' : 'low';
-      const currentEntry = this.ctx.entries().find(entry => entry.taskId === taskId) ?? null;
+      const currentEntry = this.currentEntry(taskId);
       if (!currentEntry) return false;
       if (currentEntry.load === nextLoad) return true;
 
       const saved = await this.taskSync.syncTaskPlannerFields(taskId, { cognitive_load: nextLoad });
-      if (!saved) return false;
+      if (!saved || !this.stillEditing(currentEntry)) return false;
 
       this.ctx.entries.update(prev =>
         prev.map(entry => {
@@ -85,7 +101,7 @@ export class DockEntryFieldService {
 
   async setExpectedTime(taskId: string, minutes: number | null): Promise<boolean> {
     return this.runTaskFieldOperation(taskId, async () => {
-      const currentEntry = this.ctx.entries().find(entry => entry.taskId === taskId) ?? null;
+      const currentEntry = this.currentEntry(taskId);
       if (!currentEntry) return false;
       const plannerFields = sanitizePlannerFields({
         expectedMinutes: minutes,
@@ -97,7 +113,7 @@ export class DockEntryFieldService {
         expected_minutes: plannerFields.expectedMinutes,
         wait_minutes: plannerFields.waitMinutes,
       });
-      if (!saved) return false;
+      if (!saved || !this.stillEditing(currentEntry)) return false;
 
       this.ctx.entries.update(prev =>
         prev.map(entry =>
@@ -105,7 +121,7 @@ export class DockEntryFieldService {
             ? {
                 ...entry,
                 expectedMinutes: plannerFields.expectedMinutes,
-                waitMinutes: plannerFields.waitMinutes,
+                waitMinutes: entry.waitStartedAt ? entry.waitMinutes : plannerFields.waitMinutes,
               }
             : entry,
         ),
@@ -119,7 +135,7 @@ export class DockEntryFieldService {
 
   async setWaitTime(taskId: string, minutes: number | null): Promise<boolean> {
     return this.runTaskFieldOperation(taskId, async () => {
-      const currentEntry = this.ctx.entries().find(entry => entry.taskId === taskId) ?? null;
+      const currentEntry = this.currentEntry(taskId);
       if (!currentEntry) return false;
       const plannerFields = sanitizePlannerFields({
         expectedMinutes: currentEntry.expectedMinutes,
@@ -131,7 +147,7 @@ export class DockEntryFieldService {
         expected_minutes: plannerFields.expectedMinutes,
         wait_minutes: plannerFields.waitMinutes,
       });
-      if (!saved) return false;
+      if (!saved || !this.stillEditing(currentEntry)) return false;
 
       this.ctx.entries.update(prev =>
         prev.map(entry =>
@@ -153,13 +169,13 @@ export class DockEntryFieldService {
 
   async setDetail(taskId: string, detail: string): Promise<boolean> {
     return this.runTaskFieldOperation(taskId, async () => {
-      const currentEntry = this.ctx.entries().find(entry => entry.taskId === taskId) ?? null;
+      const currentEntry = this.currentEntry(taskId);
       if (!currentEntry) return false;
       const saved = await this.taskSync.syncTaskDetail(taskId, detail, {
         entries: this.ctx.entries(),
         focusSessionContext: this.ctx.focusSessionContext(),
       });
-      if (!saved) return false;
+      if (!saved || !this.stillEditing(currentEntry)) return false;
 
       this.ctx.entries.update(prev =>
         prev.map(entry => (entry.taskId === taskId ? { ...entry, detail } : entry)),
@@ -191,9 +207,15 @@ export class DockEntryFieldService {
     });
   }
 
-  private runTaskFieldOperation<T>(taskId: string, operation: () => Promise<T>): Promise<T> {
+  private runTaskFieldOperation(taskId: string, operation: () => Promise<boolean>): Promise<boolean> {
     const previous = this.taskFieldOperationChains.get(taskId);
-    const run = previous ? previous.then(operation) : operation();
+    // Queued gestures belong to the original source. Read the latest fields only after
+    // the previous operation settles, without applying its successor to a replacement.
+    const source = previous && this.ctx.entries().find(entry => entry.taskId === taskId);
+    const run = previous ? previous.then(() => {
+      const latest = this.ctx.entries().find(entry => entry.taskId === taskId);
+      return source && this.sameSource(source, latest) ? operation() : false;
+    }) : operation();
     const settled = run.then(
       () => undefined,
       () => undefined,

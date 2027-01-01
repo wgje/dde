@@ -28,6 +28,7 @@ describe('TextTaskEditorComponent', () => {
   let fixture: ComponentFixture<TextTaskEditorComponent>;
 
   const mockTaskAdapter = {
+    updateTaskStatus: vi.fn(),
     updateTaskTitle: vi.fn(),
     updateTaskContent: vi.fn(),
     addTodoItem: vi.fn(),
@@ -106,6 +107,7 @@ describe('TextTaskEditorComponent', () => {
     mockProjectState.getTask.mockReturnValue(null);
     mockUndoService.appliedReplay.set(null);
     mockTaskAdapter.updateTaskTitle.mockResolvedValue(true);
+    mockTaskAdapter.updateTaskStatus.mockResolvedValue(true);
     mockTaskAdapter.updateTaskContent.mockResolvedValue(true);
     mockTaskAdapter.addTodoItem.mockResolvedValue(true);
     mockTaskAdapter.updateTaskExpectedMinutes.mockResolvedValue(true);
@@ -138,6 +140,218 @@ describe('TextTaskEditorComponent', () => {
     updateTaskTitle: mockTaskAdapter.updateTaskTitle, updateTaskContent: mockTaskAdapter.updateTaskContent,
     updateTaskExpectedMinutes: mockTaskAdapter.updateTaskExpectedMinutes,
     updateTaskAttentionItems: mockTaskAdapter.updateTaskAttentionItems,
+  });
+
+  it('returns to reading only on a tap or an intentional downward pull, never on a rejected gesture', () => {
+    render({ content: '同一段正文' });
+    const editor = fixture.componentInstance;
+    editor.isPreview.set(false);
+    fixture.detectChanges();
+    const host = fixture.nativeElement as HTMLElement;
+    const grip = host.querySelector<HTMLButtonElement>('[data-testid="task-preview-grip"]')!;
+    Object.defineProperty(grip, 'hasPointerCapture', { value: () => true });
+    const pointer = (type: string, x: number, y: number) => {
+      const event = new MouseEvent(type, { clientX: x, clientY: y, bubbles: true, cancelable: true });
+      Object.defineProperties(event, { pointerId: { value: 7 }, isPrimary: { value: true } });
+      grip.dispatchEvent(event);
+    };
+    for (const [x, y] of [[0, 16], [31, 35], [1, -40], [60, 1]]) {
+      pointer('pointerdown', 0, 0);
+      pointer('pointermove', x, y);
+      pointer('pointerup', x, y);
+      grip.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+      expect(editor.isPreview()).toBe(false);
+    }
+    pointer('pointerdown', 0, 0);
+    pointer('pointermove', 0, 45);
+    pointer('pointercancel', 0, 45);
+    pointer('pointerup', 0, 45);
+    grip.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+    expect(editor.isPreview()).toBe(false);
+    pointer('pointerdown', 0, 0);
+    pointer('pointerup', 2, 36);
+    fixture.detectChanges();
+    expect(editor.isPreview()).toBe(true);
+    expect(host.querySelector('[data-testid="task-content"]')?.textContent).toContain('同一段正文');
+    expect(mockTaskAdapter.updateTaskStatus).not.toHaveBeenCalled();
+  });
+
+  it('respects composition, selection and Escape priority and keeps the quick todo draft on preview', () => {
+    render({ content: '正文' });
+    const editor = fixture.componentInstance;
+    editor.isPreview.set(false);
+    fixture.detectChanges();
+    const host = fixture.nativeElement as HTMLElement;
+    const input = host.querySelector<HTMLInputElement>('[aria-label="快速待办"]')!;
+    input.focus();
+    input.value = '尚未添加';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    const key = (key: string) => input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+    input.dispatchEvent(new Event('compositionstart', { bubbles: true }));
+    key('Enter'); key('Escape');
+    expect(mockTaskAdapter.addTodoItem).not.toHaveBeenCalled();
+    expect(editor.isPreview()).toBe(false);
+    input.dispatchEvent(new Event('compositionend', { bubbles: true }));
+    input.setSelectionRange(0, 2);
+    key('Escape');
+    expect(editor.isPreview()).toBe(false);
+    expect(input.selectionStart).toBe(input.selectionEnd);
+    key('Escape');
+    fixture.detectChanges();
+    expect(editor.isPreview()).toBe(true);
+    editor.isPreview.set(false);
+    fixture.detectChanges();
+    expect(host.querySelector<HTMLInputElement>('[aria-label="快速待办"]')?.value).toBe('尚未添加');
+    expect(mockTaskAdapter.addTodoItem).not.toHaveBeenCalled();
+  });
+
+  it('returns to reading from an editor gap while leaving controls and selected text alone', () => {
+    render({ content: '保留正文' });
+    const editor = fixture.componentInstance;
+    editor.isPreview.set(false);
+    fixture.detectChanges();
+    const host = fixture.nativeElement as HTMLElement;
+    const text = host.querySelector<HTMLTextAreaElement>('[data-testid="task-content-editor"]')!;
+    const gap = host.querySelector<HTMLElement>('.text-task-editor-main')!;
+    text.focus();
+    text.click();
+    expect(editor.isPreview()).toBe(false);
+    text.setSelectionRange(0, 2);
+    gap.click();
+    expect(editor.isPreview()).toBe(false);
+    text.setSelectionRange(2, 2);
+    gap.click();
+    fixture.detectChanges();
+    expect(editor.isPreview()).toBe(true);
+    expect(host.querySelector('[data-testid="task-content"]')?.textContent).toContain('保留正文');
+    expect(mockTaskAdapter.updateTaskStatus).not.toHaveBeenCalled();
+  });
+
+  it('leaves no empty planning disclosure in reading and routes each saved value to its own field', async () => {
+    const { setTask } = render();
+    const editor = fixture.componentInstance;
+    const host = fixture.nativeElement as HTMLElement;
+    expect(host.querySelector('details, [data-testid="task-parking-planner"]')).toBeNull();
+    expect(host.querySelectorAll('[data-testid="park-task-btn"]')).toHaveLength(1);
+    setTask(createTask({ expected_minutes: 45, wait_minutes: 15, cognitive_load: 'low' }));
+    fixture.detectChanges();
+    for (const field of ['expected', 'wait', 'load']) {
+      const button = host.querySelector<HTMLButtonElement>('[data-plan-edit="' + field + '"]')!;
+      button.click();
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      expect(editor.isPreview()).toBe(false);
+      expect(host.querySelectorAll('[data-plan-field]')).toHaveLength(3);
+      expect(host.querySelector('[data-plan-edit]')).toBeNull();
+      expect(host.querySelectorAll('[data-testid="park-task-btn"]')).toHaveLength(1);
+      editor.returnToReading();
+      fixture.detectChanges();
+    }
+    expect(mockTaskAdapter.updateTaskExpectedMinutes).not.toHaveBeenCalled();
+    expect(mockTaskAdapter.updateTaskStatus).not.toHaveBeenCalled();
+  });
+
+  it('keeps a dragged title selection and still allows a keyboard edit', () => {
+    render({ title: '选择名称' });
+    const title = fixture.nativeElement.querySelector('[data-testid="task-title-preview"]') as HTMLButtonElement;
+    const selection = vi.spyOn(window, 'getSelection').mockReturnValue({
+      anchorNode: title.firstChild, rangeCount: 1, isCollapsed: false, toString: () => '名称',
+    } as unknown as Selection);
+    try {
+      title.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+      expect(fixture.componentInstance.isPreview()).toBe(true);
+      title.click();
+      expect(fixture.componentInstance.isPreview()).toBe(false);
+    } finally { selection.mockRestore(); }
+  });
+
+  it('makes reading checkboxes named and keyboard accessible without repeating a held key', async () => {
+    render({ content: '- [ ] 联系供应商' });
+    const host = fixture.nativeElement as HTMLElement;
+    const check = host.querySelector<HTMLElement>('[data-todo-index]')!;
+    expect(check.tabIndex).toBe(0);
+    expect(check.getAttribute('aria-label')).toBe('联系供应商');
+    check.focus();
+    const key = (key: string, repeat = false) => check.dispatchEvent(new KeyboardEvent('keydown', {
+      key, repeat, bubbles: true, cancelable: true,
+    }));
+    key(' ', true);
+    key('Tab');
+    expect(mockTaskAdapter.updateTaskContent).not.toHaveBeenCalled();
+    expect(key(' ')).toBe(false);
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(mockTaskAdapter.updateTaskContent).toHaveBeenCalledWith('task-1', '- [x] 联系供应商');
+    expect(fixture.componentInstance.isPreview()).toBe(true);
+    const updated = host.querySelector<HTMLElement>('[data-todo-index]')!;
+    expect(updated.getAttribute('aria-checked')).toBe('true');
+    expect(updated.getAttribute('aria-label')).toBe('联系供应商');
+    expect(updated.tabIndex).toBe(0);
+  });
+
+  it('leaves a dragged Markdown selection in reading mode', () => {
+    render({ content: '选择正文而不编辑' });
+    const body = fixture.nativeElement.querySelector('[data-testid="task-content"]') as HTMLElement;
+    const selection = vi.spyOn(window, 'getSelection').mockReturnValue({
+      anchorNode: body, rangeCount: 1, isCollapsed: false, toString: () => '正文',
+    } as unknown as Selection);
+    try {
+      body.dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 }));
+      fixture.detectChanges();
+      expect(fixture.componentInstance.isPreview()).toBe(true);
+      expect(mockTaskAdapter.updateTaskContent).not.toHaveBeenCalled();
+    } finally { selection.mockRestore(); }
+  });
+
+  it('keeps status changes explicit and uses the canonical task once while saving', async () => {
+    render();
+    const editor = fixture.componentInstance;
+    mockProjectState.getTask.mockReturnValue(createTask());
+    await editor.chooseStatus('completed');
+    editor.isPreview.set(false);
+    await editor.chooseStatus('active');
+    expect(mockTaskAdapter.updateTaskStatus).not.toHaveBeenCalled();
+    let finish!: (result: boolean) => void;
+    mockTaskAdapter.updateTaskStatus.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve; }));
+    const request = editor.chooseStatus('completed');
+    await editor.chooseStatus('completed');
+    fixture.detectChanges();
+    expect(mockTaskAdapter.updateTaskStatus).toHaveBeenCalledTimes(1);
+    expect(mockTaskAdapter.updateTaskStatus).toHaveBeenCalledWith('task-1', 'completed', 'project-a');
+    const host = fixture.nativeElement as HTMLElement;
+    expect(host.querySelector<HTMLButtonElement>('[data-task-state="completed"]')?.disabled).toBe(true);
+    expect(host.querySelector('[data-task-state="active"]')?.getAttribute('aria-pressed')).toBe('true');
+    finish(false);
+    await request;
+    fixture.detectChanges();
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('任务状态未保存');
+    expect(host.querySelector('[data-task-state="active"]')?.getAttribute('aria-pressed')).toBe('true');
+    await editor.chooseStatus('completed');
+    fixture.detectChanges();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(mockTaskAdapter.updateTaskStatus).toHaveBeenCalledTimes(2);
+  });
+
+  it('never applies a late failure to another task or writes a stale or archived task', async () => {
+    const { setTask } = render();
+    const editor = fixture.componentInstance;
+    editor.isPreview.set(false);
+    mockProjectState.getTask.mockReturnValue(createTask());
+    mockTaskAdapter.updateTaskStatus.mockRejectedValueOnce(new Error('unavailable'));
+    const result = editor.chooseStatus('completed');
+    setTask(createTask({ id: 'other', status: 'archived' }));
+    fixture.detectChanges();
+    await result;
+    fixture.detectChanges();
+    const host = fixture.nativeElement as HTMLElement;
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.querySelector('[data-task-state]')).toBeNull();
+    await editor.chooseStatus('active');
+    setTask(createTask({ id: 'other' }));
+    fixture.detectChanges();
+    await editor.chooseStatus('completed');
+    expect(mockTaskAdapter.updateTaskStatus).toHaveBeenCalledTimes(1);
   });
 
   it('toggles secondary actions in place without changing the current draft or emitting an action', () => {
@@ -322,7 +536,7 @@ describe('TextTaskEditorComponent', () => {
 
     expect(preview).not.toBeNull();
     expect(preview?.className).toContain('markdown-preview-adaptive');
-    expect(preview?.className).toContain('max-h-20');
+    expect(preview?.className).toContain('text-task-content-surface');
     expect(preview?.className).toContain('overflow-hidden');
     expect(preview?.className).not.toContain('min-h-24');
     expect(preview?.className).not.toContain('min-h-28');
@@ -833,6 +1047,137 @@ describe('TextTaskEditorComponent', () => {
     expect(mockTaskAdapter.addTodoItem).toHaveBeenCalledTimes(2);
     expect(input.value).toBe('');
     expect(focusSpy).toHaveBeenCalledTimes(1);
+  });
+
+  describe('quick todo while the body field is still latched after blur', () => {
+    type QuickTodoEditor = {
+      isPreview: { set(value: boolean): void };
+      onInputFocus(field: 'title' | 'content' | 'todo'): void;
+      onInputBlur(field: 'title' | 'content' | 'todo'): void;
+      onContentInput(value: string): void;
+      togglePreview(): void;
+      addQuickTodo(inputElement: HTMLInputElement): Promise<boolean>;
+      localContent(): string;
+    };
+
+    const openEditor = (content: string) => {
+      const view = render({ content });
+      const component = fixture.componentInstance as unknown as QuickTodoEditor;
+      component.isPreview.set(false);
+      fixture.detectChanges();
+      const contentInput = fixture.nativeElement.querySelector('[data-testid="task-content-editor"]') as HTMLTextAreaElement;
+      const quickTodoInput = fixture.nativeElement.querySelector('input[aria-label="快速待办"]') as HTMLInputElement;
+      expect(contentInput).not.toBeNull();
+      expect(quickTodoInput).not.toBeNull();
+      return { ...view, component, contentInput, quickTodoInput };
+    };
+
+    /** 存储层提交后 Store 已是新正文，父组件随后把新 task 传回编辑器。 */
+    const commitStoredContent = (setTask: (task: Task) => void, content: string, updatedAt: string) => {
+      const next = createTask({ content, updatedAt });
+      (mockProjectState.getTask as unknown as { mockReturnValue(task: Task | null): void }).mockReturnValue(next);
+      setTask(next);
+    };
+
+    const appendOnStore = (setTask: (task: Task) => void, content: string) => {
+      mockTaskAdapter.addTodoItem.mockImplementationOnce(async () => {
+        commitStoredContent(setTask, content, '2026-04-04T08:05:00.000Z');
+        return true;
+      });
+    };
+
+    it('shows the appended todo in the open body field right after the body was edited', async () => {
+      const { setTask, component, contentInput, quickTodoInput } = openEditor('采购清单');
+      component.onInputFocus('content');
+      component.onInputBlur('content');
+      appendOnStore(setTask, '采购清单\n- [ ] 联系供应商');
+      quickTodoInput.value = '联系供应商';
+
+      await expect(component.addQuickTodo(quickTodoInput)).resolves.toBe(true);
+      fixture.detectChanges();
+
+      expect(mockTaskAdapter.addTodoItem).toHaveBeenCalledWith('task-1', '联系供应商');
+      expect(component.localContent()).toBe('采购清单\n- [ ] 联系供应商');
+      expect(contentInput.value).toBe('采购清单\n- [ ] 联系供应商');
+      expect(quickTodoInput.value).toBe('');
+    });
+
+    it('keeps the appended todo when the body is edited again afterwards', async () => {
+      const { setTask, component, contentInput, quickTodoInput } = openEditor('采购清单');
+      component.onInputFocus('content');
+      component.onInputBlur('content');
+      appendOnStore(setTask, '采购清单\n- [ ] 联系供应商');
+      quickTodoInput.value = '联系供应商';
+      await component.addQuickTodo(quickTodoInput);
+      fixture.detectChanges();
+
+      component.onInputFocus('content');
+      component.onContentInput(`${contentInput.value}，周五前`);
+
+      expect(mockTaskAdapter.updateTaskContent).toHaveBeenLastCalledWith('task-1', '采购清单\n- [ ] 联系供应商，周五前');
+    });
+
+    it('renders the appended todo as a checklist item once editing is finished', async () => {
+      const { setTask, component, quickTodoInput } = openEditor('采购清单');
+      component.onInputFocus('content');
+      component.onInputBlur('content');
+      appendOnStore(setTask, '采购清单\n- [ ] 联系供应商');
+      quickTodoInput.value = '联系供应商';
+      await component.addQuickTodo(quickTodoInput);
+
+      component.togglePreview();
+      fixture.detectChanges();
+
+      const preview = fixture.nativeElement.querySelector('[data-testid="task-content"]') as HTMLElement;
+      expect(preview.querySelector('[role="checkbox"][data-todo-index="0"]')?.getAttribute('aria-checked')).toBe('false');
+      expect(preview.textContent).toContain('联系供应商');
+    });
+
+    it('appends the todo only after the visible body edit is stored', async () => {
+      let resolveBody!: (saved: boolean) => void;
+      mockTaskAdapter.updateTaskContent.mockImplementationOnce(() => new Promise<boolean>(resolve => {
+        resolveBody = resolve;
+      }));
+      const { setTask, component, contentInput, quickTodoInput } = openEditor('采购清单');
+      component.onInputFocus('content');
+      contentInput.value = '采购清单（第二版）';
+      component.onContentInput('采购清单（第二版）');
+      component.onInputBlur('content');
+      appendOnStore(setTask, '采购清单（第二版）\n- [ ] 联系供应商');
+      quickTodoInput.value = '联系供应商';
+
+      const adding = component.addQuickTodo(quickTodoInput);
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(mockTaskAdapter.addTodoItem).not.toHaveBeenCalled();
+
+      commitStoredContent(setTask, '采购清单（第二版）', '2026-04-04T08:04:00.000Z');
+      resolveBody(true);
+
+      await expect(adding).resolves.toBe(true);
+      expect(mockTaskAdapter.updateTaskContent).toHaveBeenCalledWith('task-1', '采购清单（第二版）');
+      expect(mockTaskAdapter.addTodoItem).toHaveBeenCalledWith('task-1', '联系供应商');
+      expect(mockTaskAdapter.updateTaskContent.mock.invocationCallOrder[0])
+        .toBeLessThan(mockTaskAdapter.addTodoItem.mock.invocationCallOrder[0]);
+      fixture.detectChanges();
+      expect(contentInput.value).toBe('采购清单（第二版）\n- [ ] 联系供应商');
+    });
+
+    it('does not append the todo onto an older body when the visible body cannot be stored', async () => {
+      mockTaskAdapter.updateTaskContent.mockResolvedValue(false);
+      const { component, contentInput, quickTodoInput } = openEditor('采购清单');
+      component.onInputFocus('content');
+      contentInput.value = '离线改过的清单';
+      component.onContentInput('离线改过的清单');
+      component.onInputBlur('content');
+      quickTodoInput.value = '联系供应商';
+
+      await expect(component.addQuickTodo(quickTodoInput)).resolves.toBe(false);
+
+      expect(mockTaskAdapter.addTodoItem).not.toHaveBeenCalled();
+      expect(quickTodoInput.value).toBe('联系供应商');
+      expect(component.localContent()).toBe('离线改过的清单');
+    });
   });
 
   it('should keep local todo checkbox preview unchanged when durable content update fails', async () => {

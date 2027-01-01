@@ -192,6 +192,9 @@
 
 .quick-capture-panel {
   position: fixed;
+  max-height: calc(100dvh - 3rem);
+  overflow-y: auto;
+  scrollbar-width: thin;
   right: 1.5rem;
   bottom: 1.5rem;
   width: min(440px, calc(100vw - 3rem));
@@ -339,9 +342,25 @@
 }
 
 .hint {
-  font-size: 0.72rem;
-  color: rgba(255, 255, 255, 0.45);
+  min-width: 0;
+  text-wrap: pretty;
+  font-size: 0.75rem;
+  color: rgba(255, 255, 255, 0.73);
   line-height: 1.35;
+}
+
+.quick-capture-panel button {
+  flex: none;
+  white-space: nowrap;
+  min-height: 40px;
+  min-width: 44px;
+}
+.quick-capture-panel button:focus-visible { outline: 2px solid var(--nf-field-focus); outline-offset: 2px; }
+@media (pointer: coarse) {
+  .quick-capture-panel button { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .quick-capture-panel, .quick-capture-panel button { transition: none; animation: none; }
 }
 
 .ghost-btn,

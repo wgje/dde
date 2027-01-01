@@ -95,6 +95,10 @@ describe('real text list preview widgets',()=>{
    const editForm=titleField?.closest('.text-unassigned-edit-form') as HTMLElement|null;
    const editCard=titleField?.closest('.text-unassigned-edit-card') as HTMLElement|null;
    expect(editForm).not.toBeNull();
+   titleInput!.dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', isComposing: true, bubbles: true}));
+   titleInput!.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', isComposing: true, bubbles: true}));
+   view.detectChanges();
+   expect(view.nativeElement.querySelector('.text-unassigned-edit-form')).toBe(editForm);
    expect(editCard).not.toBeNull();
    expect(contentField).not.toBeNull();
    expect(titleField).not.toBe(contentField);

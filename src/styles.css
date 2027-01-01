@@ -232,7 +232,7 @@ app-workspace-sidebar-panel input[type="search"]::-webkit-search-cancel-button {
 
 .nf-outlined-field:focus-within {
   border-color: var(--nf-field-focus) !important;
-  box-shadow: inset 0 0 0 1px var(--nf-field-focus) !important;
+  box-shadow: inset 0 0 0 .5px var(--nf-field-focus), 0 0 0 3px var(--nf-field-highlight) !important;
 }
 
 .nf-outlined-field:focus-within > .nf-outlined-field-label {
@@ -262,7 +262,7 @@ app-workspace-sidebar-panel input[type="search"]::-webkit-search-cancel-button {
 :is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
   :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], textarea, select):not(.nf-outlined-field-control):focus {
   border-color: var(--nf-field-focus) !important;
-  box-shadow: inset 0 0 0 1px var(--nf-field-focus) !important;
+  box-shadow: inset 0 0 0 .5px var(--nf-field-focus), 0 0 0 3px var(--nf-field-highlight) !important;
   outline: 0;
 }
 
@@ -312,13 +312,21 @@ app-workspace-sidebar-panel input[type="search"]::-webkit-search-cancel-button {
   opacity: 1;
 }
 
-@media (pointer: coarse) {
+@media (pointer: coarse), (max-width: 599px) {
   .nf-outlined-field > .nf-outlined-field-control,
   :is(input, textarea, select).nf-outlined-input,
+  input.nf-search-field,
   :is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
-    :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], textarea, select) {
-    min-height: var(--nf-field-min-height, 2.75rem);
-    font-size: var(--nf-field-font-size, 1rem) !important;
+    :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], textarea, select):not(.nf-outlined-field-control) {
+    font-size: max(16px, 1rem, var(--nf-field-font-size, 1rem)) !important;
+  }
+
+  .nf-outlined-field > :is(input, select).nf-outlined-field-control,
+  :is(input, select).nf-outlined-input,
+  input.nf-search-field,
+  :is(app-new-project-modal, app-login-modal, app-reset-password, app-settings-modal-routines, app-settings-modal-siyuan, app-settings-modal-focus)
+    :is(input:not([type]), input[type="text"], input[type="email"], input[type="password"], input[type="url"], input[type="number"], select):not(.nf-outlined-field-control) {
+    min-height: max(44px, 2.75rem, var(--nf-field-min-height, 0px));
   }
 }
 
@@ -329,6 +337,145 @@ app-workspace-sidebar-panel input[type="search"]::-webkit-search-cancel-button {
     :is(input, textarea, select) {
     transition: none;
   }
+}
+
+/* Native controls share interaction feedback while each surface owns its palette. */
+:is(.nf-outlined-field, .nf-outlined-input, .nf-search-field) {
+  --nf-field-rest: color-mix(in srgb, var(--nf-field-text) 22%, var(--nf-field-surface));
+  --nf-field-accent: var(--nf-field-focus);
+  --nf-field-highlight: color-mix(in srgb, var(--nf-field-focus) 13%, transparent);
+  --nf-field-selection: color-mix(in srgb, var(--nf-field-accent) 21%, var(--nf-field-surface));
+  --nf-field-rail: color-mix(in srgb, var(--nf-field-text) 22%, transparent);
+  scroll-margin-block: 1rem;
+}
+
+.nf-outlined-field {
+  border-color: var(--nf-field-rest);
+  border-radius: var(--nf-field-radius, 8px);
+}
+.nf-outlined-field > .nf-outlined-field-label {
+  left: .55rem;
+  padding-inline: .28rem;
+  max-width: calc(100% - 1.1rem);
+  border-radius: 4px;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--nf-field-muted) 78%, var(--nf-field-text));
+  transition: color 120ms ease;
+}
+:is(input,textarea,select).nf-outlined-input:enabled:not(:focus):not([aria-invalid=true]):not(:user-invalid) {
+  border-color: var(--nf-field-rest) !important;
+}
+:is(.nf-outlined-field-control, .nf-outlined-input, .nf-search-field) {
+  caret-color: var(--nf-field-accent);
+  accent-color: var(--nf-field-accent);
+  scroll-margin-block: 1rem;
+  -webkit-tap-highlight-color: transparent;
+}
+:is(input,textarea,select):is(.nf-outlined-field-control,.nf-outlined-input,.nf-search-field)::selection {
+  background-color: var(--nf-field-selection);
+  color: var(--nf-field-text);
+  text-shadow: none;
+}
+:is(.nf-outlined-field-control, .nf-outlined-input, .nf-search-field)::placeholder {
+  color: color-mix(in srgb, var(--nf-field-muted) 85%, var(--nf-field-text));
+  opacity: 1;
+}
+textarea:is(.nf-outlined-field-control, .nf-outlined-input) {
+  display: block;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  scrollbar-width: thin;
+  scrollbar-color: var(--nf-field-rail) transparent;
+}
+select:is(.nf-outlined-field-control, .nf-outlined-input) {
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+select:is(.nf-outlined-field-control, .nf-outlined-input) option {
+  background: var(--nf-field-surface);
+  color: var(--nf-field-text);
+}
+input[type=number]:is(.nf-outlined-field-control, .nf-outlined-input) { font-variant-numeric: tabular-nums; }
+.nf-search-field {
+  border-radius: 8px;
+  font-family: inherit;
+  min-width: 0;
+}
+.scope-search:focus-within, .nf-search-field:focus-visible {
+  outline: 2px solid var(--nf-field-focus);
+  outline-offset: -2px;
+}
+.scope-search:focus-within { border-radius: 9px; }
+.scope-search .nf-search-field:focus-visible { outline: 0; }
+@media (hover: hover) and (pointer: fine) {
+  :is(input,textarea,select).nf-outlined-input:enabled:hover:not(:focus):not([aria-invalid=true]):not(:user-invalid) {
+    border-color: var(--nf-field-hover) !important;
+  }
+}
+.nf-outlined-field:has(:user-invalid), :is(input,textarea,select).nf-outlined-input:user-invalid {
+  border-color: var(--nf-field-error) !important;
+}
+.nf-outlined-field:has(:user-invalid) > .nf-outlined-field-label { color: var(--nf-field-error); }
+.nf-outlined-field:has(:user-invalid):focus-within, .nf-outlined-input:user-invalid:focus {
+  box-shadow: inset 0 0 0 1px var(--nf-field-error) !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .nf-outlined-field > .nf-outlined-field-label, .nf-search-field { transition: none; }
+}
+@media (forced-colors: active) {
+  .nf-outlined-field:focus-within, .nf-outlined-input:focus, .nf-search-field:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 1px;
+  }
+  :is(input,textarea,select):is(.nf-outlined-field-control,.nf-outlined-input,.nf-search-field)::selection {
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+
+/* Keep capture and transcription fluid, with a ceiling for long notes. */
+:is(app-black-box-recorder,app-black-box-text-input,app-gate-actions) textarea.nf-outlined-field-control {
+  field-sizing: content;
+  min-height: var(--nf-field-textarea-height);
+  max-height: min(34dvh, 16rem);
+  overflow-y: auto;
+  line-height: 1.65;
+  --nf-field-padding: .72rem .8rem;
+  --nf-field-font-size: .9rem;
+}
+:is(app-black-box-text-input,app-black-box-recorder) .nf-outlined-field {
+  --nf-field-radius: 11px;
+  border-inline-start-width: 3px;
+  border-inline-start-color: color-mix(in srgb, var(--nf-field-focus) 65%, var(--nf-field-surface));
+}
+app-gate-actions .nf-outlined-field { --nf-field-radius: 12px; }
+app-text-unassigned .text-unassigned-edit-form { --nf-field-radius: 8px; }
+app-text-unassigned textarea.nf-outlined-field-control,
+app-workspace-sidebar-panel textarea.nf-outlined-field-control,
+app-new-project-modal textarea.nf-outlined-field-control {
+  field-sizing: content;
+  max-height: min(18rem, 40dvh);
+  overflow-y: auto;
+}
+:is(app-workspace-sidebar-panel,app-text-unassigned,app-text-view-header) :is(.nf-outlined-field,.nf-outlined-input,.nf-search-field) {
+  --nf-field-selection: color-mix(in srgb, #529c92 22%, var(--nf-field-surface));
+}
+:is(app-login-modal,app-reset-password,app-new-project-modal) .nf-outlined-field {
+  --nf-field-radius: 10px;
+  --nf-field-font-size: .95rem;
+}
+:is(app-settings-modal-focus,app-settings-modal-routines,app-settings-modal-siyuan) :is(.nf-outlined-field,.nf-outlined-input) {
+  --nf-field-min-height: 2.4rem;
+  --nf-field-font-size: .875rem;
+  --nf-field-radius: 8px;
+}
+:is(app-dock-radar-zone,app-dock-inline-task-form,app-dock-daily-slot) .nf-outlined-field {
+  --nf-field-radius: 8px;
+  --nf-field-rest: color-mix(in srgb, var(--nf-field-text) 26%, var(--nf-field-surface));
+}
+:is(app-dock-radar-zone,app-dock-daily-slot) input[type=number] {
+  font-variant-numeric: tabular-nums;
+  font-weight: 550;
 }
 
 /* ========== 主题变量 ========== */

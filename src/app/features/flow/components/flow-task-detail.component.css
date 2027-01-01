@@ -22,14 +22,16 @@
 
 .flow-detail-writing-fields {
   display: grid;
-  gap: 0.75rem;
+  gap: 1rem;
+  padding-top: .45rem;
+  grid-template-columns: minmax(0, 1fr);
   min-width: 0;
 }
 
 .flow-detail-title-field {
   --nf-field-radius: 8px;
-  --nf-field-control-height: 2.125rem;
-  --nf-field-min-height: 2.125rem;
+  --nf-field-control-height: 2.5rem;
+  --nf-field-min-height: 2.5rem;
   --nf-field-padding: 0.375rem 0.75rem;
   --nf-field-font-size: 0.9375rem;
   --nf-field-line-height: 1.45;
@@ -40,7 +42,7 @@
   --nf-field-control-height: 4.875rem;
   --nf-field-min-height: 4.875rem;
   --nf-field-textarea-height: 4.875rem;
-  --nf-field-padding: 0.5rem 0.875rem;
+  --nf-field-padding: .65rem .75rem;
   --nf-field-font-size: 0.875rem;
   --nf-field-line-height: 1.65;
 }
@@ -72,29 +74,29 @@
   --nf-field-min-height: 2rem;
   --nf-field-padding: 0.25rem 0.5rem;
   --nf-field-line-height: 1.3;
-  font-size: 0.75rem;
+  font-size: .875rem;
 }
 
 .flow-detail-planner {
   border-color: color-mix(in srgb, var(--nf-field-border) 58%, transparent);
   background: color-mix(in srgb, var(--nf-field-focus) 3%, var(--nf-field-surface));
-  padding: 1rem 0.5rem 0.5rem;
+  padding: .7rem .5rem .5rem;
 }
 
 .flow-detail-planner-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(4rem, 1fr));
-  gap: 0.75rem 0.5rem;
+  grid-template-columns: minmax(0,1fr) minmax(4.6rem,1.15fr) minmax(0,1fr);
+  gap: .4rem;
   align-items: stretch;
   min-width: 0;
 }
 
 .flow-detail-planner-field {
   --nf-field-radius: 8px;
-  --nf-field-control-height: 1.875rem;
-  --nf-field-min-height: 1.875rem;
+  --nf-field-control-height: 2.25rem;
+  --nf-field-min-height: 2.25rem;
   --nf-field-padding: 0.25rem 0.25rem;
-  --nf-field-font-size: 0.75rem;
+  --nf-field-font-size: .8125rem;
   --nf-field-line-height: 1.25;
   min-width: 0;
 }
@@ -109,20 +111,85 @@
 
 .flow-detail-quick-todo-field {
   --nf-field-radius: 8px;
-  --nf-field-control-height: 2.125rem;
-  --nf-field-min-height: 2.125rem;
+  --nf-field-control-height: 2.5rem;
+  --nf-field-min-height: 2.5rem;
 }
 
-@media (pointer: coarse) {
-  .flow-detail-title-field,
-  .flow-detail-planner-field,
-  .flow-detail-quick-todo-field {
-    --nf-field-control-height: 2.625rem;
-    --nf-field-min-height: 2.625rem;
-  }
 
-  .flow-detail-attention-row .nf-outlined-input {
-    --nf-field-control-height: 2.75rem;
-    --nf-field-min-height: 2.75rem;
-  }
+.flow-detail-title-field input { font-weight: 600; }
+.flow-detail-writing-fields .nf-outlined-field,
+.flow-detail-planner-field { --nf-field-rest: color-mix(in srgb, var(--nf-field-focus) 32%, var(--nf-field-surface)); }
+.flow-detail-attention-editor { padding: .4rem .55rem; }
+.flow-detail-attention-editor button, .flow-detail-attention-editor span { font-size: 12px; }
+.flow-detail-attention-editor button { min-height: 30px; }
+.flow-detail-planner-grid .nf-outlined-field-label { left: .2rem; max-width: calc(100% - .4rem); font-size: 11px; }
+.flow-detail-planner-field input { appearance: textfield; }
+.flow-detail-planner-field input::-webkit-inner-spin-button { appearance: none; }
+.flow-detail-planner-field select { text-align-last: center; --nf-field-padding: .25rem 0; }
+[data-flow-mode] {
+  min-height: 32px;
+  min-width: 48px;
+  font-size: 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--nf-field-focus) 11%, var(--nf-field-surface));
+  color: color-mix(in srgb, var(--nf-field-focus) 78%, var(--nf-field-text));
+}
+[data-flow-mode]:focus-visible { outline: 2px solid var(--nf-field-focus); }
+[data-flow-mode]:active { background: color-mix(in srgb, var(--nf-field-focus) 21%, var(--nf-field-surface)); }
+.flow-reading { overflow-wrap: anywhere; user-select: text; -webkit-user-select: text; }
+.flow-reading h4 { font-size: 15px; line-height: 1.45; font-weight: 600; color: var(--nf-field-text); }
+.flow-reading .markdown-preview { font-size: 14px; line-height: 1.65; color: var(--nf-field-text); }
+:host ::ng-deep .flow-reading ::selection {
+  background-color: color-mix(in srgb, var(--nf-field-focus) 22%, var(--nf-field-surface));
+  color: var(--nf-field-text);
+}
+.mobile-drawer-content, .flow-reading .markdown-preview {
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--nf-field-text) 22%, transparent) transparent;
+}
+.flow-detail-floating { width: min(20rem, calc(100vw - 2.5rem)); max-height: min(32rem, calc(100dvh - 3rem)); }
+.flow-detail-scroll {
+  min-height: 0;
+  padding: 10px 14px 14px;
+  scrollbar-width: thin;
+  scrollbar-color: color-mix(in srgb, var(--nf-field-text) 22%, transparent) transparent;
+}
+.flow-detail-scroll .flow-detail-writing-fields { margin-block: .65rem; }
+
+.flow-detail-layout { --flow-hit: 32px; }
+.flow-detail-meta span, [data-testid^=flow-task-sidecar-summary] { font-size: 12px; }
+.flow-detail-actions, .flow-detail-secondary, .flow-detail-dock-actions { display: flex; gap: 6px; }
+.flow-detail-dock-actions > * { flex: 1 1 0; min-width: 0; }
+.flow-detail-layout button, .flow-detail-floating button[aria-label="关闭任务详情"] {
+  min-height: var(--flow-hit, 32px);
+  min-width: var(--flow-hit, 32px);
+  font-size: 13px;
+  border-radius: 7px;
+  touch-action: manipulation;
+}
+.flow-detail-floating button[aria-label="关闭任务详情"] { display: grid; place-items: center; }
+.flow-detail-actions button, .flow-detail-dock-actions button, .flow-detail-secondary button {
+  color: var(--nf-field-text);
+  background: color-mix(in srgb, var(--nf-field-text) 5%, var(--nf-field-surface));
+  border-color: transparent;
+}
+.flow-detail-actions [data-testid=toggle-task-status-btn] { color: var(--nf-field-focus); background: color-mix(in srgb, var(--nf-field-focus) 11%, var(--nf-field-surface)); }
+.flow-detail-secondary { justify-content: flex-end; border-top: 1px solid var(--nf-field-rest, #8883); padding-top: 6px; }
+.flow-detail-secondary button { flex: none; background: transparent; font-size: 12px; }
+.flow-detail-secondary [data-testid=delete-task-btn] { color: var(--nf-field-error); }
+.flow-detail-attention-list { margin-top: 4px; padding: 3px; }
+.flow-detail-attention-editor button { min-width: 32px; }
+.flow-detail-layout button:focus-visible, .flow-detail-floating button:focus-visible,
+.flow-detail-attention-editor button:focus-visible { outline: 2px solid var(--nf-field-focus); outline-offset: -2px; }
+@media (hover:hover) {
+  .flow-detail-layout button:hover { background: color-mix(in srgb, var(--nf-field-focus) 14%, var(--nf-field-surface)); }
+  .flow-detail-secondary [data-testid=delete-task-btn]:hover { background: color-mix(in srgb, var(--nf-field-error) 11%, var(--nf-field-surface)); }
+}
+.flow-detail-layout button:active { box-shadow: inset 0 0 0 1px currentColor; }
+@media (pointer: coarse), (max-width: 599px) {
+  .flow-detail-floating, .flow-detail-layout { --flow-hit: 44px; }
+  .flow-detail-attention-editor button, [data-flow-mode] { min-height: 44px; min-width: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .flow-detail-layout button, [data-flow-mode] { transition: none; }
 }

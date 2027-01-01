@@ -189,10 +189,19 @@ describe('DemoFlowControlsPreviewComponent real safe controls', () => {
       '描述（悬停显示）',
     ]);
     expect(fields.every(field => field.classList.contains('nf-outlined-field--compact'))).toBe(true);
+    const description = fields[1].querySelector('textarea')!;
+    description.focus();
+    description.select();
+    description.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true }));
+    expect(description.selectionEnd).toBeGreaterThan(description.selectionStart);
+    description.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(description.selectionStart).toEqual(description.selectionEnd);
+    expect(description.isConnected).toBe(true);
     expect(fields.every(field => field.querySelectorAll('.nf-outlined-field-control').length === 1)).toBe(true);
     expect((fields[0].querySelector('input') as HTMLInputElement).value).toBe('方案完成后开始实现');
     expect((fields[1].querySelector('textarea') as HTMLTextAreaElement).value).toBe('这是一条可编辑的虚拟关联。');
-    expect((fields[1].querySelector('textarea') as HTMLTextAreaElement).style.minHeight).toBe('48px');
+    expect(description.getAttribute('rows')).toBe('3');
+    expect(Array.from(document.querySelectorAll('style'), style => style.textContent).join('\n')).toContain('min-height: 5.5rem');
     fixture.destroy(); TestBed.resetTestingModule();
 
     const preview = await render('connection-preview');
