@@ -5,6 +5,7 @@ import type { CategoryLogger } from './logger.service';
 export interface DockCloudPushSchedulerCallbacks {
   scheduleLocalPersist: (snapshot: DockSnapshot, userId: string) => void;
   persistLocalSnapshotImmediately: (snapshot: DockSnapshot, userId: string) => Promise<boolean>;
+  getPanelExpansion?: () => boolean;
   getNonCriticalHoldDelay: () => number;
   getCurrentSnapshotUserId: () => string | null;
 }
@@ -28,6 +29,7 @@ const CLOUD_PUSH_RETRY_BASE_MS = 1_000;
 const CLOUD_PUSH_RETRY_LIMIT = 5;
 
 interface DockCloudPushAttempt {
+  persistedSnapshot?: DockSnapshot;
   persisted: boolean;
   retries: number;
   running?: boolean;
@@ -200,7 +202,12 @@ export class DockCloudPushSchedulerController {
     attempt: DockCloudPushAttempt,
   ): Promise<boolean> {
     if (!attempt.persisted) {
-      attempt.persisted = await callbacks.persistLocalSnapshotImmediately(frozenSnapshot, userId);
+      // Panel-only changes never schedule another push. Carry the latest view flag
+      // into local persistence, then freeze that exact value for every enqueue retry.
+      const expanded = callbacks.getPanelExpansion?.() ?? frozenSnapshot.isDockExpanded;
+      const snapshot = expanded === frozenSnapshot.isDockExpanded ? frozenSnapshot : { ...frozenSnapshot, isDockExpanded: expanded };
+      attempt.persisted = await callbacks.persistLocalSnapshotImmediately(snapshot, userId);
+      if (attempt.persisted) attempt.persistedSnapshot = snapshot;
     }
     if (!attempt.persisted || generation !== this.pushGeneration || this.options.isDestroyed()) {
       return false;
@@ -214,7 +221,7 @@ export class DockCloudPushSchedulerController {
       return false;
     }
 
-    const enqueued = await this.options.enqueueFocusSessionSync(userId, frozenSnapshot);
+    const enqueued = await this.options.enqueueFocusSessionSync(userId, attempt.persistedSnapshot ?? frozenSnapshot);
     if (enqueued && generation === this.pushGeneration) {
       this.awaitingEnqueue = false;
       this.terminalPush = undefined;

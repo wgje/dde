@@ -1069,6 +1069,26 @@ describe('SentryLazyLoaderService telemetry scrubber', () => {
     );
   });
 
+  it('attributes expected-state logs to the initialized release without accepting caller data', () => {
+    const service = createService();
+    const options = mut(service).buildSentryInitOptions({
+      browserTracingIntegration: vi.fn(), spanStreamingIntegration: vi.fn(),
+      withStreamedSpan: vi.fn((fn: unknown) => fn), replayIntegration: vi.fn(),
+      makeBrowserOfflineTransport: vi.fn(() => vi.fn()), makeFetchTransport: vi.fn(),
+    });
+    const attributes = { eventType: 'expected_state', operation: 'focus.base_revision', status: 'conflict' };
+    const log = { message: 'private', level: 'warn' as const, attributes: { ...attributes,
+      userId: 'private', 'sentry.release': 'spoofed', 'sentry.environment': 'spoofed' } };
+    expect(options.beforeSendLog?.(log)).toEqual({ level: 'warn', message: 'Expected state: conflict',
+      attributes: { ...attributes, 'sentry.release': options.release, 'sentry.environment': options.environment } });
+    expect(options.beforeSendLog?.(log)).toBeNull();
+    expect(options.beforeSendLog?.({ ...log, attributes: { ...attributes, operation: 'focus.private' } })).toBeNull();
+    expect(options.beforeSendMetric?.({ name: 'operation.expected_state_total', type: 'counter', value: 1,
+      attributes: { ...attributes, sessionId: 'private' } } as never)).toMatchObject({
+      attributes: { operation: 'focus.base_revision', status: 'conflict' },
+    });
+  });
+
   it('runs traced operations through Sentry startSpan while preserving synchronous fallback', () => {
     const service = createService();
     const sentry = createSentryMock(createScopeMock());

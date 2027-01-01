@@ -1,4 +1,5 @@
 import { Injector, runInInjectionContext, signal } from '@angular/core';
+import { DockCloudSyncService } from './dock-cloud-sync.service';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { FocusConsoleSyncService } from '../core-bridge';
 import { ActionQueueService } from './action-queue.service';
@@ -19,6 +20,7 @@ describe('FocusConflictRecoveryService', () => {
   const mockLogger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const mockFocusSync = { readFocusSessionById: vi.fn() };
   const mockArchive = vi.fn();
+  const reconcileKeptRemoteFocus = vi.fn();
   const mockRequestProcessing = vi.fn();
   const mockEnqueue = vi.fn();
   const mockMoveToDeadLetterDurably = vi.fn();
@@ -36,6 +38,7 @@ describe('FocusConflictRecoveryService', () => {
     pending.set([]);
     mockFocusSync.readFocusSessionById.mockReset();
     mockArchive.mockReset();
+    reconcileKeptRemoteFocus.mockReset();
     recoveryEvents = [];
     recoveryBarrierActive = false;
     mockRequestProcessing.mockReset();
@@ -113,6 +116,7 @@ describe('FocusConflictRecoveryService', () => {
       FocusConflictRecoveryService,
       { provide: ActionQueueService, useValue: actionQueue },
       { provide: FocusConsoleSyncService, useValue: mockFocusSync },
+      { provide: DockCloudSyncService, useValue: { reconcileKeptRemoteFocus } },
       { provide: ClockSyncService, useValue: {
         getEstimatedServerTime: () => new Date('2026-01-01T00:00:04.000Z'),
       } },
@@ -155,22 +159,76 @@ describe('FocusConflictRecoveryService', () => {
     expect(deadLetters()).toEqual([item]);
   });
 
+  it.each(['cloud-clock', 'cloud-content', 'local-content', 'changed-login'] as const)(
+    'never commits against a version other than the one inspected (%s)', async scenario => {
+      const remote = focusRemoteEvidence(item).record;
+      mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote });
+      const inspection = await service.inspectRemoteFocusConflict(item);
+      expect(inspection.status).toBe('ready');
+      if (inspection.status !== 'ready') throw new Error('expected comparison');
+      expect(mockArchive).not.toHaveBeenCalled();
+      expect(mockEnqueue).not.toHaveBeenCalled();
+      if (scenario === 'cloud-clock') remote.updatedAt = '2026-01-01T00:02:00.000001Z';
+      if (scenario === 'cloud-content') remote.snapshot.muteWaitTone = !remote.snapshot.muteWaitTone;
+      if (scenario === 'local-content') (item.action.payload as FocusSessionPayload).record.snapshot.muteWaitTone = true;
+      if (scenario === 'changed-login') authFence = 'authority-2';
+      const result = await service.recoverRemoteFocusConflict(item.action.id, item, 'apply-local', inspection);
+      expect(result.status).toBe(scenario === 'changed-login' ? 'owner-stale' : 'comparison-stale');
+      expect(mockArchive).not.toHaveBeenCalled();
+      expect(mockEnqueue).not.toHaveBeenCalled();
+      expect(mockRequestProcessing).not.toHaveBeenCalled();
+      expect(deadLetters()).toEqual([item]);
+    },
+  );
+
+  it('allows a decision only after matching both inspected records and re-reading the selected session', async () => {
+    const remote = focusRemoteEvidence(item);
+    mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote.record });
+    const inspection = await service.inspectRemoteFocusConflict(item);
+    if (inspection.status !== 'ready') throw new Error('expected comparison');
+    mockArchive.mockResolvedValue({ status: 'archived', archive: {
+      ownerUserId: owner(), item, decision: 'keep-remote-preserve-local', remoteEvidence: remote,
+    }, deadLetters: [] });
+    const result = await service.recoverRemoteFocusConflict(item.action.id, item, 'keep-remote', inspection);
+    expect(result).toMatchObject({ status: 'resolved', projection: 'remote-deferred' });
+    expect(mockFocusSync.readFocusSessionById).toHaveBeenCalledTimes(2);
+    expect(mockArchive).toHaveBeenCalledOnce();
+    expect(mockEnqueue).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'session'])('refuses a foreign remote %s before constructing a replacement', async field => {
+    const remote = focusRemoteEvidence(item).record;
+    if (field === 'account') remote.userId = 'another-owner';
+    else remote.snapshot.session.focusSessionId = 'unrelated-session';
+    mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote });
+    expect((await service.inspectRemoteFocusConflict(item)).status).toBe('invalid-evidence');
+    expect((await service.recoverRemoteFocusConflict(item.action.id, item, 'apply-local')).status).toBe('invalid-evidence');
+    expect(mockArchive).not.toHaveBeenCalled();
+    expect(mockEnqueue).not.toHaveBeenCalled();
+  });
+
   it('archives the exact local operation and remote snapshot when the user keeps remote state', async () => {
     const remote = focusRemoteEvidence(item);
     mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote.record });
     const archive = {
       archiveId: '00000000-0000-4000-8000-000000000301',
+      ownerUserId: owner(),
       decision: 'keep-remote-preserve-local',
       item,
       remoteEvidence: remote,
     };
     mockArchive.mockResolvedValue({ status: 'archived', archive, deadLetters: [] });
 
+    reconcileKeptRemoteFocus.mockResolvedValueOnce('remote-applied');
     const result = await service.recoverRemoteFocusConflict(item.action.id, item, 'keep-remote');
+    expect(reconcileKeptRemoteFocus).toHaveBeenCalledExactlyOnceWith(
+      owner(), item.action.entityId, item.action.operationId, expect.any(Function),
+    );
 
     expect(result).toMatchObject({
       status: 'resolved',
       decision: 'keep-remote-preserve-local',
+      projection: 'remote-applied',
       archive: expect.objectContaining({ decision: 'keep-remote-preserve-local' }),
     });
     expect(mockFocusSync.readFocusSessionById).toHaveBeenCalledWith('user-1', item.action.entityId);
@@ -180,6 +238,26 @@ describe('FocusConflictRecoveryService', () => {
       expect.objectContaining({ observed: item, isCurrent: expect.any(Function) }),
     );
     expect(mockEnqueue).not.toHaveBeenCalled();
+  });
+
+  it.each(['deferred', 'exception', 'switched'])('separates archive commit from live application (%s)', async scenario => {
+    const remote = focusRemoteEvidence(item);
+    mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote.record });
+    mockArchive.mockResolvedValue({ status: 'archived', archive: {
+      ownerUserId: owner(), decision: 'keep-remote-preserve-local', item, remoteEvidence: remote,
+    }, deadLetters: [] });
+    reconcileKeptRemoteFocus.mockImplementationOnce(async (_owner, _session, _operation, isCurrent) => {
+      if (scenario === 'exception') throw new Error('read unavailable');
+      if (scenario === 'switched') authFence = 'authority-2';
+      expect(isCurrent()).toBe(scenario !== 'switched');
+      return 'remote-deferred';
+    });
+    const result = await service.recoverRemoteFocusConflict(item.action.id, item, 'keep-remote');
+    expect(result).toMatchObject(scenario === 'switched' ? { status: 'owner-stale' }
+      : { status: 'resolved', projection: 'remote-deferred' });
+    expect(mockArchive).toHaveBeenCalledTimes(1);
+    expect(mockEnqueue).not.toHaveBeenCalled();
+    expect(mockRequestProcessing).not.toHaveBeenCalled();
   });
 
   it('creates one fresh local operation before archiving and processing when the user applies local state', async () => {
@@ -209,6 +287,7 @@ describe('FocusConflictRecoveryService', () => {
     expect(result).toMatchObject({
       status: 'resolved',
       decision: 'apply-local-as-new-operation',
+      projection: 'local-queued',
       replacement: {
         actionId: 'action-focus-replacement',
         operationId: expect.any(String),

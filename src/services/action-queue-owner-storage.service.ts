@@ -988,7 +988,7 @@ export class ActionQueueOwnerStorageService {
       // Publish the local mirror only after the recovery record is durable.
       if (typeof localStorage !== 'undefined') {
         writeOwnerScopedLocalStorageValue(LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY,
-          ownerUserId, committed, (key, owner) => this.getScopedStorageKey(key, owner));
+          ownerUserId, mergeFocusConflictArchiveProjection([], committed), (key, owner) => this.getScopedStorageKey(key, owner));
       }
       return committed;
     } catch (error) {

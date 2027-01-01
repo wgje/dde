@@ -2,11 +2,11 @@ import { Component, inject, Injector, Output, EventEmitter, computed, signal, On
 import { CommonModule } from '@angular/common';
 import { buildSyncFailureUserFeedback, buildPendingActionUserFeedback, buildRetryQueueUserFeedback } from '../../../utils/sync-user-feedback';
 import { ActionQueueService } from '../../../services/action-queue.service';
-import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
+import { FocusConflictRecoveryService, type FocusConflictComparison } from '../../../services/focus-conflict-recovery.service';
 import { HistoricalTaskPositionRecoveryService } from '../../../services/historical-task-position-recovery.service';
 import type { HistoricalPositionRecoveryChoice } from '../../../services/local-mutation-startup-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService, type TaskReplayIdentityConflictInspection } from '../../../services/task-replay-identity-conflict-recovery.service';
-import type { DeadLetterItem, QueuedAction, TaskPayload } from '../../../services/action-queue.types';
+import type { DeadLetterItem, FocusSessionPayload, QueuedAction, TaskPayload } from '../../../services/action-queue.types';
 import {
   isPreservedRemoteFocusConflict as isPreservedRemoteFocusConflictPure,
   isSupersededFocusRecoveryAttempt,
@@ -74,7 +74,7 @@ import { LoggerService } from '../../../services/logger.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
 import type { LegacyRetryReviewDeviceState } from '../../../services/legacy-retry-review-backup.helpers';
 import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
-import { SyncQueueStatusProjectionService } from '../components/sync-queue-status-projection.service';
+import { countTaskHandoffOverlap, SyncQueueStatusProjectionService } from '../components/sync-queue-status-projection.service';
 import { TIMEOUT_CONFIG } from '../../../config/timeout.config';
 
 export const RESYNC_UI_TIMEOUT_MS = TIMEOUT_CONFIG.HEAVY + TIMEOUT_CONFIG.QUICK;
@@ -392,7 +392,7 @@ export class DashboardModalComponent implements OnInit {
   private readonly actionQueueOwnerStorageRevision = signal(0);
   private readonly historicalPositionRead = signal<{ owner: string; fence: string; choices: HistoricalPositionRecoveryChoice[] } | null>(null);
   private historicalPositionReadGeneration = 0;
-  private historicalPositionViewDestroyed = false;
+  private viewDestroyed = false;
   readonly historicalPositionChoices = computed(() => {
     const read = this.historicalPositionRead();
     return read && read.owner === this.authService.currentUserId()
@@ -402,7 +402,7 @@ export class DashboardModalComponent implements OnInit {
   readonly isExportingSafetyPackage = signal(false);
 
   constructor() {
-    this.destroyRef?.onDestroy(() => { this.historicalPositionViewDestroyed = true; });
+    this.destroyRef?.onDestroy(() => { this.viewDestroyed = true; });
     const source = this.actionQueue as unknown as {
       subscribeToOwnerStorageLoadStateChanges?: (listener: () => void) => (() => void) | void;
     };
@@ -643,7 +643,12 @@ export class DashboardModalComponent implements OnInit {
     }
   });
   readonly queueStorageReady = computed(() => this.actionQueueStorageReady() && this.retryQueueProjectionReady());
-  readonly totalPendingCount = computed(() => this.pendingCount() + this.retryQueueItems().length);
+  readonly totalPendingCount = computed(() => {
+    const projection = this.queueStatusProjection.projection();
+    const overlap = projection.ownerScoped && projection.ready && projection.items.length
+      ? countTaskHandoffOverlap(this.authService.currentUserId(), this.pendingActions(), projection.items) : 0;
+    return this.pendingCount() + projection.items.length - overlap;
+  });
   /** SyncState 记录的待同步数，与两个队列实际长度分开显示。 */
   readonly syncStatePendingCount = computed(() => this.syncService.syncState().pendingCount ?? 0);
   readonly queueCountMismatch = computed(() =>
@@ -665,6 +670,7 @@ export class DashboardModalComponent implements OnInit {
     const projection = this.readLegacyReviewProjection();
     return projection?.count ?? this.legacyReviewEntries().length;
   });
+  readonly reviewCount = computed(() => this.legacyReviewCount() + this.deadLetterCount() - this.actionableDeadLetterFailureCount());
   /** Unknown-owner evidence stays device-local: existence plus inspect-only export, never owner review. */
   readonly legacyDeviceReview = signal<LegacyRetryReviewDeviceState | null>(null);
   readonly legacyDeviceReviewVisible = computed(() => this.legacyDeviceReview()?.present === true);
@@ -685,6 +691,8 @@ export class DashboardModalComponent implements OnInit {
     this.deadLetters().some(item => requiresConflictRecovery(item))
   );
   readonly conflictRecoveryBusyId = signal<string | null>(null);
+  readonly busyFocusChoice = signal<{ item: DeadLetterItem; decision: 'keep-remote' | 'apply-local' | 'inspect' } | null>(null);
+  readonly focusComparison = signal<{ selected: DeadLetterItem; evidence: FocusConflictComparison } | null>(null);
   readonly conflictRecoveryMessage = signal<{ kind: 'success' | 'warning' | 'error'; text: string } | null>(null);
   readonly taskConflictInspection = signal<TaskReplayIdentityConflictInspection | null>(null);
 
@@ -721,17 +729,19 @@ export class DashboardModalComponent implements OnInit {
   readonly offlineMode = computed(() => this.syncService.syncState().offlineMode);
   readonly hasIssues = computed(() =>
     this.queueFrozen() || this.deadLetterCount() > 0 || this.totalPendingCount() > 0
+      || this.legacyReviewCount() > 0 || !!this.legacyReviewReadError()
       || !this.queueStorageReady()
       || !!this.syncError() || this.isCloudSyncPaused() || this.offlineMode() || this.conflictCount() > 0
   );
 
   readonly detailedStatus = computed(() => {
-    if (this.isSyncing()) return '正在同步数据...';
     if (this.queueFrozen()) return '本地队列暂缓写入';
     if (this.actionableDeadLetterFailureCount() > 0) {
       return `${this.actionableDeadLetterFailureCount()} 个操作失败`;
     }
-    if (this.deadLetterCount() > 0) return '同步错误';
+    if (this.reviewCount() > 0) return `${this.reviewCount()} 项待核对`;
+    if (this.legacyReviewLoading() || this.legacyReviewReadError()) return '本地队列待确认';
+    if (this.isSyncing()) return '正在同步数据...';
     if (this.totalPendingCount() > 0) return `${this.totalPendingCount()} 个操作待同步`;
     if (!this.isOnline()) return '离线模式 - 数据保存在本地';
     if (this.isCloudSyncPaused()) {
@@ -743,6 +753,7 @@ export class DashboardModalComponent implements OnInit {
     if (this.syncError()) return '同步错误';
     if (!this.isLoggedIn()) return '数据保存在本地 - 登录后可同步到云端';
     if (!this.queueStorageReady()) return '本地队列待确认';
+    if (this.conflictCount() > 0) return `${this.conflictCount()} 个冲突待处理`;
     return '数据已保存到云端';
   });
 
@@ -949,7 +960,7 @@ export class DashboardModalComponent implements OnInit {
   }
 
   async retryAll(): Promise<void> {
-    if (this.isRetrying() || this.isProcessing() || this.checkingLocalStorage() || this.legacyReviewBusyOperationId()) return;
+    if (this.conflictRecoveryBusyId() !== null || this.isRetrying() || this.isProcessing() || this.checkingLocalStorage() || this.legacyReviewBusyOperationId()) return;
     if (!this.queueStorageReady()) {
       this.manualSyncResult.set({
         title: '本地队列待确认',
@@ -1165,9 +1176,15 @@ export class DashboardModalComponent implements OnInit {
     return requiresConflictRecovery(item);
   }
 
+  private retryableItem(itemId: string, observed?: DeadLetterItem): DeadLetterItem | undefined {
+    const matches = this.deadLetters().filter(item => item.action.id === itemId && (!observed || item === observed));
+    if (matches.length !== 1 || requiresConflictRecovery(matches[0]!)) return undefined;
+    return matches[0];
+  }
+
   async retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<void> {
-    const item = this.deadLetters().find(candidate => candidate.action.id === itemId);
-    if (!item || requiresConflictRecovery(item)) return;
+    const item = this.retryableItem(itemId, observed);
+    if (!item) return;
     try {
       if (!await this.actionQueue.retryDeadLetter(itemId, observed ?? item)) {
         this.toastService.warning('未能重试', '失败记录已保留');
@@ -1178,52 +1195,111 @@ export class DashboardModalComponent implements OnInit {
   }
 
   dismissDeadLetter(itemId: string, observed?: DeadLetterItem): void {
-    const item = this.deadLetters().find(candidate => candidate.action.id === itemId);
-    if (!item || requiresConflictRecovery(item)) return;
+    const item = this.retryableItem(itemId, observed);
+    if (!item) return;
     this.actionQueue.dismissDeadLetter(itemId, observed ?? item);
+  }
+
+  private recoveryFence(): () => boolean {
+    const owner = this.authService.currentUserId();
+    const fence = this.authService.captureAuthIdentityFence();
+    return () => !this.viewDestroyed && this.authService.currentUserId() === owner
+      && this.authService.captureAuthIdentityFence() === fence;
+  }
+
+  focusComparisonFor(item: DeadLetterItem): FocusConflictComparison | null {
+    const read = this.focusComparison();
+    if (read?.selected !== item || !this.deadLetters().includes(item)
+      || read.evidence.ownerUserId !== this.authService.currentUserId()
+      || read.evidence.authFence !== this.authService.captureAuthIdentityFence()) return null;
+    return read.evidence;
+  }
+
+  focusSummary(item: DeadLetterItem, remote?: FocusConflictComparison): string {
+    const record = remote ? remote.remote : (item.action.payload as FocusSessionPayload | undefined)?.record;
+    const snapshot = record?.snapshot;
+    if (!snapshot || !Array.isArray(snapshot.entries) || typeof snapshot.focusMode !== 'boolean') return '快照待确认';
+    const time = Date.parse(snapshot.savedAt);
+    const label = Number.isFinite(time) ? new Date(time).toLocaleString('zh-CN', {
+      month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    }) : '时间未知';
+    const main = snapshot.entries.find(entry => entry?.taskId === snapshot.session?.mainTaskId || entry?.isMain);
+    const title = typeof main?.title === 'string' ? main.title.trim().slice(0, 60) : '';
+    return [label, snapshot.focusMode ? '专注中' : '已结束', snapshot.entries.length + ' 个任务', title].filter(Boolean).join(' · ');
+  }
+
+  async inspectFocusConflict(item: DeadLetterItem): Promise<void> {
+    if (this.conflictRecoveryBusyId() !== null || this.isRetrying() || !this.deadLetters().includes(item)) return;
+    const isCurrent = this.recoveryFence();
+    this.conflictRecoveryBusyId.set(item.action.id);
+    this.busyFocusChoice.set({ item, decision: 'inspect' });
+    this.focusComparison.set(null);
+    this.conflictRecoveryMessage.set(null);
+    this.manualSyncResult.set(null);
+    try {
+      const result = await this.injector.get(FocusConflictRecoveryService).inspectRemoteFocusConflict(item);
+      if (!isCurrent() || !this.deadLetters().includes(item)) return;
+      if (result.status === 'ready') this.focusComparison.set({ selected: item, evidence: result });
+      else this.conflictRecoveryMessage.set({ kind: 'error', text: this.describeConflictRecoveryFailure(result.status) });
+    } catch {
+      if (isCurrent()) this.conflictRecoveryMessage.set({ kind: 'error', text: '暂时无法核对，请稍后重试。' });
+    } finally {
+      this.busyFocusChoice.set(null);
+      this.conflictRecoveryBusyId.set(null);
+    }
   }
 
   async resolveFocusConflict(
     item: DeadLetterItem,
     decision: 'keep-remote' | 'apply-local',
   ): Promise<void> {
-    if (this.conflictRecoveryBusyId() !== null) return;
+    if (this.conflictRecoveryBusyId() !== null || this.isRetrying()) return;
+    const comparison = this.focusComparisonFor(item);
+    if (!comparison) return this.inspectFocusConflict(item);
+    const isCurrent = this.recoveryFence();
     this.conflictRecoveryBusyId.set(item.action.id);
+    this.busyFocusChoice.set({ item, decision });
     this.conflictRecoveryMessage.set(null);
+    this.manualSyncResult.set(null);
     try {
       const recovery = this.injector.get(FocusConflictRecoveryService);
-      const result = await recovery.recoverRemoteFocusConflict(item.action.id, item, decision);
-      if (result.status === 'resolved') {
-        const appliedLocal = result.decision === 'apply-local-as-new-operation';
-        this.conflictRecoveryMessage.set({
-          kind: 'success',
-          text: appliedLocal
-            ? '已保留双方记录，本地专注更改已排队等待同步。'
-            : '已采用云端专注版本，双方原始记录仍保留。',
-        });
-        this.taskConflictInspection.set(null);
-        await this.loadQueueDiagnostics({ preserveExportedDigests: true });
-      } else {
-        this.conflictRecoveryMessage.set({
-          kind: 'error',
-          text: this.describeConflictRecoveryFailure(result.status),
-        });
+      const result = await recovery.recoverRemoteFocusConflict(item.action.id, item, decision, comparison);
+      this.focusComparison.set(null);
+      if (!isCurrent()) return;
+      if (result.status !== 'resolved') {
+        this.conflictRecoveryMessage.set({ kind: 'error', text: this.describeConflictRecoveryFailure(result.status) });
+        return;
       }
+      if (result.projection === 'local-queued') {
+        this.conflictRecoveryMessage.set({ kind: 'success', text: '本地专注更改已排队等待同步。' });
+      } else if (result.projection === 'remote-applied') {
+        this.conflictRecoveryMessage.set({ kind: 'success', text: '已采用云端专注版本，本地副本已保留。' });
+      } else {
+        this.conflictRecoveryMessage.set({ kind: 'warning', text: '已保留云端版本，本机尚未刷新。' });
+      }
+      this.taskConflictInspection.set(null);
+      // Diagnostics are not part of the write receipt. Never turn a committed decision
+      // into an apparent failure or keep the next row disabled while reloading history.
+      void this.loadQueueDiagnostics({ preserveExportedDigests: true }).catch(() =>
+        this.logger.warn('Focus 决定已保存，队列状态暂未刷新'));
     } catch (error) {
       this.logger.warn('Focus 冲突恢复失败', String(error));
-      this.conflictRecoveryMessage.set({ kind: 'error', text: '恢复未完成，原始操作和双方证据仍保留。' });
+      if (isCurrent()) this.conflictRecoveryMessage.set({ kind: 'error', text: '暂时无法核对，请稍后重试。' });
     } finally {
+      this.busyFocusChoice.set(null);
       this.conflictRecoveryBusyId.set(null);
     }
   }
 
   async inspectTaskReplayConflict(item: DeadLetterItem): Promise<void> {
-    if (this.conflictRecoveryBusyId() !== null) return;
+    if (this.conflictRecoveryBusyId() !== null || this.isRetrying()) return;
+    const isCurrent = this.recoveryFence();
     this.conflictRecoveryBusyId.set(item.action.id);
     this.conflictRecoveryMessage.set(null);
     try {
       const recovery = this.injector.get(TaskReplayIdentityConflictRecoveryService);
       const result = await recovery.inspectTaskReplayIdentityConflict(item.action.id, item);
+      if (!isCurrent()) return;
       if (result.status === 'ready') {
         this.taskConflictInspection.set(result);
         this.conflictRecoveryMessage.set({
@@ -1239,6 +1315,7 @@ export class DashboardModalComponent implements OnInit {
       }
     } catch (error) {
       this.logger.warn('Task 回放身份冲突核对失败', String(error));
+      if (!isCurrent()) return;
       this.taskConflictInspection.set(null);
       this.conflictRecoveryMessage.set({ kind: 'error', text: '核对未完成，原始操作与候选证据仍保留。' });
     } finally {
@@ -1250,10 +1327,9 @@ export class DashboardModalComponent implements OnInit {
     item: DeadLetterItem,
     decision: 'keep-retry-candidate-preserve-action' | 'use-action-payload-preserve-conflict',
   ): Promise<void> {
-    if (this.conflictRecoveryBusyId() !== null) return;
-    const inspected = this.taskConflictInspection();
-    if (!inspected || inspected.status !== 'ready'
-      || inspected.item.action.id !== item.action.id) {
+    if (this.conflictRecoveryBusyId() !== null || this.isRetrying()) return;
+    const isCurrent = this.recoveryFence();
+    if (!this.taskInspectionFor(item)) {
       await this.inspectTaskReplayConflict(item);
       return;
     }
@@ -1262,6 +1338,7 @@ export class DashboardModalComponent implements OnInit {
     try {
       const recovery = this.injector.get(TaskReplayIdentityConflictRecoveryService);
       const result = await recovery.recoverTaskReplayIdentityConflict(item.action.id, item, decision);
+      if (!isCurrent()) return;
       if (result.status === 'resolved') {
         this.conflictRecoveryMessage.set({
           kind: 'success',
@@ -1281,6 +1358,7 @@ export class DashboardModalComponent implements OnInit {
       }
     } catch (error) {
       this.logger.warn('Task 回放身份冲突恢复失败', String(error));
+      if (!isCurrent()) return;
       this.conflictRecoveryMessage.set({ kind: 'error', text: '恢复未完成，原始操作和候选证据仍保留。' });
     } finally {
       this.conflictRecoveryBusyId.set(null);
@@ -1290,6 +1368,8 @@ export class DashboardModalComponent implements OnInit {
   taskInspectionFor(item: DeadLetterItem): TaskReplayIdentityConflictInspection | null {
     const inspection = this.taskConflictInspection();
     return inspection?.status === 'ready' && inspection.item.action.id === item.action.id
+      && inspection.item.action.operationId === item.action.operationId && inspection.item.failedAt === item.failedAt
+      && inspection.item.action.entityId === item.action.entityId
       ? inspection
       : null;
   }
@@ -1332,13 +1412,14 @@ export class DashboardModalComponent implements OnInit {
 
   private describeConflictRecoveryFailure(status: string): string {
     const labels: Record<string, string> = {
+      'comparison-stale': '版本已变化，请重新对比后再选择。',
       'owner-stale': '账号或队列已切换，恢复未应用，原证据仍保留。',
       'source-missing': '原失败操作已变化或不在当前队列中，未修改任何记录。',
       'ambiguous': '同一操作身份存在多个不同副本，已停止自动处理。',
       'storage-unavailable': '本地队列存储暂不可读，原证据仍保留。',
       'remote-unavailable': '无法读取同账号云端证据，未修改本地操作。',
       'remote-missing': '云端未找到对应记录，未自动采用本地或删除原操作。',
-      'pending-operation-exists': '同一对象已有其他待处理操作，未合并或覆盖。',
+      'pending-operation-exists': '请先同步同一条记录的其他更改，再核对版本。',
       'queued-action-unverified': '新更改尚未确认保存，原冲突仍保留。',
       'queue-storage-failed': '新更改未能保存，原冲突仍保留。',
       'retry-queue-unavailable': '待重试的更改暂时无法读取，原记录仍保留。',
@@ -1553,14 +1634,14 @@ export class DashboardModalComponent implements OnInit {
         return;
       }
 
-      const pending = this.pendingCount() + this.deadLetterCount();
+      const pending = this.totalPendingCount() + this.deadLetterCount() + this.legacyReviewCount();
       if (!this.conflictReadVerified || result.conflictDetected || this.conflictItems().length > 0 || this.conflictCount() > 0) {
         this.manualSyncResult.set({ title: '云端状态已刷新', message: result.message });
         this.toastService.warning('云端状态已刷新', result.message, { duration: 5000 });
         return;
       }
-      if (pending > 0) {
-        const message = `${pending} 个本地操作待同步。请先导出恢复包再继续核对。`;
+      if (pending > 0 || this.queueFrozen() || !this.queueStorageReady() || this.legacyReviewReadError() || this.legacyReviewLoading()) {
+        const message = pending > 0 ? `${pending} 项更改仍待同步或核对，请查看队列。` : '本地队列仍待确认。';
         this.manualSyncResult.set({ title: '云端状态已刷新，本地仍有待处理操作', message });
         this.toastService.warning(
           '云端状态已刷新，本地仍有待处理操作',
@@ -1689,7 +1770,7 @@ export class DashboardModalComponent implements OnInit {
       const fence = this.authService.captureAuthIdentityFence();
       const choices = await this.injector.get(HistoricalTaskPositionRecoveryService).list(owner);
       if (generation === this.historicalPositionReadGeneration
-        && !this.historicalPositionViewDestroyed && this.activeTab() === 'queue' && owner === this.authService.currentUserId()
+        && !this.viewDestroyed && this.activeTab() === 'queue' && owner === this.authService.currentUserId()
         && fence === this.authService.captureAuthIdentityFence()) this.historicalPositionRead.set({ owner, fence, choices });
     } catch (error) {
       this.logger.warn('Historical position recovery choices could not be read', error);
@@ -1701,7 +1782,7 @@ export class DashboardModalComponent implements OnInit {
     if (!owner || this.isQueueRechecking() || this.isQueueProcessorBusy()
       || !this.historicalPositionChoices().some(choice => choice.intentIdentity === intentIdentity)) return;
     const fence = this.authService.captureAuthIdentityFence();
-    const isCurrent = () => !this.historicalPositionViewDestroyed && this.authService.currentUserId() === owner
+    const isCurrent = () => !this.viewDestroyed && this.authService.currentUserId() === owner
       && this.authService.captureAuthIdentityFence() === fence;
     const release = this.actionQueue.storage.beginRecoveryProcessingBarrier(owner);
     if (!release) return;

@@ -304,7 +304,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     readRetryQueueRawEvidenceForFailure: vi.fn(),
   };
 
-  const focusConflictRecoveryMock = { recoverRemoteFocusConflict: vi.fn() };
+  const focusConflictRecoveryMock = { inspectRemoteFocusConflict: vi.fn(), recoverRemoteFocusConflict: vi.fn() };
   const taskReplayConflictRecoveryMock = {
     inspectTaskReplayIdentityConflict: vi.fn(),
     recoverTaskReplayIdentityConflict: vi.fn(),
@@ -353,6 +353,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     actionQueueOwnerLoadState = 'loaded';
     actionQueueOwnerStorageListeners.clear();
     actionQueueMock.isProcessing.set(false);
+    actionQueueMock.deadLetterQueue.set([]);
     actionQueueMock.queueSize.set(0);
     actionQueueMock.processQueue.mockReset().mockResolvedValue(undefined);
     actionQueueMock.reloadFromStorageForCurrentOwner.mockReset().mockImplementation(actionQueueReloadImplementation);
@@ -393,6 +394,7 @@ describe('DashboardModalComponent conflict resolution', () => {
     projectOpsMock.doesConflictFailureMatchStoredConflict.mockReturnValue(true);
     disasterBackupMock.readRetryQueueRawEvidenceForFailure.mockReset();
     focusConflictRecoveryMock.recoverRemoteFocusConflict.mockReset();
+    focusConflictRecoveryMock.inspectRemoteFocusConflict.mockReset();
     taskReplayConflictRecoveryMock.inspectTaskReplayIdentityConflict.mockReset();
     taskReplayConflictRecoveryMock.recoverTaskReplayIdentityConflict.mockReset();
 
@@ -1421,7 +1423,8 @@ describe('DashboardModalComponent conflict resolution', () => {
       fixture.detectChanges();
       const element = fixture.nativeElement as HTMLElement;
       expect(element.querySelector('[data-testid=conflict-empty]')).toBeTruthy();
-      expect(element.textContent).toContain('当前没有活动冲突');
+      expect(element.textContent).not.toContain('当前没有活动冲突');
+      expect(element.textContent).toContain('队列中还有待处理的更改');
       expect(element.textContent).toContain('2 项历史证据');
       expect(element.querySelector('[data-testid=conflict-empty-history-link]')).toBeTruthy();
       expect(element.querySelector('[data-testid=conflict-empty-history-link]')?.textContent).toContain('2 项待核对证据');
@@ -3247,9 +3250,13 @@ describe('DashboardModalComponent conflict resolution', () => {
     } as unknown as DeadLetterItem;
     actionQueueMock.deadLetterQueue.set([item]);
     component.conflictRecoveryMessage.set(null);
+    const comparison = { status: 'ready', ownerUserId: authServiceMock.currentUserId(),
+      authFence: authServiceMock.captureAuthIdentityFence(), item };
+    focusConflictRecoveryMock.inspectRemoteFocusConflict.mockResolvedValue(comparison);
+    await component.inspectFocusConflict(item);
     focusConflictRecoveryMock.recoverRemoteFocusConflict
       .mockResolvedValueOnce({
-        status: 'resolved', decision: 'apply-local-as-new-operation',
+        status: 'resolved', decision: 'apply-local-as-new-operation', projection: 'local-queued',
         archive: { archiveId: 'archive-1', decision: 'apply-local-as-new-operation' },
         deadLetters: [], replacement: { actionId: 'new-action', operationId: 'new-operation' },
       })
@@ -3257,11 +3264,12 @@ describe('DashboardModalComponent conflict resolution', () => {
 
     await component.resolveFocusConflict(item, 'apply-local');
     expect(focusConflictRecoveryMock.recoverRemoteFocusConflict).toHaveBeenCalledWith(
-      item.action.id, item, 'apply-local',
+      item.action.id, item, 'apply-local', comparison,
     );
     expect(component.conflictRecoveryMessage()?.text).toContain('本地专注更改已排队等待同步');
     expect(component.hasExplicitConflictRecovery()).toBe(true);
 
+    await component.inspectFocusConflict(item);
     await component.resolveFocusConflict(item, 'keep-remote');
     expect(component.conflictRecoveryMessage()?.text).toContain('无法读取同账号云端证据');
     expect(actionQueueMock.retryDeadLetter).not.toHaveBeenCalled();

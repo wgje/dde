@@ -3,6 +3,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { SupabaseClientService } from '../../../../services/supabase-client.service';
 import { AuthService } from '../../../../services/auth.service';
 import { LoggerService } from '../../../../services/logger.service';
+import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
 import { SyncRpcClientService, type SyncRpcResult } from '../../../../services/sync-rpc-client.service';
 import { DataSafetyWriteAuditService } from '../../../../services/data-safety-write-audit.service';
 import { FOCUS_BASE_RECOVERY_REQUIRED_MESSAGE } from '../../../../services/action-queue-dead-letter-counts.helpers';
@@ -105,6 +106,8 @@ export class FocusConsoleSyncService implements OnDestroy {
   private readonly syncRpc = inject(SyncRpcClientService);
   private readonly auth = inject(AuthService);
   private readonly logger = inject(LoggerService).category('FocusConsoleSync');
+  private readonly sentry = inject(SentryLazyLoaderService, { optional: true });
+  private readonly observedRevisionConflicts = new Set<string>();
   private readonly sessionManager = inject(SessionManagerService);
   private readonly dataSafetyWriteAudit = new DataSafetyWriteAuditService();
 
@@ -426,6 +429,9 @@ export class FocusConsoleSyncService implements OnDestroy {
   ): Result<void, OperationError> {
     const evidence = { operationId, rpcReason: result.reason, serverUpdatedAt: result.serverUpdatedAt };
     if (result.operationId === operationId && result.entityId === record.id) {
+      if (result.reason === 'focus-base-revision-changed' && record.userId === this.auth.currentUserId()) {
+        this.reportRevisionConflict(operationId);
+      }
       if (result.reason === 'focus-base-revision-changed' && result.serverUpdatedAt
         && (record.baseUpdatedAt !== undefined || record.baseOperationId !== undefined)) {
         return this.buildStalePayloadFailure(
@@ -795,9 +801,25 @@ export class FocusConsoleSyncService implements OnDestroy {
     }
   }
 
+  /** Immutable receipts can be read more than once. IDs never leave this bounded, session-local set. */
+  private reportRevisionConflict(operationId: string): void {
+    if (this.observedRevisionConflicts.has(operationId)) return;
+    if (this.observedRevisionConflicts.size >= 64) {
+      const oldest = this.observedRevisionConflicts.values().next().value;
+      if (oldest !== undefined) this.observedRevisionConflicts.delete(oldest);
+    }
+    this.observedRevisionConflicts.add(operationId);
+    try {
+      this.sentry?.captureExpectedState('focus.base_revision', 'conflict');
+    } catch {
+      // An unavailable telemetry transport must not turn a retained conflict into a retry.
+    }
+  }
+
   private resetReadRuntime(): void {
     this.readGeneration += 1;
     this.loadInflight.clear();
+    this.observedRevisionConflicts.clear();
   }
 
   /**

@@ -7,6 +7,7 @@ import { ActionQueueService } from './action-queue.service';
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import { LoggerService } from './logger.service';
 import { DisasterBackupService } from './disaster-backup.service';
+import { DockSnapshotPersistenceService } from './dock-snapshot-persistence.service';
 import { AuthService } from './auth.service';
 import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from './action-queue.types';
 import { ActionQueueOwnerStorageService } from './action-queue-owner-storage.service';
@@ -799,6 +800,42 @@ describe('DisasterBackupService', () => {
     expect(restored).toMatchObject(expected);
     expect(latestTerminalSnapshotEvidence(restored?.localFocusCloseJournal, owner, sessionId))
       .toEqual({ savedAt: snapshot.savedAt, fingerprint: terminalDockFingerprint(snapshot) });
+  });
+
+  it('roundtrips a folded panel without losing a pending terminal edit or rewriting its captured Focus evidence', async () => {
+    const owner = 'user-1';
+    const context = createLocalBackupServiceContext([], undefined, undefined, () => owner, [], undefined,
+      [{ provide: DockSnapshotPersistenceService, useClass: DockSnapshotPersistenceService }]);
+    const persistence = context.injector.get(DockSnapshotPersistenceService);
+    const { record } = focusConflictItem(owner, 'panel-restore').action.payload as FocusSessionPayload;
+    const sessionId = crypto.randomUUID();
+    const snapshot = { ...record.snapshot, focusMode: false, isDockExpanded: true, focusSessionState: null,
+      session: { ...record.snapshot.session, focusSessionId: sessionId, focusSessionEndedAt: Date.parse(record.snapshot.savedAt) } };
+    const pending = { ownerUserId: owner, sessionId, savedAt: snapshot.savedAt };
+    const journal = [{ ownerUserId: owner, sessionId, operationId: crypto.randomUUID(),
+      record: { ...record, id: sessionId, endedAt: snapshot.savedAt, snapshot } }];
+    const key = persistence.localCacheKey(owner);
+    const shadow = persistence.legacyLocalStorageKey(owner);
+    const durable = { ...snapshot, localPendingTerminalPush: pending, localFocusCloseJournal: journal };
+    await setKeyvalValue(key, durable);
+    localStorage.setItem(shadow, JSON.stringify({ ...snapshot, localPendingTerminalPush: pending }));
+    expect(await persistence.persistPanelExpansion({ ...snapshot, isDockExpanded: false }, owner)).toBe(true);
+    const { blob } = await context.service.buildLocalBlob([createProject()], {
+      autoBackupEnabled: false, autoBackupIntervalMs: 900000,
+    });
+    const dock = (JSON.parse(await blob.text()) as BackupData).localState?.dockSnapshot;
+    const expected = JSON.parse(JSON.stringify({ ...durable, isDockExpanded: false }));
+    expect(dock?.indexedDb).toMatchObject(expected);
+    await clearKeyvalStore();
+    localStorage.removeItem(shadow);
+    await restoreDockSnapshotRestoreSnapshot(owner, { present: true, localStorage: dock?.localStorage ?? null,
+      indexedDb: (dock?.indexedDb ?? null) as Record<string, unknown> | null });
+    const restored = await getKeyvalValue(key);
+    expect(restored).toMatchObject(expected);
+    expect(validFocusCloseJournalEntries(restored.localFocusCloseJournal, owner)).toMatchObject(expected.localFocusCloseJournal);
+    expect(await persistence.readPendingTerminalPush(owner)).toMatchObject({ isDockExpanded: false,
+      savedAt: snapshot.savedAt, session: { focusSessionId: sessionId } });
+    expect(JSON.parse(localStorage.getItem(shadow) ?? 'null')).toMatchObject({ isDockExpanded: false, localPendingTerminalPush: pending });
   });
 
   it('exports current-owner external source links and excludes foreign-owner links', async () => {

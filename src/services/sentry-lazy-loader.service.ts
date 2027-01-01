@@ -365,9 +365,11 @@ export class SentryLazyLoaderService {
       // Replay/performance envelopes must not fill the diagnostic offline store.
       shouldStore: isDiagnosticEnvelope,
     };
+    const release = this.buildRelease();
+    const sentryEnvironment = this.resolveSentryEnvironment();
     return {
       dsn: this.sentryDsn,
-      release: this.buildRelease(),
+      release,
       dist: environment.deploymentTarget,
       integrations: this.buildSentryIntegrations(Sentry),
       // Keep only bounded diagnostic envelopes while offline; business data never enters this store.
@@ -388,12 +390,14 @@ export class SentryLazyLoaderService {
       beforeSendLog: log => {
         const safe = sentryTelemetry.sanitizeBeforeSendLog(log);
         if (!safe) return null;
-        return this.logBudget.admit(JSON.stringify(safe.attributes)).allowed ? safe : null;
+        if (!this.logBudget.admit(JSON.stringify(safe.attributes)).allowed) return null;
+        // The privacy filter strips arbitrary attributes. Bind attribution to this SDK instance, not the caller.
+        return { ...safe, attributes: { ...safe.attributes, 'sentry.release': release, 'sentry.environment': sentryEnvironment } };
       },
       beforeSendMetric: metric => prepareSentryMetric(metric),
       replaysSessionSampleRate: 0,
       replaysOnErrorSampleRate: 0.1,
-      environment: this.resolveSentryEnvironment(),
+      environment: sentryEnvironment,
       sendDefaultPii: false,
       ignoreErrors: this.buildIgnoredSentryErrors(),
       beforeSend: event => {

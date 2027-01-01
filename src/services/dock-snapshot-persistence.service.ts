@@ -28,6 +28,7 @@ import { del, get, update } from 'idb-keyval';
 import { TimerHandle } from '../utils/timer-handle';
 import { normalizeDockSnapshotEntry } from './dock-snapshot-entry-normalization.helpers';
 import { canonicalizePersistedValue } from './action-queue-identity.helpers';
+import { focusRecoveryComparisonSignature } from './focus-conflict-archive.helpers';
 import {
   focusCloseOperationId,
   isTerminalDockSnapshot,
@@ -447,6 +448,106 @@ export class DockSnapshotPersistenceService {
       }
     };
     this.localPersistTimer.schedule(runPersist, LOCAL_PERSIST_DEBOUNCE_MS);
+  }
+
+  /**
+   * A keep-cloud choice can move savedAt backwards. Commit it to the exact receipt
+   * before hydrating; otherwise a newer shadow can win again after an immediate reload.
+   */
+  async persistKeptRemoteFocus(
+    userId: string, operationId: string, source: DockSnapshot, chosen: DockSnapshot, isCurrent: () => boolean,
+  ): Promise<boolean> {
+    const sessionId = source.session.focusSessionId;
+    if (!sessionId || chosen.session.focusSessionId !== sessionId || !operationId || !isCurrent()) return false;
+    const writer = this.beginStandaloneWriter(userId);
+    const shadowKey = this.legacyLocalStorageKey(userId);
+    const key = this.localCacheKey(userId);
+    const write = this.persistChain.then(async () => {
+      if (this.pendingLocalPersist || !isCurrent()) return false;
+      const mirror = typeof localStorage === 'undefined' ? null : localStorage.getItem(shadowKey);
+      const expected = { ...source, isDockExpanded: chosen.isDockExpanded };
+      if (mirror !== null && !this.matchesKeptFocusMirror(mirror, expected, userId)) return false;
+      const stillCurrent = () => !this.pendingLocalPersist && isCurrent()
+        && (typeof localStorage === 'undefined' || localStorage.getItem(shadowKey) === mirror);
+      let committed: DockSnapshotWithLocalMetadata | undefined;
+      await update<DockSnapshotWithLocalMetadata | undefined>(key, current => {
+        if (!current || !stillCurrent()) throw new Error('Dock snapshot unavailable');
+        committed = this.keptFocusSnapshot(current, expected, chosen, userId, operationId);
+        if (!committed) throw new Error('Dock snapshot changed');
+        return committed;
+      });
+      if (!committed || !stillCurrent()) return false;
+      if (mirror !== null) localStorage.setItem(shadowKey, JSON.stringify(chosen));
+      const persisted = await get<DockSnapshotWithLocalMetadata>(key);
+      return isCurrent() && samePersistedFocusValue(persisted, committed)
+        && (typeof localStorage === 'undefined' || localStorage.getItem(shadowKey) === (mirror === null ? null : JSON.stringify(chosen)));
+    }).catch(() => false);
+    this.persistChain = write.then(() => undefined).finally(() => writer?.release());
+    return write;
+  }
+
+  private matchesKeptFocusMirror(raw: string, expected: DockSnapshot, owner: string): boolean {
+    const value = JSON.parse(raw) as DockSnapshotWithLocalMetadata;
+    const { localPendingTerminalPush, ...snapshot } = value;
+    if (localPendingTerminalPush && !this.matchesTerminalPushMarker(owner, expected, localPendingTerminalPush)) return false;
+    return samePersistedFocusValue(snapshot, JSON.parse(JSON.stringify(expected)));
+  }
+
+  private keptFocusSnapshot(
+    current: DockSnapshotWithLocalMetadata, expected: DockSnapshot, chosen: DockSnapshot, owner: string, operationId: string,
+  ): DockSnapshotWithLocalMetadata | undefined {
+    const { localQueueReceipt: receipt, localPendingTerminalPush, localFocusCloseJournal: journal, ...stored } = current;
+    const sessionId = expected.session.focusSessionId;
+    if (!sessionId || localPendingTerminalPush || receipt?.ownerUserId !== owner || receipt.sessionId !== sessionId
+      || receipt.operationId !== operationId || (journal !== undefined && !Array.isArray(journal))
+      || validFocusCloseJournalEntries(journal, owner).some(entry => entry.sessionId === sessionId)) return undefined;
+    const signature = focusRecoveryComparisonSignature(expected);
+    if (signature === null || focusRecoveryComparisonSignature(stored) !== signature) return undefined;
+    if (!isTerminalDockSnapshot(chosen)) return { ...chosen, ...(journal !== undefined ? { localFocusCloseJournal: journal } : {}) };
+    // This is a deliberate choice, not LWW. Preserve all settlements in their original order.
+    const baseline: ConfirmedTerminalSnapshot = { kind: 'focus-terminal-cloud-baseline', schemaVersion: 1,
+      ownerUserId: owner, sessionId, savedAt: chosen.savedAt, fingerprint: terminalDockFingerprint(chosen) };
+    return { ...chosen, localFocusCloseJournal: [...(journal ?? []), baseline] };
+  }
+
+  /**
+   * A view preference is not a new business snapshot. Patch each existing copy in
+   * place instead of cancelling a scheduled write, replacing another tab's work,
+   * or regenerating a terminal journal, receipt or pending marker.
+   */
+  persistPanelExpansion(snapshot: DockSnapshot, userId: string): Promise<boolean> {
+    const writer = this.beginStandaloneWriter(userId);
+    const expanded = snapshot.isDockExpanded;
+    const key = this.localCacheKey(userId);
+    const shadowKey = this.legacyLocalStorageKey(userId);
+    const patch = (value: DockSnapshotWithLocalMetadata | undefined): DockSnapshotWithLocalMetadata => {
+      if (value !== undefined && (!value || !value.session || !Array.isArray(value.entries))) {
+        throw new Error('Cannot patch an invalid Dock snapshot');
+      }
+      return { ...(value ?? snapshot), isDockExpanded: expanded };
+    };
+    // Keep the synchronous recovery mirror even during an outstanding IDB write.
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(shadowKey);
+        localStorage.setItem(shadowKey, JSON.stringify(patch(raw === null ? undefined : JSON.parse(raw))));
+      }
+    } catch {
+      // A malformed or unavailable mirror must never be replaced with stale data.
+    }
+    const write = this.persistChain.then(async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          await update<DockSnapshotWithLocalMetadata | undefined>(key, patch);
+          return true;
+        } catch {
+          if (attempt === 1) return false;
+        }
+      }
+      return false;
+    });
+    this.persistChain = write.then(() => undefined).finally(() => writer?.release());
+    return write;
   }
 
   persistImmediateSnapshot(

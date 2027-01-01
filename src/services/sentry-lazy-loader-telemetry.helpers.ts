@@ -1,6 +1,7 @@
 import { buildDurableLocalWriteFailureTelemetry } from './durable-local-write-failure-telemetry';
 import { buildRecoveryExportFailureTelemetry } from './recovery-export-failure-telemetry';
 import { buildSyncReconciliationTelemetry } from './sync-reconciliation-telemetry';
+import { normalizeSentryMetricAttributes } from './sentry-metrics-policy';
 
 const REDACTED_VALUE = '[REDACTED]';
 const MAX_TELEMETRY_REDACTION_DEPTH = 6;
@@ -69,8 +70,7 @@ export type SentryBreadcrumbLike = {
 export function sanitizeBeforeSendLog<T extends { message: string; attributes?: Record<string, unknown> }>(log: T): T | null {
   const attrs = log.attributes;
   if (attrs?.eventType === 'expected_state') {
-    const operation = normalizeExpectedStateOperation(attrs.operation);
-    const status = normalizeExpectedStateStatus(attrs.status);
+    const { operation, status } = normalizeSentryMetricAttributes('operation.expected_state_total', attrs) ?? {};
     if (!operation || !status) return null;
     return {
       ...log,
@@ -208,20 +208,6 @@ function normalizePerformanceRating(value: unknown): string {
 
 function normalizePerformanceNetwork(value: unknown): string {
   const allowed = ['fast', 'moderate', 'slow', 'offline', 'unknown'];
-  return typeof value === 'string' && allowed.includes(value) ? value : '';
-}
-
-function normalizeExpectedStateOperation(value: unknown): string {
-  const allowed = [
-    'pushConnection', 'pushProject', 'pushTask', 'deleteTasks', 'deleteProjectFromCloud', 'sync.retry_queue',
-    'sync.pulse', 'network.request', 'startup.recovery', 'pushBlackBoxEntry',
-    'smartMerge', 'mergeTaskFields', 'task-replay',
-  ];
-  return typeof value === 'string' && allowed.includes(value) ? value : '';
-}
-
-function normalizeExpectedStateStatus(value: unknown): string {
-  const allowed = ['conflict', 'rate-limited', 'offline', 'aborted', 'retrying', 'stale', 'superseded'];
   return typeof value === 'string' && allowed.includes(value) ? value : '';
 }
 

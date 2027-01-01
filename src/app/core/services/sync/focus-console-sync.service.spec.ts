@@ -9,6 +9,7 @@ import {
 import { SupabaseClientService } from '../../../../services/supabase-client.service';
 import { AuthService } from '../../../../services/auth.service';
 import { LoggerService } from '../../../../services/logger.service';
+import { SentryLazyLoaderService } from '../../../../services/sentry-lazy-loader.service';
 import { SessionManagerService } from './session-manager.service';
 import { SyncRpcClientService } from '../../../../services/sync-rpc-client.service';
 import { DataSafetyAuditPersistence } from '../../../../services/data-safety-audit-persistence';
@@ -76,6 +77,7 @@ describe('FocusConsoleSyncService', () => {
   const mockLogger = {
     category: vi.fn(() => mockLoggerCategory),
   };
+  const captureExpectedState = vi.fn();
 
   const mockSessionRuntimeReset = {
     register: vi.fn((_owner: string, reset: (reason: SessionRuntimeResetReason) => void) => {
@@ -94,6 +96,7 @@ describe('FocusConsoleSyncService', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    captureExpectedState.mockReset();
     sessionResetCallback = null;
     mockClient.from.mockReset();
     mockClient.rpc.mockReset();
@@ -139,6 +142,7 @@ describe('FocusConsoleSyncService', () => {
         { provide: AuthService, useValue: mockAuthService },
         { provide: SessionManagerService, useValue: mockSessionManager },
         { provide: LoggerService, useValue: mockLogger },
+        { provide: SentryLazyLoaderService, useValue: { captureExpectedState } },
         { provide: SyncRpcClientService, useValue: mockSyncRpc },
         { provide: SessionRuntimeResetRegistry, useValue: mockSessionRuntimeReset },
       ],
@@ -788,7 +792,26 @@ describe('FocusConsoleSyncService', () => {
     expect(mockClient.from).not.toHaveBeenCalled();
   });
 
+  it('counts a confirmed Focus revision conflict once per operation without exposing the receipt', async () => {
+    const record = { id: 'session-private', userId: 'user-1', startedAt: '2026-03-03T00:00:00Z', endedAt: null,
+      baseUpdatedAt: '2026-03-03T01:00:00Z', updatedAt: '2026-03-03T03:00:00Z',
+      snapshot: { version: 7, savedAt: '2026-03-03T03:00:00Z', entries: [] } } as never;
+    for (const operationId of ['first', 'first', 'second']) {
+      mockSyncRpc.upsertFocusSession.mockResolvedValueOnce({ status: 'reconciliation-pending',
+        reason: 'focus-base-revision-changed', serverUpdatedAt: '2026-03-03T02:00:00Z',
+        entityId: 'session-private', operationId, raw: { body: 'private' } });
+      const result = await service.saveFocusSession(record, operationId);
+      expect(result).toMatchObject({ ok: false, error: { details: {
+        retryable: false, reason: 'stale-payload-preserved-remotely',
+      } } });
+    }
+    expect(captureExpectedState.mock.calls).toEqual([
+      ['focus.base_revision', 'conflict'], ['focus.base_revision', 'conflict'],
+    ]);
+  });
+
   it.each([
+    ['focus-base-revision-changed', false, 'focus-snapshot-reconciliation-pending', true],
     ['focus-base-revision-changed', true, 'focus-base-recovery-required', false],
     ['focus-base-revision-required', true, 'focus-base-recovery-required', false],
     ['focus-base-revision-invalid', true, 'focus-base-recovery-required', false],
@@ -808,7 +831,11 @@ describe('FocusConsoleSyncService', () => {
       entityId: exactReceipt ? 'session-recovery' : 'other-session', raw: {},
     });
 
+    captureExpectedState.mockImplementationOnce(() => { throw new Error('metrics unavailable'); });
     const result = await service.saveFocusSession(record, 'op-focus-recovery');
+    expect(captureExpectedState.mock.calls).toEqual(
+      exactReceipt && rpcReason === 'focus-base-revision-changed' ? [['focus.base_revision', 'conflict']] : [],
+    );
 
     expect(result).toMatchObject({ ok: false, error: { details: {
       reason, retryable, rpcReason, operationId: 'op-focus-recovery',

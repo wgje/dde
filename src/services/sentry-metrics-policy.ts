@@ -18,6 +18,7 @@ export type SentryExpectedStateOperation =
   | 'deleteProjectFromCloud'
   | 'sync.retry_queue'
   | 'sync.pulse'
+  | 'focus.base_revision'
   | 'network.request'
   | 'startup.recovery'
   | 'task-replay'
@@ -125,7 +126,7 @@ const ALLOWED_ATTRIBUTE_VALUES: Record<string, readonly string[] | 'boolean'> = 
   hit: 'boolean',
   trigger: ['manual', 'auto'],
   result: ['success', 'partial', 'blocked', 'failed'],
-  operation: ['pushConnection', 'pushProject', 'pushTask', 'deleteTasks', 'deleteProjectFromCloud', 'sync.retry_queue', 'sync.pulse', 'network.request', 'startup.recovery', 'task-replay', 'pushBlackBoxEntry', 'smartMerge', 'mergeTaskFields'],
+  operation: ['pushConnection', 'pushProject', 'pushTask', 'deleteTasks', 'deleteProjectFromCloud', 'sync.retry_queue', 'sync.pulse', 'focus.base_revision', 'network.request', 'startup.recovery', 'task-replay', 'pushBlackBoxEntry', 'smartMerge', 'mergeTaskFields'],
   status: ['conflict', 'rate-limited', 'offline', 'aborted', 'retrying', 'stale', 'superseded'],
 };
 

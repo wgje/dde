@@ -1,4 +1,4 @@
-import { Component, inject, signal, computed, input, ChangeDetectionStrategy, output, effect, DestroyRef, Injector } from '@angular/core';
+import { Component, inject, signal, computed, input, ChangeDetectionStrategy, output, effect, DestroyRef } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { ActionQueueService } from '../../../services/action-queue.service';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
@@ -6,7 +6,6 @@ import { SyncCoordinatorService } from '../../../services/sync-coordinator.servi
 import { AuthService } from '../../../services/auth.service';
 import { ConflictStorageService } from '../../../services/conflict-storage.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
-import { FocusConsoleSyncService } from '../../core/services/sync/focus-console-sync.service';
 import { ProjectStateService } from '../../../services/project-state.service';
 import { DisasterBackupService } from '../../../services/disaster-backup.service';
 import { isBackupPreferenceEvidenceIncompleteError } from '../../../services/disaster-backup-preference-evidence';
@@ -23,7 +22,7 @@ import { AppLifecycleReloadCoordinator } from '../../../services/app-lifecycle-r
 import { SYNC_CONFIG } from '../../../config/sync.config';
 import type { DeadLetterItem, QueuedAction } from '../../../services/action-queue.types';
 import {
-  isPreservedRemoteFocusConflict as isPreservedRemoteFocusConflictPure,
+  requiresExplicitConflictRecovery,
   projectActionQueueDeadLetterCounts,
 } from '../../../services/action-queue-dead-letter-counts.helpers';
 import type { LegacyRetryReviewProjection } from '../../core/services/sync/retry-queue-legacy-review-projection';
@@ -145,7 +144,6 @@ export class SyncStatusComponent {
   private syncCoordinator = inject(SyncCoordinatorService);
   private retryQueue = inject(RetryQueueService);
   private readonly retryQueueProjection = inject(SyncQueueStatusProjectionService);
-  private readonly injector = inject(Injector);
   private toastService = inject(ToastService);
   private readonly logger = inject(LoggerService);
   private readonly disasterBackup = inject(DisasterBackupService);
@@ -180,7 +178,6 @@ export class SyncStatusComponent {
   isResyncing = signal(false);
   /** PWA 更新动作进行中，避免重复激活或刷新 */
   readonly isApplyingUpdate = signal(false);
-  readonly archivingFocusConflict = signal<string | null>(null);
   
   // 从服务获取状态
   /**
@@ -191,6 +188,8 @@ export class SyncStatusComponent {
     this.actionQueue.pendingActions().filter(action => this.isUserVisiblePendingAction(action))
   );
   readonly actionQueuePendingCount = computed(() => this.visiblePendingActions().length);
+  /** Keep automated snapshots out of task counts, but never call a pending Focus edit synced. */
+  readonly hasPendingFocus = computed(() => this.actionQueue.pendingActions().some(action => action.entityType === 'focus-session'));
   readonly retryQueuePendingCount = computed(() => {
     const projection = this.retryQueueProjection.projection();
     if (projection.ownerScoped) {
@@ -243,6 +242,9 @@ export class SyncStatusComponent {
   readonly actionableDeadLetterFailureCount = computed(
     () => this.deadLetterCounts().actionableFailures,
   );
+  readonly recoveryCount = computed(() => this.deadLetterCount() - this.actionableDeadLetterFailureCount());
+  readonly reviewCount = computed(() => this.legacyReviewCount() + this.recoveryCount());
+  readonly retryableDeadLetters = computed(() => this.deadLetters().filter(item => !requiresExplicitConflictRecovery(item)));
   readonly queueFrozen = this.actionQueue.queueFrozen;
   readonly queueFreezeReason = this.actionQueue.queueFreezeReason;
   readonly legacyReviewCount = this.retryQueue.legacyReviewCount;
@@ -363,14 +365,8 @@ export class SyncStatusComponent {
    * 详细状态显示"后台同步中..."。
    */
   readonly backgroundSyncNotice = computed(() => this.syncStateService.syncState().backgroundSyncNotice);
-  /**
-   * visibleSyncError 现在直接等于 syncError。
-   *
-   * 历史背景：原实现做了 partial-handoff 白名单过滤，避免红条立即显示。
-   * 现在 partial-handoff 已经分流到 `backgroundSyncNotice`，`syncError`
-   * 本身只承载真错误，无需再过滤。保留 visibleSyncError 别名以保持现有模板/computed 兼容。
-   */
-  readonly visibleSyncError = computed(() => this.syncError());
+  /** Raw RPC and queue errors remain in diagnostics, not customer-facing copy. */
+  readonly visibleSyncError = computed(() => this.syncError() ? '同步错误，请稍后重试。' : null);
   readonly sessionExpired = computed(() => this.syncStateService.syncState().sessionExpired);
   readonly cloudSyncPausedReason = computed(() => this.syncStateService.syncState().cloudSyncPausedReason);
   readonly isCloudSyncPaused = computed(() => this.cloudSyncPausedReason() !== null);
@@ -386,18 +382,18 @@ export class SyncStatusComponent {
 
   /** 状态点颜色（互斥优先级：同步中 > 失败 > 警告 > 正常） */
   readonly statusDotClass = computed(() => {
-    if (this.isSyncing()) return 'bg-blue-500';
     if (
-      this.deadLetterCount() > 0
+      this.actionableDeadLetterFailureCount() > 0
       || this.queueFrozen()
-      || this.legacyReviewCount() > 0
       || this.legacyReviewProjectionHasError()
       || !!this.visibleSyncError()
       || this.conflictCount() > 0
     ) {
       return 'bg-red-500';
     }
-    if (!this.isQueueStorageReady() || this.isQuietPendingQueueState()) return 'bg-stone-400';
+    if (this.reviewCount() > 0) return 'bg-amber-500';
+    if (this.isSyncing()) return 'bg-blue-500';
+    if (!this.isQueueStorageReady() || this.isQuietPendingQueueState() || this.hasPendingFocus()) return 'bg-stone-400';
     if (!this.isOnline() || this.offlineMode() || this.pendingCount() > 0 || !this.isLoggedIn() || this.isCloudSyncPaused() || this.sessionExpired()) return 'bg-amber-500';
     return 'bg-green-500';
   });
@@ -427,7 +423,7 @@ export class SyncStatusComponent {
     this.deadLetterCount() +
     (this.pendingCount() > 0 ? 1 : 0) +
     (this.queueFrozen() ? 1 : 0) +
-    (this.legacyReviewCount() > 0 ? 1 : 0) +
+    this.legacyReviewCount() +
     (this.legacyReviewProjectionHasError() && this.legacyReviewCount() === 0 ? 1 : 0) +
     (this.visibleSyncError() ? 1 : 0) +
     ((this.isCloudSyncPaused() || this.sessionExpired()) ? 1 : 0) +
@@ -510,9 +506,8 @@ export class SyncStatusComponent {
     if (this.actionableDeadLetterFailureCount() > 0) {
       return `${this.actionableDeadLetterFailureCount()} 个操作失败`;
     }
-    if (this.deadLetterCount() > 0 || this.visibleSyncError()) {
-      return this.visibleSyncError() ?? '同步错误';
-    }
+    if (this.recoveryCount() > 0) return `${this.reviewCount()} 项待核对`;
+    if (this.visibleSyncError()) return '同步错误';
     if (this.isBackgroundRetrying()) {
       // partial-handoff 已交给 RetryQueue；只有在真实处理中才由 isSyncing() 展示“同步中”。
       const backlog = this.retryQueuePendingCount();
@@ -541,18 +536,17 @@ export class SyncStatusComponent {
       return '后台同步待确认...';
     }
     if (!this.isQueueStorageReady()) return this.queueStorageUnknownText;
+    if (this.hasPendingFocus()) return '专注更改待同步';
     return '数据已保存到云端';
   });
   
   /** 手机侧栏摘要：只显示一个主状态，避免诊断内容挤占项目列表。 */
   readonly sidebarSummaryText = computed(() => {
-    if (this.isLoadingRemote()) return '后台同步中';
-    if (this.isSyncing()) return '同步中';
     if (this.queueFrozen()) return '队列已暂停';
     if (this.conflictCount() > 0) return `${this.conflictCount()} 个冲突待处理`;
-    const deadLettersNeedingReview = this.deadLetterCount() - this.actionableDeadLetterFailureCount();
-    const reviewCount = this.legacyReviewCount() + deadLettersNeedingReview;
-    if (reviewCount > 0) return `${reviewCount} 项待核对`;
+    if (this.reviewCount() > 0) return `${this.reviewCount()} 项待核对`;
+    if (this.isLoadingRemote()) return '后台同步中';
+    if (this.isSyncing()) return '同步中';
     if (this.legacyReviewProjectionHasError()) return '同步错误';
     if (this.actionableDeadLetterFailureCount() > 0) {
       return `${this.actionableDeadLetterFailureCount()} 项同步失败`;
@@ -569,6 +563,7 @@ export class SyncStatusComponent {
     if (this.offlineMode()) return '连接中断，本地可用';
     if (!this.isLoggedIn()) return '数据保存在本地';
     if (this.backgroundSyncNotice() !== null) return '后台同步待确认';
+    if (this.hasPendingFocus()) return '专注更改待同步';
     return '已保存到云端';
   });
 
@@ -594,8 +589,8 @@ export class SyncStatusComponent {
    * 重试单个死信
    */
   async retryDeadLetter(itemId: string, observed?: DeadLetterItem): Promise<void> {
-    const item = this.deadLetters().find(candidate => candidate.action.id === itemId);
-    if (!item || this.isPreservedRemoteFocusConflict(item)) return;
+    const item = this.findRetryableItem(itemId, observed);
+    if (!item) return;
     try {
       if (!await this.actionQueue.retryDeadLetter(itemId, observed ?? item)) {
         this.toastService.warning('未能重试', '失败记录已保留');
@@ -609,51 +604,22 @@ export class SyncStatusComponent {
    * 放弃单个死信
    */
   dismissDeadLetter(itemId: string, observed?: DeadLetterItem): void {
-    const item = this.deadLetters().find(candidate => candidate.action.id === itemId);
-    if (!item || this.isPreservedRemoteFocusConflict(item)) return;
+    const item = this.findRetryableItem(itemId, observed);
+    if (!item) return;
     this.actionQueue.dismissDeadLetter(itemId, observed ?? item);
   }
   
-  async archiveFirstRemoteFocusConflict(): Promise<void> {
-    const item = this.deadLetters().find(candidate => this.isPreservedRemoteFocusConflict(candidate));
-    if (!item || this.archivingFocusConflict() !== null) return;
-    const ownerUserId = this.authService.currentUserId();
-    const focusConsoleSync = this.injector.get(FocusConsoleSyncService, null);
-    if (!ownerUserId || !focusConsoleSync) {
-      this.toastService.error('归档不可用', '当前会话尚未准备好，请先保留并下载队列备份。');
-      return;
-    }
-    this.archivingFocusConflict.set(item.action.id);
-    try {
-      const remote = await focusConsoleSync.readFocusSessionById(ownerUserId, item.action.entityId);
-      if (!remote.ok || !remote.value) {
-        this.toastService.error('远端快照读取失败', '未能读取同一专注会话；本地快照仍保留。');
-        return;
-      }
-      const result = await this.actionQueue.storage.archiveRemoteFocusConflict(item.action.id, {
-        record: remote.value,
-        readAt: new Date().toISOString(),
-      });
-      if (result.status === 'archived' || result.status === 'already-archived') {
-        this.toastService.success('已归档本地副本', '云端版本保持不变，本地快照已保存到归档记录。');
-      } else if (result.status === 'owner-stale') {
-        this.toastService.warning('账号已切换', '归档未应用，原始本地快照仍保留。');
-      } else {
-        this.toastService.error('归档未完成', '原始本地快照仍保留，请先导出完整恢复包。');
-      }
-    } catch (error) {
-      this.logger.warn('Focus 冲突归档失败', String(error));
-      this.toastService.error('归档失败', '原始本地快照仍保留，请先导出完整恢复包。');
-    } finally {
-      this.archivingFocusConflict.set(null);
-    }
+  private findRetryableItem(itemId: string, observed?: DeadLetterItem): DeadLetterItem | undefined {
+    const matches = this.deadLetters().filter(item => item.action.id === itemId && (!observed || item === observed));
+    if (matches.length !== 1 || requiresExplicitConflictRecovery(matches[0]!)) return undefined;
+    return matches[0];
   }
 
   /**
    * 清空所有死信
    */
   clearAllDeadLetters() {
-    if (this.preservedRemoteFocusConflictCount() > 0) return;
+    if (this.recoveryCount() > 0) return;
     this.actionQueue.clearDeadLetterQueue();
     // Keep recovery entries visible when durable removal is not confirmed.
   }
@@ -713,6 +679,10 @@ export class SyncStatusComponent {
       } else if (result.success) {
         if (result.conflictDetected) {
           this.toastService.warning('发现待处理冲突', result.message, { duration: 5000 });
+        } else if (this.reviewCount() || this.conflictCount()) {
+          this.toastService.warning('项目已刷新', '仍有更改待核对，请查看同步中心。');
+        } else if (this.hasIssues() || this.pendingSyncTotal() || this.hasPendingFocus()) {
+          this.toastService.warning('项目已刷新', '同步状态仍待确认，请查看队列。');
         } else {
           this.toastService.success('同步完成', result.message);
         }
@@ -812,10 +782,6 @@ export class SyncStatusComponent {
     } finally {
       URL.revokeObjectURL(url);
     }
-  }
-
-  isPreservedRemoteFocusConflict(item: DeadLetterItem): boolean {
-    return isPreservedRemoteFocusConflictPure(item);
   }
 
   /**

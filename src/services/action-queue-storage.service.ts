@@ -591,7 +591,7 @@ export class ActionQueueStorageService {
     this.restoreBarrier.beginDeadLetters(generation);
     const result = await restore(guardedCheckpoint);
     await guardedCheckpoint();
-    const restored = dedupeExactPersistedValues(await readFocusArchiveRestoredDeadLetters(ownerUserId));
+    const restored = mergeFocusConflictArchiveProjection([], await readFocusArchiveRestoredDeadLetters(ownerUserId));
     await guardedCheckpoint();
     this.deadLetterQueue.set(restored);
     this.deadLetterSize.set(restored.length);
@@ -1246,8 +1246,11 @@ export class ActionQueueStorageService {
     const committed = await this.ownerStorage.appendDeadLetterRecoveryForOwner(ownerUserId, [candidate]);
     if (committed === null) return null;
     if (ownerUserId === this.getCurrentOwnerUserId() && fence()) {
-      this.deadLetterQueue.set(committed);
-      this.deadLetterSize.set(committed.length);
+      // The append result also includes old structured-clone and JSON mirror variants.
+      // Project only for display; never weaken the exact durable settlement check below.
+      const visible = mergeFocusConflictArchiveProjection([], committed);
+      this.deadLetterQueue.set(visible);
+      this.deadLetterSize.set(visible.length);
       this.syncSentryContextSafely('durable-dead-letter', { ownerUserId, actionId: action.id });
     }
     const expectedHandoff = canonicalizePersistedValue(candidate.action.localHandoff);

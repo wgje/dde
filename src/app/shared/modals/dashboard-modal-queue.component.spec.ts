@@ -3,6 +3,7 @@ import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DashboardModalComponent } from './dashboard-modal.component';
 import { ActionQueueService } from '../../../services/action-queue.service';
+import { FocusConflictRecoveryService } from '../../../services/focus-conflict-recovery.service';
 import type { DeadLetterItem } from '../../../services/action-queue.types';
 import { SyncStateService } from '../../core/services/sync/sync-state.service';
 import { RetryQueueService } from '../../core/services/sync/retry-queue.service';
@@ -95,6 +96,9 @@ async function settleExport(): Promise<void> {
 
 describe('DashboardModalComponent real queue template', () => {
   let fixture: ComponentFixture<DashboardModalComponent>;
+  const recoverRemoteFocusConflict = vi.fn();
+  const inspectRemoteFocusConflict = vi.fn();
+  const currentOwner = signal('owner-1');
   const deadLetters = signal<DeadLetterItem[]>([]);
   let actionQueueOwnerLoadState: 'loading' | 'loaded' | 'unknown' = 'loaded';
   const actionQueueOwnerStorageListeners = new Set<() => void>();
@@ -186,6 +190,12 @@ describe('DashboardModalComponent real queue template', () => {
   };
 
   beforeEach(async () => {
+    currentOwner.set('owner-1');
+    recoverRemoteFocusConflict.mockReset();
+    inspectRemoteFocusConflict.mockReset().mockImplementation(async (item: DeadLetterItem) => ({
+      status: 'ready', item, ownerUserId: currentOwner(), authFence: 'test-fence',
+      remote: { snapshot: { savedAt: '2026-01-01T00:00:04Z', focusMode: false, entries: [] } },
+    }));
     vi.clearAllMocks();
     queue.queueFrozen.set(false);
     queue.queueFreezeReason.set(null);
@@ -206,7 +216,8 @@ describe('DashboardModalComponent real queue template', () => {
         { provide: ActionQueueService, useValue: queue },
         { provide: SyncStateService, useValue: { syncState: signal({ isOnline: true, isSyncing: false, syncError: null, backgroundSyncNotice: null, cloudSyncPausedReason: null, offlineMode: false, pendingCount: 0 }) } },
         { provide: RetryQueueService, useValue: retry },
-        { provide: AuthService, useValue: { currentUserId: signal('owner-1'),
+        { provide: FocusConflictRecoveryService, useValue: { inspectRemoteFocusConflict, recoverRemoteFocusConflict } },
+        { provide: AuthService, useValue: { currentUserId: currentOwner,
           captureAuthIdentityFence: () => 'test-fence', isSessionContextCurrent: () => true } },
         { provide: ConflictStorageService, useValue: { conflictCount: signal(0), hasUnresolvedConflicts: signal(false), getAllConflicts: vi.fn().mockResolvedValue([]) } },
         { provide: ProjectOperationService, useValue: {} },
@@ -271,18 +282,68 @@ describe('DashboardModalComponent real queue template', () => {
     expect(fixture.nativeElement.textContent).not.toContain('NaN');
   });
 
+  it('links a retained Focus review from status, conflicts and the queue tab without a clean claim', async () => {
+    deadLetters.set([failedItem('focus-1', true)]);
+    render();
+    const component = fixture.componentInstance;
+    expect(component.detailedStatus()).toBe('1 项待核对');
+    component.setActiveTab('status'); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid=queue-review-badge]')?.textContent.trim()).toBe('1');
+    const open = fixture.nativeElement.querySelector('[data-testid=status-open-review]') as HTMLButtonElement;
+    open.click(); fixture.detectChanges();
+    expect(component.activeTab()).toBe('queue');
+    component.setActiveTab('conflicts'); await fixture.whenStable(); fixture.detectChanges();
+    expect(fixture.nativeElement.textContent).not.toMatch(/当前没有活动冲突|内容一致|已保存到云端/);
+    const review = fixture.nativeElement.querySelector('[data-testid=conflict-empty-preserved-link]') as HTMLButtonElement;
+    review.click(); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid=focus-conflict-recovery]')).toBeTruthy();
+    expect(recoverRemoteFocusConflict).not.toHaveBeenCalled();
+  });
+
+  it.each(['remote-applied', 'remote-deferred', 'local-queued', 'switched'])('shows only verified recovery effects: %s', async projection => {
+    const selected = failedItem('focus-1', true);
+    const other = { ...selected, failedAt: '2026-01-01T00:00:01Z' };
+    deadLetters.set([selected, other]); render();
+    const local = projection === 'local-queued';
+    recoverRemoteFocusConflict.mockImplementationOnce(async () => {
+      await Promise.resolve();
+      if (projection === 'switched') currentOwner.set('owner-2');
+      deadLetters.set([other]);
+      return { status: 'resolved', decision: local ? 'apply-local-as-new-operation' : 'keep-remote-preserve-local',
+        projection: projection === 'switched' ? 'remote-applied' : projection };
+    });
+    const inspect = fixture.nativeElement.querySelectorAll('[data-testid=focus-inspect]');
+    expect(inspect.length).toBe(2);
+    expect(fixture.nativeElement.querySelector('[data-testid=focus-apply-local]')).toBeNull();
+    inspect[0].click(); await settleExport(); fixture.detectChanges();
+    expect(recoverRemoteFocusConflict).not.toHaveBeenCalled();
+    const choices = fixture.nativeElement.querySelectorAll(local ? '[data-testid=focus-apply-local]' : '[data-testid=focus-keep-remote]');
+    expect(choices.length).toBe(1);
+    choices[0].click(); choices[0].click(); fixture.detectChanges();
+    expect(fixture.nativeElement.querySelectorAll('[data-testid=focus-conflict-recovery] [aria-busy=true]')).toHaveLength(1);
+    await fixture.whenStable(); await settleExport(); fixture.detectChanges();
+    expect(recoverRemoteFocusConflict).toHaveBeenCalledExactlyOnceWith(selected.action.id, selected, local ? 'apply-local' : 'keep-remote', expect.objectContaining({ item: selected }));
+    expect(deadLetters()).toEqual([other]);
+    const message = fixture.componentInstance.conflictRecoveryMessage();
+    if (projection === 'switched') expect(message).toBeNull();
+    else if (projection === 'remote-deferred') {
+      expect(message?.kind).toBe('warning');
+      expect(message?.text).toContain('本机尚未刷新');
+      expect(message?.text).not.toMatch(/已采用|同步完成/);
+    } else expect(message?.text).toContain(local ? '排队等待同步' : '已采用云端专注版本');
+  });
+
   it('retained Focus exposes explicit recovery choices instead of destructive generic controls', () => {
     deadLetters.set([failedItem('focus-1', true)]); render();
     expect(fixture.nativeElement.textContent).toContain('更新 专注会话');
-    expect(fixture.nativeElement.textContent).toContain('云端已有更新，请选择保留版本。');
+    expect(fixture.nativeElement.textContent).toContain('对比云端版本');
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-diagnostics"]')).toBeNull();
     expect(fixture.nativeElement.textContent).not.toContain(retainedMessage);
-    expect(fixture.nativeElement.querySelector('[data-testid="focus-keep-remote"]')).toBeTruthy();
-    expect(fixture.nativeElement.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('[data-testid=focus-inspect]')).toBeTruthy();
+    expect(fixture.nativeElement.querySelector('[data-testid=focus-apply-local]')).toBeNull();
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-retry"]')).toBeNull();
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-dismiss"]')).toBeNull();
-    expect(button('全部清空').disabled).toBe(true);
-    button('全部清空').click();
+    expect(buttons().some(item => item.textContent?.trim() === '全部清空')).toBe(false);
     expect(queue.retryDeadLetter).not.toHaveBeenCalled();
     expect(queue.dismissDeadLetter).not.toHaveBeenCalled();
     expect(queue.clearDeadLetterQueue).not.toHaveBeenCalled();
@@ -293,11 +354,11 @@ describe('DashboardModalComponent real queue template', () => {
     deadLetters.set([{ ...item, reason: 'operation_id_payload_mismatch',
       action: { ...item.action, lastError: 'operation_id_payload_mismatch' } }]);
     render();
-    expect(fixture.nativeElement.textContent).toContain('先前操作与当前内容不同');
-    expect(fixture.nativeElement.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
+    expect(fixture.nativeElement.textContent).toContain('对比云端版本');
+    expect(fixture.nativeElement.querySelector('[data-testid="focus-inspect"]')).toBeTruthy();
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-dismiss"]')).toBeNull();
     expect(fixture.nativeElement.querySelector('[data-testid="dead-letter-section"] h3')?.textContent).toContain('冲突待核对 (1)');
-    expect(button('全部清空').disabled).toBe(true);
+    expect(buttons().some(item => item.textContent?.trim() === '全部清空')).toBe(false);
   });
 
   it('keeps the archive-aware queue evidence export reachable when full recovery is blocked', () => {
@@ -362,8 +423,8 @@ describe('DashboardModalComponent real queue template', () => {
 
   it('mixed queue protects retained Focus from clear-all but ordinary per-item actions remain usable', () => {
     deadLetters.set([failedItem('focus-1', true), failedItem('normal-1')]); render();
-    expect(button('全部清空').disabled).toBe(true);
-    expect(fixture.nativeElement.querySelectorAll('[data-testid="focus-keep-remote"]')).toHaveLength(1);
+    expect(buttons().some(item => item.textContent?.trim() === '全部清空')).toBe(false);
+    expect(fixture.nativeElement.querySelectorAll('[data-testid="focus-inspect"]')).toHaveLength(1);
     expect(fixture.nativeElement.querySelectorAll('[data-testid="dead-letter-retry"]')).toHaveLength(1);
     expect(fixture.nativeElement.querySelectorAll('[data-testid="dead-letter-dismiss"]')).toHaveLength(1);
     button('重试').click(); button('忽略').click();

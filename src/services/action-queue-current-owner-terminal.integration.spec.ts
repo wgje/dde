@@ -33,6 +33,36 @@ function fixture() {
 }
 const terminal = 'permission denied';
 describe('current-owner terminal failure actual storage and IndexedDB', () => {
+  it('projects one card per JSON-equivalent fact on durable append without deleting any raw variant', async () => {
+    const h = fixture();
+    const original = action();
+    const prior = action();
+    prior.syncState = 'dead_letter';
+    (prior.payload as TaskPayload).task.dueDate = undefined;
+    const failed = { action: prior, failedAt: '2026-12-06T00:00:00Z', reason: 'retained' };
+    const mirror = JSON.parse(JSON.stringify(failed)) as DeadLetterItem;
+    const otherReason = { ...mirror, reason: 'different reason' };
+    const otherTime = { ...mirror, failedAt: '2026-12-06T00:00:01Z' };
+    const otherPayload = structuredClone(mirror);
+    (otherPayload.action.payload as TaskPayload).task.content = 'another local edit';
+    const variants = [failed, mirror, otherReason, otherTime, otherPayload];
+    try {
+      expect(await h.backup.backupDeadLetters(variants, h.owner)).toBe(true);
+      await h.backup.backupQueue([original], h.owner);
+      h.queue.set([original]);
+      expect(await h.storage.moveToDeadLetterDurably(original, terminal)).toBe('dead-letter');
+      const evidence = await h.backup.restoreDeadLetters(h.owner);
+      expect(evidence?.slice(0, variants.length)).toStrictEqual(variants);
+      expect(evidence).toHaveLength(6);
+      expect(h.storage.deadLetterQueue()).toHaveLength(5);
+      expect(h.storage.deadLetterSize()).toBe(5);
+      const key = LOCAL_QUEUE_CONFIG.DEAD_LETTER_STORAGE_KEY + '.' + h.owner;
+      expect(JSON.parse(localStorage.getItem(key)!)).toHaveLength(5);
+      expect(h.storage.deadLetterQueue()).toEqual(expect.arrayContaining([otherTime, otherReason, otherPayload]));
+      expect(await h.backup.restoreQueue(h.owner)).toEqual([]);
+    } finally { h.dispose(); }
+  });
+
   it('retains pending content on dead-letter abort and completes once after recovery', async () => {
     const h = fixture(); const original = action();
     try {

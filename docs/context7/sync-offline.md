@@ -145,12 +145,14 @@ Core rule: user data is never intentionally discarded to make cloud state look c
 
 ## Retained conflict recovery
 
-The dead-letter dashboard exposes explicit recovery for remote-newer Focus
-snapshots and task replay identity mismatches. Generic retry, dismiss, and
-clear operations cannot remove these records. Recovery archives the original
-operation and both evidence sides before creating a replacement or preserving
-a unique retry candidate. Queue completion and archive completion never imply
-remote confirmation.
+The shared status panel opens the recovery queue without choosing a version. Focus
+inspection reads the durable owner-scoped item and the exact cloud session, then
+compares the displayed evidence again before archiving or enqueueing. A changed
+auth fence or either changed snapshot invalidates the comparison. A local choice
+is queued and read back before its source can be archived. A keep-cloud receipt
+is distinct from a verified refresh of the active editor. Automatic panel folding
+does not write a new Focus session, and changing visibility preserves queue and
+terminal journal evidence. Generic retry, dismiss and clear exclude review items.
 
 Expired RetryQueue rows discovered during mirror hydration and expired or exhausted background retries surface through the existing owner-scoped review status after evidence is written and read back. Background slices log the exhaustion without showing a generic network-error toast. Keep the original operation ID and payload for recovery, and retain the queue row if terminal evidence cannot be confirmed. An existing unresolved conflict read from durable storage for the same owner and project keeps later conflict evidence in the same review lifecycle across page reloads. Only a newly opened conflict prompts again.
 
@@ -328,6 +330,11 @@ download action must export complete pending actions and dead-letter payloads.
 Do not dismiss the dead letter or clear browser storage automatically.
 
 Remote-newer, deleted-remote-newer, local optimistic conflicts, stale delete skips, and conservative merge skips are expected outcomes. They call `SentryLazyLoaderService.captureExpectedState()` with an allow-listed operation and status, emit `operation.expected_state_total` plus a structured warning Log, and do not create a Sentry Issue. The original conflict evidence and local intent still stay persisted for user recovery. Terminal persistence failure, replay exhaustion, unclassified rejection, and permission failure remain error events.
+
+For an exact Focus receipt reporting a changed base revision, filter by `operation:focus.base_revision status:conflict` in Logs or on that counter. Repeated reads of the last 64 such operations in the same session do not emit again. Pending predecessors and mismatched receipts are not counted as confirmed conflicts. Log release and environment come from SDK initialization, not application payloads. No operation or session identifiers are sent.
+
+A durable dead-letter append projects JSON-equivalent mirrors once for the live queue and localStorage, without changing the exact IndexedDB evidence or settlement rules. Folding the Dock is a local view change, not a new Focus revision. A verified keep-remote decision is checked even when the foreground read returns an older business timestamp; the owner, operation, local snapshot and durable queue must still match.
+When savedAt intentionally moves backwards, the exact operation receipt and unchanged shadow must match before replacing the selected local copy. Active journals, owner drift, divergent bytes, and pending edits stop this refresh. The original decision and its retained evidence remain separate from the live copy.
 
 Retry queue rounds run inside `runObservedRetryQueueRound()` and `SentryLazyLoaderService.traceOperation('sync.retry_queue', 'sync.round')`. Each completed round emits `sync.round_duration_ms` and `sync.round_total` with only `trigger=manual|auto` and `result=success|partial|blocked|failed`. Child Supabase requests inherit the active root Span so performance queries preserve parent-child relationships instead of dropping `no_parent_span`.
 
