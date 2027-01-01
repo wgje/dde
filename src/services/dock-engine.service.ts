@@ -49,7 +49,7 @@ import {
   applyDockSnapshotOverrides,
   getWaitRemainingSeconds,
 } from './dock-engine.utils';
-import { createDockEngineViewSignals } from './dock-engine-view-signals';
+import { createDockEngineViewSignals, createDockProjectViews } from './dock-engine-view-signals';
 
 @Injectable({
   providedIn: 'root',
@@ -228,25 +228,26 @@ export class DockEngineService {
     zoneService: this.zoneService,
     fragmentRest: this.fragmentRest,
   });
-  readonly dockedEntries = this.viewSignals.dockedEntries;
-  readonly orderedDockEntries = this.viewSignals.orderedDockEntries;
+  private readonly projectViews = createDockProjectViews(this.viewSignals, this.entries, this.taskStore);
+  readonly dockedEntries = this.projectViews.dockedEntries;
+  readonly orderedDockEntries = this.projectViews.orderedDockEntries;
   readonly dockedCount = this.viewSignals.dockedCount;
   readonly dockedTaskIds = this.viewSignals.dockedTaskIds;
   readonly dockCapacity = this.viewSignals.dockCapacity;
   readonly firstMainSelectionPending = this.viewSignals.firstMainSelectionPending;
   readonly isFocusTransitionBlocking = this.viewSignals.isFocusTransitionBlocking;
   readonly focusChromePhase = this.viewSignals.focusChromePhase;
-  readonly consoleEntries = this.viewSignals.consoleEntries;
-  readonly consoleVisibleEntries = this.viewSignals.consoleVisibleEntries;
-  readonly focusingEntry = this.viewSignals.focusingEntry;
-  readonly suspendedEntries = this.viewSignals.suspendedEntries;
-  readonly comboSelectEntries = this.viewSignals.comboSelectEntries;
-  readonly backupEntries = this.viewSignals.backupEntries;
+  readonly consoleEntries = this.projectViews.consoleEntries;
+  readonly consoleVisibleEntries = this.projectViews.consoleVisibleEntries;
+  readonly focusingEntry = this.projectViews.focusingEntry;
+  readonly suspendedEntries = this.projectViews.suspendedEntries;
+  readonly comboSelectEntries = this.projectViews.comboSelectEntries;
+  readonly backupEntries = this.projectViews.backupEntries;
   readonly isBurnoutActive = this.viewSignals.isBurnoutActive;
   readonly blankPeriodActive = this.viewSignals.blankPeriodActive;
   readonly isFragmentPhase = this.viewSignals.isFragmentPhase;
   readonly availableDailySlots = this.viewSignals.availableDailySlots;
-  readonly availableFragmentDockTasks = this.viewSignals.availableFragmentDockTasks;
+  readonly availableFragmentDockTasks = this.projectViews.availableFragmentDockTasks;
   readonly statusMachineEntries = this.viewSignals.statusMachineEntries;
   readonly pendingDecisionEntries = this.viewSignals.pendingDecisionEntries;
 
@@ -364,7 +365,7 @@ export class DockEngineService {
       dockedCount: () => this.dockedCount(),
       statusMachineEntries: () => this.statusMachineEntries(),
       pendingDecisionEntries: () => this.pendingDecisionEntries(),
-      focusingEntry: () => this.focusingEntry(),
+      focusingEntry: () => this.viewSignals.focusingEntry(),
       fragmentEntryCountdown: () => this.fragmentEntryCountdown(),
       waitEndNotifiedIds: this.waitEndNotifiedIds,
       getCurrentSnapshotUserId: () => this.currentSnapshotUserId,
@@ -446,8 +447,8 @@ export class DockEngineService {
       fragmentDefenseLevel: this.fragmentDefenseLevel,
       lastConsoleDemotedTaskId: this.lastConsoleDemotedTaskId,
       consoleVisibleOrderHint: this.consoleVisibleOrderHint,
-      consoleVisibleEntries: this.consoleVisibleEntries,
-      focusingEntry: this.focusingEntry,
+      consoleVisibleEntries: this.viewSignals.consoleVisibleEntries,
+      focusingEntry: this.viewSignals.focusingEntry,
       focusMode: this.focusMode,
       suspendChainRootTaskId: this.suspendChainRootTaskId,
       highlightClearTimer: this.highlightClearTimer,
@@ -468,6 +469,7 @@ export class DockEngineService {
   private initEntryServices(): void {
     this.entryField.init({
       entries: this.entries,
+      currentEntry: this.projectViews.entryForEdit,
       focusSessionContext: () => this.focusSessionContext(),
       rebalanceAutoZones: () => this.rebalanceAutoZones(),
       persistDockSnapshotNow: (entries: DockEntry[], overrides?: DockSnapshotOverrides) => this.persistDockSnapshotNow(entries, overrides),
@@ -490,9 +492,9 @@ export class DockEngineService {
       consoleVisibleOrderHint: this.consoleVisibleOrderHint,
       firstMainSelectionWindow: this.firstMainSelectionWindow,
       waitEndNotifiedIds: this.waitEndNotifiedIds,
-      focusingEntry: this.focusingEntry,
-      consoleEntries: this.consoleEntries,
-      consoleVisibleEntries: this.consoleVisibleEntries,
+      focusingEntry: this.viewSignals.focusingEntry,
+      consoleEntries: this.viewSignals.consoleEntries,
+      consoleVisibleEntries: this.viewSignals.consoleVisibleEntries,
       switchToTask: (taskId: string) => this.taskFlow.switchToTask(taskId),
       completeTask: (taskId: string) => this.taskFlow.completeTask(taskId),
       rebalanceAutoZones: () => this.rebalanceAutoZones(),
@@ -522,9 +524,9 @@ export class DockEngineService {
       lastConsoleDemotedTaskId: this.lastConsoleDemotedTaskId,
       consoleVisibleOrderHint: this.consoleVisibleOrderHint,
       waitEndNotifiedIds: this.waitEndNotifiedIds,
-      focusingEntry: this.focusingEntry,
-      consoleEntries: this.consoleEntries,
-      consoleVisibleEntries: this.consoleVisibleEntries,
+      focusingEntry: this.viewSignals.focusingEntry,
+      consoleEntries: this.viewSignals.consoleEntries,
+      consoleVisibleEntries: this.viewSignals.consoleVisibleEntries,
       rebalanceAutoZones: () => this.rebalanceAutoZones(),
       clearFirstMainSelectionWindow: () => this.clearFirstMainSelectionWindow(),
       startFirstMainSelectionWindow: (taskId: string) => this.startFirstMainSelectionWindow(taskId),
@@ -567,7 +569,7 @@ export class DockEngineService {
       fragmentDefenseLevel: this.fragmentDefenseLevel,
       burnoutTriggeredAt: this.burnoutTriggeredAt,
       highLoadCounter: this.highLoadCounter,
-      focusingEntry: this.focusingEntry,
+      focusingEntry: this.viewSignals.focusingEntry,
       lastRuleDecision: this.lastRuleDecision,
       isFragmentPhase: this.isFragmentPhase,
       getWaitRemainingSeconds: (entry: DockEntry) => getWaitRemainingSeconds(entry),

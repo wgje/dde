@@ -152,6 +152,7 @@ export const DEMO_TEXT_VIEW_PROVIDERS: Provider[] = [
         await source.patch(id, { stage, ...(parentId === undefined ? {} : { parentId }) });
         return { ok: true as const, value: undefined };
       },
+      updateTaskStatus: (id: string, status: Task['status']) => source.setStatus(id, status),
       updateTaskTitle: (id: string, title: string) => memory.holdFieldWrites ? held() : source.patch(id, { title }),
       updateTaskContent: (id: string, content: string) => memory.holdFieldWrites ? held() : source.patch(id, { content }),
       updateTaskDraft: (id: string, fields: Partial<Task>) => memory.holdFieldWrites && ('title' in fields || 'content' in fields)

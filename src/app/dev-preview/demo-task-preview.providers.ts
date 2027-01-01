@@ -58,6 +58,13 @@ export class DemoTaskPreviewMemory {
     return Promise.resolve(true);
   }
   getTask(id: string): Task | null { return this.task().id === id ? this.task() : this.additionalTasks().find(task => task.id === id) ?? null; }
+  setStatus(id: string, status: Task['status']): Promise<boolean> {
+    return this.patch(id, {
+      status,
+      completedAt: status === 'completed' ? new Date().toISOString() : null,
+      ...(status === 'completed' ? { parkingMeta: undefined } : {}),
+    });
+  }
   addRelative(source: Task, child: boolean): void {
     const task = { ...createDemoTask('active'), title: child ? '新建的子任务' : '新建的同级任务',
       parentId: child ? source.id : source.parentId, stage: child ? (source.stage ?? 0) + 1 : source.stage,
@@ -103,6 +110,8 @@ export const DEMO_TASK_PREVIEW_PROVIDERS: Provider[] = [
   { provide: TaskOperationAdapterService, useFactory: () => {
     const memory = inject(DemoTaskPreviewMemory);
     return {
+      updateTaskStatus: (id: string, status: Task['status']) => memory.setStatus(id, status),
+      updateTaskDraft: (id: string, fields: Pick<Partial<Task>, 'title' | 'content'>) => memory.patch(id, fields),
       updateTaskTitle: (id: string, title: string) => memory.patch(id, { title }),
       updateTaskContent: (id: string, content: string) => memory.patch(id, { content }),
       updateTaskExpectedMinutes: (id: string, expected_minutes: number | null) => memory.patch(id, { expected_minutes }),

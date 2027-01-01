@@ -114,7 +114,9 @@ class TextLayoutPreviewMemory {
     } },
     { provide: TaskOperationAdapterService, useFactory: () => {
       const memory = inject(TextLayoutPreviewMemory); const source = memory.source;
-      return { updateTaskTitle: (id: string, title: string) => source.patch(id, { title }),
+      return {
+        updateTaskStatus: (id: string, status: Task['status']) => source.setStatus(id, status),
+        updateTaskTitle: (id: string, title: string) => source.patch(id, { title }),
         updateTaskContent: (id: string, content: string) => source.patch(id, { content }),
         updateTaskDraft: (id: string, fields: Partial<Task>) => source.patch(id, fields),
         updateTaskExpectedMinutes: (id: string, expected_minutes: number | null) => source.patch(id, { expected_minutes }),
@@ -136,7 +138,7 @@ class TextLayoutPreviewMemory {
       [class.dark]="isDark" [attr.data-color-mode]="isDark ? 'dark' : null" aria-label="完整文本区域预览">
       <app-text-view-header [isMobile]="isMobile" [roots]="memory.roots()" [isOpen]="scopeOpen()"
         [selected]="memory.scopeFilter()" [label]="scopeLabel()" (openChange)="scopeOpen.set($event)" (scopeChange)="memory.scopeFilter.set($event)" />
-      <div class="text-layout-content">
+      <div class="text-layout-content" (click)="onBlankClick($event)">
         <app-text-unfinished [isMobile]="isMobile" (jumpToTask)="selectedTaskId.set($event)" />
         <app-text-unassigned [isMobile]="isMobile" (createUnassigned)="createUnassigned()" (taskClick)="memory.source.message.set('已选择待分配任务：' + $event.title)" />
         <app-text-stages [isMobile]="isMobile" [userId]="memory.source.userId" [projectId]="memory.source.projectId"
@@ -170,17 +172,44 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
   readonly scopeLabel = computed(() => this.memory.roots().find(task => task.id === this.memory.scopeFilter())?.title ?? '全部任务');
   private readonly element = inject<ElementRef<HTMLElement>>(ElementRef);
   private readonly changeDetector = inject(ChangeDetectorRef);
-  get isDark(): boolean { return this.state === 'mobile-editing-dark'; }
-  get isMobile(): boolean { return this.isDark || ['mobile', 'mobile-collapsed', 'mobile-stage-open', 'mobile-editing', 'mobile-reading', 'more-open'].includes(this.state); }
+  get isDark(): boolean { return this.state.endsWith('-dark'); }
+  get isMobile(): boolean { return this.state.startsWith('mobile') || this.state === 'more-open'; }
+  get stageExample(): boolean { return this.state.startsWith('mobile-task-') || this.state.startsWith('desktop-task-'); }
+  get editing(): boolean {
+    return ['editing', 'mobile-editing', 'mobile-editing-dark', 'more-open', 'long-editing'].includes(this.state)
+      || (this.stageExample && !this.state.includes('-list') && !this.state.includes('-reading'));
+  }
   ngOnChanges(): void {
-    this.memory.unassignedOpen.set(!['mobile-collapsed', 'mobile-stage-open'].includes(this.state));
-    this.memory.unfinishedOpen.set(!['mobile-collapsed', 'mobile-stage-open'].includes(this.state));
+    const showLists = !this.stageExample && !['mobile-collapsed', 'mobile-stage-open'].includes(this.state);
+    this.memory.unassignedOpen.set(showLists);
+    this.memory.unfinishedOpen.set(showLists);
+    if (this.stageExample) {
+      const first = this.memory.source.task();
+      const completed = this.state.includes('-completed');
+      this.memory.source.task.set({
+        ...first, title: '阶段 1: 环境搭建',
+        content: '初始化项目环境。\n- [ ] 初始化 git 仓库\n- [ ] 安装 Node.js 依赖',
+        status: completed ? 'completed' : 'active',
+        completedAt: completed ? first.createdDate : null,
+        ...(this.state.includes('-options') || this.state.includes('-planned') ? { expected_minutes: 25, wait_minutes: 10, cognitive_load: 'low' as const } : {}),
+      });
+      if (this.state.includes('-reference')) {
+        this.memory.source.links.set([{
+          id: crypto.randomUUID(), taskId: first.id, sourceType: 'siyuan-block', targetId: '20261127080000-demo001',
+          uri: 'siyuan://blocks/20261127080000-demo001', label: '环境搭建笔记', hpath: '/演示笔记/环境搭建笔记',
+          role: 'reference', sortOrder: 0, createdAt: first.createdDate, updatedAt: first.createdDate,
+        }]);
+      }
+      this.memory.source.additionalTasks.update(tasks => tasks.map((task, index) => index === 0
+        ? { ...task, title: '配置开发工具', content: '检查本地构建与测试命令。' }
+        : task));
+    }
     this.memory.stageFilter.set(this.state === 'filter-selected' ? 2 : 'all');
     if (this.state === 'long-editing') {
       const task = this.memory.source.task();
       void this.memory.source.patch(task.id, { title: LONG_TASK_TITLE, content: LONG_TASK_CONTENT });
     }
-    this.selectedTaskId.set(this.isDark || ['reading', 'mobile-reading', 'editing', 'mobile-editing', 'more-open', 'long-editing'].includes(this.state) ? this.memory.source.task().id : null);
+    this.selectedTaskId.set(this.editing || this.state.includes('reading') ? this.memory.source.task().id : null);
     this.pendingDelete.set(this.state === 'delete-pending' ? this.memory.source.task() : null);
     this.deletePending.set(this.state === 'delete-pending');
   }
@@ -188,16 +217,27 @@ export class DemoTextLayoutPreviewComponent implements OnChanges, AfterViewInit 
     queueMicrotask(() => {
       this.stages?.collapsedStages.set(new Set(this.state === 'mobile-collapsed' ? [1, 2, 3, 4] : this.state === 'mobile-stage-open' ? [2, 3, 4] : []));
       this.changeDetector.detectChanges();
-      if (!this.isDark && !['editing', 'mobile-editing', 'more-open', 'long-editing'].includes(this.state)) return;
+      if (!this.editing) return;
       // Only prepares presentation state; no task or persistence action is invoked.
       this.element.nativeElement.querySelector<HTMLButtonElement>('[data-testid="task-title-preview"]')?.click();
       this.changeDetector.detectChanges();
+      if (this.state.includes('-link-input')) {
+        this.element.nativeElement.querySelector<HTMLButtonElement>('[data-testid="task-link-add"]')?.click();
+        this.changeDetector.detectChanges();
+      }
       if (this.state === 'more-open') {
         this.element.nativeElement.querySelector<HTMLButtonElement>('[data-testid="task-more-actions-trigger"]')?.click();
         this.changeDetector.detectChanges();
       }
     });
   }
+  onBlankClick(event: MouseEvent): void {
+    if (!(event.target instanceof Element) ||
+        event.target.closest('[data-task-id], [data-unassigned-task], button, input, textarea, a, select, summary, [role="button"]')) return;
+    if (this.element.nativeElement.querySelector('[data-task-editing]') || !window.getSelection()?.isCollapsed) return;
+    this.selectedTaskId.set(null);
+  }
+
   selectTask(task: Task): void { if (!task?.id) return; this.selectedTaskId.set(this.selectedTaskId() === task.id ? null : task.id); }
   createUnassigned(): void {
     this.memory.source.additionalTasks.update(tasks => [...tasks, { ...createDemoTask('active'), title: '刚记下的新想法', content: '', stage: null, displayId: '?', order: tasks.length + 2, rank: tasks.length + 2 }]);

@@ -62,7 +62,7 @@
         [value]="template().state.unifiedSearchQuery()"
         (input)="template().interaction.actions.onUnifiedSearchInput($event)"
         placeholder="搜索项目或任务..."
-        class="sidebar-search-input h-8 w-full max-w-[240px] px-3 pl-8 text-xs leading-4 border border-stone-200/80 dark:border-stone-600/80 rounded-lg bg-white/60 dark:bg-stone-800/60 focus:outline-none focus:ring-0 focus:border-stone-400 dark:focus:border-stone-500 transition-colors dark:text-stone-200 placeholder-stone-500 dark:placeholder-stone-400"
+        class="nf-search-field sidebar-search-input h-8 w-full max-w-[240px] px-3 pl-8 text-xs leading-4 border border-stone-200/80 dark:border-stone-600/80 rounded-lg bg-white/60 dark:bg-stone-800/60 focus:outline-none focus:ring-0 focus:border-stone-400 dark:focus:border-stone-500 transition-colors dark:text-stone-200 placeholder-stone-500 dark:placeholder-stone-400"
         aria-label="搜索项目或任务" [ngClass]="{'max-w-none': template().state.isMobile()}">
       <svg class="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-stone-400 dark:text-stone-500" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
         <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
@@ -145,7 +145,7 @@
                 class="nf-outlined-input flex-1 min-w-0 text-sm font-medium"
                 [value]="template().state.projectCoord.renameProjectName()"
                 (input)="template().interaction.actions.onRenameProjectNameInput($event)"
-                (keydown)="template().interaction.actions.onRenameKeydown($event)"
+                (keydown)="!$event.isComposing && $event.keyCode !== 229 && !$event.repeat ? template().interaction.actions.onRenameKeydown($event) : undefined"
                 (blur)="template().interaction.actions.executeRenameProject()"
                 (click)="$event.stopPropagation()"
                 #renameInput

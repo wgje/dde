@@ -9,8 +9,12 @@ const NESTED_SCROLL = {
   MAX_MOMENTUM_VELOCITY: 1.35,
   HANDOFF_VELOCITY_SCALE: 0.38,
   HANDOFF_THROTTLE_MS: 48,
-  WHEEL_OUTER_FOLLOW_SHARE: 0.1,
+  /** 原生滚轮动画会在最后一个事件后继续滚动一小段，期间不触发触摸式惯性接力。 */
+  WHEEL_NATIVE_GUARD_MS: 240,
   WHEEL_MAX_OUTER_STEP_PX: 72,
+  /** 边界接力把每次滚轮增量分摊到几帧，避免外层一次跳一大格。 */
+  WHEEL_HANDOFF_EASE_SHARE: 0.35,
+  WHEEL_HANDOFF_DIRECT_PX: 6,
   WHEEL_MIN_DELTA_PX: 0.5,
   WHEEL_MAX_DELTA_PX: 520,
   WHEEL_LINE_HEIGHT_PX: 16,
@@ -97,16 +101,29 @@ export class TextViewNestedScrollHandoffController {
     if (Math.abs(delta) < NESTED_SCROLL.WHEEL_MIN_DELTA_PX) return;
 
     const direction = Math.sign(delta);
+    this.markNestedWheelActive(NESTED_SCROLL.WHEEL_NATIVE_GUARD_MS);
+
+    // 列表本身没有溢出时浏览器不会锁定它，滚轮自然交给外层；
+    // 列表还能朝该方向滚时交给原生平滑滚动，外层不再跟随，避免两条滚动条一起跳。
+    if (!this.canNestedScroll(taskList) || this.canNestedScrollInDirection(taskList, direction)) {
+      this.cancelNestedMomentum();
+      this.cancelNestedWheelFrame();
+      return;
+    }
+
+    // 只有内层已到边界、浏览器仍锁定在内层时，才把滚轮增量接力给外层链路。
     const chain = this.resolveNestedScrollChain(taskList);
-    const canScrollTaskList = this.canNestedScrollInDirection(taskList, direction);
-    const canScrollChain = chain.some(container => this.canNestedScrollInDirection(container, direction));
-    if (!canScrollTaskList && !canScrollChain) return;
+    if (!chain.some(container => this.canNestedScrollInDirection(container, direction))) return;
 
     if (event.cancelable) {
       event.preventDefault();
     }
     this.cancelNestedMomentum();
     this.queueNestedWheelDelta(taskList, delta);
+  }
+
+  private markNestedWheelActive(durationMs: number): void {
+    this.nestedWheelControlledUntil = Math.max(this.nestedWheelControlledUntil, performance.now() + durationMs);
   }
 
   private queueNestedWheelDelta(taskList: HTMLElement, delta: number): void {
@@ -140,17 +157,18 @@ export class TextViewNestedScrollHandoffController {
 
     const direction = Math.sign(delta);
     const chain = this.resolveNestedScrollChain(taskList);
-    const canScrollTaskList = this.canNestedScrollInDirection(taskList, direction);
-    const canScrollChain = chain.some(container => this.canNestedScrollInDirection(container, direction));
-    if (!canScrollTaskList && !canScrollChain) return;
+    if (!chain.some(container => this.canNestedScrollInDirection(container, direction))) return;
 
-    this.nestedWheelControlledUntil = performance.now() + NESTED_SCROLL.HANDOFF_THROTTLE_MS;
-    const innerDelta = canScrollTaskList ? delta : 0;
-    const innerConsumed = this.applyNestedScrollElement(taskList, innerDelta, direction);
-    const followDelta = canScrollTaskList ? delta * NESTED_SCROLL.WHEEL_OUTER_FOLLOW_SHARE : 0;
-    const outerDelta = this.clampNestedOuterWheelDelta(delta - innerConsumed + followDelta);
-    if (canScrollChain && Math.abs(outerDelta) >= NESTED_SCROLL.WHEEL_MIN_DELTA_PX) {
-      this.applyNestedScrollChain(chain, outerDelta, direction);
+    this.markNestedWheelActive(NESTED_SCROLL.HANDOFF_THROTTLE_MS);
+    const easedDelta = Math.abs(delta) <= NESTED_SCROLL.WHEEL_HANDOFF_DIRECT_PX
+      ? delta
+      : delta * NESTED_SCROLL.WHEEL_HANDOFF_EASE_SHARE;
+    const step = this.clampNestedOuterWheelDelta(easedDelta);
+    const consumed = this.applyNestedScrollChain(chain, step, direction);
+    const remainder = delta - step;
+    // 剩余增量留到下一帧继续缓出；外层已经到底（本帧没吃进去）就停止。
+    if (Math.abs(consumed) >= NESTED_SCROLL.WHEEL_MIN_DELTA_PX && Math.abs(remainder) >= NESTED_SCROLL.WHEEL_MIN_DELTA_PX) {
+      this.queueNestedWheelDelta(taskList, remainder);
     }
   }
 
@@ -255,7 +273,11 @@ export class TextViewNestedScrollHandoffController {
       const consumed = this.applyNestedScrollElement(container, remaining, direction);
       consumedTotal += consumed;
       remaining -= consumed;
-      if (Math.abs(remaining) < NESTED_SCROLL.BOUNDARY_EPSILON) return consumedTotal;
+      // 只有当前层已经到边界时才把余量交给下一层：仍有余量时的取整误差直接丢弃，
+      // 避免两层在同一帧一起移动；到边界后哪怕只剩几像素也继续交出去，不吞掉滚动距离。
+      if (Math.abs(remaining) < NESTED_SCROLL.WHEEL_MIN_DELTA_PX || this.canNestedScrollInDirection(container, direction)) {
+        return consumedTotal;
+      }
     }
     return consumedTotal;
   }

@@ -39,4 +39,19 @@
 
 .stage-disclosure > span:first-child { color: var(--theme-text-dark, #44403c); }
 .stage-task-count { min-width: 16px; text-align: center; font-weight: 500; color: var(--theme-text, #57534e); }
-.text-stage-card.w-full .stage-disclosure { min-height: 0; gap: 0; }
+.text-stage-card.w-full .stage-disclosure { min-height: 44px; padding-block: 4px; }
+.stage-disclosure:focus-visible { border-radius: 8px; }
+.stage-disclosure .stage-marker { width: 3px; }
+.stage-disclosure > span:first-child { font-size: 14px; }
+.stage-task-count { font-size: 12px; }
+.task-stack::-webkit-scrollbar { width: 3px; }
+.task-stack::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--theme-text, #78716c) 25%, transparent);
+  border-radius: 8px;
+}
+.task-stack::-webkit-scrollbar-thumb:hover { background: var(--theme-text, #78716c); }
+@supports not selector(::-webkit-scrollbar) {
+  .task-stack { scrollbar-width: thin; scrollbar-color: var(--theme-border, #a8a29e) transparent; }
+}
+/* Phones scroll the stage column as a whole. Keep the desktop stack independently scrollable. */
+.text-stage-card.w-full .task-stack { overflow: visible; scrollbar-gutter: auto; }

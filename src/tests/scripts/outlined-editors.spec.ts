@@ -8,9 +8,7 @@ const sharedFieldHosts = new Set([
   'shared/modals/new-project-modal.component.ts',
   'shared/modals/login-modal.component.ts',
   'shared/components/reset-password.component.ts',
-  'shared/modals/settings-modal-routines.component.html',
   'shared/modals/settings-modal-siyuan.component.html',
-  'shared/modals/settings-modal-focus.component.html',
 ]);
 
 describe('outlined editing coverage', () => {
@@ -28,6 +26,7 @@ describe('outlined editing coverage', () => {
       for (const match of source.matchAll(/<(input|textarea|select)[^>]*>/g)) {
         const tag = match[0];
         const type = tag.match(/type=["']([^"']+)["']/)?.[1] ?? 'text';
+        if (type === 'search' && !tag.includes('nf-search-field')) missing.push(path + ' search');
         if (['checkbox', 'radio', 'range', 'file', 'hidden', 'search', 'button', 'submit'].includes(type)) continue;
         if (tag.includes(' readonly')) continue;
         editorCount += 1;
@@ -46,6 +45,10 @@ describe('outlined editing coverage', () => {
       resolve(process.cwd(), 'src/app/features/text/components/text-task-editor.component.css'),
       'utf8',
     );
+    expect(css).toContain('--nf-field-selection: color-mix');
+    expect(css).toContain('caret-color: var(--nf-field-accent)');
+    expect(css).toContain('@media (forced-colors: active)');
+    expect(css).toContain('max(16px, 1rem, var(--nf-field-font-size, 1rem))');
     expect(css).toContain('.nf-outlined-field:focus-within');
     expect(css).toContain('--nf-field-focus: #5265d9');
     expect(css).toContain('--nf-field-focus: #8190ff');
@@ -53,12 +56,12 @@ describe('outlined editing coverage', () => {
     expect(css).toContain('[aria-invalid="true"]');
     expect(css).toContain('.nf-outlined-field:has(:disabled)');
     expect(css).toContain('@media (pointer: coarse)');
-    expect(css).toContain('font-size: var(--nf-field-font-size, 1rem) !important');
+    expect(css).toContain('min-height: max(44px, 2.75rem, var(--nf-field-min-height, 0px))');
     expect(css).toContain('font-family: inherit !important');
     expect(css).not.toContain('resize: vertical');
     expect(css).toContain('height: var(--nf-field-control-height, var(--nf-field-min-height, 2.625rem))');
     expect(css).toContain('--nf-field-min-height: 2.125rem');
-    expect(textEditorCss).toContain('--nf-field-font-size: 1.125rem');
+    expect(textEditorCss).toContain('--nf-field-font-size: 1rem');
     expect(textEditorCss).toContain('font-size: 1rem;');
     expect(textEditorCss).toContain('width: 3.5rem;');
   });

@@ -53,6 +53,16 @@ describe('real task stage and connection previews',()=>{
   } finally {view.destroy();vi.restoreAllMocks();}
  });
  it.each(['expanded','collapsed','mobile'])('renders actual stage component in %s state',async state=>{const view=await render(state);try{expect(view.debugElement.query(By.directive(TextStageCardComponent))).not.toBeNull();expect(view.nativeElement.querySelector('header button').getAttribute('aria-expanded')).toBe(state==='collapsed'?'false':'true');}finally{view.destroy();}});
+ it('mounts the mobile stage with an accessible title and a separate drag target',async()=>{
+   const view=await render('mobile');
+   try {
+     const root=view.nativeElement as HTMLElement;
+     const stack=root.querySelector('[data-stage-task-list]')!;
+     expect(stack.querySelector('button[data-testid="task-title-label"]')).not.toBeNull();
+     expect(stack.querySelector('.task-overview [data-drag-handle]')).not.toBeNull();
+     expect(stack.classList.contains('custom-scrollbar')).toBe(false);
+   } finally {view.destroy();}
+ });
  it('real stage expand button changes local expansion',async()=>{const view=await render('collapsed');try{view.nativeElement.querySelector('header button').click();view.detectChanges();expect(view.componentInstance.expanded()).toBe(true);}finally{view.destroy();}});
  it('real connection selection shows the selected local task',async()=>{const view=await render('connections');try{const connection=view.debugElement.query(By.directive(TextTaskConnectionsComponent)).componentInstance as TextTaskConnectionsComponent;connection.onOpenTask(view.componentInstance.memory.additionalTasks()[0],new Event('click'));view.detectChanges();expect(view.nativeElement.textContent).toContain('已定位：新建的子任务');}finally{view.destroy();}});
  it('mounts both independent associations with the same target and opens the target from either', async () => {

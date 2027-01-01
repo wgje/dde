@@ -26,6 +26,20 @@ function render(widget: string, state: string) {
 }
 
 describe('DemoDockPreviewComponent ready initial states', () => {
+  it('keeps the note above the planning fields and confirms once outside composition', () => {
+    const view = render('dock', 'create');
+    const form = view.nativeElement.querySelector('.new-task-form') as HTMLElement;
+    const title = form.querySelector<HTMLInputElement>('[data-testid=dock-v3-task-title-input]')!;
+    expect(form.querySelector('.dock-task-detail-field + .dock-task-parameters')).toBeTruthy();
+    expect(form.querySelectorAll('.dock-task-parameters input[inputmode=numeric]')).toHaveLength(2);
+    const enter = (opts: KeyboardEventInit) => title.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'Enter', ...opts }));
+    enter({isComposing:true});
+    enter({repeat:true});
+    expect(view.componentInstance.created()).toBe(false);
+    enter({});
+    expect(view.componentInstance.created()).toBe(true);
+  });
+
   it('mounts the real task form without requiring a trigger', () => {
     const fixture = render('dock', 'create');
     expect(fixture.nativeElement.querySelector('app-dock-inline-task-form')).not.toBeNull();

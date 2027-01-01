@@ -1,7 +1,10 @@
+import { ApplicationRef } from '@angular/core';
 import { TestBed, type ComponentFixture } from '@angular/core/testing';
 import { By } from '@angular/platform-browser';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DemoFlowDetailPreviewComponent } from './demo-flow-detail-preview.component';
+import { DockPlannerQuickEditPanelComponent } from '../features/parking/components/dock-planner-quick-edit-panel.component';
+import { TextTaskEditorComponent } from '../features/text/components/text-task-editor.component';
 import { FlowToolbarComponent } from '../features/flow/components/flow-toolbar.component';
 import { FlowDeleteConfirmComponent } from '../features/flow/components/flow-delete-confirm.component';
 import { FlowTaskDetailComponent } from '../features/flow/components/flow-task-detail.component';
@@ -12,6 +15,9 @@ import { KnowledgeAnchorComponent } from '../shared/components/knowledge-anchor/
 async function render(state = 'detail') {
   // Match AOT signal metadata while keeping the actual host/template bindings.
   const bindings: Array<[unknown, string[], string[]]> = [
+    [DockPlannerQuickEditPanelComponent, [], ['closeRequested']],
+    [TextTaskEditorComponent, ['task','isMobile','userId','projectId','connections','initialPreview'],
+      ['addSibling','addChild','deleteTask','parkTask','attachmentError','openLinkedTask','previewModeChange']],
     [FlowTaskDetailComponent, ['task','position','drawerHeight','autoHeightEnabled','layoutTick','mobileNavigation'],
       ['positionChange','drawerHeightChange','isResizingChange','titleChange','contentChange','attentionChange','addSibling','addChild','toggleStatus','archiveTask','deleteTask','parkTask','openLinkedTask','quickTodoAdd','attachmentAdd','attachmentRemove','attachmentsChange','attachmentError']],
     [FlowToolbarComponent, [], ['toggleSidebar','goBackToText']],
@@ -34,6 +40,195 @@ async function render(state = 'detail') {
 describe('real Flow detail memory preview', () => {
   let fixture: ComponentFixture<DemoFlowDetailPreviewComponent> | undefined;
   afterEach(() => {fixture?.destroy(); fixture=undefined; vi.restoreAllMocks(); TestBed.resetTestingModule();});
+  it.each(['detail-linked-text', 'detail-linked-flow', 'detail-linked-dock'])('mounts %s with one task and no initial write', async state => {
+    const network = vi.spyOn(globalThis, 'fetch');
+    const stored = vi.spyOn(Storage.prototype, 'setItem');
+    fixture = await render(state);
+    const root = fixture.nativeElement as HTMLElement;
+    expect(root.querySelector('[data-editor-view][aria-pressed=true]')?.getAttribute('data-editor-view')).toBe(state.split('-')[2]);
+    expect(!!root.querySelector('app-text-task-editor')).toBe(state.endsWith('text'));
+    expect(!!root.querySelector('app-flow-task-detail')).toBe(state.endsWith('flow'));
+    expect(root.textContent).toContain('发布前检查');
+    expect(!!root.querySelector('app-dock-planner-quick-edit-panel')).toBe(state.endsWith('dock'));
+    expect(!!root.querySelector('.knowledge-anchor-chip')).toBe(!state.endsWith('dock'));
+    expect(fixture.componentInstance.memory.task().expected_minutes).toBe(25);
+    expect(stored).not.toHaveBeenCalled();
+    expect(network).not.toHaveBeenCalled();
+  });
+
+  it('reads back Text → Flow → Text on the same task, with planning and knowledge intact', async () => {
+    fixture = await render('detail-linked-text');
+    const view = fixture;
+    const memory = view.componentInstance.memory;
+    const original = memory.task();
+    const root = view.nativeElement as HTMLElement;
+    const cycle = async () => { view.detectChanges(); await Promise.resolve(); await Promise.resolve(); view.detectChanges(); };
+    const press = async (selector: string) => { root.querySelector<HTMLButtonElement>(selector)!.click(); await cycle(); };
+    const change = async (selector: string, value: string) => {
+      const field = root.querySelector<HTMLInputElement>(selector)!;
+      field.focus();
+      // Moving focus off the title emits its blur update before the next input event.
+      await cycle();
+      field.value = value;
+      field.dispatchEvent(new Event('input', { bubbles: true }));
+      field.blur();
+      await cycle();
+    };
+    await press('[data-testid=task-title-preview]');
+    await change('[data-testid=task-title-input]', '跨视图检查');
+    await change('[data-plan-field=expected]', '42');
+    await press('[data-editor-view=flow]');
+    await cycle();
+    expect(root.querySelector('[data-testid=flow-task-title]')?.textContent).toContain('跨视图检查');
+    expect(memory.task().expected_minutes).toBe(42);
+    await press('[data-testid=flow-edit-toggle-btn]');
+    await cycle();
+    await change('.flow-detail-content-field textarea', '已核对手机布局');
+    expect(memory.task().content).toBe('已核对手机布局');
+    await change('.flow-detail-planner input[aria-label*="预计"]', '55');
+    expect(memory.task().expected_minutes).toBe(55);
+    await press('[data-editor-view=text]');
+    await cycle();
+    expect(root.querySelector('[data-testid=task-content]')?.textContent).toContain('已核对手机布局');
+    expect(root.querySelector('[data-plan-edit=expected]')?.textContent).toContain('55');
+    expect(memory.task()).toMatchObject({id: original.id, title: '跨视图检查', wait_minutes: 10, cognitive_load: 'low'});
+    expect(memory.links()[0].taskId).toBe(original.id);
+    expect(memory.additionalTasks()).toHaveLength(0);
+    await press('[data-editor-view=dock]');
+    const dock = view.debugElement.query(By.directive(DockPlannerQuickEditPanelComponent)).componentInstance as DockPlannerQuickEditPanelComponent;
+    expect(dock.planner.activeEntry()).toMatchObject({ taskId: original.id, title: '跨视图检查', expectedMinutes: 55 });
+    await press('[data-testid=dock-v3-planner-expected]');
+    await press('[data-testid=dock-v3-planner-load-high]');
+    await press('[data-testid=dock-v3-planner-wait]:last-child');
+    expect(memory.task()).toMatchObject({ id: original.id, content: '已核对手机布局', expected_minutes: 60, wait_minutes: 60, cognitive_load: 'high' });
+    await press('[data-testid=dock-v3-planner-wait-none]');
+    expect(root.querySelector('[data-testid=dock-v3-planner-wait-none]')?.getAttribute('aria-pressed')).toBe('true');
+    await press('[data-testid=dock-v3-planner-close]');
+    expect(root.querySelector('[data-plan-edit=expected]')?.textContent).toContain('60');
+    expect(root.querySelector('[data-plan-edit=load]')?.textContent).toContain('高负荷');
+    await press('[data-editor-view=flow]');
+    expect(root.querySelector('.flow-detail-planner')?.textContent).toContain('高负荷');
+    expect(memory.task().wait_minutes).toBeNull();
+    expect(memory.links()[0].taskId).toBe(original.id);
+  });
+
+  it('keeps the draft during a scroll or IME, collapses a selection first and restores the mode trigger', async () => {
+    fixture = await render('detail-edit-mobile');
+    const host = fixture.nativeElement as HTMLElement;
+    const input = host.querySelector<HTMLTextAreaElement>('.flow-detail-content-field textarea')!;
+    const gap = host.querySelector<HTMLElement>('.flow-detail-writing-fields')!;
+    const key = (init: KeyboardEventInit = {}) =>
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, ...init }));
+    const touch = (type: string, y?: number) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      const point = { identifier: 1, target: gap, clientX: 60, clientY: y ?? 110, pageX: 60, pageY: y ?? 110 };
+      Object.defineProperties(event, {
+        touches: { value: y === undefined ? [] : [point] },
+        targetTouches: { value: y === undefined ? [] : [point] },
+        changedTouches: { value: [point] },
+      });
+      gap.dispatchEvent(event);
+    };
+    touch('touchstart', 170);
+    touch('touchmove', 110);
+    touch('touchend');
+    fixture.detectChanges();
+    expect(input.isConnected).toBe(true);
+    input.focus();
+    input.setSelectionRange(0, 2);
+    key({ isComposing: true });
+    key({ repeat: true });
+    fixture.detectChanges();
+    expect(input.selectionEnd - input.selectionStart).toBe(2);
+    key();
+    fixture.detectChanges();
+    expect(input.selectionStart).toBe(input.selectionEnd);
+    expect(input.isConnected).toBe(true);
+    key();
+    fixture.detectChanges();
+    TestBed.inject(ApplicationRef).tick();
+    expect(host.querySelector('.flow-reading')).toBeTruthy();
+    expect(document.activeElement === host.querySelector('[data-flow-mode]')).toBe(true);
+    expect(fixture.componentInstance.memory.task().status).toBe('active');
+  });
+
+  it('returns focus when Escape follows the edit click before its cooldown ends', async () => {
+    fixture = await render('detail-linked-flow');
+    const root = fixture.nativeElement as HTMLElement;
+    const trigger = root.querySelector<HTMLButtonElement>('[data-flow-mode]')!;
+    trigger.click();
+    fixture.detectChanges();
+    const input = root.querySelector<HTMLInputElement>('.flow-detail-title-field input')!;
+    input.focus();
+    input.setSelectionRange(1, 1);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    fixture.detectChanges();
+    TestBed.inject(ApplicationRef).tick();
+    expect(document.activeElement === trigger).toBe(true);
+    expect(trigger.disabled).toBe(false);
+    expect(trigger.getAttribute('aria-pressed')).toBe('false');
+    expect(root.querySelector('.flow-reading')).toBeTruthy();
+  });
+
+  it('ignores IME confirmation and repeated Enter in the mobile quick todo field', async () => {
+    fixture = await render('detail-edit-mobile');
+    const root = fixture.nativeElement as HTMLElement;
+    const todo = root.querySelector<HTMLInputElement>('.flow-detail-quick-todo-field input')!;
+    const ops = fixture.debugElement.injector.get(FlowTaskOperationsService);
+    const add = vi.spyOn(ops, 'addQuickTodo');
+    todo.value = '最后一项中文';
+    const hit = (init: KeyboardEventInit) => todo.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, ...init }),
+    );
+    expect(hit({ isComposing: true })).toBe(true);
+    hit({ repeat: true });
+    expect(add).not.toHaveBeenCalled();
+    hit({});
+    await fixture.whenStable();
+    expect(add).toHaveBeenCalledExactlyOnceWith(fixture.componentInstance.memory.task().id, '最后一项中文');
+    expect(fixture.componentInstance.memory.task().content).toContain('- [ ] 最后一项中文');
+  });
+
+  it('does not submit the same quick todo twice or erase the next sentence when the first save resolves', async () => {
+    fixture = await render('detail-edit-mobile');
+    const root = fixture.nativeElement as HTMLElement;
+    const todo = root.querySelector<HTMLInputElement>('.flow-detail-quick-todo-field input')!;
+    const body = root.querySelector<HTMLTextAreaElement>('.flow-detail-content-field textarea')!;
+    const ops = fixture.debugElement.injector.get(FlowTaskOperationsService);
+    let resolve!: (saved: boolean) => void;
+    const add = vi.spyOn(ops, 'addQuickTodo').mockReturnValueOnce(new Promise<boolean>(done => { resolve = done; }));
+    const detail = fixture.debugElement.query(By.directive(FlowTaskDetailComponent)).componentInstance as FlowTaskDetailComponent;
+    const taskId = fixture.componentInstance.memory.task().id;
+    todo.value = '第一条';
+    const initial = detail.addQuickTodo(taskId, todo);
+    await expect(detail.addQuickTodo(taskId, todo)).resolves.toBe(false);
+    todo.value = '接着写第二条';
+    body.focus();
+    resolve(true);
+    await expect(initial).resolves.toBe(true);
+    expect(add).toHaveBeenCalledTimes(1);
+    expect(todo.value).toBe('接着写第二条');
+    expect(document.activeElement === body).toBe(true);
+    await expect(detail.addQuickTodo(taskId, todo)).resolves.toBe(true);
+    expect(todo.value).toBe('');
+  });
+
+  it('rejects stale planning gestures after switching to a new scoped fixture', async () => {
+    fixture = await render('detail-linked-dock');
+    const memory = fixture.componentInstance.memory;
+    const previous = memory.task().id;
+    const panel = fixture.debugElement.query(By.directive(DockPlannerQuickEditPanelComponent)).componentInstance as DockPlannerQuickEditPanelComponent;
+    fixture.componentRef.setInput('state', 'detail-linked-text');
+    fixture.detectChanges();
+    const next = memory.task();
+    expect(next.id).not.toBe(previous);
+    panel.planner.setPlannerQuickEditWait(previous, 60);
+    panel.planner.setPlannerQuickEditExpected(previous, 120);
+    panel.planner.setPlannerQuickEditLoad(previous, 'high');
+    expect(memory.task()).toBe(next);
+    expect(memory.links()[0].taskId).toBe(next.id);
+  });
+
   it.each(['detail-drag-mobile','detail-drag-released-mobile'])('mounts the real handle ready at %s without starting a gesture', async state => {
     const write=vi.spyOn(Storage.prototype,'setItem');const network=vi.spyOn(globalThis,'fetch');
     fixture=await render(state);

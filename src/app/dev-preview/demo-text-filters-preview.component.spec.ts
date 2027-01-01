@@ -163,6 +163,20 @@ describe('isolated real text-filter previews', () => {
     } finally { view.destroy(); }
   });
 
+  it('keeps search open while composing or holding the confirmation key', async () => {
+    const view = await render('top-search');
+    try {
+      const search = view.nativeElement.querySelector('input[role="combobox"]') as HTMLInputElement;
+      expect(search.classList.contains('nf-search-field')).toBe(true);
+      for (const init of [{ key: 'Escape', isComposing: true }, { key: 'Enter', repeat: true }, { key: 'Escape', keyCode: 229 }]) {
+        const event = new KeyboardEvent('keydown', { ...init, bubbles: true, cancelable: true });
+        search.dispatchEvent(event);
+        view.detectChanges();
+        expect(view.nativeElement.querySelector('input[role="combobox"]') === search).toBe(true);
+      }
+    } finally { view.destroy(); }
+  });
+
   it('returns focus to the real range trigger after closing the search panel', async () => {
     const view = await render('top');
     try {

@@ -83,8 +83,12 @@ export class TextViewHeaderComponent {
     if (restoreFocus) queueMicrotask(() => this.element.nativeElement.querySelector<HTMLButtonElement>('.scope-trigger')?.focus());
   }
 
+  private ignoreSearchKey(event: KeyboardEvent): boolean {
+    return event.isComposing || event.keyCode === 229 || (event.repeat && ['Enter', 'Escape'].includes(event.key));
+  }
+
   onKeydown(event: KeyboardEvent): void {
-    if (event.isComposing) return;
+    if (this.ignoreSearchKey(event)) return;
     if (event.key === 'Escape') {
       event.preventDefault();
       event.stopPropagation();

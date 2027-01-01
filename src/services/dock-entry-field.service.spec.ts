@@ -109,6 +109,21 @@ describe('DockEntryFieldService', () => {
   // =========================================================================
 
   describe('toggleLoad', () => {
+    it('ignores a late save when the same id is now owned by another project', async () => {
+      const save = createDeferred<boolean>();
+      mockTaskSync.syncTaskPlannerFields.mockReturnValueOnce(save.promise);
+      const pending = service.toggleLoad('task-1', 'up');
+      const queued = service.setWaitTime('task-1', 10);
+      const replacement = makeEntry({ taskId: 'task-1', sourceProjectId: 'another-project' });
+      entries.set([replacement]);
+      save.resolve(true);
+      await expect(pending).resolves.toBe(false);
+      await expect(queued).resolves.toBe(false);
+      expect(mockTaskSync.syncTaskPlannerFields).toHaveBeenCalledTimes(1);
+      expect(entries()[0]).toBe(replacement);
+      expect(entries()[0].load).toBe('low');
+    });
+
     it('should cycle load to high after durable local planner persistence succeeds', async () => {
       await expect(service.toggleLoad('task-1', 'up')).resolves.toBe(true);
 

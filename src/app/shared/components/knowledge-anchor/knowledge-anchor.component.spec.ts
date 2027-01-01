@@ -107,6 +107,76 @@ describe('KnowledgeAnchorComponent', () => {
     fixture.detectChanges();
   });
 
+  it('keeps mobile preview above contained cards and restores the chip on backdrop or Escape', async () => {
+    const root = fixture.nativeElement as HTMLElement;
+    const chip = root.querySelector<HTMLButtonElement>('.knowledge-anchor-chip')!;
+    for (const kind of ['backdrop', 'escape']) {
+      chip.click();
+      fixture.detectChanges();
+      await fixture.whenStable();
+      fixture.detectChanges();
+      const modal = root.querySelector<HTMLDialogElement>('dialog')!;
+      expect(modal.open).toBe(true);
+      expect(modal.querySelector('.anchor-excerpt')?.textContent).toContain('preview text');
+      modal.querySelector<HTMLElement>('.anchor-excerpt')!.click();
+      expect(fixture.componentInstance.sheetOpen()).toBe(true);
+      if (kind === 'backdrop') modal.click();
+      else modal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      fixture.detectChanges();
+      expect(root.querySelector('dialog')).toBeNull();
+      expect(document.activeElement).toBe(chip);
+    }
+    expect(openLink).not.toHaveBeenCalled();
+    expect(removeLink).not.toHaveBeenCalled();
+  });
+
+  it('keeps the panel usable on menu to preview and focuses the replacement field', async () => {
+    manageableInput.set(true);
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    const chip = root.querySelector<HTMLButtonElement>('.knowledge-anchor-chip')!;
+    chip.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    fixture.detectChanges();
+    root.querySelector<HTMLButtonElement>('.menu-action')!.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    expect(root.querySelector<HTMLDialogElement>('dialog')?.open).toBe(true);
+    root.querySelectorAll<HTMLButtonElement>('.sheet-action')[2].click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const field = root.querySelector<HTMLInputElement>('input[name=siyuanLink]')!;
+    expect(field.value).toBe(link.uri);
+    expect(document.activeElement).toBe(field);
+    expect(root.querySelector('dialog')).toBeNull();
+    expect(replaceSiyuanBlock).not.toHaveBeenCalled();
+  });
+
+  it('keeps a replacement during composition, clears selection, then cancels back to the same chip', async () => {
+    manageableInput.set(true);
+    fixture.detectChanges();
+    const root = fixture.nativeElement as HTMLElement;
+    root.querySelector<HTMLButtonElement>('.anchor-inline-action')!.click();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const input = root.querySelector<HTMLInputElement>('input')!;
+    input.select();
+    const escape = (isComposing = false) =>
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing }));
+    escape(true);
+    expect(input.selectionStart).not.toBe(input.selectionEnd);
+    escape();
+    expect(input.selectionStart).toBe(input.selectionEnd);
+    expect(fixture.componentInstance.isReplacing()).toBe(true);
+    escape();
+    fixture.detectChanges();
+    expect(root.querySelector('form')).toBeNull();
+    expect(document.activeElement).toBe(root.querySelector('.knowledge-anchor-chip'));
+    expect(replaceSiyuanBlock).not.toHaveBeenCalled();
+  });
+
   it('uses deep-link-only mode without opening the mobile preview sheet', () => {
     previewModeInput.set('deep-link-only');
     fixture.detectChanges();
@@ -336,6 +406,31 @@ describe('KnowledgeAnchorComponent', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it.each(['.anchor-dialog', '.menu-action-danger'])('ignores the long press release retargeted to %s', selector => {
+    vi.useFakeTimers();
+    try {
+      manageableInput.set(true);
+      fixture.detectChanges();
+      const root = fixture.nativeElement as HTMLElement;
+      const chip = root.querySelector<HTMLButtonElement>('.knowledge-anchor-chip')!;
+      fixture.componentInstance.onPointerDown({
+        pointerType: 'touch', clientX: 10, clientY: 10, currentTarget: chip,
+      } as unknown as PointerEvent, link);
+      vi.advanceTimersByTime(450);
+      fixture.detectChanges();
+      root.querySelector(selector)!.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true, cancelable: true }));
+      expect(fixture.componentInstance.actionMenuOpen()).toBe(true);
+      expect(removeLink).not.toHaveBeenCalled();
+      const cancel = root.querySelector('.anchor-cancel')!;
+      cancel.dispatchEvent(new Event('pointerdown', { bubbles: true }));
+      cancel.dispatchEvent(new MouseEvent('click', { detail: 1, bubbles: true }));
+      expect(fixture.componentInstance.actionMenuOpen()).toBe(false);
+      expect(document.activeElement).toBe(chip);
+      chip.click();
+      expect(fixture.componentInstance.sheetOpen()).toBe(true);
+    } finally { vi.useRealTimers(); }
   });
 
   it('cancels mobile long press when the pointer moves beyond tolerance', () => {

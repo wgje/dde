@@ -62,6 +62,9 @@ describe('desktop Dock real component memory preview',()=>{
       const id=view.componentInstance.memory.entries()[0].taskId;
       view.nativeElement.querySelector('[data-testid="dock-v3-planner-expected"]').click();view.detectChanges();
       expect(view.componentInstance.memory.entries().find(entry=>entry.taskId===id)?.expectedMinutes).toBe(15);
+      const selected = view.nativeElement.querySelectorAll('[data-testid="dock-v3-planner-expected"][aria-pressed="true"]');
+      expect(selected).toHaveLength(1);
+      expect(selected[0]).toBe(view.nativeElement.querySelector('[data-testid="dock-v3-planner-expected"]'));
       expect(write).not.toHaveBeenCalled();
     }finally{view.destroy();}
   });

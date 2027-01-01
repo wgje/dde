@@ -1,5 +1,8 @@
 import { computed, type Signal } from '@angular/core';
 
+import type { TaskStore } from '../core-bridge';
+import type { Task } from '../models';
+import { sanitizePlannerFields } from '../utils/planner-fields';
 import { PARKING_CONFIG } from '../config/parking.config';
 import {
   DailySlotEntry,
@@ -279,4 +282,66 @@ function createStatusMachineEntries(options: DockEngineViewSignalsOptions) {
       .slice(0, PARKING_CONFIG.STATUS_MACHINE_VISIBLE_LIMIT)
       .map(entry => toStatusMachineEntry(entry));
   });
+}
+
+type ProjectTaskSource = Pick<TaskStore, 'tasksMap' | 'getTaskProjectId'>;
+
+/** During hydration an absent or foreign task must never replace a dock snapshot. */
+function sourceForEntry(entry: DockEntry, store: ProjectTaskSource): Task | undefined {
+  if (entry.sourceKind !== 'project-task' || !entry.sourceProjectId || entry.status === 'completed') return;
+  const task = store.tasksMap().get(entry.taskId);
+  if (!task || task.id !== entry.taskId || task.deletedAt || task.status !== 'active') return;
+  return store.getTaskProjectId(entry.taskId) === entry.sourceProjectId ? task : undefined;
+}
+
+function withTaskFields(entry: DockEntry, task: Task, forEditing = false): DockEntry {
+  const title = task.title || 'Untitled task';
+  const detail = task.content ?? entry.detail;
+  const plan = sanitizePlannerFields({
+    expectedMinutes: task.expected_minutes === undefined ? entry.expectedMinutes : task.expected_minutes,
+    waitMinutes: task.wait_minutes === undefined ? entry.waitMinutes : task.wait_minutes,
+    cognitiveLoad: task.cognitive_load === undefined ? entry.load : task.cognitive_load,
+  });
+  const load = plan.cognitiveLoad ?? 'low';
+  const waitMinutes = !forEditing && (entry.waitStartedAt || isWaitingLike(entry.status)) ? entry.waitMinutes : plan.waitMinutes;
+  if (entry.title === title && entry.detail === detail && entry.load === load &&
+      entry.expectedMinutes === plan.expectedMinutes && entry.waitMinutes === waitMinutes) return entry;
+  return { ...entry, title, detail, load, expectedMinutes: plan.expectedMinutes, waitMinutes };
+}
+
+/** Overlay live project fields after sorting. Session state, snapshots and clocks keep their own values. */
+export function createDockProjectViews(
+  views: ReturnType<typeof createDockEngineViewSignals>,
+  entries: Signal<DockEntry[]>,
+  store: ProjectTaskSource,
+) {
+  const current = (entry: DockEntry): DockEntry => {
+    const task = sourceForEntry(entry, store);
+    return task ? withTaskFields(entry, task) : entry;
+  };
+  const list = (source: Signal<DockEntry[]>) => computed(() => {
+    const raw = source();
+    const result = raw.map(current);
+    return raw.every((entry, index) => entry === result[index]) ? raw : result;
+  });
+  return {
+    dockedEntries: list(views.dockedEntries),
+    orderedDockEntries: list(views.orderedDockEntries),
+    consoleEntries: list(views.consoleEntries),
+    consoleVisibleEntries: list(views.consoleVisibleEntries),
+    suspendedEntries: list(views.suspendedEntries),
+    comboSelectEntries: list(views.comboSelectEntries),
+    backupEntries: list(views.backupEntries),
+    availableFragmentDockTasks: list(views.availableFragmentDockTasks),
+    focusingEntry: computed(() => {
+      const entry = views.focusingEntry();
+      return entry && current(entry);
+    }),
+    entryForEdit(id: string): DockEntry | undefined {
+      const entry = entries().find(candidate => candidate.taskId === id);
+      if (!entry || entry.sourceKind !== 'project-task') return entry;
+      const task = sourceForEntry(entry, store);
+      return task && withTaskFields(entry, task, true);
+    },
+  };
 }

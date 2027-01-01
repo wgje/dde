@@ -92,6 +92,53 @@ describe('real TextViewComponent development preview', () => {
     return fixture;
   }
 
+  it('mounts task-drag-mobile with distinct drag and reading gestures and no initial mutation', async () => {
+    const fixture = await mount('task-drag-mobile');
+    try {
+      const host = fixture.nativeElement as HTMLElement;
+      const preview = fixture.componentInstance;
+      expect(host.querySelectorAll('[data-drag-handle]')).toHaveLength(2);
+      expect(host.querySelector('app-text-task-editor')).toBeNull();
+      expect(preview.memory.calls).toHaveLength(0);
+      preview.selectChild();
+      fixture.detectChanges();
+      host.querySelector<HTMLButtonElement>('[aria-label="编辑任务"]')!.click();
+      fixture.detectChanges();
+      const editor = host.querySelector<HTMLElement>('[data-task-editing]')!;
+      const handle = editor.querySelector<HTMLButtonElement>('[data-drag-handle]')!;
+      const grip = editor.querySelector<HTMLButtonElement>('[data-testid="task-preview-grip"]')!;
+      expect(handle).toBeTruthy();
+      expect(grip).toBeTruthy();
+      handle.click();
+      fixture.detectChanges();
+      expect(editor.hasAttribute('data-task-editing')).toBe(true);
+      grip.click();
+      fixture.detectChanges();
+      expect(host.querySelector('[data-testid="task-title-preview"]')).not.toBeNull();
+      expect(preview.memory.calls.filter(call => call.op === 'moveTaskToStage')).toHaveLength(0);
+    } finally { fixture.destroy(); }
+  });
+
+  it('uses the first blank click to return to reading and the second to collapse the real card', async () => {
+    const fixture = await mount();
+    try {
+      const preview = fixture.componentInstance;
+      preview.selectChild();
+      fixture.detectChanges();
+      const editor = fixture.debugElement.query(By.directive(TextTaskEditorComponent)).componentInstance as TextTaskEditorComponent;
+      editor.isPreview.set(false);
+      fixture.detectChanges();
+      const blank = fixture.nativeElement.querySelector('.text-view-scroll-container') as HTMLElement;
+      blank.click();
+      fixture.detectChanges();
+      expect(editor.isPreview()).toBe(true);
+      expect(preview.view()?.selectedTaskId()).toBe(preview.childId());
+      blank.click();
+      fixture.detectChanges();
+      expect(preview.view()?.selectedTaskId()).toBeNull();
+    } finally { fixture.destroy(); }
+  });
+
   it('mounts the real TextViewComponent with real stages and canonical (unprojected) tasks', async () => {
     const fixture = await mount('archive-before');
     try {

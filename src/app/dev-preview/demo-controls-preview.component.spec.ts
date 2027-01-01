@@ -65,6 +65,9 @@ describe('shared real controls preview',()=>{
   const view = await render('gate-quick-input');
   try {
    const input = view.nativeElement.querySelector('[data-testid="gate-quick-input-editor"]') as HTMLTextAreaElement;
+   const save = view.nativeElement.querySelector('.panel-footer .solid-btn') as HTMLButtonElement;
+   expect(save.disabled).toBe(true);
+   expect(save.textContent?.trim()).toBe('保存');
    expect(input).toBeTruthy();
    expect(input.value).toBe('');
    expect(input.classList.contains('nf-outlined-field-control')).toBe(true);

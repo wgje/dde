@@ -91,8 +91,8 @@ import type { TaskTouchStartPayload } from './text-view.types';
                             class="nf-outlined-field-control text-unassigned-title-input"
                             [value]="localTitle()"
                             (input)="localTitle.set(editInput.value)"
-                            (keydown.enter)="saveTask(task)"
-                            (keydown.escape)="cancelEdit()"
+                            (keydown.enter)="!$event.isComposing && $event.keyCode !== 229 && !$event.repeat ? saveTask(task) : undefined"
+                            (keydown.escape)="!$event.isComposing && $event.keyCode !== 229 ? cancelEdit() : undefined"
                             (blur)="onTitleBlur($event, task)"
                             (click)="$event.stopPropagation()">
                         </label>
@@ -104,8 +104,8 @@ import type { TaskTouchStartPayload } from './text-view.types';
                             class="nf-outlined-field-control text-unassigned-content-input"
                             [value]="localContent()"
                             (input)="localContent.set(contentInput.value)"
-                            (keydown.meta.enter)="saveTask(task)"
-                            (keydown.ctrl.enter)="saveTask(task)"
+                            (keydown.meta.enter)="!$event.isComposing && $event.keyCode !== 229 && !$event.repeat ? saveTask(task) : undefined"
+                            (keydown.ctrl.enter)="!$event.isComposing && $event.keyCode !== 229 && !$event.repeat ? saveTask(task) : undefined"
                             (click)="$event.stopPropagation()"></textarea>
                         </label>
                         <div class="flex justify-end items-center gap-1.5">

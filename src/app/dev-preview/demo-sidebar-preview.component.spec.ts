@@ -38,6 +38,13 @@ describe('real sidebar preview', () => {
       input.value = '本页虚拟编辑';
       input.dispatchEvent(new Event('input', { bubbles: true }));
       view.detectChanges();
+      if (state.startsWith('rename')) {
+        expect(input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }))).toBe(true);
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', isComposing: true, bubbles: true }));
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true }));
+        view.detectChanges();
+        expect(view.nativeElement.querySelector(selector)).toBe(input);
+      }
       expect(view.componentInstance.memory.projects()[0].name).toBe('Alpha Protocol');
     } finally { view.destroy(); }
   });

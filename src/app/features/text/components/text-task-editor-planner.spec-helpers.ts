@@ -108,6 +108,35 @@ export function registerTextTaskEditorPlannerSpecs(
     expect(fixture.nativeElement.textContent).toContain('规划字段本地保存失败');
   });
 
+  it('keeps the same inline field available through a failed save, preview and retry', async () => {
+    context.render({ expected_minutes: 15 });
+    const fixture = context.getFixture();
+    const component = fixture.componentInstance as unknown as {
+      onExpectedMinutesChange: (value: string) => Promise<boolean>;
+      isPreview: { set: (value: boolean) => void };
+    };
+    component.isPreview.set(false);
+    fixture.detectChanges();
+    const field = () => fixture.nativeElement.querySelector('[data-plan-field="expected"]') as HTMLInputElement;
+    expect(field().value).toBe('15');
+    context.updateTaskExpectedMinutes.mockResolvedValueOnce(false);
+    await component.onExpectedMinutesChange('25');
+    fixture.detectChanges();
+    expect(field().value).toBe('25');
+    component.isPreview.set(true);
+    fixture.detectChanges();
+    expect(fixture.nativeElement.querySelector('[data-testid="task-planner-save-error"]')).not.toBeNull();
+    component.isPreview.set(false);
+    fixture.detectChanges();
+    expect(field().value).toBe('25');
+    context.updateTaskExpectedMinutes.mockResolvedValueOnce(true);
+    await component.onExpectedMinutesChange('25');
+    fixture.detectChanges();
+
+    expect(field().value).toBe('25');
+    expect(fixture.nativeElement.querySelector('[data-testid="task-planner-save-error"]')).toBeNull();
+  });
+
   it('should clear planner durable failure state when a new task is hydrated', async () => {
     const { setTask } = context.render({ id: 'task-1', expected_minutes: 15 });
     context.updateTaskExpectedMinutes.mockResolvedValueOnce(false);

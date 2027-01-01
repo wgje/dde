@@ -14,7 +14,7 @@
     <h3 class="w-full">
       <button
         type="button"
-        class="stage-disclosure w-full px-3 py-2 flex justify-between items-center text-left cursor-pointer  transition-colors select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-retro-teal"
+        data-stable-press class="stage-disclosure w-full px-3 py-2 flex justify-between items-center text-left cursor-pointer  transition-colors select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-retro-teal"
         [ngClass]="{'px-4 py-2': !isMobile()}"
         [attr.aria-label]="'阶段 ' + stage().stageNumber + '，' + stage().tasks.length + ' 个任务'"
         [attr.aria-expanded]="isExpanded()"
@@ -27,8 +27,8 @@
         >
           <span
             aria-hidden="true"
-            class="rounded-full bg-retro-olive dark:bg-retro-olive"
-            [ngClass]="{'w-1 h-4': !isMobile(), 'w-0.5 h-3': isMobile()}"
+            class="stage-marker rounded-full bg-retro-olive dark:bg-retro-olive"
+            [ngClass]="{'w-1 h-4': !isMobile(), 'w-0.5 h-3.5': isMobile()}"
           ></span>
           阶段 {{stage().stageNumber}}
         </span>
@@ -51,12 +51,12 @@
     <div class="stage-collapse-clip">
   <div
     [id]="'text-stage-task-list-' + stage().stageNumber"
-    class="min-h-0 overflow-y-auto custom-scrollbar task-stack"
+    class="min-h-0 overflow-y-auto task-stack"
     [attr.data-stage-task-list]="stage().stageNumber"
     [attr.inert]="!isExpanded() ? '' : null"
     [ngClass]="{
       'space-y-2 px-3 pb-3 max-h-[60vh]': !isMobile(),
-      'space-y-1.5 px-2 pb-2 max-h-[40vh]': isMobile(),
+      'space-y-2 px-1.5 pb-1.5': isMobile(),
       'opacity-100': isExpanded(),
       'pointer-events-none': !isExpanded()
     }"

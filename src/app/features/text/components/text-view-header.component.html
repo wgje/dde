@@ -20,7 +20,7 @@
     <section class="scope-panel" [id]="instanceId + '-panel'" aria-label="选择任务范围" (keydown)="onKeydown($event)">
       <div class="scope-search">
         <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5" stroke-width="1.4" /><path d="m13 13 4 4" stroke-width="1.4" stroke-linecap="round" /></svg>
-        <input #scopeSearch type="search" autocomplete="off" spellcheck="false" placeholder="搜索任务名称或编号"
+        <input class="nf-search-field" #scopeSearch type="search" autocomplete="off" spellcheck="false" placeholder="搜索任务名称或编号"
           aria-label="搜索任务范围" role="combobox" aria-autocomplete="list" aria-expanded="true"
           [attr.aria-controls]="instanceId + '-list'" [attr.aria-activedescendant]="activeOptionId()"
           [value]="query()" (input)="updateQuery($any($event.target).value)" />

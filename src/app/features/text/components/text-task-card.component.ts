@@ -37,142 +37,69 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
       (dragend)="onDragEnd()"
       (dragover)="onDragOver($event)"
       (touchstart.passive)="onTouchStart($event)"
-      class="text-task-card relative min-w-0 bg-canvas/90 dark:bg-stone-800/90 border rounded-lg hover:border-retro-muted/40 dark:hover:border-stone-600 transition-colors duration-150 group stack-card"
+      class="text-task-card relative min-w-0 group"
       [class.cursor-pointer]="!isSelected()"
       [class.text-task-card--mobile]="isMobile()"
       [class.overflow-visible]="sidecarSummary().hasSignals"
       [class.overflow-hidden]="!sidecarSummary().hasSignals"
       [class.text-task-card--contains-paint]="!sidecarSummary().hasSignals"
+      [class.text-task-card--parked]="task().parkingMeta?.state === 'parked'"
       [ngClass]="cardClasses">
 
-      <div class="flex min-w-0 items-start gap-2">
-        <div class="min-w-0 flex-1">
-          <div class="flex justify-between items-start"
-               [ngClass]="{'mb-1': !isMobile(), 'mb-0.5': isMobile()}">
-            <div class="flex items-center gap-1">
-              <span class="font-mono font-medium text-retro-muted dark:text-stone-400"
-                    [ngClass]="{'text-[10px]': !isMobile(), 'text-[9px]': isMobile()}">
-                {{ projectState.compressDisplayId((displayTask() ?? task()).displayId) }}
-              </span>
-              @if (task().parkingMeta?.state === 'parked') {
-                <span
-                  data-testid="text-task-parked-badge"
-                  class="text-[8px] px-1 py-0.5 rounded bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400 font-medium"
-                  title="已停泊">
-                  已停泊
-                </span>
-              } @else if (isDockFocused()) {
-                <span
-                  data-testid="text-task-dock-focused-badge"
-                  class="text-[8px] px-1 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 font-medium"
-                  title="专注中">
-                  专注中
-                </span>
-              } @else if (isDocked()) {
-                <span
-                  data-testid="text-task-docked-badge"
-                  class="text-[8px] px-1 py-0.5 rounded bg-sky-100 dark:bg-sky-900/30 text-sky-700 dark:text-sky-300 font-medium"
-                  title="已入坞">
-                  已入坞
-                </span>
-              }
-              <span
-                data-testid="text-task-status-badge"
-                class="text-[8px] px-1 py-0.5 rounded font-medium"
-                [ngClass]="{
-                  'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-300': task().status === 'completed',
-                  'bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300': task().status === 'active',
-                  'bg-stone-100 dark:bg-stone-700 text-stone-600 dark:text-stone-300': task().status === 'archived'
-                }">
-                {{ statusLabel() }}
-              </span>
-            </div>
-            <span class="text-task-created-date font-light"
-                  [ngClass]="{'text-[10px]': !isMobile(), 'text-[9px]': isMobile()}">
-              {{ task().createdDate | date:'yyyy/MM/dd HH:mm' }}
+      <ng-template #meta>
+        <div class="text-task-card-meta">
+          <span class="task-number">{{ projectState.compressDisplayId((displayTask() ?? task()).displayId) }}</span>
+          @if (!isSelected() || editorPreview() || task().status === 'archived') {
+            <span data-testid="text-task-status-badge" class="task-status" [attr.data-state]="task().status">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true">
+                <circle cx="8" cy="8" r="6.2" />
+                @if (task().status === 'completed') {
+                  <path d="m5 8 2 2 4-4" />
+                } @else if (task().status === 'archived') {
+                  <path d="M5 8h6" />
+                } @else {
+                  <circle cx="8" cy="8" r="2" fill="currentColor" stroke="none" />
+                }
+              </svg>{{ statusLabel() }}
             </span>
-          </div>
-
-          @if (!isSelected()) {
-            <div class="font-medium text-retro-dark dark:text-stone-200 leading-snug line-clamp-2 cursor-pointer"
-                 data-testid="task-title-label"
-                 [ngClass]="{'text-sm mb-1': !isMobile(), 'text-xs mb-0.5': isMobile()}">
-              {{ task().title || 'Untitled task' }}
-            </div>
-            @if (task().content) {
-              <div class="text-stone-500 dark:text-stone-400 font-light leading-relaxed line-clamp-1 cursor-pointer min-h-[1em] markdown-preview-compact"
-                   [ngClass]="{'text-xs': !isMobile(), 'text-[10px]': isMobile()}"
-                   (click)="onContentPreviewClick($event)"
-                   [innerHTML]="task().content | safeMarkdown">
-              </div>
-            } @else {
-              <div class="text-stone-400 dark:text-stone-500 italic font-light leading-relaxed line-clamp-1 cursor-pointer min-h-[1em]"
-                   [ngClass]="{'text-xs': !isMobile(), 'text-[10px]': isMobile()}">
-                No description
-              </div>
-            }
-            @if (sidecarSummary().hasSignals) {
-              <div
-                class="text-task-sidecar-trigger relative mt-1 inline-flex"
-                data-testid="text-task-sidecar"
-                (mouseenter)="showSidecarPreview($event)"
-                (mouseleave)="hideSidecarPreview()"
-                (focusin)="showSidecarPreview($event)"
-                (focusout)="hideSidecarPreview()">
-                <button
-                  type="button"
-                  data-testid="text-task-sidecar-trigger"
-                  class="inline-flex items-center gap-1 rounded-full border border-stone-200/70 bg-stone-50/70 px-1.5 py-0.5 text-[8px] font-medium text-stone-500 transition-colors hover:border-amber-300/80 hover:bg-amber-50/70 hover:text-amber-700 focus:outline-none focus:ring-1 focus:ring-amber-300/80 dark:border-stone-700/70 dark:bg-stone-800/70 dark:text-stone-400 dark:hover:border-amber-700/70 dark:hover:bg-amber-900/20 dark:hover:text-amber-300"
-                  aria-label="任务僚机摘要"
-                  [attr.aria-describedby]="sidecarPreviewDescriptionId()"
-                  (pointerdown)="$event.stopPropagation()"
-                  (click)="onSidecarTriggerClick($event)"
-                  (touchstart)="$event.stopPropagation()">
-                  <span class="h-1.5 w-1.5 rounded-full bg-amber-400/80 dark:bg-amber-500/80" aria-hidden="true"></span>
-                  <span>僚机</span>
-                  <span class="font-semibold text-stone-600 dark:text-stone-300">{{ sidecarSummary().badges.length }}</span>
-                </button>
-                <span
-                  class="sr-only"
-                  role="tooltip"
-                  [id]="sidecarPreviewDescriptionId()">
-                  {{ sidecarPreviewDescriptionText() }}
-                </span>
-              </div>
-            }
-            <app-knowledge-anchor
-              class="mt-1 block"
-              [taskId]="task().id"
-              [isMobile]="isMobile()"
-              [editable]="false"
-              [compact]="true">
-            </app-knowledge-anchor>
-          } @else {
-            <app-text-task-editor
-              #taskEditor
-              [task]="task()"
-              [isMobile]="isMobile()"
-              [userId]="userId()"
-              [projectId]="projectId()"
-              [connections]="connections()"
-              [initialPreview]="editorPreview()"
-              (addSibling)="addSibling.emit()"
-              (addChild)="addChild.emit()"
-              (deleteTask)="deleteTask.emit()"
-              (parkTask)="parkTask.emit()"
-              (attachmentError)="attachmentError.emit($event)"
-              (openLinkedTask)="openLinkedTask.emit($event)"
-              (previewModeChange)="onEditorPreviewChange($event)">
-            </app-text-task-editor>
+          }
+          @if (task().parkingMeta?.state === 'parked') {
+            <span
+              data-testid="text-task-parked-badge"
+              class="text-task-badge bg-amber-100 dark:bg-amber-900/30 text-amber-600 dark:text-amber-400 font-medium"
+              title="已停泊">
+              已停泊
+            </span>
+          } @else if (isDockFocused()) {
+            <span
+              data-testid="text-task-dock-focused-badge"
+              class="text-task-badge bg-indigo-100 dark:bg-indigo-900/30 text-indigo-700 dark:text-indigo-300 font-medium"
+              title="专注中">
+              专注中
+            </span>
+          } @else if (isDocked()) {
+            <span
+              data-testid="text-task-docked-badge"
+              class="text-task-badge bg-sky-100 dark:bg-sky-900/30 text-sky-700 dark:text-sky-300 font-medium"
+              title="已入坞">
+              已入坞
+            </span>
+          }
+          @if (!isSelected() || editorPreview()) {
+            <time class="text-task-created-date" [attr.datetime]="task().createdDate"
+              [title]="(task().createdDate | date:'yyyy/MM/dd HH:mm') || ''">
+              {{ task().createdDate | date:'MM/dd HH:mm' }}
+            </time>
           }
         </div>
-
+      </ng-template>
+      <ng-template #grip>
         @if (showMobileDragHandle()) {
           <button
             type="button"
             data-testid="task-drag-handle"
             data-drag-handle
-            class="text-task-drag-handle mt-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-retro-muted/25 bg-canvas/85 text-retro-muted/80 shadow-sm transition-[transform,border-color,color,background-color] active:scale-95 active:border-retro-teal active:text-retro-teal dark:border-stone-600/70 dark:bg-stone-800/90 dark:text-stone-300/80"
+            class="text-task-drag-handle"
             aria-label="拖动任务"
             title="拖动任务"
             (click)="onDragHandleClick($event)"
@@ -187,33 +114,213 @@ const SIDECAR_PREVIEW_GAP_PX = 8;
             </svg>
           </button>
         }
-      </div>
+      </ng-template>
+
+      @if (!isSelected()) {
+        <div class="task-overview">
+          <ng-container [ngTemplateOutlet]="meta" />
+          <ng-container [ngTemplateOutlet]="grip" />
+        </div>
+        <button type="button" data-testid="task-title-label" data-stable-press
+          class="text-task-card-title cursor-pointer"
+          (click)="onCardClick($event, true)">
+          {{ task().title || '未命名任务' }}
+        </button>
+        @if (task().content) {
+          <div class="text-task-card-excerpt markdown-preview-compact cursor-pointer"
+               (click)="onContentPreviewClick($event)"
+               [innerHTML]="task().content | safeMarkdown">
+          </div>
+        }
+        @if (sidecarSummary().hasSignals) {
+          <div
+            class="text-task-sidecar-trigger relative mt-1 inline-flex"
+            data-testid="text-task-sidecar"
+            (mouseenter)="showSidecarPreview($event)"
+            (mouseleave)="hideSidecarPreview()"
+            (focusin)="showSidecarPreview($event)"
+            (focusout)="hideSidecarPreview()">
+            <button
+              type="button"
+              data-testid="text-task-sidecar-trigger"
+              class="inline-flex items-center gap-1 rounded-full border border-stone-200/70 bg-stone-50/70 px-1.5 py-0.5 text-[8px] font-medium text-stone-500 transition-colors hover:border-amber-300/80 hover:bg-amber-50/70 hover:text-amber-700 focus:outline-none focus:ring-1 focus:ring-amber-300/80 dark:border-stone-700/70 dark:bg-stone-800/70 dark:text-stone-400 dark:hover:border-amber-700/70 dark:hover:bg-amber-900/20 dark:hover:text-amber-300"
+              aria-label="任务僚机摘要"
+              [attr.aria-describedby]="sidecarPreviewDescriptionId()"
+              (pointerdown)="$event.stopPropagation()"
+              (click)="onSidecarTriggerClick($event)"
+              (touchstart)="$event.stopPropagation()">
+              <span class="h-1.5 w-1.5 rounded-full bg-amber-400/80 dark:bg-amber-500/80" aria-hidden="true"></span>
+              <span>僚机</span>
+              <span class="font-semibold text-stone-600 dark:text-stone-300">{{ sidecarSummary().badges.length }}</span>
+            </button>
+            <span
+              class="sr-only"
+              role="tooltip"
+              [id]="sidecarPreviewDescriptionId()">
+              {{ sidecarPreviewDescriptionText() }}
+            </span>
+          </div>
+        }
+        <app-knowledge-anchor
+          class="block"
+          [taskId]="task().id"
+          [isMobile]="isMobile()"
+          [editable]="false"
+          [compact]="true">
+        </app-knowledge-anchor>
+      } @else {
+        <app-text-task-editor
+          #taskEditor
+          [task]="task()"
+          [isMobile]="isMobile()"
+          [userId]="userId()"
+          [projectId]="projectId()"
+          [connections]="connections()"
+          [initialPreview]="editorPreview()"
+          (addSibling)="addSibling.emit()"
+          (addChild)="addChild.emit()"
+          (deleteTask)="deleteTask.emit()"
+          (parkTask)="parkTask.emit()"
+          (attachmentError)="attachmentError.emit($event)"
+          (openLinkedTask)="openLinkedTask.emit($event)"
+          (previewModeChange)="onEditorPreviewChange($event)">
+          <ng-container ngProjectAs="[taskMeta]" [ngTemplateOutlet]="meta" />
+          <ng-container ngProjectAs="[taskGrip]" [ngTemplateOutlet]="grip" />
+        </app-text-task-editor>
+      }
     </div>
   `,
   styles: [`
     :host { display: block; min-width: 0; }
+
     .text-task-card {
+      --card-ink: #312e29;
+      --card-muted: #706b61;
+      --card-paper: #fffefa;
+      --card-accent: #306e68;
+      --card-done: #377448;
+      --card-line: color-mix(in srgb, var(--card-ink) 13%, transparent);
+      --card-hit: 32px;
+      --card-gutter: 14px;
+      --card-marker: transparent;
+      --task-selection: color-mix(in srgb, var(--card-accent) 19%, var(--card-paper));
+      padding: 5px var(--card-gutter) 10px;
+      border: 1px solid var(--card-line);
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--card-paper) 74%, transparent);
+      color: var(--card-ink);
+      box-shadow: inset 3px 0 var(--card-marker);
       touch-action: pan-y pinch-zoom;
       contain: layout;
-      backface-visibility: hidden;
+      transition: border-color 140ms, background-color 140ms;
     }
-
-    .text-task-card--contains-paint {
-      contain: layout paint;
+    :host-context([data-color-mode="dark"]) .text-task-card {
+      --card-ink: #f2eee8;
+      --card-muted: #b5afa6;
+      --card-paper: #302d2a;
+      --card-accent: #8acfc3;
+      --card-done: #9fd2a0;
+      --task-selection: color-mix(in srgb, var(--card-accent) 22%, var(--card-paper));
     }
-
-    .text-task-card.text-task-card--writing {
-      border-color: transparent;
-      background: transparent;
-      box-shadow: none;
+    :host ::ng-deep .text-task-card ::selection {
+      color: var(--card-ink);
+      background-color: var(--task-selection);
+      text-shadow: none;
     }
-
-    .text-task-drag-handle { touch-action: none; }
-    [data-testid="task-title-label"] { overflow-wrap: anywhere; }
-    .text-task-created-date { color: var(--theme-text, #57534e); }
-    .markdown-preview-compact { color: var(--theme-text, #57534e); font-size: 12px; font-weight: 400; }
-    .text-task-card--mobile .markdown-preview-compact { font-size: 10px; }
-    .text-task-sidecar-trigger button:focus-visible, .text-task-drag-handle:focus-visible { outline: 2px solid var(--theme-primary, #0f766e); outline-offset: 2px; }
+    .virtual-list-item:active:not(:has(.text-task-drag-handle:active, .text-task-sidecar-trigger:active, a:active)) {
+      background: color-mix(in srgb, var(--card-accent) 8%, var(--card-paper));
+      border-color: color-mix(in srgb, var(--card-accent) 42%, transparent);
+    }
+    .text-task-card .text-task-drag-handle:active { transform: none; background: var(--card-line); }
+    .text-task-card--editing .text-task-card-meta { flex: 0 1 auto; min-width: 1ch; }
+    .text-task-card--editing .task-number { max-width: 4rem; }
+    .text-task-card--editing .text-task-badge { flex: none; }
+    @container (max-width: 18.75rem) {
+      .text-task-card--editing .text-task-card-meta:has(.text-task-badge) .task-number { display: none; }
+      .text-task-card--editing .text-task-card-meta:has(.text-task-badge) { min-width: max-content; }
+    }
+    .text-task-card--mobile { --card-hit: 44px; --card-gutter: 12px; padding-block-start: 0; }
+    .text-task-card--contains-paint { contain: layout paint; }
+    .text-task-card.virtual-list-item { contain-intrinsic-size: auto 98px; }
+    .task-overview, .text-task-card-meta, .task-status, .text-task-drag-handle {
+      display: flex;
+      align-items: center;
+    }
+    .text-task-card-meta {
+      min-width: 0;
+      flex: 1;
+      gap: 7px;
+      min-height: var(--card-hit);
+      line-height: 1.35;
+      font-size: 12px;
+      color: var(--card-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .task-number, .text-task-created-date, .text-task-badge {
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .task-number { flex: 0 1 auto; max-width: 42%; font: 500 11px/1.4 ui-monospace, monospace; }
+    .task-status { flex: none; gap: 4px; color: var(--card-accent); font-weight: 500; }
+    .task-status svg { width: 13px; height: 13px; }
+    .task-status[data-state="completed"] { color: var(--card-done); }
+    .task-status[data-state="archived"] { color: var(--card-muted); }
+    .text-task-badge { padding: 1px 5px; border-radius: 4px; font-size: 11px; }
+    .text-task-created-date { margin-inline-start: auto; font-size: 11px; }
+    .text-task-drag-handle {
+      justify-content: center;
+      flex: 0 0 44px;
+      height: 44px;
+      margin-inline-end: -8px;
+      border-radius: 7px;
+      color: var(--card-muted);
+      touch-action: none;
+      cursor: grab;
+    }
+    .text-task-drag-handle:active { color: var(--card-accent); cursor: grabbing; }
+    .text-task-card-title, .text-task-card-excerpt {
+      display: -webkit-box;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      overflow-wrap: anywhere;
+      text-align: start;
+    }
+    .text-task-card-title {
+      width: 100%;
+      -webkit-line-clamp: 2;
+      line-height: 1.45;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--card-ink);
+    }
+    .text-task-card-excerpt {
+      margin-top: 3px;
+      -webkit-line-clamp: 1;
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--card-muted);
+    }
+    /* Rendered Markdown comes from innerHTML and has no Angular scope attribute. */
+    :host ::ng-deep .text-task-card-excerpt :is(p, li, span:not([data-todo-index])) {
+      color: inherit;
+      margin-block: 0;
+    }
+    .text-task-card--writing {
+      background: var(--card-paper);
+      border-color: color-mix(in srgb, var(--card-accent) 48%, transparent);
+      --card-marker: var(--card-accent);
+    }
+    .text-task-card--editing { border-color: var(--card-accent); padding-block-start: 6px; }
+    .text-task-card--parked { --card-marker: #d49a49; }
+    .text-task-card--dock-focused { border-color: #818cf8; --card-marker: #818cf8; }
+    .text-task-card--dragging { border: 1px dashed var(--card-accent); opacity: .45; }
+    .text-task-card .text-task-sidecar-trigger button { font-size: 11px; }
+    .text-task-card button:focus-visible { outline: 2px solid var(--card-accent); outline-offset: -2px; }
+    @media (hover: hover) and (pointer: fine) {
+      .virtual-list-item:hover { background: var(--card-paper); border-color: var(--card-accent); }
+      .text-task-drag-handle:hover { background: var(--card-line); }
+    }
     @media (prefers-reduced-motion: reduce) { .text-task-card { transition: none; } }
   `],
 })
@@ -237,7 +344,7 @@ export class TextTaskCardComponent implements OnDestroy, OnInit {
   task = input.required<Task>();
   /** Presentation only; mutation callbacks always keep the canonical task. */
   readonly displayTask = input<Task | null>(null);
-  readonly statusLabel = computed(() => this.task().status === 'completed' ? 'Completed' : this.task().status === 'archived' ? 'Archived' : 'Active');
+  readonly statusLabel = computed(() => this.task().status === 'completed' ? '已完成' : this.task().status === 'archived' ? '已归档' : '进行中');
   isMobile = input(false);
   isSelected = input(false);
   isDragging = input(false);
@@ -305,13 +412,14 @@ export class TextTaskCardComponent implements OnDestroy, OnInit {
 
   get cardClasses() {
     const selected = this.isSelected();
+    // 拖动中的选中卡片保留虚线拖动态，不被选中纸面样式盖住。
+    const writing = selected && !this.isDockFocused() && !this.isDragging();
     return {
       'virtual-list-item': !selected,
-      'p-3': !this.isMobile(),
-      'p-2': this.isMobile(),
-      'shadow-sm border-retro-muted/20': !selected && !this.isDragging(),
-      'text-task-card--writing': selected && !this.isDockFocused(),
-      'ring-2 ring-indigo-400/70 shadow-[0_0_0_1px_rgba(99,102,241,0.18),0_0_20px_rgba(99,102,241,0.16)]': this.isDockFocused(),
+      'text-task-card--writing': writing,
+      'text-task-card--editing': writing && !this.editorPreview(),
+      'text-task-card--dock-focused ring-2 ring-indigo-400/70 shadow-[0_0_0_1px_rgba(99,102,241,0.18),0_0_20px_rgba(99,102,241,0.16)]': this.isDockFocused(),
+      'text-task-card--dragging': this.isDragging(),
       'opacity-40 scale-98 border-2 border-retro-teal border-dashed bg-retro-teal/5': this.isDragging(),
     };
   }
@@ -516,11 +624,16 @@ export class TextTaskCardComponent implements OnDestroy, OnInit {
     return value.replace(/[^A-Za-z0-9_-]/g, '_');
   }
 
-  onCardClick(event: Event) {
+  private isReadingSelection(target: EventTarget | null): boolean {
+    const selection = window.getSelection();
+    return target instanceof Element && !!selection?.anchorNode && target.contains(selection.anchorNode);
+  }
+
+  onCardClick(event: Event, titleButton = false) {
     const currentTask = this.readTask();
     const targetElement = event.target instanceof Element ? event.target : null;
 
-    if (isInteractiveSelectionTarget(targetElement)) {
+    if (!titleButton && isInteractiveSelectionTarget(targetElement)) {
       event.stopPropagation();
       this.lastClickWasNonEdit = false;
       return;
@@ -534,17 +647,24 @@ export class TextTaskCardComponent implements OnDestroy, OnInit {
     }
 
     if (hasActiveTextSelection()) {
+      // Leave a reading selection intact when a drag ends on the card.
+      if (this.isReadingSelection(event.currentTarget)) {
+        event.stopPropagation();
+        this.lastClickWasNonEdit = false;
+        return;
+      }
       clearActiveTextSelection();
     }
 
-    // 已选中时，点击卡片内部（头部区域等）不应取消选中
-    // 取消选中通过点击卡片外空白区域（onContainerClick）或选择其他任务触发
+    // The card padding returns to reading without deselecting the task.
     if (this.isSelected()) {
+      this.taskEditor()?.returnToReading();
       event.stopPropagation();
       return;
     }
 
-    if (!this.isMobile()) {
+    // Native keyboard activation opens the title directly. Keep touch double-tap for scrolling.
+    if (!this.isMobile() || (titleButton && event instanceof MouseEvent && event.detail === 0)) {
       if (currentTask) {
         this.select.emit(currentTask);
       }

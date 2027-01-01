@@ -40,6 +40,19 @@ import type { CognitiveLoad, DockLane } from '../../../../models/parking-dock';
       animation: slideDown var(--pk-panel-enter) var(--pk-ease-enter);
     }
 
+    .dock-task-title-field input { font-weight: 600; }
+    .dock-task-parameters {
+      display: grid;
+      gap: 1rem;
+      grid-template-columns: minmax(0,1fr);
+    }
+    .new-task-form .dock-task-details { grid-template-columns: repeat(2, minmax(0,1fr)); }
+    @container dock-task-form (min-width: 32rem) {
+      .dock-task-parameters { grid-template-columns: 1.2fr 1fr; }
+    }
+    .new-task-form .dock-task-detail-field { width: 100%; }
+    .dock-task-parameters > .dock-task-select-row, .dock-task-parameters > .dock-task-details { gap: .75rem; }
+    .new-task-form .dock-task-select-field > select.nf-outlined-field-control { padding-right: .25rem !important; }
     .dock-task-title-field {
       --nf-field-min-height: 2.5rem;
       --nf-field-padding: .5rem .75rem;
@@ -144,14 +157,12 @@ import type { CognitiveLoad, DockLane } from '../../../../models/parking-dock';
       box-shadow: none;
     }
 
-    @container dock-task-form (min-width: 26rem) {
-      .dock-task-details {
-        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.4fr);
-      }
-
-      .dock-task-detail-field {
-        grid-column: auto;
-      }
+    @container dock-task-form (width < 18rem) {
+      .dock-task-parameters .dock-task-select-row { grid-template-columns: minmax(0, 1fr); }
+      .dock-task-parameters .dock-task-details { gap: .5rem; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .new-task-form { animation: none; }
     }
 
     @keyframes slideDown {
@@ -183,76 +194,79 @@ import type { CognitiveLoad, DockLane } from '../../../../models/parking-dock';
           data-testid="dock-v3-task-title-input"
           [ngModel]="taskTitle"
           (ngModelChange)="taskTitleChange.emit($event)"
-          (keydown.enter)="createTask.emit()"
+          (keydown.enter)="submitFromTitle($event)"
           class="nf-outlined-field-control dock-task-title-input"
           aria-label="任务名称" />
       </label>
 
-      <div class="dock-task-select-row">
-        <label class="nf-outlined-field nf-outlined-field--compact dock-task-select-field">
-          <span class="nf-outlined-field-label">分区</span>
-          <select
-            data-testid="dock-v3-task-lane-select"
-            [ngModel]="taskLane"
-            (ngModelChange)="taskLaneChange.emit($event)"
-            class="nf-outlined-field-control"
-            aria-label="任务分区">
-            <option value="backup">备选区</option>
-            <option value="combo-select">组合选择区</option>
-          </select>
-        </label>
+      <label class="nf-outlined-field nf-outlined-field--compact dock-task-detail-field">
+        <span class="nf-outlined-field-label">任务详情（可选）</span>
+        <input
+          type="text"
+          data-testid="dock-v3-task-detail-input"
+          [ngModel]="taskDetail"
+          (ngModelChange)="taskDetailChange.emit($event)"
+          class="nf-outlined-field-control"
+          aria-label="任务详情（可选）" />
+      </label>
 
-        <label class="nf-outlined-field nf-outlined-field--compact dock-task-select-field">
-          <span class="nf-outlined-field-label">负荷</span>
-          <select
-            data-testid="dock-v3-task-load-select"
-            [ngModel]="taskLoad"
-            (ngModelChange)="taskLoadChange.emit($event)"
-            class="nf-outlined-field-control"
-            aria-label="认知负荷">
-            <option value="low">低负荷</option>
-            <option value="high">高负荷</option>
-          </select>
-        </label>
-      </div>
+      <div class="dock-task-parameters">
+        <div class="dock-task-select-row">
+          <label class="nf-outlined-field nf-outlined-field--compact dock-task-select-field">
+            <span class="nf-outlined-field-label">分区</span>
+            <select
+              data-testid="dock-v3-task-lane-select"
+              [ngModel]="taskLane"
+              (ngModelChange)="taskLaneChange.emit($event)"
+              class="nf-outlined-field-control"
+              aria-label="任务分区">
+              <option value="backup">备选区</option>
+              <option value="combo-select">组合选择区</option>
+            </select>
+          </label>
 
-      <div class="dock-task-details">
-        <label class="nf-outlined-field nf-outlined-field--compact dock-number-field">
-          <span class="nf-outlined-field-label">预计</span>
-          <input
-            type="number"
-            data-testid="dock-v3-expected-input"
-            [ngModel]="expectedMinutes"
-            (ngModelChange)="expectedMinutesChange.emit($event)"
-            min="1"
-            class="nf-outlined-field-control dock-number-input"
-            aria-label="预计分钟" />
-          <span class="dock-number-unit" aria-hidden="true">分钟</span>
-        </label>
+          <label class="nf-outlined-field nf-outlined-field--compact dock-task-select-field">
+            <span class="nf-outlined-field-label">负荷</span>
+            <select
+              data-testid="dock-v3-task-load-select"
+              [ngModel]="taskLoad"
+              (ngModelChange)="taskLoadChange.emit($event)"
+              class="nf-outlined-field-control"
+              aria-label="认知负荷">
+              <option value="low">低负荷</option>
+              <option value="high">高负荷</option>
+            </select>
+          </label>
+        </div>
 
-        <label class="nf-outlined-field nf-outlined-field--compact dock-number-field">
-          <span class="nf-outlined-field-label">等待</span>
-          <input
-            type="number"
-            data-testid="dock-v3-wait-input"
-            [ngModel]="waitMinutes"
-            (ngModelChange)="waitMinutesChange.emit($event)"
-            min="1"
-            class="nf-outlined-field-control dock-number-input"
-            aria-label="等待分钟" />
-          <span class="dock-number-unit" aria-hidden="true">分钟</span>
-        </label>
+        <div class="dock-task-details">
+          <label class="nf-outlined-field nf-outlined-field--compact dock-number-field">
+            <span class="nf-outlined-field-label">预计</span>
+            <input
+              type="number" inputmode="numeric"
+              data-testid="dock-v3-expected-input"
+              [ngModel]="expectedMinutes"
+              (ngModelChange)="expectedMinutesChange.emit($event)"
+              min="1"
+              class="nf-outlined-field-control dock-number-input"
+              aria-label="预计分钟" />
+            <span class="dock-number-unit" aria-hidden="true">分钟</span>
+          </label>
 
-        <label class="nf-outlined-field nf-outlined-field--compact dock-task-detail-field">
-          <span class="nf-outlined-field-label">任务详情（可选）</span>
-          <input
-            type="text"
-            data-testid="dock-v3-task-detail-input"
-            [ngModel]="taskDetail"
-            (ngModelChange)="taskDetailChange.emit($event)"
-            class="nf-outlined-field-control"
-            aria-label="任务详情（可选）" />
-        </label>
+          <label class="nf-outlined-field nf-outlined-field--compact dock-number-field">
+            <span class="nf-outlined-field-label">等待</span>
+            <input
+              type="number" inputmode="numeric"
+              data-testid="dock-v3-wait-input"
+              [ngModel]="waitMinutes"
+              (ngModelChange)="waitMinutesChange.emit($event)"
+              min="1"
+              class="nf-outlined-field-control dock-number-input"
+              aria-label="等待分钟" />
+            <span class="dock-number-unit" aria-hidden="true">分钟</span>
+          </label>
+
+        </div>
       </div>
 
       <div class="dock-task-footer">
@@ -269,6 +283,13 @@ import type { CognitiveLoad, DockLane } from '../../../../models/parking-dock';
   `,
 })
 export class DockInlineTaskFormComponent {
+  submitFromTitle(event: KeyboardEvent): void {
+    if (event.isComposing || event.keyCode === 229 || event.repeat || this.createPending ||
+        !this.createEnabled || !this.taskTitle.trim()) return;
+    event.preventDefault();
+    this.createTask.emit();
+  }
+
   @Input() taskTitle = '';
   @Input() taskLane: DockLane = 'backup';
   @Input() taskLoad: CognitiveLoad = 'low';

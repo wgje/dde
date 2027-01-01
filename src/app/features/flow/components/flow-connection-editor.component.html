@@ -5,7 +5,7 @@
     [style.left.px]="clampedPosition().x"
     [style.top.px]="clampedPosition().y">
     <div
-      class="flow-connection-card shadow-xl border overflow-hidden w-52 max-w-[calc(100vw-1.5rem)]"
+      class="flow-connection-card shadow-xl border overflow-hidden"
       (click)="$event.stopPropagation()">
       <!-- 可拖动标题栏 - 整个标题栏都可拖动 -->
       <div
@@ -46,6 +46,7 @@
           <!-- 预览/编辑模式切换按钮（仅跨树连接显示） -->
           @if (!isParentChildLink() && !readOnly()) {
             <button
+              [attr.aria-pressed]="isEditMode()" [attr.aria-label]="isEditMode() ? '返回关联预览' : '编辑关联'"
               (click)="toggleEditMode(); $event.stopPropagation()"
               class="ml-auto text-[8px] px-1 py-0.5 rounded transition-colors"
               [ngClass]="{
@@ -121,7 +122,7 @@
                   (ngModelChange)="onTitleChange($event)"
                   (compositionstart)="onCompositionStart('title')"
                   (compositionend)="onCompositionEnd('title', $any($event.target).value)"
-                  (keydown.escape)="exitEditMode()"
+                  (keydown.escape)="onFieldEscape($event)"
                   (blur)="onInputBlur($event)"
                   spellcheck="false"
                   class="nf-outlined-field-control w-full"
@@ -137,21 +138,20 @@
                   (ngModelChange)="onDescriptionChange($event)"
                   (compositionstart)="onCompositionStart('description')"
                   (compositionend)="onCompositionEnd('description', $any($event.target).value)"
-                  (keydown.escape)="exitEditMode()"
+                  (keydown.escape)="onFieldEscape($event)"
                   (blur)="onInputBlur($event)"
                   (mousedown)="isSelecting = true"
                   (mouseup)="isSelecting = false"
                   spellcheck="false"
                   class="nf-outlined-field-control w-full resize-none"
                   placeholder="输入详细描述（支持 Markdown）..."
-                  [style.min-height.px]="48"
-                  [style.max-height.px]="100"></textarea>
+                  rows="3"></textarea>
               </label>
             </div>
           } @else {
             <!-- 预览模式 -->
             <div
-              class="text-[11px] text-stone-600 dark:text-stone-300 min-h-[48px] px-1.5 py-1 rounded border border-transparent transition-colors max-h-28 overflow-y-auto"
+              class="flow-link-reading text-[11px] text-stone-600 dark:text-stone-300 min-h-[48px] px-1.5 py-1 rounded border border-transparent transition-colors max-h-28 overflow-y-auto"
               [ngClass]="readOnly()
                 ? 'cursor-default'
                 : 'cursor-pointer hover:border-stone-200 dark:hover:border-stone-700'"

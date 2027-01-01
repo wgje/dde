@@ -16,6 +16,28 @@ export interface TextTaskEditorAttentionSpecContext {
 export function registerTextTaskEditorAttentionSpecs(
   context: TextTaskEditorAttentionSpecContext,
 ): void {
+  it('keeps an attention save error next to the affected field without opening the link editor', async () => {
+    context.updateTaskAttentionItems.mockResolvedValueOnce(false);
+    context.render();
+    const fixture = context.getFixture();
+    fixture.componentInstance.isPreview.set(false);
+    fixture.detectChanges();
+    (fixture.nativeElement.querySelector('[data-testid="task-attention-add"]') as HTMLButtonElement).click();
+    fixture.detectChanges();
+    const input = fixture.nativeElement.querySelector('[data-testid="task-attention-input"]') as HTMLInputElement;
+    input.value = '接口字段未冻结';
+    input.dispatchEvent(new Event('input'));
+    await fixture.whenStable();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    fixture.detectChanges();
+
+    const error = fixture.nativeElement.querySelector('[data-testid="task-attention-save-error"]') as HTMLElement | null;
+    expect(error).not.toBeNull();
+    expect(error?.closest('[data-testid="task-attention-editor"]')).not.toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid="task-link-add"]')?.getAttribute('aria-expanded')).toBe('false');
+    expect(fixture.nativeElement.querySelector('[data-plan-field="expected"]')).not.toBeNull();
+  });
+
   it('should persist editable attention lines through task adapter', () => {
     context.render({
       attentionMeta: {

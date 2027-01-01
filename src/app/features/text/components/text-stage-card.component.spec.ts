@@ -161,7 +161,9 @@ describe('TextStageCardComponent', () => {
 
     expect(template).toContain('overflow-y-auto');
     expect(template).toContain('max-h-[60vh]');
-    expect(template).toContain('max-h-[40vh]');
+    expect(template).not.toContain('max-h-[40vh]');
+    expect(styles).toMatch(/\.text-stage-card\.w-full \.task-stack\s*\{[^}]*overflow: visible;[^}]*scrollbar-gutter: auto/);
+    expect(styles).toContain('.task-stack::-webkit-scrollbar { width: 3px; }');
     expect(styles).toContain('overscroll-behavior-y: auto');
     expect(styles).toContain('-webkit-overflow-scrolling: touch');
     expect(styles).toContain('scrollbar-gutter: stable');

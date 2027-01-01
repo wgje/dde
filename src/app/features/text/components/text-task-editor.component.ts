@@ -1,4 +1,4 @@
-import { Component, Injector, afterNextRender, inject, input, output, signal, computed, ChangeDetectionStrategy, ChangeDetectorRef, ElementRef, HostListener, effect, OnDestroy, viewChild, viewChildren } from '@angular/core';
+import { Component, Injector, afterNextRender, afterRenderEffect, inject, input, output, signal, computed, ChangeDetectionStrategy, ChangeDetectorRef, ElementRef, HostListener, effect, OnDestroy, viewChild, viewChildren } from '@angular/core';
 import { CommonModule } from '@angular/common';
 import { TaskOperationAdapterService } from '../../../../services/task-operation-adapter.service';
 import { ChangeTrackerService } from '../../../../services/change-tracker.service';
@@ -10,7 +10,6 @@ import { ToastService } from '../../../../services/toast.service';
 import { Task, Attachment, type TaskAttentionDraftItem } from '../../../../models';
 import { SafeMarkdownPipe } from '../../../shared/pipes/safe-markdown.pipe';
 import { TextTaskConnectionsComponent } from './text-task-connections.component';
-import { clearActiveTextSelection, hasActiveTextSelection, isInteractiveSelectionTarget } from '../../../../utils/text-selection';
 import { KnowledgeAnchorComponent } from '../../../shared/components/knowledge-anchor/knowledge-anchor.component';
 import { parseOptionalMinutes } from '../../parking/utils/dock-format';
 import {
@@ -119,6 +118,14 @@ export class TextTaskEditorComponent implements OnDestroy {
   private readonly contentInputRef = viewChild<ElementRef<HTMLTextAreaElement>>('contentInput');
   private readonly attentionInputRefs = viewChildren<ElementRef<HTMLInputElement>>('attentionInput');
   readonly isMoreActionsOpen = signal(false);
+  protected readonly linkInputOpen = signal(false);
+  protected readonly taskStates = [
+    { value: 'active', label: '进行中' },
+    { value: 'completed', label: '已完成' },
+  ] as const;
+  protected readonly statusPending = signal(false);
+  protected readonly statusFailed = signal(false);
+  protected readonly confirmUnpark = signal(false);
   private moreActionsTaskId: string | null = null;
 
   // ========== Split-Brain 本地状态==========
@@ -126,9 +133,11 @@ export class TextTaskEditorComponent implements OnDestroy {
   protected readonly localTitle = signal('');
   /** 本地内容（与 Store 解耦，仅在非聚焦时同步）*/
   protected readonly localContent = signal('');
-  protected readonly previewTitle = computed(() => this.localTitle().trim() || 'Untitled task');
+  protected readonly previewTitle = computed(() => this.localTitle().trim() || '未命名任务');
   protected readonly hasPreviewContent = computed(() => this.localContent().trim().length > 0);
   protected readonly quickTodoSavePending = signal(false);
+  protected readonly quickTodoDraft = signal('');
+  private composingAuxiliary = false;
   private readonly sidecarDraft = new TextTaskEditorSidecarDraftController();
   private readonly draftPersistence = new TextTaskEditorDraftPersistenceController({
     storage: inject(TEXT_TASK_EDITOR_DRAFT_STORAGE),
@@ -169,7 +178,8 @@ export class TextTaskEditorComponent implements OnDestroy {
   private textOwner: TextTaskEditorDraftOwner | null = null;
   private isRetiringTextOwner = false;
   private unregisterProjectRetirement = () => {};
-  private readonly focusController = new TextTaskEditorFocusController({
+  protected readonly focusController = new TextTaskEditorFocusController({
+    returnToReading: focus => this.returnToReading(focus),
     elementRef: this.elementRef,
     taskId: () => this.task().id,
   });
@@ -182,13 +192,13 @@ export class TextTaskEditorComponent implements OnDestroy {
   private unlockTimers: Map<string, ReturnType<typeof setTimeout>> = new Map();
   private lastConsumedReplay: UndoAppliedReplay | null = this.undoService.appliedReplay();
 
-  /** 标记是否正在进行文本选择操作 */
-  isSelecting = false;
-
   constructor() {
     // Split-Brain 核心逻辑：仅在输入框非聚焦时从 Store 同步到本地
     // 这样可避免用户输入时被远程更新覆盖
     try {
+      afterRenderEffect({ write: () => {
+        if (this.isPreview() && this.localContent()) this.focusController.prepareReadingTodos();
+      } });
       effect(() => {
         this.draftPersistence.observeUserId(this.userId());
         const task = this.task();
@@ -196,6 +206,9 @@ export class TextTaskEditorComponent implements OnDestroy {
           if (this.moreActionsTaskId !== task.id) {
             this.moreActionsTaskId = task.id;
             this.isMoreActionsOpen.set(false);
+            this.linkInputOpen.set(false);
+            this.quickTodoDraft.set('');
+            this.focusController.cancelPreviewPull();
           }
           this.refreshTextOwner(task.id);
           this.syncLocalDraftFromTask(
@@ -351,9 +364,12 @@ export class TextTaskEditorComponent implements OnDestroy {
     const owner = this.projectState.captureActiveProjectOwner();
     const current = this.textOwner;
     if (owner.projectId !== this.resolveProjectId()) {
+      this.resetStatusControls();
       this.textOwner = null;
     } else if (!current || current.projectId !== owner.projectId
       || current.generation !== owner.generation || current.taskId !== taskId) {
+      this.resetStatusControls();
+      this.quickTodoDraft.set('');
       this.textOwner = { ...owner, taskId };
     }
   }
@@ -381,51 +397,44 @@ export class TextTaskEditorComponent implements OnDestroy {
     }, 10000));
   }
 
-  /**
-   * 监听 document 点击事件
-   * 注意：任务卡片内的点击由 text-task-card 处理
-   * 这里只处理点击到组件完全外部的情况（如页面其他区域）
-   */
+  @HostListener('document:pointerdown', ['$event'])
+  rememberSelection(event: PointerEvent): void {
+    this.focusController.rememberSelection(event, this.isPreview());
+  }
+
+  @HostListener('document:pointerup')
+  @HostListener('document:pointercancel')
+  endSelection(): void { this.focusController.endSelection(); }
+
   @HostListener('document:click', ['$event'])
-  onDocumentClick(event: MouseEvent) {
-    if (this.focusController.consumeSuppressedDocumentClick()) {
-      return;
+  onDocumentClick(event: MouseEvent): void {
+    if (this.focusController.shouldReturnOnClick(event, this.isComposing())) this.returnToReading();
+  }
+
+  @HostListener('compositionstart')
+  onEditorCompositionStart(): void { this.composingAuxiliary = true; }
+
+  @HostListener('compositionend')
+  onEditorCompositionEnd(): void { this.composingAuxiliary = false; }
+
+  private isComposing(): boolean {
+    return this.composingAuxiliary || this.composingState.title || this.composingState.content;
+  }
+
+  onEditorEscape(event: KeyboardEvent): void {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || this.isComposing()) return;
+    if (this.linkInputOpen() && this.focusController.dismissLinkInput(event)) this.toggleLinkInput();
+    else if (this.focusController.acceptsEscape(event)) {
+      if (this.confirmUnpark() || this.isMoreActionsOpen()) this.closeMoreActions(event);
+      else if (!this.isPreview() && this.focusController.dismissSelectionFirst(event)) this.returnToReading(true);
     }
+  }
 
-    const isInteractiveTarget = isInteractiveSelectionTarget(event.target);
-    const clickedInside = this.focusController.isEventInsideEditor(event);
-    const clickedInTaskCard = this.focusController.isEventInsideCurrentTaskCard(event);
-
-    // 拖拽选择过程中不打断浏览器原生选区行为。
-    if (this.isSelecting) return;
-
-    if (hasActiveTextSelection()) {
-      if (clickedInside) {
-        return;
-      }
-
-      clearActiveTextSelection();
-      clearTextTaskEditorContinuity();
-      this.lastFocusedField = null;
-      if (!isInteractiveTarget) {
-        return;
-      }
-    }
-
-    // 如果已经是预览模式，无需处理
-    if (this.isPreview()) return;
-
-    // 如果点击在编辑器内部，不做任何处理（允许正常编辑与文本选择）
-    if (clickedInside) return;
-
-    if (!clickedInTaskCard) {
-      // 点击完全在任务卡片外，切换到预览模式；显式操作不得触发自动回焦
-      clearTextTaskEditorContinuity();
-      this.lastFocusedField = null;
-      this.isPreview.set(true);
-      this.previewModeChange.emit(true);
-    }
-    // 如果点击在任务卡片内但编辑器外（如卡片头部），由 text-task-card 处理
+  returnToReading(restoreFocus = false): void {
+    if (this.isPreview() || this.isComposing()) return;
+    this.focusController.blurActiveField();
+    this.setPreviewMode();
+    if (restoreFocus) this.focusController.restoreTitleFocus(this.injector, () => this.isComponentLive && this.isPreview());
   }
 
   ngOnInit() {
@@ -447,12 +456,81 @@ export class TextTaskEditorComponent implements OnDestroy {
     this.scheduleContinuityRestore();
   }
 
+  private resetStatusControls(): void {
+    this.composingAuxiliary = false;
+    this.confirmUnpark.set(false);
+    this.statusPending.set(false);
+    this.statusFailed.set(false);
+  }
+
+  private currentStatusTask(task: Task): Task | null {
+    const current = this.projectState.getTask(task.id);
+    if (!current || current.id !== task.id || current.deletedAt || current.status !== task.status) return null;
+    return current.status === 'active' || current.status === 'completed' ? current : null;
+  }
+
+  async chooseStatus(next: 'active' | 'completed', confirmed = false): Promise<void> {
+    if (this.isPreview() || this.statusPending() || this.isComposing()) return;
+    const task = this.task();
+    const owner = this.captureTextOwner(task.id);
+    const current = this.currentStatusTask(task);
+    if (!owner || !current) {
+      this.confirmUnpark.set(false);
+      this.statusFailed.set(true);
+      return;
+    }
+    if (next === current.status) {
+      this.confirmUnpark.set(false);
+      return;
+    }
+    if (confirmed && !this.confirmUnpark()) return;
+    if (next === 'completed' && current.parkingMeta?.state === 'parked' && !confirmed) {
+      this.confirmUnpark.set(true);
+      this.statusFailed.set(false);
+      return;
+    }
+
+    this.confirmUnpark.set(false);
+    this.statusFailed.set(false);
+    this.statusPending.set(true);
+    let saved = false;
+    try {
+      saved = await this.taskOpsAdapter.updateTaskStatus(task.id, next, owner.projectId);
+    } catch {
+      // The pressed state always follows the authoritative task, including after a failed save.
+    } finally {
+      if (this.isComponentLive && this.isTextOwnerCurrent(owner)) {
+        this.statusPending.set(false);
+        this.statusFailed.set(!saved);
+      }
+    }
+  }
+
+  editPlan(field: 'expected' | 'wait' | 'load', event: MouseEvent): void {
+    if (!this.isPreview() || this.isComposing() || this.focusController.keepReadingSelection(event)) return;
+    this.isPreview.set(false);
+    this.previewModeChange.emit(false);
+    this.focusController.focusAfterRender(this.injector, '[data-plan-field="' + field + '"]');
+  }
+
+  toggleLinkInput(): void {
+    if (this.isComposing()) return;
+    this.focusController.toggleLinkInput(this.injector, this.linkInputOpen);
+  }
+
   toggleMoreActions(event: Event): void {
     event.stopPropagation();
     this.isMoreActionsOpen.update(open => !open);
   }
 
   closeMoreActions(event?: Event): void {
+    if (this.confirmUnpark()) {
+      this.confirmUnpark.set(false);
+      event?.stopPropagation();
+      event?.preventDefault();
+      this.elementRef.nativeElement.querySelector<HTMLButtonElement>('[data-task-state="completed"]')?.focus();
+      return;
+    }
     if (!this.isMoreActionsOpen()) return;
     event?.stopPropagation();
     event?.preventDefault();
@@ -472,20 +550,17 @@ export class TextTaskEditorComponent implements OnDestroy {
     }
   }
 
-  togglePreview() {
-    const newValue = !this.isPreview();
-    this.isPreview.set(newValue);
-    this.previewModeChange.emit(newValue);
-    if (newValue) {
-      clearTextTaskEditorContinuity();
-      this.lastFocusedField = null;
-      this.focusController.clearFocusRequestTimer();
-    }
+  togglePreview(): void {
+    if (this.isPreview()) this.enterEditMode('content');
+    else this.setPreviewMode();
   }
 
   enterEditMode(field: 'title' | 'content', triggerEvent?: Event) {
+    if (field === 'title' && triggerEvent instanceof MouseEvent && triggerEvent.detail > 0 &&
+        this.focusController.keepReadingSelection(triggerEvent)) return;
     if (this.isPreview()) {
       this.focusController.armOutsideClickGuard(triggerEvent);
+      this.confirmUnpark.set(false);
       this.isPreview.set(false);
       this.previewModeChange.emit(false);
     }
@@ -493,20 +568,15 @@ export class TextTaskEditorComponent implements OnDestroy {
     this.focusController.focusEditorField(field);
   }
 
-  onPreviewToggleButtonClick(event: Event) {
-    event.stopPropagation();
-    if (this.isPreview()) {
-      this.enterEditMode('content', event);
-      return;
-    }
-    this.togglePreview();
-  }
-
   /**
    * 外部调用：强制切换到预览模式
    */
   setPreviewMode() {
     if (!this.isPreview()) {
+      this.focusController.cancelPreviewPull();
+      this.linkInputOpen.set(false);
+      this.confirmUnpark.set(false);
+      this.isMoreActionsOpen.set(false);
       clearTextTaskEditorContinuity();
       this.lastFocusedField = null;
       this.isPreview.set(true);
@@ -521,30 +591,17 @@ export class TextTaskEditorComponent implements OnDestroy {
    */
   onInputFocus(field: 'title' | 'content' | 'todo') {
     this.uiState.markEditing();
-    if (field !== 'todo') {
-      this.lastFocusedField = field;
-      this.captureEditorContinuity();
+    if (field === 'todo') return;
+    this.lastFocusedField = field;
+    this.captureEditorContinuity();
+    if (field === 'title') this.isTitleFocused = true;
+    else this.isContentFocused = true;
+    const timer = this.unlockTimers.get(field);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      this.unlockTimers.delete(field);
     }
-
-    if (field === 'title') {
-      this.isTitleFocused = true;
-      // 清除可能存在的解锁定时器（显式 undefined 判断：handle 0 也要清理）
-      const existingTimer = this.unlockTimers.get('title');
-      if (existingTimer !== undefined) {
-        clearTimeout(existingTimer);
-        this.unlockTimers.delete('title');
-      }
-      this.lockTaskFields(this.task().id, ['title']);
-    } else if (field === 'content') {
-      this.isContentFocused = true;
-      const existingTimer = this.unlockTimers.get('content');
-      if (existingTimer !== undefined) {
-        clearTimeout(existingTimer);
-        this.unlockTimers.delete('content');
-      }
-      this.lockTaskFields(this.task().id, ['content']);
-    }
-    // todo 字段不需要锁定（不会被远程更新覆盖）
+    this.lockTaskFields(this.task().id, [field]);
   }
 
   /**
@@ -554,11 +611,8 @@ export class TextTaskEditorComponent implements OnDestroy {
    * 3. 延迟后解锁字段（等待同步完成，防止回声覆盖）
    */
   onInputBlur(field: 'title' | 'content' | 'todo') {
-    // 延迟清除选择标记
-    setTimeout(() => {
-      this.isSelecting = false;
-    }, 100);
-    if (field !== 'todo' && this.resolveEditorField(field)?.isConnected) {
+    this.focusController.endSelection();
+    if (field !== 'todo' && this.focusController.resolveEditorFieldElement(field)?.isConnected) {
       // 用户主动移开焦点时失效；节点被卸载时保留编辑意图供被动重挂载恢复。
       this.lastFocusedField = null;
       clearTextTaskEditorContinuity();
@@ -601,7 +655,7 @@ export class TextTaskEditorComponent implements OnDestroy {
 
   /**
    * 标题输入处理
-   * 仅更新本地状态，blur 时才提交到 Store
+   * 即时更新本地草稿，输入法组字期间暂缓提交
    */
   onTitleInput(value: string) {
     this.localTitle.set(value);
@@ -612,7 +666,7 @@ export class TextTaskEditorComponent implements OnDestroy {
 
   /**
    * 内容输入处理
-   * 仅更新本地状态，blur 时才提交到 Store
+   * 即时更新本地草稿，输入法组字期间暂缓提交
    */
   onContentInput(value: string) {
     this.localContent.set(value);
@@ -683,6 +737,7 @@ export class TextTaskEditorComponent implements OnDestroy {
 
   addAttentionRow(): void {
     this.sidecarDraft.addAttentionRowLocal();
+    this.focusController.focusAfterRender(this.injector, '.text-task-attention-row:last-child input');
   }
 
   toggleAttentionRowsExpanded(): void {
@@ -757,11 +812,36 @@ export class TextTaskEditorComponent implements OnDestroy {
    * 点击待办 checkbox 时切换完成状态；点击其他区域进入编辑模式
    */
   async onPreviewClick(event: MouseEvent): Promise<void> {
-    await this.previewController.onPreviewClick(event);
+    await this.focusController.activateReadingItem(event, () => this.previewController.onPreviewClick(event), this.injector);
+  }
+
+  /**
+   * 待办追加前让正文先落盘：等待进行中的正文保存，再保存正文框里仍未落盘的可见编辑。
+   * 没有待保存正文时同步返回 true；任何一步失败或正在输入法组字时返回 false（fail-closed）。
+   */
+  private settleContentBeforeAppend(taskId: string): true | Promise<boolean> {
+    const visible = () => this.contentInputRef()?.nativeElement.value ?? this.localContent();
+    const stored = () => this.projectState.getTask(taskId)?.content ?? this.task().content ?? '';
+    if (!this.draftPersistence.hasPendingTextSubmission('content') && visible() === stored()) return true;
+    return (async () => {
+      if (!(await this.draftPersistence.awaitLatestTextSubmission('content'))) return false;
+      if (!this.isComponentLive || this.task().id !== taskId) return false;
+      const current = visible();
+      if (current === stored()) return true;
+      if (this.composingState.content) return false;
+      this.localContent.set(current);
+      return this.submitTaskContent(taskId, current);
+    })();
+  }
+
+  onQuickTodoEnter(event: KeyboardEvent, input: HTMLInputElement): void {
+    if (this.isComposing() || event.isComposing || event.keyCode === 229 || event.repeat) return;
+    event.preventDefault();
+    void this.addQuickTodo(input);
   }
 
   async addQuickTodo(inputElement: HTMLInputElement): Promise<boolean> {
-    if (this.quickTodoSavePending()) return false;
+    if (this.quickTodoSavePending() || this.composingAuxiliary) return false;
 
     const submittedValue = inputElement.value;
     const text = submittedValue.trim();
@@ -770,16 +850,26 @@ export class TextTaskEditorComponent implements OnDestroy {
     const taskId = this.task().id;
     this.quickTodoSavePending.set(true);
     try {
+      // 待办追加在 Store 正文末尾：先把正文框里可见但尚未落盘的编辑存下来，
+      // 否则追加会基于旧正文，随后的正文保存又会把新待办覆盖掉。
+      const settled = this.settleContentBeforeAppend(taskId);
+      if (settled !== true && !(await settled)) return false;
+
       const saved = await this.taskOpsAdapter.addTodoItem(taskId, text);
       if (!saved) return false;
 
-      if (
-        this.isComponentLive &&
-        this.task().id === taskId &&
-        inputElement.value === submittedValue
-      ) {
-        inputElement.value = '';
-        inputElement.focus();
+      if (this.isComponentLive && this.task().id === taskId) {
+        // 正文框失焦后仍锁定 10s，Store→本地同步被跳过；这里直接把追加后的正文回填，
+        // 让 markdown 待办立即出现在正文里，后续正文编辑也基于包含待办的版本。
+        const storedContent = this.projectState.getTask(taskId)?.content ?? this.task().content ?? '';
+        this.draftPersistence.syncTextField('content', taskId, storedContent, next => this.localContent.set(next));
+        this.cdr.markForCheck();
+        if (inputElement.value === submittedValue) {
+          inputElement.value = '';
+          if (this.quickTodoDraft() === submittedValue) this.quickTodoDraft.set('');
+          // A disconnected control cannot take focus or steal it from the reading view.
+          inputElement.focus();
+        }
       }
       return true;
     } catch {
@@ -833,17 +923,12 @@ export class TextTaskEditorComponent implements OnDestroy {
         const session = peekTextTaskEditorContinuity(identity);
         if (!session) return;
 
-        const active = document.activeElement as HTMLElement | null;
-        const ownsActive = !!active && (active === this.elementRef.nativeElement
-          || this.elementRef.nativeElement.contains(active));
-        const noDeliberateFocus = !active || active === document.body
-          || active === document.documentElement || ownsActive;
-        if (!noDeliberateFocus) {
+        if (!this.focusController.canRestoreFocus()) {
           clearTextTaskEditorContinuity();
           return;
         }
 
-        const input = this.resolveEditorField(session.field);
+        const input = this.focusController.resolveEditorFieldElement(session.field);
         if (!input) {
           clearTextTaskEditorContinuity();
           return;
@@ -864,8 +949,8 @@ export class TextTaskEditorComponent implements OnDestroy {
   private captureEditorContinuity(): void {
     if (this.isPreview()) return;
     const active = document.activeElement as HTMLElement | null;
-    const titleEl = this.resolveEditorField('title');
-    const contentEl = this.resolveEditorField('content');
+    const titleEl = this.focusController.resolveEditorFieldElement('title');
+    const contentEl = this.focusController.resolveEditorFieldElement('content');
     const field: TextTaskEditorContinuityField | null = active === titleEl
       ? 'title'
       : active === contentEl
@@ -892,13 +977,6 @@ export class TextTaskEditorComponent implements OnDestroy {
       ownerGeneration: owner.generation,
       taskId: this.task().id,
     };
-  }
-
-  private resolveEditorField(field: 'title' | 'content'): HTMLInputElement | HTMLTextAreaElement | null {
-    const selector = field === 'title'
-      ? '[data-testid="task-title-input"]'
-      : '[data-testid="task-content-editor"]';
-    return this.elementRef.nativeElement.querySelector<HTMLInputElement | HTMLTextAreaElement>(selector);
   }
 
   previewImage(attachment: Attachment) {

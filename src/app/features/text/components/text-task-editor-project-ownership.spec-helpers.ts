@@ -53,7 +53,7 @@ export function createTextTaskEditorProjectStateHarness() {
       return () => listeners.delete(listener);
     }),
     compressDisplayId: vi.fn((displayId: string) => displayId),
-    getTask: vi.fn(() => null),
+    getTask: vi.fn<(id: string) => Task | null>(() => null),
   };
   const reset = (): void => {
     activeProjectId = 'project-a';
