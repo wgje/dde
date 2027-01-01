@@ -206,35 +206,63 @@ export function registerDockCloudSyncLifecycleSpecs(context: DockCloudSyncLifecy
       return { service, callbacks, local };
     }
 
-    it.each(['archived', 'still-pending', 'local-edit', 'different-operation'])(
+    it.each(['archived', 'non-newer-row', 'immediate', 'immediate-wrong-id', 'immediate-stale-owner', 'immediate-view-only', 'immediate-edit', 'immediate-ended', 'immediate-noop', 'immediate-persist-failed', 'immediate-during-save', 'still-pending', 'local-edit', 'different-operation'])(
       'only adopts the verified cloud snapshot after resolving the exact local operation (%s)', async scenario => {
         const op = crypto.randomUUID();
         mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(op);
+        let live: DockSnapshot | undefined;
         const { service, callbacks, local } = start();
+        if (scenario === 'immediate-ended') {
+          local.focusMode = false;
+          local.session.focusSessionEndedAt = Date.parse(local.savedAt);
+          mockSnapshotPersistence.getRestoredQueueOperation.mockReturnValueOnce(op);
+          service.seedFocusModeBaseline('user-1', local);
+        }
+        callbacks.exportSnapshot = () => live ?? local;
+        if (scenario !== 'immediate-noop') vi.mocked(callbacks.restoreSnapshot).mockImplementation(next => { live = next; });
         const remoteRevision = '2026-12-25T14:13:09.000001+00:00';
         const remote = { ...local, savedAt: '2026-12-25T14:13:06Z', session: {
           ...local.session, focusSessionBaseUpdatedAt: remoteRevision, mainTaskId: 'widget-wait-successor',
         } };
-        const payload = { sourceUserId: 'user-1', record: { id: sessionId, userId: 'user-1', snapshot: local } };
-        mockQueueBackup.readFocusConflictArchiveRecordForOwner.mockResolvedValueOnce({ ownerUserId: 'user-1', archives: [{
+        const payload = { sourceUserId: 'user-1', record: { id: sessionId, userId: 'user-1', snapshot: structuredClone(local) } };
+        let ownsSession = true;
+        if (scenario === 'immediate-view-only') local.isDockExpanded = !local.isDockExpanded;
+        if (scenario !== 'immediate-wrong-id') mockQueueBackup.readFocusConflictArchiveRecordForOwner.mockResolvedValueOnce({ ownerUserId: 'user-1', archives: [{
           ownerUserId: 'user-1', decision: 'keep-remote-preserve-local',
           item: { action: { entityType: 'focus-session', entityId: sessionId, operationId: scenario === 'different-operation' ? crypto.randomUUID() : op, payload } },
           remoteEvidence: { record: { id: sessionId, userId: 'user-1', updatedAt: remoteRevision } },
         }] });
-        context.mockSyncService.loadFocusSession.mockResolvedValueOnce({ ok: true, value: null });
-        mockSyncService.readFocusSessionById.mockImplementationOnce(async () => {
+        if (!scenario.startsWith('immediate')) context.mockSyncService.loadFocusSession.mockResolvedValueOnce({
+          ok: true, value: scenario === 'non-newer-row' ? remote : null,
+        });
+        if (scenario !== 'immediate-wrong-id') mockSyncService.readFocusSessionById.mockImplementationOnce(async () => {
+          if (scenario === 'immediate-stale-owner') ownsSession = false;
+          if (scenario === 'immediate-edit') local.muteWaitTone = !local.muteWaitTone;
           if (scenario === 'local-edit') local.session.mainTaskId = 'newer-local-edit';
           return { ok: true, value: { id: sessionId, userId: 'user-1', updatedAt: remoteRevision, snapshot: remote } };
         });
         mockSnapshotPersistence.normalizeSnapshot.mockImplementation(snapshot => snapshot);
+        if (scenario === 'immediate-persist-failed') mockSnapshotPersistence.persistKeptRemoteFocus.mockResolvedValueOnce(false);
+        if (scenario === 'immediate-during-save') mockSnapshotPersistence.persistKeptRemoteFocus.mockImplementationOnce(async () => {
+          local.muteWaitTone = !local.muteWaitTone;
+          return true;
+        });
         if (scenario === 'still-pending') mockQueueBackup.readReloadWitness.mockResolvedValueOnce({
           status: 'verified', actionQueue: { status: 'verified-absent' }, deadLetters: { status: 'verified-present', items: [{ action: { entityType: 'focus-session', entityId: sessionId } } as import('./action-queue.types').DeadLetterItem] },
         });
-        await vi.advanceTimersByTimeAsync(pollDelay);
-        if (scenario === 'archived') {
+        if (scenario.startsWith('immediate')) {
+          const outcome = await service.reconcileKeptRemoteFocus('user-1', sessionId,
+            scenario === 'immediate-wrong-id' ? crypto.randomUUID() : op, () => ownsSession);
+          expect(outcome).toBe(['immediate', 'immediate-view-only', 'immediate-ended'].includes(scenario) ? 'remote-applied' : 'remote-deferred');
+        } else {
+          await vi.advanceTimersByTimeAsync(pollDelay);
+        }
+        if (['archived', 'non-newer-row', 'immediate', 'immediate-view-only', 'immediate-ended', 'immediate-noop'].includes(scenario)) {
           expect(mockSyncService.readFocusSessionById).toHaveBeenCalledExactlyOnceWith('user-1', sessionId);
-          expect(callbacks.restoreSnapshot).toHaveBeenCalledExactlyOnceWith(remote);
-          expect(callbacks.scheduleLocalPersist).toHaveBeenCalledExactlyOnceWith(remote, 'user-1');
+          const applied = { ...remote, isDockExpanded: local.isDockExpanded };
+          expect(callbacks.restoreSnapshot).toHaveBeenCalledExactlyOnceWith(applied);
+          expect(mockSnapshotPersistence.persistKeptRemoteFocus).toHaveBeenCalledOnce();
+          expect(callbacks.scheduleLocalPersist).not.toHaveBeenCalled();
         } else {
           expect(callbacks.restoreSnapshot).not.toHaveBeenCalled();
           expect(callbacks.scheduleLocalPersist).not.toHaveBeenCalled();

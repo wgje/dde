@@ -1425,6 +1425,8 @@ describe('DemoDashboardPreviewComponent', () => {
     ['failures-focus', null, 'focus-conflict-recovery'],
     ['failures-focus-dark', 'dark', 'focus-conflict-recovery'],
     ['failures-focus-identity', null, 'focus-conflict-recovery'],
+    ['failures-focus-deferred', null, 'focus-conflict-recovery'],
+    ['failures-focus-compare', null, 'focus-conflict-recovery'],
     ['failures-task-replay', null, 'task-replay-conflict-recovery'],
     ['failures-task-replay-dark', 'dark', 'task-replay-conflict-recovery'],
   ] as const)('mounts the flat real recovery surface for %s without automatic writes', async (state, mode, recoveryId) => {
@@ -1436,6 +1438,7 @@ describe('DemoDashboardPreviewComponent', () => {
       const main = element.querySelector('.dashboard-main') as HTMLElement;
       expect(element.querySelector('.dashboard-preview')?.getAttribute('data-color-mode')).toBe(mode);
       expect(main.querySelector(`[data-testid="${recoveryId}"]`)).toBeTruthy();
+      if (state === 'failures-focus-compare') expect(main.querySelector('[data-testid=focus-comparison]')?.textContent).toContain('已结束');
       expect(main.querySelector('.bg-red-50, .bg-amber-50, .bg-red-100, .bg-amber-100')).toBeNull();
       expect(main.querySelector('.overflow-y-auto')).toBeNull();
       const section = main.querySelector('[data-testid="dead-letter-section"]');
@@ -1455,6 +1458,8 @@ describe('DemoDashboardPreviewComponent', () => {
 
   it.each([
     ['failures-focus-result', '采用云端专注版本'],
+    ['failures-focus-deferred-result', '本机尚未刷新'],
+    ['failures-focus-queued-result', '已排队等待同步'],
     ['failures-task-replay-result', '原操作已重新排队'],
   ] as const)('opens %s directly as a retained recovery result without executing actions', async (state, expected) => {
     const network = vi.spyOn(globalThis, 'fetch');
@@ -1466,6 +1471,8 @@ describe('DemoDashboardPreviewComponent', () => {
       expect(element.querySelector('[data-testid="dead-letter-section"]')).toBeNull();
       expect(element.querySelector('[data-testid="focus-conflict-recovery"]')).toBeNull();
       expect(element.querySelector('[data-testid="task-replay-conflict-recovery"]')).toBeNull();
+      expect(element.querySelector('[data-testid="queue-empty"]')).toBeNull();
+      expect(fixture.componentInstance.memory.queueSize()).toBe(state === 'failures-focus-queued-result' ? 1 : 0);
       expect(element.querySelector('[data-testid="conflict-recovery-message"]')?.textContent).toContain(expected);
       expect(network).not.toHaveBeenCalled();
       expect(writes).not.toHaveBeenCalled();
@@ -1484,6 +1491,15 @@ describe('DemoDashboardPreviewComponent', () => {
     const fixture = await render('failures-focus');
     try {
       const element = fixture.nativeElement as HTMLElement;
+      expect(element.querySelector('[data-testid=queue-review-badge]')?.textContent?.trim()).toBe('1');
+      expect(element.querySelector('[data-testid=legacy-review-empty]')).toBeNull();
+      expect(element.querySelector('[data-testid=queue-counters]')).toBeNull();
+      expect(element.querySelector('[data-testid=focus-apply-local]')).toBeNull();
+      element.querySelector<HTMLButtonElement>('[data-testid=focus-inspect]')!.click();
+      await fixture.whenStable(); fixture.detectChanges();
+      expect(element.querySelector('[data-testid=focus-comparison]')?.textContent).toContain('专注中');
+      expect(element.querySelector('[data-testid=focus-comparison]')?.textContent).toContain('已结束');
+      expect(fixture.componentInstance.memory.deadLetterSize()).toBe(1);
       expect(element.querySelector('[data-testid="focus-keep-remote"]')).toBeTruthy();
       expect(element.querySelector('[data-testid="focus-apply-local"]')).toBeTruthy();
       (element.querySelector(`[data-testid="${testId}"]`) as HTMLButtonElement).click();
@@ -1494,6 +1510,8 @@ describe('DemoDashboardPreviewComponent', () => {
       fixture.detectChanges();
       expect(element.querySelector('[data-testid="conflict-recovery-message"]')?.textContent).toContain(resultText);
       expect(element.querySelector('[data-testid="focus-conflict-recovery"]')).toBeNull();
+      expect(fixture.componentInstance.memory.queueSize()).toBe(testId === 'focus-apply-local' ? 1 : 0);
+      expect(element.querySelector('[data-testid=queue-empty]')).toBeNull();
       expect(network).not.toHaveBeenCalled();
       expect(writes).not.toHaveBeenCalled();
     } finally {
@@ -1501,6 +1519,18 @@ describe('DemoDashboardPreviewComponent', () => {
       network.mockRestore();
       writes.mockRestore();
     }
+  });
+
+  it('never shows an applied or empty state if only the Focus decision is archived', async () => {
+    const fixture = await render('failures-focus-deferred');
+    const element = fixture.nativeElement as HTMLElement;
+    element.querySelector<HTMLButtonElement>('[data-testid=focus-inspect]')!.click();
+    await fixture.whenStable(); fixture.detectChanges();
+    element.querySelector<HTMLButtonElement>('[data-testid=focus-keep-remote]')!.click();
+    await fixture.whenStable(); fixture.detectChanges();
+    expect(element.textContent).toContain('本机尚未刷新');
+    expect(element.textContent).not.toMatch(/已采用云端专注版本|当前没有待处理操作/);
+    fixture.destroy();
   });
 
   it.each([

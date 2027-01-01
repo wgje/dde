@@ -96,14 +96,25 @@ export class DemoDashboardPreviewComponent implements AfterViewInit {
       : ['decision-pending', 'decision-ready', 'conflicts', 'conflicts-design', 'conflicts-preview-unconfirmed', 'conflicts-unavailable', 'conflicts-stale-snapshot', 'conflicts-strict-v1-blocked', 'resync-timeout-before', 'resync-timeout-result', 'resolved'].includes(value) || value.startsWith('conflicts-') ? 'conflicts' : 'status';
     if (!this.dashboard) return;
     this.dashboard.setActiveTab(tab);
+    if (value === 'failures-focus-compare') {
+      const selected = this.memory.deadLetterQueue()[0];
+      if (selected) {
+        const evidence = this.memory.inspectRemoteFocusConflict(selected);
+        this.dashboard.focusComparison.set({ selected, evidence });
+      }
+    } else this.dashboard.focusComparison.set(null);
     if (value === 'queue-position-recovery-result') {
       this.dashboard.manualSyncResult.set({ title: '位置已保存', message: '重新打开流程图可查看。联网后会继续同步。' });
     }
     if (value === 'failures-focus-result') {
       this.dashboard.conflictRecoveryMessage.set({
         kind: 'success',
-        text: '已采用云端专注版本，双方原始记录仍保留。',
+        text: '已采用云端专注版本，本地副本已保留。',
       });
+    } else if (value === 'failures-focus-deferred-result') {
+      this.dashboard.conflictRecoveryMessage.set({ kind: 'warning', text: '已保留云端版本，本机尚未刷新。' });
+    } else if (value === 'failures-focus-queued-result') {
+      this.dashboard.conflictRecoveryMessage.set({ kind: 'success', text: '本地专注更改已排队等待同步。' });
     } else if (value === 'failures-task-replay-result') {
       this.dashboard.conflictRecoveryMessage.set({
         kind: 'success',

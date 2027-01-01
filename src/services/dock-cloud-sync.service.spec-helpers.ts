@@ -63,6 +63,7 @@ export const mockSnapshotPersistence = {
   normalizeSnapshot: vi.fn(),
   isSnapshotNewer: vi.fn(),
   getRestoredQueueOperation: vi.fn(),
+  persistKeptRemoteFocus: vi.fn().mockResolvedValue(true),
   recordQueuedSnapshot: vi.fn().mockResolvedValue(undefined),
   rememberConfirmedTerminalSnapshot: vi.fn(),
   getFocusCloseJournals: vi.fn<() => DockFocusCloseJournalEntry[]>(() => []),
@@ -201,6 +202,7 @@ export function setupDockCloudSyncTestBed(): DockCloudSyncService {
   mockSnapshotPersistence.normalizeSnapshot.mockClear();
   mockSnapshotPersistence.isSnapshotNewer.mockClear();
   mockSnapshotPersistence.getRestoredQueueOperation.mockReset();
+  mockSnapshotPersistence.persistKeptRemoteFocus.mockReset().mockResolvedValue(true);
   mockSnapshotPersistence.recordQueuedSnapshot.mockReset().mockResolvedValue(undefined);
   mockSnapshotPersistence.getFocusCloseJournals.mockReset().mockReturnValue([]);
   mockSnapshotPersistence.readFocusCloseSettlement.mockReset().mockResolvedValue(undefined);

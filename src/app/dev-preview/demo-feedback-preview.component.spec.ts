@@ -107,6 +107,21 @@ describe('real feedback safe fixtures',()=>{
  it('real toast action changes virtual result and dismisses',async()=>{const f=await render('toast');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.includes('查看结果'));expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(f.componentInstance.memory.messages()).toHaveLength(0);expect(f.componentInstance.memory.result()).toContain('虚拟结果');f.destroy();});
  it('sync failed-row action passes complete selected evidence to the real component',async()=>{const f=await render('sync-failures');const component=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;expect(component.showDeadLetters()).toBe(true);f.detectChanges();const selected=f.componentInstance.memory.deadLetterQueue()[0];const dismiss=vi.spyOn(f.componentInstance.memory,'dismissDeadLetter');const button=Array.from(f.nativeElement.querySelectorAll('button') as NodeListOf<HTMLButtonElement>).find(b=>b.textContent?.trim()==='忽略'||b.title==='忽略'||b.title==='放弃');expect(button).toBeTruthy();button!.click();await f.whenStable();f.detectChanges();expect(dismiss).toHaveBeenCalledWith(selected.action.id,selected);expect(f.componentInstance.memory.deadLetterSize()).toBe(0);f.destroy();});
  it('sync panel result state shows the handoff outcome without executing a queue',async()=>{const f=await render('sync-panel-result');const processQueue=vi.spyOn(f.componentInstance.memory,'processQueue');expect(f.nativeElement.textContent).toContain('同步结果面板入口（演示），未执行队列');expect(processQueue).not.toHaveBeenCalled();f.destroy();});
+ it('links protected records from the real panel to the queue and never chooses an arbitrary record',async()=>{
+  const f=await render('sync-failures');
+  const memory=f.componentInstance.memory;
+  const base=memory.deadLetterQueue()[0];
+  memory.deadLetterQueue.set([{...base,reason:'remote-newer', action:{...base.action,entityType:'focus-session'}}]);
+  f.detectChanges();
+  const review=f.nativeElement.querySelector('[data-testid=sync-status-review-conflicts]') as HTMLButtonElement;
+  expect(review.textContent).toContain('1 项待核对');
+  expect(f.nativeElement.textContent).not.toContain('0 个失败操作');
+  expect(f.nativeElement.querySelector('button[title="重试"]')).toBeNull();
+  review.click(); f.detectChanges();
+  expect(memory.result()).toContain('同步结果面板入口');
+  expect(memory.deadLetterQueue()).toHaveLength(1);
+  f.destroy();
+ });
  it('ready sync-failures fixture excludes focus and task replay conflicts from 7 actionable failures',async()=>{
   const f=await render('sync-failures');
   const sync=f.debugElement.query(By.directive(SyncStatusComponent)).componentInstance as SyncStatusComponent;

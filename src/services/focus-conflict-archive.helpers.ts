@@ -467,7 +467,7 @@ export function isValidFocusConflictLocalReplacement(
     && replacementTime >= remoteTime;
 }
 
-function validEvidence(owner: string, item: DeadLetterItem, evidence: FocusConflictRemoteEvidence): boolean {
+export function isValidFocusConflictEvidence(owner: string, item: DeadLetterItem, evidence: FocusConflictRemoteEvidence): boolean {
   if (!owner || !isRecord(item) || !isRecord(item.action) || !isRecoverableFocusConflict(item)
     || !item.action.id || !item.action.operationId || item.action.type !== 'update'
     || !isRecord(item.action.payload) || !timestamp(item.failedAt)) return false;
@@ -551,7 +551,7 @@ export function assertFocusConflictArchiveRecordShape(
     const applyLocal = entry.decision === 'apply-local-as-new-operation';
     if (entry.ownerUserId !== ownerUserId || (!keepRemote && !applyLocal)
       || !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(entry.archiveId)
-      || !timestamp(entry.archivedAt) || !validEvidence(ownerUserId, entry.item, entry.remoteEvidence)
+      || !timestamp(entry.archivedAt) || !isValidFocusConflictEvidence(ownerUserId, entry.item, entry.remoteEvidence)
       || entry.identityKey !== identityKey(ownerUserId, entry.item)
       || !/^sha256:[a-f0-9]{64}$/.test(entry.actionDigest) || !/^sha256:[a-f0-9]{64}$/.test(entry.itemDigest)
       || (entry.remoteEvidenceDigest !== undefined && !/^sha256:[a-f0-9]{64}$/.test(entry.remoteEvidenceDigest))
@@ -730,7 +730,7 @@ export async function archiveFocusConflictInDatabase(
     const replacementObservation = replacement === undefined ? undefined : encodeFocusConflictSourceObservation(replacement);
     if (replacementObservation === null) return { status: 'rejected', reason: 'invalid-evidence' };
     const replacementCopy = replacementObservation?.item;
-    if (!validEvidence(options.ownerUserId, item, remote)
+    if (!isValidFocusConflictEvidence(options.ownerUserId, item, remote)
       || (replacementCopy !== undefined
         && !isValidFocusConflictLocalReplacement(options.ownerUserId, item, remote, replacementCopy))) {
       return { status: 'rejected', reason: 'invalid-evidence' };

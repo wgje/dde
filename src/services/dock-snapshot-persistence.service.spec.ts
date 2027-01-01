@@ -418,6 +418,48 @@ describe('DockSnapshotPersistenceService', () => {
       await expect(service.reserveTerminalPushJournal(owner, edit)).resolves.toEqual(edit);
     });
 
+    it.each(['clean', 'edit', 'receipt', 'shadow', 'pending', 'wrong-owner', 'cancelled', 'write-failed'] as const)(
+      'keeps the explicitly chosen cloud revision across restart without overwriting another edit (%s)', async scenario => {
+        const fixture = terminalState();
+        const source = service.normalizeSnapshot(fixture.snapshot, makeNormalizeContext())!;
+        const sessionId = fixture.entry.sessionId;
+        const chosen = { ...source, savedAt: '2025-01-15T11:59:30.000Z', muteWaitTone: !source.muteWaitTone,
+          session: { ...source.session, focusSessionBaseUpdatedAt: '2025-01-15T12:30:00.000001Z' } };
+        const receipt = { ownerUserId: scenario === 'wrong-owner' ? 'another-owner' : owner, sessionId,
+          operationId: scenario === 'receipt' ? differentOperationId : operationId };
+        const journal = [{ kind: 'focus-close-settlement', schemaVersion: 1, disposition: 'queued', original: fixture.entry }];
+        const pending = { ownerUserId: owner, sessionId, savedAt: source.savedAt };
+        const key = service.localCacheKey(owner);
+        const shadowKey = service.legacyLocalStorageKey(owner);
+        const mirror = JSON.stringify({ ...source, localPendingTerminalPush: pending,
+          ...(scenario === 'shadow' ? { muteWaitTone: !source.muteWaitTone } : {}) });
+        localStorage.setItem(shadowKey, mirror);
+        let durable: Record<string, unknown> = { ...source, localQueueReceipt: receipt, localFocusCloseJournal: journal,
+          ...(scenario === 'pending' ? { localPendingTerminalPush: pending } : {}),
+          ...(scenario === 'edit' ? { muteWaitTone: !source.muteWaitTone } : {}) };
+        const before = structuredClone(durable);
+        mockGet.mockImplementation(async name => name === key ? structuredClone(durable) : undefined);
+        mockUpdate.mockImplementation(async (_key, apply) => {
+          if (scenario === 'write-failed') throw new Error('storage unavailable');
+          durable = apply(durable);
+        });
+        const stored = await service.persistKeptRemoteFocus(owner, operationId, source, chosen, () => scenario !== 'cancelled');
+        expect(stored).toBe(scenario === 'clean');
+        if (scenario !== 'clean') {
+          expect(durable).toStrictEqual(before);
+          expect(localStorage.getItem(shadowKey)).toBe(mirror);
+          return;
+        }
+        const restarted = TestBed.runInInjectionContext(() => new serviceClass());
+        const restored = (await restarted.restoreLocalSnapshot(owner, makeNormalizeContext()))!;
+        expect(restored.savedAt).toBe(chosen.savedAt);
+        expect(restored.muteWaitTone).toBe(chosen.muteWaitTone);
+        expect(restarted.requiresRestoredTerminalPush(owner, restored)).toBe(false);
+        expect(restarted.getRestoredQueueOperation(owner, restored)).toBeUndefined();
+        expect((durable.localFocusCloseJournal as unknown[])[0]).toStrictEqual(journal[0]);
+      },
+    );
+
     it('restores a reversion from the shadow when IndexedDB never committed the cloud baseline', async () => {
       const fixture = terminalState();
       const snapshot = service.normalizeSnapshot(fixture.snapshot, makeNormalizeContext())!;

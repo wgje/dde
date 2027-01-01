@@ -107,9 +107,12 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     harness.focusSync.readFocusSessionById.mockResolvedValue({
       ok: true, value: remote,
     });
-
+    const inspection = await harness.recovery.inspectRemoteFocusConflict(item);
+    if (inspection.status !== 'ready') throw new Error('durable source unavailable');
+    expect(harness.service.pendingActions()).toHaveLength(0);
+    expect(harness.service.deadLetterQueue()).toHaveLength(1);
     const result = await harness.recovery.recoverRemoteFocusConflict(
-      item.action.id, item, 'apply-local',
+      item.action.id, item, 'apply-local', inspection,
     );
 
     expect(result).toMatchObject({

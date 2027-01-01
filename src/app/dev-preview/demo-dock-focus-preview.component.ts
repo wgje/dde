@@ -12,7 +12,9 @@ import { DEMO_DESKTOP_DOCK_PROVIDERS, DemoDesktopDockMemory } from './demo-deskt
 class DemoFocusSyncMemory {
   readonly sessionId = crypto.randomUUID();
   readonly queueOpen = signal(false);
-  readonly deadLetterQueue = () => [{ action: { entityType: 'focus-session', entityId: this.sessionId } }];
+  readonly deadLetterQueue = () => [{ reason: 'remote-newer', action: {
+    entityType: 'focus-session', entityId: this.sessionId, type: 'update',
+  } }];
   openDashboard(): void { this.queueOpen.set(true); }
 }
 

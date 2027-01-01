@@ -18,11 +18,11 @@ import type {
   RetryQueueRawInspectReason,
 } from '../../services/retry-queue-raw-evidence';
 import { UserSessionService } from '../../services/user-session.service';
-import { FocusConflictRecoveryService } from '../../services/focus-conflict-recovery.service';
+import { FocusConflictRecoveryService, type FocusConflictComparison } from '../../services/focus-conflict-recovery.service';
 import { HistoricalTaskPositionRecoveryService } from '../../services/historical-task-position-recovery.service';
 import type { HistoricalPositionRecoveryChoice } from '../../services/local-mutation-startup-recovery.service';
 import { TaskReplayIdentityConflictRecoveryService } from '../../services/task-replay-identity-conflict-recovery.service';
-import type { DeadLetterItem, QueuedAction } from '../../services/action-queue.types';
+import type { DeadLetterItem, FocusSessionPayload, QueuedAction } from '../../services/action-queue.types';
 import type { Connection, Project, Task } from '../../models';
 import type { BlackBoxEntry } from '../../models/focus';
 import type { LegacyRetryReviewDeviceState } from '../../services/legacy-retry-review-backup.helpers';
@@ -136,7 +136,9 @@ export class DemoDashboardMemoryService {
     this.syncState.update(value => ({ ...value, pendingCount: reviewState || state === 'queue-retrying' ? 1 : 0 }));
   }
 
+  private deferFocusRefresh = false;
   reset(state: string): void {
+    this.deferFocusRefresh = state === 'failures-focus-deferred';
     this.positionChoice = state === 'queue-position-recovery'
       ? { intentIdentity: crypto.randomUUID(), projectName: '移动端验收', taskTitle: '检查流程图' }
       : null;
@@ -216,6 +218,7 @@ export class DemoDashboardMemoryService {
     this.notifyPendingWriteStateListeners();
     this.syncState.update(value => ({ ...value, pendingCount: 0 }));
   }
+    if (state === 'failures-focus-queued-result') this.queueFocusPreview(createFocusConflictFixture());
   const failures = createFailureFixtures(state, this.rejectDismiss);
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
@@ -240,20 +243,36 @@ export class DemoDashboardMemoryService {
     const record = this.conflict;
     return record?.remoteProject ? { ...record, remoteProject: record.remoteProject } : null;
   }
+  private queueFocusPreview(source: DeadLetterItem) {
+    const replacement = { ...source.action, id: crypto.randomUUID(), operationId: crypto.randomUUID(),
+      syncState: 'pending_sync' as const, retryCount: 0, lastError: undefined };
+    this.pendingActions.set([replacement]);
+    this.queueSize.set(1);
+    return { actionId: replacement.id, operationId: replacement.operationId };
+  }
+  inspectRemoteFocusConflict(item: DeadLetterItem): FocusConflictComparison {
+    const record = (item.action.payload as FocusSessionPayload).record;
+    return { status: 'ready', item, ownerUserId: this.currentUserId() ?? '', authFence: this.captureAuthIdentityFence(),
+      remote: { ...record, snapshot: { ...record.snapshot, savedAt: '2027-01-01T04:32:12Z', focusMode: false, entries: [] } } };
+  }
   async recoverRemoteFocusConflict(
     itemId: string,
-    _observed: DeadLetterItem | undefined,
+    observed: DeadLetterItem | undefined,
     decision: 'keep-remote' | 'apply-local' = 'keep-remote',
   ) {
+    if (!observed || !this.deadLetterQueue().includes(observed) || itemId !== observed.action.id) {
+      return { status: 'source-missing' as const };
+    }
+    const replacement = decision === 'apply-local' ? this.queueFocusPreview(observed) : null;
+    const projection = replacement ? 'local-queued' : this.deferFocusRefresh ? 'remote-deferred' : 'remote-applied';
     const deadLetters = this.removeDeadLetter(itemId);
     return {
       status: 'resolved' as const,
       decision: decision === 'apply-local' ? 'apply-local-as-new-operation' as const : 'keep-remote-preserve-local' as const,
       archive: { archiveId: crypto.randomUUID() },
       deadLetters,
-      ...(decision === 'apply-local'
-        ? { replacement: { actionId: crypto.randomUUID(), operationId: crypto.randomUUID() } }
-        : {}),
+      projection,
+      ...(replacement ? { replacement } : {}),
     };
   }
 
@@ -777,7 +796,7 @@ export class DemoDashboardMemoryService {
 function createFailureFixtures(state: string, rejectDismiss: boolean): DeadLetterItem[] {
   if (state === 'failures-task-write') return [createTaskWriteFailureFixture()];
   if (rejectDismiss || state === 'failures') return [createGenericFailureFixture()];
-  if (state === 'failures-focus') return [createFocusConflictFixture()];
+  if (['failures-focus', 'failures-focus-deferred', 'failures-focus-compare'].includes(state)) return [createFocusConflictFixture()];
   if (state === 'failures-focus-identity') {
     const item = createFocusConflictFixture();
     const reason = 'operation_id_payload_mismatch';
@@ -858,7 +877,10 @@ function createFocusConflictFixture(): DeadLetterItem {
     action: {
       id: crypto.randomUUID(), operationId: crypto.randomUUID(), entityId,
       entityType: 'focus-session', type: 'update',
-      payload: { record: { id: entityId } } as unknown as DeadLetterItem['action']['payload'],
+      payload: { sourceUserId: DEMO_EXPORT_OWNER, record: { id: entityId, userId: DEMO_EXPORT_OWNER, snapshot: {
+        savedAt: '2027-01-01T04:29:48Z', focusMode: true, session: { focusSessionId: entityId },
+        entries: [{ taskId: crypto.randomUUID(), isMain: true, title: '整理会议记录' }],
+      } } } as unknown as DeadLetterItem['action']['payload'],
       timestamp: Date.now(), retryCount: 1, lastError: retained, syncState: 'dead_letter',
     },
     failedAt: new Date(Date.now() - 60_000).toISOString(), reason: retained,

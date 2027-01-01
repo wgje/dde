@@ -33,6 +33,8 @@ describe('mobile Focus real component preview', () => {
     const fixture = await render('mobile-focus-sync');
     const entry: HTMLButtonElement = fixture.nativeElement.querySelector('[data-testid="focus-sync-recovery"]');
     expect(entry).not.toBeNull();
+    expect(entry.textContent?.trim()).toBe('待核对');
+    expect(entry.getAttribute('aria-label')).toContain('专注同步待核对');
     expect(fixture.nativeElement.querySelector('[data-testid="focus-conflict-recovery"]')).toBeNull();
     entry.click(); fixture.detectChanges();
     await fixture.whenStable(); fixture.detectChanges();

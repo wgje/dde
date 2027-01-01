@@ -92,7 +92,7 @@ export class DockEngineService {
    * 持久化信号预期总数（与 persistenceDeps 内数组长度一对一对应）。
    * 新增/删除持久化信号时，必须同步更新此值，否则 dev 断言会在首次 effect 运行时报错。
    */
-  private static readonly EXPECTED_PERSISTED_SIGNAL_COUNT = 16;
+  private static readonly EXPECTED_PERSISTED_SIGNAL_COUNT = 15;
 
   readonly entries = signal<DockEntry[]>([]);
   readonly focusMode = signal(false);
@@ -160,7 +160,7 @@ export class DockEngineService {
     const deps = [
       this.entries(),
       this.focusMode(),
-      this.dockExpanded(),
+      // Panel visibility is persisted by setDockExpanded; it is not a Focus mutation.
       this.muteWaitTone(),
       this.focusScrimOn(),
       this.firstDragIntervened(),
@@ -542,6 +542,7 @@ export class DockEngineService {
       exportSnapshot: () => this.exportSnapshot(),
       restoreSnapshot: (snapshot: DockSnapshot) => this.lifecycle.restoreHydratedSnapshot(snapshot),
       scheduleLocalPersist: (snapshot: DockSnapshot, userId: string) => this.scheduleLocalPersist(snapshot, userId),
+      getPanelExpansion: () => this.getDockExpandedPreference(),
       persistLocalSnapshotImmediately: (snapshot: DockSnapshot, userId: string) =>
         this.persistLocalSnapshotImmediately(snapshot, userId),
       updateDailySlots: (updater: (prev: DailySlotEntry[]) => DailySlotEntry[]) =>
@@ -675,8 +676,12 @@ export class DockEngineService {
     expanded: boolean,
     options?: { persistPreference?: boolean },
   ): Promise<boolean> {
+    if (options?.persistPreference === false) {
+      this.dockExpanded.set(expanded);
+      return Promise.resolve(true);
+    }
     return this.entryCrud.setDockExpanded(expanded).then(persisted => {
-      if (persisted && (options?.persistPreference ?? true)) {
+      if (persisted) {
         this.persistDockExpandedPreference(expanded);
       }
       return persisted;
@@ -845,7 +850,9 @@ export class DockEngineService {
   private scheduleLocalPersist(snapshot: DockSnapshot | null, userId: string | null, trackTerminalPush = false): void {
     const holdDelay = () => this.lifecycle.getNonCriticalHoldDelay();
     if (trackTerminalPush && snapshot?.focusMode === false && snapshot.session.focusSessionEndedAt !== undefined) {
-      this.snapshotPersistence.scheduleLocalPersist(() => snapshot, userId, holdDelay, true);
+      this.snapshotPersistence.scheduleLocalPersist(() => ({
+        ...snapshot, isDockExpanded: this.getDockExpandedPreference(),
+      }), userId, holdDelay, true);
       return;
     }
     this.snapshotPersistence.scheduleLocalPersist(() => this.exportSnapshot(), userId, holdDelay);
@@ -863,6 +870,11 @@ export class DockEngineService {
     const userId = this.currentSnapshotUserId;
     if (userId === null) return Promise.resolve(false);
 
+    if (!focusClose && entries === this.entries() && typeof overrides.isDockExpanded === 'boolean'
+      && Object.keys(overrides).length === 1) {
+      const local = this.buildDockSnapshotForImmediatePersist(entries, this.snapshotSavedAt(), overrides);
+      return await this.snapshotPersistence.persistPanelExpansion(local, userId) && userId === this.currentSnapshotUserId;
+    }
     const savedAt = new Date().toISOString();
     this.snapshotSavedAt.set(savedAt);
     const snapshot = this.buildDockSnapshotForImmediatePersist(entries, savedAt, overrides);

@@ -1,5 +1,6 @@
 import { LOCAL_QUEUE_CONFIG } from './action-queue-storage.helpers';
 import type { DeadLetterItem, QueuedAction } from './action-queue.types';
+import { requiresExplicitConflictRecovery, isSupersededFocusRecoveryAttempt } from './action-queue-dead-letter-counts.helpers';
 
 interface ActionQueueDeadLetterLogger {
   warn: (message: string, data?: unknown) => void;
@@ -42,7 +43,7 @@ export class ActionQueueDeadLetterNotifier {
   handleDeadLetterMoved(deadLetterItem: DeadLetterItem, reason: string): void {
     const action = deadLetterItem.action;
     this.notifyDeadLetterFailure(deadLetterItem);
-    this.notifyCriticalDeadLetterFailure(action);
+    this.notifyCriticalDeadLetterFailure(deadLetterItem);
     this.recordDeadLetterBreadcrumb(action, reason);
 
     this.safeWarn('Action moved to dead letter queue:', {
@@ -104,18 +105,25 @@ export class ActionQueueDeadLetterNotifier {
     }
   }
 
-  private notifyCriticalDeadLetterFailure(action: QueuedAction): void {
+  private notifyCriticalDeadLetterFailure(item: DeadLetterItem): void {
+    const action = item.action;
     if (action.priority !== 'critical') {
       return;
     }
 
-    const criticalFailures = this.readDeadLetterQueue()
-      .filter(d => d.action.priority === 'critical');
+    const critical = this.readDeadLetterQueue().filter(d => d.action.priority === 'critical');
+    if (requiresExplicitConflictRecovery(item)) {
+      if (!isSupersededFocusRecoveryAttempt(item) && critical.filter(requiresExplicitConflictRecovery).length === 1) {
+        this.safeToastWarning('同步待核对', '本地更改已保留，请在同步队列中选择版本。');
+      }
+      return;
+    }
+    const criticalFailures = critical.filter(d => !requiresExplicitConflictRecovery(d));
     if (criticalFailures.length === 1) {
       this.criticalThresholdNotified = false;
       this.safeToastWarning(
         '操作未能同步',
-        `"${this.options.getActionDescription(action)}" 同步失败，稍后将自动重试`,
+        '本地更改已保留，请在同步队列中查看。',
       );
       this.safeWarn('首次关键操作失败，已通知用户', {
         actionId: action.id,

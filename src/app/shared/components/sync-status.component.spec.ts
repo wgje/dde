@@ -275,7 +275,9 @@ describe('SyncStatusComponent', () => {
     fixture.detectChanges();
 
     expect(fixture.componentInstance.pendingCount()).toBe(0);
-    expect(fixture.componentInstance.detailedStatus()).toBe('数据已保存到云端');
+    expect(fixture.componentInstance.detailedStatus()).toBe('专注更改待同步');
+    expect(fixture.componentInstance.sidebarSummaryText()).toBe('专注更改待同步');
+    expect(fixture.componentInstance.statusDotClass()).not.toBe('bg-green-500');
   });
 
   it.each(['preference', 'routine-task', 'routine-completion'] as const)(
@@ -603,32 +605,38 @@ describe('SyncStatusComponent', () => {
     expect(fixture.componentInstance.totalIssues()).toBe(1);
   });
 
-  it('比较并归档前精确读取远端 session，归档后从保留死信视图移除', async () => {
-    const item = createDeadLetter('focus-session', 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理');
-    deadLetters.set([item]);
+  it.each([true, false])('routes all protected items to the queue without choosing the first version (embedded=%s)', embedded => {
+    (fixture.componentInstance as unknown as MutableEmbeddedSyncStatusComponent).embedded = signal(embedded);
+    const first = createDeadLetter('focus-session', '远端专注会话已更新，本地变更已保留等待处理');
+    const second = createDeadLetter('task', 'operation_id_payload_mismatch');
+    second.reason = 'operation_id_payload_mismatch';
+    deadLetters.set([first, second]);
+    const opened = vi.fn();
+    fixture.componentInstance.openQueueCenterEvent.subscribe(opened);
+    fixture.componentInstance.showDeadLetters.set(true);
     fixture.detectChanges();
-
-    archiveRemoteFocusConflict.mockImplementationOnce(async () => { deadLetters.set([]); return { status: 'archived' }; });
-    await fixture.componentInstance.archiveFirstRemoteFocusConflict();
-
-    expect(readFocusSessionById).toHaveBeenCalledWith('user-1', item.action.entityId);
-    expect(archiveRemoteFocusConflict).toHaveBeenCalledWith(item.action.id, expect.objectContaining({
-      record: expect.objectContaining({ id: item.action.entityId, userId: 'user-1' }),
-      readAt: expect.any(String),
-    }));
-    expect(fixture.componentInstance.preservedRemoteFocusConflictCount()).toBe(0);
+    expect(fixture.componentInstance.detailedStatus()).toBe('2 项待核对');
+    expect(fixture.nativeElement.textContent).not.toMatch(/0 个失败操作|同步错误|operation_id/);
+    expect(fixture.nativeElement.querySelector('button[title="重试"]')).toBeNull();
+    expect(fixture.nativeElement.querySelector('[data-testid=sync-status-archive-focus-conflict]')).toBeNull();
+    fixture.nativeElement.querySelector('[data-testid=sync-status-review-conflicts]').click();
+    expect(opened).toHaveBeenCalledOnce();
+    expect(readFocusSessionById).not.toHaveBeenCalled();
+    expect(archiveRemoteFocusConflict).not.toHaveBeenCalled();
+    void fixture.componentInstance.retryDeadLetter(second.action.id, second);
+    fixture.componentInstance.dismissDeadLetter(second.action.id, second);
+    fixture.componentInstance.clearAllDeadLetters();
+    expect(actionQueueMock.retryDeadLetter).not.toHaveBeenCalled();
+    expect(actionQueueMock.dismissDeadLetter).not.toHaveBeenCalled();
+    expect(actionQueueMock.clearDeadLetterQueue).not.toHaveBeenCalled();
+    expect(deadLetters()).toEqual([first, second]);
   });
 
-  it('远端 session 缺失时不调用归档并保留完整死信', async () => {
-    const item = createDeadLetter('focus-session', 'FOCUS_CONSOLE_SAVE_FAILED | 远端专注会话已更新，本地变更已保留等待处理');
-    deadLetters.set([item]);
-    readFocusSessionById.mockResolvedValueOnce({ ok: true, value: null });
+  it('does not expose raw error strings to a customer', () => {
+    syncState.set({ ...syncState(), syncError: 'Error: FOCUS_CONSOLE_SAVE_FAILED | rpc_reason 23505' });
     fixture.detectChanges();
-
-    await fixture.componentInstance.archiveFirstRemoteFocusConflict();
-
-    expect(archiveRemoteFocusConflict).not.toHaveBeenCalled();
-    expect(deadLetters()).toEqual([item]);
+    expect(fixture.nativeElement.textContent).toContain('同步错误');
+    expect(fixture.nativeElement.textContent).not.toMatch(/FOCUS_CONSOLE|rpc_reason|23505/);
   });
 
   it('远端较新的 Focus 快照应标记为保留冲突并导出完整队列，而非误报丢数据', async () => {
@@ -648,7 +656,7 @@ describe('SyncStatusComponent', () => {
 
     expect(embeddedFixture.componentInstance.preservedRemoteFocusConflictCount()).toBe(1);
     expect(embeddedFixture.componentInstance.isCriticalState()).toBe(false);
-    expect(text).toContain('云端已有较新专注快照');
+    expect(text).toContain('1 项待核对');
     expect(text).toContain('本地快照已保留');
     expect(text).not.toContain('数据可能丢失');
     expect(embeddedFixture.nativeElement.querySelector('button[title="重试"]')).toBeNull();
@@ -671,9 +679,8 @@ describe('SyncStatusComponent', () => {
     const project = { id: 'project-1' };
     getProjectsWithCurrentData.mockReturnValueOnce([project]);
     fixture.detectChanges();
-    expect(fixture.nativeElement.textContent).toContain('云端已有较新专注快照');
-    const blocked = fixture.nativeElement.querySelector('button[title="云端较新，请先导出核对"]') as HTMLButtonElement;
-    expect(blocked.disabled).toBe(true);
+    expect(fixture.nativeElement.textContent).toContain('1 项待核对');
+    expect(fixture.nativeElement.querySelector('[data-testid=sync-status-review-conflicts]')).toBeTruthy();
     expect(fixture.nativeElement.querySelector('button[title="重试"]')).not.toBeNull();
     expect(fixture.nativeElement.textContent).not.toContain('仅队列材料');
     const exportButton = fixture.nativeElement.querySelector('[data-testid="sync-status-export-full-panel"]') as HTMLButtonElement;
@@ -730,7 +737,7 @@ describe('SyncStatusComponent', () => {
     expect(text).toContain('7 个失败操作');
     expect(text).not.toContain('8 个失败操作');
     expect(text).toContain('2 个旧版离线同步项待核对');
-    expect(text).toContain('云端较新；本地快照已保留');
+    expect(text).toContain('本地快照已保留');
     embeddedFixture.destroy();
   });
 
@@ -758,9 +765,9 @@ describe('SyncStatusComponent', () => {
     deadLetters.set([retained, ordinary]);
     view.detectChanges();
     const dismissButtons = [...view.nativeElement.querySelectorAll('button[title="放弃"],button[title="待核对的本地快照不能放弃"]')] as HTMLButtonElement[];
-    expect(dismissButtons).toHaveLength(2);
-    expect(dismissButtons[0].disabled).toBe(true);
-    expect(dismissButtons[1].disabled).toBe(false);
+    expect(dismissButtons).toHaveLength(1);
+    expect(dismissButtons[0].disabled).toBe(false);
+    expect(view.nativeElement.querySelector('[data-testid=sync-status-review-conflicts]')).toBeTruthy();
     view.componentInstance.retryDeadLetter(retained.action.id);
     view.componentInstance.dismissDeadLetter(retained.action.id);
     view.componentInstance.clearAllDeadLetters();
@@ -904,6 +911,13 @@ describe('SyncStatusComponent', () => {
     fixture.componentInstance.retryAll();
     expect(opened).toHaveBeenCalledOnce();
     expect(TestBed.inject(ToastService).warning).not.toHaveBeenCalled();
+  });
+
+  it('does not report global sync success from a single project refresh during conflict review', async () => {
+    deadLetters.set([createDeadLetter('focus-session', '远端专注会话已更新，本地变更已保留等待处理')]);
+    await fixture.componentInstance.resyncProject();
+    expect(TestBed.inject(ToastService).success).not.toHaveBeenCalled();
+    expect(TestBed.inject(ToastService).warning).toHaveBeenCalledWith('项目已刷新', expect.stringContaining('待核对'));
   });
 
   it('resync reports durable queue acceptance without claiming cloud success or failure', async () => {

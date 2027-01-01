@@ -378,6 +378,95 @@ describe('DockEngineService', () => {
     }));
   });
 
+  it('persists a panel-only collapse locally without pushing a stale terminal Focus session', async () => {
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(5000);
+    TestBed.flushEffects();
+    const old = service.exportSnapshot();
+    const snapshot = {
+      ...old, focusMode: false, isDockExpanded: true, dailySlots: [],
+      session: { ...old.session, focusSessionId: crypto.randomUUID(), focusSessionStartedAt: Date.now() - 60000,
+        focusSessionEndedAt: Date.now() - 30000, focusSessionBaseUpdatedAt: '2020-01-01T04:37:48.697872+00:00' },
+      savedAt: '2020-01-01T05:00:00.000Z',
+    };
+    service.restoreSnapshot(snapshot);
+    TestBed.flushEffects();
+    const push = vi.spyOn(TestBed.inject(DockCloudSyncService), 'scheduleCloudPush');
+    mockActionQueue.enqueueDurablyForOwner.mockClear();
+    expect(service.dockExpanded()).toBe(true);
+    await expect(service.setDockExpanded(false)).resolves.toBe(true);
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(4000);
+    TestBed.flushEffects();
+    expect(service.dockExpanded()).toBe(false);
+    expect(push).not.toHaveBeenCalled();
+    expect(mockActionQueue.enqueueDurablyForOwner).not.toHaveBeenCalled();
+    const shadow = JSON.parse(localStorage.getItem('nanoflow.dock-snapshot.v3.user-1') ?? '{}');
+    expect(shadow.isDockExpanded).toBe(false);
+    expect(shadow.localPendingTerminalPush).toBeUndefined();
+    service.muteWaitTone.set(!old.muteWaitTone);
+    TestBed.flushEffects();
+    expect(push).toHaveBeenCalledOnce();
+  });
+
+  it('does not cancel a real pending close edit when the panel is folded before the debounce', async () => {
+    seedTask('A');
+    await service.dockTask('A', 'combo-select', { zoneSource: 'manual' });
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    await expect(service.toggleFocusMode()).resolves.toBe(true);
+    TestBed.flushEffects();
+    const closed = service.exportSnapshot().session.focusSessionId;
+    const nextMute = !service.muteWaitTone();
+    await expect(service.toggleMuteWaitTone()).resolves.toBe(true);
+    TestBed.flushEffects();
+    const before = service.exportSnapshot();
+    await expect(service.setDockExpanded(!before.isDockExpanded)).resolves.toBe(true);
+    TestBed.flushEffects();
+    const { get } = await import('idb-keyval');
+    const key = TestBed.inject(DockSnapshotPersistenceService).localCacheKey('user-1');
+    const expected = { savedAt: before.savedAt, muteWaitTone: nextMute, isDockExpanded: !before.isDockExpanded,
+      localPendingTerminalPush: { sessionId: closed, savedAt: before.savedAt } };
+    expect(await get(key)).toMatchObject(expected);
+    expect(JSON.parse(localStorage.getItem('nanoflow.dock-snapshot.v3.user-1')!)).toMatchObject(expected);
+    await vi.advanceTimersByTimeAsync(6000);
+    TestBed.flushEffects();
+    expect(await get(key)).toMatchObject({ savedAt: before.savedAt, muteWaitTone: nextMute,
+      isDockExpanded: !before.isDockExpanded });
+    expect(JSON.parse(localStorage.getItem('nanoflow.dock-snapshot.v3.user-1')!)).toMatchObject({
+      savedAt: before.savedAt, muteWaitTone: nextMute, isDockExpanded: !before.isDockExpanded,
+    });
+  });
+
+  it('patches only visibility in a newer tab snapshot and keeps its operation receipt and journal', async () => {
+    TestBed.flushEffects();
+    await vi.advanceTimersByTimeAsync(5000);
+    TestBed.flushEffects();
+    const { get, update } = await import('idb-keyval');
+    const key = TestBed.inject(DockSnapshotPersistenceService).localCacheKey('user-1');
+    const shadowKey = 'nanoflow.dock-snapshot.v3.user-1';
+    const previous = service.exportSnapshot();
+    const next = { ...previous, isDockExpanded: true, muteWaitTone: !previous.muteWaitTone,
+      savedAt: '2030-01-01T00:00:00.000Z',
+      session: { ...previous.session, focusSessionId: crypto.randomUUID() } };
+    const durable = { ...next,
+      localQueueReceipt: { ownerUserId: 'user-1', sessionId: next.session.focusSessionId, operationId: crypto.randomUUID() },
+      localFocusCloseJournal: [{ kind: 'retain-unknown-evidence' }] };
+    await update(key, () => durable);
+    localStorage.setItem(shadowKey, JSON.stringify(next));
+    const push = vi.spyOn(TestBed.inject(DockCloudSyncService), 'scheduleCloudPush');
+    await expect(service.setDockExpanded(false)).resolves.toBe(true);
+    TestBed.flushEffects();
+    expect(await get(key)).toStrictEqual({ ...durable, isDockExpanded: false });
+    expect(JSON.parse(localStorage.getItem(shadowKey)!)).toEqual(JSON.parse(JSON.stringify({ ...next, isDockExpanded: false })));
+    expect(service.exportSnapshot().savedAt).toBe(previous.savedAt);
+    await service.setDockExpanded(true, { persistPreference: false });
+    TestBed.flushEffects();
+    expect(service.dockExpanded()).toBe(true);
+    expect(service.exportSnapshot().isDockExpanded).toBe(false);
+    expect(await get(key)).toStrictEqual({ ...durable, isDockExpanded: false });
+    expect(push).not.toHaveBeenCalled();
+  });
+
   it('starts an empty local Dock without creating a new cloud session', async () => {
     const push = vi.spyOn(TestBed.inject(DockCloudSyncService), 'scheduleCloudPush');
     TestBed.flushEffects();
@@ -963,11 +1052,13 @@ describe('DockEngineService', () => {
     expect(closedSessionId).toBeTruthy();
     const queue = mockActionQueue.enqueueDurablyForOwner;
     queue.mockClear();
-    await expect(service.setDockExpanded(true)).resolves.toBe(true);
+    // A real preference edit still owes a durable terminal push, unlike panel visibility.
+    const nextMute = !service.muteWaitTone();
+    await expect(service.toggleMuteWaitTone()).resolves.toBe(true);
     const persistence = TestBed.inject(DockSnapshotPersistenceService);
     const { get } = await import('idb-keyval');
     const key = persistence.localCacheKey('user-1');
-    await expect(get(key)).resolves.toMatchObject({ isDockExpanded: true,
+    await expect(get(key)).resolves.toMatchObject({ muteWaitTone: nextMute,
       localPendingTerminalPush: { sessionId: closedSessionId } });
 
     TestBed.resetTestingModule();
@@ -985,7 +1076,7 @@ describe('DockEngineService', () => {
     await expect(get(key)).resolves.not.toHaveProperty('localPendingTerminalPush');
     await expect(service.toggleFocusMode()).resolves.toBe(true);
     expect(queue).toHaveBeenCalledWith('user-1', expect.objectContaining({ entityId: closedSessionId,
-      payload: expect.objectContaining({ record: expect.objectContaining({ snapshot: expect.objectContaining({ isDockExpanded: true }) }) }),
+      payload: expect.objectContaining({ record: expect.objectContaining({ snapshot: expect.objectContaining({ muteWaitTone: nextMute }) }) }),
     }));
     expect(service.focusSessionId()).not.toBe(closedSessionId);
   });

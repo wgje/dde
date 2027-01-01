@@ -71,23 +71,29 @@ export function isTaskReplayIdentityConflictDeadLetter(item: DeadLetterItem): bo
     || lastError.includes('任务回放身份冲突');
 }
 
+export function requiresExplicitConflictRecovery(item: DeadLetterItem): boolean {
+  return isPreservedRemoteFocusConflict(item)
+    || isFocusReplayIdentityConflictDeadLetter(item)
+    || isSupersededFocusRecoveryAttempt(item)
+    || isTaskReplayIdentityConflictDeadLetter(item);
+}
+
 /** Derive every dead-letter count from the authoritative item list so scopes cannot drift. */
 export function projectActionQueueDeadLetterCounts(
   items: readonly DeadLetterItem[],
 ): ActionQueueDeadLetterCounts {
   let preservedRemoteFocusConflicts = 0;
-  let taskReplayIdentityConflicts = 0;
+  let otherProtected = 0;
   for (const item of items) {
     if (isPreservedRemoteFocusConflict(item)) {
       preservedRemoteFocusConflicts += 1;
-    } else if (isTaskReplayIdentityConflictDeadLetter(item) || isFocusReplayIdentityConflictDeadLetter(item)
-      || isSupersededFocusRecoveryAttempt(item)) {
-      taskReplayIdentityConflicts += 1;
+    } else if (requiresExplicitConflictRecovery(item)) {
+      otherProtected += 1;
     }
   }
   return {
     total: items.length,
     preservedRemoteFocusConflicts,
-    actionableFailures: items.length - preservedRemoteFocusConflicts - taskReplayIdentityConflicts,
+    actionableFailures: items.length - preservedRemoteFocusConflicts - otherProtected,
   };
 }

@@ -198,6 +198,21 @@ describe('ActionQueueDeadLetterNotifier', () => {
     expect(logger.warn).toHaveBeenCalledWith('Action moved to dead letter queue:', expect.any(Object));
   });
 
+  it('does not promise auto retry or count protected snapshots as critical failures', () => {
+    const conflict = createDeadLetterItem(createAction({ priority: 'critical', entityType: 'focus-session' }), 'remote-newer');
+    const ordinary = createDeadLetterItem(createAction({ priority: 'critical' }));
+    const all = [conflict];
+    const notifier = createNotifier({ deadLetterQueue: all });
+    notifier.handleDeadLetterMoved(conflict, conflict.reason);
+    expect(toast.warning).toHaveBeenCalledWith('同步待核对', expect.stringContaining('本地更改已保留'));
+    all.push(ordinary);
+    notifier.handleDeadLetterMoved(ordinary, ordinary.reason);
+    expect(toast.warning).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(toast.warning.mock.calls)).not.toMatch(/自动重试|update:|remote-newer/);
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(sentryLazyLoader.addBreadcrumb).toHaveBeenCalledTimes(2);
+  });
+
   it('uses critical failure thresholds for user notifications', () => {
     const criticalItems = Array.from(
       { length: LOCAL_QUEUE_CONFIG.CRITICAL_FAILURE_NOTIFY_THRESHOLD },

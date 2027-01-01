@@ -68,6 +68,7 @@ export interface CloudSyncEngineCallbacks {
   updateDailySlots: (updater: (prev: DailySlotEntry[]) => DailySlotEntry[]) => void;
   getNonCriticalHoldDelay: () => number;
   getFocusSessionContext: () => { id: string; startedAt: number } | null;
+  getPanelExpansion?: () => boolean;
   setFocusSessionContext: (ctx: { id: string; startedAt: number }) => void;
   buildNormalizeContext: () => SnapshotNormalizeContext;
   /** H-3: 获取当前快照用户 ID，用于异步操作后的过期检查 */
@@ -286,54 +287,117 @@ export class DockCloudSyncService implements OnDestroy {
       )) return;
       if (cb !== this.callbacks || !this.canRefreshForegroundFocus(focus)) return;
       this.restoreCloudSnapshotIfUnchanged(focus.userId, cb, remote, baselineFingerprint);
+      // Applying a pull retires its enqueue baseline. If it did not advance, an
+      // explicit keep-remote decision may still cover an older business clock.
+      if (this.basedFocusEnqueues.get(focus.userId)?.committed && this.canRefreshForegroundFocus(focus)) {
+        await this.adoptArchivedRemoteFocus(focus, cb, baseline, baselineFingerprint);
+      }
     } catch (error) {
       if (this.foregroundFocusPull === focus) this.logCloudPullError(error);
     }
   }
 
+  /** Archive durability does not prove that the live editor has changed. */
+  async reconcileKeptRemoteFocus(
+    userId: string, sessionId: string, operationId: string, isCurrent: () => boolean,
+  ): Promise<'remote-applied' | 'remote-deferred'> {
+    const cb = this.callbacks;
+    const latest = this.basedFocusEnqueues.get(userId)?.committed;
+    if (!cb || !isCurrent() || !this.isCurrentUser(userId) || !operationId
+      || latest?.operationId !== operationId || latest.sessionId !== sessionId) return 'remote-deferred';
+    const baseline = cb.exportSnapshot();
+    if (baseline.session.focusSessionId !== sessionId) return 'remote-deferred';
+    const focus = this.foregroundFocusPull ?? { userId, sessionId };
+    if (focus.userId !== userId || focus.sessionId !== sessionId) return 'remote-deferred';
+    return this.adoptArchivedRemoteFocus(focus, cb, baseline, this.computeSnapshotFingerprint(baseline), isCurrent);
+  }
+
   private async adoptArchivedRemoteFocus(
     focus: { userId: string; sessionId: string }, cb: CloudSyncEngineCallbacks,
-    baseline: DockSnapshot, baselineFingerprint: string,
-  ): Promise<void> {
+    baseline: DockSnapshot, baselineFingerprint: string, isCurrent: () => boolean = () => true,
+  ): Promise<'remote-applied' | 'remote-deferred'> {
     const { userId, sessionId } = focus;
     const latest = this.basedFocusEnqueues.get(userId)?.committed;
+    const epoch = this.cloudPullEpoch;
+    const canAdopt = () => isCurrent() && epoch === this.cloudPullEpoch && cb === this.callbacks
+      && this.basedFocusEnqueues.get(userId)?.committed === latest
+      && (baseline.focusMode ? this.canRefreshForegroundFocus(focus)
+        : isTerminalDockSnapshot(baseline) && !this.foregroundFocusPull && this.canRefreshFocus(focus));
     if (latest?.sessionId !== sessionId || latest.savedAt !== Date.parse(baseline.savedAt)
-      || this.lastEnqueuedSnapshotFingerprints.get(userId) !== baselineFingerprint) return;
+      || !canAdopt()) return 'remote-deferred';
+    const normalization = cb.buildNormalizeContext();
+    const source = await this.readKeptFocusSource(focus, latest.operationId, baseline, baselineFingerprint, normalization);
+    if (!source || !canAdopt()) return 'remote-deferred';
+    const remote = await this.readKeptFocusRow(focus, source.revision, normalization);
+    if (!remote || !canAdopt() || !await this.hasClearDurableFocusQueue(userId, sessionId, sessionId)) return 'remote-deferred';
+    const unchanged = () => {
+      if (!canAdopt()) return false;
+      const current = cb.exportSnapshot();
+      return current.savedAt === baseline.savedAt && this.computeSnapshotFingerprint(current) === baselineFingerprint;
+    };
+    if (!unchanged()) return 'remote-deferred';
+    const chosen = { ...remote, isDockExpanded: baseline.isDockExpanded };
+    const persisted = await this.snapshotPersistence.persistKeptRemoteFocus(
+      userId, latest.operationId, source.snapshot, chosen, unchanged,
+    );
+    if (!persisted || !unchanged()) return 'remote-deferred';
+    this.applyPulledSnapshot(userId, cb, chosen, true);
+    const applied = cb.exportSnapshot();
+    return isCurrent() && this.isCurrentUser(userId) && applied.session.focusSessionId === sessionId
+      && applied.savedAt === chosen.savedAt && applied.focusMode === chosen.focusMode
+      && compareLwwTimestamp(applied.session.focusSessionBaseUpdatedAt, chosen.session.focusSessionBaseUpdatedAt) === 0
+      ? 'remote-applied' : 'remote-deferred';
+  }
 
+  private async readKeptFocusSource(
+    focus: { userId: string; sessionId: string }, operationId: string,
+    baseline: DockSnapshot, baselineFingerprint: string, normalization: SnapshotNormalizeContext,
+  ): Promise<{ snapshot: DockSnapshot; revision: string } | null> {
+    const { userId, sessionId } = focus;
     const archive = await this.queueBackup.readFocusConflictArchiveRecordForOwner(userId);
-    const decision = archive?.archives.find(entry => entry.ownerUserId === userId
+    const matches = archive?.archives.filter(entry => entry.ownerUserId === userId
       && entry.decision === 'keep-remote-preserve-local'
       && entry.item.action.entityType === 'focus-session'
-      && entry.item.action.entityId === sessionId && entry.item.action.operationId === latest.operationId);
-    if (!decision || cb !== this.callbacks || !this.canRefreshForegroundFocus(focus)) return;
-
-    const archived = (decision.item.action.payload as FocusSessionPayload).record;
+      && entry.item.action.entityId === sessionId && entry.item.action.operationId === operationId);
+    if (archive?.ownerUserId !== userId || matches?.length !== 1) return null;
+    const decision = matches[0]!;
+    const payload = decision.item.action.payload as FocusSessionPayload;
+    const archived = payload.record;
     const observedRemote = decision.remoteEvidence.record;
-    if (archived.userId !== userId || archived.id !== sessionId || archived.snapshot.savedAt !== baseline.savedAt
-      || observedRemote.userId !== userId || observedRemote.id !== sessionId) return;
-    const normalization = cb.buildNormalizeContext();
+    if (payload.sourceUserId !== userId || archived.userId !== userId || archived.id !== sessionId
+      || archived.snapshot.savedAt !== baseline.savedAt || observedRemote.userId !== userId
+      || observedRemote.id !== sessionId) return null;
     const source = this.snapshotPersistence.normalizeSnapshot(archived.snapshot, normalization);
-    if (!source || this.computeSnapshotFingerprint(source) !== baselineFingerprint) return;
+    // Visibility can change after enqueue. Compare every business field and keep exact
+    // operation/receipt identity; never mutate the archived or queued payload.
+    const enqueued = this.lastEnqueuedSnapshotFingerprints.get(userId);
+    if (!source || this.computeSnapshotFingerprint({ ...source, isDockExpanded: baseline.isDockExpanded }) !== baselineFingerprint
+      || (enqueued !== baselineFingerprint && enqueued !== this.computeSnapshotFingerprint(source))) return null;
+    return { snapshot: archived.snapshot, revision: observedRemote.updatedAt };
+  }
 
-    const result = await this.focusConsoleSync.readFocusSessionById(userId, sessionId);
+  private async readKeptFocusRow(
+    focus: { userId: string; sessionId: string }, revision: string, normalization: SnapshotNormalizeContext,
+  ): Promise<DockSnapshot | null> {
+    const { userId, sessionId } = focus;
+    const result = await withTimeout(this.focusConsoleSync.readFocusSessionById(userId, sessionId), {
+      timeout: TIMEOUT_CONFIG.STANDARD, timeoutMessage: LOAD_FOCUS_SESSION_TIMEOUT_MESSAGE,
+    });
     const row = result.ok ? result.value : null;
     if (!row || row.userId !== userId || row.id !== sessionId
-      || compareLwwTimestamp(row.updatedAt, observedRemote.updatedAt) < 0) return;
+      || !Number.isFinite(Date.parse(row.updatedAt)) || !Number.isFinite(Date.parse(revision))
+      || compareLwwTimestamp(row.updatedAt, revision) < 0) return null;
     const remote = this.snapshotPersistence.normalizeSnapshot(row.snapshot, normalization);
-    if (!remote || remote.session.focusSessionId !== sessionId
-      || compareLwwTimestamp(remote.session.focusSessionBaseUpdatedAt, row.updatedAt) !== 0
-      || !await this.hasClearDurableFocusQueue(userId, sessionId, sessionId)) return;
-    if (cb !== this.callbacks || !this.canRefreshForegroundFocus(focus)
-      || this.basedFocusEnqueues.get(userId)?.committed !== latest) return;
-    const current = cb.exportSnapshot();
-    if (current.savedAt === baseline.savedAt && this.computeSnapshotFingerprint(current) === baselineFingerprint) {
-      this.applyPulledSnapshot(userId, cb, remote);
-    }
+    return remote && remote.session.focusSessionId === sessionId
+      && compareLwwTimestamp(remote.session.focusSessionBaseUpdatedAt, row.updatedAt) === 0 ? remote : null;
   }
 
   private canRefreshForegroundFocus(focus: { userId: string; sessionId: string }): boolean {
-    return this.foregroundFocusPull === focus
-      && this.isCurrentUser(focus.userId)
+    return this.foregroundFocusPull === focus && this.canRefreshFocus(focus);
+  }
+
+  private canRefreshFocus(focus: { userId: string; sessionId: string }): boolean {
+    return !this.isDestroyed && this.isCurrentUser(focus.userId)
       && this.focusLeader.isLeader()
       && document.visibilityState === 'visible' && navigator.onLine
       && !this.circuitBreakerOpen && !isBrowserNetworkSuspendedWindow()
@@ -532,6 +596,15 @@ export class DockCloudSyncService implements OnDestroy {
     try {
       const baseline = cb.exportSnapshot();
       const baselineFingerprint = this.computeSnapshotFingerprint(baseline);
+      // Ended sessions have no foreground poll. Re-check a retained decision on resume
+      // before the normal timestamp filter can discard an older chosen cloud version.
+      const latest = this.basedFocusEnqueues.get(userId)?.committed;
+      if (latest && isTerminalDockSnapshot(baseline) && latest.sessionId === baseline.session.focusSessionId) {
+        const projection = await this.adoptArchivedRemoteFocus(
+          { userId, sessionId: latest.sessionId }, cb, baseline, baselineFingerprint, isCurrentPull,
+        );
+        if (projection === 'remote-applied' || !isCurrentPull()) return;
+      }
       const remote = await this.loadRemoteSnapshot(userId, cb, baseline, isCurrentPull);
       if (!remote || !isCurrentPull()) return;
 
@@ -678,7 +751,8 @@ export class DockCloudSyncService implements OnDestroy {
   private applyPulledSnapshot(
     userId: string,
     cb: CloudSyncEngineCallbacks,
-    remote: DockSnapshot
+    remote: DockSnapshot,
+    alreadyPersisted = false,
   ): void {
     if (this.isDestroyed) {
       return;
@@ -694,7 +768,7 @@ export class DockCloudSyncService implements OnDestroy {
     this.updateForegroundFocusPull(userId, remote);
     // C-4 fix: 恢复远端快照后取消待执行的云推送，防止旧数据覆盖刚拉取的新快照
     this.cloudPushScheduler.cancelPendingPush();
-    cb.scheduleLocalPersist(remote, userId);
+    if (!alreadyPersisted) cb.scheduleLocalPersist(remote, userId);
     this.cloudPullRetryCount = 0;
     this.resetCircuitBreaker();
   }

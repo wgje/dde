@@ -207,6 +207,25 @@ describe('DockCloudPushSchedulerController', () => {
     expect(enqueueFocusSessionSync).not.toHaveBeenCalled();
   });
 
+  it('freezes a late panel preference with the original business write, even if the first enqueue fails', async () => {
+    const snapshot = makeSnapshot();
+    const persist = vi.fn().mockResolvedValue(true);
+    const enqueue = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
+    const controller = createController({ enqueueFocusSessionSync: enqueue });
+    let expanded = false;
+    controller.scheduleCloudPush('user-1', snapshot, makeCallbacks({
+      persistLocalSnapshotImmediately: persist, getPanelExpansion: () => expanded,
+    }), 3000);
+    expanded = true;
+    await vi.advanceTimersByTimeAsync(3000);
+    expanded = false;
+    await vi.advanceTimersByTimeAsync(1000);
+    const saved = { ...snapshot, isDockExpanded: true };
+    expect(persist).toHaveBeenCalledExactlyOnceWith(saved, 'user-1');
+    expect(enqueue.mock.calls).toEqual([['user-1', saved], ['user-1', saved]]);
+    expect(snapshot.isDockExpanded).toBe(false);
+  });
+
   it('retries the same pending snapshot if storage then queue briefly fail', async () => {
     const snapshot = makeSnapshot();
     const persist = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
