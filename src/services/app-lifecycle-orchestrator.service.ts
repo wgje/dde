@@ -776,6 +776,7 @@ export class AppLifecycleOrchestratorService {
     await this.focusStartupProbe.recheckGate({
       source,
       reloadLocal: source === 'resume-local',
+      pullRemote: source === 'resume-remote',
     });
   }
 

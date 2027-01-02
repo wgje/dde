@@ -58,6 +58,42 @@ describe('FocusStartupProbeService', () => {
     expect(service.hasPendingGateWork()).toBe(true);
   });
 
+  it('resume-local 可只复核本地快照并把远端拉取留给后台阶段', async () => {
+    const loadFromLocal = vi.fn().mockResolvedValue([]);
+    const checkGate = vi.fn(() => gateState.set('reviewing'));
+    const pullChanges = vi.fn().mockResolvedValue(undefined);
+    const userIdSignal = signal<string | null>('user-1');
+
+    const injector = Injector.create({
+      providers: [
+        { provide: FocusStartupProbeService, useClass: FocusStartupProbeService },
+        { provide: AuthService, useValue: { currentUserId: userIdSignal } },
+        { provide: BlackBoxSyncService, useValue: { loadFromLocal, pullChanges } },
+        { provide: GateService, useValue: { checkGate, state: gateState } },
+        {
+          provide: LoggerService,
+          useValue: {
+            category: () => ({
+              debug: vi.fn(),
+              warn: vi.fn(),
+              info: vi.fn(),
+              error: vi.fn(),
+            }),
+          },
+        },
+      ],
+    });
+
+    const service = injector.get(FocusStartupProbeService);
+    await service.recheckGate({ source: 'resume-local', pullRemote: false });
+
+    expect(loadFromLocal).toHaveBeenCalledTimes(1);
+    expect(pullChanges).not.toHaveBeenCalled();
+    expect(checkGate).toHaveBeenCalledTimes(1);
+    expect(service.isProbeDone()).toBe(true);
+    expect(service.hasPendingGateWork()).toBe(true);
+  });
+
   it('项目入口应先用当前快照激活大门，再继续本地与远端复核', async () => {
     const loadFromLocal = vi.fn().mockResolvedValue([]);
     const checkGate = vi.fn(() => gateState.set('reviewing'));
