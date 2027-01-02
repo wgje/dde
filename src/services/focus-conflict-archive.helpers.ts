@@ -6,6 +6,7 @@ import { CANONICAL_VALUE_BUDGET, canonicalizePersistedValue, canonicalizeValueWi
 import { filterArchivedFocusDeadLetters } from './focus-conflict-archive-queue.helpers';
 import { getDeadLetterRecoveryMatchDigest, writeDeadLetterSnapshotTransaction } from './queue-backup-deadletter-write.helpers';
 import { createDerivedSyncOperationId, isSyncOperationId } from '../utils/sync-operation-id';
+import { compareLwwTimestamp } from '../utils/timestamp-order';
 import { decodeFocusConflictSourceObservation, encodeFocusConflictSourceObservation, type FocusConflictSourceObservation } from './focus-conflict-source-observation.helpers';
 
 import {
@@ -476,9 +477,13 @@ export function isValidFocusConflictEvidence(owner: string, item: DeadLetterItem
   if (!validSession(payload.record, owner, item.action.entityId) || !isRecord(evidence)
     || !timestamp(evidence.readAt) || !validSession(evidence.record, owner, item.action.entityId)) return false;
   const originalBase = payload.record.baseUpdatedAt;
+  // Older records can omit their base. A strictly newer server revision still proves
+  // an exact-session version conflict even when the business snapshot clock is older.
   const revisionChanged = isPreservedRemoteFocusConflict(item)
     && (payload.record.baseOperationId !== undefined
-      || (originalBase !== undefined && originalBase !== evidence.record.updatedAt));
+      || (originalBase !== undefined
+        ? compareLwwTimestamp(originalBase, evidence.record.updatedAt) !== 0
+        : compareLwwTimestamp(evidence.record.updatedAt, payload.record.updatedAt) > 0));
   return (isFocusReplayIdentityConflictDeadLetter(item) || revisionChanged
       || Date.parse(evidence.record.snapshot.savedAt) >= Date.parse(payload.record.snapshot.savedAt))
     && (evidence.record.endedAt === null || (evidence.record.snapshot.focusMode === false

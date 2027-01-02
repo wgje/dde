@@ -154,6 +154,8 @@ is distinct from a verified refresh of the active editor. Automatic panel foldin
 does not write a new Focus session, and changing visibility preserves queue and
 terminal journal evidence. Generic retry, dismiss and clear exclude review items.
 
+Older Focus dead letters can omit `baseUpdatedAt` and `baseOperationId`. When the durable source and current remote row are structurally valid for the same owner and session, a strictly newer server `updated_at` still proves a recoverable revision conflict even if the remote business snapshot clock is older. A remote row whose revision did not advance and whose business snapshot predates the source remains invalid evidence.
+
 Expired RetryQueue rows discovered during mirror hydration and expired or exhausted background retries surface through the existing owner-scoped review status after evidence is written and read back. Background slices log the exhaustion without showing a generic network-error toast. Keep the original operation ID and payload for recovery, and retain the queue row if terminal evidence cannot be confirmed. An existing unresolved conflict read from durable storage for the same owner and project keeps later conflict evidence in the same review lifecycle across page reloads. Only a newly opened conflict prompts again.
 
 ## Local Persistence
