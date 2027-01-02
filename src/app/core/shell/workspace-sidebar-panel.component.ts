@@ -3,6 +3,7 @@ import {
   ChangeDetectionStrategy,
   Component,
   ElementRef,
+  inject,
   input,
   signal,
   untracked,
@@ -13,6 +14,7 @@ import {
 import { DatePipe, NgClass, NgComponentOutlet } from '@angular/common';
 
 import { SyncStatusComponent } from '../../shared/components/sync-status.component';
+import { AndroidBrowserFullscreenService } from './android-browser-fullscreen.service';
 import type { WorkspaceShellTemplateSurface } from './workspace-shell-template-surface.factory';
 import {
   WorkspaceSidebarFocusToolsLoadStateController,
@@ -38,6 +40,7 @@ import type {
 })
 export class WorkspaceSidebarPanelComponent implements OnDestroy, OnInit {
   readonly template = input.required<WorkspaceShellTemplateSurface>();
+  readonly browserFullscreen = inject(AndroidBrowserFullscreenService);
   readonly focusTool: WorkspaceSidebarFocusTool = 'FOCUS_SESSION_TRIGGER';
   readonly recorderTool: WorkspaceSidebarFocusTool = 'BLACK_BOX_RECORDER';
 

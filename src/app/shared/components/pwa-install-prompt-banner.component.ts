@@ -1,4 +1,5 @@
-import { ChangeDetectionStrategy, Component, DestroyRef, computed, effect, inject, input, output } from '@angular/core';
+import { DOCUMENT } from '@angular/common';
+import { ChangeDetectionStrategy, Component, DestroyRef, computed, effect, inject, input, output, signal } from '@angular/core';
 import { FEATURE_FLAGS } from '../../../config/feature-flags.config';
 import { PwaInstallPromptService } from '../../../services/pwa-install-prompt.service';
 import { ToastService } from '../../../services/toast.service';
@@ -10,6 +11,7 @@ import {
   selector: 'app-pwa-install-prompt-banner',
   standalone: true,
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: { '(document:fullscreenchange)': 'refreshFullscreen()' },
   template: `
     @if (showPrompt()) {
       <div class="fixed left-1/2 z-30 -translate-x-1/2 px-3 py-2 rounded-xl border border-stone-200/80 dark:border-stone-700/80 bg-white/90 dark:bg-stone-900/90 backdrop-blur-md shadow-sm max-w-[92vw]"
@@ -27,7 +29,7 @@ import {
           }
           <button
             (click)="dismissPwaInstallPrompt()"
-            class="w-5 h-5 text-stone-400 hover:text-stone-600 dark:hover:text-stone-300 transition-colors"
+            class="-my-1 -mr-1 size-8 shrink-0 text-stone-500 dark:text-stone-400 hover:text-stone-700 dark:hover:text-stone-200 transition-colors"
             aria-label="关闭安装提示">
             ×
           </button>
@@ -43,9 +45,11 @@ export class PwaInstallPromptBannerComponent {
   readonly pwaInstall = inject(PwaInstallPromptService);
   private readonly toast = inject(ToastService);
   private readonly destroyRef = inject(DestroyRef);
+  private readonly doc = inject(DOCUMENT);
+  private readonly fullscreen = signal(!!this.doc.fullscreenElement);
 
   readonly showPrompt = computed(() =>
-    FEATURE_FLAGS.PWA_INSTALL_PROMPT_V1 && this.pwaInstall.canShowInstallPrompt()
+    FEATURE_FLAGS.PWA_INSTALL_PROMPT_V1 && !this.fullscreen() && this.pwaInstall.canShowInstallPrompt()
   );
   readonly installHint = computed(() => this.pwaInstall.installHint());
 
@@ -78,6 +82,10 @@ export class PwaInstallPromptBannerComponent {
     if (!this.pwaInstall.canInstall()) {
       this.toast.info('安装提示', this.pwaInstall.installHint());
     }
+  }
+
+  protected refreshFullscreen(): void {
+    this.fullscreen.set(!!this.doc.fullscreenElement);
   }
 
   dismissPwaInstallPrompt(): void {

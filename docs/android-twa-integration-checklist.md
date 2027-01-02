@@ -27,6 +27,18 @@ Android TWA 是手机端小组件方案的一部分，但它不是 widget 本体
 - [x] 主入口保持 `./`，不把 `launch.html` 作为常规打开页。
 - [ ] `assetlinks.json` 已按 release 包名与证书指纹线上验真。
 
+### 通过 GitHub Releases 分发带小组件的 APK
+
+Android 宿主同时包含 TWA 启动器和原生桌面小组件。可以通过公开仓库的 [GitHub Releases](https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases) 分发签名的 release APK，用户无需先在 Google Play 找到应用。Chrome 添加的网页图标不会安装原生小组件。
+
+1. 确认正式包名、网站来源和小组件后端配置。[Android 0.1.3](https://github.com/wgje/dde/releases/tag/android-v0.1.3) 的 `versionCode` 为 4。后续安装包从 5 起递增，沿用同一正式签名和签名轮换记录。旧测试包只有在证书与轮换记录匹配且系统支持时才能覆盖安装，先保留本地数据并验证迁移方案。
+2. 在受控构建环境中配置 `android/app/build.gradle.kts` 要求的 release 签名参数，在 `android/` 运行 `.\gradlew.bat :app:assembleRelease`。用 Android SDK 的 `apksigner verify --print-certs` 校验最终 APK，确认没有开启调试。密钥库、口令和构建环境文件均不得上传。
+3. 网站端的 `ANDROID_TWA_PACKAGE_NAME` 和 `ANDROID_TWA_SHA256_CERT_FINGERPRINTS` 要与实际安装包一致。核对 `/.well-known/assetlinks.json` 直接返回 JSON 和正确的应用签名证书指纹。多渠道使用不同签名时逐个核对，Play 安装包使用 Play 应用签名证书。文件下载校验值和签名证书指纹用途不同。
+4. 在测试设备从 APK 安装，核对桌面图标启动无地址栏、小组件添加和绑定、点击回到应用、保留数据覆盖升级。通过后将 APK、文件 SHA-256 和版本说明作为 Release 附件发布。仅分发源码或 AAB 无法供普通用户直接安装。
+5. 按目标地区和设备核对 [Android 开发者验证](https://developer.android.com/developer-verification) 与[开源仓库分发要求](https://developer.android.com/developer-verification/guides/open-source-app-registration)。仅做站外分发时可通过 Android Developer Console 验证身份、登记包名和签名密钥。未登记时，部分设备会要求额外安装步骤。
+
+参考 [Android 站外分发](https://developer.android.com/distribute/marketing-tools/alternative-distribution)、[应用签名](https://developer.android.com/studio/publish/app-signing)及 [Chrome TWA 域名验证](https://developer.chrome.com/docs/android/trusted-web-activity/quick-start)。
+
 ### 启动契约
 
 - [x] Android 宿主能带着 `entry=twa` 或 `entry=widget` 打开 Web。

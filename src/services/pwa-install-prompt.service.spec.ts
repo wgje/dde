@@ -1,4 +1,6 @@
 import { DestroyRef, Injector, runInInjectionContext } from '@angular/core';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { PwaInstallPromptService } from './pwa-install-prompt.service';
 import { LoggerService } from './logger.service';
@@ -156,6 +158,51 @@ describe('PwaInstallPromptService', () => {
   });
 
   // --- beforeinstallprompt 事件 ---
+
+  function emitAndroidOfferBeforeAngular() {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 15) Chrome/147.0 Mobile');
+    (FEATURE_FLAGS as unknown as Record<string, boolean>).PWA_NATIVE_INSTALL_PROMPT_V1 = true;
+    const html = readFileSync('index.html', 'utf8');
+    const script = html.match(/<script id="android-install-hint">([\s\S]*?)<\/script>/)?.[1];
+    if (!script) throw new Error('Android install hint must listen before Angular loads');
+    expect(html.indexOf(script)).toBeLessThan(html.indexOf("link.rel = 'manifest'"));
+    runInNewContext(script, { window, navigator });
+    const offer = Object.assign(new Event('beforeinstallprompt', { cancelable: true }), {
+      prompt: vi.fn(), userChoice: Promise.resolve({ outcome: 'dismissed', platform: 'web' }),
+    });
+    window.dispatchEvent(offer);
+    return offer;
+  }
+
+  it('Android 在 Angular 启动前就能安装时，延迟加载的横幅收到提示且不拦截浏览器', () => {
+    const offer = emitAndroidOfferBeforeAngular();
+    service.initialize();
+    expect(service.nativeInstallHintAvailable()).toBe(true);
+    expect(service.canShowInstallPrompt()).toBe(true);
+    expect(service.canInstall()).toBe(false);
+    expect(offer.defaultPrevented).toBe(false);
+    expect(offer.prompt).not.toHaveBeenCalled();
+    expect('__NANOFLOW_TAKE_ANDROID_INSTALL_HINT__' in window).toBe(false);
+    window.dispatchEvent(new Event('appinstalled'));
+    expect(service.canShowInstallPrompt()).toBe(false);
+    expect(service.isStandaloneMode()).toBe(false);
+  });
+
+  it('Android 在延迟初始化前已接受安装时不再显示过期的安装提示', () => {
+    emitAndroidOfferBeforeAngular();
+    window.dispatchEvent(new Event('appinstalled'));
+    service.initialize();
+    expect(service.nativeInstallHintAvailable()).toBe(false);
+    expect(service.canShowInstallPrompt()).toBe(false);
+    expect('__NANOFLOW_TAKE_ANDROID_INSTALL_HINT__' in window).toBe(false);
+  });
+
+  it('提前收到 Android 安装机会也尊重关闭偏好', () => {
+    service.dismissPrompt();
+    emitAndroidOfferBeforeAngular();
+    service.initialize();
+    expect(service.canShowInstallPrompt()).toBe(false);
+  });
 
   it('捕获 beforeinstallprompt 事件后 canInstall 应为 true', () => {
     emitBeforeInstallPrompt();
@@ -317,7 +364,8 @@ describe('PwaInstallPromptService', () => {
 
   // --- appinstalled 事件 ---
 
-  it('appinstalled 事件应清除 canInstall 并标记 standalone', () => {
+  it('Android 安装被接受后原标签页仍是浏览器，只有实际窗口切换才标记独立运行', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 15) Chrome/147.0 Mobile');
     emitBeforeInstallPrompt();
     expect(service.canInstall()).toBe(true);
 
@@ -325,8 +373,38 @@ describe('PwaInstallPromptService', () => {
     window.dispatchEvent(new Event('appinstalled'));
 
     expect(service.canInstall()).toBe(false);
-    expect(service.isStandaloneMode()).toBe(true);
+    expect(service.isStandaloneMode()).toBe(false);
+    expect(service.canShowInstallPrompt()).toBe(false);
     expect(localStorage.getItem(DISMISSED_KEY)).toBe('true');
+
+    const onChange = vi.mocked(matchMediaList.addEventListener).mock.calls[0][1] as () => void;
+    matchMediaMatches = true;
+    onChange();
+    expect(service.isStandaloneMode()).toBe(true);
+    matchMediaMatches = false;
+    onChange();
+    expect(service.isStandaloneMode()).toBe(false);
+  });
+
+  it('Android 原生安装提示指向安装和应用列表，不把网页快捷方式当作独立应用', () => {
+    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (Linux; Android 15) Chrome/147.0 Mobile');
+    (FEATURE_FLAGS as unknown as Record<string, boolean>).PWA_NATIVE_INSTALL_PROMPT_V1 = true;
+    const event = emitBeforeInstallPrompt();
+    expect(event.preventDefault).not.toHaveBeenCalled();
+    expect(service.canShowInstallPrompt()).toBe(true);
+    expect(service.installHint()).toContain('安装应用');
+    expect(service.installHint()).toContain('应用列表');
+    expect(service.installHint()).not.toContain('添加到主屏幕');
+    window.dispatchEvent(new Event('appinstalled'));
+    expect(service.nativeInstallHintAvailable()).toBe(false);
+    expect(service.isStandaloneMode()).toBe(false);
+  });
+
+  it('安装事件发生时重新读取已经切换到独立窗口的浏览器', () => {
+    service.initialize();
+    matchMediaMatches = true;
+    window.dispatchEvent(new Event('appinstalled'));
+    expect(service.isStandaloneMode()).toBe(true);
   });
 
   it('appinstalled 日志失败时仍应清除安装状态并写入 dismissed 标记', () => {
@@ -347,9 +425,9 @@ describe('PwaInstallPromptService', () => {
 
     expect(() => window.dispatchEvent(new Event('appinstalled'))).not.toThrow();
 
-    expect(loggerMethods.info).toHaveBeenCalledWith('PWA 安装完成');
+    expect(loggerMethods.info).toHaveBeenCalledWith('PWA 安装请求已接受');
     expect(service.canInstall()).toBe(false);
-    expect(service.isStandaloneMode()).toBe(true);
+    expect(service.isStandaloneMode()).toBe(false);
     expect(localStorage.getItem(DISMISSED_KEY)).toBe('true');
   });
 

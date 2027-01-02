@@ -307,7 +307,7 @@
       "test": "src/app/dev-preview/demo-feedback-preview.component.spec.ts",
       "scenario": {
         "widget": "feedback",
-        "state": "pwa"
+        "state": "pwa-android"
       }
     },
     "app-sync-status": {
@@ -544,7 +544,7 @@
       "test": "src/app/dev-preview/demo-sidebar-preview.component.spec.ts",
       "scenario": {
         "widget": "sidebar",
-        "state": "mobile-session-expired-dark"
+        "state": "browser-mobile"
       }
     },
     "app-conflict-modal": {

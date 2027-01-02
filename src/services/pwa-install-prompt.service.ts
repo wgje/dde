@@ -2,6 +2,12 @@ import { DestroyRef, Injectable, computed, inject, signal } from '@angular/core'
 import { FEATURE_FLAGS } from '../config/feature-flags.config';
 import { LoggerService } from './logger.service';
 
+export const ANDROID_INSTALL_HINT = '在浏览器菜单安装应用，再从应用列表打开。';
+
+interface AndroidInstallWindow extends Window {
+  __NANOFLOW_TAKE_ANDROID_INSTALL_HINT__?: () => boolean;
+}
+
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
   userChoice: Promise<{
@@ -48,6 +54,10 @@ export class PwaInstallPromptService {
   });
 
   readonly installHint = computed(() => {
+    if (this.isAndroid() && !this.canInstall()) {
+      return ANDROID_INSTALL_HINT;
+    }
+
     if (FEATURE_FLAGS.PWA_NATIVE_INSTALL_PROMPT_V1) {
       if (this.isIos()) {
         return 'iOS: 在浏览器分享菜单中选择“添加到主屏幕”';
@@ -64,10 +74,6 @@ export class PwaInstallPromptService {
 
     if (this.isIos()) {
       return 'iOS: 在浏览器分享菜单中选择“添加到主屏幕”';
-    }
-
-    if (this.isAndroid()) {
-      return 'Android: 在浏览器菜单中选择“安装应用”或“添加到主屏幕”';
     }
 
     return '可安装为桌面/主屏应用，支持独立窗口运行';
@@ -112,6 +118,10 @@ export class PwaInstallPromptService {
       this.displayModeMedia = window.matchMedia('(display-mode: standalone)');
       this.displayModeMedia.addEventListener('change', this.displayModeHandler);
 
+      const offered = (window as AndroidInstallWindow).__NANOFLOW_TAKE_ANDROID_INSTALL_HINT__?.();
+      if (offered && this.isAndroid() && FEATURE_FLAGS.PWA_NATIVE_INSTALL_PROMPT_V1 && !this.isStandaloneMode()) {
+        this.nativeInstallHintAvailable.set(true);
+      }
       this.initialized = true;
     } catch (error) {
       this.cleanup();
@@ -157,11 +167,12 @@ export class PwaInstallPromptService {
         return;
       }
 
-      this.infoSafely('PWA 安装完成');
+      this.infoSafely('PWA 安装请求已接受');
       this.deferredPrompt = null;
       this.canInstall.set(false);
       this.nativeInstallHintAvailable.set(false);
-      this.isStandaloneMode.set(true);
+      // Android can fire appinstalled before WebAPK creation. The installing tab may stay open.
+      this.refreshDisplayMode();
       this.dismissedSignal.set(true);
       this.writeDismissedFlag(true);
     };

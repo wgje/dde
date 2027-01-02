@@ -3,11 +3,15 @@ import { WorkspaceSidebarPanelComponent } from '../core/shell/workspace-sidebar-
 import { LoginModalComponent } from '../shared/modals/login-modal.component';
 import { DEMO_FEEDBACK_PROVIDERS, DemoFeedbackMemory } from './demo-feedback-preview.component';
 import { DemoSidebarPreviewMemory } from './demo-sidebar-preview.providers';
+import { AndroidBrowserFullscreenService } from '../core/shell/android-browser-fullscreen.service';
 
 /** A contained real sidebar. All callbacks are local to this fixture instance. */
 @Component({
   selector: 'app-demo-sidebar-preview', standalone: true,
-  imports: [WorkspaceSidebarPanelComponent, LoginModalComponent], providers: [DemoSidebarPreviewMemory, ...DEMO_FEEDBACK_PROVIDERS],
+  imports: [WorkspaceSidebarPanelComponent, LoginModalComponent],
+  providers: [DemoSidebarPreviewMemory, ...DEMO_FEEDBACK_PROVIDERS,
+    { provide: AndroidBrowserFullscreenService, useFactory: () => inject(DemoSidebarPreviewMemory).browserFullscreen },
+  ],
   changeDetection: ChangeDetectionStrategy.OnPush,
   template: `
     <section class="sidebar-preview" [class.mobile-preview]="memory.isMobile()" [class.dark]="state.endsWith('-dark')" [attr.data-color-mode]="state.endsWith('-dark') ? 'dark' : null"

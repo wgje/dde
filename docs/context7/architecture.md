@@ -106,6 +106,12 @@ Mobile behavior is a hard architectural boundary:
 
 The lazy startup tier orchestrator retains a workspace handoff reported before initialization. After initialization, P1 warms the interaction layer and P2 starts synchronization through its existing readiness rules. This ensures an already rendered workspace can register task settlement notifications even when workspace handoff completes before the startup controller loads.
 
+## Android browser launches
+
+The shared head in `index.html` remembers whether Chrome offered installation before the deferred banner mounted. It retains only a boolean in the current page. `PwaInstallPromptService` takes that flag after registering its own listeners. Both handoff and early `appinstalled` remove the bootstrap listeners. Browser-native installation remains under user control. An accepted install can leave the current tab in browser mode, so only the actual display mode determines whether this window is standalone.
+
+On supported Android browser tabs, `WorkspaceSidebarPanelComponent` delegates the fullscreen toggle to `AndroidBrowserFullscreenService`. A tap requests document fullscreen. The browser's fullscreen and media-query events determine the button state, including after system Back. Installed windows and Android app referrals skip this control. DOM fullscreen provides no Android widget or TWA identity.
+
 ## Flow Graph Architecture
 
 GoJS rendering is isolated in the Flow feature. The event path is:

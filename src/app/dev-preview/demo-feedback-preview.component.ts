@@ -20,13 +20,14 @@ import type { RetryQueueItem } from '../core/services/sync/retry-queue.types';
 import { ToastService, type ToastMessage } from '../../services/toast.service';
 import { LoggerService } from '../../services/logger.service';
 import { UiStateService } from '../../services/ui-state.service';
-import { PwaInstallPromptService } from '../../services/pwa-install-prompt.service';
+import { ANDROID_INSTALL_HINT, PwaInstallPromptService } from '../../services/pwa-install-prompt.service';
 import { ParkingService } from '../../services/parking.service';
 import { SimpleReminderService } from '../../services/simple-reminder.service';
 import { DisasterBackupService } from '../../services/disaster-backup.service';
 import { GateService } from '../../services/gate.service';
 import { AppLifecycleReloadCoordinator } from '../../services/app-lifecycle-reload.coordinator';
 import { MODAL_ASSET_RECOVERY_NOTICE } from '../core/services/modal-loader-flow';
+import { FULLSCREEN_DENIED_NOTICE } from '../core/shell/android-browser-fullscreen.service';
 import type {
   RetryQueueRawEvidencePackage,
   RetryQueueRawInspectReason,
@@ -46,6 +47,7 @@ export class DemoFeedbackMemory {
   readonly isOnline = computed(() => this.syncState().isOnline);
   readonly result = signal('');
   readonly promptVisible = signal(true);
+  private readonly androidInstall = signal(false);
   readonly activeNotice = signal<ParkingNotice | null>(null);
   readonly pendingNotices = signal<ParkingNotice[]>([]);
   readonly isActive = signal(false);
@@ -121,17 +123,16 @@ export class DemoFeedbackMemory {
 
   reset(state: string): void {
     const offlineStartup = state === 'mobile-offline-startup';
-    this.isMobile.set(offlineStartup);
+    this.isMobile.set(['mobile-offline-startup', 'pwa-android', 'pwa-fullscreen-denied'].includes(state));
     const isExpired = state === 'sync-expired';
     const isPaused = state === 'sync-paused';
     const isUpgradeRequired = state === 'sync-upgrade-required';
-    const isRawInspectState = state === 'sync-raw-inspect' || state === 'sync-raw-inspect-result';
+    const isRawInspectState = ['sync-raw-inspect', 'sync-raw-inspect-result'].includes(state);
     this.exportMode = state.startsWith('sync-') ? demoRawExportMode(state) : 'safe';
     this.pendingActions.set([]);
     this.messages.set([]);
     this.activeNotice.set(null);
     this.pendingNotices.set([]);
-    this.promptVisible.set(state === 'pwa');
     this.accountId.set(isExpired || isPaused || isUpgradeRequired || state === 'sync-restored' || isRawInspectState ? 'preview-user' : null);
     this.syncState.set({
       isOnline: !offlineStartup, isSyncing: false, syncError: null, backgroundSyncNotice: null as string | null,
@@ -150,6 +151,15 @@ export class DemoFeedbackMemory {
     this.deadLetterQueue.set(failures);
     this.deadLetterSize.set(failures.length);
     if (state === 'sync-compact') this.seedTaskHandoff();
+    this.resetNotices(state);
+  }
+
+  private resetNotices(state: string): void {
+    this.androidInstall.set(state === 'pwa-android');
+    this.promptVisible.set(state === 'pwa' || this.androidInstall());
+    if (state === 'pwa-fullscreen-denied') this.messages.set([{
+      id: crypto.randomUUID(), type: 'warning', ...FULLSCREEN_DENIED_NOTICE, duration: 0, createdAt: Date.now(),
+    }]);
     if (state === 'focus-control-request') this.messages.set([{
       id: crypto.randomUUID(), type: 'info', title: '其他标签页正在控制专注', duration: 0,
       createdAt: Date.now(), action: { label: '申请接管', onClick: () => this.result.set('可在此标签页进入 Focus') },
@@ -241,8 +251,8 @@ export class DemoFeedbackMemory {
   warning(title: string, body = ''): void { this.result.set(`${title} ${body}`); }
   dismiss(id: string): void { this.messages.update(messages => messages.filter(message => message.id !== id)); }
   canShowInstallPrompt(): boolean { return this.promptVisible(); }
-  canInstall(): boolean { return true; }
-  installHint(): string { return '安装虚拟演示应用（不会请求系统权限）'; }
+  canInstall(): boolean { return !this.androidInstall(); }
+  installHint(): string { return this.androidInstall() ? ANDROID_INSTALL_HINT : '安装虚拟演示应用（不会请求系统权限）'; }
   initialize(): void {}
   async promptInstall(): Promise<boolean> { this.result.set('已模拟安装，没有请求浏览器安装权限'); this.promptVisible.set(false); return true; }
   dismissPrompt(): void { this.promptVisible.set(false); }
@@ -277,7 +287,10 @@ export const DEMO_FEEDBACK_PROVIDERS = [DemoFeedbackMemory,SyncQueueStatusProjec
  providers:[...DEMO_FEEDBACK_PROVIDERS, { provide: NetworkAwarenessService, useExisting: DemoFeedbackMemory }],
  template:`<section class="feedback" data-testid="demo-feedback-preview">
  @switch(state()){@case('sync'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-failures'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-cleared'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-restored'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-expired'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-paused'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-upgrade-required'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-frozen'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-review-embedded'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('mobile-sync-review'){<div style="width:390px;max-width:100%"><app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" [sidebarSummary]="true" /></div>}@case('sync-review'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-panel-result'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [embedded]="true" />}@case('sync-raw-inspect'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-raw-inspect-result'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-exported'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" />}@case('sync-compact'){<app-sync-status (openQueueCenter)="memory.showSyncPanelPreview()" (openConflictCenter)="memory.showConflictPanelPreview()" [compact]="true" />}
- @case('pwa'){<app-pwa-install-prompt-banner top="24px" />}@case('parking-reminder'){<app-parking-notice />}@case('parking-eviction'){<app-parking-notice />}
+ @case('pwa'){<app-pwa-install-prompt-banner top="24px" />}
+ @case('pwa-android'){<app-pwa-install-prompt-banner top="24px" />}
+ @case('pwa-fullscreen-denied'){<app-toast-container />}
+ @case('parking-reminder'){<app-parking-notice />}@case('parking-eviction'){<app-parking-notice />}
  @case('mobile-offline-startup'){<app-offline-banner /><app-toast-container />}
  @default{<app-toast-container />}}
  </section><p role="status">{{memory.result()}}</p>`,styles:[`:host{display:block;min-width:0}.feedback{position:relative;transform:translateZ(0);min-height:300px;padding:16px;border:1px solid #d6d3d1;border-radius:12px}p{font-size:12px;margin-top:10px}`]})

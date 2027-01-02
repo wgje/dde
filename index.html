@@ -291,6 +291,26 @@
   <!-- Boot Flags 已移至 <body> 骨架屏之后（P0-3 性能优化 2026-03-25） -->
   <!-- 目的：减少 <head> 阻塞脚本数量，让骨架屏 First Paint 更快 -->
 
+  <!-- Chrome may offer installation before the lazy banner mounts. Leave its native prompt intact. -->
+  <script id="android-install-hint">
+    (function () {
+      if (window.__NANOFLOW_DIRECT_PREVIEW__ || !/Android/i.test(navigator.userAgent)) return;
+      var available = false;
+      function remember(event) {
+        if (typeof event.prompt === 'function' && event.userChoice) available = true;
+      }
+      function takeHint() {
+        window.removeEventListener('beforeinstallprompt', remember);
+        window.removeEventListener('appinstalled', takeHint);
+        delete window.__NANOFLOW_TAKE_ANDROID_INSTALL_HINT__;
+        return available;
+      }
+      window.__NANOFLOW_TAKE_ANDROID_INSTALL_HINT__ = takeHint;
+      window.addEventListener('beforeinstallprompt', remember);
+      window.addEventListener('appinstalled', takeHint);
+    })();
+  </script>
+
   <!-- PWA manifest: 必须保留在 <head> 中，Chrome 安装检测依赖 <head> 内的 <link rel="manifest">。
        Codespaces 代理会拦截 manifest 请求，因此在 *.github.dev 下跳过。 -->
   <script>

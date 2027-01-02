@@ -29,6 +29,9 @@ function createLaunchLoaderHarness(bootStage: 'handoff' | 'ready' | null, href: 
     __NANOFLOW_STARTUP_TRACE__: [],
     location,
     addEventListener: vi.fn((type: string, listener: EventListener) => listeners.set(type, listener as (event: Event) => void)),
+    removeEventListener: vi.fn((type: string, listener: EventListener) => {
+      if (listeners.get(type) === listener) listeners.delete(type);
+    }),
   };
   const context = vm.createContext({
     URL, Date: FakeDate,
@@ -42,7 +45,7 @@ function createLaunchLoaderHarness(bootStage: 'handoff' | 'ready' | null, href: 
   });
   vm.runInContext(loaderScript!, context);
   if (bootStage) listeners.get('nanoflow:boot-stage')?.({ detail: { stage: bootStage } } as CustomEvent);
-  return { loader, location, runTimer: () => timer?.() };
+  return { loader, location, listeners, runTimer: () => timer?.() };
 }
 describe('development Dock preview routes', () => {
   afterEach(() => TestBed.resetTestingModule());
@@ -116,10 +119,13 @@ describe('development Dock preview routes', () => {
       readyHarness.runTimer();
       expect(readyHarness.location.replace).not.toHaveBeenCalled();
       expect(readyHarness.loader.style.display).toBe('none');
+      expect(readyHarness.listeners.has('error')).toBe(false);
 
       // Control: the same real script without the ready handoff must still navigate.
       const controlHarness = createLaunchLoaderHarness(null, href);
+      expect(controlHarness.listeners.has('error')).toBe(true);
       controlHarness.runTimer();
+      expect(controlHarness.listeners.has('error')).toBe(false);
       expect(controlHarness.location.replace).toHaveBeenCalledTimes(1);
       const recovered = new URL(controlHarness.location.replace.mock.calls[0][0] as string);
       expect(recovered.searchParams.get('nanoflow-startup-recovery')).toBe('bypass-worker-v1');

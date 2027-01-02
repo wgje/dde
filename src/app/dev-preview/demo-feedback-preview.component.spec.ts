@@ -8,6 +8,53 @@ import {PwaInstallPromptBannerComponent} from '../shared/components/pwa-install-
 import {RECOVERABLE_SYNC_ERROR_MESSAGES} from '../../config/sync.config';
 async function render(state:string){for(const [type,names]of [[SyncStatusComponent,['compact','embedded','sidebarSummary']],[PwaInstallPromptBannerComponent,['top']]]as Array<[unknown,string[]]>){const d=(type as {ɵcmp:{inputs:Record<string,unknown>}}).ɵcmp;d.inputs={...d.inputs};for(const n of names)d.inputs[n]=[n,1,null];}const syncDefinition=(SyncStatusComponent as unknown as {ɵcmp:{outputs:Record<string,string>}}).ɵcmp;syncDefinition.outputs={...syncDefinition.outputs,openQueueCenter:'openQueueCenterEvent',openConflictCenter:'openConflictCenterEvent'};await TestBed.configureTestingModule({imports:[DemoFeedbackPreviewComponent]}).compileComponents();const f=TestBed.createComponent(DemoFeedbackPreviewComponent);f.componentRef.setInput('state',state);f.detectChanges();if(!state.startsWith('parking')) await f.whenStable();f.detectChanges();return f;}
 describe('real feedback safe fixtures',()=>{
+  it('全屏时收起安装提示，退出全屏后恢复，不记为用户关闭', async () => {
+    const view = await render('pwa-android');
+    const original = Object.getOwnPropertyDescriptor(document, 'fullscreenElement');
+    const dismiss = vi.spyOn(view.componentInstance.memory, 'dismissPrompt');
+    let active: Element | null = document.documentElement;
+    Object.defineProperty(document, 'fullscreenElement', { configurable: true, get: () => active });
+    try {
+      document.dispatchEvent(new Event('fullscreenchange'));
+      view.detectChanges();
+      expect(view.nativeElement.textContent).not.toContain('应用列表');
+      active = null;
+      document.dispatchEvent(new Event('fullscreenchange'));
+      view.detectChanges();
+      expect(view.nativeElement.textContent).toContain('应用列表');
+      expect(dismiss).not.toHaveBeenCalled();
+    } finally {
+      if (original) Object.defineProperty(document, 'fullscreenElement', original);
+      else Reflect.deleteProperty(document, 'fullscreenElement');
+      view.destroy();
+    }
+  });
+  it('全屏被拒的结果页只展示安装指引，不调用浏览器全屏', async () => {
+    const initial = document.fullscreenElement;
+    const view = await render('pwa-fullscreen-denied');
+    expect(view.nativeElement.querySelector('app-toast-container [data-testid="toast-stack"]')).toBeTruthy();
+    expect(view.nativeElement.textContent).toContain('浏览器未允许全屏');
+    expect(view.nativeElement.textContent).toContain('应用列表');
+    expect(document.fullscreenElement).toBe(initial);
+    view.destroy();
+  });
+  it('Android 安装说明使用真实横幅，关闭和重置仅影响当前预览', async () => {
+    const view = await render('pwa-android');
+    expect(view.debugElement.query(By.directive(PwaInstallPromptBannerComponent))).toBeTruthy();
+    expect(view.nativeElement.textContent).toContain('安装应用');
+    expect(view.nativeElement.textContent).toContain('应用列表');
+    const write = vi.spyOn(Storage.prototype, 'setItem');
+    const prompt = vi.spyOn(view.componentInstance.memory, 'promptInstall');
+    view.nativeElement.querySelector('[aria-label="关闭安装提示"]').click();
+    view.detectChanges();
+    expect(view.nativeElement.textContent).not.toContain('应用列表');
+    expect(prompt).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    view.componentInstance.memory.reset('pwa-android');
+    view.detectChanges();
+    expect(view.nativeElement.textContent).toContain('应用列表');
+    view.destroy();
+  });
   it('mounts the real mobile offline indicator on first render without a second notice', async () => {
     const fixture = await render('mobile-offline-startup');
     expect(fixture.nativeElement.querySelector('app-offline-banner [data-testid="offline-indicator"]')).toBeTruthy();

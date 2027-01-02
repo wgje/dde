@@ -14,6 +14,14 @@ interface SidebarPreviewProject {
 @Injectable()
 export class DemoSidebarPreviewMemory {
   readonly result = signal('');
+  readonly browserFullscreen = {
+    mode: signal<'windowed' | 'fullscreen' | null>(null),
+    busy: signal(false),
+    toggle: () => this.browserFullscreen.mode.update(mode => mode === 'windowed' ? 'fullscreen' : 'windowed'),
+    reset: (state: string) => this.browserFullscreen.mode.set(
+      state === 'browser-mobile' ? 'windowed' : state === 'fullscreen-mobile' ? 'fullscreen' : null,
+    ),
+  };
   readonly mountSyncStatus = signal(false);
   readonly isMobile = signal(false);
   readonly isSidebarOpen = signal(true);
@@ -143,6 +151,7 @@ export class DemoSidebarPreviewMemory {
   } as unknown as WorkspaceShellTemplateSurface;
 
   reset(state: string): void {
+    this.browserFullscreen.reset(state);
     this.isReadOnlyFollower.set(state === 'follower-recovery');
     this.sharedFocusPhase.set(state === 'follower-recovery' ? 'focused' : 'idle');
     const isMobileReview = state.startsWith('mobile-sync-review');

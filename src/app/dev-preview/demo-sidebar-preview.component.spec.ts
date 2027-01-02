@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RECOVERABLE_SYNC_ERROR_MESSAGES } from '../../config/sync.config';
 import { SyncStatusComponent } from '../shared/components/sync-status.component';
 import { WorkspaceSidebarPanelComponent } from '../core/shell/workspace-sidebar-panel.component';
+import { AndroidBrowserFullscreenService } from '../core/shell/android-browser-fullscreen.service';
 import { DemoSidebarPreviewComponent } from './demo-sidebar-preview.component';
 
 async function render(state: string) {
@@ -27,6 +28,38 @@ async function render(state: string) {
 afterEach(() => { TestBed.resetTestingModule(); vi.restoreAllMocks(); });
 
 describe('real sidebar preview', () => {
+  it('Android 浏览器侧栏可切换全屏，预览不调用真实浏览器也不持久化', async () => {
+    const storage = vi.spyOn(Storage.prototype, 'setItem');
+    const network = vi.spyOn(globalThis, 'fetch');
+    const view = await render('browser-mobile');
+    const button = () => view.nativeElement.querySelector('[data-testid="browser-fullscreen"]') as HTMLButtonElement;
+    expect(view.debugElement.query(By.directive(WorkspaceSidebarPanelComponent))).toBeTruthy();
+    expect(button()?.getAttribute('aria-label')).toBe('进入全屏');
+    const initial = document.fullscreenElement;
+    button().click();
+    view.detectChanges();
+    expect(button().getAttribute('aria-label')).toBe('退出全屏');
+    expect(document.fullscreenElement).toBe(initial);
+    button().click();
+    view.detectChanges();
+    expect(button().getAttribute('aria-label')).toBe('进入全屏');
+    expect(storage).not.toHaveBeenCalled();
+    expect(network).not.toHaveBeenCalled();
+    view.destroy();
+  });
+
+  it('全屏结果链接直接就绪，切换到普通手机样例后没有浏览器全屏按钮', async () => {
+    const realToggle = vi.spyOn(AndroidBrowserFullscreenService.prototype, 'toggle');
+    const view = await render('fullscreen-mobile');
+    expect(view.nativeElement.querySelector('[aria-label="退出全屏"]')).toBeTruthy();
+    expect(realToggle).not.toHaveBeenCalled();
+    expect(view.componentInstance.memory.browserFullscreen.mode()).toBe('fullscreen');
+    view.componentRef.setInput('state', 'mobile');
+    view.detectChanges();
+    expect(view.nativeElement.querySelector('[data-testid="browser-fullscreen"]')).toBeNull();
+    view.destroy();
+  });
+
   it.each(['rename', 'rename-mobile', 'description-edit', 'description-edit-mobile'])('shows the actual outlined editor immediately for %s', async state => {
     const view = await render(state);
     try {
