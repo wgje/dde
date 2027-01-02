@@ -8,7 +8,8 @@
       "namespace": "android_app",
       "package_name": "app.nanoflow.twa",
       "sha256_cert_fingerprints": [
-        "BC:6A:31:F3:41:40:25:C1:32:FB:DB:B1:0D:AB:82:BB:6E:E6:32:E2:9D:67:C7:49:A9:40:80:4F:D9:C6:CF:71"
+        "BC:6A:31:F3:41:40:25:C1:32:FB:DB:B1:0D:AB:82:BB:6E:E6:32:E2:9D:67:C7:49:A9:40:80:4F:D9:C6:CF:71",
+        "16:F2:2C:93:47:38:A2:8B:2E:83:6A:94:DE:92:0D:30:75:CF:D5:EF:33:8A:5A:CB:0A:EA:4F:8F:5A:C0:44:86"
       ]
     }
   }
