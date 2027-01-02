@@ -53,6 +53,7 @@ export function registerAppLifecycleFocusGateSpecs(
       expect(context.focusStartupProbe().recheckGate).toHaveBeenCalledWith({
         source: 'resume-local',
         reloadLocal: true,
+        pullRemote: false,
       });
     });
 
@@ -71,6 +72,7 @@ export function registerAppLifecycleFocusGateSpecs(
       expect(context.focusStartupProbe().recheckGate).toHaveBeenNthCalledWith(1, {
         source: 'resume-local',
         reloadLocal: true,
+        pullRemote: false,
       });
     });
 
@@ -93,6 +95,7 @@ export function registerAppLifecycleFocusGateSpecs(
       expect(context.focusStartupProbe().recheckGate).toHaveBeenNthCalledWith(1, {
         source: 'resume-local',
         reloadLocal: true,
+        pullRemote: false,
       });
     });
 
@@ -113,6 +116,7 @@ export function registerAppLifecycleFocusGateSpecs(
       expect(context.focusStartupProbe().recheckGate).toHaveBeenNthCalledWith(1, {
         source: 'resume-local',
         reloadLocal: true,
+        pullRemote: false,
       });
     });
 
@@ -136,6 +140,7 @@ export function registerAppLifecycleFocusGateSpecs(
       expect(context.focusStartupProbe().recheckGate).toHaveBeenCalledWith({
         source: 'resume-local',
         reloadLocal: true,
+        pullRemote: false,
       });
     });
 
@@ -156,10 +161,12 @@ export function registerAppLifecycleFocusGateSpecs(
       expect(context.focusStartupProbe().recheckGate).toHaveBeenNthCalledWith(1, {
         source: 'resume-local',
         reloadLocal: true,
+        pullRemote: false,
       });
       expect(context.focusStartupProbe().recheckGate).toHaveBeenNthCalledWith(2, {
         source: 'resume-remote',
         reloadLocal: false,
+        pullRemote: true,
       });
     });
 

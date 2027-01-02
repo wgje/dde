@@ -123,11 +123,12 @@ export class FocusStartupProbeService {
     }
   }
 
-  async recheckGate(options: { reloadLocal?: boolean; source?: FocusProbeSource } = {}): Promise<void> {
+  async recheckGate(options: { reloadLocal?: boolean; source?: FocusProbeSource; pullRemote?: boolean } = {}): Promise<void> {
     await this.startProbe({
       force: true,
       reloadLocal: options.reloadLocal ?? true,
       source: options.source ?? 'manual',
+      pullRemote: options.pullRemote ?? true,
     });
   }
 
@@ -140,6 +141,7 @@ export class FocusStartupProbeService {
     reloadLocal: boolean;
     source: FocusProbeSource;
     localFirstWhileInFlight?: boolean;
+    pullRemote?: boolean;
   }): Promise<void> {
     if (!FEATURE_FLAGS.FOCUS_STARTUP_THROTTLED_CHECK_V1) {
       this.probeDoneSignal.set(true);
@@ -201,7 +203,7 @@ export class FocusStartupProbeService {
 
   private createProbePromise(
     userId: string,
-    options: { reloadLocal: boolean; source: FocusProbeSource },
+    options: { reloadLocal: boolean; source: FocusProbeSource; pullRemote?: boolean },
   ): Promise<void> {
     const capturedVersion = ++this.probeVersion;
     const probePromise = this.runProbe(capturedVersion, userId, options).finally(() => {
@@ -241,7 +243,7 @@ export class FocusStartupProbeService {
   private async runProbe(
     version: number,
     userId: string,
-    options: { reloadLocal: boolean; source: FocusProbeSource }
+    options: { reloadLocal: boolean; source: FocusProbeSource; pullRemote?: boolean }
   ): Promise<void> {
     let hasLocalGateSnapshot = false;
 
@@ -265,6 +267,8 @@ export class FocusStartupProbeService {
         this.applyGateSnapshot(options.source, 'local');
         hasLocalGateSnapshot = true;
       }
+
+      if (options.pullRemote === false) return;
 
       await this.blackBoxSync.pullChanges({
         reason: 'gate-review',
