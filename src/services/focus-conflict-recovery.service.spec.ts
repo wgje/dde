@@ -196,6 +196,26 @@ describe('FocusConflictRecoveryService', () => {
     expect(mockEnqueue).not.toHaveBeenCalled();
   });
 
+  it('accepts a retained conflict when only the server revision advanced without a stored base', async () => {
+    const remote = focusRemoteEvidence(item).record;
+    remote.updatedAt = '2026-01-01T00:00:03.000001Z';
+    remote.snapshot.savedAt = '2026-01-01T00:00:02.999Z';
+    mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote });
+
+    await expect(service.inspectRemoteFocusConflict(item)).resolves.toMatchObject({ status: 'ready' });
+  });
+
+  it('rejects an older remote snapshot when the server revision did not advance', async () => {
+    const remote = focusRemoteEvidence(item).record;
+    remote.updatedAt = '2026-01-01T00:00:03.000Z';
+    remote.snapshot.savedAt = '2026-01-01T00:00:02.999Z';
+    mockFocusSync.readFocusSessionById.mockResolvedValue({ ok: true, value: remote });
+
+    await expect(service.inspectRemoteFocusConflict(item)).resolves.toEqual({ status: 'invalid-evidence' });
+    await expect(service.recoverRemoteFocusConflict(item.action.id, item, 'apply-local'))
+      .resolves.toEqual({ status: 'invalid-evidence' });
+  });
+
   it.each(['account', 'session'])('refuses a foreign remote %s before constructing a replacement', async field => {
     const remote = focusRemoteEvidence(item).record;
     if (field === 'account') remote.userId = 'another-owner';

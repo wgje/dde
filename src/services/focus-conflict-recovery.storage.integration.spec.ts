@@ -85,7 +85,7 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     vi.unstubAllGlobals();
   });
 
-  it.each([false, true])('seals the original conflict after durable readback (server revision conflict: %s)', async revisionConflict => {
+  it.each(['snapshot-newer', 'base-revision', 'server-revision-only'])('seals the original conflict after durable readback (%s)', async scenario => {
     const harness = createHarness();
     await harness.service.reloadFromStorageForCurrentOwner();
     const item = focusConflictItem('user-1', 'one');
@@ -93,10 +93,14 @@ describe('FocusConflictRecoveryService durable storage integration', () => {
     item.action.operationId = '22222222-2222-4222-8222-222222222222';
     const source = item.action.payload as FocusSessionPayload;
     const remote = focusRemoteEvidence(item).record;
-    if (revisionConflict) {
+    if (scenario === 'base-revision') {
       source.record.baseUpdatedAt = '2026-01-01T00:00:00.123456+00:00';
       remote.updatedAt = '2026-01-01T00:00:00.123457+00:00';
       remote.snapshot.savedAt = '2026-01-01T00:00:00Z';
+      expect(Date.parse(remote.snapshot.savedAt)).toBeLessThan(Date.parse(source.record.snapshot.savedAt));
+    } else if (scenario === 'server-revision-only') {
+      remote.updatedAt = '2026-01-01T00:00:03.000001Z';
+      remote.snapshot.savedAt = '2026-01-01T00:00:02.999Z';
       expect(Date.parse(remote.snapshot.savedAt)).toBeLessThan(Date.parse(source.record.snapshot.savedAt));
     }
     harness.service.storage.deadLetterQueue.set([structuredClone(item)]);
